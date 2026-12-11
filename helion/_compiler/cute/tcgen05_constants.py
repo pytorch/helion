@@ -1350,6 +1350,8 @@ def tcgen05_aux_prefetch_bytes_per_thread(
 # allocation ptxas picks after seeing the split) and ``min_blocks_per_mp=1``
 # so ptxas caps the per-thread allocation at ``65536 / threads``.
 TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY = "tcgen05_epi_warp_groups"
+TCGEN05_TILE_FACTOR_CONFIG_KEY = "tcgen05_tile_factor"
+TCGEN05_FIXED_N_TWO_CTA_TILES = frozenset({64, 128, 256})
 TCGEN05_EPI_WARP_GROUP_CHOICES = (1, 2, 3, 4)
 TCGEN05_EPI_WARPS_PER_GROUP = 4
 TCGEN05_EPILOG_SYNC_BARRIER_ID = 2

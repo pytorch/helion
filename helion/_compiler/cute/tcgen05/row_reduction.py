@@ -57,6 +57,7 @@ from ....language import atomic_ops
 from ....language import memory_ops
 from ....language import tile_ops
 from ...compile_environment import CompileEnvironment
+from ...compile_environment import FixedBlockSizeSource
 from ...compile_environment import _symint_expr
 from ...host_function import HostFunction
 from ...host_function import NoCurrentFunction
@@ -1031,6 +1032,37 @@ def analyze_tcgen05_row_reduction_store(
     if analyzed is None:
         return None
     chain, anchor = analyzed
+    # When IR-level TileFactor widens a fixed 128-row or 128-col logical axis
+    # via ``factor_config_key``, mark the sink ``per_cta_128`` / ``per_strip_128``
+    # so ``row_reduction_epilogue.py`` writes at the user's 128-granularity!
+    if not per_cta_128 and axis == 0 and CompileEnvironment.has_current():
+        env = CompileEnvironment.current()
+        m_expr = _symint_expr(tile_rows)
+        m_info = next(
+            (info for info in env.block_sizes if _symint_expr(info.var) == m_expr),
+            None,
+        )
+        if (
+            m_info is not None
+            and isinstance(m_src := m_info.block_size_source, FixedBlockSizeSource)
+            and m_src.value == 128
+            and m_src.factor_config_key is not None
+        ):
+            per_cta_128 = True
+    if not per_strip_128 and axis == 1 and CompileEnvironment.has_current():
+        env = CompileEnvironment.current()
+        n_expr = _symint_expr(tile_cols)
+        n_info = next(
+            (info for info in env.block_sizes if _symint_expr(info.var) == n_expr),
+            None,
+        )
+        if (
+            n_info is not None
+            and isinstance(n_src := n_info.block_size_source, FixedBlockSizeSource)
+            and n_src.value == 128
+            and n_src.factor_config_key is not None
+        ):
+            per_strip_128 = True
     return Tcgen05RowReductionSink(
         store=store,
         reduction=reduction,

@@ -266,7 +266,17 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     )
     d_tensor_name = None
     hier_layout = plan.get("d_hier_layout")
-    if hier_layout is not None:
+    d_flat_view = plan.get("d_flat_view")
+    if isinstance(d_flat_view, dict):
+        shape = cast("list[int]", d_flat_view["shape"])
+        sdims = cast("list[int]", d_flat_view["stride_dims"])
+        d_tensor_name = f"{kernel_args[0]}_d_flat"
+        ctx.body.append(
+            f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+            f"layout=cute.make_layout(({shape[0]}, {shape[1]}), "
+            f"stride=(arg{d_idx}_stride{sdims[0]}, arg{d_idx}_stride{sdims[1]})))"
+        )
+    elif hier_layout is not None:
         # A fused view/permute store (``radix_store``): the TMA store
         # addresses the destination through its proved hierarchical
         # [M, N] layout instead of the argument's own shape.
@@ -275,6 +285,16 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         ctx.body.append(
             f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
             f"layout=cute.make_layout({hier_shape}, stride={hier_stride}))"
+        )
+    elif bool(plan.get("d_fp4_storage")):
+        # Packed NVFP4 (uint8 / float4_e2m1fn_x2) destination: recast byte
+        # pointer to 4-bit Float4E2M1FN over the logical (M, N) element shape.
+        d_tensor_name = f"{kernel_args[0]}_d_fp4"
+        ctx.body.append(
+            f"    {d_tensor_name} = cute.make_tensor("
+            f"cute.recast_ptr(arg{d_idx}.iterator, dtype=cutlass.Float4E2M1FN), "
+            f"layout=cute.make_layout((arg{d_idx}_shape0, arg{d_idx}_shape1 * 2), "
+            f"stride=(arg{d_idx}_stride0 * 2, 1)))"
         )
     elif bool(plan.get("d_interleaved_pair")):
         # Interleaved pair destination: [M, I, 2] viewed as [M, 2*I], or
@@ -1057,9 +1077,23 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         swizzle_override=smem_swizzle_b,
         k_major=b_k_major,
     )
+    rhs_flat_view = plan.get("rhs_flat_view")
+    if isinstance(rhs_flat_view, dict):
+        rshape = cast("list[int]", rhs_flat_view["shape"])
+        rsdims = cast("list[int]", rhs_flat_view["stride_dims"])
+        ctx.body.append(
+            f"    {rhs_tma} = cute.make_tensor(arg{rhs_idx}.iterator, "
+            f"layout=cute.make_layout(({rshape[0]}, {rshape[1]}), "
+            f"stride=(arg{rhs_idx}_stride{rsdims[0]}, arg{rhs_idx}_stride{rsdims[1]})))"
+        )
     if lhs_tma_order is not None and lhs_member_idxs is None:
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
-    if rhs_tma_order is not None and member_idxs is None and rhs_slot_axis is None:
+    if (
+        rhs_tma_order is not None
+        and member_idxs is None
+        and rhs_slot_axis is None
+        and rhs_flat_view is None
+    ):
         ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)
     rhs2_tma = f"{tma_atom_b2}_rhs_tma" if dual_b else ""
     rhs2_tma_setup_lines: tuple[str, ...] = ()
@@ -1094,7 +1128,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             )
     if lhs_tma_flat is not None:
         ctx.append_flat_matrix_view(lhs_tma, lhs_idx, lhs_tma_flat)
-    if rhs_tma_flat is not None:
+    if rhs_tma_flat is not None and rhs_flat_view is None:
         ctx.append_flat_matrix_view(rhs_tma, rhs_idx, rhs_tma_flat)
     lhs_tma_setup_lines = (
         ()
@@ -1106,6 +1140,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         if member_idxs is not None
         or (rhs_tma_order is not None and rhs_slot_axis is None)
         or rhs_tma_flat is not None
+        or rhs_flat_view is not None
         else rhs_tma_setup
     )
     ctx.body.extend(

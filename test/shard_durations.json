@@ -458,6 +458,7 @@
  "test/test_cute_tcgen05_swap_ab_cuda.py": 34.3,
  "test/test_cute_tcgen05_tall_narrow_pair.py": 8.4,
  "test/test_cute_tcgen05_tall_narrow_seeds.py": 13.6,
+ "test/test_cute_tcgen05_tile_factor_gpu.py": 17.2,
  "test/test_cute_tcgen05_transposed_operand_facts.py": 10.7,
  "test/test_cute_tensor_index_masks.py": 1.5,
  "test/test_cute_thread_repair.py": 2.9,

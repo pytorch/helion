@@ -100,6 +100,7 @@ from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -194,11 +195,15 @@ def register_mma_analysis(
     explicit_epi_tile_compatible: bool,
     leading_work_multiplier: int = 1,
     fixed_block_sizes: tuple[int | None, int | None, int | None] = (None, None, None),
+    fixed_n_width: int | None = None,
 ) -> None:
     """Record semantic axes from the structurally accepted MMA candidate."""
     assert state.matmul_block_ids is None, "tcgen05 MMA analysis registered twice"
     state.matmul_block_ids = (m_block_id, n_block_id, k_block_id)
     state.matmul_compile_time_static_extents = compile_time_static_extents
+    if fixed_n_width is not None:
+        m_f, _, k_f = fixed_block_sizes
+        fixed_block_sizes = (m_f, fixed_n_width, k_f)
     state.matmul_fixed_block_sizes = fixed_block_sizes
     state.matmul_input_dtype = input_dtype
     state.matmul_has_leading_passthrough = has_leading_passthrough
@@ -640,6 +645,23 @@ def materialized_operand_pdl_supported(
     )
 
 
+def _widened_fixed_tile(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    axis_pos: int,
+    fixed: int,
+) -> int:
+    tf = state.tile_factor
+    if tf is not None:
+        factor = config.get(TCGEN05_TILE_FACTOR_CONFIG_KEY, 1)
+        if isinstance(factor, int) and not isinstance(factor, bool) and factor > 1:
+            if (axis_pos == 0 and tf.axis == "m") or (axis_pos == 1 and tf.axis == "n"):
+                return tf.logical_size * tf.paired_scale * factor
+            if axis_pos == 1 and tf.secondary_block_id is not None:
+                return tf.secondary_logical_size * factor
+    return fixed
+
+
 def _matmul_config_view(
     state: CuteTcgen05Config,
     config: dict[str, object],
@@ -685,7 +707,7 @@ def _matmul_config_view(
                 return None
             view_blocks: list[object] = list(block_sizes)
             resolved: list[int] = []
-            for index, fixed in specs:
+            for axis_pos, (index, fixed) in enumerate(specs):
                 if index is not None:
                     if index >= len(block_sizes):
                         return None
@@ -693,7 +715,9 @@ def _matmul_config_view(
                 else:
                     assert fixed is not None
                     resolved.append(len(view_blocks))
-                    view_blocks.append(fixed)
+                    view_blocks.append(
+                        _widened_fixed_tile(state, config, axis_pos, fixed)
+                    )
             return view_blocks, resolved[0], resolved[1], resolved[2]
     if indices is None:
         return None
@@ -715,14 +739,14 @@ def _matmul_config_tiles(
     specs = _matmul_axis_specs(state)
     if specs is not None and isinstance(block_sizes, list):
         tiles: list[object] = []
-        for index, fixed in specs:
+        for axis_pos, (index, fixed) in enumerate(specs):
             if index is not None:
                 if index >= len(block_sizes):
                     return None
                 tiles.append(block_sizes[index])
             else:
                 assert fixed is not None
-                tiles.append(fixed)
+                tiles.append(_widened_fixed_tile(state, config, axis_pos, fixed))
         return tiles[0], tiles[1], tiles[2]
     if (
         state.matmul_block_ids is None
@@ -1063,7 +1087,27 @@ def _matmul_search_bounds(
     ):
         if _config_block_index(state, axis) is None:
             assert fixed is not None
-            bounds.append((fixed, fixed))
+            tf = state.tile_factor
+            if tf is not None and tf.block_id == axis and tf.allowed_factors:
+                unit = tf.logical_size * tf.paired_scale
+                bounds.append(
+                    (
+                        unit * min(tf.allowed_factors),
+                        unit * max(tf.allowed_factors),
+                    )
+                )
+            elif (
+                tf is not None and tf.secondary_block_id == axis and tf.allowed_factors
+            ):
+                sec_unit = tf.secondary_logical_size
+                bounds.append(
+                    (
+                        sec_unit * min(tf.allowed_factors),
+                        sec_unit * max(tf.allowed_factors),
+                    )
+                )
+            else:
+                bounds.append((fixed, fixed))
             continue
         spec = state.config_spec.block_sizes.block_id_lookup(axis)
         if spec.bounded_by_block_id is not None:
@@ -2692,14 +2736,22 @@ def project_dense_aligned_n_codegen(state: CuteTcgen05Config, config: Config) ->
         )
     assert specs is not None
     blocks = list(config.block_sizes)
-    for (index, fixed), value in zip(specs, plan.physical_tile, strict=True):
+    for axis_pos, ((index, fixed), value) in enumerate(
+        zip(specs, plan.physical_tile, strict=True)
+    ):
         if index is not None:
             blocks[index] = value
-        elif fixed != value:
-            raise InvalidConfig(
-                f"physical N projection tile {plan.physical_tile} conflicts with "
-                f"pinned block size {fixed}"
+        else:
+            effective_fixed = (
+                _widened_fixed_tile(state, config.config, axis_pos, fixed)
+                if isinstance(fixed, int)
+                else fixed
             )
+            if effective_fixed != value:
+                raise InvalidConfig(
+                    f"physical N projection tile {plan.physical_tile} conflicts with "
+                    f"pinned block size {effective_fixed}"
+                )
     return Config.from_dict(config.config | {"block_sizes": blocks})
 
 

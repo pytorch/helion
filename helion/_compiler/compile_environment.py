@@ -5256,6 +5256,10 @@ class FixedBlockSizeSource(BlockSizeSource):
     # block varies with the config.  The type pass sets it once it knows
     # those symbols.
     varies_with_config: bool = dataclasses.field(default=False, compare=False)
+    # Optional config key holding an integer widening multiplier (> 1) on a
+    # static integer logical tile (e.g. a 128-row or 32-col logical tile
+    # executed on a wider physical MMA tile without AST source rewriting).
+    factor_config_key: str | None = dataclasses.field(default=None, compare=False)
 
     def from_config(
         self, config: Config, block_size_info: BlockSizeInfo
@@ -5272,6 +5276,10 @@ class FixedBlockSizeSource(BlockSizeSource):
             resolved = CompileEnvironment.current().config_constants(expr, config)
             if isinstance(resolved, sympy.Integer):
                 return int(resolved)
+        if self.factor_config_key is not None and isinstance(self.value, int):
+            factor = config.get(self.factor_config_key, 1)
+            if isinstance(factor, int) and not isinstance(factor, bool) and factor > 1:
+                return self.value * factor
         return self.value
 
 

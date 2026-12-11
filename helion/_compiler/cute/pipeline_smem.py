@@ -300,7 +300,10 @@ def analyze_pipeline_smem_facts(
         capacity_bytes <= 0
         or (operands.has_leading_passthrough and not allow_leading_passthrough)
         or operands.lhs.source_fake.ndim not in allowed_operand_ranks
-        or operands.rhs.source_fake.ndim not in allowed_operand_ranks
+        or (
+            operands.rhs.rhs_fixed_n is None
+            and operands.rhs.source_fake.ndim not in allowed_operand_ranks
+        )
         or (
             operands.has_leading_passthrough
             and operands.lhs.source_fake.ndim != 3

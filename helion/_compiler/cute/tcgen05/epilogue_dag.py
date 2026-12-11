@@ -40,7 +40,11 @@ from ....language import memory_ops
 from ....language import tile_ops
 from ....language import view_ops
 from ...compile_environment import CompileEnvironment
+from ...compile_environment import FixedBlockSizeSource
 from ...host_function import HostFunction
+from .fixed_n import analyze_fixed_n_rhs
+from .fixed_n import find_interleaved_partner_root_output
+from .fixed_n import is_zero_init_full
 from .pointwise_epilogue import LoweredFxDag
 from .pointwise_epilogue import PointwiseInputSpec
 from .pointwise_epilogue import is_tensorssa_dtype
@@ -194,6 +198,7 @@ class EpilogueStore:
     kind: Literal[
         "tile_tma",
         "tile_tma_nibble_pack",
+        "paired_tile_tma",
         "partial_row",
         "sf_plain",
         "topk_values",
@@ -203,6 +208,7 @@ class EpilogueStore:
     tensor: torch.Tensor
     stage_index: int
     sf_group_width: int | None = None
+    paired_slot: int | None = None
     topk_reduction_index: int | None = None
     topk_renormalize: bool = False
 
@@ -233,23 +239,30 @@ class Tcgen05StagedEpilogue:
     n_block_id: int | None
     m_size: int
     n_size: int
-    aux_inputs: tuple[EpilogueAuxInput, ...]
-    stage1_dag: LoweredFxDag
-    reductions: tuple[EpilogueReduction, ...]
-    stage1b_dag: LoweredFxDag | None
-    stage2_dag: LoweredFxDag | None
-    stores: tuple[EpilogueStore, ...]
-    owned_nodes: frozenset[Node]
-    final_store: Node
+    head_block_id: int | None = None
+    head_count: int = 1
+    head_dim_in_output: int | None = None
+    aux_inputs: tuple[EpilogueAuxInput, ...] = ()
+    stage1_dag: LoweredFxDag | None = None
+    reductions: tuple[EpilogueReduction, ...] = ()
+    stage1b_dag: LoweredFxDag | None = None
+    stage2_dag: LoweredFxDag | None = None
+    stores: tuple[EpilogueStore, ...] = ()
+    owned_nodes: frozenset[Node] = frozenset()
+    final_store: Node | None = None
     online_lse_pairs: tuple[OnlineLsePair, ...] = ()
     subgroup_width: int | None = None
+    paired_even_odd: bool = False
+    partner_anchor: Node | None = None
+    partner_acc_root: Node | None = None
+    e2m1_pair_inputs: tuple[Node, Node] | None = None
 
     @property
     def tile_store_nodes(self) -> tuple[Node, ...]:
         return tuple(
             s.store_node
             for s in self.stores
-            if s.kind in ("tile_tma", "tile_tma_nibble_pack")
+            if s.kind in ("tile_tma", "tile_tma_nibble_pack", "paired_tile_tma")
         )
 
     @property
@@ -282,7 +295,9 @@ class Tcgen05StagedEpilogue:
 
     @property
     def transcendental_count(self) -> int:
-        total = self.stage1_dag.transcendental_count
+        total = (
+            self.stage1_dag.transcendental_count if self.stage1_dag is not None else 0
+        )
         if self.stage1b_dag is not None:
             total += self.stage1b_dag.transcendental_count
         if self.stage2_dag is not None:
@@ -688,6 +703,209 @@ def _is_nibble_shift_0_4(shift_node: Node) -> bool:
     return False
 
 
+_E2M1_RNE_THRESHOLDS = frozenset(
+    {
+        (torch.ops.aten.gt.Scalar, 0.25),
+        (torch.ops.aten.ge.Scalar, 0.75),
+        (torch.ops.aten.gt.Scalar, 1.25),
+        (torch.ops.aten.ge.Scalar, 1.75),
+        (torch.ops.aten.gt.Scalar, 2.5),
+        (torch.ops.aten.ge.Scalar, 3.5),
+        (torch.ops.aten.gt.Scalar, 5.0),
+    }
+)
+
+
+def _match_e2m1_code_input(node: Node) -> Node | None:
+    """Exact algebraic matcher for an IEEE-RNE FP4 E2M1 code builder:
+    ``c = sum_i (abs(v) >/>= thresh_i).to(int)`` over the 7 exact E2M1 RNE
+    thresholds ``{>0.25, >=0.75, >1.25, >=1.75, >2.5, >=3.5, >5.0}``, combined
+    with ``((v < 0.0) & (c > 0)).to(int) << 3`` via ``|`` (or ``+``). Returns
+    the float32 input ``v`` iff the tree is bit-exact with hardware
+    ``cvt.rn.satfinite.e2m1x2.f32`` (+ NaN/neg-zero canonicalization)."""
+    cur = _unwrap_views(node)
+    if (
+        cur.op != "call_function"
+        or cur.target
+        not in (torch.ops.aten.bitwise_or.Tensor, torch.ops.aten.add.Tensor)
+        or cur.kwargs
+        or len(cur.args) < 2
+        or not isinstance(cur.args[0], Node)
+        or not isinstance(cur.args[1], Node)
+    ):
+        return None
+
+    def _is_zero_scalar(x: object) -> bool:
+        return (
+            isinstance(x, (int, float)) and not isinstance(x, bool) and float(x) == 0.0
+        )
+
+    def _match_sign_shift(n: Node) -> tuple[Node, Node] | None:
+        # Matches ``((v < 0.0) & (c > 0)).to(int) << 3`` (either operand order on &).
+        s = _unwrap_views(n)
+        if (
+            s.op != "call_function"
+            or s.target is not torch.ops.aten.__lshift__.Scalar
+            or len(s.args) < 2
+            or not isinstance(s.args[0], Node)
+            or s.args[1] != 3
+        ):
+            return None
+        b_int = _unwrap_views(s.args[0])
+        if (
+            b_int.op == "call_function"
+            and b_int.target is torch.ops.prims.convert_element_type.default
+            and len(b_int.args) >= 1
+            and isinstance(b_int.args[0], Node)
+        ):
+            b_int = _unwrap_views(b_int.args[0])
+        if (
+            b_int.op != "call_function"
+            or b_int.target is not torch.ops.aten.bitwise_and.Tensor
+            or len(b_int.args) < 2
+            or not isinstance(b_int.args[0], Node)
+            or not isinstance(b_int.args[1], Node)
+        ):
+            return None
+        x0, x1 = _unwrap_views(b_int.args[0]), _unwrap_views(b_int.args[1])
+        for lt_n, gt_n in ((x0, x1), (x1, x0)):
+            if (
+                lt_n.op == "call_function"
+                and lt_n.target is torch.ops.aten.lt.Scalar
+                and len(lt_n.args) >= 2
+                and isinstance(lt_n.args[0], Node)
+                and _is_zero_scalar(lt_n.args[1])
+                and gt_n.op == "call_function"
+                and gt_n.target is torch.ops.aten.gt.Scalar
+                and len(gt_n.args) >= 2
+                and isinstance(gt_n.args[0], Node)
+                and _is_zero_scalar(gt_n.args[1])
+            ):
+                return _unwrap_views(lt_n.args[0]), _unwrap_views(gt_n.args[0])
+        return None
+
+    def _is_nonbool_int_tensor(node_x: Node) -> bool:
+        vx = node_x.meta.get("val")
+        return (
+            isinstance(vx, torch.Tensor)
+            and vx.dtype is not torch.bool
+            and not vx.dtype.is_floating_point
+            and not vx.dtype.is_complex
+        )
+
+    def _collect_thresholds(n: Node) -> tuple[Node, list[tuple[object, float]]] | None:
+        # Flatten an integer ``add.Tensor`` sum tree of ``(abs(v) >/>= thresh).to(int)``.
+        # Every addition and every cast leaf must have a non-bool integer dtype
+        # (in PyTorch, adding bools is logical OR rather than a threshold count).
+        stack: list[Node] = [n]
+        abs_src: Node | None = None
+        seen_terms: list[tuple[object, float]] = []
+        while stack:
+            item = _unwrap_views(stack.pop())
+            if not _is_nonbool_int_tensor(item):
+                return None
+            if (
+                item.op == "call_function"
+                and item.target is torch.ops.aten.add.Tensor
+                and not item.kwargs
+                and len(item.args) >= 2
+            ):
+                add_a, add_b = item.args[0], item.args[1]
+                if isinstance(add_a, Node) and isinstance(add_b, Node):
+                    stack.extend((add_a, add_b))
+                    continue
+            if (
+                item.op != "call_function"
+                or item.target is not torch.ops.prims.convert_element_type.default
+                or len(item.args) < 1
+                or not isinstance(item.args[0], Node)
+            ):
+                return None
+            item = _unwrap_views(item.args[0])
+            if (
+                item.op != "call_function"
+                or item.target
+                not in (torch.ops.aten.gt.Scalar, torch.ops.aten.ge.Scalar)
+                or len(item.args) < 2
+                or not isinstance(item.args[0], Node)
+                or not isinstance(item.args[1], (int, float))
+                or isinstance(item.args[1], bool)
+            ):
+                return None
+            lhs_abs = _unwrap_views(item.args[0])
+            if (
+                lhs_abs.op != "call_function"
+                or lhs_abs.target is not torch.ops.aten.abs.default
+                or len(lhs_abs.args) < 1
+                or not isinstance(lhs_abs.args[0], Node)
+            ):
+                return None
+            src_v = _unwrap_views(lhs_abs.args[0])
+            if abs_src is None:
+                abs_src = src_v
+            elif abs_src is not src_v:
+                return None
+            seen_terms.append((item.target, float(item.args[1])))
+        if abs_src is None:
+            return None
+        return abs_src, seen_terms
+
+    a0, a1 = _unwrap_views(cur.args[0]), _unwrap_views(cur.args[1])
+    for mag_cand, sign_cand in ((a0, a1), (a1, a0)):
+        sm = _match_sign_shift(sign_cand)
+        if sm is None or sm[1] is not mag_cand:
+            continue
+        v_node = sm[0]
+        v_val = v_node.meta.get("val")
+        if not isinstance(v_val, torch.Tensor) or v_val.dtype is not torch.float32:
+            continue
+        th = _collect_thresholds(mag_cand)
+        if th is None or th[0] is not v_node:
+            continue
+        if len(th[1]) == 7 and frozenset(th[1]) == _E2M1_RNE_THRESHOLDS:
+            return v_node
+    return None
+
+
+def _match_paired_e2m1_pack(val_node: Node) -> tuple[Node, Node] | None:
+    """Match ``(ce | (co << 4)).to(uint8)`` (or ``+``) where ``ce`` and ``co``
+    are exact IEEE-RNE FP4 E2M1 code builders over ``(ve, vo)``."""
+    cur = _unwrap_views(val_node)
+    if (
+        cur.op != "call_function"
+        or cur.target is not torch.ops.prims.convert_element_type.default
+        or len(cur.args) < 2
+        or cur.args[1] is not torch.uint8
+        or not isinstance(cur.args[0], Node)
+    ):
+        return None
+    comb = _unwrap_views(cur.args[0])
+    if (
+        comb.op != "call_function"
+        or comb.target
+        not in (torch.ops.aten.bitwise_or.Tensor, torch.ops.aten.add.Tensor)
+        or comb.kwargs
+        or len(comb.args) < 2
+        or not isinstance(comb.args[0], Node)
+        or not isinstance(comb.args[1], Node)
+    ):
+        return None
+    x0, x1 = _unwrap_views(comb.args[0]), _unwrap_views(comb.args[1])
+    for lo_n, hi_n in ((x0, x1), (x1, x0)):
+        if (
+            hi_n.op == "call_function"
+            and hi_n.target is torch.ops.aten.__lshift__.Scalar
+            and len(hi_n.args) >= 2
+            and isinstance(hi_n.args[0], Node)
+            and hi_n.args[1] == 4
+        ):
+            ve = _match_e2m1_code_input(lo_n)
+            vo = _match_e2m1_code_input(hi_n.args[0])
+            if ve is not None and vo is not None:
+                return (ve, vo)
+    return None
+
+
 def _match_nibble_pack_store_value(val_node: Node) -> tuple[Node, Node] | None:
     """Match 4-bit nibble packing ``sum(c.reshape(..., 2) << (arange(0, 2) * 4), -1).to(uint8)``
     -> returns ``(code_node, pack_sum_node)``."""
@@ -1019,9 +1237,67 @@ def analyze_tcgen05_staged_epilogue(
             else:
                 return None
 
+    # Detect fixed-N RHS metadata (optional head axis and paired even/odd
+    # sibling ``addmm`` with verified zero accumulator init).
+    head_block_id: int | None = None
+    head_count = 1
+    paired_even_odd = False
+    partner_anchor: Node | None = None
+    partner_acc_root: Node | None = None
+    if (
+        CompileEnvironment.has_current()
+        and len(anchor.args) >= 3
+        and isinstance(anchor.args[1], Node)
+        and isinstance(anchor.args[2], Node)
+    ):
+        fn_res = analyze_fixed_n_rhs(
+            anchor.args[2],
+            CompileEnvironment.current(),
+            anchor_addmm=anchor,
+            lhs_node=anchor.args[1],
+        )
+        if fn_res is not None:
+            fn_info = fn_res[4]
+            head_block_id = fn_info.head_block_id
+            head_count = fn_info.heads
+            if fn_info.is_interleaved_pair:
+                if fn_info.interleaved_partner_addmm is None:
+                    return None
+                p_out = find_interleaved_partner_root_output(
+                    graphs, fn_info.interleaved_partner_addmm
+                )
+                if (
+                    p_out is None
+                    or p_out[0].graph is not root_graph
+                    or not is_zero_init_full(p_out[1])
+                ):
+                    return None
+                paired_even_odd = True
+                partner_anchor = fn_info.interleaved_partner_addmm
+                partner_acc_root = p_out[0]
+
+    acc_roots_set: set[Node] = {acc_root}
+    if partner_acc_root is not None:
+        acc_roots_set.add(partner_acc_root)
+
+    # Detect fixed narrow logical subgroup width ``G in {16, 32}`` on ``n_block_id``
+    # (or ``G_logical in {8, 16}`` -> physical ``2 * G_logical`` when paired
+    # even/odd, e.g. NVFP4 ``block_size=[None, 8]``).
+    fixed_n_subgroup: int | None = None
+    if n_block_id is not None and CompileEnvironment.has_current():
+        n_src = CompileEnvironment.current().block_sizes[n_block_id].block_size_source
+        if (
+            isinstance(n_src, FixedBlockSizeSource)
+            and isinstance(n_src.value, int)
+            and not isinstance(n_src.value, bool)
+        ):
+            p_scale = 2 if paired_even_odd else 1
+            if n_src.value * p_scale in (16, 32):
+                fixed_n_subgroup = int(n_src.value) * p_scale
+
     reachable: list[Node] = []
     seen: set[Node] = set()
-    stack = [acc_root]
+    stack = list(acc_roots_set)
     stores_raw: list[Node] = []
     reductions_raw: list[Node] = []
     subgroup_view_width: dict[Node, int] = {}
@@ -1206,18 +1482,32 @@ def analyze_tcgen05_staged_epilogue(
             )
             reduction_nodes.add(rnode)
             continue
-        # Full-row reduction on 2-D ``[BM, BN]`` along dim 1 / -1.
+        # Full-row (or narrow fixed-subgroup) reduction on 2-D ``[BM, BN]`` along dim 1 / -1.
         if inp_val.ndim == 2 and dim in (-1, 1):
-            reductions.append(
-                EpilogueReduction(
-                    node=rnode,
-                    op=op_name,
-                    identity=ident,
-                    scope="row",
-                    input_node=inp,
-                    is_mean=(rnode.target is torch.ops.aten.mean.dim),
+            if fixed_n_subgroup is not None:
+                subgroup_widths_seen.add(fixed_n_subgroup)
+                reductions.append(
+                    EpilogueReduction(
+                        node=rnode,
+                        op=op_name,
+                        identity=ident,
+                        scope="subgroup",
+                        input_node=inp,
+                        group_width=fixed_n_subgroup,
+                        is_mean=(rnode.target is torch.ops.aten.mean.dim),
+                    )
                 )
-            )
+            else:
+                reductions.append(
+                    EpilogueReduction(
+                        node=rnode,
+                        op=op_name,
+                        identity=ident,
+                        scope="row",
+                        input_node=inp,
+                        is_mean=(rnode.target is torch.ops.aten.mean.dim),
+                    )
+                )
             reduction_nodes.add(rnode)
             continue
         return None
@@ -1317,6 +1607,7 @@ def analyze_tcgen05_staged_epilogue(
     stage2_roots: list[Node] = []
     topk_idx_by_node = {r.node: i for i, r in enumerate(reductions) if r.op == "topk"}
 
+    head_dim_in_output: int | None = None
     for st in (n for n in root_graph.nodes if n in set(stores_raw)):
         if (
             len(st.args) < 3
@@ -1387,8 +1678,20 @@ def analyze_tcgen05_staged_epilogue(
             )
             continue
 
-        # Classify 2-D tile / SF / partial stores with strict subscript checks.
+        # Classify 2-D tile / paired-tile / SF / partial stores with strict
+        # subscript layout validation.
         st_indices = st.args[1] if isinstance(st.args[1], (list, tuple)) else ()
+
+        def _is_head_begin(item: object) -> bool:
+            return (
+                head_block_id is not None
+                and isinstance(item, Node)
+                and item.op == "call_function"
+                and item.target is tile_ops.tile_begin
+                and len(item.args) == 1
+                and _sym_block_id(item.args[0]) == head_block_id
+            )
+
         if val_fake.ndim == 2 and dst_val.dtype in _DIRECT_TILE_STORE_DTYPES:
             nibble_match = _match_nibble_pack_store_value(val_node)
             if nibble_match is not None:
@@ -1410,6 +1713,49 @@ def analyze_tcgen05_staged_epilogue(
                     )
                 )
                 (stage2_roots if uses_red else stage1_roots).append(nibble_code)
+            elif (
+                paired_even_odd
+                and dst_val.ndim in (3, 4)
+                and len(st_indices) == dst_val.ndim
+                and int(dst_val.shape[-1]) == 2
+                and type(st_indices[-1]) is int
+                and st_indices[-1] in (0, 1)
+                and isinstance(st_indices[-2], slice)
+                and st_indices[-2] == slice(None)
+            ):
+                paired_slot = int(st_indices[-1])
+                if head_block_id is not None:
+                    if dst_val.ndim != 4:
+                        return None
+                    if (
+                        _is_head_begin(st_indices[0])
+                        and _sym_block_id(st_indices[1]) == m_block_id
+                    ):
+                        if int(dst_val.shape[1]) != m_size or m_size % 128 != 0:
+                            return None
+                        st_hdim = 0
+                    elif _sym_block_id(st_indices[0]) == m_block_id and _is_head_begin(
+                        st_indices[1]
+                    ):
+                        st_hdim = 1
+                    else:
+                        return None
+                    if head_dim_in_output is not None and head_dim_in_output != st_hdim:
+                        return None
+                    head_dim_in_output = st_hdim
+                elif dst_val.ndim != 3 or _sym_block_id(st_indices[0]) != m_block_id:
+                    return None
+                stores.append(
+                    EpilogueStore(
+                        store_node=st,
+                        kind="paired_tile_tma",
+                        value_node=val_node,
+                        tensor=dst_val,
+                        stage_index=2 if uses_red else 1,
+                        paired_slot=paired_slot,
+                    )
+                )
+                (stage2_roots if uses_red else stage1_roots).append(val_node)
             elif (
                 subgroup_width is not None
                 and uses_red
@@ -1438,7 +1784,37 @@ def analyze_tcgen05_staged_epilogue(
                     not isinstance(acc_val, torch.Tensor)
                     or acc_val.ndim != 2
                     or val_fake.shape[1] != acc_val.shape[1]
-                    or dst_val.ndim != 2
+                ):
+                    return None
+                if head_block_id is not None:
+                    if (
+                        dst_val.ndim != 3
+                        or len(st_indices) != 3
+                        or int(dst_val.shape[2]) != n_size
+                        or not (
+                            isinstance(st_indices[2], slice)
+                            and st_indices[2] == slice(None)
+                        )
+                    ):
+                        return None
+                    if (
+                        _is_head_begin(st_indices[0])
+                        and _sym_block_id(st_indices[1]) == m_block_id
+                    ):
+                        if int(dst_val.shape[1]) != m_size or m_size % 128 != 0:
+                            return None
+                        st_hdim = 0
+                    elif _sym_block_id(st_indices[0]) == m_block_id and _is_head_begin(
+                        st_indices[1]
+                    ):
+                        st_hdim = 1
+                    else:
+                        return None
+                    if head_dim_in_output is not None and head_dim_in_output != st_hdim:
+                        return None
+                    head_dim_in_output = st_hdim
+                elif (
+                    dst_val.ndim != 2
                     or int(dst_val.shape[1]) != n_size
                     or len(st_indices) != 2
                     or _sym_block_id(st_indices[0]) != m_block_id
@@ -1472,28 +1848,96 @@ def analyze_tcgen05_staged_epilogue(
                 or not _is_tile_id_node(st_indices[1], n_block_id)
             ):
                 return None
-            stores.append(
-                EpilogueStore(
-                    store_node=st,
-                    kind="partial_row",
-                    value_node=val_node,
-                    tensor=dst_val,
-                    stage_index=1,
+            sf_expected_cols = (
+                n_size // (fixed_n_subgroup // 2)
+                if (fixed_n_subgroup is not None and paired_even_odd)
+                else (
+                    n_size // fixed_n_subgroup if fixed_n_subgroup is not None else -1
                 )
             )
-            if uses_red and val_node not in reduction_nodes:
+            if (
+                fixed_n_subgroup is not None
+                and uses_red
+                and int(dst_val.shape[-1]) == sf_expected_cols
+            ):
+                stores.append(
+                    EpilogueStore(
+                        store_node=st,
+                        kind="sf_plain",
+                        value_node=val_node,
+                        tensor=dst_val,
+                        stage_index=1,
+                        sf_group_width=fixed_n_subgroup,
+                    )
+                )
                 stage1b_roots.append(val_node)
+            else:
+                stores.append(
+                    EpilogueStore(
+                        store_node=st,
+                        kind="partial_row",
+                        value_node=val_node,
+                        tensor=dst_val,
+                        stage_index=1,
+                    )
+                )
+                if uses_red and val_node not in reduction_nodes:
+                    stage1b_roots.append(val_node)
         else:
             return None
 
-    # Refuse multiple tile_tma / nibble-pack or multiple sf_plain destinations
-    # (the emitter writes at most one of each).
-    tile_stores = [s for s in stores if s.kind in ("tile_tma", "tile_tma_nibble_pack")]
-    if len(tile_stores) > 1:
+    # Validate tile store cardinality: paired_even_odd requires an exact Pass-2
+    # paired (slot 0 + slot 1) store into one tensor; otherwise allow <= 1
+    # plain/nibble-pack tile_tma store and <= 1 sf_plain store.
+    plain_tile_stores = [
+        s for s in stores if s.kind in ("tile_tma", "tile_tma_nibble_pack")
+    ]
+    paired_stores = [s for s in stores if s.kind == "paired_tile_tma"]
+    if paired_even_odd:
+        if subgroup_width is not None:
+            # Paired subgroup quantization (e.g. NVFP4 ``q[tile_m, tile_n2]``):
+            # one half-width uint8 ``tile_tma`` packed store (not nibble-pack,
+            # which would require quarter-width geometry) and no paired stores.
+            if (
+                paired_stores
+                or len(plain_tile_stores) > 1
+                or any(s.kind == "tile_tma_nibble_pack" for s in plain_tile_stores)
+            ):
+                return None
+        elif (
+            plain_tile_stores
+            or len(paired_stores) != 2
+            or {s.paired_slot for s in paired_stores} != {0, 1}
+            or any(s.stage_index != 2 for s in paired_stores)
+            or paired_stores[0].store_node.args[0]
+            is not paired_stores[1].store_node.args[0]
+        ):
+            return None
+    elif paired_stores or len(plain_tile_stores) > 1:
         return None
     sf_stores = [s for s in stores if s.kind == "sf_plain"]
     if len(sf_stores) > 1:
         return None
+
+    # Check whether a paired even/odd subgroup uint8 tile_tma store is an exact
+    # IEEE-RNE FP4 E2M1 nibble pack ``(e2m1(ve) | (e2m1(vo) << 4)).to(uint8)``:
+    # if so, lower only ``(ve, vo)`` in stage2_dag and emit Blackwell native
+    # ``cutlass.Float4E2M1FN`` (``cvt.rn.satfinite.e2m1x2.f32``) + TMA store.
+    e2m1_pair_inputs: tuple[Node, Node] | None = None
+    if (
+        paired_even_odd
+        and subgroup_width is not None
+        and len(plain_tile_stores) == 1
+        and plain_tile_stores[0].kind == "tile_tma"
+        and plain_tile_stores[0].stage_index == 2
+        and plain_tile_stores[0].tensor.dtype is torch.uint8
+    ):
+        e2m1_match = _match_paired_e2m1_pack(plain_tile_stores[0].value_node)
+        if e2m1_match is not None:
+            e2m1_pair_inputs = e2m1_match
+            old_val = plain_tile_stores[0].value_node
+            stage2_roots = [n for n in stage2_roots if n is not old_val]
+            stage2_roots.extend(e2m1_pair_inputs)
 
     # Add fused online-LSE Pass-2 reduction inputs (``sum(exp(x - mx))``) to stage2_roots.
     for r in reductions:
@@ -1505,13 +1949,14 @@ def analyze_tcgen05_staged_epilogue(
     #    ``tile_col_index``) are never hoisted into per-row Stage 1b!
     aux_by_node: dict[Node, EpilogueAuxInput] = {}
     base_leaves: dict[Node, PointwiseInputSpec] = {
-        acc_root: PointwiseInputSpec(
-            name=acc_root.name,
+        root_n: PointwiseInputSpec(
+            name=root_n.name,
             fx_dtype=torch.float32,
             actual_dtype=torch.float32,
             is_tensor=True,
             operand_index=0,
         )
+        for root_n in acc_roots_set
     }
 
     def _discover_leaves(roots: Sequence[Node], stop_nodes: set[Node]) -> None:
@@ -1557,7 +2002,7 @@ def analyze_tcgen05_staged_epilogue(
     def _is_stage1b_scalar(n: Node) -> bool:
         if n in reduction_nodes:
             return True
-        if n.op != "call_function" or n is acc_root or n in col_dependent_leaves:
+        if n.op != "call_function" or n in acc_roots_set or n in col_dependent_leaves:
             return False
         if not _node_uses_any(n, reduction_nodes):
             return False
@@ -1567,7 +2012,7 @@ def analyze_tcgen05_staged_epilogue(
             c = stk.pop()
             if c in reduction_nodes:
                 continue
-            if c is acc_root or c in col_dependent_leaves:
+            if c in acc_roots_set or c in col_dependent_leaves:
                 return False
             if c in seen_s:
                 continue
@@ -1820,6 +2265,32 @@ def analyze_tcgen05_staged_epilogue(
         if stage2_roots
         else None
     )
+    if (
+        e2m1_pair_inputs is not None
+        and stage2_dag is not None
+        and not stage2_safe_for_vector_s1b(
+            stage2_dag,
+            {n for n, sp in stage2_leaves.items() if not sp.is_tensor},
+        )
+    ):
+        # Stage 2 consumes a Stage-1b scalar through a scalar-only op (e.g.
+        # torch.where); decline the hoisted Float4E2M1FN shortcut at admission
+        # and fall back cleanly to the generic per-group uint8 packing DAG.
+        e2m1_pair_inputs = None
+        fallback_roots = [s.value_node for s in stores if s.stage_index == 2]
+        for r in reductions:
+            if r.op != "topk" and _node_uses_any(r.input_node, reduction_nodes):
+                fallback_roots.append(r.input_node)
+        stage2_roots = fallback_roots
+        stage2_dag = (
+            lower_fx_dag_to_tensorssa(
+                stage2_roots,
+                stage2_leaves,
+                narrow_int64_nodes=frozenset(stage2_narrow_nodes),
+            )
+            if stage2_roots
+            else None
+        )
     if stage2_roots and stage2_dag is None:
         return None
 
@@ -1836,7 +2307,7 @@ def analyze_tcgen05_staged_epilogue(
 
     store_node_set = {s.store_node for s in stores}
     owned_nodes = frozenset(
-        n for n in reachable if n is not acc_root and n not in store_node_set
+        n for n in reachable if n not in acc_roots_set and n not in store_node_set
     )
     final_store = stores[-1].store_node
     return Tcgen05StagedEpilogue(
@@ -1846,6 +2317,9 @@ def analyze_tcgen05_staged_epilogue(
         n_block_id=n_block_id,
         m_size=m_size,
         n_size=n_size,
+        head_block_id=head_block_id,
+        head_count=head_count,
+        head_dim_in_output=head_dim_in_output,
         aux_inputs=tuple(aux_by_node.values()),
         stage1_dag=stage1_dag,
         reductions=tuple(reductions),
@@ -1856,4 +2330,8 @@ def analyze_tcgen05_staged_epilogue(
         final_store=final_store,
         online_lse_pairs=online_lse_pairs,
         subgroup_width=subgroup_width,
+        paired_even_odd=paired_even_odd,
+        partner_anchor=partner_anchor,
+        partner_acc_root=partner_acc_root,
+        e2m1_pair_inputs=e2m1_pair_inputs,
     )

@@ -118,6 +118,19 @@ def _specialized_mma_root_mn_block_ids(
         return None
     operands = candidate.operands
     root_block_ids = tuple(device_ir.grid_block_ids[0])
+    fixed_n = operands.rhs.rhs_fixed_n
+    if fixed_n is not None:
+        if fixed_n.tiled_n_block_id is not None:
+            if tuple(root_block_ids) != (operands.m_block_id, fixed_n.tiled_n_block_id):
+                return None
+            return operands.m_block_id, fixed_n.tiled_n_block_id
+        if fixed_n.head_block_id is not None:
+            if set(root_block_ids) != {operands.m_block_id, fixed_n.head_block_id}:
+                return None
+            return operands.m_block_id, fixed_n.head_block_id
+        if root_block_ids != (operands.m_block_id,):
+            return None
+        return operands.m_block_id, -1
     if root_block_ids != operands.grid_block_ids:
         from ..mma_support import cute_fp32_dot_uses_tf32
         from ..simt_gemm import simt_mma_requested
@@ -148,6 +161,7 @@ class _SpecializedMmaPlan(NamedTuple):
     impl: str
     m_block_id: int
     n_block_id: int
+    fixed_n_width: int | None = None
 
 
 def _grouped_rank3_specialized_mma_plan(
@@ -287,7 +301,14 @@ def _analyzed_specialized_mma_plan(
     if root_mn_block_ids is None:
         return None
     bm = env.block_sizes[root_mn_block_ids[0]].from_config(config)
-    bn = env.block_sizes[root_mn_block_ids[1]].from_config(config)
+    fixed_n = candidate.operands.rhs.rhs_fixed_n
+    if fixed_n is not None and fixed_n.tiled_n_block_id is not None:
+        n_raw = env.block_sizes[fixed_n.tiled_n_block_id].from_config(config)
+        bn: object = 2 * n_raw if isinstance(n_raw, int) else n_raw
+    elif fixed_n is not None:
+        bn = fixed_n.width
+    else:
+        bn = env.block_sizes[root_mn_block_ids[1]].from_config(config)
     if not isinstance(bm, int) or not isinstance(bn, int):
         return None
     if (
@@ -344,17 +365,25 @@ def _analyzed_specialized_mma_plan(
         # dot to the universal lowering, which declines a batched GEMM, so the
         # scalar fallback runs on the generic root thread layout.
         return None
-    if mma_impl == "tcgen05" and not ensure_tcgen05_fragment_epilogue_plan(
-        fn,
-        node,
-        candidate,
-        bm=bm,
-        bn=bn,
-        bk=bk,
-        config=config,
+    if (
+        candidate.staged_epilogue is None
+        and mma_impl == "tcgen05"
+        and not ensure_tcgen05_fragment_epilogue_plan(
+            fn,
+            node,
+            candidate,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            config=config,
+        )
     ):
         return None
-    return _SpecializedMmaPlan(mma_impl, *root_mn_block_ids)
+    return _SpecializedMmaPlan(
+        mma_impl,
+        *root_mn_block_ids,
+        fixed_n_width=bn if fixed_n is not None else None,
+    )
 
 
 def _kernel_specialized_mma_plan(

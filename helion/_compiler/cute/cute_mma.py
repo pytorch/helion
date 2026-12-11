@@ -194,6 +194,8 @@ from .tcgen05.dual_b import DualBMatch
 from .tcgen05.dual_b import match_dual_b_pair
 from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
 from .tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+from .tcgen05.fixed_n import Tcgen05FixedNInfo
+from .tcgen05.fixed_n import analyze_fixed_n_rhs
 from .tcgen05.knobs import Tcgen05Knobs
 from .tcgen05.knobs import cluster_m_knob
 from .tcgen05.knobs import cluster_n_knob
@@ -537,6 +539,8 @@ class _MmaOperandInfo:
     # [H, 2, J, K]/[H, J, 2, K]): slot literal (0 or 1) and axis index, or None.
     slot_index: int | None = None
     slot_axis: int | None = None
+    # Un-tiled fixed-N RHS metadata (``tcgen05.fixed_n``), or None.
+    rhs_fixed_n: Tcgen05FixedNInfo | None = None
 
     @property
     def mma_dtype(self) -> torch.dtype:
@@ -1325,6 +1329,19 @@ def _operand_infos_exclusive_for_mma(
                 and set(shared_info.terminal.users) <= set(members)
             )
             return shared_path and _operand_load_path_exclusive(own_info, fx_node)
+        if (
+            rhs_info.rhs_fixed_n is not None
+            and rhs_info.rhs_fixed_n.interleaved_partner_addmm is not None
+        ):
+            partner = rhs_info.rhs_fixed_n.interleaved_partner_addmm
+            allowed = {fx_node, partner}
+            lhs_ok = (
+                set(lhs_info.load.users) <= allowed
+                if lhs_info.terminal is lhs_info.load
+                else _sole_user_is(lhs_info.load, lhs_info.terminal)
+                and set(lhs_info.terminal.users) <= allowed
+            )
+            return lhs_ok and _operand_load_path_exclusive(rhs_info, fx_node)
         return _operand_load_path_exclusive(
             lhs_info, fx_node
         ) and _operand_load_path_exclusive(rhs_info, fx_node)
@@ -5870,6 +5887,8 @@ def _analyze_mma_operands(
     *,
     allow_integer_casts: bool = False,
     allow_slot_slice_rhs: bool = False,
+    allow_tiled_fixed_n: bool = True,
+    anchor_addmm: Node | None = None,
 ) -> _MmaOperandAnalysis | None:
     lhs = _analyze_mma_operand(lhs_node, env, allow_integer_casts=allow_integer_casts)
     rhs = _analyze_mma_operand(
@@ -5878,7 +5897,38 @@ def _analyze_mma_operands(
         allow_integer_casts=allow_integer_casts,
         allow_slot_slice_rhs=allow_slot_slice_rhs,
     )
-    if lhs is None or rhs is None:
+    if lhs is None:
+        return None
+    if rhs is None or (
+        allow_tiled_fixed_n and rhs.slot_index == 0 and rhs.slot_axis == 1
+    ):
+        fn_res = analyze_fixed_n_rhs(
+            rhs_node, env, anchor_addmm=anchor_addmm, lhs_node=lhs_node
+        )
+        if fn_res is not None and (
+            rhs is None or fn_res[4].tiled_n_block_id is not None
+        ):
+            fn_load, fn_source, _fn_perm, fn_k_bid, fn_info = fn_res
+            k_size = int(fn_source.size(fn_info.rhs_k_stride_dim))
+            logical_fake = fn_source.reshape(fn_info.total_n, k_size).T
+            rhs = _MmaOperandInfo(
+                load=fn_load,
+                terminal=rhs_node,
+                source_fake=fn_source,
+                logical_fake=logical_fake,
+                block_ids=(
+                    fn_k_bid,
+                    fn_info.tiled_n_block_id
+                    if fn_info.tiled_n_block_id is not None
+                    else (
+                        fn_info.head_block_id
+                        if fn_info.head_block_id is not None
+                        else -1
+                    ),
+                ),
+                rhs_fixed_n=fn_info,
+            )
+    if rhs is None:
         return None
     if lhs.mma_dtype != rhs.mma_dtype:
         return None
@@ -7195,6 +7245,7 @@ def analyze_cute_mma_node(
         CompileEnvironment.current(),
         allow_integer_casts=allow_integer_casts,
         allow_slot_slice_rhs=_is_members_loop_graph(node.graph),
+        anchor_addmm=node,
     )
     row_view_store = None
     if operands is None and device_ir is not None:
@@ -7215,7 +7266,52 @@ def analyze_cute_mma_node(
     member_chains: tuple[Node, ...] = ()
     member_major_admissible = False
     dual_b: DualBMatch | None = None
-    if not _mma_loop_is_exclusive(node):
+    fixed_n = operands.rhs.rhs_fixed_n
+    if fixed_n is not None:
+        check_graphs = (
+            list(device_ir.graphs) if device_ir is not None else list(graphs or ())
+        )
+        staged_fn = (
+            analyze_tcgen05_staged_epilogue(check_graphs, node)
+            if check_graphs
+            else None
+        )
+        if staged_fn is None or (
+            fixed_n.is_interleaved_pair and not staged_fn.paired_even_odd
+        ):
+            # If Case 2c tiled fixed-N replaced a slot-slice operand whose
+            # epilogue is not a paired subgroup staged epilogue (e.g. a
+            # members-loop or dual-B kernel with pinned N in {8, 16}), fall
+            # back to the slot-slice operand so dual-B/members still match.
+            if fixed_n.tiled_n_block_id is not None and _is_members_loop_graph(
+                node.graph
+            ):
+                fallback_ops = _analyze_mma_operands(
+                    target.lhs,
+                    target.rhs,
+                    CompileEnvironment.current(),
+                    allow_integer_casts=allow_integer_casts,
+                    allow_slot_slice_rhs=True,
+                    allow_tiled_fixed_n=False,
+                    anchor_addmm=node,
+                )
+                if fallback_ops is not None and fallback_ops.rhs.rhs_fixed_n is None:
+                    operands = fallback_ops
+                    fixed_n = None
+                else:
+                    return None
+            else:
+                return None
+    if fixed_n is not None and fixed_n.is_interleaved_pair:
+        loop_mmas = [
+            n
+            for n in node.graph.nodes
+            if _decode_cute_mma_target(n, device_ir=device_ir, graphs=graphs)
+            is not None
+        ]
+        if set(loop_mmas) != {node, fixed_n.interleaved_partner_addmm}:
+            return None
+    elif not _mma_loop_is_exclusive(node):
         chains = _mma_member_chains(node)
         member_graphs = (
             list(device_ir.graphs) if device_ir is not None else list(graphs or ())
@@ -10054,7 +10150,23 @@ def prepare_cute_collective_lane_loop_suppression(
             if candidate.requires_accumulator_seed:
                 continue
             analysis = candidate.operands
-            if tuple(grid_state.block_ids) != analysis.grid_block_ids:
+            fixed_n_rhs = analysis.rhs.rhs_fixed_n
+            if fixed_n_rhs is not None:
+                if fixed_n_rhs.tiled_n_block_id is not None:
+                    if tuple(grid_state.block_ids) != (
+                        analysis.m_block_id,
+                        fixed_n_rhs.tiled_n_block_id,
+                    ):
+                        continue
+                elif fixed_n_rhs.head_block_id is not None:
+                    if set(grid_state.block_ids) != {
+                        analysis.m_block_id,
+                        fixed_n_rhs.head_block_id,
+                    }:
+                        continue
+                elif tuple(grid_state.block_ids) != (analysis.m_block_id,):
+                    continue
+            elif tuple(grid_state.block_ids) != analysis.grid_block_ids:
                 continue
             leading_block_id = analysis.leading_passthrough_block_id
             if leading_block_id is not None and (
@@ -10066,7 +10178,11 @@ def prepare_cute_collective_lane_loop_suppression(
             lhs_load = lhs_operand.load
             rhs_load = rhs_operand.load
             lhs_fake = lhs_operand.source_fake
-            rhs_fake = rhs_operand.source_fake
+            rhs_fake = (
+                rhs_operand.logical_fake
+                if fixed_n_rhs is not None
+                else rhs_operand.source_fake
+            )
             k_loop_info = _get_mma_k_loop_info(
                 cg,
                 env,
@@ -10079,7 +10195,21 @@ def prepare_cute_collective_lane_loop_suppression(
             if k_loop_info is None or k_loop_info[1] != analysis.k_block_id:
                 continue
             bm = cg.device_function.resolved_block_size(analysis.m_block_id)
-            bn = cg.device_function.resolved_block_size(analysis.n_block_id)
+            if fixed_n_rhs is not None and fixed_n_rhs.tiled_n_block_id is not None:
+                n_bs_raw = cg.device_function.resolved_block_size(
+                    fixed_n_rhs.tiled_n_block_id
+                )
+                bn: object = 2 * n_bs_raw if isinstance(n_bs_raw, int) else n_bs_raw
+            elif fixed_n_rhs is not None and fixed_n_rhs.head_block_id is not None:
+                h_bs_raw = cg.device_function.resolved_block_size(
+                    fixed_n_rhs.head_block_id
+                )
+                h_factor = h_bs_raw if isinstance(h_bs_raw, int) and h_bs_raw > 1 else 1
+                bn = fixed_n_rhs.width * h_factor
+            elif fixed_n_rhs is not None:
+                bn = fixed_n_rhs.width
+            else:
+                bn = cg.device_function.resolved_block_size(analysis.n_block_id)
             bk = k_loop_info[3]
             if not isinstance(bm, int) or not isinstance(bn, int):
                 continue
@@ -10170,6 +10300,13 @@ def prepare_cute_collective_lane_loop_suppression(
                     "matched dual-B secondary operand must remain analyzable"
                 )
                 handled_nodes.extend([rhs2_op.load, rhs2_op.terminal])
+            if (
+                fixed_n_rhs is not None
+                and fixed_n_rhs.interleaved_partner_load is not None
+            ):
+                handled_nodes.append(fixed_n_rhs.interleaved_partner_load)
+                if fixed_n_rhs.interleaved_partner_permute is not None:
+                    handled_nodes.append(fixed_n_rhs.interleaved_partner_permute)
             _register_collective_handled_loads(cute_state, *handled_nodes)
             if grid_state.has_lane_loops():
                 cute_state.request_root_lane_loop_suppression()
@@ -16954,6 +17091,10 @@ def plan_tcgen05_pipeline(
         tcgen05_use_tma_b = False
         tcgen05_use_tma = False
         tcgen05_use_tma_pipeline = False
+    if rhs_operand.rhs_fixed_n is not None and not (
+        tcgen05_use_tma_a and tcgen05_use_tma_b
+    ):
+        return Declined("fixed-N RHS requires TMA-aligned A and B operands")
     k_total_size = int(lhs_k_size)
 
     k_loop_info = _get_mma_k_loop_info(
@@ -16986,7 +17127,28 @@ def plan_tcgen05_pipeline(
     bn: int | None = None
     grid_state = cg.current_grid_state
     if analysis is not None:
-        if grid_state is not None and (
+        fixed_n_rhs = analysis.rhs.rhs_fixed_n
+        if fixed_n_rhs is not None and grid_state is not None:
+            m_block_id = analysis.m_block_id
+            m_offset_var = grid_state.strategy.offset_var(m_block_id)
+            m_bs = df.resolved_block_size(m_block_id)
+            bm = int(m_bs) if isinstance(m_bs, int) else None
+            if fixed_n_rhs.tiled_n_block_id is not None:
+                n_block_id = fixed_n_rhs.tiled_n_block_id
+                n_offset_var = grid_state.strategy.offset_var(n_block_id)
+                n_bs = df.resolved_block_size(n_block_id)
+                bn = 2 * int(n_bs) if isinstance(n_bs, int) else None
+            elif fixed_n_rhs.head_block_id is not None:
+                n_block_id = fixed_n_rhs.head_block_id
+                n_bs = df.resolved_block_size(n_block_id)
+                h_factor = int(n_bs) if isinstance(n_bs, int) and n_bs > 1 else 1
+                bn = fixed_n_rhs.width * h_factor
+                n_offset_var = grid_state.strategy.offset_var(n_block_id)
+            else:
+                bn = fixed_n_rhs.width
+                n_block_id = -1
+                n_offset_var = "cutlass.Int32(0)"
+        elif grid_state is not None and (
             tuple(grid_state.block_ids) == analysis.grid_block_ids
             or (
                 simt_mma_requested(df.config)
@@ -17249,7 +17411,7 @@ def plan_tcgen05_pipeline(
     # path.
 
     m_index_var = cg.index_var(m_block_id)
-    n_index_var = cg.index_var(n_block_id)
+    n_index_var = cg.index_var(n_block_id) if n_block_id >= 0 else "cutlass.Int32(0)"
     leading_index_var: str | None = None
     lp_block_id = (
         analysis.leading_passthrough_block_id if analysis is not None else None
@@ -17266,7 +17428,9 @@ def plan_tcgen05_pipeline(
     # accesses when partition shapes depend on dynamic values.
     assert grid_state is not None
     m_local = _local_mma_coord_expr(cg, m_block_id)
-    n_local = _local_mma_coord_expr(cg, n_block_id)
+    n_local = (
+        _local_mma_coord_expr(cg, n_block_id) if n_block_id >= 0 else "cutlass.Int32(0)"
+    )
     # ``m_physical`` / ``n_physical`` strip the lane-var offset so SMEM-load
     # guards select the same hardware thread across every iteration of an
     # outer ``for lane_<n> in range(elements_per_thread):`` loop. The
@@ -17275,7 +17439,11 @@ def plan_tcgen05_pipeline(
     # leaving ``sA`` stale from the previous lane iteration and producing
     # wrong-output for the entire post-lane-0 accumulator.
     m_physical = _physical_mma_coord_expr(cg, m_block_id)
-    n_physical = _physical_mma_coord_expr(cg, n_block_id)
+    n_physical = (
+        _physical_mma_coord_expr(cg, n_block_id)
+        if n_block_id >= 0
+        else "cutlass.Int32(0)"
+    )
     m_global = f"cutlass.Int32({m_index_var})"
     n_global = f"cutlass.Int32({n_index_var})"
     leading_global = (
@@ -21928,6 +22096,16 @@ def _ab_tma_wrapper_plan(
             ab_tma_plan["rhs_slot_rank"] = plan.tcgen05_dual_b_match.rhs_slot_rank
         else:
             ab_tma_plan["rhs2_name"] = plan.tcgen05_dual_b_rhs2_name
+    if plan.rhs_operand.rhs_fixed_n is not None and not plan.tcgen05_nm_orientation:
+        fn = plan.rhs_operand.rhs_fixed_n
+        k_size = int(fn.rhs_source_fake.size(fn.rhs_k_stride_dim))
+        ab_tma_plan["rhs_flat_view"] = {
+            "rank": fn.rhs_source_fake.ndim,
+            "shape": [fn.total_n, k_size],
+            "min_sizes": [int(s) for s in fn.rhs_source_fake.shape],
+            "stride_dims": [fn.rhs_n_stride_dim, fn.rhs_k_stride_dim],
+            "contig_checks": [list(c) for c in fn.rhs_contig_checks],
+        }
     if plan.tcgen05_cp_async_a:
         ab_tma_plan["a_cp_async"] = True
     if tma_clipped_edges:
@@ -22767,13 +22945,12 @@ def _emit_mma_pipeline(
         raise exc.BackendUnsupported(
             "cute", "warp MMA requires enough physical threads for every MMA warp"
         )
-    if plan.tcgen05_grouped_static_persistent and (
-        plan.tcgen05_is_two_cta or plan.tcgen05_nm_orientation
-    ):
-        # Grouped N,M worklists and CtaGroup.TWO use one physical warp per
-        # role row. The grouped root tile can otherwise choose a 16-thread
-        # SIMT M axis, leaving the exec/load/scheduler role ids unlaunched
-        # while the generated predicates still depend on them.
+    if (
+        plan.tcgen05_grouped_static_persistent
+        and (plan.tcgen05_is_two_cta or plan.tcgen05_nm_orientation)
+    ) or (plan.mma_impl == "tcgen05" and plan.rhs_operand.rhs_fixed_n is not None):
+        # Grouped N,M worklists, CtaGroup.TWO, and un-tiled fixed-N kernels use
+        # one physical warp per role row (4 epilogue warps + MMA + TMA).
         mma_physical_m_threads = max(mma_physical_m_threads, 32)
         tcgen05_cta_thread_count = max(tcgen05_cta_thread_count, 4 * 32)
     if plan.mma_impl == "tcgen05" and mma_physical_m_threads > 32:
@@ -27874,11 +28051,26 @@ def _emit_mma_pipeline(
                     df, plan.m_offset_var, plan.tcgen05_mma_bm
                 )
                 a_tile_coord = f"({a_tile_index_expr}, None)"
-                # (N-paired tiles index B by subtile width: the paired
-                # subtile's B box is the next one, below)
-                b_index = floordiv_nonneg_expr(
-                    df, plan.n_offset_var, plan.bn // plan.tcgen05_n_subtile_count
-                )
+                if plan.rhs_operand.rhs_fixed_n is not None:
+                    if plan.rhs_operand.rhs_fixed_n.tiled_n_block_id is not None:
+                        b_index = floordiv_nonneg_expr(
+                            df, plan.n_offset_var, plan.bn // 2
+                        )
+                    elif plan.rhs_operand.rhs_fixed_n.head_block_id is not None:
+                        h_factor = plan.bn // plan.rhs_operand.rhs_fixed_n.width
+                        b_index = (
+                            floordiv_nonneg_expr(df, plan.n_offset_var, h_factor)
+                            if h_factor > 1
+                            else plan.n_offset_var
+                        )
+                    else:
+                        b_index = "cutlass.Int32(0)"
+                else:
+                    # (N-paired tiles index B by subtile width: the paired
+                    # subtile's B box is the next one, below)
+                    b_index = floordiv_nonneg_expr(
+                        df, plan.n_offset_var, plan.bn // plan.tcgen05_n_subtile_count
+                    )
                 if plan.rhs_rank3_tma_group_expr is not None:
                     b_tile_coord = f"({b_index}, None, {plan.rhs_rank3_tma_group_expr})"
                 else:
