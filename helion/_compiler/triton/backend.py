@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from ...autotuner.llm.profile import LlmPromptProfile
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ...runtime.kernel import OutputCodeOptions
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..compile_environment import CompileEnvironment
     from ..device_function import Argument
@@ -708,6 +709,19 @@ class TritonBackend(Backend):
                 ).body
         return ast.unparse(ast.Module(body=statements, type_ignores=[]))
 
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        super().check_export(bound, options)
+        # ``hl.prefetch_code()``'s call compiles under a compiler hook that
+        # the import of its module installs, and the dependency-free module
+        # drops the import: nothing that can be inlined stands in for it.
+        # Every config emits the call of a site that binding recorded.
+        if not options.allow_helion_deps and bound.env.prefetch_code_sites:
+            raise NotImplementedError(
+                f"cannot export {bound.kernel.name!r} without helion deps: it "
+                "calls hl.prefetch_code(), which compiles under a compiler "
+                "hook of helion.runtime.triton.prefetch_code"
+            )
+
     @property
     def dependency_free_launcher_info(self) -> LauncherInfo:
         # get_num_sm / get_num_xcd / set_triton_allocator are launcher functions
@@ -1091,6 +1105,14 @@ class GluonBackend(TritonBackend):
     def compiler_pipelines_ranges(self) -> bool:
         # Gluon pipelines its loops in Helion (``pipeline_loops``).
         return False
+
+    @property
+    def dependency_free_launcher_info(self) -> LauncherInfo:
+        # Triton's dependency-free module drops the imports of Helion, and
+        # a Gluon source traces through one of them (``gluon_ops``, as its
+        # ``tl`` and its kernel decorator): the module would not load.
+        # Refused as by a backend without such an export.
+        return super(TritonBackend, self).dependency_free_launcher_info
 
     @property
     def places_pdl_markers(self) -> bool:

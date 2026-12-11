@@ -194,6 +194,38 @@ class TestExportRefusedBeforeCodeGenerationMetal(TestCase):
         generate_ast.assert_not_called()
 
 
+@helion.kernel(backend="triton", static_shapes=True)
+def _prefetch_code_add(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    hl.prefetch_code()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1
+    return out
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton"])
+@skipIfRefEager("generates code")
+class TestExportRefusedForCodePrefetch(TestCase):
+    def test_kernel_with_a_code_prefetch_has_no_helion_free_export(self) -> None:
+        """``hl.prefetch_code()``'s call compiles under a compiler hook that
+        the import of its module installs. The helion-free export drops the
+        import, and left a module that calls an unbound name: refused, for
+        every config, before any code is generated."""
+        with cpu_render_target():
+            bound = _prefetch_code_add.bind((torch.zeros(256),))
+            config = helion.Config(block_sizes=[64])
+            with (
+                patch("helion.runtime.kernel.generate_ast") as generate_ast,
+                self.assertRaisesRegex(
+                    NotImplementedError, r"calls hl.prefetch_code\(\), which compiles"
+                ),
+            ):
+                bound.to_code(config, options=_FREE)
+            generate_ast.assert_not_called()
+            self.assertIn("helion_prefetch_code.prefetch_code(", bound.to_code(config))
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfRefEager("to_code compiles real kernels; not meaningful in ref-eager")
 class TestToCode(TestCase):
