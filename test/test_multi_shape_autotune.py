@@ -493,6 +493,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
         kernel._annotations = [object, object]
+        kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(
@@ -559,6 +560,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
         kernel._annotations = [object]
+        kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(

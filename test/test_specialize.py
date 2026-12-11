@@ -1159,6 +1159,68 @@ class TestSpecialize(RefEagerTestBase, TestCase):
                     bias = torch.randn(bias_shape, device=DEVICE)
                     torch.testing.assert_close(add_bias(x, bias), x + bias)
 
+    def test_value_specialized_by_a_later_binding_is_keyed(self):
+        """The first binding of the signature specializes ``i`` and ``a``;
+        the binding of the other ``i`` specializes ``b``, which must then key
+        its signature too, or a call with another ``b`` adds the first one."""
+
+        @helion.kernel(autotune_effort="none")
+        def add_selected(x: torch.Tensor, i: int, a: int, b: int) -> torch.Tensor:
+            value = hl.specialize((a, b)[hl.specialize(i)])
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel()):
+                out[tile] = x[tile] + value
+            return out
+
+        x = torch.randn(64, device=DEVICE)
+        calls = ((0, 10, 20), (1, 10, 20), (1, 10, 30), (0, 40, 30), (1, 10, 20))
+        for i, a, b in calls:
+            with self.subTest(i=i, a=a, b=b):
+                torch.testing.assert_close(add_selected(x, i, a, b), x + (a, b)[i])
+
+    def test_call_leaves_out_its_only_tensor(self):
+        """The tensor of the call is a default that the call leaves out. The
+        device of the binding, and with it the SM count that a binding's
+        seeds can depend on, is read from the arguments with their defaults,
+        by the kernel and by a binding that is called directly."""
+        default = torch.randn(64, device=DEVICE)
+
+        @helion.kernel(autotune_effort="none")
+        def add_to_default(value: int, x: torch.Tensor = default) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel()):
+                out[tile] = x[tile] + value
+            return out
+
+        for value in (3, 3, 5):
+            with self.subTest(value=value):
+                torch.testing.assert_close(add_to_default(value), default + value)
+        bound = add_to_default.bind((7,))
+        torch.testing.assert_close(bound(7), default + 7)
+
+    def test_call_leaves_out_a_tensor_that_is_resized_in_place(self):
+        """The call leaves out a tensor, a default, that grows in place
+        between two calls. The second call must run code for the tensor as
+        it is: the code of the first, compiled for its eight elements,
+        leaves the rest of the result unwritten."""
+        default = torch.randn(8, device=DEVICE)
+
+        @helion.kernel(autotune_effort="none")
+        def add_one(anchor: torch.Tensor, x: torch.Tensor = default) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        anchor = torch.empty(4, device=DEVICE)
+        for size in (8, 8, 8, 4096, 4096, 8):
+            with self.subTest(size=size):
+                if default.size(0) != size:
+                    default.resize_(size).normal_()
+                result = add_one(anchor)
+                self.assertEqual(result.shape, default.shape)
+                torch.testing.assert_close(result, default + 1)
+
     def test_store_target_dims_record_no_broadcast_guard(self):
         """A store target never needs to broadcast: ``out.size(0)`` is its
         own symbol, which a tile over ``M = a.size(0)`` cannot prove covers,

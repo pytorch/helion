@@ -1397,9 +1397,10 @@ these labelled lines.
 
 - Area: the keys of a call, `helion/runtime/kernel.py`
   (`_nested_fast_dispatch_key`, `_specialization_key` with `_sequence_key`,
-  `_walk_input_tensors`), every backend: a tuple or list whose items share
-  holders of numbers, as a kernel argument or as the default of a function
-  argument.
+  `_walk_input_tensors` and, for the exact metadata,
+  `_walk_input_and_closure_tensors`), every backend: a tuple or list whose
+  items share holders of numbers, as a kernel argument or as the default of
+  a function argument.
 - What is wrong: a holder that several items share is keyed, and walked for
   tensors, once for every path to it, so the time of each call's key and
   the size of the key double with every level of sharing. No result is
@@ -1430,7 +1431,7 @@ these labelled lines.
   value nests, so the key itself is as large as the unfolding, and Python's
   own `hash` of such a tuple visits every path as well. Skipping a holder
   that was walked before, as the walks for fragments do, does not help: the
-  key would have to share what the value shares, in the three walks and in
+  key would have to share what the value shares, in these walks and in
   what compares, hashes and prints a key (`CacheKeyBase.stable_hash` hashes
   the repr). That is a redesign of the key.
 - Pinned by: none.
@@ -8441,58 +8442,24 @@ these labelled lines.
   `test_the_proofs_mode_question_asks_builtin_objects_alone` (the
   predicate's answers; it binds no kernel).
 
-## call-without-a-default-is-keyed-without-it
-
-- Area: the lookup of a call that leaves a default out
-  (`Kernel._bind` and its `_specialization_aliases`,
-  `helion/runtime/kernel.py`), every backend.
-- What is wrong: a call that leaves a default out is looked up by the key
-  of the arguments it passes, and the bind that was made for it is kept
-  under that key. The key holds nothing of the default, so what the key of
-  all the arguments holds of it is lost to every later call that leaves it
-  out:
-  - a tensor default, `def k(x, y=d)`: `k(d.clone())` and then
-    `k(d.view_as(d))` get one bind, traced for an `x` that lies apart from
-    `y`, where the key of both arguments holds that they overlap (the
-    Triton backend orders the accesses of inputs that overlap, and that
-    bind has no such order);
-  - a list default that grows in place between two calls: the second call
-    gets the bind that was traced over the shorter list;
-  - an accelerator device default without an index, `device=torch.device("cuda")`,
-    where no passed argument has a device: the key of the passed
-    arguments holds no device, and the key of all of them holds the
-    device's kind and the capability of the current device. The sequence
-    that goes wrong: a call that leaves the default out while the current
-    device is of one capability, then the same call after the current
-    device changed to one of another capability, which gets the first
-    device's bind by the shorter key. That sequence was not measured (it
-    needs two devices of different capabilities in one process).
-
-  What was measured, on a CPU: which bind each of the calls gets under the
-  Triton backend, for the first two; for the third only that the key of
-  the passed arguments holds no device entry where the key of all the
-  arguments holds one (with a CPU device, which cannot reach a stale
-  bind). No kernel was run to a wrong result for this entry.
-- Since: on `main` when the entry was added.
-- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
-  You Find). The fix applies every default that is not a constant before
-  any key of the call is read, in the call path's dispatch cache as in the
-  bind: it changes the keys and the bindings of working programs with
-  such defaults, on every backend.
-- Pinned by: `test/test_specialize_runtime_metadata.py`,
-  `test_a_call_that_leaves_a_default_out_is_keyed_without_the_default`.
-
 ## bind-kept-under-a-shorter-key-that-disagrees-with-its-own
 
 - Area: the lookup of a call that leaves a default out
   (`Kernel._bind` and its `_specialization_aliases`,
   `helion/runtime/kernel.py`), every backend.
-- What is wrong: a call that leaves a default out is keyed twice, before
-  the default is applied and after, and the bind is kept under both keys
-  without a comparison of what the two hold of the passed arguments.
+- What is wrong: a call that leaves out a default which is taken to key
+  the same in every call (`_default_key_is_fixed`; a call that leaves
+  another default out has no shorter key, it is keyed as the call that
+  passes it) is keyed twice, before the default is applied and after, and
+  the bind is kept under both keys without a comparison of what the two
+  hold of the passed arguments.
   Reading a key runs code that a caller can supply (it iterates the
-  `_dynamo_static_indices` of every tensor argument). Where that code
-  changes an argument between the readings (it moves one of two
+  `_dynamo_static_indices` of every tensor argument, it asks a tensor of
+  a subclass for its sizes through the subclass's `__torch_function__`,
+  where that tensor is an argument or in a cell of a function argument
+  that is not `hl.constexpr`, and it calls a `key=` function of the
+  kernel at the end of each reading). Where that
+  code changes an argument between the readings (it moves one of two
   overlapping views onto storage of its own), the bind is traced for the
   arguments as they became and kept under the shorter key of the
   arguments as they were: a later call with
@@ -8504,15 +8471,126 @@ these labelled lines.
   strides gets a bind of its own
   (`test/test_cute_grouped_index_width.py`,
   `test_a_far_call_is_never_served_by_a_bind_of_a_compact_trace`).
+  Two more forms of it were measured on a CPU under the Triton and CuTe
+  backends, each with a `flag: hl.constexpr = False` left out and the
+  change made by a tensor's `_dynamo_static_indices`. With dynamic shapes
+  and binds that register the exact metadata of their inputs: after a
+  call of 8 elements that leaves the flag out, which gives the shorter
+  key its cache key, and a call of 32 elements that passes it, a tensor
+  of 16 elements that the second reading resizes to 32 gets the bind of
+  32 elements, which is kept under the shorter key's cache key of 16; a
+  later call of 16 elements gets it. (So it does where the resize is made
+  by the `__torch_function__` of a tensor subclass, the second time that
+  the bind asks that tensor for its sizes: of a tensor that a function
+  argument captures, and of one that is an argument.) With
+  `torch.device("cuda")` ahead of
+  the tensor and two devices of different capabilities (modelled), a
+  second reading that changes the current device leaves the second
+  device's bind under the shorter key of the first, where a later call on
+  the first device finds it.
 - Since: on `main` when the entry was added.
-- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
-  You Find). The fix keeps a bind under the shorter key only where that
-  key's entries for the passed arguments, and its entries of which tensors
-  overlap and which fragments are one, are the ones of the bind's own key;
-  it changes which calls share a binding for every kernel with a default,
-  on every backend.
+- Why deferred: too large by the first meaning in `AGENTS.md` (Fix What
+  You Find). To keep a bind under the shorter key only where the two keys
+  agree is no comparison of the two signatures alone. What both hold of a
+  call is the entries of the passed arguments, the entries of which
+  tensors overlap and which fragments are one, the device of the call (a
+  passed argument's, or a default's where none is passed), whether the
+  call is distributed, and, in the cache key of the shorter signature,
+  the results of the extras and of the compiler facts, which have to be
+  those of the key that selected the bind. `Kernel._bind` does not hand
+  that key to the call that left the default out, and code of the
+  caller's runs inside such a comparison as well (the hash and the `==`
+  of an `hl.constexpr` object). The fix reworks how `_bind` hands a bind
+  and its key to the shorter signature, on the bind path of every kernel
+  with such a default, on every backend.
 - Pinned by: `test/test_specialize_runtime_metadata.py`,
-  `test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with`.
+  `test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with`
+  (the views; the two other forms have no test).
+
+## exact-metadata-does-not-ask-a-captured-tensor-through-caller-code
+
+- Area: the key of a bind that registers the exact metadata of its inputs
+  (the `input_tensor_metadata` fact; `_input_tensor_metadata`,
+  `_walk_input_and_closure_tensors` and `_captured_tensor_metadata`,
+  `helion/runtime/kernel.py`), with `static_shapes=False`, every backend.
+- What is wrong: the trace lifts a tensor that a function argument
+  captures as an input of the kernel, and takes its sizes and strides
+  from what the tensor answers when Python asks it (`t.stride()` in the
+  conversion to a fake tensor). A bind that registers the fact holds the
+  hints of that trace for the sizes and strides of every call
+  (`CompileEnvironment.exact_input_metadata_holds`). Code of the caller's
+  can give those answers: the class of the tensor, an attribute of the
+  tensor, an attribute that the caller assigns to the class
+  `torch.Tensor` or `nn.Parameter`, a torch function mode around the
+  bind. The key asks none of it, so it does not hold what such a trace
+  took.
+  A captured tensor that is no plain `torch.Tensor` (its class is not
+  `torch.Tensor` or `nn.Parameter` itself, it holds a `size` or a
+  `stride` of its own, or it is marked for Python dispatch, as one that
+  was made of a class with a `__torch_dispatch__` and assigned the class
+  `torch.Tensor` afterwards) is in the key by its element type, its size
+  bucket, its dimensions marked static and, unless `index_dtype` is
+  `torch.int64`, its index-width class, and not by its exact sizes and
+  strides: a call whose captured tensor differs in those alone gets the
+  bind. `def k(x, addend_of)` adds `addend_of(rows)` to a row sum, where
+  `addend_of` reads a table that it captures: with float32 tables
+  `torch.empty(n).as_subclass(Derived)` of 512 and of 384 elements, which
+  agree in the other four, the bind for 512 serves the table of 384, and
+  under the CuTe backend it answers that the exact metadata holds.
+  A captured plain `torch.Tensor` is in the key by the sizes and strides
+  that `torch.Tensor` has for it (None for what it has none of: the
+  strides of a sparse CSR tensor, the sizes of a nested tensor). Under a
+  torch function mode that answers `stride()` for two tables of 384
+  elements and stride 1 with `(2,)` and `(3,)`, both have one key and get
+  one bind, whose trace took the stride 2. So it is where the caller
+  assigns a `stride` to the class
+  `torch.Tensor` that answers `(2,)` and `(3,)` for those tables: the
+  trace looks the method up on the tensor, and the key reads the sizes,
+  the strides and the layout of a captured tensor by the methods and the
+  descriptor of the C base class `torch._C.TensorBase`, which cannot be
+  assigned to.
+  A torch dispatch mode of the caller's gives the trace other strides as
+  well, and not of a captured tensor alone: the conversion of a view to a
+  fake tensor makes its strides with `aten.as_strided`, which the mode
+  answers. With a mode that answers it for two views
+  `torch.empty(1152)[:384]` with the strides `(2,)` and `(3,)`, both get
+  one bind, whose trace took the stride 2, where the views are captured
+  and where they are the argument of `def k(x)`; the key holds the stride
+  1 that the tensors have.
+  What was measured, on a CPU under the Triton and CuTe backends: which
+  bind the second call gets, the stride of the trace, and that answer
+  (under the dispatch mode, the bind of the captured views gives it
+  under CuTe). No kernel was run to a wrong result for this entry. (On
+  `main` when the entry was added, the key held no captured tensor's
+  exact sizes or strides at all, and each of these forms gave one bind
+  there as well.)
+- Since: on `main` when the entry was added.
+- Why deferred: the key cannot ask what the trace asked. Those answers
+  come from code of the caller's (a `__torch_function__`, a
+  `__torch_dispatch__` where the class has strides of its own, a `stride`
+  method or attribute, of the tensor or assigned to the class
+  `torch.Tensor`, a torch function mode or dispatch mode), and that
+  code would then run in every reading of a key, where no reading asks a
+  captured tensor for its strides now, and none makes a fake tensor. Code
+  of the caller's that runs while a key is read is what
+  bind-kept-under-a-shorter-key-that-disagrees-with-its-own is about; to
+  run more of it waits for that entry's rework of `Kernel._bind`. Without
+  asking, a bind whose trace has lifted such a tensor, or was made under
+  such a mode or with such an attribute on the class, must not answer
+  that the exact metadata holds: that takes
+  the answer from every bind with a callback that captures a tensor
+  subclass or that is made under a torch function mode or dispatch mode
+  (a `with torch.device(...)` block is a torch function mode), wherever a
+  hint is taken for a proof (the compile environment, and the passes and
+  seed heuristics that register the fact), and changes the code and the
+  seeds of kernels that work today under the CuTe backend, which takes
+  that backend's lanes and timings to judge.
+- Pinned by: `test/test_binding_guard_schema.py`,
+  `test_exact_input_metadata_leaves_out_a_captured_tensor_of_a_subclass`
+  (the subclass) and
+  `test_exact_input_metadata_does_not_ask_a_torch_mode_for_a_captured_tensor`
+  (the torch function mode; the attribute assigned to the class and the
+  dispatch mode have no test).
 
 ## cute-held-bind-launches-a-tensor-with-a-method-of-its-own
 

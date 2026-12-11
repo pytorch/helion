@@ -141,8 +141,9 @@ class BoundKernelInMemoryCacheKey(CacheKeyBase):
     specialization_key: Information about all kernel inputs.
                         For tensors this means their device, shape, size etc.
     extra_results: Information regarding `hl.specialize` decisions
-    compiler_seed_results: Device facts consumed by compiler seed heuristics
-                           that fired for this bound kernel.
+    compiler_seed_results: The compiler facts (SM counts, the exact metadata
+                           of the inputs) that the seeds or the code of a
+                           binding of this signature depend on.
     """
 
     specialization_key: tuple[Hashable, ...]
