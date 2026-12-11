@@ -236,12 +236,13 @@ def ml4_attn_out_tp4(
     v_head, kv_lora = w_uv.shape[1:]
     hidden, q_width = o_proj.shape
     rope_dim = qk_dim - kv_lora
-    assert rows <= 8 and heads in (8, 16) and qk_dim == 576 and kv_lora == 512
+    assert rows <= 16 and heads in (8, 16) and qk_dim == 576 and kv_lora == 512
     assert q_width == heads * v_head and v_head == 128
     dev = residual.device
-    # Splits of 64 picks (32 a token) up to 4 tokens; past 4, 128 picks (16 a
-    # token); one token: 32 picks. (Arithmetic on the specialized row count.)
-    longer = rows // 5
+    # Splits of 64 picks (32 a token) up to 4 tokens; past 4 (more requests'
+    # windows), 128 picks (16 a token); one token: 32 picks. (Arithmetic on the
+    # specialized row count.)
+    longer = (rows + 11) // 16
     split_n = 64 * (1 + longer) // (1 + 2 // (rows + 1))
     splits = top_k // split_n
     p_scale = 256.0 + 192.0 * longer
@@ -253,9 +254,10 @@ def ml4_attn_out_tp4(
         (heads, padded_rows * splits, kv_lora), dtype=torch.bfloat16, device=dev
     )
     lse_ws = torch.empty((padded_rows, splits, heads), dtype=torch.float32, device=dev)
-    # W_UV tasks of up to 2 tokens (one head's 128 columns: W_UV's and o_proj's
-    # tasks then fit one wave of workers side by side)
-    uv_tokens = min(2, padded_rows)
+    # W_UV tasks of 64 split columns (2 tokens of 32 splits, 4 of 16; one
+    # head's 128 columns: at 4 rows W_UV's and o_proj's tasks fit one wave of
+    # workers side by side)
+    uv_tokens = max(1, min(padded_rows, 64 // splits))
     attn_v = torch.empty((rows, heads, v_head), dtype=torch.bfloat16, device=dev)
     # o_proj: FP8 K steps of 256 (8 E8M0 bytes a row), two chunks of 8 heads.
     op_steps = q_width // 256
@@ -570,8 +572,8 @@ def compile_kernel(args: tuple):
     return compiled(ml4_attn_out_tp4, mk_config, args)
 
 
-# The served window: 4 rows (DSpark gamma 3 + 1).
-TOKENS = (4,)
+# The served windows: 4 rows a request (DSpark gamma 3 + 1), 1-4 requests.
+TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16").split(","))
 SCALE_LOG2 = _setup.SOFTMAX_SCALE * math.log2(math.e)
 
 

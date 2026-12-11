@@ -462,8 +462,8 @@ def compile_kernel(args: tuple):
     return compiled(ml4_attn_front_tp4, mk_config, args)
 
 
-# The served window: 4 rows (DSpark gamma 3 + 1).
-TOKENS = (4,)
+# The served windows: 4 rows a request (DSpark gamma 3 + 1), 1-4 requests.
+TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16").split(","))
 # (RoPE, stores its KV, own indexer): the layer kinds the model has.
 KINDS = (
     (True, True, True),  # e.g. layer 0
