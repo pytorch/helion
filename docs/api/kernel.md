@@ -407,6 +407,12 @@ storage alias relationships, and scalar/container values. A call outside the
 prepared cases raises an error. For deployment, include every signature the
 service can submit, or explicitly route other signatures to the native kernel.
 
+Each call checks its arguments against the prepared cases before launch. The
+check adds host overhead that depends on the number of inputs and their
+metadata. On an H200, a prepared vLLM `scaled_mm` call took about 33 µs
+versus 20 µs natively in a warmed launch microbenchmark. CUDA graph replay
+reuses captured work without re-running those Python checks.
+
 This initial API targets Triton inference kernels with ordinary `torch.Tensor`
 or `torch.nn.Parameter` inputs with `requires_grad=False`. Built-in default
 device contexts are supported when their effective device matches the export.

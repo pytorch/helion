@@ -404,6 +404,22 @@ class TestKernelArtifact(RefEagerTestDisabled, TestCase):
                 load_artifact(path)
             loader.assert_not_called()
 
+    def test_unreleased_artifact_version_requires_reexport(self):
+        path = self._export()
+        _, _, _, _, content = path.read_text().split(" ", 4)
+        manifest, _, source = content.partition("\n")
+        payload = json.loads(manifest)
+        payload["version"] = 2
+        content = json.dumps(payload) + "\n" + source
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        path.write_text(f"# Helion artifact: {digest} {content}")
+        with (
+            patch.object(PyCodeCache, "load") as loader,
+            self.assertRaisesRegex(ValueError, "version 2; re-export the artifact"),
+        ):
+            load_artifact(path)
+        loader.assert_not_called()
+
     def test_triton_version_comes_from_imported_module(self):
         triton = types.SimpleNamespace(__version__="3.7.1+git00000001")
         imports = types.SimpleNamespace(import_module=Mock(return_value=triton))
@@ -426,7 +442,9 @@ class TestKernelArtifact(RefEagerTestDisabled, TestCase):
             patch.object(torch, "__version__", "different-artifact-runtime"),
             patch.object(PyCodeCache, "load") as loader,
         ):
-            with self.assertRaisesRegex(ValueError, "runtime"):
+            with self.assertRaisesRegex(
+                ValueError, "torch was .*, is 'different-artifact-runtime'"
+            ):
                 load_artifact(path)
             loader.assert_not_called()
         original_dtype = torch.get_default_dtype()
@@ -435,7 +453,11 @@ class TestKernelArtifact(RefEagerTestDisabled, TestCase):
                 torch.float64 if original_dtype != torch.float64 else torch.float32
             )
             with patch.object(PyCodeCache, "load") as loader:
-                with self.assertRaisesRegex(ValueError, "runtime"):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"default_dtype was {str(original_dtype)!r}, "
+                    f"is {str(torch.get_default_dtype())!r}",
+                ):
                     load_artifact(path)
                 with self.assertRaisesRegex(ValueError, "defaults"):
                     frozen(self.x, self.y)

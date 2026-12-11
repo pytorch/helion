@@ -191,34 +191,6 @@ class _InputKey:
         raise ValueError(f"Unsupported artifact input type {kind.__name__}")
 
 
-def _legacy_input_key(spec: dict[str, object]) -> tuple[object, ...]:
-    kind = spec["type"]
-    if kind == "tensor":
-        return (
-            kind,
-            spec["tensor_type"],
-            spec["dtype"],
-            spec["device"],
-            tuple(cast("list[int]", spec["shape"])),
-            tuple(cast("list[int]", spec["stride"])),
-            spec["offset"],
-            spec["storage_bytes"],
-            spec["object_alias"],
-            spec["storage_alias"],
-        )
-    if kind in ("tuple", "list"):
-        return kind, tuple(
-            _legacy_input_key(item)
-            for item in cast("list[dict[str, object]]", spec["items"])
-        )
-    if kind == "dict":
-        return kind, tuple(
-            (_legacy_input_key(key), _legacy_input_key(value))
-            for key, value in cast("list[list[dict[str, object]]]", spec["items"])
-        )
-    return (kind,) if kind == "none" else (kind, spec["value"])
-
-
 def _freeze_json_lists(value: object) -> object:
     if isinstance(value, list):
         return tuple(_freeze_json_lists(item) for item in value)
@@ -270,7 +242,7 @@ def _signature_spec(signature: inspect.Signature) -> list[dict[str, object]]:
     return result
 
 
-def _signature_from_spec(spec: object, *, legacy: bool) -> inspect.Signature:
+def _signature_from_spec(spec: object) -> inspect.Signature:
     if not isinstance(spec, list):
         raise ValueError("Invalid artifact signature")
     kinds = {
@@ -283,10 +255,7 @@ def _signature_from_spec(spec: object, *, legacy: bool) -> inspect.Signature:
             raise ValueError("Invalid artifact parameter")
         default = inspect.Parameter.empty
         if "default" in item:
-            encoded = item["default"]
-            default = _literal_from_spec(
-                _legacy_input_key(encoded) if legacy else _freeze_json_lists(encoded)
-            )
+            default = _literal_from_spec(_freeze_json_lists(item["default"]))
         parameters.append(
             inspect.Parameter(item["name"], kinds[item["kind"]], default=default)
         )
@@ -481,19 +450,31 @@ def load_artifact(path: str | os.PathLike[str]) -> FrozenKernel:
         if (
             payload["format"] != _FORMAT
             or type(artifact_version) is not int
-            or artifact_version not in (2, _VERSION)
+            or artifact_version != _VERSION
         ):
             raise ValueError(
                 f"Unsupported artifact format or version {artifact_version!r}; re-export the artifact"
             )
-        legacy = artifact_version == 2
         producer = payload.get("helion_version")
         if producer is not None and (not isinstance(producer, str) or not producer):
             raise ValueError("Invalid artifact producer version")
         runtime = payload["runtime"]
-        if runtime != _runtime_identity():
+        if not isinstance(runtime, dict):
+            raise ValueError("Invalid artifact runtime identity")
+        current = _runtime_identity()
+        if runtime != current:
+            missing = object()
+            changed = []
+            for name in sorted(runtime.keys() | current.keys()):
+                exported = runtime.get(name, missing)
+                active = current.get(name, missing)
+                if exported != active:
+                    before = "<missing>" if exported is missing else repr(exported)
+                    after = "<missing>" if active is missing else repr(active)
+                    changed.append(f"{name} was {before}, is {after}")
             raise ValueError(
-                f"Artifact runtime identity is incompatible (producer Helion: {producer or 'unknown'})"
+                f"Artifact runtime identity is incompatible: {', '.join(changed)} "
+                f"(exported by Helion {producer or 'unknown'}); re-export the artifact"
             )
         entrypoint = payload["entrypoint"]
         if (
@@ -502,17 +483,13 @@ def load_artifact(path: str | os.PathLike[str]) -> FrozenKernel:
             or not entrypoint.isidentifier()
         ):
             raise ValueError("Invalid artifact program")
-        signature = _signature_from_spec(payload["signature"], legacy=legacy)
+        signature = _signature_from_spec(payload["signature"])
         cases = payload["cases"]
         if not isinstance(cases, list) or not cases:
             raise ValueError("Invalid artifact input cases")
         variants: dict[tuple[object, ...], tuple[str, bool]] = {}
         for index, case in enumerate(cases):
-            key = (
-                _legacy_input_key(case["inputs"])
-                if legacy
-                else _freeze_json_lists(case["inputs"])
-            )
+            key = _freeze_json_lists(case["inputs"])
             if not isinstance(key, tuple) or len(key) != 2 or key[0] != "tuple":
                 raise ValueError("Invalid artifact input contract")
             if key in variants:
@@ -521,7 +498,7 @@ def load_artifact(path: str | os.PathLike[str]) -> FrozenKernel:
             device = torch.device(target["device"])
             if target != _target_identity(device):
                 raise ValueError("Artifact target device is incompatible")
-            variant = entrypoint if legacy else f"_{entrypoint}_c{index}"
+            variant = f"_{entrypoint}_c{index}"
             variants[key] = variant, device.type == "cpu"
     except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as error:
         raise ValueError("Invalid artifact file") from error
