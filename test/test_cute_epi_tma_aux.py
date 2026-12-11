@@ -345,7 +345,7 @@ def test_smem_model_prices_the_rings() -> None:
         2, 2, 232448, exact_aux_itemsizes=(2,), ring_aux_itemsizes=(2,)
     )
     assert max_pipeline_ab_stages(single, aux_load_mode=EPI_TMA, **wide) == 5
-    # A boolean mask beside the staged operand rides no ring: the one ring's
+    # A rank-2 boolean mask beside a non-boolean staged operand rides no ring: the one ring's
     # stages.
     masked = Tcgen05PipelineSmemFacts(
         2, 2, 232448, exact_aux_itemsizes=(1, 2), ring_aux_itemsizes=(2,)

@@ -1465,6 +1465,91 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
             )
         }
 
+    SUBWARP_ROWS_MAX_EXTENT = 64
+
+    @classmethod
+    def subwarp_rows_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """Multi-row multi-warp seeds for short static rows (``extent <= 64``,
+        such as folding GEMM row-reduction partials ``[L, M, N // 128]``).
+
+        When a row takes fewer than 32 threads (``threads = extent // vec < 32``),
+        ``warp_rows_seed_configs`` cannot fire and single-row / small-block seeds
+        launch thousands of underfilled CTAs. Packing ``256 // threads`` (e.g.
+        64 rows x 4 threads/row = 256 threads/CTA, 32-byte packets on SM100)
+        reaches full HBM bandwidth (e.g. 32x4096x32 fold: 11.85 -> 3.35 us on GB300).
+        """
+        spec = env.config_spec
+        rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
+        block_id = rl_spec.block_id
+        extent = _cute_static_block_extent(env, block_id)
+        axes = _row_tile_axes(env, device_ir)
+        if (
+            extent is None
+            or extent < 8
+            or extent > cls.SUBWARP_ROWS_MAX_EXTENT
+            or extent & (extent - 1)
+            or not axes
+        ):
+            return []
+        row_block = axes[-1]
+        row_index = spec.block_sizes.block_id_to_index(row_block)
+        if (
+            block_id not in spec.num_threads.valid_block_ids()
+            or row_block not in spec.num_threads.valid_block_ids()
+            or block_id not in spec.cute_vector_widths.valid_block_ids()
+        ):
+            return []
+        max_loop = spec.max_reduction_loop
+        if max_loop is not None and extent > max_loop:
+            return []
+        dtype = _cute_tile_inner_block_dtype(env, device_ir, block_id)
+        base_vec = _cute_tile_seed_vec_width_for_dtype(dtype)
+        if base_vec <= 1:
+            return []
+        choices = (
+            spec.cute_vector_widths.block_id_lookup(block_id)._fragment(spec).choices
+        )
+        vecs = [base_vec]
+        if _loads_32_byte_packets(spec) and base_vec * 2 in choices:
+            vecs.insert(0, base_vec * 2)
+        seeds: list[Config] = []
+        for vec in vecs:
+            if vec not in choices or extent % vec:
+                continue
+            threads = extent // vec
+            if threads < 2 or threads >= 32 or threads & (threads - 1):
+                continue
+            for cta_threads in (256, 128):
+                rows = cta_threads // threads
+                if not _block_size_value_reachable(spec, row_index, rows):
+                    continue
+                seed = cls.rolled_rows_seed(
+                    spec,
+                    row_index=row_index,
+                    block_id=block_id,
+                    extent=extent,
+                    rows=rows,
+                    threads=threads,
+                    vec=vec,
+                )
+                # Sub-warp short rows (e.g. 32 floats across 4 threads x V=8)
+                # want contiguous blocked packets (LDG.256), not strided scalar
+                # loads: 32x4096x32 fold runs 3.35 us blocked vs 7.71 us strided.
+                if block_id in spec.cute_lane_layouts.valid_block_ids():
+                    seed["cute_lane_layouts"] = _seq_config_list(
+                        spec.cute_lane_layouts, {block_id: "blocked"}
+                    )
+                try:
+                    cfg = Config(**seed)
+                    spec.normalized_config(cfg)
+                except InvalidConfig:
+                    continue
+                if cfg not in seeds:
+                    seeds.append(cfg)
+        return seeds
+
     @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
@@ -1504,6 +1589,9 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         for warp_rows in cls.warp_rows_seed_configs(env, device_ir):
             if warp_rows not in seeds:
                 seeds.append(warp_rows)
+        for subwarp_rows in cls.subwarp_rows_seed_configs(env, device_ir):
+            if subwarp_rows not in seeds:
+                seeds.append(subwarp_rows)
         return seeds
 
 
@@ -1598,7 +1686,11 @@ def lane_rows_stay_in_registers(env: CompileEnvironment, device_ir: DeviceIR) ->
     it), so a kernel that needs one is refused in that layout where its
     rolled rows, which walk the row trip by trip, compile.  The barrier
     analysis reads the generated statements; this reads the device IR and
-    fails closed.  It holds when the kernel has a rollable reduction, every
+    fails closed: the one barrier the lane split does place, between its
+    passes, for a stored row that reads no reduction and is read back
+    (``_stores_for_accumulate_pass``), is not told apart here, and such a
+    kernel keeps its rows rolled although that layout compiles.  It holds
+    when the kernel has a rollable reduction, every
     storage the kernel writes is touched by atomics alone (the barrier
     analysis orders no two atomics) or by one store of the grid body and
     nothing else, and every tensor the kernel writes is proven apart from
@@ -15580,7 +15672,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         if host_function is None or not env.config_spec.tcgen05.search_enabled:
             return frozenset()
         from ...cute_mma import host_function_cp_async_a_layouts
-        from ...cute_mma import host_function_exact_aux_tma_provable
+        from ...cute_mma import host_function_exact_aux_tma_proof_status
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
         from ...cute_mma import host_function_matmul_output_staging
@@ -15612,7 +15704,9 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             # search surface, the seeds and the normalizer for an offset,
             # strided or column-major residual / gate view (codegen refuses
             # them with ``TCGEN05_AUX_TMA_ILLEGAL_TENSOR_REASON``).
-            aux_provable = host_function_exact_aux_tma_provable(env, host_function)
+            aux_provable, aux_fail_r2_bool_only = (
+                host_function_exact_aux_tma_proof_status(env, host_function)
+            )
             cp_async_a_layouts = (
                 None
                 if provable
@@ -15653,6 +15747,9 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
                 layout.min_block_k for layout in cp_async_a_layouts
             )
         env.config_spec.tcgen05.exact_aux_tma_provable = aux_provable
+        env.config_spec.tcgen05.exact_aux_tma_failure_is_rank2_bool_only = (
+            aux_fail_r2_bool_only
+        )
         env.config_spec.tcgen05.matmul_output_matches_extents = output_matches
         env.config_spec.tcgen05.matmul_output_staging = output_staging
         return facts

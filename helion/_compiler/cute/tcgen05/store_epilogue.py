@@ -101,6 +101,7 @@ from ..tcgen05_epilogue_rounds import Tcgen05EpilogueRoundNames
 from ..tcgen05_epilogue_rounds import Tcgen05LastTileStagingNames
 from ..tcgen05_epilogue_rounds import render_last_tile_staging
 from ..tcgen05_epilogue_rounds import render_round_subtile_loop
+from .row_reduction import canonical_store_and_rider_aux_leaves
 from .row_reduction_epilogue import Tcgen05RowReductionRiders
 from .row_reduction_epilogue import tcgen05_rides_embeddable
 from .rowvec_hoist import HoistedRowvecRecord
@@ -165,6 +166,7 @@ class _AuxStepRecord:
     colvec_scalar_full: str | None = None
     aux_strides: tuple[str, str] | None = None
     aux_ndim: int = 1
+    aux_colvec_stride: int | str | None = None
 
     @property
     def is_boolean_mask(self) -> bool:
@@ -1638,8 +1640,22 @@ def _codegen_cute_store_tcgen05_tile(
     # ``ttr_aux_subtile.load()`` form. SIMT-store edge tiles use a
     # predicated GMEM-to-register copy first, so the aux read observes
     # the same runtime predicate as the output store.
-    aux_steps_in_chain: tuple[_AuxiliaryTensorLoadExpr, ...] = (
-        epilogue_chain.auxiliary_tensor_loads if epilogue_chain is not None else ()
+    rider_dag_chains = (
+        tuple(
+            sink.chain
+            for sink, ride in zip(row_riders.sinks, row_riders.rides, strict=True)
+            if not ride.from_stored and not ride.from_pre_cast
+        )
+        if row_riders is not None
+        else ()
+    )
+    rider_pre_cast_var = (
+        df.new_var("tcgen05_acc_pre_cast")
+        if row_riders is not None and any(r.from_pre_cast for r in row_riders.rides)
+        else None
+    )
+    aux_steps_in_chain, aux_leaf_to_canonical = canonical_store_and_rider_aux_leaves(
+        epilogue_chain, rider_dag_chains
     )
     # A store of epilogue inputs alone (``out1[tile] = in2[tile].to(f32)``,
     # ``analyze_tcgen05_aux_only_store_chain``) reads no accumulator, so its
@@ -1664,6 +1680,16 @@ def _codegen_cute_store_tcgen05_tile(
         if epilogue_chain is not None and epilogue_chain.steps
         else ("", {})
     )
+    for rider_chain in rider_dag_chains:
+        if rider_chain.steps:
+            r_prelude, r_locals = rider_chain.render_runtime_scalar_bindings(
+                df.new_var, ""
+            )
+            for scalar_key, scalar_var in r_locals.items():
+                if scalar_key not in runtime_scalar_locals:
+                    runtime_scalar_locals[scalar_key] = scalar_var
+            if r_prelude:
+                runtime_scalar_prelude += r_prelude
     tcgen05_aux_load_placement = df.config.get(
         TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
         TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
@@ -1941,6 +1967,35 @@ def _codegen_cute_store_tcgen05_tile(
         and not tcgen05_value.output_column_major
     )
 
+    # Correctness of the colvec scalar fast-path rests on the invariant that
+    # the T2R atom fills the 128-lane M datapath before packing multiple rows
+    # per lane (per-CTA per-thread M-extent is 1 at epi_tile_m=128 for both
+    # block_m=128 1-CTA and block_m=256 2-CTA, but 2 at epi_tile_m=64). An
+    # M-major store of a 16-bit (or narrower) D uses the 16-row 16x256b atom
+    # whose threads hold rows r, r+8, r+16, r+24 and therefore disables the
+    # single-row fast path.
+    tcgen05_colvec_fragment_single_m_row = (
+        tcgen05_epi_tile_m >= _TCGEN05_TMEM_DATAPATH_M
+        and not (tcgen05_value.output_column_major and tensor.dtype.itemsize < 4)
+    )
+    # Widen ``colvec_scalar_full`` beyond ``use_full_tile_bm256_broadcast_aux``
+    # only when the chain has a compound pure-colvec subtree to hoist once per
+    # row (e.g. ``rsqrt(ss[tile_m] / d + eps)``), keeping existing bare-colvec
+    # per-subtile codegen unchanged.
+    colvec_tensor_ssa_leaves = (
+        epilogue_chain.colvec_leaves_needing_tensor_ssa()
+        if epilogue_chain is not None and epilogue_chain.steps
+        else frozenset()
+    )
+    can_hoist_colvec_scalar_full = (
+        tcgen05_colvec_fragment_single_m_row
+        and tcgen05_value.use_tma_store_epilogue
+        and not tcgen05_value.partial_output_tma_store
+        and not tcgen05_value.output_column_major
+        and epilogue_chain is not None
+        and epilogue_chain.has_hoistable_colvec_subtree
+    )
+
     aux_step_records: list[_AuxStepRecord] = []
     for aux_idx, aux_step in enumerate(aux_steps_in_chain):
         aux_tensor_node = aux_step.load_node.args[0]
@@ -1960,14 +2015,30 @@ def _codegen_cute_store_tcgen05_tile(
         # (rank-1 shared ``bias[tile_n]``, rank-2 ``(1, N)`` or per-batch
         # ``b3[tile_h.begin, tile_d]``, or rank-3 ``alibi[tile_l, 0, tile_n]``).
         # An exact rank-3 input uses a view of its selected leading coordinate.
-        # The colvec form (2) carries an (M, N) stride-(1, 0) view from the
-        # host (``bias.unsqueeze(1).expand(m, n)``), or builds it over a
-        # rank-1 tensor (``bias[tile_m][:, None]``).
+        colvec_needs_view = aux_step.broadcast_axis == 2 and (
+            aux_torch_tensor.ndim == 1
+            or (aux_torch_tensor.ndim == 2 and aux_torch_tensor.shape[1] == 1)
+            or bool(aux_step.colvec_leading_indices)
+        )
+        colvec_stride: int | str | None = None
+        if aux_step.broadcast_axis == 2:
+            if aux_step.colvec_leading_indices:
+                s_last = aux_torch_tensor.stride(-1)
+                colvec_stride = (
+                    s_last
+                    if type(s_last) is int
+                    else f"{aux_tensor_name}.stride[{aux_torch_tensor.ndim - 1}]"
+                )
+            else:
+                s0 = aux_torch_tensor.stride(0)
+                colvec_stride = (
+                    s0 if type(s0) is int else f"{aux_tensor_name}.stride[0]"
+                )
         aux_view2d = (
             df.new_var(f"tcgen05_aux_view2d_{aux_idx}")
             if aux_step.broadcast_axis in (0, 1)
-            or aux_torch_tensor.ndim == 3
-            or (aux_step.broadcast_axis == 2 and aux_torch_tensor.ndim == 1)
+            or colvec_needs_view
+            or (aux_step.broadcast_axis != 2 and aux_torch_tensor.ndim == 3)
             or tcgen05_value.transposed_output
             else None
         )
@@ -1996,7 +2067,8 @@ def _codegen_cute_store_tcgen05_tile(
                 expr=aux_step,
                 aux_tensor_name=aux_tensor_name,
                 broadcast_axis=aux_step.broadcast_axis,
-                has_leading_passthrough=aux_has_leading,
+                has_leading_passthrough=aux_has_leading
+                and aux_step.broadcast_axis != 2,
                 aux_tile=df.new_var(f"tcgen05_aux_tile_{aux_idx}"),
                 aux_part_base=df.new_var(f"tcgen05_tCgAux_base_{aux_idx}"),
                 aux_xfm=df.new_var(f"tcgen05_tCgAux_xfm_{aux_idx}"),
@@ -2023,6 +2095,7 @@ def _codegen_cute_store_tcgen05_tile(
                     aux_torch_tensor
                 ),
                 aux_ndim=aux_torch_tensor.ndim,
+                aux_colvec_stride=colvec_stride,
                 # Pre-wait whole-fragment register hoist of N-broadcast
                 # (rowvec) aux on 64-row-per-CTA full-tile TMA-store paths
                 # (2-CTA bm=128 and 1-CTA bm=64, bn<=128).
@@ -2066,8 +2139,12 @@ def _codegen_cute_store_tcgen05_tile(
                 colvec_scalar_full=(
                     df.new_var(f"tcgen05_colvec_scalar_full_{aux_idx}")
                     if (
-                        use_full_tile_bm256_broadcast_aux
+                        (
+                            use_full_tile_bm256_broadcast_aux
+                            or can_hoist_colvec_scalar_full
+                        )
                         and aux_step.broadcast_axis == 2
+                        and aux_step not in colvec_tensor_ssa_leaves
                     )
                     else None
                 ),
@@ -2107,6 +2184,25 @@ def _codegen_cute_store_tcgen05_tile(
         )
         else None
     )
+    colvec_hoisted_prelude = ""
+    colvec_hoisted_subexprs: dict[int, str] = {}
+    if (
+        swapped_colvec_bias_rec is None
+        and epilogue_chain is not None
+        and epilogue_chain.steps
+    ):
+        colvec_leaf_bindings: _LeafBindings = {
+            rec.expr: rec.mask_value(rec.colvec_scalar_full)
+            for rec in aux_step_records
+            if rec.colvec_scalar_full is not None
+        }
+        if colvec_leaf_bindings:
+            colvec_leaf_bindings.update(runtime_scalar_locals)
+            colvec_hoisted_prelude, colvec_hoisted_subexprs = (
+                epilogue_chain.render_hoisted_colvec_subtrees(
+                    colvec_leaf_bindings, df.new_var, ""
+                )
+            )
     if (
         tcgen05_value.transposed_output
         and tcgen05_value.use_tma_store_epilogue
@@ -2160,47 +2256,6 @@ def _codegen_cute_store_tcgen05_tile(
         elem_dtype=epi_tile_dtype,
         c_layout=tcgen05_d_store_layout,
         explicit_expr=tcgen05_explicit_store_tile_expr,
-    )
-
-    # Per-thread epilogue M extent. The tcgen05 TMEM->register (T2R) copy
-    # distributes the epilogue tile's M dimension across the 128-lane TMEM
-    # datapath: when ``epi_tile_m >= 128`` every lane owns >= 1 full output
-    # row, so each thread's per-subtile fragment stays within a SINGLE M row;
-    # when ``epi_tile_m < 128`` (e.g. block_m=64) a lane's fragment spans
-    # multiple M rows. This decides whether the per-row colvec scalar read is
-    # valid (see the ``broadcast_axis == 2`` branch below). Mirrors the
-    # ``epi_tile_m`` computation in ``tcgen05_resolve_epilogue_tile`` /
-    # ``cute_mma``: ``bm`` for the default tile, ``bm // 2`` for the 2-CTA
-    # bm=128 family, or the user-supplied explicit tile M.
-    #
-    # Correctness of the colvec scalar fast-path rests on the invariant that
-    # the T2R atom FILLS the 128-lane M datapath before packing multiple rows
-    # per lane (a property of CUTLASS's epilogue_tmem_copy_and_partition, not
-    # enforced here). Verified geometrically by partitioning an identity
-    # coordinate tensor through the same T2R copy and reading the distinct M
-    # coordinates a lane holds: per-CTA per-thread M-extent is 1 at
-    # epi_tile_m=128 (block_m=128) and 1 at epi_tile_m=128 (block_m=256 2-CTA),
-    # but 2 at epi_tile_m=64 (block_m=64) -- matching the >= 128 threshold
-    # exactly. If a future CUTLASS changes the lane distribution only the
-    # threshold needs revisiting: the materialize fallback below is always
-    # correct, so the worst case is the fast-path mis-firing (caught by the
-    # row-dependent colvec tests).
-    #
-    # An M-major store of a 16-bit (or narrower) D breaks that invariant at
-    # any tile M: the store builds its TMEM copy from its own layout and
-    # dtype (``kernel_desc``'s ``c_layout`` / ``c_dtype``, read by
-    # ``epilogue_tmem_copy_and_partition``), for which CUTLASS's
-    # ``get_tmem_load_op`` picks the 16-row ``16x256b`` atom, whose threads
-    # hold rows ``r, r + 8, r + 16, r + 24`` of the epilogue tile; the
-    # scalar would add row ``r``'s value to the other three. The transposed
-    # product with a per-row bias, ``out_t[tile_n, tile_m] = (acc +
-    # b_col[tile_n, tile_m]).to(bf16)`` with ``out_t = out.t()`` and
-    # ``b_col = b.unsqueeze(1).expand(n, m)``, stored ``b[r]`` into rows
-    # ``r + 8``, ``r + 16`` and ``r + 24`` of every 32-row group that way. An
-    # M-major FP32 store keeps the one-row ``32x32b`` atom.
-    tcgen05_colvec_fragment_single_m_row = (
-        tcgen05_epi_tile_m >= _TCGEN05_TMEM_DATAPATH_M
-        and not (tcgen05_value.output_column_major and tensor.dtype.itemsize < 4)
     )
 
     # C-input warp productive-body gate (``cute_plan.md`` §7.5.3.2
@@ -3527,8 +3582,11 @@ def _codegen_cute_store_tcgen05_tile(
                 assert aux_matmul_plan is not None
                 ring_idx = aux_ring_index_by_step[aux_idx]
                 assert ring_idx is not None
-                aux_dtype_str = backend.dtype_str(
-                    staged_aux_descriptors[ring_idx].host_tensor_val.dtype
+                aux_host_dtype = staged_aux_descriptors[ring_idx].host_tensor_val.dtype
+                aux_dtype_str = (
+                    "cutlass.Uint8"
+                    if aux_host_dtype is torch.bool
+                    else backend.dtype_str(aux_host_dtype)
                 )
                 tiled_copy_s2r_var = f"{rec.aux_tile}_tiled_copy_s2r"
                 thr_copy_s2r_var = f"{rec.aux_tile}_thr_copy_s2r"
@@ -3537,6 +3595,26 @@ def _codegen_cute_store_tcgen05_tile(
                 tsr_rc_var = f"{rec.aux_tile}_tSR_rC"
                 rmem_shape_expr = (
                     f"{trs_rd}.layout" if retile_for_r2s else f"{ttr_racc}.shape"
+                )
+                # Use 128-bit S2R copies on epi_tma when every thread's subtile
+                # fragment holds at least 16 contiguous bytes (128-row CTA and
+                # epi_tile_n * itemsize >= 16); narrower tiles such as a 64x16
+                # Uint8 mask hold only 8 bytes per thread and use the default
+                # elementwise copy atom.
+                epi_subtile_n_for_copy = (
+                    tcgen05_value.explicit_epi_tile_n
+                    if tcgen05_value.has_explicit_epilogue_tile
+                    and tcgen05_value.explicit_epi_tile_n is not None
+                    else (
+                        tcgen05_static_epi_tile_n
+                        if tcgen05_static_epi_tile_n > 0
+                        else 16
+                    )
+                )
+                use_128b_epi_tma_s2r = (
+                    aux_epilogue_issued
+                    and tcgen05_value.bm >= 128
+                    and epi_subtile_n_for_copy * aux_host_dtype.itemsize >= 16
                 )
                 use_ldmatrix_s2r = (
                     aux_pipeline_uses_tma_load
@@ -3578,6 +3656,13 @@ def _codegen_cute_store_tcgen05_tile(
                             f"cute.make_tiled_copy_D("
                             f"cute.make_copy_atom("
                             f"cute.nvgpu.CopyUniversalOp(), "
+                            f"{aux_dtype_str}, num_bits_per_copy=128), "
+                            f"{tiled_copy_t2r})"
+                            if use_128b_epi_tma_s2r
+                            else f"{tiled_copy_s2r_var} = "
+                            f"cute.make_tiled_copy_D("
+                            f"cute.make_copy_atom("
+                            f"cute.nvgpu.CopyUniversalOp(), "
                             f"{aux_dtype_str}), "
                             f"{tiled_copy_t2r})"
                         ),
@@ -3605,10 +3690,51 @@ def _codegen_cute_store_tcgen05_tile(
                 )
                 continue
 
-            if rec.broadcast_axis is None or rec.broadcast_axis == 2:
+            if tcgen05_value.transposed_output and rec.broadcast_axis is not None:
+                assert rec.aux_view2d is not None
+                # In the swapped MMA frame (m_size = orig N, n_size = orig M),
+                # program-frame colvecs (axis 2, along orig M) broadcast across
+                # MMA M (stride=(0, s0)), and program-frame rowvecs (axis 0/1,
+                # along orig N) broadcast across MMA N (stride=(1, 0)).
+                if rec.broadcast_axis == 2:
+                    if rec.expr.colvec_leading_indices:
+                        lead = ", ".join(
+                            f"cutlass.Int32({idx})"
+                            for idx in rec.expr.colvec_leading_indices
+                        )
+                        base_iter = (
+                            f"{rec.aux_tensor_name}.iterator + cute.crd2idx("
+                            f"({lead}, cutlass.Int32(0)), "
+                            f"{rec.aux_tensor_name}.layout)"
+                        )
+                    else:
+                        base_iter = f"{rec.aux_tensor_name}.iterator"
+                    colvec_stride_expr = (
+                        rec.aux_colvec_stride
+                        if rec.aux_colvec_stride is not None
+                        else 1
+                    )
+                    lines.append(
+                        f"{rec.aux_view2d} = cute.make_tensor("
+                        f"{base_iter}, "
+                        f"cute.make_layout(({m_size}, {n_size}), "
+                        f"stride=(0, {colvec_stride_expr})))"
+                    )
+                else:
+                    assert rec.broadcast_axis in (0, 1)
+                    lines.append(
+                        f"{rec.aux_view2d} = cute.make_tensor("
+                        f"{rec.aux_tensor_name}.iterator, "
+                        f"cute.make_layout(({m_size}, {n_size}), "
+                        f"stride=(1, 0)))"
+                    )
+                source_for_local_tile = rec.aux_view2d
+                aux_tile_is_local = False
+            elif rec.broadcast_axis is None or rec.broadcast_axis == 2:
                 # Exact-shape aux (or the colvec form) uses the trailing matrix
-                # directly. For a rank-3 residual, first select the current
-                # leading-passthrough slice without changing its M/N strides.
+                # directly. Rank-3 residuals select the current leading slice;
+                # swapped outputs transpose strides; compact (M,) / (M, 1)
+                # colvecs construct an explicit stride-(s0, 0) view over M, N.
                 if rec.has_leading_passthrough:
                     assert leading_index is not None
                     assert rec.aux_view2d is not None
@@ -3635,14 +3761,32 @@ def _codegen_cute_store_tcgen05_tile(
                     )
                     source_for_local_tile = rec.aux_view2d
                 elif rec.broadcast_axis == 2 and rec.aux_view2d is not None:
-                    # A rank-1 column vector (``bias[tile_m][:, None]``):
-                    # the host-expanded form's stride-(1, 0) view, so row m
-                    # reads element m for every column.
+                    # A rank-1 column vector (``bias[tile_m][:, None]``) or a
+                    # static-leading-index row slice (``stats[0, tile_m][:, None]``):
+                    # stride-(s0, 0) view over the row slice so row m reads element m
+                    # for every column.
+                    if rec.expr.colvec_leading_indices:
+                        lead = ", ".join(
+                            f"cutlass.Int32({idx})"
+                            for idx in rec.expr.colvec_leading_indices
+                        )
+                        base_iter = (
+                            f"{rec.aux_tensor_name}.iterator + cute.crd2idx("
+                            f"({lead}, cutlass.Int32(0)), "
+                            f"{rec.aux_tensor_name}.layout)"
+                        )
+                    else:
+                        base_iter = f"{rec.aux_tensor_name}.iterator"
+                    colvec_stride_expr = (
+                        rec.aux_colvec_stride
+                        if rec.aux_colvec_stride is not None
+                        else 1
+                    )
                     lines.append(
                         f"{rec.aux_view2d} = cute.make_tensor("
-                        f"{rec.aux_tensor_name}.iterator, "
+                        f"{base_iter}, "
                         f"cute.make_layout(({m_size}, {n_size}), "
-                        f"stride=(1, 0)))"
+                        f"stride=({colvec_stride_expr}, 0)))"
                     )
                     source_for_local_tile = rec.aux_view2d
                 else:
@@ -3811,6 +3955,10 @@ def _codegen_cute_store_tcgen05_tile(
                     retile_for_r2s=retile_for_r2s,
                 )
             )
+        if colvec_hoisted_prelude and not force_gmem_aux:
+            lines.extend(
+                line for line in colvec_hoisted_prelude.splitlines() if line.strip()
+            )
         return lines
 
     def _materialize_broadcast_aux_source(
@@ -3941,10 +4089,20 @@ def _codegen_cute_store_tcgen05_tile(
             for aux_idx, rec in enumerate(aux_step_records):
                 if aux_ring_smem_names[aux_idx] is None:
                     continue
+                ring_idx = aux_ring_index_by_step[aux_idx]
+                assert ring_idx is not None
+                aux_is_bool = (
+                    staged_aux_descriptors[ring_idx].host_tensor_val.dtype is torch.bool
+                )
                 tiled_copy_s2r_var = f"{rec.aux_tile}_tiled_copy_s2r"
                 tsr_sc_var = f"{rec.aux_tile}_tSR_sC"
                 trs_rc_var = f"{rec.aux_tile}_tRS_rC"
                 tsr_rc_var = f"{rec.aux_tile}_tSR_rC"
+                load_rhs = (
+                    f"{trs_rc_var}.load() != 0"
+                    if aux_is_bool
+                    else f"{trs_rc_var}.load()"
+                )
                 lines.extend(
                     [
                         (
@@ -3957,7 +4115,7 @@ def _codegen_cute_store_tcgen05_tile(
                             f"{aux_consumer_state_name}.index]), "
                             f"cute.filter_zeros({tsr_rc_var}))\n"
                         ),
-                        (f"{prelude_indent}{rec.aux_loaded} = {trs_rc_var}.load()\n"),
+                        (f"{prelude_indent}{rec.aux_loaded} = {load_rhs}\n"),
                     ]
                 )
             lines.extend(
@@ -4211,7 +4369,10 @@ def _codegen_cute_store_tcgen05_tile(
                     f"{rec.ttr_aux_grouped}"
                     f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
                 )
-                if tcgen05_colvec_fragment_single_m_row:
+                if (
+                    tcgen05_colvec_fragment_single_m_row
+                    and rec.expr not in colvec_tensor_ssa_leaves
+                ):
                     # A boolean mask's element reads as its byte storage,
                     # which torch reads as ``!= 0``.
                     scalar = (
@@ -4390,7 +4551,18 @@ def _codegen_cute_store_tcgen05_tile(
                 )
                 rhs = f"cute.where({worklist_valid_expr}, {rhs}, 0.0)"
                 late_prelude = coord_prelude + worklist_valid_prelude
-            return "", late_prelude, _cast_to_target(rhs)
+            early_aux_prelude = (
+                _aux_subtile_load_source(
+                    prelude_indent,
+                    carrier_name,
+                    force_simt_edge_aux=force_simt_edge_aux,
+                    safe_direct_aux_with_full_tile=safe_direct_aux_with_full_tile,
+                    unconditional_full_tile=unconditional_full_tile,
+                )
+                if aux_step_records
+                else ""
+            )
+            return early_aux_prelude, late_prelude, _cast_to_target(rhs)
         loaded = df.new_var("tcgen05_acc_loaded")
         prelude_load = (
             f"{prelude_indent}{loaded} = {load_expr}\n"
@@ -4404,6 +4576,7 @@ def _codegen_cute_store_tcgen05_tile(
             safe_direct_aux_with_full_tile=safe_direct_aux_with_full_tile,
             unconditional_full_tile=unconditional_full_tile,
         )
+        chain_aux_set = frozenset(epilogue_chain.auxiliary_tensor_loads)
         aux_locals_by_expr: _LeafBindings = {
             rec.expr: (
                 f"{swapped_colvec_bvec_std}.load()"
@@ -4412,16 +4585,34 @@ def _codegen_cute_store_tcgen05_tile(
                 else rec.aux_loaded
             )
             for rec in aux_step_records
+            if rec.expr in chain_aux_set
         }
-        assert len(aux_locals_by_expr) == len(aux_step_records)
+        assert len(aux_locals_by_expr) == len(chain_aux_set)
         if bind_runtime_scalars:
             # Bound once per tile by ``_aux_tile_setup_lines``; the diagnostic
             # module-helper layout renders into a separate function and keeps
             # the inline reads.
-            aux_locals_by_expr.update(runtime_scalar_locals)
+            chain_scalar_set = frozenset(epilogue_chain.runtime_scalars)
+            aux_locals_by_expr.update(
+                {
+                    k: v
+                    for k, v in runtime_scalar_locals.items()
+                    if k in chain_scalar_set
+                }
+            )
         hoisted_expr_locals = (
             {id(rec.expr): rec.aux_loaded for rec in hoisted_rowvec_records}
             if hoisted_rowvec_records and not force_simt_edge_aux
+            else None
+        )
+        prebound_colvec = (
+            colvec_hoisted_subexprs
+            if (
+                colvec_hoisted_subexprs
+                and bind_runtime_scalars
+                and not force_simt_edge_aux
+                and not safe_direct_aux_with_full_tile
+            )
             else None
         )
         if (
@@ -4439,9 +4630,14 @@ def _codegen_cute_store_tcgen05_tile(
                     aux_locals_by_expr,
                     df.new_var,
                     prelude_indent,
+                    prebound_subexprs=prebound_colvec,
                 )
             )
-            final_expr = df.new_var("tcgen05_chain_step")
+            final_expr = (
+                rider_pre_cast_var
+                if rider_pre_cast_var is not None
+                else df.new_var("tcgen05_chain_step")
+            )
             rendered_step = expr_step.render_with_hoisted_aux(loaded, aux_expr)
             return (
                 early_aux_prelude + aux_expr_prelude,
@@ -4459,8 +4655,13 @@ def _codegen_cute_store_tcgen05_tile(
                 df.new_var,
                 prelude_indent,
                 aux_locals_by_expr=aux_locals_by_expr or None,
-                hoisted_expr_locals=hoisted_expr_locals,
+                hoisted_expr_locals=(
+                    {**(hoisted_expr_locals or {}), **(prebound_colvec or {})} or None
+                ),
             )
+        if rider_pre_cast_var is not None:
+            chain_prelude += f"{prelude_indent}{rider_pre_cast_var} = {final_expr}\n"
+            final_expr = rider_pre_cast_var
         return (
             early_aux_prelude,
             prelude_load + chain_prelude,
@@ -5667,6 +5868,15 @@ def _codegen_cute_store_tcgen05_tile(
             f"        else:\n"
             f"{_simt_edge_scalar_copy_source('            ', ttr_rd, ttr_gc_subtile)}"
         )
+    canon_aux_loaded = {rec.expr: rec.aux_loaded for rec in aux_step_records}
+    rider_aux_locals: dict[object, str] = {
+        **{
+            leaf: canon_aux_loaded[canon]
+            for leaf, canon in aux_leaf_to_canonical.items()
+            if canon in canon_aux_loaded
+        },
+        **runtime_scalar_locals,
+    }
     simt_rider_setup = simt_rider_fold = simt_rider_stores = ""
     if row_riders is not None:
         simt_rider_setup, simt_rider_fold, simt_rider_stores = row_riders.render(
@@ -5676,6 +5886,8 @@ def _codegen_cute_store_tcgen05_tile(
             epi_tile=epi_tile,
             retile=None,
             subtile_indent="        ",
+            aux_locals_by_expr=rider_aux_locals,
+            pre_cast_stored=rider_pre_cast_var,
         )
 
     def _split_k_cluster_thread_exchange_loop() -> str:
@@ -6816,6 +7028,8 @@ def _codegen_cute_store_tcgen05_tile(
             epi_tile=epi_tile,
             retile=tiled_copy_r2s,
             subtile_indent="        ",
+            aux_locals_by_expr=rider_aux_locals,
+            pre_cast_stored=rider_pre_cast_var,
         )
 
     def tma_store_acc_t2r_region_body(

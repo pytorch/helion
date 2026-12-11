@@ -159,6 +159,51 @@ def _int64_index_forms_expected(x: torch.Tensor, form: str) -> torch.Tensor:
     return expected
 
 
+def _empty_source_load_forms(
+    a: torch.Tensor, rows: int, form: hl.constexpr
+) -> torch.Tensor:
+    """A masked ``hl.load`` from ``a``, which has no rows, at rows past its
+    end, which the mask leaves out: every element reads as zero.  The rows
+    and the columns are one-dimensional index tensors (``cartesian``) or a
+    column and a row vector that broadcast (``broadcast``)."""
+    cols = a.size(1)
+    out = torch.full([rows, cols], -1.0, device=a.device)
+    for tile_r, tile_c in hl.tile([rows, cols]):
+        row = tile_r.index
+        keep = (row < a.size(0))[:, None]
+        if form == "cartesian":
+            out[tile_r, tile_c] = hl.load(a, [row, tile_c], extra_mask=keep)
+        else:
+            out[tile_r, tile_c] = hl.load(
+                a, [row[:, None], tile_c.index[None, :]], extra_mask=keep
+            )
+    return out
+
+
+def _empty_source_integer_load(
+    a: torch.Tensor, rows: int, cols: int, form: hl.constexpr
+) -> torch.Tensor:
+    """A masked ``hl.load`` from ``a``, whose leading dim is empty, at the
+    integer 0 there, which the mask leaves out everywhere: every element
+    reads as zero.  ``a`` is 2-D, indexed by one index tensor besides
+    (``cartesian``), or 3-D, by a column and a row vector that broadcast
+    (``broadcast``)."""
+    out = torch.full([rows, cols], -1.0, device=a.device)
+    for tile_r, tile_c in hl.tile([rows, cols]):
+        row = tile_r.index
+        col = tile_c.index
+        if form == "cartesian":
+            out[tile_r, tile_c] = hl.load(a, [0, col], extra_mask=(col < 0))[
+                None, :
+            ].expand(row.size(0), col.size(0))
+        else:
+            none = (row < 0)[:, None] & (col < 0)[None, :]
+            out[tile_r, tile_c] = hl.load(
+                a, [0, row[:, None], col[None, :]], extra_mask=none
+            )
+    return out
+
+
 def _host_index_forms(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
     """A subscript in host code, outside the device loop, which only copies
     the result: one index tensor (the rows in reverse); two, which PyTorch
@@ -714,6 +759,41 @@ class TestRefEagerMisc(TestCase):
                         expected[:, col] = 1.5 if "scalar" in form else x[:, lane]
                 out = kernel(torch.full((2, 4), -7.0), x, idx, form)
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @pytest.mark.cpu_only
+    def test_masked_load_from_empty_dim_reads_zeros(self):
+        """A masked load whose index tensor or integer addresses a dim of
+        size zero masks every element, and reads zeros rather than failing to
+        gather from the empty dim, as compiled code does."""
+        kernel = helion.kernel(
+            _empty_source_load_forms,
+            static_shapes=True,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        a = torch.empty(0, 8)
+        for form in ("cartesian", "broadcast"):
+            with self.subTest(form=form):
+                torch.testing.assert_close(
+                    kernel(a, 4, form), torch.zeros(4, 8), rtol=0, atol=0
+                )
+        integer = helion.kernel(
+            _empty_source_integer_load,
+            static_shapes=True,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        for form, shape in (
+            ("cartesian", (0, 0)),
+            ("cartesian", (0, 8)),
+            ("broadcast", (0, 0, 0)),
+            ("broadcast", (0, 4, 8)),
+        ):
+            with self.subTest(form=f"integer_{form}", shape=shape):
+                torch.testing.assert_close(
+                    integer(torch.empty(shape), 4, 8, form),
+                    torch.zeros(4, 8),
+                    rtol=0,
+                    atol=0,
+                )
 
     @pytest.mark.cpu_only
     def test_subscript_store_refuses_value_past_index_tensor(self):

@@ -90,6 +90,7 @@ from .analysis.broadcast_axis import explicitly_replicated_axis
 from .argreduce import codegen_packed_reduction
 from .device_state import CuteVloopWrapperFact
 from .execution_plans import VloopSinkLayoutRefused
+from .fold_lane_reductions import fold_site_identity
 from .fold_lane_reductions import fold_site_key
 from .integer_loop_reduction import defer_collective
 from .iota_utils import cute_arange_index_source
@@ -571,8 +572,13 @@ class CuteReductionEmitter(ReductionEmitter[S]):
         lane_var = self._vector_lane_loop_var()
         if lane_var is None:
             return
-        sites = strategy.fn.cute_state.lanes.lane_fold_reduce_sites
-        sites.setdefault(lane_var, set()).add(fold_site_key(call_text))
+        lanes = strategy.fn.cute_state.lanes
+        lanes.lane_fold_reduce_sites.setdefault(lane_var, set()).add(
+            fold_site_key(call_text)
+        )
+        lanes.lane_fold_site_identities.setdefault(lane_var, set()).add(
+            fold_site_identity(call_text)
+        )
 
     def _lane_reduce_cluster_n(self) -> int:
         """Thread-block-cluster width of the lane-looped lane_strategy that

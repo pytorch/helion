@@ -752,6 +752,40 @@ def test_flag_off_keeps_the_generic_path() -> None:
     assert not bound.config_spec.cute_flash_search_enabled
 
 
+def test_the_generic_path_renders_at_its_default_config(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Without the plan the example is a lane-loop kernel: a thread walks
+    its query rows in a lane loop around both key-value loops.  Each loop
+    loads ``key`` and ``value`` at the same elements for every row and is
+    pinned by the matmul's cross-thread sum, which takes register values.
+    Nothing stores to ``key`` or ``value``, so the nest is the tile program
+    and the kernel renders: with the flag off, and with the plan declined
+    for a ``None`` in the subscript of the count load."""
+    q, k, v = _qkv()
+    block_mask = create_block_mask(
+        _causal, None, None, 1024, 1024, BLOCK_SIZE=128, device=_CPU
+    )
+    args = _flex_args(q, k, v, _identity, block_mask)
+    count = "block_mask_kv_num_blocks[tb_idx, th_idx, sparse_row]"
+    with_none = "block_mask_kv_num_blocks[None, tb_idx, th_idx, sparse_row].squeeze(0)"
+    declined = _variant_kernel(tmp_path, "count_none", (count, with_none))
+    codes = []
+    for kernel, flex in ((_flex_kernel(), False), (declined, True)):
+        with _as_sm100_flex(flex=flex):
+            bound = kernel._bind_isolated(args)
+            if flex:
+                assert _match(bound) is None
+            codes.append(bound.to_code(bound.config_spec.default_config()))
+    for code in codes:
+        assert len(re.findall(r"for lane_0 in range\(\d+\):", code)) == 1
+        # One load of each in either key-value loop, inside the lane loop.
+        assert code.count("(key.iterator + ") == 2
+        assert code.count("(value.iterator + ") == 2
+        assert code.count("_cute_grouped_reduce_shared_two_stage(") == 2
+        assert "key.iterator + " not in code.split("for lane_0 in range(")[0]
+
+
 def test_surface_and_codegen_claim_every_walk_loop() -> None:
     """With the flag on: the surface records the flex facts and pins only the
     tunable (tile_m, tile_n) ids; codegen matches once, records all loop

@@ -195,6 +195,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     seed = cls._staged_load_packet_seed(env, device_ir, batched)
                     if seed is not None and seed not in seeds:
                         seeds.append(seed)
+                    for seed in cls._register_transpose_seeds(env, device_ir, batched):
+                        if seed not in seeds:
+                            seeds.append(seed)
         return seeds
 
     # A batched layout change whose loads ``cute_staged_load`` stages: 16- or
@@ -726,6 +729,229 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         if spec.supports_config_key("cute_store_policy"):
             values["cute_store_policy"] = "default"
         return Config.from_dict(values)
+
+    # Register-transpose packet budget (bytes per thread across the hoisted
+    # V_store x V_load micro-tile) and target CTA thread counts for 2D vector
+    # configs lowered by ``hoist_transposed_vector_loads``.
+    REGISTER_TRANSPOSE_MAX_BYTES = 256
+    REGISTER_TRANSPOSE_CTA_THREADS = (32, 64)
+    REGISTER_TRANSPOSE_MAX_STORE_THREADS = 16
+    WIDE_LOAD_CTA_THREADS = 256
+
+    @classmethod
+    def _register_transpose_seeds(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: BatchedLayoutStore,
+    ) -> list[Config]:
+        """Seed 2D register-tile transposes (both load and store axes vectorized)
+        when both contiguous dims take aligned packets without shared memory,
+        or a 64-thread wide-store load-packet seed when the store dim is > 32
+        and takes no >=8B packet (e.g. odd 49-element spatial rows).
+
+        ``hoist_transposed_vector_loads`` hoists ``V_store`` wide loads of width
+        ``V_load`` along the outer load-contiguous tile (thread axis 0) and
+        packs ``V_load`` vector stores of width ``V_store`` along the inner
+        store-contiguous tile (thread axis 1).  Sizing ``load_threads`` to 64B
+        (2 threads of 32B loads) leaves 16 store threads in the same 32-thread
+        warp, coalescing both 64B load sectors and 128B full-line stores with
+        zero SMEM and zero barriers (6.91 vs 8.16 us for Triton on GB300).
+        """
+        spec = env.config_spec
+        load_packet: int | None = None
+        load_bytes = 0
+        for candidate_bytes in (32, 16):
+            pkt = cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                store.other,
+                candidate_bytes,
+                store.load_masked,
+                store.load_shifted,
+            )
+            if pkt is not None and pkt >= 2:
+                load_packet = pkt
+                load_bytes = candidate_bytes
+                break
+        if load_packet is None:
+            return []
+        store_packet: int | None = None
+        for candidate_bytes in (16, 8):
+            pkt = cls._packet(
+                env,
+                device_ir,
+                store.tensor,
+                store.lane_dim,
+                store.contiguous,
+                candidate_bytes,
+                store.masked,
+                store.shifted,
+            )
+            if (
+                pkt is not None
+                and pkt >= 2
+                and (
+                    store.flat_row_shift_gcd is None
+                    or store.flat_row_shift_gcd % pkt == 0
+                )
+            ):
+                store_packet = pkt
+                break
+        if store_packet is None:
+            # Store takes no >=8B packet (e.g. odd 49-element rows): when its
+            # contiguous tile exceeds one warp (32), plant a 256-thread-capped
+            # wide-store (64 threads = 128B scalar stores) load-packet seed
+            # with batch block capped to thread budget (no serial batch loop).
+            store_extent = spec.block_sizes.block_id_lookup(store.contiguous).size_hint
+            if store_extent <= 32:
+                return []
+            load_block = cls._block_size(spec, store.other, 2 * load_packet)
+            store_block = cls._block_size(spec, store.contiguous, 64)
+            if load_block % load_packet or store_block < 64:
+                return []
+            load_threads = load_block // load_packet
+            lane_threads = load_threads * store_block
+            if lane_threads > cls.WIDE_LOAD_CTA_THREADS:
+                return []
+            blocks = {store.other, store.contiguous, *store.batch}
+            orders = {}
+            for item in spec.loop_orders:
+                if set(item.block_ids) == blocks:
+                    lead = [
+                        item.block_ids.index(store.contiguous),
+                        item.block_ids.index(store.other),
+                    ]
+                    orders[item.block_id] = [
+                        *lead,
+                        *(i for i in range(len(item.block_ids)) if i not in lead),
+                    ]
+            if not orders:
+                return []
+            sizes = cls._default_block_sizes(spec)
+            sizes.update({store.contiguous: store_block, store.other: load_block})
+            threads = {store.contiguous: store_block, store.other: load_threads}
+            budget = max(1, cls.WIDE_LOAD_CTA_THREADS // lane_threads)
+            for block_id in reversed(store.batch):
+                item = spec.block_sizes.block_id_lookup(block_id)
+                frag = item._fragment(spec)
+                min_b = max(1, item.min_size)
+                want_b = max(min_b, min(budget, frag.high, item.size_hint))
+                b_size = 1 << (want_b.bit_length() - 1)
+                sizes[block_id] = b_size
+                threads[block_id] = max(1, min(b_size, budget))
+                budget = max(1, budget // threads[block_id])
+            values: dict[str, object] = {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths,
+                    dict.fromkeys(blocks, 1) | {store.other: load_packet},
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+                ),
+                "loop_orders": _seq_config_list(spec.loop_orders, orders),
+            }
+            if spec.supports_config_key("cute_store_policy"):
+                values["cute_store_policy"] = "default"
+            return [Config.from_dict(values)]
+        if load_packet * store_packet * store.load_tensor.dtype.itemsize > (
+            cls.REGISTER_TRANSPOSE_MAX_BYTES
+        ):
+            return []
+
+        # Size load threads to cover 64B (2 full sectors, e.g. 2 threads of
+        # 32B loads) so up to 16 store threads fit in the same 32-thread warp,
+        # coalescing 128B full cache-line stores without shared memory.
+        want_load_threads = max(1, 64 // load_bytes)
+        load_block = cls._block_size(spec, store.other, want_load_threads * load_packet)
+        if load_block % load_packet:
+            return []
+        load_threads = load_block // load_packet
+        if load_threads < 1:
+            return []
+
+        blocks = {store.other, store.contiguous, *store.batch}
+        orders = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks:
+                # Load's contiguous tile outermost (thread axis 0 / outer V-loop),
+                # store's contiguous tile next (thread axis 1 / inner V-loop),
+                # batch tiles after.
+                lead = [
+                    item.block_ids.index(store.other),
+                    item.block_ids.index(store.contiguous),
+                ]
+                orders[item.block_id] = [
+                    *lead,
+                    *(i for i in range(len(item.block_ids)) if i not in lead),
+                ]
+        if not orders:
+            return []
+
+        results: list[Config] = []
+        for target_threads in cls.REGISTER_TRANSPOSE_CTA_THREADS:
+            want_store_threads = max(
+                1,
+                min(
+                    target_threads // load_threads,
+                    cls.REGISTER_TRANSPOSE_MAX_STORE_THREADS,
+                ),
+            )
+            store_block = cls._block_size(
+                spec, store.contiguous, want_store_threads * store_packet
+            )
+            if store_block % store_packet:
+                continue
+            store_threads = store_block // store_packet
+            lane_threads = load_threads * store_threads
+            if lane_threads < 1 or lane_threads > cls.SEED_CTA_THREADS:
+                continue
+            sizes = cls._default_block_sizes(spec)
+            sizes.update({store.other: load_block, store.contiguous: store_block})
+            threads = {store.other: load_threads, store.contiguous: store_threads}
+            # Put any remaining threads of the target CTA budget on batch tiles
+            # (e.g. 4D [16, 16, 512, 64] where load_threads=1, store_threads=8),
+            # and keep unthreaded pure batch tiles at their natural minimum
+            # (typically 1) so 2D register transposes avoid serial batch loops.
+            budget = max(1, target_threads // lane_threads)
+            for block_id in reversed(store.batch):
+                item = spec.block_sizes.block_id_lookup(block_id)
+                frag = item._fragment(spec)
+                min_b = max(1, item.min_size)
+                if budget <= 1:
+                    b_size = min_b
+                else:
+                    want_batch = max(min_b, min(budget, frag.high, item.size_hint))
+                    b_size = 1 << (want_batch.bit_length() - 1)
+                sizes[block_id] = b_size
+                b_threads = min(b_size, budget)
+                threads[block_id] = max(1, b_threads)
+                budget = max(1, budget // threads[block_id])
+            if math.prod(threads.values()) > cls.SEED_CTA_THREADS:
+                continue
+            values = {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths,
+                    dict.fromkeys(blocks, 1)
+                    | {store.other: load_packet, store.contiguous: store_packet},
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+                ),
+                "loop_orders": _seq_config_list(spec.loop_orders, orders),
+            }
+            if spec.supports_config_key("cute_store_policy"):
+                values["cute_store_policy"] = "default"
+            cfg = Config.from_dict(values)
+            if cfg not in results:
+                results.append(cfg)
+        return results
 
     @staticmethod
     def _packet(

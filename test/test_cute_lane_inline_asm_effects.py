@@ -440,6 +440,20 @@ def test_producer_barriers_decline_a_divergent_enclosing_guard() -> None:
         split_lane_loop_reductions([wrapper])
 
 
+def test_producer_barriers_decline_a_guard_rebound_under_another_spelling() -> None:
+    # ``flag_1`` is the loop-output name of ``flag``: behind the loop the
+    # guard tests what the loop's last iteration bound for each thread.
+    loop, wrapper = ast.parse(
+        "for outer in range(4):\n    flag_1 = tid == 0\nif flag:\n    pass\n"
+    ).body
+    assert isinstance(wrapper, ast.If)
+    wrapper.body = [_snapshot_producer_loop()]
+    with pytest.raises(exc.BackendUnsupported, match="inline assembly"):
+        split_lane_loop_reductions(
+            [loop, wrapper], uniform_names={"flag"}, rename_groups={"flag_1": "flag"}
+        )
+
+
 def test_producer_declines_an_incomplete_outer_lane_snapshot() -> None:
     outer = _create_lane_loop("row_lane", 2, [_snapshot_producer_loop()])
     with pytest.raises(exc.BackendUnsupported, match="inline assembly"):

@@ -950,6 +950,13 @@ def cute_rank_sort_lines(
     re-read load (``cute_reread_index``); returns the statements (two
     initializations, then the candidate loop), the selected value and the
     selected position (0 where ``select_if`` is false).
+
+    The order is the one ``selection.ordered_selection`` states: a NaN is
+    above every number (last ascending, first descending), the two zeros
+    are equal, and equal elements, two NaNs among them, keep their
+    positions' order. A NaN compares false with everything, so a float rank
+    takes two terms of its own: without them a NaN ranked first next to the
+    true first element and the last ranks went to no element.
     """
     from ..compile_environment import CompileEnvironment
 
@@ -974,6 +981,31 @@ def cute_rank_sort_lines(
         return f"({expr} if {mask_expr} else {dtype_str}(0))"
 
     cmp_op = ">" if descending else "<"
+    # The probe orders first, or orders equal and sits earlier.
+    first = f"({probe_value} {cmp_op} {candidate_value})"
+    tied = f"({probe_value} == {candidate_value})"
+    candidate_lines: list[str] = []
+    probe_lines: list[str] = []
+    if load.dtype.is_floating_point:
+        candidate_nan = new_var("sort_candidate_nan")
+        probe_nan = new_var("sort_probe_nan")
+        # Ascending, a number is before a NaN; descending, a NaN before a number.
+        number, nan = (
+            (candidate_nan, probe_nan) if descending else (probe_nan, candidate_nan)
+        )
+        candidate_lines = [
+            f"    {candidate_nan} = {candidate_value} != {candidate_value}"
+        ]
+        # One statement per term: the DSL's rewrite of ``and`` / ``or``
+        # repeats a nested operand.
+        first_var = new_var("sort_first")
+        tied_var = new_var("sort_tied")
+        probe_lines = [
+            f"        {probe_nan} = {probe_value} != {probe_value}",
+            f"        {first_var} = {first} or ({nan} and not {number})",
+            f"        {tied_var} = {tied} or ({probe_nan} and {candidate_nan})",
+        ]
+        first, tied = first_var, tied_var
     # Positions past a masked block's end hold no element: they neither rank
     # before a candidate nor take a rank (``x[t, n]`` of a partial tile).
     probe_valid = "" if (valid := axis.valid(probe)) is None else f"({valid}) and "
@@ -984,10 +1016,12 @@ def cute_rank_sort_lines(
     loop_lines = [
         f"for {candidate} in {loop}:",
         f"    {candidate_value} = {reread(candidate)}",
+        *candidate_lines,
         f"    {candidate_rank} = {index_dtype}(0)",
         f"    for {probe} in {loop}:",
         f"        {probe_value} = {reread(probe)}",
-        f"        {before} = {probe_valid}(({probe_value} {cmp_op} {candidate_value}) or (({probe_value} == {candidate_value}) and ({probe} < {candidate})))",
+        *probe_lines,
+        f"        {before} = {probe_valid}({first} or ({tied} and ({probe} < {candidate})))",
         f"        {candidate_rank} = {candidate_rank} + ({index_dtype}(1) if {before} else {index_dtype}(0))",
         f"    {selected} = {candidate_valid}{candidate_rank} == {out_pos}"
         + ("" if select_if is None else f" and {select_if}"),
@@ -1479,12 +1513,16 @@ def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
 
 
 def _cute_scan_prepare_lane_direction(
-    state: CodegenState, geometry: _CuteScanGeometry, reverse: bool
+    geometry: _CuteScanGeometry, reverse: bool
 ) -> bool:
     """Claim the scan lane loop's traversal direction; reverse it if needed.
 
     Every parallel scan carried across a lane loop records the direction it
     needs; a later scan over the same lane loop must agree or it falls back.
+    The record belongs to the loop's owner
+    (``DeviceLoopOrGridState.scan_lane_directions``): a later loop over the
+    same block has the same lane variable, and lane loops of its own to
+    claim and reverse.
     Grid lane loops are reversed when ``wrap_body`` materializes them; device
     loop lane loops already exist and are rewritten in place.  The rewrite is
     transactional: every loop is checked first and nothing is mutated or
@@ -1499,7 +1537,7 @@ def _cute_scan_prepare_lane_direction(
     lane_var = geometry.lane_var
     if lane_var is None or geometry.lane_steps * geometry.vec_width <= 1:
         return True
-    directions = state.device_function.cute_state.lanes.scan_lane_directions
+    directions = geometry.owner.scan_lane_directions
     previous = directions.get(lane_var)
     if previous is not None:
         return previous == reverse
@@ -2244,7 +2282,7 @@ def _cute_try_parallel_scan(
             "block, whose two-pass split cannot carry the scan prefix (a "
             "config that puts the reduced block on threads avoids the lane loop)"
         )
-    if not _cute_scan_prepare_lane_direction(state, geometry, reverse):
+    if not _cute_scan_prepare_lane_direction(geometry, reverse):
         return "the lane loop cannot be visited in scan order"
     emitter = _CuteScanEmitter(state, geometry, helper_graph_info, reverse)
     streams = [

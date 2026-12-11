@@ -111,6 +111,7 @@ from ..fragment_knobs import register_fragment_warp_scan_coverage
 from ..search_surface import _rolls_a_byte_packet_row
 from ..search_surface import _splittable_store_tier_blocks
 from ..search_surface import sinks_vector_packets
+from .coalesced_transpose_copy import CuteCoalescedTransposeCopyHeuristic
 from .cute import CuteAffineScanHeuristic
 from .cute import CuteAsyncPersistentSubwarpRowsHeuristic
 from .cute import CuteAsyncStateLoadHeuristic
@@ -372,6 +373,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteRowRunsHeuristic,
     CuteRaggedKGemmHeuristic,
     CuteCompanionPipelineHeuristic,
+    CuteCoalescedTransposeCopyHeuristic,
 )
 
 

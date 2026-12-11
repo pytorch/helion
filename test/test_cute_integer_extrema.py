@@ -9,7 +9,10 @@ form from ``math_templates.nan_extremum_expr``.  The extrema of one
 expression are a chain too: the maxima and minima of a register program
 (``helion.runtime.cute.register_tensor``) compare int32 through the same
 keys.  ``torch.fmax`` / ``torch.fmin`` keep their signed form: the sorting
-network of a top-k is made of them."""
+network of a top-k is made of them.  The elementwise chains that stay wrong
+(KNOWN_GAPS.md, ptxas-signed-extrema-chains) are kept out of the sorts and
+bounded gathers that a tile's index, a squeeze or inline assembly make
+provable (the tests from ``test_sort_of_random_samples_compiles`` on)."""
 
 from __future__ import annotations
 
@@ -19,16 +22,20 @@ import itertools
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
 import helion
+from helion import exc
+from helion._compiler.cute.handler_ops import kernel_has_signed_integer_extrema
 from helion._compiler.cute.lane_loops.markers import _combine_expr
 from helion._compiler.cute.lane_loops.markers import _LaneReduceMarker
 from helion._compiler.cute.math_templates import nan_extremum_expr
 from helion._compiler.cute.resident_sequence import _combine as sequence_combine
+from helion._compiler.device_ir import DeviceIR
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.integer_extremum_kernels import LOOPED
@@ -36,6 +43,8 @@ from helion._testing.integer_extremum_kernels import NESTED
 from helion._testing.integer_extremum_kernels import ONE_WARP
 from helion._testing.integer_extremum_kernels import SEQUENCE
 from helion._testing.integer_extremum_kernels import SEQUENCE_FOUR_WARPS
+from helion._testing.integer_extremum_kernels import bool_extrema
+from helion._testing.integer_extremum_kernels import register_bool_extrema
 from helion._testing.integer_extremum_kernels import register_maxima_of_negated
 from helion._testing.integer_extremum_kernels import register_minima_of_negated
 from helion._testing.integer_extremum_kernels import row_argmin_of_negated
@@ -518,3 +527,239 @@ def test_a_register_program_takes_an_int32_extremum_over_unsigned_keys(
     for plain in (emitted(cutlass.Int64), emitted(cutlass.Int32, False)):
         assert plain.count(f"arith.{op}si") == 1 and "arith.xori" not in plain
     assert torch.cuda.is_initialized() == initialized
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", cute_rng_stream="word0"
+)
+def _random_order(seeds: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    # A random permutation per column: the sorted dim leads and the tile is
+    # the last dim, as in the kernel Inductor fuses for a batch shuffle.
+    count, columns = order.shape
+    for column in hl.tile(columns):
+        sample = hl.rand([count, column], seed=seeds[0])
+        _, index = torch.sort(sample.permute(1, 0), dim=-1)
+        order[:, column] = index.permute(1, 0).to(order.dtype)
+    return order
+
+
+def test_sort_of_random_samples_compiles() -> None:
+    """``hl.rand`` samples sort: their Philox products are pure inline
+    assembly over the tile's index, and the select ``hl.rand`` takes of its
+    words is no extremum to the gate that the tests below hold."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _random_order,
+            (torch.empty(1, dtype=torch.int64), torch.empty((4, 6), dtype=torch.int16)),
+        )
+        source = bound.to_code(bound.config_spec.default_config())
+    assert "fragment_topk_previous_rank" in source
+    assert "mul.hi.u32" in source
+    assert "sort_rank" not in source
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _extremum_beside_computed_keys(
+    x: torch.Tensor,
+    values: torch.Tensor,
+    indices: torch.Tensor,
+    other: torch.Tensor,
+    steps: int,
+    form: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sorts int32 keys that read the tile's index, pass a squeeze or come
+    out of inline assembly, in a kernel that takes a signed-integer extremum:
+    ``form`` says where."""
+    for row in hl.tile(values.size(0)):
+        lane = hl.arange(values.size(1))[None, :]
+        v = x[row, :]
+        if form == "of_the_index":
+            t = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            keys = torch.maximum(torch.maximum(-t, -(t * 2)), -(t + 1))
+        elif form == "before_the_index":
+            a, b, c = -v, -(v * 2), -(v + 1)
+            first = torch.where(a > b, a, b)
+            chain = torch.where(first > c, first, c)
+            keys = chain + row.index[:, None].to(torch.int32)
+        elif form == "before_a_squeeze":
+            chain = torch.maximum(torch.maximum(-v, -(v * 2)), -(v + 1))
+            keys = chain[:, :, None].squeeze(-1)
+        elif form == "select_of_copies":
+            t = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            a, b = -t, -(t * 2)
+            keys = torch.where(a > b, a.clone(), b)
+        elif form == "select_like_the_one_of_rand":
+            wide = (row.index[:, None] * 7 + lane * 5).to(torch.int64)
+            scaled = torch.sub(-wide, 1, alpha=2)
+            keys = torch.where(wide < 0, scaled, wide).to(torch.int32)
+        elif form == "of_inline_assembly":
+            keys = hl.inline_asm_elementwise(
+                "add.s32 $0, $1, $2;",
+                "=r,r,r",
+                [torch.maximum(-v, -(v * 2)), v],
+                dtype=torch.int32,
+                is_pure=True,
+                pack=1,
+            )
+        elif form == "fmax_in_a_store":
+            keys = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            other[row, :] = torch.fmax(-v, -(v * 2))
+        else:
+            keys = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            best = v
+            for _step in range(steps):
+                best = torch.maximum(best, -best)
+            other[row, :] = best
+        value, index = torch.sort(keys, dim=-1)
+        values[row, :] = value
+        indices[row, :] = index
+    return values, indices
+
+
+_GATE = "helion._compiler.cute.fragment_context.kernel_has_signed_integer_extrema"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "of_the_index",
+        "before_the_index",
+        "before_a_squeeze",
+        "select_of_copies",
+        "select_like_the_one_of_rand",
+        "of_inline_assembly",
+        "fmax_in_a_store",
+        "in_a_loop",
+    ],
+)
+def test_computed_keys_add_no_sort_to_a_kernel_with_an_integer_extremum(
+    form: str,
+) -> None:
+    """Keys that read a tile's index, pass a squeeze or come out of inline
+    assembly have a provable length only in a kernel that takes no
+    signed-integer extremum.  Chains of such extrema that the backend does
+    not key return wrong elements (KNOWN_GAPS.md,
+    ptxas-signed-extrema-chains), and these keys add no sort to a kernel that
+    can hold one, wherever the extremum is: taken of the index, taken before
+    the index or the squeeze joins the keys, written as a select of copies,
+    as the select ``hl.rand`` takes but for the ``alpha`` of its subtraction
+    (the kernels of that one sort:
+    ``test_sort_of_random_samples_compiles``), as an operand of the
+    assembly, as a ``torch.fmax`` in another statement, or in a loop's body.
+    Each form is a rank sort once the gate is off: the refusal is the gate's."""
+    x = torch.zeros((5, 8), dtype=torch.int32)
+    arguments = (
+        x,
+        torch.zeros_like(x),
+        torch.zeros((5, 8), dtype=torch.int64),
+        torch.zeros_like(x),
+        2,
+        form,
+    )
+    with cpu_render_target():
+        bound = cpu_bind(_extremum_beside_computed_keys, arguments)
+        with pytest.raises(exc.BackendUnsupported, match="torch.sort input"):
+            bound.to_code(bound.config_spec.default_config())
+        with patch(_GATE, return_value=False):
+            ungated = cpu_bind(_extremum_beside_computed_keys, arguments)
+            source = ungated.to_code(ungated.config_spec.default_config())
+    assert "fragment_topk_previous_rank" in source
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _extremum_beside_computed_gather(
+    x: torch.Tensor, steps: int, form: hl.constexpr
+) -> torch.Tensor:
+    """Gathers within int32 rows, in a kernel that takes a signed-integer
+    extremum.  ``form`` says which operand reads the tile's index."""
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        lane = hl.arange(x.size(1))[None, :]
+        v = x[row, :]
+        index = v.to(torch.int64) % x.size(1)
+        if form == "loaded":
+            out[row, :] = torch.gather(torch.maximum(-v, -(v * 2)), -1, index)
+        elif form == "source_of_the_index":
+            t = (row.index[:, None] * 7 + lane * 5).to(x.dtype)
+            out[row, :] = torch.gather(torch.maximum(-t, -(t * 2)), -1, index)
+        elif form == "index_of_the_index":
+            t = (row.index[:, None] * 7 + lane * 5).to(x.dtype)
+            computed = (t % x.size(1)).to(torch.int64)
+            out[row, :] = torch.gather(torch.maximum(-v, -(v * 2)), -1, computed)
+        else:
+            t = (row.index[:, None] * 7 + lane * 5).to(x.dtype)
+            left = v
+            for _step in range(steps):
+                left = torch.maximum(-t, -(t * 2)) + left
+                left = torch.gather(left, -1, left.to(torch.int64) % x.size(1))
+            out[row, :] = left
+    return out
+
+
+@pytest.mark.parametrize(
+    "form", ["loaded", "source_of_the_index", "index_of_the_index", "in_a_loop"]
+)
+def test_computed_operands_add_no_gather_to_a_kernel_with_an_integer_extremum(
+    form: str,
+) -> None:
+    """An operand that reads the tile's index has provable extents only in a
+    kernel that takes no signed-integer extremum.  A gather of loaded rows
+    that take one stays a bounded-gather root; one with the tile's index in
+    its source, in its index beside an extremum in its source, or in a loop's
+    body with the extremum, is a root only once the gate is off."""
+    x = torch.zeros((7, 8), dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(_extremum_beside_computed_gather, (x, 2, form))
+        roots = bound.config_spec.cute_fragment_bounded_gather_root_ids
+        assert bool(roots) == (form == "loaded")
+        with patch(_GATE, return_value=False):
+            ungated = cpu_bind(_extremum_beside_computed_gather, (x, 2, form))
+            assert ungated.config_spec.cute_fragment_bounded_gather_root_ids
+
+
+def test_a_kernel_that_is_being_lowered_counts_as_one_with_an_extremum() -> None:
+    """While ``lower_to_device_ir`` runs, the kernel's graphs may still grow
+    an extremum, and its host function has no device IR to read: computed
+    rows get no length then."""
+    node = torch.fx.Graph().placeholder("x")
+    with DeviceIR():
+        assert kernel_has_signed_integer_extrema(node)
+
+
+def test_the_extrema_of_two_bools_are_their_disjunction_and_conjunction() -> None:
+    """A ``cutlass.Boolean`` is one bit, which the DSL's extremum compares
+    as a signed number: True is below False, and ``cute.math.max`` of two
+    bools returned their conjunction.  ``torch.maximum``, ``torch.fmax`` and
+    a clamp from below are an or instead, the three minima an and."""
+    x = torch.empty(72, dtype=torch.bool)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(bool_extrema, (x, x))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "cute.math.max(" not in code and "cute.math.min(" not in code
+    operand = r"cutlass\.Boolean\(\w+\)"
+    assert len(re.findall(rf"= {operand} \| {operand}$", code, re.MULTILINE)) == 3
+    assert len(re.findall(rf"= {operand} & {operand}$", code, re.MULTILINE)) == 3
+
+
+def test_a_register_region_reads_its_bool_inputs_as_booleans() -> None:
+    """A bool tensor is bytes behind a ``Uint8`` pointer.  The register
+    region copied the raw byte into its ``cutlass.Boolean`` register tensor,
+    which the DSL refuses (``Type mismatch, store Int8 (-> Int8) to Tensor
+    with element type Boolean``); each of the three loads compares the byte
+    against zero, and the region's extrema are an and and an or."""
+    rows = torch.empty(16, 4, 8, dtype=torch.bool)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(register_bool_extrema, (rows, rows, rows))
+        code = bound.to_code(bound.config_spec.default_config())
+    # Three inputs and the result.
+    assert code.count("cute.make_rmem_tensor(8, cutlass.Boolean)") == 4
+    loads = re.findall(
+        r"^\s*register_input\w*\[\w+\] = (\w+)\[.*\] != cutlass\.Uint8\(0\)$",
+        code,
+        re.MULTILINE,
+    )
+    assert sorted(loads) == ["a", "b", "c"]
+    assert "cute.math.max(" not in code and "cute.math.min(" not in code
+    operand = r"cutlass\.Boolean\(\w+\)"
+    assert len(re.findall(rf"= {operand} & {operand}$", code, re.MULTILINE)) == 8
+    assert len(re.findall(rf"= {operand} \| {operand}$", code, re.MULTILINE)) == 8

@@ -24,8 +24,11 @@ its tensor orders it against every other access of that tensor.  It is never
 repeated: when it runs inside a loop its values ignore (below), it is pinned
 to the loop's first lane if the atomic is uniform along that loop's tile axis
 (``cute/atomic_ops.py`` records those loops on the call: the leader thread's
-first element is the tile's first, always in range), and the body is rejected
-otherwise.  A relaxed
+first element is the tile's first, always in range; a loop that a reverse
+scan runs backwards starts at the tile's last lane instead, which a partial
+tile leaves out of range, and the atomic is issued there all the same,
+because its guard holds no mask of an axis its index does not cover), and
+the body is rejected otherwise.  A relaxed
 atomic crosses accesses of other tensors; an acquire or release one orders
 every memory access against itself.  A statement with effects the pass cannot
 see whole (a barrier, a helper call of unknown purity, an atomic through a
@@ -63,10 +66,21 @@ tile's end).
 
 The transform fails closed.  A body containing compiler markers (lane
 reductions, branch-local vector loads: the passes expanding them match the
-full nest) keeps the original full nest.  When a statement has ordering
-conflicts on both sides of a loop, or a loop's single instance would have to
-sit on both sides of another, the
-full nest is kept.  Whichever nest is emitted, the placement or the original
+full nest) keeps the original full nest, unchecked: that pass rebuilds the
+nest.  Two markers are no such placeholders (``statements.read_placeholders``).
+The reduction of a device loop nested in the body over that loop's own tile:
+the lane split lowers it inside the nested loop's lane loop, wherever the
+nested loop stands.  The comparison of an ``hl.rand`` draw with a
+probability: the pass resolving it rewrites the call where it stands.  A
+body whose only markers are of these kinds is checked and placed like a body
+without markers, a nested loop by what it reads and a comparison as the
+register computation it is (a tile loop's carried update beside a nested
+loop's ``.sum(-1)`` or beside a dropout mask runs once per tile, outside the
+tile's lanes); only, its full nest stays when it is the tile program, so
+that the code of such a body does not change (``_full_nest_inexactness``).
+When a statement has ordering conflicts on both sides of a loop, or a loop's
+single instance would have to sit on both sides of another, the full nest is
+kept.  Whichever nest is emitted, the placement or the original
 one, is checked the same way: each of its loops repeats every statement it
 runs whose values do not depend on it once per iteration, which is the tile
 program's meaning only when the repetition is idempotent and no access to
@@ -112,28 +126,42 @@ from ...ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
 from .markers import _HELION_LANE_REDUCE_MARKER
+from .markers import HELION_LANE_KEPT_ATTR
+from .markers import _first_lane_test
+from .owner_guards import _has_impure_inline_asm
 from .statements import _METADATA_ATTRS
 from .statements import LOGGER_NAME
 from .statements import LanePlacement
 from .statements import LaneScope
+from .statements import _addressed_tensors
 from .statements import _analyze
+from .statements import _assigned_before
 from .statements import _carried_writes
 from .statements import _conflicts
 from .statements import _conjuncts
 from .statements import _depends
+from .statements import _exposed_reads
+from .statements import _held_pointer_tensors
 from .statements import _is_atomic_call
+from .statements import _is_collective_reduce
+from .statements import _is_movable
 from .statements import _iterates_device_range
 from .statements import _pointer_strategy_tensor
 from .statements import _propagate_dataflow_lanes
 from .statements import _propagate_dependence
+from .statements import _propagate_lane_dependence
 from .statements import _propagate_lanes
 from .statements import _simple_statements
 from .statements import _Statement
 from .statements import _structural_markers
+from .statements import _tensor_accesses
 from .statements import _tensor_names
 from .statements import _uniform_lanes_of
+from .statements import _writes_an_unnamed_tensor
+from .statements import read_placeholders
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
@@ -182,6 +210,20 @@ def _pinned(node: ast.AST, predicate: str) -> ast.AST | None:
             assert isinstance(inner, ast.stmt)
             return create(ast.If, test=node.test, body=[inner], orelse=node.orelse)
     return None
+
+
+def _only_issues_atomics(node: ast.AST) -> bool:
+    """Whether ``node`` is an atomic's expression statement, alone or as the
+    one statement of a chain of branches (the statements ``_pinned``
+    guards): it holds no work besides its atomics."""
+    if isinstance(node, ast.Expr):
+        return isinstance(node.value, ast.Call) and _is_atomic_call(node.value)
+    return (
+        isinstance(node, ast.If)
+        and len(node.body) == 1
+        and all(isinstance(child, ast.Pass) for child in node.orelse)
+        and _only_issues_atomics(node.body[0])
+    )
 
 
 def _unpinnable(node: ast.AST, lane_vars: list[str]) -> str:
@@ -308,7 +350,13 @@ def _pin_repeated_atomics(
     atomic is uniform on, issuing it at the loop's first lane and first
     vector lane is the tile program: the leader thread's first element is the
     tile's first along that axis, always in range, and a value that merely
-    reads the loop's mask is the tile's value there.  The guard makes the
+    reads the loop's mask is the tile's value there.  The first lane of a
+    loop that a reverse scan runs backwards is the tile's last, which a
+    partial tile leaves out of range.  The pin is the tile program there
+    because the atomic's statement reads no mask of that loop: its guard
+    holds the masks of the axes its index covers and no other
+    (``atomic_ops._cute_active_mask_predicate``), and a value over the
+    loop's axis would make the atomic vary along it.  The guard makes the
     statement read the loop's coordinates, so it counts as varying with the
     loop from here on.  Any other repeated loop rejects the body, as does a
     pin that reorders the atomic against other accesses of its tensors
@@ -382,12 +430,12 @@ def pin_atomics_left_in_lane_loops(body: list[ast.AST]) -> None:
     cached load) stays inside it and would run once per iteration.  Pinned
     before the split, an atomic would read the lane through its guard and
     lose the hoist.  Each such statement directly inside a lane loop's body
-    is pinned (``_pin_uniform_atomics``); one nested deeper (in a branch or a
-    device loop) rejects the body.  ``body`` is updated in place.
+    is pinned to the loops' first iterations (``_pin_uniform_atomics``,
+    ``_first_lane_test``); one nested deeper (in a branch or a device loop)
+    rejects the body.  ``body`` is updated in place.
     """
 
     def visit(statements: list[ast.AST], loops: list[ast.For]) -> None:
-        lane_vars = [ast.unparse(loop.target) for loop in loops]
         direct = bool(loops) and statements is loops[-1].body
         for position, node in enumerate(statements):
             if isinstance(node, ast.For) and getattr(
@@ -398,8 +446,8 @@ def pin_atomics_left_in_lane_loops(body: list[ast.AST]) -> None:
             guarded = _pin_uniform_atomics(
                 node,
                 {
-                    lane_var: f"{lane_var} == 0" if direct else ""
-                    for lane_var in lane_vars
+                    ast.unparse(loop.target): _first_lane_test(loop) if direct else ""
+                    for loop in loops
                 },
                 {ast.unparse(loop.target): loop.body for loop in loops},
             )
@@ -420,14 +468,17 @@ def _pin_atomics_beside_compiler_markers(
     """Pin the atomics of a body the distribution leaves to a later pass.
 
     A body holding ``_helion_*`` placeholders (``markers``: a collective
-    matmul's ``_helion_pending_collective_mma``) is neither redistributed nor
-    checked; its caller wraps the full nest of ``scopes`` around it.  Each
-    top-level statement of ``body`` with an atomic uniform along one of those
-    loops (a tile counter beside the matmul's epilogue) is pinned to their
-    first lanes (``_pin_uniform_atomics``, ``LaneScope.first_lane``).  A body
-    holding only ``_helion_lane_reduce`` markers is left to the split that
-    rebuilds its loops (``pin_atomics_left_in_lane_loops``).  ``body`` is
-    updated in place.
+    matmul's ``_helion_pending_collective_mma``) that the distribution does
+    not read is neither redistributed nor checked; its caller wraps the full
+    nest of ``scopes`` around it.  Each top-level statement of ``body`` with
+    an atomic uniform along one of those loops (a tile counter beside the
+    matmul's epilogue) is pinned to their first lanes
+    (``_pin_uniform_atomics``, ``LaneScope.first_lane``).  A body whose
+    placeholders the distribution reads (``read_placeholders``) is pinned
+    the same way first, and then checked and, where its nest is not the
+    tile program, placed.  A body holding only ``_helion_lane_reduce``
+    markers is left to the split that rebuilds its loops
+    (``pin_atomics_left_in_lane_loops``).  ``body`` is updated in place.
     """
     if markers <= {_HELION_LANE_REDUCE_MARKER}:
         return
@@ -816,6 +867,32 @@ def _relative_order(first: _Statement, second: _Statement) -> str | None:
     return None
 
 
+def _combines_registers(call: ast.Call) -> bool:
+    """A combine of register values across threads or lanes: a collective
+    reduce (``_is_collective_reduce``), or the reduction over a lane loop
+    that a later pass expands.  It takes values and returns one; its
+    shuffles, shared memory and barriers are its own."""
+    return _is_collective_reduce(call) or (
+        isinstance(call.func, ast.Name) and call.func.id == _HELION_LANE_REDUCE_MARKER
+    )
+
+
+def _has_unseen_accesses(statement: _Statement) -> bool:
+    """Whether ``statement`` may read or write a tensor out of the pass's
+    sight: a pinned statement, unless all that pins it are combines of
+    register values (``_combines_registers``).
+
+    A call of unknown effects may reach a tensor it does not name, through
+    a pointer an earlier statement kept in a register, so a statement
+    pinned by one counts as reading and writing every tensor it mentions.
+    A loop pinned only by the cross-thread sum of a matmul or by a nested
+    lane loop's reduction has no such call: its accesses are its loads and
+    stores, which are in view (``tensors_read``, ``tensors_written``)."""
+    return statement.pinned and not _is_movable(
+        statement.node, also=_combines_registers
+    )
+
+
 def _repetition_conflict(
     repeated: _Statement, other: _Statement, other_varies: bool, shared: Iterable[str]
 ) -> str | None:
@@ -823,13 +900,16 @@ def _repetition_conflict(
 
     ``other`` either varies with the loop (a per-lane access, whose earlier
     and later iterations surround every repetition) or is repeated alongside
-    (the same access every iteration).
+    (the same access every iteration).  A statement with accesses the pass
+    cannot see reads and writes every tensor (``_has_unseen_accesses``).
     """
+    unseen = _has_unseen_accesses(repeated)
+    other_unseen = _has_unseen_accesses(other)
     for tensor in sorted(shared):
-        writes = repeated.pinned or tensor in repeated.tensors_written
-        reads = repeated.pinned or tensor in repeated.tensors_read
-        other_writes = other.pinned or tensor in other.tensors_written
-        other_reads = other.pinned or tensor in other.tensors_read
+        writes = unseen or tensor in repeated.tensors_written
+        reads = unseen or tensor in repeated.tensors_read
+        other_writes = other_unseen or tensor in other.tensors_written
+        other_reads = other_unseen or tensor in other.tensors_read
         if not (writes or other_writes):
             continue
         order = _relative_order(other, repeated)
@@ -903,6 +983,7 @@ def _inexact_repeated_loop(
     attached: list[_Statement],
     renames: Mapping[str, str],
     surrounding: Sequence[tuple[int, _Statement, bool]],
+    ahead: Sequence[_Statement] | None = None,
 ) -> str | None:
     """Why repeating ``loop``, whose values change with ``scope``'s lane, once per lane is observable inside it.
 
@@ -924,7 +1005,11 @@ def _inexact_repeated_loop(
     the loop's accumulators are initialized within the pass; one
     carried in from outside the lane loop (an enclosing device loop's
     carry, read before the pass assigns it) is updated once per pass
-    (``_carried_writes``).  A statement of unknown effects whose
+    (``_carried_writes``).  What the pass assigns first is what it runs
+    before the loop: the ``surrounding`` statements numbered below the
+    loop, or ``ahead`` when the loop is no statement of that list (a loop
+    inside a branch has its position among the branch's statements, and
+    the loop list's statements have theirs).  A statement of unknown effects whose
     operands ignore the lane may read or write its tensors in every
     pass: it meets any other access of them in the loop.  Each pass
     also runs between the statements around the loop (``surrounding``: each
@@ -962,9 +1047,13 @@ def _inexact_repeated_loop(
     varying = [lane_var in lanes for lanes in dependences[-len(inside) :]]
     # A variable the pass reads before assigning it is carried in from
     # outside the lane loop, where no pass initializes it again.
-    prefix = sorted(
-        (other for _, other, _ in surrounding if 0 <= other.index < loop.index),
-        key=operator.attrgetter("index"),
+    prefix = (
+        sorted(
+            (other for _, other, _ in surrounding if 0 <= other.index < loop.index),
+            key=operator.attrgetter("index"),
+        )
+        if ahead is None
+        else list(ahead)
     )
     carried = _carried_writes(
         [*(other.node for other in prefix), *(statement.node for statement in inside)],
@@ -1110,6 +1199,7 @@ def _inexact_repeated_branch(
     scope: LaneScope,
     attached: list[_Statement],
     renames: Mapping[str, str],
+    carried: frozenset[str],
 ) -> str | None:
     """Why repeating ``branch``, whose values change with ``scope``'s lane, once per lane is observable inside it.
 
@@ -1125,9 +1215,17 @@ def _inexact_repeated_branch(
     statements (nested branches flattened, a device loop kept whole and
     checked as one, ``_inexact_repeated_loop``) are checked in program order
     against each other and, from the branch's position, against the loop's
-    other statements; a side some lanes skip only drops repetitions, and a
-    statement guarded by the loop's first-lane predicate (an atomic
-    ``_pin_repeated_atomics`` pinned) runs once.
+    other statements.  Whether one changes with the lane is closed over the
+    simple statements of such a loop all the same
+    (``_propagate_lane_dependence``): a loop that adds up a value per element
+    and a value per tile changes with the lane, the name it assigns per tile
+    does not, and an update of a carried value by that name after the loop
+    is the same in every lane.  A side some lanes skip only drops
+    repetitions, and a statement guarded by the loop's first-lane predicate
+    (an atomic ``_pin_repeated_atomics`` pinned) runs once.  ``carried`` names the
+    variables the branch assigns that the lane's pass may have read before
+    (``_carried_writes``): a statement of a side that assigns one without
+    varying with the lane updates a loop-carried value once per lane.
     """
     lane_var = scope.lane_var
     items = _branch_items(cast("ast.If", branch.node))
@@ -1148,14 +1246,15 @@ def _inexact_repeated_branch(
     ]
     setup = [_analyze(-1, node, renames) for node in scope.setup]
     everything = [*around, *setup, *attached, *inside]
-    seeds = [
-        {lane_var} if statement.reads & scope.coordinates else set()
-        for statement in everything
-    ]
-    dependences = _propagate_dependence(everything, seeds, scope.masks)
+    # A loop is one item of the branch and is checked as one.  Read as one
+    # statement in the closure too, it would give every name it assigns the
+    # lanes of everything it reads, and an update fed by its per-tile result
+    # would count as per-lane work, which the rules below skip.
+    changes = _propagate_lane_dependence(everything, scope, renames)
+    changes = changes[-len(inside) :]
     varying = [
-        statement.pinned or lane_var in lanes
-        for statement, lanes in zip(inside, dependences[-len(inside) :], strict=True)
+        statement.pinned or change
+        for statement, change in zip(inside, changes, strict=True)
     ]
     for statement, varies, (_node, guards) in zip(inside, varying, items, strict=True):
         if varies:
@@ -1176,8 +1275,23 @@ def _inexact_repeated_branch(
                         if other is not branch
                     ),
                 ]
+                # Each pass runs the loop list's statements ahead of the
+                # branch, then the branch's own ahead of the loop.  The two
+                # lists are numbered apart, so the loop's position among the
+                # branch's statements says nothing about the first.
+                ahead = [
+                    *sorted(
+                        (
+                            other
+                            for other, _ in executed
+                            if 0 <= other.index < branch.index
+                        ),
+                        key=operator.attrgetter("index"),
+                    ),
+                    *(other for other in inside if other.index < statement.index),
+                ]
                 reason = _inexact_repeated_loop(
-                    statement, context, scope, attached, renames, surrounding
+                    statement, context, scope, attached, renames, surrounding, ahead
                 )
                 if reason is not None:
                     return reason
@@ -1194,6 +1308,8 @@ def _inexact_repeated_branch(
                 f"{ast.unparse(statement.node)} depends on its own result and "
                 f"would repeat once per {lane_var} inside a branch"
             )
+        if updated := (carried & statement.writes) - statement.subscripted:
+            return f"{_repeated_carry(statement, updated, lane_var)} inside a branch"
         # Against the loop's other statements the branch's position orders it.
         at_branch = dataclasses.replace(statement, index=branch.index)
         pairs = [
@@ -1225,6 +1341,7 @@ def _inexact_nest(
     *,
     full_nest: bool,
     renames: Mapping[str, str],
+    deferred_atomics: bool = False,
 ) -> str | None:
     """Why the emitted lane loop nest computes something other than the program.
 
@@ -1248,8 +1365,17 @@ def _inexact_nest(
     it.  Run for the nest the caller emits: the original one, or the
     placement, in which a statement runs inside the loops of ``lanes`` and an
     inner loop's instance nests inside an outer loop's when a statement runs
-    in both.
+    in both.  With ``deferred_atomics`` an atomic that is uniform along a
+    loop is no finding of that loop: a later pass issues it at the loop's
+    first lane (``_full_nest_inexactness``).  What else its statement does
+    is checked like any statement's.  Nor, then, is a lane-invariant load
+    that a per-lane atomic on its tensor precedes (``_loaded_behind_atomic``).
     """
+    # That a repeated statement starts afresh in every pass is proven from
+    # the statements; the effect of an inline asm the kernel declares impure
+    # is not known, and its nest is judged as it always was, by every name a
+    # statement reads before assigning it.
+    opaque = any(_has_impure_inline_asm(s.node) for s in statements)
     for depth, scope in enumerate(scopes):
         lane_var = scope.lane_var
         inside = [s for s in statements if full_nest or lane_var in s.lanes]
@@ -1270,6 +1396,13 @@ def _inexact_nest(
             zip(
                 (id(s) for s in body),
                 _carried_writes([s.node for s in body], renames),
+                strict=True,
+            )
+        )
+        defined = dict(
+            zip(
+                (id(s) for s in body),
+                _assigned_before([s.node for s in body], renames),
                 strict=True,
             )
         )
@@ -1306,15 +1439,34 @@ def _inexact_nest(
                         scope,
                         attached[lane_var],
                         renames,
+                        carried[id(statement)],
                     )
                     if reason is not None:
                         return reason
                 continue
             if statement.atomic:
-                return _repeated_atomic(statement, lane_var)
-            if (statement.exposed_reads & statement.writes) - statement.subscripted or (
-                statement.tensors_read & statement.tensors_written
-            ):
+                if not (deferred_atomics and lane_var in statement.uniform_lanes):
+                    return _repeated_atomic(statement, lane_var)
+                if _only_issues_atomics(statement.node):
+                    continue
+            # A name the statement reads before assigning it holds an
+            # earlier pass's value only when no earlier statement of this
+            # pass assigned it: a loop that adds up into an accumulator
+            # the pass has just initialized starts afresh in every lane.
+            own = (
+                (
+                    statement.exposed_reads
+                    if opaque
+                    else _exposed_reads(
+                        [statement.node],
+                        defined.get(id(statement), frozenset()),
+                        renames,
+                        loop_bodies=True,
+                    )
+                )
+                & statement.writes
+            ) - statement.subscripted
+            if own or (statement.tensors_read & statement.tensors_written):
                 return (
                     f"{ast.unparse(statement.node)} depends on its own result and "
                     f"would repeat once per {lane_var}"
@@ -1327,12 +1479,52 @@ def _inexact_nest(
                 if other is statement:
                     continue
                 shared = statement.tensors & other.tensors
+                if deferred_atomics and other_varies:
+                    shared -= _loaded_behind_atomic(statement, other, renames)
                 if not shared:
                     continue
                 reason = _repetition_conflict(statement, other, other_varies, shared)
                 if reason is not None:
                     return f"{reason} once per {lane_var}"
     return None
+
+
+def _loaded_behind_atomic(
+    repeated: _Statement, other: _Statement, renames: Mapping[str, str]
+) -> set[str]:
+    """The tensors that ``repeated`` only loads and that ``other``, an
+    atomic statement standing before it, writes through atomic calls only:
+    a tensor an atomic call addresses (its pointer operand) and no other
+    write of ``other`` touches.  A plain store beside the atomic keeps its
+    conflict, whichever element of the tensor either addresses, and one
+    whose tensor no name tells (``_writes_an_unnamed_tensor``) keeps every
+    conflict.
+
+    In a body behind placeholders (``deferred_atomics``) such a load is no
+    finding of the full nest: the nest was kept unchecked before the
+    distribution read the placeholders, and the thread-barrier pass orders
+    each lane's load after that lane's atomic.  The load then reads the
+    atomics of the lanes up to its own, which is the program's value where
+    the first lane's atomic writes the element and not where a later
+    lane's does; telling the two apart takes the lane each atomic writes
+    (KNOWN_GAPS.md, cute-load-behind-per-lane-atomics-reads-early-lanes).
+    """
+    if not other.atomic or _has_unseen_accesses(repeated):
+        return set()
+    if _relative_order(other, repeated) != "before":
+        return set()
+    if _writes_an_unnamed_tensor(other.node, skip=_is_atomic_call):
+        # A plain store whose tensor no name tells may write any of them.
+        return set()
+    updated = {
+        renames.get(tensor, tensor)
+        for call in ast.walk(other.node)
+        if isinstance(call, ast.Call) and _is_atomic_call(call)
+        for tensor in _addressed_tensors(call.args[0])
+    }
+    _, otherwise = _tensor_accesses(other.node, skip=_is_atomic_call)
+    updated -= {renames.get(tensor, tensor) for tensor in otherwise}
+    return set(repeated.tensors_read & updated) - repeated.tensors_written
 
 
 def _require_exact_nest(
@@ -1342,11 +1534,18 @@ def _require_exact_nest(
     *,
     full_nest: bool,
     renames: Mapping[str, str],
+    last_candidate: bool = False,
 ) -> None:
+    """Raise unless the nest is the tile program.  ``last_candidate`` says
+    the other nest is none either: the full nest is checked after no
+    placement was found, or the placement after the full nest failed
+    (``unplaceable_nest_error``)."""
     reason = _inexact_nest(
         statements, scopes, attached, full_nest=full_nest, renames=renames
     )
     if reason is not None:
+        if last_candidate:
+            raise unplaceable_nest_error(reason)
         raise inexact_nest_error(reason)
 
 
@@ -1354,9 +1553,27 @@ def _prepare(
     body: list[ast.AST],
     scopes: list[LaneScope],
     rename_groups: Mapping[str, str],
+    reduces: frozenset[int] = frozenset(),
+    *,
+    unnamed_writes_every_tensor: bool = False,
 ) -> tuple[list[_Statement], list[LaneScope], dict[str, list[_Statement]]]:
+    """The statements of ``body`` analyzed, and the scopes and their attached
+    statements.  With ``unnamed_writes_every_tensor`` (a body that
+    origin/main leaves whole: behind placeholders the distribution reads, a
+    lane loop the lane split keeps whole, a root body whose lane loop a
+    reverse scan reversed) a write whose tensor no name tells
+    (``_writes_an_unnamed_tensor``: a store through a pointer of unknown
+    origin) writes every tensor of the body."""
+
     def canonical(names: Iterable[str]) -> frozenset[str]:
         return frozenset(rename_groups.get(name, name) for name in names)
+
+    unnamed_writes = (
+        frozenset().union(*(_tensor_names(node) for node in body))
+        if unnamed_writes_every_tensor
+        else None
+    )
+    held = _held_pointer_tensors(body)
 
     scopes = [
         dataclasses.replace(
@@ -1368,7 +1585,15 @@ def _prepare(
         for scope in scopes
     ]
     statements = [
-        _analyze(index, node, rename_groups) for index, node in enumerate(body)
+        _analyze(
+            index,
+            node,
+            rename_groups,
+            reduces=reduces,
+            unnamed_writes=unnamed_writes,
+            held=held,
+        )
+        for index, node in enumerate(body)
     ]
     attached = {
         scope.lane_var: [_analyze(-1, node, rename_groups) for node in scope.attached]
@@ -1390,6 +1615,7 @@ def _prepare(
             ]
             for scope in scopes
         },
+        rename_groups,
     )
     return statements, scopes, attached
 
@@ -1399,6 +1625,9 @@ def distribute_lane_loops(
     scopes: list[LaneScope],
     *,
     rename_groups: Mapping[str, str],
+    keep_exact: bool = False,
+    uniform_comparison: str | None = None,
+    unnamed_writes_every_tensor: bool = False,
 ) -> list[ast.AST | LanePlacement] | None:
     """Place ``body`` statements inside only the lane loops they depend on.
 
@@ -1413,16 +1642,54 @@ def distribute_lane_loops(
     values ignore it around per-lane accesses of the same tensor, or an
     atomic sits in a loop its values ignore without being uniform along it
     (see the module docstring).  An atomic pinned to a loop's first lane
-    replaces its statement in ``body``.  A body holding a ``_helion_*``
-    placeholder is left to the pass expanding it, only its atomics pinned
-    (``_pin_atomics_beside_compiler_markers``).
+    replaces its statement in ``body``.
+
+    With ``keep_exact`` the full nest stays whenever it is the tile program,
+    and the body is placed only when it is not: for a nest built around the
+    body before the body existed (a device loop's lane loops,
+    ``check_lane_loop_nest``).
+
+    A body holding a ``_helion_*`` placeholder is left to the pass expanding
+    it, only its atomics pinned (``_pin_atomics_beside_compiler_markers``).
+    The reduction of a device loop nested in the body and the comparison of
+    an ``hl.rand`` draw are no such placeholders (``read_placeholders``):
+    a body whose placeholders are all of these kinds is checked and placed
+    with each of them read as the register computation of its operands,
+    and keeps its full nest while that is the tile program, as with
+    ``keep_exact`` (the generated code of such a body stays what it was);
+    when neither nest is the tile program it is rejected like any other.
+    ``uniform_comparison`` names the comparison's placeholder, or is None
+    when the device function has none.  The caller gets it from the backend
+    (``Backend.uniform_comparison_placeholder``): this module serves every
+    backend with lane loops and reads no backend's state.
     """
     if not body or not scopes:
         return None
-    if markers := _structural_markers(body):
-        _pin_atomics_beside_compiler_markers(body, scopes, markers)
+    read = _placeholders_read(body, scopes, uniform_comparison)
+    if read is None:
         return None
-    statements, scopes, attached = _prepare(body, scopes, rename_groups)
+    reduces, placeholders = read
+    keep_exact = keep_exact or placeholders
+    unnamed_writes_every_tensor = unnamed_writes_every_tensor or placeholders
+    if keep_exact and (
+        _full_nest_inexactness(
+            body,
+            scopes,
+            rename_groups,
+            reduces,
+            deferred_atomics=placeholders,
+            unnamed_writes_every_tensor=unnamed_writes_every_tensor,
+        )
+        is None
+    ):
+        return None
+    statements, scopes, attached = _prepare(
+        body,
+        scopes,
+        rename_groups,
+        reduces,
+        unnamed_writes_every_tensor=unnamed_writes_every_tensor,
+    )
     placement = None
     if _propagate_lanes(statements, scopes, attached):
         _pin_repeated_atomics(
@@ -1445,14 +1712,24 @@ def distribute_lane_loops(
         )
         _attribute_sites(statements, scopes, attached)
         _require_exact_nest(
-            statements, scopes, attached, full_nest=True, renames=rename_groups
+            statements,
+            scopes,
+            attached,
+            full_nest=True,
+            renames=rename_groups,
+            last_candidate=True,
         )
         return None
     # A placement is not exact by construction: an inner loop nested in an
     # outer one by ``requires`` runs its statements inside the outer loop
     # whether or not their values change with it.
     _require_exact_nest(
-        statements, scopes, attached, full_nest=False, renames=rename_groups
+        statements,
+        scopes,
+        attached,
+        full_nest=False,
+        renames=rename_groups,
+        last_candidate=keep_exact,
     )
     every = {scope.lane_var for scope in scopes}
     if all(statement.lanes == every for statement in statements):
@@ -1461,19 +1738,192 @@ def distribute_lane_loops(
     return placement
 
 
+def _placeholders_read(
+    body: list[ast.AST], scopes: list[LaneScope], uniform_comparison: str | None
+) -> tuple[frozenset[int], bool] | None:
+    """How the distribution reads the placeholders of ``body``: the calls it
+    reads as register computations of their operands (``read_placeholders``)
+    and whether ``body`` holds a placeholder at all, or None for a body with
+    a placeholder it does not read, which is left to the pass expanding it.
+
+    The atomics of a body with placeholders other than lane reductions are
+    pinned first, as they have always been
+    (``_pin_atomics_beside_compiler_markers``); ``body`` is updated in place.
+    """
+    markers = _structural_markers(body)
+    if not markers:
+        return frozenset(), False
+    _pin_atomics_beside_compiler_markers(body, scopes, markers)
+    read = read_placeholders(body, uniform_comparison)
+    return None if read is None else (read, True)
+
+
+def _full_nest_inexactness(
+    body: list[ast.AST],
+    scopes: list[LaneScope],
+    rename_groups: Mapping[str, str],
+    reduces: frozenset[int],
+    *,
+    deferred_atomics: bool,
+    unnamed_writes_every_tensor: bool = False,
+) -> str | None:
+    """Why the full lane loop nest of ``body`` is not the tile program, or
+    None; the calls of ``reduces`` are read as register computations of
+    their operands (``read_placeholders``).
+
+    A body without placeholders gets its atomics pinned: one that is uniform
+    along a loop is issued at the loop's first lane (``body`` is updated in
+    place).  With ``deferred_atomics``, for a body that holds placeholders,
+    nothing is pinned.  Such a body used to keep its full nest unchecked,
+    and an atomic of it that is uniform along a loop is issued at that
+    loop's first lane, or rejected, by the lane split that lowers its
+    reductions (``pin_atomics_left_in_lane_loops``), or has been pinned by
+    the caller beside any other placeholder
+    (``_pin_atomics_beside_compiler_markers``): that atomic's own repetition
+    is not reported, everything else its statement does is
+    (``_inexact_nest``).
+    """
+    statements, prepared, attached = _prepare(
+        body,
+        scopes,
+        rename_groups,
+        reduces,
+        unnamed_writes_every_tensor=unnamed_writes_every_tensor or deferred_atomics,
+    )
+    _propagate_lanes(statements, prepared, attached)
+    if not deferred_atomics:
+        _pin_repeated_atomics(
+            body, statements, prepared, attached, rename_groups, full_nest=True
+        )
+    _attribute_sites(statements, prepared, attached)
+    return _inexact_nest(
+        statements,
+        prepared,
+        attached,
+        full_nest=True,
+        renames=rename_groups,
+        deferred_atomics=deferred_atomics,
+    )
+
+
+def place_kept_lane_loops(
+    body: list[ast.AST],
+    *,
+    rename_groups: Mapping[str, str],
+    masks: Collection[str],
+) -> list[ast.AST]:
+    """Make every lane loop the lane split kept whole the tile program, or
+    reject it.
+
+    A body that reduces over its own lanes is not checked when its nest is
+    built: the lane split rebuilds that nest.  Where the split keeps the
+    lane loop whole instead (``HELION_LANE_KEPT_ATTR``: each lane finalizes
+    its share of the reduction and a carry across the lanes adds the shares
+    up), its proof covers the readers of the reductions and nothing else,
+    and the loop still repeats every other statement once per lane: a
+    counter of the tiles beside the reduction advanced once per element.
+    The kept loop is one lane loop around its body, with the reductions
+    finalized, so it is checked and placed like any nest
+    (``_inexact_nest``, ``_place``).  A lane's share changes with the lane
+    whatever it is computed from (the same addend in every lane is still
+    added once per lane), so the names holding the shares count as
+    coordinates of the loop.  ``masks`` names the tile masks of the device
+    function (``TileStrategy.tile_mask_names``).
+    """
+    result: list[ast.AST] = []
+    for node in body:
+        for field in ("body", "orelse", "finalbody"):
+            children = getattr(node, field, None)
+            if isinstance(children, list) and all(
+                isinstance(child, ast.stmt) for child in children
+            ):
+                setattr(
+                    node,
+                    field,
+                    place_kept_lane_loops(
+                        children, rename_groups=rename_groups, masks=masks
+                    ),
+                )
+        shares = getattr(node, HELION_LANE_KEPT_ATTR, None)
+        if shares is None:
+            result.append(node)
+            continue
+        delattr(node, HELION_LANE_KEPT_ATTR)
+        assert isinstance(node, ast.For) and isinstance(node.target, ast.Name)
+        result.extend(_place_kept_lane_loop(node, shares, rename_groups, masks))
+    return result
+
+
+def _place_kept_lane_loop(
+    loop: ast.For,
+    shares: frozenset[str],
+    rename_groups: Mapping[str, str],
+    masks: Collection[str],
+) -> list[ast.AST]:
+    assert isinstance(loop.target, ast.Name)
+    lane_var = loop.target.id
+    body = cast("list[ast.AST]", list(loop.body))
+    names = frozenset({lane_var, *shares})
+    scope = LaneScope(
+        lane_var,
+        names,
+        coordinates=names,
+        first_lane=_first_lane_test(loop),
+        masks=frozenset(masks) & frozenset(ReadWrites.from_list(body).writes),
+    )
+    statements, scopes, attached = _prepare(
+        body, [scope], rename_groups, unnamed_writes_every_tensor=True
+    )
+    _propagate_lanes(statements, scopes, attached)
+    _attribute_sites(statements, scopes, attached)
+    reason = _inexact_nest(
+        statements, scopes, attached, full_nest=True, renames=rename_groups
+    )
+    if reason is None:
+        return [loop]
+    placement = _place(statements, list(scopes), attached)
+    if (
+        placement is None
+        or all(lane_var in statement.lanes for statement in statements)
+        or _inexact_nest(
+            statements, scopes, attached, full_nest=False, renames=rename_groups
+        )
+        is not None
+    ):
+        raise unplaceable_nest_error(reason)
+    log.debug("lane loop kept whole by the lane split redistributed: %s", reason)
+    result: list[ast.AST] = []
+    for item in placement:
+        if isinstance(item, LanePlacement):
+            loop.body = cast("list[ast.stmt]", item.items)
+            result.append(loop)
+        else:
+            result.append(item)
+    return result
+
+
 def check_full_nest(
     body: list[ast.AST],
     scopes: list[LaneScope],
     *,
     rename_groups: Mapping[str, str],
+    uniform_comparison: str | None = None,
+    unnamed_writes_every_tensor: bool = False,
 ) -> None:
     """Raise ``BackendUnsupported`` unless the full lane loop nest of ``body`` is exact.
 
     For a caller that falls back to that nest after a placement it cannot
     use; ``distribute_lane_loops`` performs the same check itself whenever it
-    keeps the nest.  Pins the atomics of ``body`` like that function does.
+    keeps the nest.  Pins the atomics of ``body`` like that function does,
+    and reads the same placeholders (``uniform_comparison``).
     """
-    reason = full_nest_inexactness(body, scopes, rename_groups=rename_groups)
+    reason = full_nest_inexactness(
+        body,
+        scopes,
+        rename_groups=rename_groups,
+        uniform_comparison=uniform_comparison,
+        unnamed_writes_every_tensor=unnamed_writes_every_tensor,
+    )
     if reason is not None:
         raise inexact_nest_error(reason)
 
@@ -1485,32 +1935,48 @@ def inexact_nest_error(reason: str) -> exc.BackendUnsupported:
     )
 
 
+def unplaceable_nest_error(reason: str) -> exc.BackendUnsupported:
+    """``inexact_nest_error`` for a nest whose statements the distribution
+    has also tried to place, each inside only the loops it depends on,
+    without getting the tile program: the body has no lane nest."""
+    return exc.BackendUnsupported(
+        "cute",
+        f"the lane loop nest is not the tile program: {reason} (the program "
+        "runs each statement over the whole tile; a thread runs the loop's "
+        "body once per element of its part of the tile, one after the other, "
+        "and placing each statement inside only the loops it depends on "
+        "does not give the tile program either)",
+    )
+
+
 def full_nest_inexactness(
     body: list[ast.AST],
     scopes: list[LaneScope],
     *,
     rename_groups: Mapping[str, str],
+    uniform_comparison: str | None = None,
+    unnamed_writes_every_tensor: bool = False,
 ) -> str | None:
     """Why the full lane loop nest of ``body`` is not the tile program, or None.
 
-    ``check_full_nest`` without the raise, for a nest built around ``body``
-    before it existed (a device loop's lane loops,
-    ``DeviceLoopState.check_lane_loop_nest``), which is redistributed when
-    inexact.  Pins the atomics of ``body`` the same way.
+    ``check_full_nest`` without the raise.  Pins the atomics of ``body`` the
+    same way.  None for a body holding a ``_helion_*`` placeholder, which
+    the pass expanding it rebuilds, unless the distribution reads its
+    placeholders (``_placeholders_read``, ``_full_nest_inexactness``).
     """
     if not body or not scopes:
         return None
-    if markers := _structural_markers(body):
-        _pin_atomics_beside_compiler_markers(body, scopes, markers)
+    read = _placeholders_read(body, scopes, uniform_comparison)
+    if read is None:
         return None
-    statements, scopes, attached = _prepare(body, scopes, rename_groups)
-    _propagate_lanes(statements, scopes, attached)
-    _pin_repeated_atomics(
-        body, statements, scopes, attached, rename_groups, full_nest=True
-    )
-    _attribute_sites(statements, scopes, attached)
-    return _inexact_nest(
-        statements, scopes, attached, full_nest=True, renames=rename_groups
+    reduces, placeholders = read
+    return _full_nest_inexactness(
+        body,
+        scopes,
+        rename_groups,
+        reduces,
+        deferred_atomics=placeholders,
+        unnamed_writes_every_tensor=unnamed_writes_every_tensor,
     )
 
 

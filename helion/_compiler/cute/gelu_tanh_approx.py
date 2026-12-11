@@ -70,7 +70,10 @@ def _(state: CodegenState) -> ast.AST:
 # Unary math steps whose DSL form takes ``fastmath=True``: the pointwise
 # lowering (``HelionCuteDSLOpOverrides._unary_math``) passes it under the
 # ``fast_math`` setting, and the fused epilogue forms of the same ops follow
-# it so a kernel's fused and unfused forms compute the same thing.
+# it so a kernel's fused and unfused forms compute the same thing, except
+# ``erf``: fused epilogue/prologue/side-K ``erf`` lowers through
+# ``_cute_erf_exact_f32x2(..., fastmath=True)`` (a 1-MUFU ``tanh.approx.f32``
+# minimax), whereas pointwise ``erf`` keeps ``cute.math.erf(x, fastmath=True)``.
 FAST_MATH_UNARY_OPS = frozenset(
     {
         "tanh",

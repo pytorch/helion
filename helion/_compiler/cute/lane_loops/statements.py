@@ -56,8 +56,10 @@ from ..access_regions import access_address
 from ..address_maps import Load
 from ..cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from ..reduce_call import CLUSTER_REDUCES
+from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import _find_lane_reduce_call
 from .markers import _is_lane_reduce_marker_assign
+from .markers import _LaneReduceMarker
 from .owner_guards import _VECTOR_ATOMIC_HELPERS
 from .owner_guards import _is_atomic_helper
 from .owner_guards import _memory_write_calls
@@ -102,8 +104,10 @@ class LaneScope:
     # (``_propagate_dataflow_lanes``).
     setup: tuple[ast.AST, ...] = ()
     # The predicate selecting the loop's first iteration (its lane variable
-    # and constexpr V-loop variable both zero), which pins an atomic that is
-    # uniform along the loop's tile axis (``_pin_repeated_atomics``).
+    # and constexpr V-loop variable both zero, or its lane variable at the
+    # last lane for a loop that a reverse scan runs backwards), which pins
+    # an atomic that is uniform along the loop's tile axis
+    # (``_pin_repeated_atomics``).
     first_lane: str = ""
     # The tile masks among the setup's definitions.  Reading one places a
     # statement inside the loop without making its values depend on it.
@@ -136,7 +140,14 @@ class LanePlacement:
     barriers: list[int] = dataclasses.field(default_factory=list)
 
 
-_PLAIN_STORE_HELPERS = frozenset({"_cute_store_u16_vec", "_cute_store_u32_vec"})
+_PLAIN_STORE_HELPERS = frozenset(
+    {
+        "_cute_store_u16_vec",
+        "_cute_store_u32_vec",
+        "_cute_store_fp8e4m3fn_vec",
+        "_cute_store_fp8e5m2_vec",
+    }
+)
 # Inline-PTX cache-hinted loads (16-, 8- and 4-byte variants).
 _PLAIN_LOAD_HELPERS = _CUTE_CACHE_LOAD_HELPER_NAMES
 # The persistent-reduction markers (``cute/persistent_branch_vec.py``) a later
@@ -183,6 +194,55 @@ _PLACED_MARKERS = frozenset({_PERSISTENT_VEC_LOAD, _PERSISTENT_VEC_STORE})
 def _structural_markers(body: list[ast.AST]) -> set[str]:
     """The placeholders whose expanding pass needs the full lane nest."""
     return _compiler_markers(body) - _PLACED_MARKERS
+
+
+def read_placeholders(
+    body: list[ast.AST], uniform_comparison: str | None = None
+) -> frozenset[int] | None:
+    """The placeholder calls of ``body`` (their ``id``) that the lane-loop
+    distribution reads as register computations of their operands, when it
+    can read every placeholder of ``body`` that way: the reductions of
+    nested loops and the uniform comparisons.  None for a body holding any
+    other placeholder.
+
+    A reduction of a device loop nested in ``body`` over that loop's own
+    tile (``marker.owner_lane`` names a lane loop inside the statement,
+    around the call) is lowered inside that lane loop, whatever lane loops
+    are built around ``body``: the lane split rewrites the owner's loop
+    where it stands.  A marker a lane loop around ``body`` owns, or an
+    unowned one, is rewritten together with that loop's whole nest, and is
+    not read.  A call of ``uniform_comparison`` (the device function's
+    marker for the comparison of an ``hl.rand`` draw with a probability,
+    as its backend names it, ``Backend.uniform_comparison_placeholder``:
+    ``marker(word, uniform, probability)``) computes ``uniform >
+    probability`` from its operands and nothing else, and the pass resolving
+    it rewrites the call where it stands, in whatever nest.
+    """
+    calls: set[int] = set()
+    structural = _structural_markers(body)
+
+    def visit(node: ast.AST, lanes: frozenset[str]) -> bool:
+        if isinstance(node, ast.For):
+            lane = getattr(node, HELION_LANE_LOOP_VAR_ATTR, None)
+            if lane is not None:
+                lanes = lanes | {lane}
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == _HELION_LANE_REDUCE_MARKER:
+                owner = _LaneReduceMarker.from_call(
+                    node, result_var="", wrap_template=""
+                ).owner_lane
+                if owner is None or owner not in lanes:
+                    return False
+                calls.add(id(node))
+            elif node.func.id == uniform_comparison:
+                calls.add(id(node))
+            elif node.func.id in structural:
+                return False
+        return all(visit(child, lanes) for child in ast.iter_child_nodes(node))
+
+    if not all(visit(statement, frozenset()) for statement in body):
+        return None
+    return frozenset(calls)
 
 
 def contains_compiler_marker(body: list[ast.AST]) -> bool:
@@ -487,6 +547,11 @@ def _store_address(call: ast.Call) -> ast.AST | None:
     """The addressed operand of a plain store; None for a read-modify-write."""
     if isinstance(call.func, ast.Attribute):
         if call.func.attr == "store":
+            # ``cute.arch.store(ptr, value, ...)`` is a free function, while
+            # ``ptr.store(value)`` carries its destination on ``func.value``
+            # (``packet_access.store_pointer``).
+            if call_path_str(call.func) == "cute.arch.store":
+                return call.args[0] if call.args else None
             return call.func.value
         if call.func.attr == "__setitem__":
             return call.func
@@ -545,17 +610,91 @@ def _subscript_assignments(
     return plain, updated
 
 
-def _tensor_accesses(node: ast.AST) -> tuple[set[str], set[str]]:
+def _address_base(address: ast.AST) -> ast.AST:
+    """The left operand of ``base + offset`` (or ``- offset``), to any depth."""
+    while isinstance(address, ast.BinOp) and isinstance(address.op, (ast.Add, ast.Sub)):
+        address = address.left
+    return address
+
+
+_STATEMENT_LISTS = ("body", "handlers", "orelse", "finalbody", "cases")
+
+
+def _held_pointer_tensors(statements: list[ast.AST]) -> dict[int, frozenset[str]]:
+    """The tensors of the stores in ``statements`` through a pointer held in
+    a name that an assignment ahead of the store in ``statements``, on every
+    path to it, binds directly from a tensor's iterator
+    (``ptr = buf.iterator + offset`` names ``buf``), by the id of the store
+    call.  A pointer of any other origin (``cute.make_ptr`` of an address,
+    a name bound outside ``statements``) is not followed."""
+    result: dict[int, frozenset[str]] = {}
+
+    def walk(statements: list[ast.AST], bound: dict[str, frozenset[str]]) -> None:
+        bound = dict(bound)
+        for statement in statements:
+            written = ReadWrites.from_ast(statement).writes
+            lists = [
+                children
+                for field in _STATEMENT_LISTS
+                if isinstance(children := getattr(statement, field, None), list)
+            ]
+            if lists:
+                # A name the compound statement writes anywhere may hold
+                # another pointer in its lists (a later iteration's, a
+                # handler's): only a binding inside the list counts there.
+                inner = {k: v for k, v in bound.items() if k not in written}
+                for children in lists:
+                    walk(children, inner)
+            else:
+                for call in _memory_write_calls(statement):
+                    address = _store_address(call)
+                    base = None if address is None else _address_base(address)
+                    if isinstance(base, ast.Name) and base.id in bound:
+                        result[id(call)] = bound[base.id]
+            for name in written:
+                bound.pop(name, None)
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+            ):
+                base = _address_base(statement.value)
+                if isinstance(base, ast.Attribute) and base.attr == "iterator":
+                    tensors = frozenset(_addressed_tensors(base))
+                    if tensors:
+                        bound[statement.targets[0].id] = tensors
+
+    walk(statements, {})
+    return result
+
+
+def _tensor_accesses(
+    node: ast.AST,
+    *,
+    skip: Callable[[ast.Call], bool] | None = None,
+    unnamed_writes: frozenset[str] | None = None,
+    held: Mapping[int, frozenset[str]] | None = None,
+) -> tuple[set[str], set[str]]:
     """The tensor names ``node`` reads and the ones it writes.
 
     A plain store writes the tensor its address names, a subscript assignment
     the tensor it subscripts; every other mention (a load, a store's value, a
     read-modify-write, an augmented subscript assignment, an unknown call's
-    argument) reads it.
+    argument) reads it.  A memory write that ``skip`` accepts is left out
+    of the writes.  A store through a pointer held in a name writes the
+    tensor of the iterator the name is bound from (``_held_pointer_tensors``
+    of the body, ``held``, or else of ``node``).  A write whose tensor no name tells
+    (``_writes_an_unnamed_tensor``) writes ``unnamed_writes`` where the
+    caller gives them (every tensor of the body), else none but the tensors
+    its address's offset names.
     """
     read = _tensor_mentions(node)
     written: set[str] = set()
+    if held is None:
+        held = _held_pointer_tensors([node])
     for call in _memory_write_calls(node):
+        if skip is not None and skip(call):
+            continue
         tensor = _pointer_strategy_tensor(call)
         if tensor is not None and ast.unparse(call.func) == "tl.store":
             written.add(tensor)
@@ -563,21 +702,68 @@ def _tensor_accesses(node: ast.AST) -> tuple[set[str], set[str]]:
             continue
         address = _store_address(call)
         if address is None:
-            written |= _tensor_names(call)
+            names = _tensor_names(call)
+            written |= names
+            if not names and unnamed_writes is not None:
+                written |= unnamed_writes
         else:
             addressed = _addressed_tensors(address)
-            written |= set(addressed)
+            written |= set(addressed) | held.get(id(call), frozenset())
             read.subtract(addressed)
+            if (
+                unnamed_writes is not None
+                and id(call) not in held
+                and not _addressed_tensors(_address_base(address))
+            ):
+                written |= unnamed_writes
     plain, updated = _subscript_assignments(node)
     written |= set(plain) | updated
     read.subtract(plain)
     return {name for name, count in read.items() if count > 0}, written
 
 
-def _is_register_only(node: ast.AST) -> bool:
-    """Whether ``node`` computes registers from registers, without memory."""
+def _writes_an_unnamed_tensor(
+    node: ast.AST, *, skip: Callable[[ast.Call], bool] | None = None
+) -> bool:
+    """Whether ``node`` holds a memory write (``_memory_write_calls``, those
+    ``skip`` accepts aside) whose tensor no name tells: a plain store whose
+    address's base (the left operand of ``base + offset``, to any depth)
+    names no tensor (``ptr.store(v)``, ``(ptr + offsets[0]).store(v)``, a
+    store into a register fragment), unless the base is a name ``node``
+    binds from a tensor's iterator ahead of it (``_held_pointer_tensors``),
+    and a read-modify-write whose call mentions no tensor.  Such a write may
+    reach any tensor, and a caller that relies on what a statement does not
+    write counts it as a write of every tensor; ``_tensor_accesses`` reports
+    it so where its caller gives every tensor, else none but the tensor of
+    an offset."""
+    held = _held_pointer_tensors([node])
+    for call in _memory_write_calls(node):
+        if skip is not None and skip(call):
+            continue
+        if (
+            _pointer_strategy_tensor(call) is not None
+            and ast.unparse(call.func) == "tl.store"
+        ):
+            continue
+        address = _store_address(call)
+        if address is None:
+            if not _tensor_names(call):
+                return True
+            continue
+        if id(call) not in held and not _addressed_tensors(_address_base(address)):
+            return True
+    return False
+
+
+def _is_register_only(
+    node: ast.AST, *, also: Callable[[ast.Call], bool] | None = None
+) -> bool:
+    """Whether ``node`` computes registers from registers, without memory
+    (a call ``also`` accepts is such a computation: a placeholder read as
+    the register computation of its operands)."""
     return isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and all(
         ast.unparse(call.func) in _PURE_CALLS
+        or (also is not None and also(call))
         or _is_proven_relocatable_call(call, allow_load=False)
         for call in ast.walk(node)
         if isinstance(call, ast.Call)
@@ -1053,6 +1239,14 @@ class _Statement:
     # For an attached statement (``index`` is -1): the indices of the body
     # statements it belongs to, which give it its place in program order.
     sites: tuple[int, ...] = ()
+    # The names whose value from before the body the statement reads (a
+    # later statement assigns them: the entry copy ``run_copy = run`` of a
+    # value the loop carries), each with the lane loops in every iteration
+    # of which the body assigns it the same value (``_propagate_dataflow_
+    # lanes``).  Such a read does not place the statement in those loops:
+    # the value from before the tile is read once per tile, ahead of its
+    # lanes, whatever loops the assignment stands in.
+    entry_lanes: Mapping[str, frozenset[str]] = dataclasses.field(default_factory=dict)
 
     def positions(self) -> tuple[int, ...]:
         return (self.index,) if self.index >= 0 else self.sites
@@ -1105,33 +1299,20 @@ def _carried_writes(
     dead: frozenset[str] = frozenset()
     for statement in reversed(statements):
         overwritten.append(dead)
-        if isinstance(statement, ast.Assign):
-            assigned = _assigned_names([statement], renames)
-        elif isinstance(statement, ast.If):
-            assigned = _assigned_names(statement.body, renames) & _assigned_names(
-                statement.orelse, renames
-            )
-        else:
-            assigned = frozenset()
         reads = _exposed_reads([statement], frozenset(), renames, loop_bodies=True)
-        dead = (dead - reads) | assigned
+        dead = (dead - reads) | _assigned_by(statement, renames)
     overwritten.reverse()
 
     result: list[frozenset[str]] = []
-    defined: frozenset[str] = frozenset()
     exposed: set[str] = set()
     written: set[str] = set()
     # Locals holding a variable's value from before the iteration.
     entry_values: dict[str, str] = {}
-    for statement in statements:
+    for statement, defined in zip(
+        statements, _assigned_before(statements, renames), strict=True
+    ):
         # ``_exposed_reads`` of the statements so far, one at a time.
         exposed |= _exposed_reads([statement], defined, renames, loop_bodies=True)
-        if isinstance(statement, ast.Assign):
-            defined |= _assigned_names([statement], renames)
-        elif isinstance(statement, ast.If):
-            defined |= _assigned_names(statement.body, renames) & _assigned_names(
-                statement.orelse, renames
-            )
         writes = {canonical(name) for name in ReadWrites.from_ast(statement).writes}
         target = source = None
         if (
@@ -1155,6 +1336,33 @@ def _carried_writes(
     return result
 
 
+def _assigned_by(statement: ast.AST, renames: Mapping[str, str]) -> frozenset[str]:
+    """The canonical names ``statement`` assigns whenever it runs: the
+    targets of a plain assignment, or what both branches of an ``if``
+    assign."""
+    if isinstance(statement, ast.Assign):
+        return _assigned_names([statement], renames)
+    if isinstance(statement, ast.If):
+        return _assigned_names(statement.body, renames) & _assigned_names(
+            statement.orelse, renames
+        )
+    return frozenset()
+
+
+def _assigned_before(
+    statements: Sequence[ast.AST], renames: Mapping[str, str]
+) -> list[frozenset[str]]:
+    """Per statement of one loop iteration, the canonical names the
+    statements ahead of it have assigned in that iteration
+    (``_assigned_by``)."""
+    result: list[frozenset[str]] = []
+    defined: frozenset[str] = frozenset()
+    for statement in statements:
+        result.append(defined)
+        defined |= _assigned_by(statement, renames)
+    return result
+
+
 def _assigned_names(
     statements: Sequence[ast.AST], renames: Mapping[str, str]
 ) -> frozenset[str]:
@@ -1168,9 +1376,28 @@ def _assigned_names(
     )
 
 
-def _analyze(index: int, node: ast.AST, renames: Mapping[str, str]) -> _Statement:
+def _analyze(
+    index: int,
+    node: ast.AST,
+    renames: Mapping[str, str],
+    *,
+    reduces: frozenset[int] = frozenset(),
+    unnamed_writes: frozenset[str] | None = None,
+    held: Mapping[int, frozenset[str]] | None = None,
+) -> _Statement:
+    """``reduces`` holds the placeholder calls to read as register
+    computations of their operands (``read_placeholders``): the reductions
+    over lane loops nested in ``node``, complete wherever ``node`` runs, and
+    the comparisons of ``hl.rand`` draws.  Any other placeholder is a call
+    of unknown effects.  ``unnamed_writes``: the tensors a write whose
+    tensor no name tells writes; ``held``: the tensors of stores through
+    pointers the body binds (``_tensor_accesses``)."""
+
     def canonical(names: Iterable[str]) -> frozenset[str]:
         return frozenset(renames.get(name, name) for name in names)
+
+    def reduced(call: ast.Call) -> bool:
+        return id(call) in reduces
 
     if getattr(node, HELION_FENCE_BARRIER_ATTR, False):
         # A release / acquire atomic's barrier: a fence touching no tensor and
@@ -1193,8 +1420,10 @@ def _analyze(index: int, node: ast.AST, renames: Mapping[str, str]) -> _Statemen
         )
 
     rw = ReadWrites.from_ast(node)
-    read, written = _tensor_accesses(node)
-    tensors = canonical(_tensor_names(node))
+    read, written = _tensor_accesses(node, unnamed_writes=unnamed_writes, held=held)
+    # A store through a held pointer or of unknown origin accesses the
+    # tensors ``_tensor_accesses`` gives it, which it does not name.
+    tensors = canonical(_tensor_names(node) | written)
     plain, updated = _subscript_assignments(node)
     atomics = [
         call
@@ -1203,7 +1432,7 @@ def _analyze(index: int, node: ast.AST, renames: Mapping[str, str]) -> _Statemen
     ]
     atomic = (
         bool(atomics)
-        and _is_movable(node, also=_is_atomic_call)
+        and _is_movable(node, also=lambda call: _is_atomic_call(call) or reduced(call))
         and all(_atomic_addresses_a_tensor(call) for call in atomics)
     )
     uniform_lanes: frozenset[str] = frozenset()
@@ -1216,7 +1445,7 @@ def _analyze(index: int, node: ast.AST, renames: Mapping[str, str]) -> _Statemen
     # computation, but stays ordered against the effects the pass cannot see
     # (``register_only`` is False for it).
     pinned = not atomic and not (
-        _is_movable(node) or _assigns_a_collective_reduce(node)
+        _is_movable(node, also=reduced) or _assigns_a_collective_reduce(node)
     )
     unknown = [
         call
@@ -1227,6 +1456,7 @@ def _analyze(index: int, node: ast.AST, renames: Mapping[str, str]) -> _Statemen
             or _is_plain_load(call)
             or _is_list_append(call)
             or _is_atomic_call(call)
+            or reduced(call)
             or ast.unparse(call.func) in _PURE_CALLS
             or _is_proven_relocatable_call(call, allow_load=True)
         )
@@ -1244,7 +1474,7 @@ def _analyze(index: int, node: ast.AST, renames: Mapping[str, str]) -> _Statemen
         canonical(read),
         canonical(written),
         pinned=pinned,
-        register_only=not tensors and _is_register_only(node),
+        register_only=not tensors and _is_register_only(node, also=reduced),
         atomic=atomic,
         fence=atomic and not all(_is_relaxed_atomic(call) for call in atomics),
         uniform_lanes=uniform_lanes,
@@ -1308,6 +1538,13 @@ def _propagate_lanes(
     runs in nest inside (``LaneScope.requires``, the loops whose values a
     loop's attached statements read, and the outer loops of any loop a
     statement shares with them, since each loop is materialized once).
+    A read of a name's value from before the body is no reason to run
+    inside a loop in whose every iteration the body assigns that name the
+    same value (``_Statement.entry_lanes``): the entry copy of a value the
+    tile loop carries is taken once per tile, ahead of the tile's lanes,
+    and an update that cannot leave the loop (it reads what the loop
+    computes) then assigns the tile's value in every lane instead of
+    advancing once per lane.
     Returns ``False`` when a loop would have to nest inside a loop that the
     original nest places inside it (its own attached statements read a value
     only an inner loop defines).
@@ -1368,7 +1605,9 @@ def _propagate_lanes(
         for statement in statements:
             size = len(statement.lanes)
             for name in statement.reads | statement.writes:
-                statement.lanes |= name_lanes.get(name, set())
+                statement.lanes |= name_lanes.get(name, set()) - (
+                    statement.entry_lanes.get(name, frozenset())
+                )
             close(statement.lanes)
             changed = changed or len(statement.lanes) != size
         # Each loop is materialized once, so a statement inside two loops
@@ -1421,10 +1660,50 @@ def _fence_barrier_partners(
     return partners
 
 
+def _dependence_pieces(
+    node: ast.AST, renames: Mapping[str, str], control: frozenset[str] = frozenset()
+) -> Iterator[tuple[frozenset[str], frozenset[str]]]:
+    """The names each simple statement of ``node`` reads and writes.
+
+    ``node`` itself, or the simple statements of a loop's or branch's bodies
+    (``_simple_statements``).  Each also reads what decides whether and how
+    often it runs: the tests of the branches and the headers of the loops
+    around it inside ``node`` (``control``); a ``for`` loop's header writes
+    its target.  A loop or branch read as one statement would give every
+    name it assigns the dependences of everything it reads.
+    """
+
+    def canonical(names: Iterable[str]) -> frozenset[str]:
+        return frozenset(renames.get(name, name) for name in names)
+
+    if isinstance(node, ast.If):
+        inner = control | canonical(ReadWrites.from_ast(node.test).reads)
+        for child in [*node.body, *node.orelse]:
+            yield from _dependence_pieces(child, renames, inner)
+    elif isinstance(node, (ast.For, ast.While)):
+        header = node.iter if isinstance(node, ast.For) else node.test
+        inner = control | canonical(ReadWrites.from_ast(header).reads)
+        if isinstance(node, ast.For):
+            yield (
+                inner,
+                canonical(
+                    child.id
+                    for child in ast.walk(node.target)
+                    if isinstance(child, ast.Name)
+                ),
+            )
+        for child in [*node.body, *node.orelse]:
+            yield from _dependence_pieces(child, renames, inner)
+    else:
+        rw = ReadWrites.from_ast(node)
+        yield canonical(rw.reads) | control, canonical(rw.writes)
+
+
 def _propagate_dataflow_lanes(
     statements: list[_Statement],
     scopes: list[LaneScope],
     loop_statements: dict[str, list[_Statement]],
+    renames: Mapping[str, str],
 ) -> None:
     """Assign every statement the lane loops whose iteration changes its values.
 
@@ -1439,6 +1718,22 @@ def _propagate_dataflow_lanes(
     iteration.  Unlike ``_propagate_lanes`` nothing is added for the nesting
     the structure forces or for the other definitions of a name a statement
     writes.
+
+    The dependences are closed over simple statements
+    (``_dependence_pieces``): a name that a device loop or a branch of the
+    body assigns depends on what its own assignment reads and on what
+    decides whether that assignment runs, not on everything the loop or
+    branch reads.  A loop that adds up a value per element and a value per
+    tile assigns one name that changes with the lane and one that does not,
+    and an update of a carried value by the second is the same in every
+    lane: read as one statement, the loop made both names per-lane, and the
+    nest repeating that update once per lane counted as the tile program.
+    A compound statement depends on the loops any of its statements does.
+
+    Each statement also gets its ``entry_lanes``: for a name it reads ahead
+    of the body's first assignment of it, the loops in whose every iteration
+    that name is assigned the same value, the masks counted this time (a
+    value selected by a mask differs in the iterations past the tile's end).
     """
     coordinate_lanes = {
         name: scope.lane_var for scope in scopes for name in scope.coordinates
@@ -1448,14 +1743,90 @@ def _propagate_dataflow_lanes(
         *statements,
         *(s for scope in scopes for s in loop_statements[scope.lane_var]),
     ]
+    positions, pieces = _statement_pieces(everything, renames)
     seeds = [
-        {coordinate_lanes[name] for name in s.reads if name in coordinate_lanes}
-        for s in everything
+        {coordinate_lanes[name] for name in reads if name in coordinate_lanes}
+        for reads, _ in pieces
     ]
-    for statement, lanes in zip(
-        everything, _propagate_dependence(everything, seeds, masks), strict=True
-    ):
-        statement.dataflow_lanes = lanes
+    result, _ = _close_dependences(pieces, seeds, masks)
+    for statement in everything:
+        statement.dataflow_lanes = set()
+    for position, dependences in zip(positions, result, strict=True):
+        everything[position].dataflow_lanes |= dependences
+    # The loops each name's value changes with, the masks' selections included.
+    _, value_lanes = _close_dependences(pieces, seeds, frozenset())
+    every = frozenset(scope.lane_var for scope in scopes)
+    first_write: dict[str, int] = {}
+    for statement in statements:
+        for name in statement.writes:
+            first_write.setdefault(name, statement.index)
+    for statement in statements:
+        statement.entry_lanes = {
+            name: every - value_lanes.get(name, set())
+            for name in statement.reads - statement.writes
+            if first_write.get(name, -1) > statement.index
+        }
+
+
+def _statement_pieces(
+    everything: list[_Statement], renames: Mapping[str, str]
+) -> tuple[list[int], list[tuple[frozenset[str], frozenset[str]]]]:
+    """The names each simple statement of ``everything`` reads and writes, and the position of the statement it belongs to.
+
+    A loop or a branch is taken apart (``_dependence_pieces``); any other
+    statement is one piece with its own reads and writes.  A tensor that a
+    loop or branch stores into by subscript (a shared-memory view,
+    ``smem[i] = v``) depends on everything the statement reads, as the
+    statement does: the nest check reads the statement's accesses whole, a
+    per-lane store of each tensor it writes, so a later load of one follows
+    the lanes of the whole statement.  Taken apart, a branch that stores a
+    per-lane value into one view and a value per tile into another (the
+    totals of a scan's two streams) gave the second view's load no lane, and
+    the check found it repeated around the branch's per-lane store.
+    """
+    positions: list[int] = []
+    pieces: list[tuple[frozenset[str], frozenset[str]]] = []
+    for position, statement in enumerate(everything):
+        if isinstance(statement.node, (ast.For, ast.While, ast.If)):
+            parts = list(_dependence_pieces(statement.node, renames))
+            stored = ReadWrites.from_ast(statement.node).inplace_writes
+            if stored:
+                parts.append(
+                    (
+                        statement.reads,
+                        frozenset(renames.get(name, name) for name in stored),
+                    )
+                )
+        else:
+            parts = [(statement.reads, statement.writes)]
+        positions.extend([position] * len(parts))
+        pieces.extend(parts)
+    return positions, pieces
+
+
+def _propagate_lane_dependence(
+    everything: list[_Statement],
+    scope: LaneScope,
+    renames: Mapping[str, str],
+) -> list[bool]:
+    """Whether each statement of ``everything`` changes with ``scope``'s lane.
+
+    The one-loop form of ``_propagate_dataflow_lanes``, for a check that
+    builds its own statement list: the dependences start at the lane's
+    coordinates and are closed over simple statements
+    (``_statement_pieces``), the tile masks carrying nothing.  A loop or
+    branch changes when one of its statements does; a name it assigns
+    changes only when that assignment does.
+    """
+    positions, pieces = _statement_pieces(everything, renames)
+    seeds = [
+        {scope.lane_var} if reads & scope.coordinates else set() for reads, _ in pieces
+    ]
+    closed, _ = _close_dependences(pieces, seeds, scope.masks)
+    varying = [False] * len(everything)
+    for position, dependences in zip(positions, closed, strict=True):
+        varying[position] = varying[position] or scope.lane_var in dependences
+    return varying
 
 
 def _propagate_dependence(
@@ -1468,20 +1839,33 @@ def _propagate_dependence(
     carries nothing: it skips a statement in the iterations past the tile's
     end and leaves the address and value of the other iterations alone.
     """
+    pieces = [(statement.reads, statement.writes) for statement in everything]
+    return _close_dependences(pieces, seeds, masks)[0]
+
+
+def _close_dependences(
+    pieces: Sequence[tuple[frozenset[str], frozenset[str]]],
+    seeds: list[set[_T]],
+    masks: frozenset[str],
+) -> tuple[list[set[_T]], dict[str, set[_T]]]:
+    """``_propagate_dependence`` over ``pieces``, the names each one reads
+    and writes (a statement, or one simple statement of a loop or branch),
+    and the dependences of every name a piece writes."""
     result = [set(seed) for seed in seeds]
+    name_dependences: dict[str, set[_T]] = {}
     changed = True
     while changed:
         changed = False
-        name_dependences: dict[str, set[_T]] = {}
-        for statement, dependences in zip(everything, result, strict=True):
-            for name in statement.writes - masks:
+        name_dependences = {}
+        for (_, writes), dependences in zip(pieces, result, strict=True):
+            for name in writes - masks:
                 name_dependences.setdefault(name, set()).update(dependences)
-        for statement, dependences in zip(everything, result, strict=True):
+        for (reads, _), dependences in zip(pieces, result, strict=True):
             size = len(dependences)
-            for name in statement.reads:
+            for name in reads:
                 dependences |= name_dependences.get(name, set())
             changed = changed or len(dependences) != size
-    return result
+    return result, name_dependences
 
 
 def _simple_statements(node: ast.AST) -> list[ast.AST]:

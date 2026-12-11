@@ -23,6 +23,7 @@ from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_int8_kernels import nibble_linear
+from helion._testing.cute_int8_kernels import nibble_linear_folded
 from helion._testing.cute_int8_kernels import nibble_operands
 from helion._testing.cute_int8_kernels import nibble_reference
 import helion.language as hl
@@ -261,6 +262,42 @@ def test_int8_default_without_a_released_ring_is_four_warps() -> None:
     w = _CHAINS[5](q.long()).to(torch.int8).long()
     expected = (a.long() @ w.T).float()
     torch.testing.assert_close(bound(*args).cpu(), expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+@pytest.mark.parametrize(
+    ("block_sizes", "warps", "stages", "release"),
+    [
+        ([64, 128], 4, 2, "barrier"),
+        ([128, 64], 8, 2, "barrier"),
+        ([64, 64], 4, 3, "barrier"),
+        ([128, 64], 8, 2, "mbarrier"),
+    ],
+)
+def test_folded_group_epilogue_keeps_the_ring_spanning_the_outer_loop(
+    block_sizes: list[int], warps: int, stages: int, release: str
+) -> None:
+    """``nibble_linear_folded`` folds each block inside the one-trip nested
+    loop, so no step follows the nested loop in the group loop's body.  The
+    ring still spans the group loop: group ``i`` refills its slot with group
+    ``i + stages`` at the end of its iteration (without the early prologue
+    there it fell back to one tile of lookahead).  The sums are
+    nibble_linear's, in its order: bit-identical outputs."""
+    args = nibble_operands(256, 384, 1024)
+    config = {
+        "block_sizes": block_sizes,
+        "cute_mma_dag": "warp",
+        "cute_mma_dag_warps": warps,
+        "cute_mma_dag_stages": stages,
+        "cute_mma_dag_slot_release": release,
+    }
+    code, fn = _compile(nibble_linear_folded, args, config)
+    out = fn(*args)
+    torch.testing.assert_close(out.cpu(), nibble_reference(*args), rtol=0, atol=0)
+    _, plain = _compile(nibble_linear, args, config)
+    assert torch.equal(out, plain(*args))
+    assert re.search(rf"if md_i\d* \+ {stages} < ", code), code
 
 
 @skipIfNotCUDA()

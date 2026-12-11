@@ -448,6 +448,8 @@ def test_subtile_knob_is_admitted_and_priced() -> None:
         strict = normalized(bound, _pair(256, 64, 5, {SUBTILE: width}))
         assert strict[SUBTILE] == width
     with pytest.raises(InvalidConfig, match="must be one of"):
+        normalized(bound, _pair(256, 64, 5, {SUBTILE: 48}))
+    with pytest.raises(InvalidConfig, match="needs 32-bit outputs"):
         normalized(bound, _pair(256, 64, 5, {SUBTILE: 16}))
     with pytest.raises(InvalidConfig, match="layout_strategy='default'"):
         normalized(

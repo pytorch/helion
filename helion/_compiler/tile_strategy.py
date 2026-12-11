@@ -55,6 +55,7 @@ from .variable_origin import TensorSizeOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -248,6 +249,15 @@ class DeviceLoopOrGridState:
     # (``cute/access_regions.py``).
     region_instance: int = dataclasses.field(
         default_factory=new_loop_instance, kw_only=True
+    )
+    # Lane loops of this state claimed by a register/shuffle
+    # ``hl.associative_scan`` lowering, mapped to the direction (``True`` =
+    # reverse) their lanes are visited in.  A second scan over the same lane
+    # loop must agree or it falls back to the serial lowering (see
+    # ``cute/scan_ops.py``).  Kept per state: a later loop over the same
+    # block has the same lane variable and lane loops of its own.
+    scan_lane_directions: dict[str, bool] = dataclasses.field(
+        default_factory=dict, kw_only=True
     )
 
     @property
@@ -572,19 +582,42 @@ def _lane_loop_is_live(
     )
 
 
-def _current_rename_groups() -> dict[str, str]:
-    """Every alias the device function will rename, mapped to its canonical name.
-
-    A tensor argument viewing another's storage (``alias = x.view(...)`` on
-    the host) is mapped to the first such argument too: the lane-loop and
-    thread-barrier passes key memory dependences on these names, and a store
-    through one view must order a load through the other.
+def _current_uniform_comparison() -> str | None:
+    """The call that stands in the device function being generated for the
+    comparison of a uniform draw with a probability until a pass of the
+    backend resolves it (``Backend.uniform_comparison_placeholder``), or
+    None.  The lane-loop distribution reads such a call as a register
+    computation of its operands; it serves every backend with lane loops,
+    so its callers ask the backend and hand it the name.
     """
     try:
         fn = DeviceFunction.current()
     except NoCurrentFunction:
         # Unit tests build the loop states outside a device function.
+        return None
+    return CompileEnvironment.current().backend.uniform_comparison_placeholder(fn)
+
+
+def _current_rename_groups() -> dict[str, str]:
+    """``_rename_groups`` of the device function being generated."""
+    try:
+        fn = DeviceFunction.current()
+    except NoCurrentFunction:
+        # Unit tests build the loop states outside a device function.
         return {}
+    return _rename_groups(fn)
+
+
+def _rename_groups(fn: DeviceFunction) -> dict[str, str]:
+    """Every alias ``fn`` will rename, mapped to its canonical name.
+
+    A tensor argument viewing another's storage (``alias = x.view(...)`` on
+    the host) is mapped to the first such argument too: the lane-loop and
+    thread-barrier passes key memory dependences on these names, and a store
+    through one view must order a load through the other.  Every check that
+    compares the accesses of a lane loop's statements takes its groups from
+    here, whether it runs while the body is built or on the finished body.
+    """
     groups = {name: aliases[0] for name, aliases in fn._variable_renames.items()}
     storage_owners: dict[int, str] = {}
     for arg in fn.arguments:
@@ -680,6 +713,7 @@ def _cute_lane_scopes(
     attached: dict[str, list[ast.AST]],
     wrappers: dict[str, VecLaneWrapper],
     masks: frozenset[str],
+    reversed_lanes: Collection[str] = (),
 ) -> list[LaneScope]:
     """The ``LaneScope`` of every live lane loop, outermost first, for the
     lane-loop distribution (``cute/lane_loops/``).
@@ -687,7 +721,11 @@ def _cute_lane_scopes(
     A loop's names are its coordinates and the definitions of its setup and
     attached statements; it requires the loops whose names its setup reads;
     its masks are the tile masks its setup defines; its counts are its trip
-    count and its constexpr V-loop's, by variable.
+    count and its constexpr V-loop's, by variable.  Its first-lane
+    predicate selects its first iteration, where a statement that runs once
+    per instance of the loop is issued: lane 0, or the last lane for a loop
+    of ``reversed_lanes``, which a reverse scan runs from that lane down
+    (always a plain loop: the scan declines a vector partition).
     """
     from .ast_read_writes import ReadWrites
     from .cute.lane_loops.statements import LaneScope
@@ -737,7 +775,9 @@ def _cute_lane_scopes(
             tuple(attached[lane_var]),
             frozenset(coordinates[lane_var]),
             tuple(setup_by_lane[lane_var]),
-            _cute_first_lane_predicate(lane_var, wrappers.get(lane_var)),
+            f"{lane_var} == {extent - 1}"
+            if lane_var in reversed_lanes
+            else _cute_first_lane_predicate(lane_var, wrappers.get(lane_var)),
             masks & setup_writes[lane_var],
             _vloop_index(wrappers.get(lane_var)),
             counts(lane_var, extent),
@@ -1078,7 +1118,9 @@ class DeviceGridState(DeviceLoopOrGridState):
         # only the loops it depends on (``cute/lane_loops/placement.py``).
         # The full nest stays when every statement depends on every loop or
         # the redistribution cannot be proven safe, and for loops other passes
-        # rewrite structurally (resident reductions, reverse scans).  Either
+        # rewrite structurally (resident reductions).  A loop that a reverse
+        # scan runs backwards is placed like any other: left unchecked, it
+        # repeated a per-tile statement of the body once per lane.  Either
         # nest then gets the barriers ordering the accesses threads sharing a
         # tile axis could race on (``add_thread_barriers``).
         # A vec wrapper's outer lane body carries statements of its own
@@ -1097,6 +1139,7 @@ class DeviceGridState(DeviceLoopOrGridState):
             attached,
             self.vec_lane_wrappers,
             self.tile_masks,
+            self.reversed_lane_vars,
         )
         rename_groups = _current_rename_groups()
         backend = CompileEnvironment.current().backend
@@ -1109,10 +1152,10 @@ class DeviceGridState(DeviceLoopOrGridState):
                 dataclasses.replace(scope, repeat_read_proof=repeat_read_proof)
                 for scope in scopes
             ]
+        uniform_comparison = _current_uniform_comparison()
         placement = None
         if (
             live_loops
-            and not self.reversed_lane_vars
             and not self.undistributable_lane_vars & {lane for lane, _ in live_loops}
             and not any(
                 setup_by_lane[lane_var]
@@ -1120,7 +1163,17 @@ class DeviceGridState(DeviceLoopOrGridState):
                 if lane_var not in dict(live_loops)
             )
         ):
-            placement = distribute_lane_loops(body, scopes, rename_groups=rename_groups)
+            # A body whose lane loop a reverse scan reversed is one origin/main
+            # left whole: a store through a pointer of unknown origin writes
+            # every tensor of it.
+            reversed_body = bool(self.reversed_lane_vars)
+            placement = distribute_lane_loops(
+                body,
+                scopes,
+                rename_groups=rename_groups,
+                uniform_comparison=uniform_comparison,
+                unnamed_writes_every_tensor=reversed_body,
+            )
             # The definitions a hoisted packet load reads stay body statements
             # here; they must come out before the loop that hoisted the load.
             # Otherwise the full nest stays, if it is exact.
@@ -1132,7 +1185,13 @@ class DeviceGridState(DeviceLoopOrGridState):
                 )
                 for relocation in self.pending_relocations
             ):
-                check_full_nest(body, scopes, rename_groups=rename_groups)
+                check_full_nest(
+                    body,
+                    scopes,
+                    rename_groups=rename_groups,
+                    uniform_comparison=uniform_comparison,
+                    unnamed_writes_every_tensor=reversed_body,
+                )
                 placement = None
         extents = dict(live_loops)
         # Pass order.  The deferred vector operations were emitted on the
@@ -1353,6 +1412,11 @@ class TileStrategy:
 
     def mask_var(self, block_idx: int) -> str | None:
         raise NotImplementedError
+
+    def tile_mask_names(self) -> frozenset[str]:
+        """The names this strategy defines as tile masks (``mask_var``),
+        for a pass that reads the generated statements."""
+        return frozenset()
 
     def block_size_var(self, block_idx: int) -> str | None:
         return self.fn.block_size_var_cache.get((block_idx,))
@@ -2760,6 +2824,9 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                 self._mask_var = None
         return self._mask_var
 
+    def tile_mask_names(self) -> frozenset[str]:
+        return frozenset() if self._mask_var is None else frozenset({self._mask_var})
+
     def block_size_var(self, block_idx: int) -> str:
         return self.fn.block_size_var_cache[tuple(self.block_ids)]
 
@@ -3770,6 +3837,9 @@ class NDTileStrategy(_BaseNDTileStrategy):
 
     def mask_var(self, block_idx: int) -> str | None:
         return self.mask_vars[block_idx]
+
+    def tile_mask_names(self) -> frozenset[str]:
+        return frozenset(mask for mask in self.mask_vars.values() if mask is not None)
 
     @staticmethod
     def _static_thread_extent(

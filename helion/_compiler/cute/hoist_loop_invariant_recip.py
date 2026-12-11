@@ -111,6 +111,9 @@ Measured impact on (4096, 12672) fp16 softmax_two_pass on B200:
 from __future__ import annotations
 
 import ast
+import bisect
+import collections
+import dataclasses
 import operator
 from typing import TYPE_CHECKING
 from typing import Literal
@@ -124,10 +127,9 @@ from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import is_staged_loop
 from ._ast_pass_utils import is_trace_time_test
-from ._ast_pass_utils import loop_target_names
 from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import names_read
-from ._ast_pass_utils import names_stored_or_deleted
+from .dtypes import CUTLASS_DTYPE_NAME
 from .scalar_recipe_rounding import _kind
 from .scaled_sub_fusion import SCALED_SUBTRACTION_ATTR
 
@@ -234,11 +236,8 @@ def _collect_assigns_in_body(
                 # walrus targets in a test or iterator) belong to this
                 # position; the nested bodies are walked below.  Only a
                 # ``for`` body keeps the straight-line property.
-                for child in ast.iter_child_nodes(stmt):
-                    if isinstance(child, (ast.stmt, ast.excepthandler)):
-                        continue
-                    for name in _names_bound_by(child):  # pyrefly: ignore
-                        _record(name, entry)
+                for name in _names_bound_by(stmt, blocks=False):
+                    _record(name, entry)
                 for attr in ("body", "orelse", "finalbody"):
                     nested = getattr(stmt, attr, None) or []
                     _walk(
@@ -248,7 +247,9 @@ def _collect_assigns_in_body(
                 for handler in getattr(stmt, "handlers", None) or []:
                     _walk(handler.body, False)
             else:
-                for name in _names_bound_by(stmt):
+                # A store through a name (``x[i] = v``) changes what it holds:
+                # a write of it here.
+                for name in _names_bound_by(stmt, through=True):
                     _record(name, entry)
 
     _walk(body, True)
@@ -425,7 +426,7 @@ def _find_invariant_div_binops(
     invariant_cache: dict[str, bool] = {}
     found: dict[str, list[ast.BinOp]] = {}
     for stmt in loop_body:
-        for sub in ast.walk(stmt):
+        for sub in _outside_lambdas(stmt):
             if (
                 isinstance(sub, ast.BinOp)
                 and isinstance(sub.op, ast.Div)
@@ -460,6 +461,15 @@ def _rewrite_div_to_mul(node: ast.BinOp, inv_name: str) -> None:
     ast.fix_missing_locations(node)
 
 
+def _reads_its_body_once_at_least(loop: ast.For) -> bool:
+    """Whether tracing ``loop`` evaluates its body at least once, so that a
+    value computed ahead of it from names its body reads reads nothing the
+    loop would not: a staged loop (its body traced once whatever its trip
+    count) or an unrolled one that ``_surely_runs``.  Ahead of an unrolled
+    loop of no trips, ``1.0 / d`` would read ``d`` where nothing does."""
+    return is_staged_loop(loop) or _surely_runs(loop)
+
+
 def _hoist_invariant_recips_in_for(
     for_node: ast.For,
     parent_body: list[ast.stmt],
@@ -474,6 +484,8 @@ def _hoist_invariant_recips_in_for(
     computing another reciprocal.  Returns the number of statements inserted
     before ``for_idx`` (so the caller can adjust subsequent indices).
     """
+    if not _reads_its_body_once_at_least(for_node):
+        return 0
     loop_target = for_node.target.id if isinstance(for_node.target, ast.Name) else None
     divisor_map = _find_invariant_div_binops(for_node.body, loop_target)
     if not divisor_map:
@@ -521,7 +533,7 @@ def _hoist_in_body(body: list[ast.stmt]) -> list[ast.stmt]:
             i += inserted + 1
         else:
             i += 1
-        for bound in _names_bound_by(stmt):
+        for bound in _names_bound_by(stmt, through=True):
             live_recips.pop(_canonical(bound), None)
             live_recips.pop(bound, None)
 
@@ -539,7 +551,11 @@ def _hoist_in_body(body: list[ast.stmt]) -> list[ast.stmt]:
 class _NameReplacer(ast.NodeTransformer):
     """Replace every Load reference to ``old_name`` with ``new_name``.
 
-    Does NOT rewrite Store / Del contexts (we only care about read sites).
+    Does NOT rewrite Store / Del contexts (we only care about read sites),
+    nor inside a ``lambda``: a lambda that the alias step sees loads only its
+    own parameters and names the body does not bind
+    (``_holds_unmodeled_constructs``), so a name there that spells
+    ``old_name`` is a parameter's.
     """
 
     def __init__(self, old_name: str, new_name: str) -> None:
@@ -550,6 +566,21 @@ class _NameReplacer(ast.NodeTransformer):
         if isinstance(node.ctx, ast.Load) and node.id == self.old_name:
             return ast.copy_location(ast.Name(id=self.new_name, ctx=ast.Load()), node)
         return node
+
+    def visit_Lambda(self, node: ast.Lambda) -> ast.Lambda:
+        return node
+
+
+def _with_item_exprs(stmt: ast.With) -> list[ast.expr]:
+    """What a ``with`` statement evaluates around its body: each item's
+    context manager and the target its value is bound to, which reads names
+    where it subscripts or takes an attribute (``as dest[i]``)."""
+    exprs: list[ast.expr] = []
+    for item in stmt.items:
+        exprs.append(item.context_expr)
+        if item.optional_vars is not None:
+            exprs.append(item.optional_vars)
+    return exprs
 
 
 def _reads_before_rebinding(stmts: list[ast.stmt], name: str) -> bool | None:
@@ -579,7 +610,7 @@ def _reads_before_rebinding(stmts: list[ast.stmt], name: str) -> bool | None:
         elif isinstance(stmt, (ast.If, ast.While)):
             headers, blocks = [stmt.test], [stmt.body, stmt.orelse]
         elif isinstance(stmt, ast.With):
-            headers, blocks = [item.context_expr for item in stmt.items], [stmt.body]
+            headers, blocks = _with_item_exprs(stmt), [stmt.body]
         else:
             # A name an AugAssign rebinds it reads first; any other statement
             # only reads.
@@ -599,13 +630,14 @@ def _reads_before_rebinding(stmts: list[ast.stmt], name: str) -> bool | None:
 
 def _headers(stmt: ast.stmt) -> list[ast.expr]:
     """The expressions ``stmt`` evaluates around its blocks: a loop's
-    iterable or test, a branch's test, a ``with``'s context managers."""
+    iterable or test, a branch's test, a ``with``'s items
+    (``_with_item_exprs``)."""
     if isinstance(stmt, ast.For):
         return [stmt.iter]
     if isinstance(stmt, (ast.If, ast.While)):
         return [stmt.test]
     if isinstance(stmt, ast.With):
-        return [item.context_expr for item in stmt.items]
+        return _with_item_exprs(stmt)
     return []
 
 
@@ -742,16 +774,14 @@ def _inline_invariant_aliases_in_body(
             non_alias_assign_idx.setdefault(canon, []).append(idx)
 
     for idx, stmt in enumerate(body):
-        # Every write in the statement but its plain target -- in a nested
+        # Every binding in the statement but its plain target -- in a nested
         # block (``if c: x = y``), a loop target, an augmented or a
-        # destructuring assignment, a walrus -- is a reassignment at this
-        # index too: Pass 4 must not inline a snapshot of ``x`` past it,
-        # where the snapshot holds the value from before it and the root
-        # may not.
+        # destructuring assignment, a comprehension's target
+        # (``_names_bound_by``) -- is a reassignment at this index too: Pass
+        # 4 must not inline a snapshot of ``x`` past it, where the snapshot
+        # holds the value from before it and the root may not.
         assignment = name_assignment(stmt)
-        written = names_stored_or_deleted(assignment[1] if assignment else stmt) | {
-            target.id for target in loop_target_names(stmt)
-        }
+        written = _names_bound_by(assignment[1] if assignment else stmt)
         for name in written:
             _record_write(name, idx)
         if assignment is None:
@@ -833,36 +863,16 @@ def _inline_invariant_aliases_in_body(
             if stmt.value.id in top_level_loads:
                 top_level_loads[stmt.value.id].append(idx)
             continue
-        # Top-level loads (RHS / target subscripts of straight-line stmts).
-        if isinstance(stmt, ast.Assign):
-            loads_here: set[str] = set()
-            _collect_loads(stmt.value, loads_here)
-            for target in stmt.targets:
-                if not isinstance(target, ast.Name):
-                    _collect_loads(target, loads_here)
-            for name in loads_here:
-                if name in top_level_loads:
-                    top_level_loads[name].append(idx)
-        elif isinstance(stmt, ast.AugAssign):
-            loads_here = set()
-            _collect_loads(stmt.value, loads_here)
-            _collect_loads(stmt.target, loads_here)
-            for name in loads_here:
-                if name in top_level_loads:
-                    top_level_loads[name].append(idx)
-        elif isinstance(stmt, ast.Expr):
-            loads_here = set()
-            _collect_loads(stmt.value, loads_here)
-            for name in loads_here:
-                if name in top_level_loads:
-                    top_level_loads[name].append(idx)
-        elif isinstance(stmt, (ast.For, ast.If, ast.While, ast.With)):
+        if isinstance(stmt, (ast.For, ast.If, ast.While, ast.With)):
             # Iter / test / context expressions are top-level reads.
             header_loads: set[str] = set()
             if isinstance(stmt, ast.For):
                 _collect_loads(stmt.iter, header_loads)
             elif isinstance(stmt, (ast.If, ast.While)):
                 _collect_loads(stmt.test, header_loads)
+            else:
+                for expr in _with_item_exprs(stmt):
+                    _collect_loads(expr, header_loads)
             for name in header_loads:
                 if name in top_level_loads:
                     top_level_loads[name].append(idx)
@@ -871,6 +881,14 @@ def _inline_invariant_aliases_in_body(
                 _collect_loads(nested_stmt, nested_loads)
             for nested_stmt in getattr(stmt, "orelse", []) or []:
                 _collect_loads(nested_stmt, nested_loads)
+        else:
+            # Any other statement reads what it names, at this level (the
+            # RHS and the target subscripts of a straight-line statement).
+            loads_here: set[str] = set()
+            _collect_loads(stmt, loads_here)
+            for name in loads_here:
+                if name in top_level_loads:
+                    top_level_loads[name].append(idx)
 
     # Drop aliases used inside nested scopes — the snapshot semantics
     # don't survive the boundary.
@@ -979,6 +997,188 @@ def _inline_invariant_aliases_in_body(
     body[:] = new_stmts
 
 
+# The node kinds and statement forms that every step of this module models,
+# the five of ``hoist_loop_invariant_recips`` and the exact division's redo:
+# those that the bodies these passes are given hold, as a census of the
+# suite's bodies found them, and no others.  ``_holds_unmodeled_constructs``
+# asks at the entry of both passes whether a body holds anything else, and
+# such a body comes back as it came.  The statements of the modeled forms bind
+# names only by a stored ``Name`` (``_names_bound_by``), and open no scope but
+# a list comprehension (it runs where it stands, and its targets count as
+# bindings of its statement) and a ``lambda`` (let through only where it
+# reads nothing of the body; the three matchers do not look into it:
+# ``_outside_lambdas``).
+_MODELED_NODES = (
+    ast.Assign,
+    ast.AugAssign,
+    ast.Expr,
+    ast.For,
+    ast.While,
+    ast.If,
+    ast.With,
+    ast.withitem,
+    ast.Pass,
+    ast.Assert,
+    ast.Name,
+    ast.Constant,
+    ast.Attribute,
+    ast.Subscript,
+    ast.Slice,
+    ast.Starred,
+    ast.Call,
+    ast.keyword,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.BoolOp,
+    ast.Compare,
+    ast.IfExp,
+    ast.Tuple,
+    ast.List,
+    ast.Dict,
+    ast.ListComp,
+    ast.comprehension,
+    ast.Lambda,
+    ast.arguments,
+    ast.arg,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.cmpop,
+)
+
+
+def _element_of_a_name(node: ast.expr) -> bool:
+    """``x[...]``: a subscript of a name."""
+    return isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+
+
+def _store_is_modeled(target: ast.expr) -> bool:
+    """A target of the forms the census found: a name, ``x[...]``,
+    ``x[...][...]``, ``x.attr``, a tuple of names, a tuple of ``x[...]``.
+    The lowering builds some targets in a ``Load`` context; a target binds
+    by its position (``_names_bound_by``), whatever its context."""
+    if isinstance(target, ast.Name):
+        return True
+    if isinstance(target, ast.Attribute):
+        return isinstance(target.value, ast.Name)
+    if isinstance(target, ast.Subscript):
+        return isinstance(target.value, ast.Name) or _element_of_a_name(target.value)
+    if isinstance(target, ast.Tuple) and target.elts:
+        return all(isinstance(e, ast.Name) for e in target.elts) or all(
+            _element_of_a_name(e) for e in target.elts
+        )
+    return False
+
+
+def _form_is_modeled(node: ast.AST) -> bool:
+    """Whether a statement or a comprehension has one of the forms the census
+    found: an assignment of one target (``_store_is_modeled``), an augmented
+    assignment of a name or of ``x[...]``, a ``for`` over a stored name and a
+    ``while`` without an ``else``, a ``with`` of one item without ``as``, a
+    comprehension over a name; any ``if``, expression statement, ``pass`` and
+    ``assert``."""
+    if isinstance(node, ast.Assign):
+        return len(node.targets) == 1 and _store_is_modeled(node.targets[0])
+    if isinstance(node, ast.AugAssign):
+        return isinstance(node.target, ast.Name) or _element_of_a_name(node.target)
+    if isinstance(node, ast.For):
+        return isinstance(node.target, ast.Name) and not node.orelse
+    if isinstance(node, ast.While):
+        return not node.orelse
+    if isinstance(node, ast.With):
+        return len(node.items) == 1 and node.items[0].optional_vars is None
+    if isinstance(node, ast.comprehension):
+        return isinstance(node.target, ast.Name) and not node.is_async
+    return True
+
+
+def _outside_lambdas(node: ast.AST) -> Iterator[ast.AST]:
+    """``ast.walk`` of ``node``, in its order, that does not enter a
+    ``lambda``: its loads are of its own parameters or of names the body
+    does not bind (``_holds_unmodeled_constructs``), and it runs where it is
+    called."""
+    todo = collections.deque([node])
+    while todo:
+        sub = todo.popleft()
+        if not isinstance(sub, ast.Lambda):
+            todo.extend(ast.iter_child_nodes(sub))
+        yield sub
+
+
+def _lambda_reads_only_its_own(
+    node: ast.Lambda, visible: frozenset[str], bound: set[str]
+) -> bool:
+    """Whether ``node`` loads no name that ``bound`` holds, but for its own
+    parameters (and ``visible``, those of the lambdas around it) in its body:
+    its defaults run where it stands and may name no bound name at all.  The
+    root of an attribute chain is the name it loads (``cute.math.max`` loads
+    ``cute``).  A nested lambda is judged the same way."""
+    args = node.args
+    params = {
+        arg.arg
+        for arg in (
+            *args.posonlyargs,
+            *args.args,
+            *args.kwonlyargs,
+            *(a for a in (args.vararg, args.kwarg) if a is not None),
+        )
+    }
+    defaults = [*args.defaults, *(d for d in args.kw_defaults if d is not None)]
+    return all(_loads_only(d, visible, bound) for d in defaults) and _loads_only(
+        node.body, visible | params, bound
+    )
+
+
+def _loads_only(tree: ast.AST, visible: frozenset[str], bound: set[str]) -> bool:
+    """Whether ``tree`` loads no name of ``bound`` outside ``visible``
+    (``_lambda_reads_only_its_own``)."""
+    todo: list[ast.AST] = [tree]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.Lambda):
+            if not _lambda_reads_only_its_own(node, visible, bound):
+                return False
+            continue
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in bound
+            and node.id not in visible
+        ):
+            return False
+        todo.extend(ast.iter_child_nodes(node))
+    return True
+
+
+def _holds_unmodeled_constructs(body: list[ast.stmt]) -> bool:
+    """Whether a statement of ``body`` holds a node of a kind outside
+    ``_MODELED_NODES``, a statement or comprehension of a form outside
+    ``_form_is_modeled``, or a ``lambda`` that loads a name that a statement
+    of ``body`` binds (``_names_bound_by``) other than its own parameters.
+    Asked once, at the entry of each pass: no step of either runs on a body
+    for which it answers yes."""
+    if any(
+        not isinstance(node, _MODELED_NODES) or not _form_is_modeled(node)
+        for stmt in body
+        for node in ast.walk(stmt)
+    ):
+        return True
+    # The outermost lambdas; each judges the lambdas inside it.
+    lambdas = [
+        node
+        for stmt in body
+        for node in _outside_lambdas(stmt)
+        if isinstance(node, ast.Lambda)
+    ]
+    if not lambdas:
+        return False
+    bound = set().union(*(_names_bound_by(stmt) for stmt in body))
+    return not all(
+        _lambda_reads_only_its_own(node, frozenset(), bound) for node in lambdas
+    )
+
+
 def _inline_invariant_aliases(
     body: list[ast.stmt], scopes: _Scopes = (), loop_body: bool = False
 ) -> list[ast.stmt]:
@@ -1039,6 +1239,162 @@ def _find_sub_assign_in_body(
     return None
 
 
+@dataclasses.dataclass
+class _Placement:
+    """Where the expression nodes of a loop body sit and where its statement
+    lists bind each variable: one walk of the body for the first, one of a
+    list for the second, for all the named matches of a pass over the body.
+    """
+
+    # id(node) -> the innermost statement list with a statement that holds
+    # the node, and that statement's index.  None for a node object that
+    # sits at two positions (one statement spliced into two places): it has
+    # no one position to check from.  The contents of ``except`` handlers
+    # are left out.
+    positions: dict[int, tuple[list[ast.stmt], int] | None]
+    # id(statement list) -> variable -> the sorted indices of the statements
+    # that bind it, anywhere inside them.
+    bindings: dict[int, dict[str, list[int]]] = dataclasses.field(default_factory=dict)
+
+    @staticmethod
+    def of(stmts: list[ast.stmt]) -> _Placement:
+        positions: dict[int, tuple[list[ast.stmt], int] | None] = {}
+
+        def visit(stmts: list[ast.stmt]) -> None:
+            for idx, stmt in enumerate(stmts):
+                nested = [
+                    block
+                    for field in ("body", "orelse", "finalbody")
+                    if isinstance(block := getattr(stmt, field, None), list)
+                ]
+                # A compound statement holds its header's nodes; its blocks'
+                # statements hold their own.
+                holders = (
+                    [
+                        child
+                        for child in ast.iter_child_nodes(stmt)
+                        if not isinstance(child, (ast.stmt, ast.excepthandler))
+                    ]
+                    if nested
+                    else [stmt]
+                )
+                for holder in holders:
+                    for node in ast.walk(holder):
+                        key = id(node)
+                        positions[key] = None if key in positions else (stmts, idx)
+                for block in nested:
+                    visit(block)
+
+        visit(stmts)
+        return _Placement(positions)
+
+    def binds_between(
+        self, stmts: list[ast.stmt], after: int, before: int, variables: set[str]
+    ) -> bool:
+        """Whether a statement of ``stmts`` strictly between the two indices
+        binds one of ``variables`` (canonical names)."""
+        index = self.bindings.get(id(stmts))
+        if index is None:
+            index = self.bindings[id(stmts)] = {}
+            for idx, stmt in enumerate(stmts):
+                bound = _names_bound_by(stmt, through=True)
+                for variable in {_canonical(name) for name in bound}:
+                    index.setdefault(variable, []).append(idx)
+        for variable in variables:
+            where = index.get(variable, ())
+            first = bisect.bisect_right(where, after)
+            if first < len(where) and where[first] < before:
+                return True
+        return False
+
+
+# The conversions the scale hoist looks through: the DSL's constructors of
+# fp32 and fp64, as the CuTe printers spell them (``dtypes.CUTLASS_DTYPE_NAME``).
+# ``f(A - INV) * C`` becomes ``f(A) * C - INV * C``: the conversion moves from
+# the difference to ``A``, so the subtraction is taken in the types of
+# ``f(A) * C`` and ``INV * C`` instead of ``A``'s, which changes its precision
+# and its range (``cutlass.Float64`` of an fp32 difference that overflows to
+# infinity becomes a finite fp64 value), and where ``f`` narrows ``A`` its
+# rounding can be all of the difference: ``cutlass.Float32`` of an fp64 value
+# or of an integer beyond 2**24, ``cutlass.Float64`` of an integer beyond
+# 2**53.  The pass does not know ``A``'s type, so these stay the hoist's
+# ``fast_math`` approximation.  An fp16, bf16, integer or 8-bit-float
+# conversion narrows an fp32 value (fp16(2049) - 2048 is 0) and is never
+# looked through; ``abs``, a math function or a user's function is no
+# conversion at all.
+_SCALE_CAST_NAMES = frozenset(
+    CUTLASS_DTYPE_NAME[dtype] for dtype in (torch.float32, torch.float64)
+)
+
+
+def _scale_cast(node: ast.expr) -> ast.Call | None:
+    """``node`` if it is a ``_SCALE_CAST_NAMES`` conversion of one value."""
+    if (
+        isinstance(node, ast.Call)
+        and len(node.args) == 1
+        and not node.keywords
+        and ast.unparse(node.func) in _SCALE_CAST_NAMES
+    ):
+        return node
+    return None
+
+
+# The nodes of an operand that reads only variables: names, constants and
+# arithmetic on them (``_read_moves_to_the_product``).
+_PLAIN_OPERAND_NODES = (
+    ast.Name,
+    ast.Constant,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+)
+
+
+def _read_moves_to_the_product(
+    placement: _Placement,
+    sub_node: ast.BinOp,
+    mult_node: ast.BinOp,
+    operand: ast.expr,
+) -> bool:
+    """Pattern B rewrites ``t = A - INV`` ... ``u = t * CONST`` into
+    ``u = A * CONST - SCALED``: ``operand`` (``A``) is read at the product
+    instead of at the subtraction.  Whether that reads the same values: the
+    two statements are in one statement list, the product's runs its
+    expressions once, when it runs, ``operand`` is names, constants and
+    arithmetic on them, and no statement after the subtraction, up to and
+    including the product's own, binds, anywhere inside it, a variable that
+    ``operand`` reads (canonically: a name the rename merges with one of
+    them binds it too).  ``d = prev - m``,
+    ``prev = cur``, ``exp(d)`` must keep reading the old ``prev``; a
+    subscript, an attribute or a call may read memory that a statement
+    between them writes (``d = a[0] - m``, ``a[0] = 4.0``), which no name
+    binding shows, so such an operand is left where it is."""
+    if not all(isinstance(node, _PLAIN_OPERAND_NODES) for node in ast.walk(operand)):
+        return False
+    held = placement.positions.get(id(sub_node))
+    product = placement.positions.get(id(mult_node))
+    if held is None or product is None or held[0] is not product[0]:
+        return False
+    stmts, sub_idx = held
+    mult_idx = product[1]
+    sub_stmt = stmts[sub_idx]
+    if not (
+        sub_idx < mult_idx
+        and isinstance(sub_stmt, ast.Assign)
+        and sub_stmt.value is sub_node
+        and isinstance(stmts[mult_idx], _EAGER_STMT_TYPES)
+    ):
+        return False
+    read = {
+        _canonical(node.id) for node in ast.walk(operand) if isinstance(node, ast.Name)
+    }
+    # Through the product's own statement: a binding in it (a comprehension's
+    # target around the product) can come before the product reads.
+    return not placement.binds_between(stmts, sub_idx, mult_idx + 1, read)
+
+
 def _find_invariant_scale_subs(
     loop_body: list[ast.stmt],
     loop_target: str | None,
@@ -1054,7 +1410,9 @@ def _find_invariant_scale_subs(
       Pattern B (Sub assigned to a Name earlier):
         ``BinOp(Mult)`` with a numeric Constant on one side and the
         other side a Name (possibly cast-wrapped) where the Name has
-        exactly ONE Assign in the loop body whose RHS is a Sub.
+        exactly ONE Assign in the loop body whose RHS is a Sub, and the
+        Sub's other operand reads the same values at the product
+        (``_read_moves_to_the_product``).
 
     For each match, returns a tuple ``(mult_binop, sub_binop, inv_side)``
     where ``inv_side`` is ``"right"`` (``A - INV``) or ``"left"``
@@ -1067,15 +1425,17 @@ def _find_invariant_scale_subs(
     assigns_by_target, all_written = _collect_assigns_in_body(loop_body)
     invariant_cache: dict[str, bool] = {}
     found: dict[tuple[str, float], list[tuple[ast.BinOp, ast.BinOp, str]]] = {}
+    # Where each node sits, for Pattern B; built at its first match.
+    placement: _Placement | None = None
 
     def _peel_cast(node: ast.expr) -> ast.expr:
-        """If ``node`` is a Call(func, [arg], []), return ``arg``; else node."""
-        if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
-            return node.args[0]
-        return node
+        """If ``node`` is a float conversion of one value
+        (``_scale_cast``), return that value; else node."""
+        cast = _scale_cast(node)
+        return cast.args[0] if cast is not None else node
 
     for stmt in loop_body:
-        for sub in ast.walk(stmt):
+        for sub in _outside_lambdas(stmt):
             if not (isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult)):
                 continue
             # Identify which side is the constant.
@@ -1133,10 +1493,18 @@ def _find_invariant_scale_subs(
             root = _resolve_root_name(inv_name, assigns_by_target, all_written, set())
             if root is None:
                 continue
-            # For Pattern B, we need the LHS of the Sub (``A``) to also
-            # be a single-assigned variable so we can do the rewrite
-            # safely without re-evaluating its RHS multiple times.
-            # Pattern A doesn't need this since the Sub stays in place.
+            # Pattern B moves the read of the Sub's other operand (``A``)
+            # to the product.  Pattern A doesn't: the Sub stays in place.
+            if sub_node is not inner:
+                if placement is None:
+                    placement = _Placement.of(loop_body)
+                if not _read_moves_to_the_product(
+                    placement,
+                    sub_node,
+                    sub,
+                    sub_node.left if inv_side == "right" else sub_node.right,
+                ):
+                    continue
             const_val = const_side.value
             # This reassociation targets floating-point FMA expressions. Without
             # a typed integer proof, retain integer arithmetic exactly: turning
@@ -1178,14 +1546,8 @@ def _rewrite_scale_sub_to_fma(
         other_side = node.right
         const_node = node.left
 
-    # Peel off a single cast (Call(func, [arg], [])) wrapper.
-    cast_call: ast.Call | None = None
-    if (
-        isinstance(other_side, ast.Call)
-        and len(other_side.args) == 1
-        and not other_side.keywords
-    ):
-        cast_call = other_side
+    # Peel off a single float conversion (``_scale_cast``).
+    cast_call = _scale_cast(other_side)
 
     # The non-invariant operand of the Sub ("A") becomes the operand of
     # the new Mult.
@@ -1233,6 +1595,8 @@ def _hoist_invariant_scaled_subs_in_for(
 
     Returns the count of statements inserted before ``for_idx``.
     """
+    if not _reads_its_body_once_at_least(for_node):
+        return 0
     loop_target = for_node.target.id if isinstance(for_node.target, ast.Name) else None
     scale_map = _find_invariant_scale_subs(for_node.body, loop_target)
     if not scale_map:
@@ -1313,21 +1677,68 @@ def _eager_nodes(stmt: ast.stmt) -> list[ast.AST]:
     return nodes
 
 
-def _names_bound_by(stmt: ast.stmt) -> set[str]:
-    """Every name ``stmt`` may (re)bind anywhere inside it: ``Store``/``Del``
-    ``Name`` contexts (assignment, for/with and walrus targets, ``del``)
-    plus nested ``def`` / ``class`` / ``import`` bindings.  Nested bodies
-    are included conservatively -- an ``if`` branch may or may not run,
-    so any name it binds has to be treated as changed after the ``if``.
+def _names_bound_by(
+    node: ast.AST,
+    *,
+    blocks: bool = True,
+    comprehensions: bool = True,
+    through: bool = False,
+) -> set[str]:
+    """Every name ``node`` may (re)bind anywhere inside it, for every step of
+    this module that asks: each name in a binding position (an assignment's
+    target, a tuple element of one, an augmented assignment's, a loop's, a
+    comprehension's), by its position and whatever its context (the lowering
+    builds some targets in a ``Load`` context), and each ``Store`` name.
+    Every such step runs only on a body that ``_holds_unmodeled_constructs``
+    admitted, whose statements bind names in no other way.  Nested bodies are included
+    conservatively -- an ``if`` branch may or may not run, so any name it
+    binds has to be treated as changed after the ``if`` -- unless ``blocks``
+    is False, which leaves out the statement blocks of ``node`` itself (a
+    compound statement's header alone).  A comprehension's target binds in
+    the comprehension's own scope; a step that asks which names the body
+    surely binds (the redo's ``_bound_before``) passes ``comprehensions``
+    False to leave them out, the others count them as bindings of the
+    statement, which only keeps more.  ``through`` adds the root name of
+    every subscript or attribute the node stores to (``x[i] = v``,
+    ``x.a[i] += v``): the store changes what the name holds without binding
+    it, which the steps that take a name's value for unchanged across
+    statements (the reciprocal hoist and sharing, the scale hoist) count as
+    a write.
     """
     bound: set[str] = set()
-    for node in ast.walk(stmt):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            bound.add(node.id)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(node.name)
-        elif isinstance(node, ast.alias):
-            bound.add((node.asname or node.name).split(".")[0])
+
+    def bind(target: ast.expr) -> None:
+        if isinstance(target, ast.Name):
+            bound.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                bind(element)
+        elif isinstance(target, ast.Starred):
+            bind(target.value)
+        elif through and isinstance(target, (ast.Subscript, ast.Attribute)):
+            root = target.value
+            while isinstance(root, (ast.Subscript, ast.Attribute)):
+                root = root.value
+            if isinstance(root, ast.Name):
+                bound.add(root.id)
+
+    todo = [node]
+    while todo:
+        sub = todo.pop()
+        if not comprehensions and isinstance(sub, ast.ListComp):
+            continue
+        if isinstance(sub, ast.Assign):
+            for target in sub.targets:
+                bind(target)
+        elif isinstance(sub, (ast.AugAssign, ast.For, ast.comprehension)):
+            bind(sub.target)
+        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+            bound.add(sub.id)
+        todo.extend(
+            child
+            for child in ast.iter_child_nodes(sub)
+            if blocks or sub is not node or not isinstance(child, ast.stmt)
+        )
     return bound
 
 
@@ -1375,8 +1786,9 @@ def _share_repeated_recips_in_block(body: list[ast.stmt]) -> None:
                     key = (canon, version.get(canon, 0))
                     groups.setdefault(key, []).append(node)
                     first_use.setdefault(key, idx)
-        # Rebinds take effect AFTER the statement's reads.
-        for name in _names_bound_by(stmt):
+        # Rebinds take effect AFTER the statement's reads; a store through
+        # the divisor (``d[i] = v``) changes it too.
+        for name in _names_bound_by(stmt, through=True):
             canon = _canonical(name)
             version[canon] = version.get(canon, 0) + 1
 
@@ -1458,8 +1870,15 @@ def _collect_all_name_reads(body: list[ast.stmt]) -> set[str]:
                 _walk(stmt.body)
                 _walk(stmt.orelse)
                 continue
-            if isinstance(stmt, (ast.With, ast.FunctionDef)):
+            if isinstance(stmt, ast.With):
+                for expr in _with_item_exprs(stmt):
+                    reads.update(names_read(expr))
                 _walk(stmt.body)
+                continue
+            if isinstance(stmt, ast.FunctionDef):
+                # The body, and the decorators, defaults and annotations,
+                # which run where the definition stands.
+                reads.update(names_read(stmt))
                 continue
             if isinstance(stmt, ast.Return):
                 if stmt.value is not None:
@@ -1469,6 +1888,12 @@ def _collect_all_name_reads(body: list[ast.stmt]) -> set[str]:
             reads.update(names_read(stmt))
 
     _walk(body)
+    # An augmented assignment reads its target without a load of it: removing
+    # the assignment ahead of ``v += 1`` would leave it a NameError.
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                reads.add(node.target.id)
     return reads
 
 
@@ -1476,7 +1901,8 @@ def _dce_pure_assigns(body: list[ast.stmt]) -> list[ast.stmt]:
     """Remove ``NAME = pure-expr`` statements where NAME is never read
     anywhere in the kernel, and ``pure-expr`` has no side effects.
 
-    A pure-expr is conservatively any expression with no Call nodes.
+    A pure-expr is conservatively any expression with no Call nodes, no
+    comprehension and no starred element.
 
     Reads are collected ONCE across the ENTIRE body before any DCE so an
     assignment inside an ``if`` branch is never removed when the name is
@@ -1491,7 +1917,14 @@ def _dce_pure_assigns(body: list[ast.stmt]) -> list[ast.stmt]:
     """
 
     def _is_pure(node: ast.expr) -> bool:
-        return all(not isinstance(sub, ast.Call) for sub in ast.walk(node))
+        # A call, a comprehension, a starred element and a ``**`` in a dict
+        # display may consume an iterator (``[x for x in it]``, ``[*it]``)
+        # or have another effect.
+        return all(
+            not isinstance(sub, (ast.Call, ast.ListComp, ast.Starred))
+            and not (isinstance(sub, ast.Dict) and None in sub.keys)
+            for sub in ast.walk(node)
+        )
 
     def _eligible_target(stmt: ast.Assign) -> str | None:
         if len(stmt.targets) != 1:
@@ -2150,56 +2583,101 @@ def _is_unrolled_region(stmt: ast.stmt) -> bool:
     return False
 
 
+def _surely_runs(stmt: ast.stmt) -> bool:
+    """Whether an unrolled region runs its body on every trace: a ``with``,
+    or a ``for`` over a non-empty literal tuple or list or over
+    ``range`` / ``cutlass.range_constexpr`` of literal bounds that give at
+    least one trip.  A loop of another iterable, an ``if`` and a ``while``
+    may not run it."""
+    if isinstance(stmt, ast.With):
+        return True
+    if not isinstance(stmt, ast.For):
+        return False
+    it = stmt.iter
+    if isinstance(it, (ast.Tuple, ast.List)):
+        return bool(it.elts)
+    if (
+        isinstance(it, ast.Call)
+        and ast.unparse(it.func) in {"range", "cutlass.range_constexpr"}
+        and not it.keywords
+        and 1 <= len(it.args) <= 3
+        and all(isinstance(a, ast.Constant) and type(a.value) is int for a in it.args)
+    ):
+        return len(range(*(a.value for a in it.args))) > 0  # type: ignore[union-attr]
+    return False
+
+
 def _bound_before(
     body: list[ast.stmt], target: ast.stmt, *, bound: Collection[str] = ()
-) -> tuple[set[str], bool] | None:
+) -> tuple[set[str], bool, set[str]] | None:
     """Canonical names defined when ``target`` starts, under the DSL's
     staging rules: ``bound`` (the kernel's parameters, bound before any
     statement), the statements before it in program order, the headers of
     the loops enclosing it, the bindings of every unrolled region
     (``_is_unrolled_region``) that ends before it, and -- for a staged
     region that ends before it -- only the names that already existed
-    before that region.  Also reports whether every statement enclosing
-    ``target`` is a ``for``.  ``None`` when ``target`` is not in ``body``.
+    before that region.  A comprehension's target is the comprehension's
+    own and binds nothing here.  Also reports whether every statement
+    enclosing ``target`` is a ``for``, and the names that are only maybe
+    defined: those that only an unrolled region binds that may not run
+    (``_surely_runs``: a loop of no trips, the branch an ``if`` does not
+    take), which the caller must not take for bound (a save of one is a
+    trace-time ``NameError``) nor for unbound (a missed rollback).
+    ``None`` when ``target`` is not in ``body``.
 
     Under-approximating this set is unsound (a loop-carried accumulator
     the redo form would not roll back; a parameter the loop rebinds is one
-    too), over-approximating it fails closed (a save of an unbound name is
-    a trace-time ``NameError``); where the DSL's rule is uncertain the walk
-    keeps the name."""
+    too); over-approximating it saves an unbound name, a trace-time
+    ``NameError`` for a kernel that compiled."""
+    maybe: set[str] = set()
 
     def walk(stmts: list[ast.stmt], defined: set[str]) -> tuple[bool, bool]:
         for stmt in stmts:
             if stmt is target:
                 return True, True
             if isinstance(stmt, (ast.For, ast.While, ast.If, ast.With)):
-                # Always a copy: when the target is found inside, this
-                # level's ``defined`` is replaced wholesale by ``inner``
-                # (clearing a shared set would empty both).
-                inner = set(defined)
+                # Each block starts from the region's start, on a copy: when
+                # the target is found inside, this level's ``defined`` is
+                # replaced wholesale by that block's (clearing a shared set
+                # would empty both).
+                start = set(defined)
                 if isinstance(stmt, ast.For):
-                    inner.update(
+                    start.update(
                         _canonical(n.id)
                         for n in ast.walk(stmt.target)
                         if isinstance(n, ast.Name)
                     )
+                ends: list[set[str]] = []
                 for nested in (stmt.body, getattr(stmt, "orelse", [])):
+                    inner = set(start)
                     found, only_for = walk(nested, inner)
                     if found:
                         defined.clear()
                         defined.update(inner)
                         return True, only_for and isinstance(stmt, ast.For)
+                    ends.append(inner)
                 if _is_unrolled_region(stmt):
-                    defined.update(inner)
+                    if isinstance(stmt, ast.If):
+                        # One of the two blocks runs (a missing ``else`` is
+                        # an empty one): what both bind is bound.
+                        surely = ends[0] & ends[1]
+                        defined.update(surely)
+                        maybe.update((ends[0] | ends[1]) - surely)
+                    elif _surely_runs(stmt):
+                        defined.update(ends[0])
+                    else:
+                        maybe.update(ends[0] - defined)
             else:
-                defined.update(_canonical(n) for n in _names_bound_by(stmt))
+                defined.update(
+                    _canonical(n) for n in _names_bound_by(stmt, comprehensions=False)
+                )
         return False, True
 
     defined: set[str] = {_canonical(name) for name in bound}
     found, only_for = walk(body, defined)
     if not found:
         return None
-    return defined, only_for
+    return defined, only_for, maybe - defined
 
 
 def _call_path(node: ast.Call) -> str:
@@ -2394,7 +2872,7 @@ def _redo_eligible(
     before = _bound_before(ctx.body, loop, bound=ctx.argument_names)
     if before is None:
         return None
-    bound_before, only_for = before
+    bound_before, only_for, maybe_bound = before
     if not only_for:
         return None
     if not _redo_statements_allowed(loop):
@@ -2442,10 +2920,11 @@ def _redo_eligible(
     # loop variables and the temporaries it defines before reading are
     # re-derived by the redo.
     loop_targets = {
-        _canonical(name)
+        _canonical(name.id)
         for node in ast.walk(loop)
         if isinstance(node, ast.For)
-        for name in _names_bound_by(node.target)  # pyrefly: ignore[bad-argument-type]
+        for name in ast.walk(node.target)
+        if isinstance(name, ast.Name)
     }
     read_in_loop = {_canonical(name) for name in names_read(loop)}
     # An augmented assignment reads its target (a Store context, which
@@ -2458,6 +2937,11 @@ def _redo_eligible(
     }
     carried = (local_names & bound_before & read_in_loop) - loop_targets
     if carried & ctx.python_objects:
+        return None
+    # A name the loop updates and reads that only a region which may not
+    # run binds before it: saving it may read an unbound name, leaving it
+    # out may miss its rollback.
+    if (local_names & read_in_loop & maybe_bound) - loop_targets:
         return None
     return carried
 
@@ -2779,6 +3263,10 @@ def hoist_exact_invariant_divisions(
         return body
     _EXACT_COUNTER[0] = 0
     _REDO_COUNTER[0] = 0
+    # The same guard as ``hoist_loop_invariant_recips``'s: a body of another
+    # kind or form comes back as it came, before any rewrite.
+    if _holds_unmodeled_constructs(body):
+        return body
     tensor_dtypes = tensor_dtypes or {}
     global _RENAME_GROUPS
     prev_renames = _RENAME_GROUPS
@@ -2850,7 +3338,9 @@ def hoist_loop_invariant_recips(
 
     Returns the (possibly modified) body.  Safe to call on any kernel
     body — only rewrites loop bodies where the analysis can prove
-    invariance.
+    invariance, and returns a body that holds a node of a kind or form
+    outside ``_MODELED_NODES`` and ``_form_is_modeled`` (or a lambda that
+    reads a name of the body) as it came.
 
     Set ``HELION_DISABLE_HOIST_RECIP=1`` to skip the entire pass (escape
     hatch for cases where the extra hoist regresses register pressure).
@@ -2861,6 +3351,12 @@ def hoist_loop_invariant_recips(
         return body
     _HOIST_COUNTER[0] = 0
     _SCALE_COUNTER[0] = 0
+    # Every step models the kinds and forms of ``_MODELED_NODES`` and
+    # ``_form_is_modeled`` only: a body that holds anything else comes back
+    # as it came (the steps add only assignments and arithmetic, so the
+    # answer holds for each).
+    if _holds_unmodeled_constructs(body):
+        return body
     # Stash the rename map for the duration of this pass.  Using a
     # module-level global keeps the helper signatures stable across
     # the recursive walk.

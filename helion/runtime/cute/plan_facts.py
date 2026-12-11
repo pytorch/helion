@@ -168,6 +168,17 @@ class Tcgen05StaticTensorMap:
     interleaved_pair: bool = False
     chunk_pair: bool = False
     rhs_slot_axis: int | None = None
+    # ``(outer_dim, inner_dim, contig_checks, min_sizes)`` for a flat 2-D TMA
+    # view over a higher-rank tensor (``rhs_flat_view`` / ``d_flat_view``).
+    flat_view: (
+        tuple[
+            int,
+            int,
+            tuple[tuple[int, int, int], ...],
+            tuple[int, ...],
+        ]
+        | None
+    ) = None
 
     def refuse_unless_described(
         self,
@@ -301,6 +312,33 @@ class Tcgen05StaticTensorMap:
                     f"axis {slot_ax}, and 16-byte-aligned non-K strides",
                 )
             return
+        if self.flat_view is not None:
+            outer_dim, inner_dim, contig_checks, min_sizes = self.flat_view
+            if (
+                len(layout) != self.rank
+                or (
+                    min_sizes
+                    and (
+                        len(min_sizes) != self.rank
+                        or any(
+                            layout[d][0] < fewest for d, fewest in enumerate(min_sizes)
+                        )
+                    )
+                )
+                or not layout[inner_dim][1]
+                or layout[outer_dim][2] % 16 != 0
+                or any(
+                    layout[o][2] != factor * layout[i][2]
+                    for o, i, factor in contig_checks
+                )
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"tcgen05 {self.maps} TensorMaps over a flattened view require "
+                    "matching extents, contiguous merged dims, unit inner stride, "
+                    "and 16-byte-aligned outer stride",
+                )
+            return
         if not self._takes(alignment, layout, baked):
             raise exc.BackendUnsupported(
                 "cute",
@@ -404,6 +442,7 @@ def tcgen05_static_tensor_maps(
         slot_axis = plan.get("rhs_slot_axis")
         slot_rank = plan.get("rhs_slot_rank")
         maps: list[Tcgen05StaticTensorMap] = []
+        rhs_flat_view = plan.get("rhs_flat_view")
         for key, view, k_major in operands:
             index = _plan_argument(plan, key)
             if index is not None:
@@ -418,6 +457,31 @@ def tcgen05_static_tensor_maps(
                             slot_rank - 1,
                             slot_rank,
                             rhs_slot_axis=slot_axis,
+                        )
+                    )
+                elif key == "rhs_idx" and isinstance(rhs_flat_view, dict):
+                    sdims = cast("Sequence[int]", rhs_flat_view["stride_dims"])
+                    checks = tuple(
+                        (int(c[0]), int(c[1]), int(c[2]))
+                        for c in cast(
+                            "Sequence[Sequence[int]]",
+                            rhs_flat_view.get("contig_checks", ()),
+                        )
+                    )
+                    outer_d, inner_d = int(sdims[0]), int(sdims[1])
+                    min_sizes = tuple(
+                        int(s)
+                        for s in cast(
+                            "Sequence[int]", rhs_flat_view.get("min_sizes", ())
+                        )
+                    )
+                    maps.append(
+                        Tcgen05StaticTensorMap(
+                            "A/B",
+                            index,
+                            inner_d,
+                            int(rhs_flat_view["rank"]),
+                            flat_view=(outer_d, inner_d, checks, min_sizes),
                         )
                     )
                 else:
@@ -469,6 +533,27 @@ def tcgen05_static_tensor_maps(
             return (
                 Tcgen05StaticTensorMap(
                     "D", d_idx, rank - 1, rank, interleaved_pair=True
+                ),
+            )
+        if isinstance((d_flat_view := plan.get("d_flat_view")), dict):
+            sdims = cast("Sequence[int]", d_flat_view["stride_dims"])
+            checks = tuple(
+                (int(c[0]), int(c[1]), int(c[2]))
+                for c in cast(
+                    "Sequence[Sequence[int]]", d_flat_view.get("contig_checks", ())
+                )
+            )
+            outer_d, inner_d = int(sdims[0]), int(sdims[1])
+            min_sizes = tuple(
+                int(s) for s in cast("Sequence[int]", d_flat_view.get("min_sizes", ()))
+            )
+            return (
+                Tcgen05StaticTensorMap(
+                    "output",
+                    d_idx,
+                    inner_d,
+                    int(d_flat_view["rank"]),
+                    flat_view=(outer_d, inner_d, checks, min_sizes),
                 ),
             )
         if plan.get("rank3_mnl_tensor"):

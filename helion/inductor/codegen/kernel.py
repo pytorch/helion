@@ -1192,11 +1192,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.axis_cuts: dict[str, OrderedSet[int]] = {}
         # The sizes by which an index that no view reads divides each axis or
         # takes it modulo them (note_axis_divisors()), those of stores alone,
-        # the element sizes of the tensors any index reads along each axis
-        # with a unit stride (note_unit_strides()), and each split tile with
-        # the axis it splits and its step there (split_axes()).
+        # those of paired contiguous packet-aligned loads alone, the element
+        # sizes of the tensors any index reads along each axis with a unit
+        # stride (note_unit_strides()), and each split tile with the axis it
+        # splits and its step there (split_axes()).
         self.axis_divisors: dict[str, OrderedSet[int]] = {}
         self.store_divisors: dict[str, OrderedSet[int]] = {}
+        self.load_divisors: dict[str, OrderedSet[int]] = {}
         self.unit_stride_axes: dict[str, OrderedSet[int]] = {}
         self.splits: list[tuple[str, str, int]] = []
         self.axis_segments: tuple[str, list[tuple[int, int]]] | None = None
@@ -1271,7 +1273,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     itemsize
                 )
 
-    def note_axis_divisors(self, index: sympy.Expr, output: bool) -> None:
+    def note_axis_divisors(
+        self, index: sympy.Expr, output: bool, itemsize: int
+    ) -> None:
         """Keep the sizes by which `index`, over the tile indices, divides an
         axis or takes it modulo them (axis_splits()): 256 for y of the store of
         MobileViT's unfold, which reads y as 36*(y // 256) + 432*(y % 256).
@@ -1281,21 +1285,71 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         repeat_kv's [Hk, S, D] view read at z // 2 (quotient_subscript())
         already is one. Only a tile index itself counts as divided: a sum's,
         as Swin's roll reads (3 + y + 7*(z % 8)) % 56, is not noted, and its
-        index stays flat whatever the split."""
+        index stays flat whatever the split.
+
+        For a load (`not output`) whose modular terms all divide bare tile
+        indices, also record `load_divisors` for any axis split into both a
+        quotient (`a // K`, or `(a // K) % m` covering the remaining extent)
+        and a contiguous remainder (`a % K` with unit stride, or stride equal
+        to the innermost axis's integer extent when that axis has unit stride)
+        whose remainder size `K` fills whole 16-byte packets (`K * itemsize %
+        PACKET_BYTES == 0`): splitting `a` at `K` turns a reshaped permute-copy
+        load into a strided view without touching broadcasts (`a % K` alone) or
+        non-contiguous band gathers."""
         axis_of = {symbol: axis for axis, symbol in self.symbols.items()}
-        for term in index.atoms(FloorDiv, ModularIndexing, sympy.Mod):
+        atoms = index.atoms(FloorDiv, ModularIndexing, sympy.Mod)
+        if not atoms:
+            return
+        unsplittable = False
+        quotients: dict[str, OrderedSet[int]] = {}
+        remainders: dict[str, list[tuple[int, sympy.Expr]]] = {}
+        for term in atoms:
             base, *args = term.args
             sizes = [int(arg) for arg in args if isinstance(arg, sympy.Integer)]
             if base not in axis_of or len(sizes) < len(args):
+                unsplittable = True
                 continue
+            axis = axis_of[base]
             if isinstance(term, ModularIndexing):
                 divisor, modulus = sizes
                 sizes = [divisor, divisor * modulus] if divisor != 1 else [modulus]
-            self.axis_divisors.setdefault(axis_of[base], OrderedSet()).update(sizes)
+                if divisor == 1:
+                    remainders.setdefault(axis, []).append((modulus, term))
+                else:
+                    quotients.setdefault(axis, OrderedSet()).add(divisor)
+            elif isinstance(term, FloorDiv):
+                quotients.setdefault(axis, OrderedSet()).add(sizes[0])
+            else:
+                remainders.setdefault(axis, []).append((sizes[0], term))
+            self.axis_divisors.setdefault(axis, OrderedSet()).update(sizes)
             if output:
-                self.store_divisors.setdefault(axis_of[base], OrderedSet()).update(
-                    sizes
-                )
+                self.store_divisors.setdefault(axis, OrderedSet()).update(sizes)
+        if output or unsplittable or not remainders:
+            return
+        coeffs = sympy.expand(index).as_coefficients_dict()
+        innermost = self.outer_axes[-1]
+        inner_extent = (
+            int(self.extents[innermost])
+            if isinstance(self.extents[innermost], sympy.Integer)
+            and coeffs.get(self.symbols[innermost]) == 1
+            else None
+        )
+        for axis, terms in remainders.items():
+            q_sizes = quotients.get(axis)
+            if not q_sizes:
+                continue
+            for size, term in terms:
+                if size not in q_sizes:
+                    continue
+                if (size * itemsize) % PACKET_BYTES != 0:
+                    continue
+                coeff = coeffs.get(term)
+                if coeff == 1 or (
+                    axis != innermost
+                    and inner_extent is not None
+                    and coeff == inner_extent
+                ):
+                    self.load_divisors.setdefault(axis, OrderedSet()).add(size)
 
     def axis_splits(self) -> list[tuple[str, list[int]]]:
         """The pointwise axes that the kernel's indices no view reads divide,
@@ -1305,14 +1359,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         sum of tile indices, which note_axis_divisors() does not note, stays
         flat). Empty unless every divided axis splits, since a split would
         leave the others flat: an axis's sizes must form a mixed radix of its
-        extent (each divides the next and the extent), a store's index must
-        divide the axis by each, and where an index reads the innermost axis
-        with a unit stride, the smallest size must keep its runs whole 16-byte
-        packets (PACKET_BYTES). The rdim, the runs and an axis that a
-        comparison of an index with an integer cuts (note_axis_cut()) do not
-        count: segments make such an axis affine where they form
-        (pointwise_segments()), and where they do not, its masked accesses
-        keep it as it was.
+        extent (each divides the next and the extent), each size must come from
+        a store's index (`store_divisors`) or, on a pointwise kernel
+        (`not self.features.is_reduction()`), from a paired contiguous
+        packet-aligned load split (`load_divisors`), and where an index reads
+        the innermost axis with a unit stride, the smallest size must keep its
+        runs whole 16-byte packets (PACKET_BYTES). The rdim, the runs and an
+        axis that a comparison of an index with an integer cuts
+        (note_axis_cut()) do not count: segments make such an axis affine where
+        they form (pointwise_segments()), and where they do not, its masked
+        accesses keep it as it was.
 
         MobileViT's fold after a LayerNorm over 240 channels stores [512,
         240, 16] at 2*(x % 4) + 8*(z // 256) + 16*(x // 4) + 64*y
@@ -1331,22 +1387,31 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         taken 114 and 111 (GB300, each after a full search); such a split is
         left out.
 
-        A store's index must divide the axis by K: where only loads divide
-        it, the store is a tile store already, and the split buys no store
-        the CuTe backend could not prove apart. Such splits cost time: the
-        band copy of that Longformer graph, its y of 768 = 3 * 256 divided by
-        loads, and the broadcast copy of another (G02's
-        sum_7ba9dcb96142_39dafa96), its z of 2048 = 8 * 256, whose split only
-        turned the load in0[x + 257*(z % 256)] into in0[tile_z, tile_x],
-        drew slower configs for the graph's other kernels (the graphs at
-        x0.951 and x0.944 of their helion time on G02's final tree, each
-        confirmed in an interleaved A/B of three rounds). The store divides
-        by each size too: Swin's window partition after a LayerNorm stores z
-        at 7*((z // 2) % 7) + 49*(z % 2) + 98*(z // 14), and its roll reads
-        z // 28. Split at all three, the roll's loads stay flat, a modulo of
-        a sum, and better-benchmark's two such graphs took 3.7 and 4% longer
+        Unrestricted load-only splits cost time: the band copy of that
+        Longformer graph (y of 768 = 3 * 256 read at x + 513*(y // 256) +
+        2052*(y % 256), where y % 256 has stride 2052, neither 1 nor 513) and
+        the broadcast copy of another (G02's sum_7ba9dcb96142_39dafa96, z of
+        2048 = 8 * 256 read at x + 257*(z % 256), with no z // 256) drew slower
+        configs for the graph's other kernels (the graphs at x0.951 and x0.944
+        of their helion time on G02's final tree, each confirmed in an
+        interleaved A/B of three rounds). Swin's window partition after a
+        LayerNorm stores z at 7*((z // 2) % 7) + 49*(z % 2) + 98*(z // 14), and
+        its roll reads z // 28 (with no z % 28): splitting at 28 leaves the
+        roll's modulo of a sum flat and slowed two such graphs by 3.7 and 4%
         (var_mean_a4aad49412c5_2038fe94 and var_mean_d3e13f25b442_1ae3d509,
-        the median of three full searches each, GB300)."""
+        median of three full searches each, GB300).
+
+        The exception (`load_divisors`, pointwise kernels only) is a load whose
+        modular terms all divide bare tile symbols and split an axis `a` at `K`
+        into BOTH a quotient (`a // K`) and a contiguous remainder (`a % K`
+        with stride 1, or stride equal to a unit-stride innermost axis's
+        integer extent) filling whole 16-byte packets (`K * itemsize %
+        PACKET_BYTES == 0`). That excludes the Longformer band gather (stride
+        2052), the G02 broadcast (no `z // 256`), and Swin's roll (no `z % 28`),
+        while turning reshaped permute-copy loads into direct 4D strided views
+        (GB300 cold full autotune, 3 draws: `[32, 128, 16, 128]` permute-copy
+        6.16 -> 5.22 us = 1.18x speedup; `[16, 16, 512, 64]` transpose-copy
+        8.63 -> 5.60 us = 1.54x speedup)."""
         splits: list[tuple[str, list[int]]] = []
         innermost = self.outer_axes[-1]
         # Outermost first, the order split_axes() names the tiles in: the
@@ -1362,10 +1427,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if not sizes:
                 continue
             radix = [1, *sizes, extent]
+            allowed = self.store_divisors.get(axis, OrderedSet())
+            if not self.features.is_reduction():
+                allowed = allowed | self.load_divisors.get(axis, OrderedSet())
             if (
                 sizes[0] <= 1
                 or any(b % a for a, b in itertools.pairwise(radix))
-                or not OrderedSet(sizes) <= self.store_divisors.get(axis, OrderedSet())
+                or not OrderedSet(sizes) <= allowed
                 or (
                     axis == innermost
                     and any(
@@ -2079,7 +2147,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return quotient
         # No view reads the index: it may divide an axis that tiled as two
         # tiles would read through one (axis_splits()).
-        self.note_axis_divisors(index, output)
+        self.note_axis_divisors(index, output, buffer.get_dtype().itemsize)
         if spans and (span := self.span_subscript(buffer, index, axes, output)):
             return span
         return self.flat_subscript(buffer, index, axes, output=output)
@@ -2427,7 +2495,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         ...], c its start times the axis's stride, is out0[784*tile_x.index +
         ...] of a view at c, a parameter of its own."""
         self.note_unit_strides(index, buffer.get_dtype().itemsize)
-        self.note_axis_divisors(index, output)
+        self.note_axis_divisors(index, output, buffer.get_dtype().itemsize)
         size = buffer.get_layout().storage_size()
         offset = sympy.S.Zero
         if self.segment_loops and self.axis_segment is not None:

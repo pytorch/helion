@@ -33,14 +33,23 @@ from torch._inductor.virtualized import OpsValue
 from torch._inductor.virtualized import V
 
 from .... import exc
+from ....language import _tracing_ops
+from ....language import memory_ops
+from ....language import view_ops
+from ....language._gelu_tanh_approx import _gelu_erf
+from ....language._gelu_tanh_approx import _gelu_tanh_approx
 from ...compile_environment import CompileEnvironment
+from ...compile_environment import _symint_expr
 from ...inductor_lowering import FakeGraphLowering
 from ...inductor_lowering import PointwiseLowering
 from ...inductor_lowering import rounds_its_quotient
+from ..gelu_tanh_approx import gelu_erf_cute_template
+from ..gelu_tanh_approx import gelu_tanh_cute_template
 from ..math_templates import SIGMOID_TEMPLATE
 from ..math_templates import float_literal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
 # Dtypes supported natively as ``cute.TensorSSA`` register fragments in tcgen05
@@ -221,6 +230,7 @@ class _TensorSSAOpsHandler(DefaultHandler):
         indices: list[sympy.Symbol],
         input_map: dict[str, tuple[str | None, PointwiseInputSpec]],
         fast_math: bool,
+        narrow_bounded_int64: bool = False,
     ) -> None:
         super().__init__()
         self._lowering = lowering
@@ -229,6 +239,7 @@ class _TensorSSAOpsHandler(DefaultHandler):
         self._index_symbols = frozenset(indices)
         self._input_map = input_map
         self._fast_math = fast_math
+        self._narrow_bounded_int64 = narrow_bounded_int64
         self.stmts: list[tuple[str, str]] = []
         self.transcendental_count = 0
         self.uses_tensor_only_ops = False
@@ -287,7 +298,9 @@ class _TensorSSAOpsHandler(DefaultHandler):
                 return _Val(_format_const(c_int, dtype), dtype, False, c_int)
             if dtype in _FLOAT_COMPUTE_DTYPES:
                 c_f = float(val.const)
-                return _Val(_format_const(c_f, torch.float32), dtype, False, c_f)
+                if dtype in _LOW_PRECISION_FLOAT_DTYPES:
+                    c_f = float(torch.tensor(c_f, dtype=dtype, device="cpu").item())
+                return _Val(_format_const(c_f, dtype), dtype, False, c_f)
         if val.dtype == dtype:
             return val
         if dtype == torch.bool:
@@ -301,6 +314,15 @@ class _TensorSSAOpsHandler(DefaultHandler):
                 )
             raise _UnsupportedPointwiseOp(
                 f"unsupported scalar bool cast from {val.dtype}"
+            )
+        if dtype in (torch.uint8, torch.int8, torch.int16) and (
+            val.dtype.is_floating_point
+        ):
+            # CuTeDSL scalar float -> narrow-int conversions route through Int32.
+            return _Val(
+                f"{_TENSORSSA_DTYPE_STR[dtype]}(cutlass.Int32({val.expr}))",
+                dtype,
+                False,
             )
         return _Val(f"{_TENSORSSA_DTYPE_STR[dtype]}({val.expr})", dtype, False)
 
@@ -379,13 +401,21 @@ class _TensorSSAOpsHandler(DefaultHandler):
             )
         raise _UnsupportedPointwiseOp(f"unsupported pointwise op {name!r}")
 
+    def _scalar_f32_expr(self, val: _Val) -> str:
+        """Ensure a scalar float expression is typed ``cutlass.Float32`` when
+        passed to CuTeDSL intrinsics (``cute.arch.fmax``, ``cute.math.*``)."""
+        if val.const is not None or val.dtype != torch.float32:
+            return f"cutlass.Float32({val.expr})"
+        return val.expr
+
     def _unary_math(self, x: _Val, cute_name: str, *, transcendental: bool) -> _Val:
         x_f32 = self._ensure_float32(x)
         if transcendental:
             self.transcendental_count += 1
         suffix = ", fastmath=True" if (transcendental and self._fast_math) else ""
+        arg_expr = x_f32.expr if x_f32.is_tensor else self._scalar_f32_expr(x_f32)
         return self._bind(
-            f"cute.math.{cute_name}({x_f32.expr}{suffix})",
+            f"cute.math.{cute_name}({arg_expr}{suffix})",
             torch.float32,
             x_f32.is_tensor,
         )
@@ -404,6 +434,14 @@ class _TensorSSAOpsHandler(DefaultHandler):
         return _Val(placeholder, spec.actual_dtype, spec.is_tensor)
 
     def constant(self, value: bool | float, dtype: torch.dtype) -> _Val:  # type: ignore[override]
+        if (
+            dtype is torch.int64
+            and self._narrow_bounded_int64
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+            and abs(value) <= 32767
+        ):
+            dtype = torch.int32
         if dtype not in _TENSORSSA_DTYPE_STR:
             raise _UnsupportedPointwiseOp(f"unsupported constant dtype {dtype}")
         return _Val(_format_const(value, dtype), dtype, False, value)
@@ -436,6 +474,12 @@ class _TensorSSAOpsHandler(DefaultHandler):
         use_compute_types: bool = True,
     ) -> _Val:
         val = _unwrap_val(x)
+        if (
+            dtype is torch.int64
+            and self._narrow_bounded_int64
+            and not val.dtype.is_floating_point
+        ):
+            dtype = torch.int32
         if dtype not in _TENSORSSA_DTYPE_STR:
             raise _UnsupportedPointwiseOp(f"unsupported cast target {dtype}")
         if dtype in _LOW_PRECISION_FLOAT_DTYPES and val.is_tensor:
@@ -664,18 +708,49 @@ class _TensorSSAOpsHandler(DefaultHandler):
         )
 
     def fma(self, a: object, b: object, c: object) -> _Val:  # type: ignore[override]
-        va = self._as_tensor(self._ensure_float32(_unwrap_val(a)), torch.float32)
-        vb = self._as_tensor(self._ensure_float32(_unwrap_val(b)), torch.float32)
-        vc = self._as_tensor(self._ensure_float32(_unwrap_val(c)), torch.float32)
+        va = self._ensure_float32(_unwrap_val(a))
+        vb = self._ensure_float32(_unwrap_val(b))
+        vc = self._ensure_float32(_unwrap_val(c))
+        if not (va.is_tensor or vb.is_tensor or vc.is_tensor):
+            return self._bind(
+                f"cute.math.fma({self._scalar_f32_expr(va)}, "
+                f"{self._scalar_f32_expr(vb)}, {self._scalar_f32_expr(vc)})",
+                torch.float32,
+                False,
+            )
+        ta = self._as_tensor(va, torch.float32)
+        tb = self._as_tensor(vb, torch.float32)
+        tc = self._as_tensor(vc, torch.float32)
         return self._bind(
-            f"cute.math.fma({va.expr}, {vb.expr}, {vc.expr})", torch.float32, True
+            f"cute.math.fma({ta.expr}, {tb.expr}, {tc.expr})", torch.float32, True
         )
 
     def _extremum(self, a: object, b: object, *, is_max: bool) -> _Val:
         va, vb, dt = self._coerce_arithmetic_pair(_unwrap_val(a), _unwrap_val(b))
-        if not (va.is_tensor or vb.is_tensor):
-            raise _UnsupportedPointwiseOp("scalar-only extremum not supported")
         cmp_op = ">" if is_max else "<"
+        if not (va.is_tensor or vb.is_tensor):
+            if dt.is_floating_point:
+                op = "fmax" if is_max else "fmin"
+                return self._bind(
+                    f"cute.arch.{op}({self._scalar_f32_expr(va)}, "
+                    f"{self._scalar_f32_expr(vb)}, nan=True)",
+                    torch.float32,
+                    False,
+                )
+            if dt == torch.bool:
+                op = "|" if is_max else "&"
+                return self._bind(f"(({va.expr}) {op} ({vb.expr}))", torch.bool, False)
+            if dt in (torch.int16, torch.int32):
+                raise _UnsupportedPointwiseOp(
+                    f"signed {dt} extrema declined (ptxas-signed-extrema-chains)"
+                )
+            dt_str = _TENSORSSA_DTYPE_STR[dt]
+            return self._bind(
+                f"{dt_str}(cutlass.select_(({va.expr}) {cmp_op} ({vb.expr}), "
+                f"{va.expr}, {vb.expr}))",
+                dt,
+                False,
+            )
         if not dt.is_floating_point:
             if dt == torch.bool:
                 # CuTe ``Boolean`` is signed 1-bit (True == -1), so ordered
@@ -850,6 +925,29 @@ class _TensorSSAOpsHandler(DefaultHandler):
     def bitwise_or(self, a: object, b: object) -> _Val:  # type: ignore[override]
         return self._bitwise_bin(a, b, "|")
 
+    def bitwise_left_shift(self, a: object, b: object) -> _Val:  # type: ignore[override]
+        va = _unwrap_val(a)
+        vb = _unwrap_val(b)
+        if va.dtype not in _INT_DTYPES:
+            raise _UnsupportedPointwiseOp(f"unsupported lshift dtype {va.dtype}")
+        bitwidth = va.dtype.itemsize * 8
+        max_shift = bitwidth - 2 if va.dtype in _SIGNED_INT_DTYPES else bitwidth - 1
+        if (
+            vb.const is None
+            or not isinstance(vb.const, int)
+            or isinstance(vb.const, bool)
+            or not (0 <= vb.const <= max_shift)
+        ):
+            raise _UnsupportedPointwiseOp("lshift requires in-range constant shift")
+        if va.is_tensor:
+            # CuTeDSL ``TensorSSA`` does not implement ``__lshift__``; multiplying
+            # by ``1 << k`` is bit-exact mod 2^W for ``0 <= k <= max_shift`` and
+            # strength-reduces to ``SHL`` in PTX/SASS.
+            scale = _format_const(1 << vb.const, va.dtype)
+            return self._bind(f"(({va.expr}) * {scale})", va.dtype, True)
+        vb_c = self._to_dtype_val(vb, va.dtype)
+        return self._bind(f"(({va.expr}) << ({vb_c.expr}))", va.dtype, False)
+
     def bitwise_xor(self, a: object, b: object) -> _Val:  # type: ignore[override]
         return self._bitwise_bin(a, b, "^")
 
@@ -869,6 +967,8 @@ class _TensorSSAOpsHandler(DefaultHandler):
 def lower_pointwise_to_tensorssa(
     node: torch.fx.Node,
     input_specs: Sequence[PointwiseInputSpec],
+    *,
+    narrow_bounded_int64: bool = False,
 ) -> LoweredPointwiseProgram | None:
     """Attempt to lower an FX node's :class:`PointwiseLowering` to a frozen
     ``cute.TensorSSA`` mini-SSA program, returning ``None`` on any unsupported
@@ -882,6 +982,8 @@ def lower_pointwise_to_tensorssa(
     if not isinstance(val, torch.Tensor):
         return None
     result_dtype = val.dtype
+    if result_dtype is torch.int64 and narrow_bounded_int64:
+        result_dtype = torch.int32
     if result_dtype not in _TENSORSSA_DTYPE_STR:
         return None
     if len(input_specs) != len(lowering.input_names):
@@ -907,6 +1009,7 @@ def lower_pointwise_to_tensorssa(
         indices=indices,
         input_map=input_map,
         fast_math=fast_math,
+        narrow_bounded_int64=narrow_bounded_int64,
     )
     try:
         with V.set_graph_handler(FakeGraphLowering()), V.set_ops_handler(handler):
@@ -937,3 +1040,602 @@ def lower_pointwise_to_tensorssa(
         transcendental_count=handler.transcendental_count,
         uses_tensor_only_ops=handler.uses_tensor_only_ops,
     )
+
+
+def lower_where_to_tensorssa(
+    node: torch.fx.Node,
+    input_specs: Sequence[PointwiseInputSpec],
+    *,
+    narrow_bounded_int64: bool = False,
+) -> LoweredPointwiseProgram | None:
+    """Lower a scalar or ``cute.TensorSSA`` ``aten.where.self`` FX node (which
+    Helion registers as an ``AtenLowering`` rather than an Inductor
+    ``PointwiseLowering``) onto the same :class:`LoweredPointwiseProgram`
+    contract via ``cutlass.select_`` (all-scalar) or ``cute.where`` (when any
+    operand is a ``TensorSSA`` fragment)."""
+    if (
+        node.op != "call_function"
+        or node.target is not torch.ops.aten.where.self
+        or len(node.args) != 3
+        or node.kwargs
+        or len(input_specs) != 3
+    ):
+        return None
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return None
+    res_dt = val.dtype
+    if res_dt is torch.int64 and narrow_bounded_int64:
+        res_dt = torch.int32
+    if res_dt not in _TENSORSSA_DTYPE_STR:
+        return None
+    c_spec, t_spec, f_spec = input_specs
+    if c_spec.actual_dtype != torch.bool or res_dt in _FP8_DTYPES:
+        return None
+    if (
+        t_spec.actual_dtype not in _TENSORSSA_DTYPE_STR
+        or f_spec.actual_dtype not in _TENSORSSA_DTYPE_STR
+        or t_spec.actual_dtype in _FP8_DTYPES
+        or f_spec.actual_dtype in _FP8_DTYPES
+    ):
+        return None
+    act_dt = torch.float32 if res_dt in _LOW_PRECISION_FLOAT_DTYPES else res_dt
+    dt_name = _TENSORSSA_DTYPE_STR[act_dt]
+    any_tensor = c_spec.is_tensor or t_spec.is_tensor or f_spec.is_tensor
+    stmts: list[tuple[str, str]] = []
+
+    def _arg_expr(spec: PointwiseInputSpec, target_dt: torch.dtype) -> str:
+        t_name = _TENSORSSA_DTYPE_STR[target_dt]
+        if spec.constant_value is not None:
+            return f"{t_name}({_format_const(spec.constant_value, target_dt)})"
+        assert spec.operand_index is not None
+        raw = f"{{arg{spec.operand_index}}}"
+        if spec.actual_dtype == target_dt:
+            return raw
+        if spec.is_tensor:
+            if target_dt in (torch.uint8, torch.int8, torch.int16) and (
+                spec.actual_dtype.is_floating_point
+            ):
+                return f"({raw}).to(cutlass.Int32).to({t_name})"
+            return f"({raw}).to({t_name})"
+        if target_dt in (torch.uint8, torch.int8, torch.int16) and (
+            spec.actual_dtype.is_floating_point
+        ):
+            return f"{t_name}(cutlass.Int32({raw}))"
+        return f"{t_name}({raw})"
+
+    c_expr = _arg_expr(c_spec, torch.bool)
+    t_expr = _arg_expr(t_spec, act_dt)
+    f_expr = _arg_expr(f_spec, act_dt)
+    if not any_tensor:
+        stmts.append(
+            ("_t0", f"{dt_name}(cutlass.select_({c_expr}, {t_expr}, {f_expr}))")
+        )
+        if res_dt in _LOW_PRECISION_FLOAT_DTYPES:
+            res_name = _TENSORSSA_DTYPE_STR[res_dt]
+            stmts.append(("_t1", f"cutlass.Float32({res_name}({{_t0}}))"))
+            res_expr = "{_t1}"
+        else:
+            res_expr = "{_t0}"
+        return LoweredPointwiseProgram(
+            op_name="where",
+            program=tuple(stmts),
+            result_expr=res_expr,
+            result_dtype=res_dt,
+            actual_dtype=act_dt,
+            is_tensor_ssa=False,
+            transcendental_count=0,
+            uses_tensor_only_ops=False,
+        )
+
+    ref_spec = c_spec if c_spec.is_tensor else (t_spec if t_spec.is_tensor else f_spec)
+    assert ref_spec.operand_index is not None
+    ref = f"{{arg{ref_spec.operand_index}}}"
+    if not c_spec.is_tensor:
+        stmts.append(("_tc", f"cute.full({ref}.shape, {c_expr}, cutlass.Boolean)"))
+        c_expr = "{_tc}"
+    if not t_spec.is_tensor and not f_spec.is_tensor:
+        stmts.append(("_tt", f"cute.full({ref}.shape, {t_expr}, {dt_name})"))
+        t_expr = "{_tt}"
+    stmts.append(("_t0", f"cute.where({c_expr}, {t_expr}, {f_expr})"))
+    if res_dt in _LOW_PRECISION_FLOAT_DTYPES:
+        res_name = _TENSORSSA_DTYPE_STR[res_dt]
+        stmts.append(("_t1", f"({{_t0}}).to({res_name}).to(cutlass.Float32)"))
+        res_expr = "{_t1}"
+    else:
+        res_expr = "{_t0}"
+    return LoweredPointwiseProgram(
+        op_name="where",
+        program=tuple(stmts),
+        result_expr=res_expr,
+        result_dtype=res_dt,
+        actual_dtype=act_dt,
+        is_tensor_ssa=True,
+        transcendental_count=0,
+        uses_tensor_only_ops=True,
+    )
+
+
+def emit_pointwise_program(
+    prog: LoweredPointwiseProgram,
+    arg_vars: Sequence[str],
+    new_var: Callable[[str], str],
+    lines: list[str],
+    *,
+    indent: str = "",
+    prefix: str = "tcgen05_pw",
+) -> str:
+    """Render a frozen :class:`LoweredPointwiseProgram` into ``lines`` and
+    return the bound SSA variable holding its result."""
+    env: dict[str, str] = {f"arg{i}": v for i, v in enumerate(arg_vars)}
+    for tmp_name, tmpl in prog.program:
+        v = new_var(prefix)
+        lines.append(f"{indent}{v} = {tmpl.format(**env)}")
+        env[tmp_name] = v
+    res = prog.result_expr.format(**env)
+    if res in env.values():
+        return res
+    out_v = new_var(prefix)
+    lines.append(f"{indent}{out_v} = {res}")
+    return out_v
+
+
+# Transparent shape/broadcast view ops whose FX output shares the exact element
+# values of ``node.args[0]`` inside register-level epilogue lowering.
+_TRANSPARENT_VIEW_TARGETS = frozenset(
+    {
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.expand.default,
+    }
+)
+
+
+def _round_materialized_const(value: float | bool, dtype: torch.dtype) -> float | bool:
+    """Round a scalar constant materialized into a low-precision tensor
+    (``scalar_tensor`` / ``full`` / ``full_like``) to its exact storage dtype."""
+    if dtype == torch.bool:
+        return bool(value)
+    if dtype in _LOW_PRECISION_FLOAT_DTYPES or dtype in _FP8_DTYPES:
+        return float(torch.tensor(float(value), dtype=dtype, device="cpu").item())
+    return value
+
+
+@dataclasses.dataclass(frozen=True)
+class FxDagStep:
+    """One lowered node in a :class:`LoweredFxDag`."""
+
+    node: torch.fx.Node
+    input_nodes: tuple[torch.fx.Node, ...]
+    program: LoweredPointwiseProgram | None
+    const_literal: str | None = None
+    const_dtype: torch.dtype | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class LoweredFxDag:
+    """Unified, FX-node-deduplicated pointwise DAG lowered directly onto
+    :class:`LoweredPointwiseProgram` with zero parallel expression AST."""
+
+    steps: tuple[FxDagStep, ...]
+    aliases: dict[torch.fx.Node, torch.fx.Node]
+    output_specs: dict[torch.fx.Node, PointwiseInputSpec]
+    transcendental_count: int
+
+
+def _is_transparent_broadcast_subscript(node: torch.fx.Node) -> bool:
+    """True for ``view_ops.subscript`` (or ``memory_ops.load`` on a non-host
+    register tensor, such as ``tile_n.index[None, :]``) that only inserts
+    broadcast unit axes (``None`` / ``slice(None)``)."""
+    if node.target is view_ops.subscript:
+        if len(node.args) < 2:
+            return False
+    elif node.target is memory_ops.load:
+        if (
+            len(node.args) < 2
+            or (len(node.args) >= 3 and node.args[2] is not None)
+            or node.kwargs.get("extra_mask") is not None
+            or not isinstance(node.args[0], torch.fx.Node)
+            or node.args[0].target is _tracing_ops._host_tensor
+        ):
+            return False
+    else:
+        return False
+    idx = node.args[1]
+    if not isinstance(idx, (list, tuple)):
+        return False
+    return all(
+        e is None
+        or (
+            isinstance(e, slice)
+            and e.start is None
+            and e.stop is None
+            and e.step is None
+        )
+        for e in idx
+    )
+
+
+def lower_fx_dag_to_tensorssa(
+    roots: Sequence[torch.fx.Node],
+    leaf_specs: dict[torch.fx.Node, PointwiseInputSpec],
+    *,
+    narrow_bounded_int64: bool = False,
+    narrow_int64_nodes: frozenset[torch.fx.Node] = frozenset(),
+) -> LoweredFxDag | None:
+    """Lower a multi-root FX pointwise subgraph directly onto
+    :class:`LoweredPointwiseProgram` steps using topological FX-node CSE.
+
+    ``leaf_specs`` supplies the pre-bound epilogue inputs (accumulator
+    fragment, auxiliary tensor loads, reduction scalars, runtime scalars,
+    tile indices). Every reachable non-leaf FX node must be a transparent
+    view/broadcast wrapper, a 0-D constant (``scalar_tensor`` / ``full`` /
+    ``full_like``), ``aten.where.self``, or a ``PointwiseLowering`` node.
+    """
+    specs: dict[torch.fx.Node, PointwiseInputSpec] = dict(leaf_specs)
+    aliases: dict[torch.fx.Node, torch.fx.Node] = {}
+    steps: list[FxDagStep] = []
+    transcendentals = 0
+    visiting: set[torch.fx.Node] = set()
+
+    def _visit(node: torch.fx.Node) -> PointwiseInputSpec | None:
+        nonlocal transcendentals
+        if node in specs:
+            return specs[node]
+        if node in visiting or node.op != "call_function":
+            return None
+        visiting.add(node)
+        try:
+            tgt = node.target
+            node_narrow = narrow_bounded_int64 or (node in narrow_int64_nodes)
+            if (
+                (
+                    tgt in _TRANSPARENT_VIEW_TARGETS
+                    or tgt is _tracing_ops._mask_to
+                    or tgt is _tracing_ops._new_var
+                    or _is_transparent_broadcast_subscript(node)
+                )
+                and node.args
+                and isinstance(node.args[0], torch.fx.Node)
+            ):
+                src = node.args[0]
+                src_spec = _visit(src)
+                if src_spec is None:
+                    return None
+                aliases[node] = aliases.get(src, src)
+                specs[node] = src_spec
+                return src_spec
+
+            # Compile-time constant SymInt/SymFloat from ``_get_symnode``.
+            if tgt is _tracing_ops._get_symnode:
+                sval = node.meta.get("val")
+                if isinstance(sval, (int, torch.SymInt)) and not isinstance(sval, bool):
+                    sexpr = (
+                        _symint_expr(sval) if isinstance(sval, torch.SymInt) else None
+                    )
+                    ival: int | None = None
+                    if isinstance(sval, int):
+                        ival = sval
+                    elif sexpr is not None and sexpr.is_Integer:
+                        ival = int(sexpr)
+                    if ival is not None and -(1 << 31) <= ival < (1 << 31):
+                        lit = _format_const(ival, torch.int32)
+                        steps.append(FxDagStep(node, (), None, lit, torch.int32))
+                        out_spec = PointwiseInputSpec(
+                            name=node.name,
+                            fx_dtype=torch.int32,
+                            actual_dtype=torch.int32,
+                            is_tensor=False,
+                            operand_index=None,
+                            constant_value=ival,
+                        )
+                        specs[node] = out_spec
+                        return out_spec
+                return None
+
+            # Materialized scalar constants (0-D ``scalar_tensor`` or ``full`` /
+            # ``full_like`` of any shape with a Python scalar fill value):
+            # round to declared 16-bit/fp8 dtype.
+            if (
+                tgt is torch.ops.aten.scalar_tensor.default
+                and len(node.args) == 1
+                and isinstance(node.args[0], (int, float, bool))
+            ) or (
+                tgt
+                in (
+                    torch.ops.aten.full.default,
+                    torch.ops.aten.full_like.default,
+                )
+                and len(node.args) >= 2
+                and isinstance(node.args[1], (int, float, bool))
+            ):
+                val = node.meta.get("val")
+                if not isinstance(val, torch.Tensor):
+                    return None
+                c_dt = (
+                    torch.int32
+                    if (val.dtype is torch.int64 and node_narrow)
+                    else val.dtype
+                )
+                if not is_tensorssa_dtype(c_dt):
+                    return None
+                if tgt is torch.ops.aten.scalar_tensor.default:
+                    raw_c = node.args[0]
+                elif len(node.args) >= 2:
+                    raw_c = node.args[1]
+                else:
+                    return None
+                assert isinstance(raw_c, (int, float, bool))
+                if (
+                    val.dtype is torch.int64
+                    and node_narrow
+                    and (not isinstance(raw_c, int) or abs(raw_c) > 32767)
+                ):
+                    return None
+                cval = _round_materialized_const(raw_c, c_dt)
+                act_dt = torch.float32 if c_dt in _LOW_PRECISION_FLOAT_DTYPES else c_dt
+                lit = _format_const(cval, act_dt)
+                steps.append(FxDagStep(node, (), None, lit, act_dt))
+                out_spec = PointwiseInputSpec(
+                    name=node.name,
+                    fx_dtype=c_dt,
+                    actual_dtype=act_dt,
+                    is_tensor=False,
+                    operand_index=None,
+                    constant_value=cval,
+                )
+                specs[node] = out_spec
+                return out_spec
+
+            # Lower ``_gelu_erf`` / ``_gelu_tanh_approx`` APIFuncLowering ops
+            # using the same exact / fast-math templates as ``cute_epilogue.py``,
+            # preserving low-precision (bf16/fp16) result rounding when the FX
+            # node returns a 16-bit floating dtype.
+            if (
+                tgt in (_gelu_erf, _gelu_tanh_approx)
+                and len(node.args) >= 1
+                and not node.kwargs
+                and isinstance(node.args[0], torch.fx.Node)
+            ):
+                arg0 = node.args[0]
+                arg_spec = _visit(arg0)
+                if arg_spec is None or not arg_spec.fx_dtype.is_floating_point:
+                    return None
+                node_val = node.meta.get("val")
+                res_dt = (
+                    node_val.dtype
+                    if isinstance(node_val, torch.Tensor)
+                    and node_val.dtype.is_floating_point
+                    else torch.float32
+                )
+                if not is_tensorssa_dtype(res_dt):
+                    return None
+                tmpl = (
+                    gelu_erf_cute_template()
+                    if tgt is _gelu_erf
+                    else gelu_tanh_cute_template()
+                )
+                expr_s = tmpl.format(inner="{arg0}")
+                if res_dt in _LOW_PRECISION_FLOAT_DTYPES:
+                    dt_s = _TENSORSSA_DTYPE_STR[res_dt]
+                    expr_s = (
+                        f"(({expr_s}).to({dt_s})).to(cutlass.Float32)"
+                        if arg_spec.is_tensor
+                        else f"cutlass.Float32({dt_s}({expr_s}))"
+                    )
+                g_prog = LoweredPointwiseProgram(
+                    op_name="gelu_erf" if tgt is _gelu_erf else "gelu_tanh_approx",
+                    program=(),
+                    result_expr=expr_s,
+                    result_dtype=res_dt,
+                    actual_dtype=torch.float32,
+                    is_tensor_ssa=arg_spec.is_tensor,
+                    transcendental_count=1,
+                    uses_tensor_only_ops=arg_spec.is_tensor,
+                )
+                steps.append(FxDagStep(node, (arg0,), g_prog, None, torch.float32))
+                transcendentals += 1
+                out_spec = PointwiseInputSpec(
+                    name=node.name,
+                    fx_dtype=res_dt,
+                    actual_dtype=torch.float32,
+                    is_tensor=arg_spec.is_tensor,
+                    operand_index=0,
+                )
+                specs[node] = out_spec
+                return out_spec
+
+            # Lower ``aten.where.self`` directly (scalar or TensorSSA).
+            if (
+                tgt is torch.ops.aten.where.self
+                and len(node.args) == 3
+                and not node.kwargs
+            ):
+                in_nodes: list[torch.fx.Node] = []
+                w_specs: list[PointwiseInputSpec] = []
+                for idx, a in enumerate(node.args):
+                    if isinstance(a, torch.fx.Node):
+                        cs = _visit(a)
+                        if cs is None:
+                            return None
+                        if cs.constant_value is not None and not cs.is_tensor:
+                            w_specs.append(
+                                PointwiseInputSpec(
+                                    name=f"a{idx}",
+                                    fx_dtype=cs.fx_dtype,
+                                    actual_dtype=cs.actual_dtype,
+                                    is_tensor=False,
+                                    operand_index=None,
+                                    constant_value=cs.constant_value,
+                                )
+                            )
+                        else:
+                            w_specs.append(
+                                PointwiseInputSpec(
+                                    name=f"a{idx}",
+                                    fx_dtype=cs.fx_dtype,
+                                    actual_dtype=cs.actual_dtype,
+                                    is_tensor=cs.is_tensor,
+                                    operand_index=len(in_nodes),
+                                )
+                            )
+                            in_nodes.append(aliases.get(a, a))
+                    elif isinstance(a, (int, float, bool)):
+                        cdt = (
+                            torch.bool
+                            if isinstance(a, bool)
+                            else (torch.int32 if type(a) is int else torch.float32)
+                        )
+                        w_specs.append(
+                            PointwiseInputSpec(
+                                name=f"a{idx}",
+                                fx_dtype=cdt,
+                                actual_dtype=cdt,
+                                is_tensor=False,
+                                operand_index=None,
+                                constant_value=a,
+                            )
+                        )
+                    else:
+                        return None
+                prog = lower_where_to_tensorssa(
+                    node, w_specs, narrow_bounded_int64=node_narrow
+                )
+                if prog is None:
+                    return None
+                transcendentals += prog.transcendental_count
+                steps.append(FxDagStep(node, tuple(in_nodes), prog))
+                out_spec = PointwiseInputSpec(
+                    name=node.name,
+                    fx_dtype=prog.result_dtype,
+                    actual_dtype=prog.actual_dtype,
+                    is_tensor=prog.is_tensor_ssa,
+                    operand_index=None,
+                )
+                specs[node] = out_spec
+                return out_spec
+
+            # General Inductor PointwiseLowering node.
+            lowering = node.meta.get("lowering")
+            if not isinstance(lowering, PointwiseLowering):
+                return None
+            # Build input_specs in lowering.input_names order from node FX args.
+            fx_arg_nodes: list[torch.fx.Node] = []
+
+            def _collect_args(obj: object) -> None:
+                if isinstance(obj, torch.fx.Node):
+                    if obj not in fx_arg_nodes:
+                        fx_arg_nodes.append(obj)
+                elif isinstance(obj, (list, tuple)):
+                    for item in obj:
+                        _collect_args(item)
+
+            _collect_args(node.args)
+            for v in node.kwargs.values():
+                _collect_args(v)
+            if len(fx_arg_nodes) != len(lowering.input_names):
+                return None
+            in_nodes = []
+            pw_specs: list[PointwiseInputSpec] = []
+            for in_name, arg_node in zip(
+                lowering.input_names, fx_arg_nodes, strict=True
+            ):
+                cs = _visit(arg_node)
+                if cs is None:
+                    return None
+                if cs.constant_value is not None and not cs.is_tensor:
+                    pw_specs.append(
+                        PointwiseInputSpec(
+                            name=in_name,
+                            fx_dtype=cs.fx_dtype,
+                            actual_dtype=cs.actual_dtype,
+                            is_tensor=False,
+                            operand_index=None,
+                            constant_value=cs.constant_value,
+                        )
+                    )
+                else:
+                    pw_specs.append(
+                        PointwiseInputSpec(
+                            name=in_name,
+                            fx_dtype=cs.fx_dtype,
+                            actual_dtype=cs.actual_dtype,
+                            is_tensor=cs.is_tensor,
+                            operand_index=len(in_nodes),
+                        )
+                    )
+                    in_nodes.append(aliases.get(arg_node, arg_node))
+            prog = lower_pointwise_to_tensorssa(
+                node, pw_specs, narrow_bounded_int64=node_narrow
+            )
+            if prog is None:
+                return None
+            transcendentals += prog.transcendental_count
+            steps.append(FxDagStep(node, tuple(in_nodes), prog))
+            out_spec = PointwiseInputSpec(
+                name=node.name,
+                fx_dtype=prog.result_dtype,
+                actual_dtype=prog.actual_dtype,
+                is_tensor=prog.is_tensor_ssa,
+                operand_index=None,
+            )
+            specs[node] = out_spec
+            return out_spec
+        finally:
+            visiting.discard(node)
+
+    for root in roots:
+        if _visit(root) is None:
+            return None
+    return LoweredFxDag(
+        steps=tuple(steps),
+        aliases=aliases,
+        output_specs={r: specs[r] for r in roots},
+        transcendental_count=transcendentals,
+    )
+
+
+def emit_fx_dag(
+    dag: LoweredFxDag,
+    leaf_vars: dict[torch.fx.Node, str],
+    new_var: Callable[[str], str],
+    lines: list[str],
+    *,
+    indent: str = "",
+    prefix: str = "tcgen05_pw",
+    skip_nodes: frozenset[torch.fx.Node] = frozenset(),
+    rcp_div_nodes: frozenset[torch.fx.Node] = frozenset(),
+) -> dict[torch.fx.Node, str]:
+    """Emit a :class:`LoweredFxDag` in topological order with FX-node CSE and
+    return a mapping from every leaf/intermediate/root FX node to its SSA var."""
+    bound: dict[torch.fx.Node, str] = dict(leaf_vars)
+    for step in dag.steps:
+        if step.node in bound or step.node in skip_nodes:
+            continue
+        if step.program is None:
+            assert step.const_literal is not None
+            v = new_var(prefix)
+            lines.append(f"{indent}{v} = {step.const_literal}")
+            bound[step.node] = v
+        else:
+            arg_vars = [bound[dag.aliases.get(n, n)] for n in step.input_nodes]
+            if step.node in rcp_div_nodes and len(arg_vars) == 2:
+                v = new_var(prefix)
+                lines.append(f"{indent}{v} = ({arg_vars[0]}) * ({arg_vars[1]})")
+                bound[step.node] = v
+            else:
+                bound[step.node] = emit_pointwise_program(
+                    step.program,
+                    arg_vars,
+                    new_var,
+                    lines,
+                    indent=indent,
+                    prefix=prefix,
+                )
+    for alias_node, target_node in dag.aliases.items():
+        if target_node in bound:
+            bound[alias_node] = bound[target_node]
+    return bound

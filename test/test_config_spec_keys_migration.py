@@ -238,7 +238,7 @@ _BASE_VALID_KEYS = """
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_factor tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
@@ -452,7 +452,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_factor tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
@@ -739,7 +739,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_factor tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps

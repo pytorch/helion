@@ -409,6 +409,39 @@ def aux_tensor_load_kind(
                 return None
             carrier_global_shape = carrier_global_shape[1:]
     elif broadcast_insert_axis is not None:
+        if carrier_tile_shape is None or len(carrier_tile_shape) != 2:
+            return None
+        if broadcast_insert_axis == 0:
+            # Explicit ``lw[tile_n][None, :]`` row-vector broadcast across M.
+            return _matches_broadcast(
+                aux_shape=aux_shape,
+                aux_tensor_shape=aux_tensor_shape,
+                aux_tensor_val=aux_tensor_val,
+                index_list=index_list,
+                carrier_tile_shape=carrier_tile_shape,
+                carrier_tile_index_nodes=carrier_tile_index_nodes,
+                carrier_global_shape=carrier_global_shape,
+            )
+        if broadcast_insert_axis == 1:
+            # Explicit ``v[tile_m][:, None]`` column-vector broadcast across N.
+            if (
+                len(aux_tensor_shape) == 1
+                and len(aux_shape) == 1
+                and len(index_list) == 1
+                and carrier_tile_index_nodes is not None
+                and len(carrier_tile_index_nodes) == 2
+                and index_list[0] is carrier_tile_index_nodes[0]
+                and aux_shape[0] == carrier_tile_shape[0]
+                and aux_tensor_val.stride(0) > 0
+                and (
+                    carrier_global_shape is None
+                    or (
+                        len(carrier_global_shape) == 2
+                        and aux_tensor_shape[0] == carrier_global_shape[0]
+                    )
+                )
+            ):
+                return ("broadcast", 2)
         return None
     elif (
         carrier_tile_shape is not None
@@ -441,6 +474,23 @@ def aux_tensor_load_kind(
             )
         ):
             return ("broadcast", 1)
+        if (
+            len(aux_tensor_shape) == 3
+            and len(aux_shape) == 2
+            and len(index_list) == 3
+            and _same_leading_scalar_index(index_list[0], leading_idx_node)
+            and (
+                carrier_global_shape is None
+                or (
+                    len(carrier_global_shape) == 3
+                    and aux_tensor_shape[0] == carrier_global_shape[0]
+                )
+            )
+        ):
+            # Slice-tiled rank-3 exact aux (``aux[tile_l.begin, tile_m, tile_n]``):
+            # strip the validated leading batch slice and match the trailing 2-D tile.
+            aux_tensor_shape = aux_tensor_shape[1:]
+            index_list = index_list[1:]
         if carrier_global_shape is not None:
             if len(carrier_global_shape) != 3:
                 return None
@@ -608,7 +658,7 @@ def _matches_broadcast(
     is a shape error (BM ≠ BN) or trailing-axis broadcast (BM == BN).
     Users wanting an explicit M-axis broadcast must write it
     explicitly: ``bias[tile_m][:, None]`` / ``.unsqueeze(-1)``
-    (``cute_epilogue._rank1_column_vector_load``) or a host
+    (``cute_epilogue._column_vector_leaf_load``) or a host
     ``.unsqueeze(1).expand(m, n)`` view (``_matches_colvec_broadcast``).
 
     The splice site emits ``cute.make_layout((m, n),
@@ -627,7 +677,22 @@ def _matches_broadcast(
     to be divisible by the tile extent passes the tile check yet
     reads OOB at runtime.
     """
-    if len(aux_tensor_shape) != 1 or len(aux_shape) != 1 or len(index_list) != 1:
+    # Accept both ``bias[tile_n]`` (shape ``(tile_n,)``, index ``[tile_n]``)
+    # and ``bias[None, tile_n]`` (shape ``(1, tile_n)``, index ``[None, tile_n]``).
+    if len(aux_tensor_shape) != 1:
+        return None
+    if len(aux_shape) == 1 and len(index_list) == 1:
+        load_idx = index_list[0]
+        aux_extent = aux_shape[0]
+    elif (
+        len(aux_shape) == 2
+        and aux_shape[0] == 1
+        and len(index_list) == 2
+        and index_list[0] is None
+    ):
+        load_idx = index_list[1]
+        aux_extent = aux_shape[1]
+    else:
         return None
     if carrier_tile_index_nodes is None:
         # Broadcast classification is gated on knowing the carrier's
@@ -637,12 +702,10 @@ def _matches_broadcast(
         return None
     if len(carrier_tile_index_nodes) != 2:
         return None
-    load_idx = index_list[0]
     if not isinstance(load_idx, torch.fx.Node):
         return None
     if aux_tensor_val.stride() != (1,):
         return None
-    aux_extent = aux_shape[0]
     # Trailing-axis (rowvec) broadcast only — see docstring.
     axis = 1
     if load_idx is not carrier_tile_index_nodes[axis]:
@@ -712,12 +775,17 @@ def _matches_leading_broadcast(
         # the carrier's own (m, n) tile, so bail to the loud-failure
         # backstop rather than broadcast a mismatched index silently.
         return None
-    for idx, expected in zip(index_list, carrier_tile_index_nodes, strict=True):
-        if idx is not expected:
+    full_slice = slice(None, None, None)
+    if index_list[0] == full_slice and index_list[1] is carrier_tile_index_nodes[1]:
+        if aux_shape[0] != 1 or aux_shape[1] != carrier_tile_shape[1]:
             return None
-    for aux_dim, carrier_dim in zip(aux_shape, carrier_tile_shape, strict=True):
-        if aux_dim != carrier_dim:
-            return None
+    else:
+        for idx, expected in zip(index_list, carrier_tile_index_nodes, strict=True):
+            if idx is not expected:
+                return None
+        for aux_dim, carrier_dim in zip(aux_shape, carrier_tile_shape, strict=True):
+            if aux_dim != carrier_dim:
+                return None
     # Contiguous ``(1, N)`` so the stride-(0, 1) view's offset of
     # element (m, n) is exactly n. The trailing stride must be 1; the
     # leading stride is irrelevant (M extent is 1) but a contiguous
@@ -769,6 +837,23 @@ def _matches_colvec_broadcast(
         return None
     if carrier_tile_index_nodes is None or len(carrier_tile_index_nodes) != 2:
         return None
+    full_slice = slice(None, None, None)
+    if (
+        aux_tensor_shape[1] == 1
+        and index_list[0] is carrier_tile_index_nodes[0]
+        and index_list[1] == full_slice
+        and aux_shape[0] == carrier_tile_shape[0]
+        and aux_shape[1] == 1
+    ):
+        if carrier_global_shape is not None and (
+            len(carrier_global_shape) != 2
+            or aux_tensor_shape[0] != carrier_global_shape[0]
+        ):
+            return None
+        stride = aux_tensor_val.stride()
+        if len(stride) != 2 or stride[0] == 0:
+            return None
+        return ("broadcast", 2)
     for idx, expected in zip(index_list, carrier_tile_index_nodes, strict=True):
         if idx is not expected:
             return None

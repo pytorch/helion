@@ -44,7 +44,8 @@ INTRA_LOOP_RAW_BARRIER_FLUSHES_META = "_debug_barrier_before_flushes"
 # the kernel may reach (None for a read through device pointers).
 INTRA_LOOP_RAW_BARRIER_COMPLETES_META = "_debug_barrier_before_completes"
 # fx node meta key on a store an earlier iteration's copy of which it may
-# overwrite with no barrier between (``_meets``): through TMA it drains first.
+# overwrite with no barrier between (``_meets``): through TMA it drains first,
+# and in a warp-specialized loop it stores through pointers instead.
 RESTORES_ITSELF_META = "_restores_its_earlier_store"
 # The storage of an access through device pointers (a stack tensor): no
 # storage id, as ``id`` is never 0.

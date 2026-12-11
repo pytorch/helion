@@ -120,6 +120,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_split_k_cluster",
         "tcgen05_split_k_exchange",
         "tcgen05_swap_ab",
+        "tcgen05_tile_factor",
         "tcgen05_tile_n",
         "tcgen05_tvm_ffi_launch",
         "tcgen05_warp_register_reallocation",

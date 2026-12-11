@@ -8382,13 +8382,16 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("fastmath=True)", call)
 
     def test_tcgen05_fused_erf_fast_math_template(self) -> None:
-        """A plain ``torch.erf`` epilogue step takes ``fastmath=True`` under ``fast_math``."""
+        """A plain ``torch.erf`` epilogue step lowers via ``_cute_erf_exact_f32x2``
+        and takes ``fastmath=True`` under ``fast_math``."""
         for fast_math, expected in (
-            (False, "cute.math.erf("),
+            (False, "_cute_erf_exact_f32x2("),
             (True, "fastmath=True)"),
         ):
             code = self._unary_epilogue_code("erf", fast_math=fast_math)
-            (call,) = [line for line in code.splitlines() if "cute.math.erf(" in line]
+            (call,) = [
+                line for line in code.splitlines() if "_cute_erf_exact_f32x2(" in line
+            ]
             self.assertIn(expected, call)
             if not fast_math:
                 self.assertNotIn("fastmath", call)

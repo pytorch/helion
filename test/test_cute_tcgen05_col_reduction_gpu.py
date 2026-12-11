@@ -1,4 +1,4 @@
-"""SM10x GPU numerical tests for tcgen05 column-reduction (axis=0) epilogue sinks."""
+"""SM10x GPU numerical tests for tcgen05 column/tile reductions and slice aux."""
 
 from __future__ import annotations
 
@@ -180,3 +180,461 @@ def test_dense_col_stats_and_standalone_numerics(shape: tuple[int, int, int]) ->
     for t in range(m_tiles):
         sl = ref_f32[t * 128 : min((t + 1) * 128, m)]
         torch.testing.assert_close(part[t], sl.sum(dim=0), rtol=2e-2, atol=1e-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _tunable_m_col_stats_gpu(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = a.size()
+    _, n = b.size()
+    block_m = hl.register_block_size(m)
+    y = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    c1 = torch.empty([helion.cdiv(m, block_m), n], dtype=torch.float32, device=a.device)
+    c2 = torch.empty([helion.cdiv(m, block_m), n], dtype=torch.float32, device=a.device)
+    cm = torch.empty([helion.cdiv(m, block_m), n], dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        v = acc.to(a.dtype)
+        y[tile_m, tile_n] = v
+        vf = v.to(torch.float32)
+        c1[tile_m.id, tile_n] = torch.sum(vf, 0)
+        c2[tile_m.id, tile_n] = torch.sum(vf * vf, 0)
+        cm[tile_m.id, tile_n] = torch.amax(vf, 0)
+    return y, c1, c2, cm
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _fp8_slice_broadcast_gelu_gpu(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(a[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+        yv = acc * sa[tile_m, :] * sb[:, tile_n] + bias[tile_n].to(torch.float32)
+        out[tile_m, tile_n] = torch.nn.functional.gelu(yv).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _fp8_slice_broadcast_fp8_out_gpu(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.float8_e4m3fn, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(a[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = (acc * sa[tile_m, :] * sb[:, tile_n]).to(
+            torch.float8_e4m3fn
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bf16_subscript_broadcast_aux_gpu(
+    a: torch.Tensor, b: torch.Tensor, v: torch.Tensor, lw: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * v[tile_m][:, None] + lw[tile_n][None, :]).to(
+            torch.bfloat16
+        )
+    return out
+
+
+def test_two_cta_col_reduction_numerics_and_cta1_nan() -> None:
+    torch.manual_seed(2)
+    m, n, k = 1024, 512, 256
+    a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    b = torch.randn((k, n), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    bound = _tunable_m_col_stats_gpu._bind_isolated((a, b))
+    cfg = helion.Config(
+        block_sizes=[256, 256, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=2,
+        tcgen05_acc_stages=2,
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+    )
+    fn = bound.compile_config(cfg, allow_print=False)
+    y, c1, c2, cm = fn(a, b)
+    ref_y = (a @ b).to(torch.bfloat16)
+    torch.testing.assert_close(y, ref_y, rtol=1e-2, atol=2e-2)
+    yf = y.float().view(m // 256, 256, n)
+    torch.testing.assert_close(c1, yf.sum(dim=1), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(c2, (yf * yf).sum(dim=1), rtol=1e-4, atol=5e-4)
+    torch.testing.assert_close(cm, yf.amax(dim=1), rtol=1e-4, atol=1e-4)
+
+    # Verify NaN in CTA 1's half (rows 384..511 of tile 1) propagates across DSMEM.
+    a_nan = a.clone()
+    a_nan[400, 0] = float("nan")
+    _, _, _, cm_nan = fn(a_nan, b)
+    assert not torch.isnan(cm_nan[0]).any()
+    assert torch.isnan(cm_nan[1]).all()
+    assert not torch.isnan(cm_nan[2]).any()
+
+
+def test_slice_and_subscript_broadcast_aux_numerics() -> None:
+    torch.manual_seed(3)
+    a8 = (torch.randn((1024, 512), device=DEVICE) * 0.5).to(torch.float8_e4m3fn)
+    b8 = (torch.randn((1024, 512), device=DEVICE) * 0.5).to(torch.float8_e4m3fn).t()
+    sa = torch.rand((1024, 1), device=DEVICE, dtype=torch.float32) + 0.5
+    sb = torch.rand((1, 1024), device=DEVICE, dtype=torch.float32) + 0.5
+    bias = torch.randn((1024,), device=DEVICE, dtype=torch.bfloat16) * 0.2
+    bound_fp8 = _fp8_slice_broadcast_gelu_gpu._bind_isolated((a8, b8, sa, sb, bias))
+    ref_fp8 = torch.nn.functional.gelu(
+        (a8.float() @ b8.float()) * sa * sb + bias.float()
+    ).to(torch.bfloat16)
+    wg2_seed = next(
+        s
+        for s in bound_fp8.config_spec.compiler_seed_configs
+        if s.config.get("tcgen05_epi_warp_groups") == 2
+    )
+    for seed in (
+        next(
+            s
+            for s in bound_fp8.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_cluster_m") == 2
+        ),
+        wg2_seed,
+    ):
+        cfg = dict(seed.config)
+        bound_fp8.config_spec.normalize(cfg, _fix_invalid=True)
+        out_fp8 = bound_fp8.compile_config(
+            helion.Config.from_dict(cfg), allow_print=False
+        )(a8, b8, sa, sb, bias)
+        torch.testing.assert_close(out_fp8, ref_fp8, rtol=2e-2, atol=2e-2)
+
+    a16 = torch.randn((512, 256), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    b16 = torch.randn((256, 512), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    v = torch.randn((512,), device=DEVICE, dtype=torch.float32)
+    lw = torch.randn((512,), device=DEVICE, dtype=torch.float32)
+    bound_bf16 = _bf16_subscript_broadcast_aux_gpu._bind_isolated((a16, b16, v, lw))
+    out_bf16 = bound_bf16.compile_config(
+        bound_bf16.config_spec.default_config(), allow_print=False
+    )(a16, b16, v, lw)
+    ref_bf16 = ((a16.float() @ b16.float()) * v[:, None] + lw[None, :]).to(
+        torch.bfloat16
+    )
+    torch.testing.assert_close(out_bf16, ref_bf16, rtol=2e-2, atol=2e-2)
+
+    # FP8-in -> FP8-out with (M, 1) and (1, N) FP32 scales.
+    bound_fp8_out = _fp8_slice_broadcast_fp8_out_gpu._bind_isolated((a8, b8, sa, sb))
+    cfg_out = dict(
+        next(
+            s
+            for s in bound_fp8_out.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_cluster_m") == 2
+        ).config
+    )
+    bound_fp8_out.config_spec.normalize(cfg_out, _fix_invalid=True)
+    out_f8 = bound_fp8_out.compile_config(
+        helion.Config.from_dict(cfg_out), allow_print=False
+    )(a8, b8, sa, sb)
+    ref_f8 = ((a8.float() @ b8.float()) * sa * sb).to(torch.float8_e4m3fn)
+    torch.testing.assert_close(out_f8.float(), ref_f8.float(), rtol=1e-1, atol=1e-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _ln_bwd_tunable_gpu(
+    dy: torch.Tensor,
+    w: torch.Tensor,
+    lw: torch.Tensor,
+    xhat: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = dy.size()
+    n = w.size(1)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    out = torch.empty([m, n], dtype=torch.float32, device=dy.device)
+    r1 = torch.empty([m, helion.cdiv(n, bn)], dtype=torch.float32, device=dy.device)
+    r2 = torch.empty([m, helion.cdiv(n, bn)], dtype=torch.float32, device=dy.device)
+    c1 = torch.empty([helion.cdiv(m, bm), n], dtype=torch.float32, device=dy.device)
+    c2 = torch.empty([helion.cdiv(m, bm), n], dtype=torch.float32, device=dy.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, dy[tile_m, tile_k], w[tile_k, tile_n])
+        g = acc.to(dy.dtype).to(torch.float32)
+        a = g * lw[tile_n][None, :]
+        xh = xhat[tile_m, tile_n]
+        out[tile_m, tile_n] = a * n
+        r1[tile_m, tile_n.id] = torch.sum(a, 1)
+        r2[tile_m, tile_n.id] = torch.sum(a * xh, 1)
+        c1[tile_m.id, tile_n] = torch.sum(g * xh, 0)
+        c2[tile_m.id, tile_n] = torch.sum(g, 0)
+    return out, r1, r2, c1, c2
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bmm_rank3_row_sink_gpu(
+    do: torch.Tensor,
+    vt: torch.Tensor,
+    keep: torch.Tensor,
+    p: torch.Tensor,
+    prs: torch.Tensor,
+) -> torch.Tensor:
+    bs, m, kk = do.size()
+    n = vt.size(2)
+    out = torch.empty([bs, m, n], dtype=torch.float32, device=do.device)
+    for tile_l, tile_m, tile_n in hl.tile([bs, m, n], block_size=[1, None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(kk):
+            acc = torch.addmm(
+                acc,
+                do[tile_l.begin, tile_m, tile_k],
+                vt[tile_l.begin, tile_k, tile_n],
+            )
+        kf = keep[tile_l.begin, tile_m, tile_n].to(do.dtype).to(torch.float32)
+        dpk = (acc.to(do.dtype).to(torch.float32) * (kf * 1.1111111111111112)).to(
+            do.dtype
+        )
+        t = dpk.to(torch.float32) * p[tile_l.begin, tile_m, tile_n].to(torch.float32)
+        out[tile_l.begin, tile_m, tile_n] = t
+        prs[tile_l.begin, tile_m, tile_n.id] = torch.sum(t, 1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _tile_amax_2d_sink_gpu(
+    x: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    pmax = torch.empty(
+        [helion.cdiv(m, bm), helion.cdiv(n, bn)],
+        dtype=torch.float32,
+        device=x.device,
+    )
+    psum = torch.empty(
+        [helion.cdiv(m, bm), helion.cdiv(n, bn)],
+        dtype=torch.float32,
+        device=x.device,
+    )
+    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        g = acc.to(x.dtype)
+        out[tm, tn] = g
+        pmax[tm.id, tn.id] = torch.amax(torch.abs(g.to(torch.float32)), [0, 1])
+        psum[tm.id, tn.id] = torch.sum(g.to(torch.float32), [0, 1])
+    return out, pmax, psum
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _standalone_tile_sum_2d_sink_gpu(x: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    psum = torch.empty(
+        [helion.cdiv(m, bm), helion.cdiv(n, bn)],
+        dtype=torch.float32,
+        device=x.device,
+    )
+    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        psum[tm.id, tn.id] = torch.sum(acc.to(x.dtype).to(torch.float32), [0, 1])
+    return psum
+
+
+def test_multi_sink_dag_riding_and_rank3_row_sink_numerics() -> None:
+    torch.manual_seed(4)
+    m, n, k = 1024, 512, 256
+    dy = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16) * 0.2
+    w = torch.randn((k, n), device=DEVICE, dtype=torch.bfloat16) * 0.2
+    lw = torch.randn((n,), device=DEVICE, dtype=torch.float32) * 0.5
+    xh = torch.randn((m, n), device=DEVICE, dtype=torch.float32) * 0.5
+    bound_ln = _ln_bwd_tunable_gpu._bind_isolated((dy, w, lw, xh))
+    cfg_ln = helion.Config(
+        block_sizes=[256, 256, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=2,
+        tcgen05_acc_stages=2,
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+    )
+    out, r1, r2, c1, c2 = bound_ln.compile_config(cfg_ln, allow_print=False)(
+        dy, w, lw, xh
+    )
+    ref_g = (dy @ w).to(torch.bfloat16).float()
+    ref_a = ref_g * lw[None, :]
+    torch.testing.assert_close(out, ref_a * n, rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(r1.sum(1), ref_a.sum(1), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(r2.sum(1), (ref_a * xh).sum(1), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(c1.sum(0), (ref_g * xh).sum(0), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(c2.sum(0), ref_g.sum(0), rtol=1e-2, atol=5e-2)
+
+    # Rank-3 batched axis=1 sink + rank-3 slice-tiled exact aux (tests both
+    # bm=64 default lanes ownership and bm=128 persistent thread ownership).
+    # Use l_dim=96 so 96 * 2 = 192 tiles exceed a full 74-pair GB200/GB300 wave
+    # and exercise rank-3 cross-tile epi_tma lookahead across batch boundaries.
+    l_dim, bm_dim, bn_dim, bk_dim = 96, 256, 256, 64
+    do = (
+        torch.randn((l_dim, bm_dim, bk_dim), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    )
+    vt = (
+        torch.randn((l_dim, bk_dim, bn_dim), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    )
+    keep = torch.rand((l_dim, bm_dim, bn_dim), device=DEVICE) < 0.9
+    p = torch.randn((l_dim, bm_dim, bn_dim), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    prs = torch.empty(
+        (l_dim, bm_dim, bn_dim // 128), device=DEVICE, dtype=torch.float32
+    )
+    bound_bmm = _bmm_rank3_row_sink_gpu._bind_isolated((do, vt, keep, p, prs))
+    ref_dpk = (
+        torch.bmm(do, vt).to(torch.bfloat16).float()
+        * (keep.to(torch.bfloat16).float() * 1.1111111111111112)
+    ).to(torch.bfloat16)
+    ref_t = ref_dpk.float() * p.float()
+    ref_prs = ref_t.view(l_dim, bm_dim, bn_dim // 128, 128).sum(-1)
+    for cfg in (
+        bound_bmm.config_spec.default_config(),
+        helion.Config(
+            block_sizes=[128, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=1,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=4,
+            tcgen05_c_stages=2,
+            tcgen05_acc_stages=2,
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+        ),
+        helion.Config(
+            block_sizes=[256, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=3,
+            tcgen05_c_stages=2,
+            tcgen05_acc_stages=2,
+            tcgen05_aux_load_mode="epi_tma",
+            tcgen05_aux_stages=4,
+            tcgen05_epi_subtile_n=32,
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+        ),
+    ):
+        prs.zero_()
+        out_bmm = bound_bmm.compile_config(cfg, allow_print=False)(do, vt, keep, p, prs)
+        torch.testing.assert_close(out_bmm, ref_t, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(prs, ref_prs, rtol=1e-2, atol=5e-2)
+
+    # Also verify ln_bwd with epi_tma (staging rider xhat) + epi_subtile_n=32
+    # and per-tile batched 2-CTA column exchange.
+    cfg_ln_epi = helion.Config(
+        block_sizes=[256, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=2,
+        tcgen05_acc_stages=2,
+        tcgen05_aux_load_mode="epi_tma",
+        tcgen05_aux_stages=2,
+        tcgen05_epi_subtile_n=32,
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+    )
+    out_e, r1_e, r2_e, c1_e, c2_e = bound_ln.compile_config(
+        cfg_ln_epi, allow_print=False
+    )(dy, w, lw, xh)
+    torch.testing.assert_close(out_e, ref_a * n, rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(r1_e.sum(1), ref_a.sum(1), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(r2_e.sum(1), (ref_a * xh).sum(1), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(c1_e.sum(0), (ref_g * xh).sum(0), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(c2_e.sum(0), ref_g.sum(0), rtol=1e-2, atol=5e-2)
+
+
+def test_2d_tile_sinks_two_cta_amax_and_standalone_one_cta_sum_numerics() -> None:
+    torch.manual_seed(5)
+    m, n, k = 1024, 512, 256
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    wt = torch.randn((k, n), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    bound = _tile_amax_2d_sink_gpu._bind_isolated((x, wt))
+    cfg = helion.Config(
+        block_sizes=[256, 256, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=2,
+        tcgen05_acc_stages=2,
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+    )
+    fn = bound.compile_config(cfg, allow_print=False)
+    out, pmax, psum_2d = fn(x, wt)
+    bm, bn = cfg.config["block_sizes"][:2]
+    ref_pm = out.float().abs().view(m // bm, bm, n // bn, bn).amax(dim=(1, 3))
+    ref_ps = out.float().view(m // bm, bm, n // bn, bn).sum(dim=(1, 3))
+    torch.testing.assert_close(pmax, ref_pm, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(psum_2d, ref_ps, rtol=1e-2, atol=5e-2)
+
+    x_nan = x.clone()
+    x_nan[400, 0] = float("nan")
+    _, pmax_nan, _ = fn(x_nan, wt)
+    assert not torch.isnan(pmax_nan[0]).any()
+    assert torch.isnan(pmax_nan[1]).all()
+    assert not torch.isnan(pmax_nan[2]).any()
+
+    # Standalone (no tile store) 1-CTA ragged 2-D sum ([0, 1]).
+    xr = torch.randn((150, 64), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    wtr = torch.randn((64, 140), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    bound_s = _standalone_tile_sum_2d_sink_gpu._bind_isolated((xr, wtr))
+    cfg_s = helion.Config(
+        block_sizes=[128, 128, 64],
+        pid_type="flat",
+        tcgen05_cluster_m=1,
+        tcgen05_cluster_n=1,
+    )
+    psum = bound_s.compile_config(cfg_s, allow_print=False)(xr, wtr)
+    ref_g = (xr @ wtr).to(torch.bfloat16).float()
+    ref_sum = torch.tensor(
+        [
+            [ref_g[:128, :128].sum(), ref_g[:128, 128:].sum()],
+            [ref_g[128:, :128].sum(), ref_g[128:, 128:].sum()],
+        ],
+        device=DEVICE,
+    )
+    torch.testing.assert_close(psum, ref_sum, rtol=1e-2, atol=5e-2)

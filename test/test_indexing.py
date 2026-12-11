@@ -2556,6 +2556,90 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 for actual, expected in zip(result, scan_expected, strict=True):
                     torch.testing.assert_close(actual, expected)
 
+    @skipIfRefEager("eager's unstable sort and top-k order ties their own way")
+    @skipIfXPU("XPU returns wrong values for these slice sorts and top-ks")
+    def test_sort_and_topk_of_a_slice_order_nans_zeros_and_ties(self):
+        """A sort and a top-k of a slice order as eager's stable sort does: a
+        NaN above every number, the infinities included (last ascending,
+        first descending), the two zeros equal, equal elements by position;
+        the values are the selected elements' bits.
+
+        On CuTe a slice takes the rank sort, whose compares are false for a
+        NaN: it took the first rank beside the row's true first element and
+        the last ranks went to no element.
+        """
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def order_slices(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            m, n = x.shape
+            up = torch.zeros(m, n // 2, device=x.device, dtype=x.dtype)
+            up_index = torch.zeros(m, n // 2, device=x.device, dtype=torch.int64)
+            down = torch.zeros(m, n // 2, device=x.device, dtype=x.dtype)
+            down_index = torch.zeros(m, n // 2, device=x.device, dtype=torch.int64)
+            low = torch.zeros(m, 3, device=x.device, dtype=x.dtype)
+            low_index = torch.zeros(m, 3, device=x.device, dtype=torch.int64)
+            high = torch.zeros(m, 3, device=x.device, dtype=x.dtype)
+            high_index = torch.zeros(m, 3, device=x.device, dtype=torch.int64)
+            for tile in hl.tile(m):
+                values, index = torch.sort(x[tile, 1::2], dim=-1)
+                up[tile, :] = values
+                up_index[tile, :] = index
+                values, index = torch.sort(x[tile, 1::2], dim=-1, descending=True)
+                down[tile, :] = values
+                down_index[tile, :] = index
+                values, index = torch.topk(x[tile, 1::2], 3, dim=-1, largest=False)
+                low[tile, :] = values
+                low_index[tile, :] = index
+                values, index = torch.topk(x[tile, 1::2], 3, dim=-1)
+                high[tile, :] = values
+                high_index[tile, :] = index
+            return up, up_index, down, down_index, low, low_index, high, high_index
+
+        nan, inf = float("nan"), float("inf")
+        x = (torch.arange(12 * 32).reshape(12, 32) * 7 % 13 - 6).to(torch.float32)
+        x[1, [3, 21]] = nan  # two NaNs, one of them the slice's first element
+        x[1, 1] = nan
+        x[2, [5, 9, 13, 17]] = torch.tensor([0.0, -0.0, -0.0, 0.0])
+        x[3, [7, 11]] = torch.tensor([inf, -inf])
+        x[3, 15] = nan
+        x[4, 1::2] = nan  # every element
+        x[5, 1::2] = 2.5  # all equal
+        x[6, 1::4] = nan
+        x[6, [3, 7]] = torch.tensor([-0.0, 0.0])
+        x = x.to(DEVICE)
+        row = x[:, 1::2]
+        ascending = torch.sort(row, dim=-1, stable=True)
+        descending = torch.sort(row, dim=-1, descending=True, stable=True)
+        expected = (
+            *ascending,
+            *descending,
+            ascending.values[:, :3],
+            ascending.indices[:, :3],
+            descending.values[:, :3],
+            descending.indices[:, :3],
+        )
+        configs: list[dict[str, object]] = [{"block_sizes": [4]}]
+        if _get_backend() == "cute":
+            # Lane loops and vector widths rank through the same re-reads.
+            configs += [
+                {"block_sizes": [8], "num_threads": [4, 8]},
+                {
+                    "block_sizes": [8],
+                    "num_threads": [4, 8],
+                    "cute_vector_widths": [2, 1],
+                },
+            ]
+        for config in configs:
+            with self.subTest(**config):
+                _code, result = code_and_output(order_slices, (x,), **config)
+                for actual, reference in zip(result, expected, strict=True):
+                    if actual.dtype.is_floating_point:
+                        actual, reference = (
+                            actual.view(torch.int32),
+                            reference.view(torch.int32),
+                        )
+                    self.assertTrue(torch.equal(actual, reference))
+
     @skipIfRefEager("the tile a sort ranks within follows block_sizes")
     def test_tile_sort_with_a_partial_row_block(self):
         """A sort over a tiled dim ranks within each tile, not the whole row."""
@@ -4557,6 +4641,60 @@ class TestIndexing(RefEagerTestBase, TestCase):
         cols = torch.tensor([7, 2, 5, 0], device=DEVICE)
         with self.assertRaisesRegex(exc.BackendUnsupported, "affine hl.arange"):
             code_and_output(topk_gathered, (x, cols), block_sizes=[8])
+
+    @onlyBackends(["cute"])
+    def test_topk_stored_under_a_column_mask(self):
+        """Flag ``j`` of a top-k store's ``extra_mask`` keeps or drops column
+        ``j``, whichever lanes hold the flags and the selected values."""
+
+        def topk_flagged(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 6], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                hl.store(
+                    out, [tile, slice(1, 5)], top_vals, extra_mask=flags[tile, :] > 0
+                )
+            return out
+
+        def topk_first_two(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 4], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                first_two = hl.arange(4)[None, :] < 2
+                hl.store(out, [tile, slice(None)], top_vals, extra_mask=first_two)
+            return out
+
+        def topk_from_first_step(x: torch.Tensor, steps: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 4], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                stepped = torch.cumsum(steps[tile, :], dim=-1) > 0
+                hl.store(out, [tile, slice(None)], top_vals, extra_mask=stepped)
+            return out
+
+        x = torch.randn([37, 50], device=DEVICE)
+        flags = torch.randn([37, 4], device=DEVICE)
+        # Whole numbers: their running sums are exact in any order.
+        steps = torch.randint(-1, 2, [37, 4], device=DEVICE).to(torch.float32)
+        top_vals = torch.topk(x, 4, dim=-1).values
+        flagged = torch.full((37, 6), 7.0, device=DEVICE)
+        flagged[:, 1:5] = torch.where(flags > 0, top_vals, 7.0)
+        first_two = torch.full((37, 4), 7.0, device=DEVICE)
+        first_two[:, :2] = top_vals[:, :2]
+        stepped = torch.where(torch.cumsum(steps, dim=-1) > 0, top_vals, 7.0)
+        lanes: dict[str, object] = {"block_sizes": [8], "num_threads": [0, 4, 4]}
+        for fn, static_shapes, config, mask_input, expected in (
+            (topk_flagged, True, {"block_sizes": [4]}, flags, flagged),
+            (topk_flagged, False, lanes, flags, flagged),
+            (topk_first_two, True, {"block_sizes": [4]}, flags, first_two),
+            (topk_from_first_step, True, {"block_sizes": [4]}, steps, stepped),
+        ):
+            with self.subTest(fn=fn.__name__, static_shapes=static_shapes):
+                kernel = helion.kernel(
+                    fn, autotune_effort="none", static_shapes=static_shapes
+                )
+                _code, result = code_and_output(kernel, (x, mask_input), **config)
+                torch.testing.assert_close(result, expected)
 
     @onlyBackends(["cute"])
     def test_free_arange_beside_a_one_thread_vector_lane_tile(self):

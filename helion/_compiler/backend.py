@@ -1746,8 +1746,10 @@ class Backend(abc.ABC):
         kernel's state and the config whose only CUDA reads are the device
         facts ``helion.autotuner.render_pool.CudaDeviceFacts`` captures, so a
         child forked from the autotuning process renders the source the
-        parent would at that moment, without touching the driver. Backends
-        with a precompile pool do not need it; see
+        parent would at that moment, without touching the driver. A backend
+        without a precompile pool renders each streamed config ahead of its
+        turn; one with a pool renders the batch ahead of the parent's load,
+        which is otherwise the serial step before the precompiles. See
         :mod:`helion.autotuner.render_pool`.
         """
         return False
@@ -2952,6 +2954,17 @@ class Backend(abc.ABC):
         """Lane dependencies carried by backend markers rather than AST names."""
         return set()
 
+    def uniform_comparison_placeholder(
+        self, device_function: DeviceFunction
+    ) -> str | None:
+        """The name of the call that stands in ``device_function``'s body for
+        the comparison of a uniform draw with a probability until a pass of
+        the backend resolves it where it stands; None for a backend that
+        emits no such placeholder.  The lane-loop distribution, which every
+        backend with lane loops shares, reads such a call as a register
+        computation of its operands."""
+        return None
+
     def check_lane_loop_nest(self, state: DeviceLoopState) -> None:
         """Make the lane loop nest a device loop built around its body the
         tile program (redistribute or reject an inexact nest, order the
@@ -3378,6 +3391,23 @@ class Backend(abc.ABC):
         guarded input facts are published; backends register the
         specializations their generated code depends on here."""
         return None
+
+    def render_registers_specializations(self) -> bool:
+        """Whether the backend's code generation hooks (``before_codegen``,
+        ``after_codegen``) register specializations on the bound kernel,
+        which loading a render worker's source would miss: no render runs
+        them (``after_compile`` runs for a loaded source too).
+
+        A config whose source came from a render worker is then rendered again
+        in this process before it runs for real
+        (``BoundKernel.prime_rendered_code``). Otherwise the kernel loaded
+        from the worker's source is the one that runs, as one rendered here
+        would: the autotuner hands over only a source this process would
+        render now, from a render that left the state later renders are known
+        to read as it was (``render_pool.shape_env_state``), and the process
+        publishes the guard facts itself.
+        """
+        return True
 
     def after_compile(self, bound: BoundKernel[Any], config: Config) -> None:
         """Runs in ``BoundKernel.compile_config`` whenever a compiled callable

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import operator
+import warnings
 
 import pytest
 import torch
@@ -8,11 +9,239 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
 from helion._compiler.fake_tensor import create_fake_tensor_mode
+from helion._compiler.host_range import _range_operands_need_observation
+from helion._compiler.host_range import _range_wrapper_result
+from helion._compiler.host_range import observe_shape_only_arange
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_fresh_range_observations_preserve_the_installed_fake_and_out() -> None:
+    cpu = torch.device("cpu")
+    n = 2**53
+    with create_fake_tensor_mode(ShapeEnv()):
+        existing = {
+            end: torch.arange(n, n + end, dtype=torch.float32, device=cpu).numel()
+            for end in (3, 4)
+        }
+        original_out = torch.empty(0, dtype=torch.float32, device=cpu)
+        original_mutable = torch.arange(n, n + 3, out=original_out).shape
+    mode = create_fake_tensor_mode(ShapeEnv())
+    observed = []
+    with (
+        mode,
+        observe_shape_only_arange(
+            mode, lambda: True, lambda count: observed.append(True)
+        ),
+    ):
+        for end in (3, 4):
+            observed.clear()
+            assert (
+                torch.arange(n, n + end, dtype=torch.float32, device=cpu).numel()
+                == existing[end]
+            )
+            assert observed == [True]
+        observed.clear()
+        out = torch.empty(0, dtype=torch.float32, device=cpu)
+        assert torch.arange(n, n + 3, out=out) is out
+        assert out.shape == original_mutable
+        assert torch.arange(8, dtype=torch.int64).numel() == 8
+        assert not observed
+
+    # Recent native builds accept these unsigned scalar endpoints for a
+    # floating output. Both round to the same double, producing no elements.
+    try:
+        wide = torch.arange(2**63 + 5, 2**63 + 7, dtype=torch.float32, device=cpu)
+    except RuntimeError:
+        return
+    with (
+        mode,
+        observe_shape_only_arange(
+            mode, lambda: True, lambda count: observed.append(True)
+        ),
+    ):
+        example = torch.arange(2**63 + 5, 2**63 + 7, dtype=torch.float32, device=cpu)
+        assert example.numel() == wide.numel() or observed
+
+
+def test_host_arange_preserves_installed_pinned_factory_behavior() -> None:
+    def observe(start, stop):
+        try:
+            selected = torch.arange(start, stop, dtype=torch.float32, pin_memory=True)
+        except RuntimeError as error:
+            return type(error), str(error)
+        return selected.shape, selected.is_pinned(), selected[:0].is_pinned()
+
+    for start, stop in ((0, 2), (2**53, 2**53 + 3)):
+        with create_fake_tensor_mode(ShapeEnv()):
+            installed = observe(start, stop)
+        mode = create_fake_tensor_mode(ShapeEnv())
+        with mode, observe_shape_only_arange(mode, lambda: True, lambda count: None):
+            assert observe(start, stop) == installed
+
+
+def test_mutable_arange_keeps_the_installed_value_and_layout() -> None:
+    def observe():
+        scalar = torch.tensor([0])
+        torch.arange(7, 8, out=scalar)
+        base = torch.empty((2, 2), dtype=torch.int64)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            result = torch.arange(2**53, 2**53 + 3, 1.0, out=base)
+        one_arg = torch.empty(0, dtype=torch.int64)
+        returned = torch.arange(3, out=one_arg)
+        return (
+            scalar.item(),
+            result is base,
+            tuple(result.shape),
+            result.stride(),
+            returned is one_arg,
+            tuple(returned.shape),
+            returned.stride(),
+        )
+
+    with create_fake_tensor_mode(ShapeEnv()):
+        installed = observe()
+    mode = create_fake_tensor_mode(ShapeEnv())
+    with mode, observe_shape_only_arange(mode, lambda: True, lambda count: None):
+        assert observe() == installed
+
+
+def test_an_unrelated_default_mapping_is_never_inspected() -> None:
+    class UnrelatedDefaults(dict):
+        def values(self):
+            raise AssertionError("an unrelated host function was inspected")
+
+    def size(arg, *, value=1):
+        return arg + value
+
+    size.__kwdefaults__ = UnrelatedDefaults(value=1)
+    assert _range_wrapper_result(size) is None
+
+    class RejectEquality(type):
+        def __eq__(self, other):
+            raise AssertionError("an unrelated default class was compared")
+
+        __hash__ = type.__hash__
+
+    class Default(metaclass=RejectEquality):
+        pass
+
+    default = Default()
+
+    def unrelated(obj=default):
+        return obj.arange(3)
+
+    assert _range_wrapper_result(unrelated) is None
+
+
+def test_a_native_fractional_range_at_the_upper_signed_boundary() -> None:
+    start = float(2**63)
+    cpu = torch.device("cpu")
+
+    def count(args, dtype=torch.int32) -> int | str:
+        try:
+            return torch.arange(*args, dtype=dtype, device=cpu).numel()
+        except RuntimeError as error:
+            return str(error)
+
+    for args, expected in (
+        ((start, float(2**63 - 4096), -0.5), 8192),
+        ((start, float(2**63 - 12288), -1.5), 8192),
+        ((start, float(2**63 - 12288), -2), 6144),
+        ((start, float(2**63 + 8192)), 8192),
+        ((0, 1, start), 1),
+        ((1, 0, -start), 1),
+    ):
+        physical = count(args)
+        with create_fake_tensor_mode(ShapeEnv()):
+            installed = count(args)
+        mode = create_fake_tensor_mode(ShapeEnv())
+        with mode, observe_shape_only_arange(mode, lambda: True, lambda n: None):
+            if isinstance(physical, int):
+                assert physical == expected
+                assert count(args) == physical
+            else:
+                assert count(args) == installed
+
+    # The native int64 count can depend on the installed conversion. Two
+    # equal endpoints use the same converted value and their difference is zero.
+    for args, allowed in (
+        ((0, 1, start), (0, 1)),
+        ((start, start, 1), (0,)),
+        ((start, start, -1), (0,)),
+        ((start, start, start), (0,)),
+        ((start, 2**63 - 2, -1), (1, 2)),
+        # Some ATen versions round the ascending endpoints together.
+        ((2**63 - 2, start, 1), (0, 1, 2)),
+        ((start, 2**63 - 1, -1), (0, 1)),
+        ((2**63 - 1, start, 1), (0, 1)),
+    ):
+        physical = count(args, torch.int64)
+        with create_fake_tensor_mode(ShapeEnv()):
+            installed = count(args, torch.int64)
+        mode = create_fake_tensor_mode(ShapeEnv())
+        observed: list[int] = []
+        with mode, observe_shape_only_arange(mode, lambda: True, observed.append):
+            if isinstance(physical, int):
+                assert physical in allowed
+                # A valid fake provides the hint for the emitted size read.
+                # Recover the physical count only when constructing it fails.
+                hint = installed if isinstance(installed, int) else physical
+                assert count(args, torch.int64) == hint
+                assert observed == [hint]
+            else:
+                assert count(args, torch.int64) == installed
+
+
+def test_ignored_keyword_default_keys_do_not_run_during_range_recognition() -> None:
+    class ForeignKey:
+        guarded = False
+
+        def __hash__(self):
+            if self.guarded:
+                raise AssertionError("an ignored default key was hashed")
+            return 528
+
+    def forwarded(end):
+        return torch.arange(end)
+
+    def with_keyword(*, end):
+        return torch.arange(end)
+
+    key = ForeignKey()
+    defaults = {key: 7}
+    forwarded.__kwdefaults__ = defaults
+    with_keyword.__kwdefaults__ = defaults
+    key.guarded = True
+    assert _range_wrapper_result(forwarded) == "tensor"
+    assert not _range_operands_need_observation(forwarded, 1, set())
+    assert _range_wrapper_result(with_keyword) is None
+
+
+def test_a_forwarded_range_is_the_callee() -> None:
+    def forwarded(end):
+        return torch.arange(end)
+
+    def consumed(callback):
+        return callback(torch.arange, 2**53)
+
+    assert _range_wrapper_result(forwarded) == "tensor"
+    assert _range_wrapper_result(consumed) is None
+
+
+def test_a_fractional_step_counts_a_large_narrow_integer_range() -> None:
+    cpu = torch.device("cpu")
+    actual = torch.arange(0, 3075, 0.75, dtype=torch.int32, device=cpu)
+    assert actual.numel() == 4100
+    mode = create_fake_tensor_mode(ShapeEnv())
+    observed = []
+    with mode, observe_shape_only_arange(mode, lambda: True, observed.append):
+        value = torch.arange(0, 3075, 0.75, dtype=torch.int32, device=cpu)
+        assert value.numel() == 4100 and observed == [4100]
 
 
 def test_fake_tensor_mode_supports_cond() -> None:
