@@ -2218,6 +2218,25 @@ def test_strided_reduction_heuristic_widens_the_narrow_seed_on_a_tiny_grid(
     assert ([4], threads, [chunk]) in seeds, seeds
 
 
+@pytest.mark.parametrize("channels", [64])
+def test_an_empty_batch_keeps_the_strided_seeds(cpu_only: None, channels: int) -> None:
+    """An empty batch launches no CTA: no narrow tile (64 channels, where
+    the first seed has several tile threads) is planted, and the heuristic's
+    other seeds stay, those of a batch of 4 whose tile holds every channel.
+    The narrow tile counted its reduction threads by dividing by the CTAs,
+    and the runner of the heuristics drops a heuristic that raises with
+    every seed of it."""
+    fields = ("block_sizes", "num_threads", "reduction_loops", "cute_vector_widths")
+    seeds = {}
+    for batch in (0, 4):
+        x = torch.empty(batch, 25088, channels, dtype=torch.bfloat16)
+        spec = cpu_bind(_spatial_mean, (x,)).config_spec
+        assert "cute_strided_reduction" in spec.autotuner_heuristics, batch
+        seeds[batch] = _sunk_seeds(spec, *fields)
+    assert seeds[0]
+    assert seeds[0] == [seed for seed in seeds[4] if seed[0] == [1, channels]]
+
+
 def test_strided_reduction_heuristic_seeds_a_short_reduction_in_one_chunk(
     cpu_only: None,
 ) -> None:

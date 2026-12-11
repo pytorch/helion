@@ -8,6 +8,10 @@ row for the packet and ``e % d`` advances with stride 1.  The packet is
 guarded by the mask terms over ``e`` evaluated at the lane base, and the
 per-lane quotient and remainder become one per chunk.  An offset or a ``d``
 that is not a multiple of V keeps the scalar loads.
+
+A subscript of index tensors names the lane's own index as a re-read,
+``g[row // d, row % d, tile.index[None, :]]``: the rows are gathered
+coordinates, one per packet along the tile.
 """
 
 from __future__ import annotations
@@ -105,6 +109,31 @@ def shifted_columns(x: torch.Tensor, shift: hl.constexpr) -> torch.Tensor:
         out[tile0, tile1] = hl.load(
             x, [tile0, tile1.index + shift], extra_mask=(tile1.index >= -shift)[None, :]
         )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def gathered_rows_times(
+    grad: torch.Tensor, y: torch.Tensor, shift: hl.constexpr
+) -> torch.Tensor:
+    # grad: [N, H, W, C], a cropped channels-last gradient (its rows are one
+    # column apart in memory, so it has no [N*H*W, C] view); y: [N*H*W, C].
+    # Image, row and column come from the flat row index by division and
+    # remainder, and the channel is the tile's own index, shifted by
+    # ``shift`` and masked where that leaves the tensor.
+    height = grad.size(1)
+    width = grad.size(2)
+    rows, channels = y.shape
+    out = torch.zeros([rows, channels], dtype=torch.float32, device=y.device)
+    for tile_r, tile_c in hl.tile([rows, channels]):
+        row = tile_r.index[:, None]
+        channel = tile_c.index[None, :] + shift
+        g = hl.load(
+            grad,
+            [row // (height * width), (row // width) % height, row % width, channel],
+            extra_mask=channel < channels,
+        )
+        out[tile_r, tile_c] = g.to(torch.float32) * y[tile_r, tile_c]
     return out
 
 
@@ -392,6 +421,83 @@ def test_a_negative_column_shift_loads_packets() -> None:
     assert re.search(r"lane_base_1 \+ -512", ast.unparse(packet)), ast.unparse(packet)
 
 
+def _named_packet_loads(code: str, tensor: str) -> list[ast.Call]:
+    """The packet loads of ``tensor`` hoisted above a V-loop (the first of a
+    software-pipelined load's two copies included)."""
+    return [
+        node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id.startswith(("_tile_unroll_vec_", "_pipe_load_"))
+        and isinstance(node.value, ast.Call)
+        and f"{tensor}.iterator" in ast.unparse(node.value)
+    ]
+
+
+def _scalar_accesses(code: str, tensor: str, method: str) -> list[ast.Call]:
+    """The ``(tensor.iterator + ...).load()`` / ``.store(value)`` calls."""
+    return [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == method
+        and f"{tensor}.iterator" in ast.unparse(node.func.value)
+    ]
+
+
+def _gathered_args(device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
+    n, c, h, w = 2, 8, 4, 4
+    grad = torch.randn([n, c, h + 1, w + 1], device=device).to(
+        dtype=torch.bfloat16, memory_format=torch.channels_last
+    )
+    cropped = grad[:, :, :-1, :-1].permute(0, 2, 3, 1)  # [N, H, W, C], strided
+    return cropped, torch.randn([n * h * w, c], device=device)
+
+
+_GATHERED_CONFIG = helion.Config(
+    block_sizes=[4, 8], num_threads=[4, 2], cute_vector_widths=[1, 4]
+)
+
+
+@pytest.mark.parametrize(
+    ("shift", "lane"),
+    [(0, r"lane_base_1 \+ 0"), (4, r"lane_base_1 \+ 4"), (1, None)],
+    ids=["own_index", "shifted_by_the_width", "shifted_off_the_packets"],
+)
+def test_a_reread_lane_index_loads_packets_beside_gathered_rows(
+    shift: int, lane: str | None
+) -> None:
+    """``grad[row // 16, row // 4 % 4, row % 4, tile_c.index[None, :] +
+    shift]``: the channel is the tile's own index read through a re-read,
+    and the three rows are index tensors that hold one value along the
+    tile.  The packet goes at the lane base with the rows as they are; a
+    shift that is no multiple of the width keeps the scalar loads."""
+    with mock_cuda_unavailable():
+        bound = cpu_bind(gathered_rows_times, (*_gathered_args(), shift))
+        code = bound.to_code(_GATHERED_CONFIG)
+    packets = _named_packet_loads(code, "grad")
+    if lane is None:
+        assert not packets, code
+        assert len(_scalar_accesses(code, "grad", "load")) == 1, code
+        return
+    (packet,) = packets
+    assert (
+        ast.unparse(packet.args[1])
+        == "ir.VectorType.get([4], cutlass.Uint16.mlir_type)"
+    )
+    select = packet.args[0]
+    assert isinstance(select, ast.IfExp), ast.unparse(packet)
+    pointer = ast.unparse(select.body)
+    assert re.search(
+        rf"cutlass\.Int32\(cutlass\.Int32\({lane}\)\) \* cutlass\.Int32\(grad\.layout\.stride\[3\]\)$",
+        pointer,
+    ), pointer
+    assert "vec_lane_1" not in ast.unparse(packet), ast.unparse(packet)
+    assert not _scalar_accesses(code, "grad", "load"), code
+
+
 def _reference(x: torch.Tensor, splits: int, shift: int) -> torch.Tensor:
     batch, hw, channels = x.shape
     total = batch * hw
@@ -466,3 +572,17 @@ def test_negative_column_shift_matches_eager() -> None:
     expected = torch.zeros_like(x)
     expected[:, 512:] = x[:, :-512]
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("shift", [0, 4, 1])
+def test_gathered_rows_times_match_eager(shift: int) -> None:
+    grad, y = _gathered_args(DEVICE)
+    args = (grad, y, shift)
+    out = gathered_rows_times.bind(args).compile_config(_GATHERED_CONFIG)(*args)
+    channels = y.size(1)
+    rows = grad.reshape(-1, channels).to(torch.float32)
+    shifted = torch.zeros_like(rows)
+    shifted[:, : channels - shift] = rows[:, shift:]
+    torch.testing.assert_close(out, shifted * y, rtol=0, atol=0)

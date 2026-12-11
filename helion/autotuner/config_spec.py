@@ -1465,6 +1465,19 @@ class ConfigSpec:
         # static shapes and without a matmul: ``cute_staged_load`` is tunable
         # (``transposed_load_sites``).
         self.cute_transposed_load_sites = False
+        # Set by DeviceIR analysis: a store of rank 3 or more, every dim a
+        # tile's, into the kernel's only stored tensor (which no access
+        # loads), of a dtype with 16-byte packets, beside a load over the
+        # same tiles, in a pointwise kernel with static shapes: the
+        # structure of a batched layout change, where the threads that read
+        # whole cache lines scatter the stores, so ``cute_staged_store`` is
+        # tunable, and ``cute_vloop_sink`` (several packets of the load's
+        # tile per thread), at every shape (``staged_batched_store_sites``).
+        self.cute_staged_batched_store_sites = False
+        # The tiles whose occupancy floor the CuTe staged seed lowered
+        # (``lower_staged_floors``): a later round of seeding puts these
+        # back, and no other, before the heuristics size their seeds.
+        self.cute_staged_lowered_floors: tuple[int, ...] = ()
         # Set by DeviceIR analysis under ``Settings.cute_exact_division``: an
         # fp32 quotient whose divisor is a scalar or a broadcast row value
         # (``hoist_loop_invariant_recip``'s exact hoist can apply), so

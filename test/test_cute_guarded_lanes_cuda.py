@@ -35,6 +35,8 @@ from helion._testing.guarded_lane_kernels import padded_sum
 from helion._testing.guarded_lane_kernels import padded_sum_reference
 from helion._testing.guarded_lane_kernels import pooled_max
 from helion._testing.guarded_lane_kernels import pooled_max_reference
+from helion._testing.guarded_lane_kernels import relu_concat
+from helion._testing.guarded_lane_kernels import row_sums_and_next_rows
 from helion._testing.guarded_lane_kernels import sorted_kept_rows
 from helion._testing.guarded_lane_kernels import window_max
 from helion._testing.guarded_lane_kernels import window_max_into
@@ -468,6 +470,36 @@ def test_lane_values_reach_a_packet_store_and_a_per_lane_store() -> None:
         assert torch.equal(_bits(out_t), _bits(expected.t())), knobs
 
 
+@pytest.mark.parametrize("knobs", ["off", "guarded"])
+@pytest.mark.parametrize("unroll", [1, 2, 4])
+def test_a_masked_concat_under_the_lane_unroll_matches_eager(
+    unroll: int, knobs: str
+) -> None:
+    """``relu_concat`` with four lanes of the row to a thread, one after the
+    other and with the loads of two or of all four lanes issued first, the
+    lanes under their stores' guard or not: rows of 77 elements (no packets,
+    a partial last tile), three channels beside five (full channel tiles)
+    and beside six (a partial last one, whose threads past the last channel
+    load and store nothing), negative values, NaNs and infinities."""
+    config = {
+        "block_sizes": [1, 4, 16],
+        "num_threads": [1, 4, 4],
+        "loop_orders": [[2, 1, 0]],
+        "cute_lane_unroll": unroll,
+    }
+    kernel = _kernel(relu_concat, config, knobs)
+    x0 = _activation((2, 3, 77), specials=True, spread=4.0)
+    for channels in (5, 6):
+        x1 = _activation((2, channels, 77), specials=True, spread=4.0)
+        expected = torch.cat([torch.relu(x0.float()), torch.relu(x1.float())], 1).to(
+            x0.dtype
+        )
+        out = kernel(x0, x1)  # type: ignore[operator]
+        _assert_same_values(
+            out, expected, f"cute_lane_unroll={unroll} {knobs} {channels} channels"
+        )
+
+
 def test_masked_load_of_the_stored_tensor_matches_eager() -> None:
     """The output is the tensor the predicated packet loads (each element
     reads itself): the packets load before the lanes' stores."""
@@ -488,6 +520,33 @@ def test_masked_load_of_the_stored_tensor_matches_eager() -> None:
         x = start.clone()
         _kernel(masked_accumulate, config, knobs)(x, keep, y)  # type: ignore[operator]
         assert torch.equal(_bits(x), _bits(expected)), knobs
+
+
+@pytest.mark.parametrize(
+    ("rows", "block"),
+    [
+        # A partial last tile: the stores' guard holds the next row's load.
+        (9, 4),
+        # Tiles that divide the rows: no tile mask to guard by.
+        (8, 4),
+    ],
+    ids=["partial_tile", "exact_tiles"],
+)
+def test_row_sums_beside_a_guarded_store_match_eager(rows: int, block: int) -> None:
+    """Each row's sum and each row plus the next one, with the next row's
+    load under its store's guard as without: the same sums (of small
+    integers, exact in any order) and the same stored elements."""
+    config = {"block_sizes": [block]}
+    generator = torch.Generator().manual_seed(3)
+    x = torch.randint(-8, 9, (rows, 128), generator=generator)
+    x = x.to(torch.bfloat16).to(DEVICE)
+    value = x.to(torch.float32)
+    below = torch.cat([value[1:], torch.zeros_like(value[:1])])
+    expected = (value + below).to(torch.bfloat16)
+    for knobs in ("off", "guarded"):
+        sums, out = _kernel(row_sums_and_next_rows, config, knobs)(x)  # type: ignore[operator]
+        assert torch.equal(sums, value.sum(-1)), knobs
+        assert torch.equal(_bits(out), _bits(expected)), knobs
 
 
 def test_mask_reread_after_a_store_matches_eager() -> None:

@@ -509,7 +509,15 @@ class CuteReductionEmitter(ReductionEmitter[S]):
         the lanes are elements of the reduced block.  A vector width on the tile
         of ``s[tile] = x[tile, :].sum(-1)`` gives each lane its own row, so those
         lanes must each reduce on their own and feed one element of the vector
-        store.
+        store.  So must the lanes of a full-slice dim the reduction keeps,
+        ``out[tile, :] = x[tile, :, :].sum(-1)`` with the kept row on fewer
+        threads than it has elements: that dim's persistent or looped reduction
+        strategy walks it in a V-loop of its own (``synthetic_lane_N``,
+        ``reduction_vec_lane_N``).
+
+        Every strategy that walks a block in a lane loop registers the loop
+        under its block id (``DeviceFunction.lane_contexts``): the per-thread
+        tile strategies and those two reduction strategies.
         """
         strategy = self.strategy
         env = CompileEnvironment.current()
@@ -521,19 +529,13 @@ class CuteReductionEmitter(ReductionEmitter[S]):
             active_block_ids.update(codegen.current_grid_state.block_ids)
         reduced = env.canonical_block_id(strategy.block_index)
         unfoldable = state.device_function.cute_state.lanes.unfoldable_vec_lanes
-        for tile_strategy in state.device_function.tile_strategy.strategies:
-            if not isinstance(
-                tile_strategy, (PerThreadNDTileStrategy, PerThreadFlattenedTileStrategy)
+        for other, context in state.device_function.lane_contexts.items():
+            if (
+                context.vec_lane_var is not None
+                and other in active_block_ids
+                and env.canonical_block_id(other) != reduced
             ):
-                continue
-            for other in tile_strategy.block_ids:
-                vec_lane_var = tile_strategy.lane_context(other).vec_lane_var
-                if (
-                    vec_lane_var is not None
-                    and other in active_block_ids
-                    and env.canonical_block_id(other) != reduced
-                ):
-                    unfoldable.add(vec_lane_var)
+                unfoldable.add(context.vec_lane_var)
 
     def _vector_lane_loop_var(self) -> str | None:
         """The lane variable of the VECTORIZED device lane loop that
