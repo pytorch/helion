@@ -459,16 +459,15 @@ class LanePacketEmitter:
     ) -> str:
         """The packet's pointer: the per-thread lane base at the lane axis.
 
-        A flattened multi-dim tile addresses the chunk by its flat lane base
-        (the ctx gate guarantees the tensor is contiguous and covers the
-        whole iteration space, so the V-wide chunk is memory-contiguous even
-        when it straddles a row boundary), or, on a tensor the admission
-        gave ``flat_rows`` (a permuted view), at the element the lane base
-        decodes to (``FlatRowPacket``).  Otherwise the lane-axis index
-        (the stride-1 dim) is swapped for the per-lane base -- or for
-        ``lane_base_expr`` (``lane_base - n1`` for ``tile.index - n1``) -- so
-        the vector access points at the start of the V-wide chunk this thread
-        owns.
+        A flattened multi-dim tile addresses a contiguous covering tensor by
+        its flat lane base (``t.iterator + lane_base``), a permuted view
+        admitted with ``flat_rows`` by ``flat_rows.index_exprs(base_index_var)``,
+        and a masked or gathered inner-row load passing ``lane_base_expr``
+        (``lane_base % inner_extent``) by the per-dimension pointer form below.
+        Otherwise the lane-axis index (the stride-1 dim) is swapped for the
+        per-lane base -- or for ``lane_base_expr`` (``lane_base - n1`` for
+        ``tile.index - n1``) -- so the vector access points at the start of
+        the V-wide chunk this thread owns.
         """
         base_index_var = self.context.base_index_var
         assert base_index_var is not None
@@ -477,8 +476,9 @@ class LanePacketEmitter:
                 return _cute_scalar_pointer_expr(
                     tensor_name, flat_rows.index_exprs(base_index_var)
                 )
-            index_dtype = CompileEnvironment.current().index_type()
-            return f"({tensor_name}.iterator + {index_dtype}({base_index_var}))"
+            if lane_base_expr is None:
+                index_dtype = CompileEnvironment.current().index_type()
+                return f"({tensor_name}.iterator + {index_dtype}({base_index_var}))"
         assert flat_rows is None
         base_exprs = list(index_exprs)
         base_exprs[lane_pos] = (
@@ -574,10 +574,12 @@ class LanePacketEmitter:
 
         Replaces the per-lane scalar ``(ptr).store(value)`` inside the
         constexpr V-loop with an append onto a compile-time Python list, and
-        splices ONE packet flush AFTER the V-loop (``_cute_store_u16_vec`` for
-        bf16/fp16, ``_cute_store_u32_vec`` for fp32, and
-        ``_cute_store_fp8e4m3fn_vec`` / ``_cute_store_fp8e5m2_vec`` for FP8),
-        emitting a single aligned vector store instead of V scalar stores.  ``mask_expr`` predicates the
+        splices ONE packet flush AFTER the V-loop (``_cute_store_u8_vec`` for
+        bool/int8/uint8, ``_cute_store_u16_vec`` for bf16/fp16/int16/uint16,
+        ``_cute_store_u32_vec`` for fp32/int32/uint32, ``_cute_store_u64_vec``
+        for int64/uint64/float64, and ``_cute_store_fp8e4m3fn_vec`` /
+        ``_cute_store_fp8e5m2_vec`` for FP8), emitting a single aligned vector
+        store instead of V scalar stores.  ``mask_expr`` predicates the
         whole flush, so the caller passes only terms uniform across the V
         lanes.  With ``packed_values`` the flush converts a whole signed byte
         packet at once, so the site appends nothing: it binds the packet under
@@ -595,13 +597,35 @@ class LanePacketEmitter:
             init_stmt = statement_from_string(f"{list_var} = []")
             lane_body.insert(context.vloop_position(), init_stmt)
         if dtype is torch.float8_e4m3fn:
-            carrier = None
+            append_expr = value_expr
             flush_helper = "_cute_store_fp8e4m3fn_vec"
         elif dtype is torch.float8_e5m2:
-            carrier = None
+            append_expr = value_expr
             flush_helper = "_cute_store_fp8e5m2_vec"
+        elif dtype is torch.bool:
+            append_expr = f"cutlass.Uint8({value_expr})"
+            flush_helper = "_cute_store_u8_vec"
+        elif dtype is torch.uint8:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u8_vec"
+        elif dtype is torch.int8:
+            append_expr = f"({value_expr}).bitcast(cutlass.Uint8)"
+            flush_helper = "_cute_store_u8_vec"
+        elif dtype is torch.uint16:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u16_vec"
+        elif dtype is torch.uint32:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u32_vec"
+        elif dtype is torch.uint64:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u64_vec"
+        elif dtype in (torch.int64, torch.float64):
+            append_expr = f"({value_expr}).bitcast(cutlass.Uint64)"
+            flush_helper = "_cute_store_u64_vec"
         else:
             carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
+            append_expr = f"({value_expr}).bitcast({carrier})"
             flush_helper = (
                 "_cute_store_u32_vec" if dtype.itemsize == 4 else "_cute_store_u16_vec"
             )
@@ -618,12 +642,8 @@ class LanePacketEmitter:
         lane_body.insert(context.vloop_position() + 1 + site_index, flush_stmt)
         if packed_values is not None:
             body_stmt = statement_from_string(f"{list_var} = {packed_values.carrier}")
-        elif carrier is None:
-            body_stmt = statement_from_string(f"{list_var}.append({value_expr})")
         else:
-            body_stmt = statement_from_string(
-                f"{list_var}.append(({value_expr}).bitcast({carrier}))"
-            )
+            body_stmt = statement_from_string(f"{list_var}.append({append_expr})")
         context.add_vec_store(
             CuteTileVecStoreSite(
                 list_var,

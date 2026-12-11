@@ -14087,16 +14087,15 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         )
         fragments = {s.block_id: s._fragment(spec) for s in spec.block_sizes}
         # A group whose tile.index the kernel reads (helion.inductor's pads
-        # and cats: ``tmp0 = (tile_x.index).to(torch.int64)``) decodes every
-        # element's indices from the flat offset once flattened
-        # (``indices_1 = offsets_0_1_2 % 384``, ``indices_0 = offsets_0_1_2 //
-        # 24576`` beside each packet), where its tiles keep them as tile
-        # indices.  It flattens only where its stride-1 axis takes no packets
-        # (vec <= 1: a pad to rows of 23923 bf16), and a narrow axis that
-        # takes them keeps the tile seeds: given the flattened seeds of a
-        # GhostNet cat over [128, 64, 384], a full search selected a tile
-        # config of 7.0 us on GB300, where one from the tile seeds had
-        # selected 4.6.
+        # and cats: ``tmp0 = (tile_x.index).to(torch.int64)``) keeps its N-D
+        # tile seed as primary (never replacing it with a flattened primary,
+        # which previously regressed GhostNet's [128, 64, 384] cat from 4.6 us
+        # to 7.0 us when flat loads were scalar and no tile seed remained).
+        # When the inner extent is non-power-of-two and the kernel has an
+        # explicit ``extra_mask`` load (so inner-row packet loads vectorize
+        # under ``flatten_loops=[True]`` + ``cute_guarded_lanes=True`` and
+        # avoid N-D tile padding waste, e.g. [64, 160, 784]), guarded flattened
+        # seeds are appended alongside the primary tile seeds below.
         index_group = flatten_group is not None and spec.reads_tile_index(flatten_group)
         # Flatten when one axis cannot supply a full CTA of vector packets.
         narrow = fragments[vec_block].high < cls.NT * full_vec
@@ -14176,19 +14175,81 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             return []
         seeds = [primary]
         base_variants: list[dict[str, Any]] = [primary.config]
+        has_masked_load = False
+        if (
+            not flatten
+            and index_group
+            and len(spec.block_sizes) > 1
+            and flatten_group is not None
+            and extent & (extent - 1) != 0
+            and block > extent
+        ):
+            # Require every extra_mask load to be multi-dim (len(index) >= 2)
+            # so ``flat_inner_base`` actually vectorizes all of them under
+            # ``flatten_loops=[True]``, and require ``block > extent`` so the
+            # primary N-D tile genuinely pads idle threads on the inner axis.
+            masked_loads = [
+                node
+                for info in device_ir.graphs
+                for node in info.graph.nodes
+                if node.op == "call_function"
+                and node.target is language_load
+                and len(node.args) > 2
+                and node.args[2] is not None
+            ]
+            has_masked_load = bool(masked_loads) and all(
+                isinstance(node.args[1], (list, tuple)) and len(node.args[1]) >= 2
+                for node in masked_loads
+            )
         if (
             not flatten
             and len(spec.block_sizes) > 1
             and flatten_group is not None
-            and not index_group
+            and (not index_group or has_masked_load)
         ):
             flat_seed: dict[str, Any] = deepcopy(primary.config)
             flat_seed["flatten_loops"] = [
                 group is flatten_group for group in spec.flatten_loops
             ]
+            if has_masked_load and guarded_lanes_offered(spec):
+                flat_seed["cute_guarded_lanes"] = True
             with contextlib.suppress(Exception):
                 seeds.append(Config(**flat_seed))
                 base_variants.append(flat_seed)
+            # When a masked non-power-of-two inner dim filled single-unroll
+            # (``unroll == 1``), also plant a 2-packet-per-thread flat seed by
+            # doubling an outer axis of ``flatten_group`` so strided + prefetch
+            # variants can compete with the padded N-D tile seeds.
+            if has_masked_load and unroll == 1:
+                for outer_bid in reversed(flatten_group.block_ids[:-1]):
+                    outer_frag = fragments[outer_bid]
+                    if outer_frag.high >= 2:
+                        flat_seed2: dict[str, Any] = deepcopy(flat_seed)
+                        bs_list = list(flat_seed2["block_sizes"])
+                        outer_idx = spec.block_sizes.block_id_to_index(outer_bid)
+                        bs_list[outer_idx] = bs_list[outer_idx] * 2
+                        flat_seed2["block_sizes"] = bs_list
+                        with contextlib.suppress(Exception):
+                            seeds.append(Config(**flat_seed2))
+                            base_variants.append(flat_seed2)
+                        wide_vec = 2 * vec
+                        max_packet_bytes = target_facts.widest_packet_bytes(
+                            spec.target_device_capability
+                        )
+                        if (
+                            wide_vec in choices
+                            and extent % wide_vec == 0
+                            and wide_vec * max(1, fact.storage_itemsize)
+                            <= max_packet_bytes
+                        ):
+                            flat_seed2_wide: dict[str, Any] = deepcopy(flat_seed2)
+                            flat_seed2_wide["cute_vector_widths"] = _seq_config_list(
+                                spec.cute_vector_widths, {vec_block: wide_vec}
+                            )
+                            with contextlib.suppress(Exception):
+                                seeds.append(Config(**flat_seed2_wide))
+                                base_variants.append(flat_seed2_wide)
+                        break
         # Plain-eviction alternate of the primary (which seeds l2_last on
         # every load): keeps a no-hint starting point in the population for
         # regimes where the L2 policy is a wash.
