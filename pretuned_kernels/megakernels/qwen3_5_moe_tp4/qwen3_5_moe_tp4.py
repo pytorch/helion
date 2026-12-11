@@ -776,7 +776,10 @@ def mk_config(bound) -> helion.Config:
         block_sizes=blocks,
         num_stages=4 if lanes <= 32 else 3,
         indexing=indexing,
-        cross_loop_dsmem=[False] * len(base.config["cross_loop_dsmem"]),
+        # one entry per cluster candidate of this binding (the wide images' graphs
+        # differ from the one-request image's)
+        cross_loop_dsmem=[False]
+        * len(spec.default_config().config["cross_loop_dsmem"]),
     )
     return helion.Config(**config)
 
