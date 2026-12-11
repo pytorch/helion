@@ -1137,7 +1137,9 @@ def _token_waits(
             node.args = [self.visit(arg) for arg in node.args]
             first = cast("ast.List", node.args[0]).elts
             offset = " + ".join(f"{t}.to(tl.int32)" for t in threads[name])
-            first[0] = expr_from_string(f"{{c}} + {offset}", c=first[0])
+            first[0] = cast(
+                "ast.expr", expr_from_string(f"{{c}} + {offset}", c=first[0])
+            )
             return node
 
     def register(token: str, covered: frozenset[int]) -> None:
@@ -6540,6 +6542,7 @@ def emit_cross_loop_schedule(
 
         def as_remainder(term: sympy.Expr) -> sympy.Expr:
             numerator, denominator = term.args
+            # pyrefly: ignore [unsupported-operation]
             return (numerator - sympy.Mod(numerator, denominator)) / denominator
 
         for piece in lasts.pieces:

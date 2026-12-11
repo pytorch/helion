@@ -370,8 +370,8 @@ def token_slices(
     inits and yields, a warp-specialized partition's arguments to their
     captures, a function's arguments to its calls' operands, and a device
     descriptor's scratch to its tensormap_create's operands."""
-    from triton._C.libtriton import ir
-    from triton._C.libtriton import nvidia
+    from triton._C.libtriton import ir  # pyrefly: ignore[missing-module-attribute]
+    from triton._C.libtriton import nvidia  # pyrefly: ignore[missing-module-attribute]
 
     context = ir.context()
     ir.load_dialects(context)

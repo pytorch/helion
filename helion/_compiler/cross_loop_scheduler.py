@@ -3488,7 +3488,7 @@ def _finalize_emitted_synchronization(
                 kept_indices.append(index)
                 continue
             for producer, middle in zip(plan.producers, covers, strict=True):
-                if middle != producer.producer_root:
+                if middle is not None and middle != producer.producer_root:
                     cover_sources.setdefault(
                         (middle, consumer.consumer_root), set()
                     ).add(producer.producer_root)
