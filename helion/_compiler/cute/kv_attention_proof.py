@@ -18,6 +18,16 @@ may see in one KV loop with an online exp2 softmax::
             m, l, acc: the online exp2 softmax over the visible keys and the PV product with the format's V tile
         o4[kvh, :, tile_m, :] = bf16(acc * (l > 0 ? 1/l : 0))
 
+A source may also serve every segment of its position table in one launch (``SEGMENTS``): its root grid then has a
+segment axis between the two, ``hl.tile([hkv, segments, lq], block_size=[1, 1, None])``, ``seg = tile_s.begin`` names
+the segment whose row of the table the program reads, its query rows are ``qrow = q_start + tile_m.index`` (the
+segment's first row ``q_start``, a format's load of that row), and the query load and the output store take those rows
+masked to the segment's (``live[None, :, None]``)::
+
+    q = q4[kvh, :, qrow, :] masked by live (cast).reshape(G * bm, D)
+    ...
+    o4[kvh, :, qrow, :] = bf16(...) masked by live
+
 ``KvAttentionProof`` proves that form op for op as the sources spell it, allowing only what changes no value
 (aliases and masking, ``fx_matcher.through``, and the operand order of products, sums, maxima and conjunctions), and
 leaves to a subclass what its format computes differently: the K and V tiles and the scores built from them
@@ -169,6 +179,9 @@ class KvAttentionProof:
     STORES: tuple[int, ...] = (1,)
     # The score scale may also be a float constant of the source (a closure value), not only a scalar of the call.
     CONSTANT_SCALE = False
+    # The root grid may also have a segment axis (the module docstring's segmented form); ``segment_start`` proves the
+    # first row of the program's segment.
+    SEGMENTS = False
     GROUPS = 16
     HEAD_DIM = 128
 
@@ -186,6 +199,12 @@ class KvAttentionProof:
         self.kv_head = cast("torch.fx.Node", None)
         self.sliding = False
         self.block = cast("torch.fx.Node", None)
+        # the segmented form (``SEGMENTS``), set by ``prove`` and ``output``: the root's segment axis, its
+        # ``tile_s.begin``, the query rows ``q_start + tile_m.index`` and the mask of the segment's rows
+        self.segment_block: int | None = None
+        self.segment: torch.fx.Node | None = None
+        self.qrow: torch.fx.Node | None = None
+        self.live: torch.fx.Node | None = None
 
     # ---- leaves
     def tensor(self, value: object, role: str, what: str) -> None:
@@ -318,6 +337,43 @@ class KvAttentionProof:
     ) -> None:
         """The root's values of the KV loop's arguments beyond the common ones (``LOOP_ARGS``)."""
 
+    def segment_start(self, value: object, what: str) -> None:
+        """``value`` is the first query row of the program's segment, ``q_start`` (the segmented form)."""
+        raise MatchFailure(what)
+
+    # ---- the segmented form
+    def segment_index(self, value: object, what: str) -> torch.fx.Node:
+        """``value`` is the root's ``tile_s.begin``, the program's segment: the same node wherever it appears."""
+        node = node_calling(value, tile_ops.tile_begin, 1, what)
+        self.block_size(node.args[0], self.segment_block, what)
+        if self.segment is not None:
+            require_same(node, self.segment, what)
+        self.segment = node
+        return node
+
+    def segment_rows(self, value: object, query_block: int, what: str) -> torch.fx.Node:
+        """The query block size of ``value = q_start + tile_m.index``, the segment's rows of the packed step."""
+        for start, index in commuted(value, _aten.add.Tensor, what):
+            try:
+                query = self.block_size(
+                    node_calling(index, tile_ops.tile_index, 1, what).args[0],
+                    query_block,
+                    what,
+                )
+                self.segment_start(start, what)
+                self.qrow = cast("torch.fx.Node", through(value))
+                return query
+            except MatchFailure:
+                continue
+        raise MatchFailure(what)
+
+    def row_mask(self, mask: object, what: str) -> None:
+        """``mask`` is ``live[None, :, None]``: the segment's rows, of the query load and the output store."""
+        live = subscript(mask, [None, ALL, None], what)
+        if self.live is not None:
+            require_same(live, self.live, what)
+        self.live = cast("torch.fx.Node", live)
+
     def output(
         self, stores: Sequence[torch.fx.Node], head_block: int, query_block: int
     ) -> tuple[object, torch.fx.Node, torch.fx.Node]:
@@ -332,9 +388,17 @@ class KvAttentionProof:
             raise MatchFailure(what)
         kv_head = node_calling(store_index[0], tile_ops.tile_begin, 1, what)
         self.block_size(kv_head.args[0], head_block, what)
-        query = self.block_size(store_index[2], query_block, what)
-        o = self.stored(stores[0], "out", [kv_head, ALL, query, ALL], what)
-        return o, kv_head, query
+        if self.segment_block is None:
+            query = self.block_size(store_index[2], query_block, what)
+            o = self.stored(stores[0], "out", [kv_head, ALL, query, ALL], what)
+            return o, kv_head, query
+        # the segmented form: o4[kvh, :, qrow, :] = o, masked to the segment's rows
+        query = self.segment_rows(store_index[2], query_block, what)
+        tensor, got, value, mask = node_calling(stores[0], STORE, 4, what).args
+        self.tensor(tensor, "out", what)
+        require_index(got, [kv_head, ALL, self.qrow, ALL], what)
+        self.row_mask(mask, what)
+        return through(value), kv_head, query
 
     # ---- the KV loop
     def kv_loop(
@@ -573,7 +637,12 @@ class KvAttentionProof:
             or root.graph.output_node().args[0] is not None
         ):
             raise MatchFailure("the side effects")
-        head_block, query_block = self.grid
+        if self.SEGMENTS and len(self.grid) == 3:
+            head_block, self.segment_block, query_block = self.grid
+        elif len(self.grid) == 2:
+            head_block, query_block = self.grid
+        else:
+            raise MatchFailure("the root grid")
         o, kv_head, query = self.output(stores, head_block, query_block)
         acc_out, l_out = self.attention_output(o, query, "the output")
         # acc and l come out of the one KV loop: (m, l, acc) = loop(start, end, ..., m, l, acc)
@@ -627,7 +696,18 @@ class KvAttentionProof:
         loaded = view.args[0]
         if self.QUERY_DTYPE is not None:
             loaded = operand(loaded, CONVERT, what, self.QUERY_DTYPE)
-        self.load(loaded, "q", [kv_head, ALL, query, ALL], what)
+        if self.segment_block is None:
+            self.load(loaded, "q", [kv_head, ALL, query, ALL], what)
+        else:
+            # the segment's rows q4[kvh, :, qrow, :], masked to them
+            tensor, got, mask, policy = node_calling(
+                loaded, memory_ops.load, 4, what
+            ).args
+            self.tensor(tensor, "q", what)
+            require_index(got, [kv_head, ALL, self.qrow, ALL], what)
+            if policy is not None:
+                raise MatchFailure(what)
+            self.row_mask(mask, what)
         # qpos = q_offset + tile_m.index
         what = "the query positions"
         for offset, index in commuted(qpos, _aten.add.Tensor, what):
@@ -726,14 +806,15 @@ class KvAttentionProof:
 
 def kv_attention_candidate(device_ir: DeviceIR) -> bool:
     """``device_ir`` may be a KV-cache prefill attention source for SM120: the target is SM120 and the device IR is
-    one root over a two-axis grid (kv heads x query positions) and one more graph (the KV loop)."""
+    one root over a two-axis grid (kv heads x query positions), or a three-axis one (kv heads x segments x query
+    positions: the segmented form), and one more graph (the KV loop)."""
     capability = CompileEnvironment.current().config_spec.target_device_capability
     return not (
         capability is None
         or capability[0] != 12
         or len(device_ir.root_ids) != 1
         or len(device_ir.grid_block_ids) != 1
-        or len(device_ir.grid_block_ids[0]) != 2
+        or len(device_ir.grid_block_ids[0]) not in (2, 3)
         or len(device_ir.graphs) != 2
     )
 
@@ -755,11 +836,25 @@ def canonical_kv_grid(
     hkv: int,
     lq: int | torch.SymInt,
     resolve: Callable[[object], int | None],
+    segments: int | None = None,
 ) -> bool:
     """The root grid covers kv heads x query positions from 0, ``[hkv, lq]``, with one kv head per program
-    (``kvh = tile_h.begin``).  A symbolic ``lq`` (a runtime query length) must be the query axis' extent itself."""
+    (``kvh = tile_h.begin``), or with ``segments`` the segmented form's kv heads x segments x query positions,
+    ``[hkv, segments, lq]``, with one segment per program too.  A symbolic ``lq`` (a runtime query length) must be
+    the query axis' extent itself."""
     env = CompileEnvironment.current()
-    head_axis, query_axis = device_ir.grid_block_ids[0]
+    axes = device_ir.grid_block_ids[0]
+    if len(axes) != (2 if segments is None else 3):
+        return False
+    head_axis, query_axis = axes[0], axes[-1]
+    if segments is not None:
+        segment_block = env.block_sizes[axes[1]]
+        if not (
+            isinstance(segment_block.block_size_source, FixedBlockSizeSource)
+            and segment_block.block_size_source.value == 1
+            and resolve(segment_block.numel) == segments
+        ):
+            return False
     head_block = env.block_sizes[head_axis]
     query_numel = env.block_sizes[query_axis].numel
     if isinstance(lq, torch.SymInt):
