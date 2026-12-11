@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
     from helion._compiler.metal.metal_jit import LaunchPlan
+    from helion._compiler.metal.metal_jit import _MetalKernel
     from helion.runtime.kernel import BoundKernel
 
 _T = TypeVar("_T")
@@ -1359,3 +1360,72 @@ def w4a8_rows_args(
         torch.rand(m, generator=gen),
     )
     return tuple(a.to(device) for a in args)
+
+
+#: The block dims and runtime-scalar positions of :func:`launch_key_cases`.
+LAUNCH_KEY_DIMS = (64, 1, 1)
+LAUNCH_KEY_BY_VALUE = (3,)
+
+
+def _five_parameters(a: object, b: object, c: object, d: object, e: object) -> None:
+    """The body of :func:`flagged_launch_kernel`: five parameters, one per
+    argument of :func:`launch_key_cases` (the run facts zip the parameter
+    names with the arguments)."""
+
+
+def flagged_launch_kernel(
+    *,
+    relations: bool,
+    atomic: bool,
+    overlaps: bool,
+    visible_max: bool,
+    tiles: bool,
+    spans: bool,
+) -> _MetalKernel:
+    """A kernel whose flags, read from its body otherwise, say which facts
+    of the arguments its launch key holds (``_MetalKernel._launch_key``)."""
+    from .._compiler.metal.metal_jit import _MetalKernel
+
+    kernel = _MetalKernel(_five_parameters)
+    kernel.__dict__.update(
+        _plan_keys_relations=relations,
+        _has_atomic_add=atomic,
+        _may_replay_visible_max=visible_max,
+        _keys_spans=spans,
+    )
+    kernel._keys_overlaps = overlaps
+    kernel._keys_tiles = tiles
+    return kernel
+
+
+def launch_key_cases(device: str | torch.device) -> dict[str, tuple[object, ...]]:
+    """Launch arguments on ``device`` that a launch key tells apart: distinct
+    tensors, views of one storage that overlap and that do not, one tensor
+    twice, empty views, a parameter, with a runtime scalar at
+    :data:`LAUNCH_KEY_BY_VALUE` and baked values elsewhere."""
+    buf = torch.empty(64, device=device)
+
+    def empty(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        return torch.empty(*shape, dtype=dtype, device=device)
+
+    return {
+        "distinct": (empty(16), empty(4, 4), empty(0), 2.0, 3),
+        "overlapping views": (buf[:32], buf[16:48], empty(8), 2.0, 3),
+        "disjoint views": (buf[:32], buf[32:], buf[::2], 2.0, "baked"),
+        "one tensor twice": (buf, buf, empty(8), 1, None),
+        "empty views": (buf[:0], buf[:0], empty(8, dtype=torch.half), 2.0, 3),
+        "parameter": (torch.nn.Parameter(empty(8)), buf, buf[1:], 2.0, 3),
+    }
+
+
+def walked_launch_key(
+    kernel: _MetalKernel, args: tuple[object, ...], *, keys_runs: bool
+) -> tuple[object, ...]:
+    """``kernel``'s key for a launch of ``args`` from the walks of the
+    arguments alone, without the one pass (``metal_jit._launch_facts``)."""
+    from .._compiler.metal import metal_jit
+
+    with mock.patch.object(metal_jit, "_launch_facts", return_value=None):
+        return kernel._launch_key(
+            LAUNCH_KEY_DIMS, args, LAUNCH_KEY_BY_VALUE, keys_runs=keys_runs
+        )

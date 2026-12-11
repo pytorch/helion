@@ -47,14 +47,19 @@ from helion._compiler.reduction_strategy import LoopedReductionStrategy
 from helion._compiler.rng_utils import philox_rand_ref
 from helion._testing import import_example
 from helion._testing import onlyBackends
+from helion._testing import pairwise
 from helion._testing import skipIfRefEager
 from helion._testing.inline_asm_kernels import store_between_reductions
+from helion._testing.metal import LAUNCH_KEY_BY_VALUE
+from helion._testing.metal import LAUNCH_KEY_DIMS
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import explicit_stats
+from helion._testing.metal import flagged_launch_kernel
 from helion._testing.metal import folded_rms_rotary
 from helion._testing.metal import grid_softmax
 from helion._testing.metal import heuristic_seeds
+from helion._testing.metal import launch_key_cases
 from helion._testing.metal import mpp_only
 from helion._testing.metal import mul_add_without_contraction
 from helion._testing.metal import previous_rows
@@ -65,6 +70,7 @@ from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
 from helion._testing.metal import slice_row_sums
 from helion._testing.metal import two_column_sums
+from helion._testing.metal import walked_launch_key
 from helion._testing.metal_multi_root import lane_rows_3
 from helion._testing.metal_multi_root import scale_beside_update_then_read
 from helion._testing.metal_multi_root import sums_after_two_roots
@@ -14237,6 +14243,23 @@ def dynamic_rowsum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(
+    backend="metal",
+    static_shapes=True,
+    config=helion.Config(block_sizes=[4], num_threads=[32], num_warps=1),
+)
+def lane_row_scale(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Rows scaled by ``w`` over their sums: each thread walks its slice of
+    a row in a lane loop, so the launch keys its plan on the overlap
+    relations of the arguments."""
+    m, _ = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        v = x[tile_m, :]
+        out[tile_m, :] = v * w[None, :] / v.sum(-1)[:, None]
+    return out
+
+
 def _metal_kernel(bound: helion.runtime.kernel.BoundKernel) -> _MetalKernel:
     """The ``@metal_jit`` kernel in a compiled ``bound``'s generated module."""
     assert bound._run is not None
@@ -14398,6 +14421,78 @@ class TestMetalWarmCall(unittest.TestCase):
             exc.BackendUnsupported, "binds runtime scalars as int or float"
         ):
             kernel.launch((2,), (64, 1, 1), (x, out, True, 1.0), (2, 3))
+
+    @_needs_ownership_proof
+    def test_launch_key_matches_the_walks_on_mps_buffers(self) -> None:
+        cases = launch_key_cases(DEVICE)
+        foreign = cases["distinct"][1].untyped_storage().data_ptr()
+        host_alias = torch._C._mps_host_alias_storage
+
+        def foreign_buffer(storage: torch.UntypedStorage) -> torch.UntypedStorage:
+            # A buffer the allocator does not own, as one DLPack brings in.
+            if storage.data_ptr() == foreign:
+                raise RuntimeError("not one of the allocator's buffers")
+            return host_alias(storage)
+
+        names = ("relations", "atomic", "overlaps", "visible_max", "tiles", "spans")
+        # All pairs of the seven flags, as in test_metal_launch_key.py.
+        for *flags, keys_runs in pairwise(
+            **dict.fromkeys((*names, "keys_runs"), (False, True))
+        ):
+            kernel = flagged_launch_kernel(
+                **{name: bool(flag) for name, flag in zip(names, flags, strict=True)}
+            )
+            for owner in (host_alias, foreign_buffer):
+                with patch.object(torch._C, "_mps_host_alias_storage", owner):
+                    for name, args in cases.items():
+                        with self.subTest(flags=flags, owner=owner, case=name):
+                            self.assertEqual(
+                                kernel._launch_key(
+                                    LAUNCH_KEY_DIMS,
+                                    args,
+                                    LAUNCH_KEY_BY_VALUE,
+                                    keys_runs=bool(keys_runs),
+                                ),
+                                walked_launch_key(
+                                    kernel, args, keys_runs=bool(keys_runs)
+                                ),
+                            )
+        # The pass covers the allocator's buffers, not a foreign one.
+        args = cases["distinct"]
+        self.assertIsNotNone(
+            metal_jit._launch_facts(args, LAUNCH_KEY_BY_VALUE, owned=True)
+        )
+        with patch.object(torch._C, "_mps_host_alias_storage", foreign_buffer):
+            self.assertIsNone(
+                metal_jit._launch_facts(args, LAUNCH_KEY_BY_VALUE, owned=True)
+            )
+
+    @_needs_ownership_proof
+    def test_warm_launch_on_allocator_buffers_skips_the_walks(self) -> None:
+        # Positive rows, so the sums the rows divide by are far from zero.
+        gen = torch.Generator().manual_seed(0)
+        w = torch.randn(256, generator=gen)
+        xs = [torch.rand(64, 256, generator=gen) for _ in range(3)]
+        out = lane_row_scale(xs[0].to(DEVICE), w.to(DEVICE))
+        torch.testing.assert_close(
+            out.cpu(), xs[0] * w / xs[0].sum(-1, keepdim=True), rtol=1e-4, atol=1e-4
+        )
+        kernel = _metal_kernel(lane_row_scale._prepared_call.bound)
+        self.assertTrue(kernel._plan_keys_relations)
+        # Fresh inputs and outputs on the allocator's buffers: one pass over
+        # the arguments keys the launch, and it finds the first plan.
+        with (
+            patch.object(metal_jit, "lane_arg_relations", side_effect=AssertionError),
+            patch.object(metal_jit, "_shared_storage", side_effect=AssertionError),
+        ):
+            for x in xs:
+                torch.testing.assert_close(
+                    lane_row_scale(x.to(DEVICE), w.to(DEVICE)).cpu(),
+                    x * w / x.sum(-1, keepdim=True),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+        self.assertEqual(len(kernel._plans), 1)
 
 
 # ---------------------------------------------------------------------------

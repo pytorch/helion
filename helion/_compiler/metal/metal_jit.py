@@ -51,6 +51,7 @@ from typing import cast
 import torch
 
 from ... import exc
+from ..runtime_tensor_guards import mps_allocator_owns
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
 from ._constants import FLAT_TID
@@ -59,6 +60,7 @@ from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import NO_FP_CONTRACTION_GLOBAL
 from ._constants import SIMD_WIDTH
+from .buffer_overlap import _byte_bounds
 from .buffer_overlap import lane_arg_relations
 from .c10_helpers import c10_source
 from .deferred_reduction import _assigned
@@ -248,6 +250,11 @@ class _MetalKernel:
         #: The persistent counters of a per-tile phased launch, by device
         #: and MPS stream (``metal_launcher.tile_counters``).
         self.tile_counters: dict[tuple[str, int | None], torch.Tensor] = {}
+        #: The last launch's grid, threadgroup and threads: a repeat launch
+        #: of one grid skips its check and arithmetic.
+        self._dims: (
+            tuple[tuple[int, ...], tuple[int, int, int], tuple[int, int, int]] | None
+        ) = None
 
     @property
     def fn_globals(self) -> dict[str, object]:
@@ -329,14 +336,74 @@ class _MetalKernel:
 
         ``by_value`` holds the positions of the runtime scalars.
         """
-        gx, gy, gz = _grid_dims(grid)
-        key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
-        if self._plan_keys_relations:
-            key = (*key, lane_arg_relations(args))
-        if self._has_atomic_add:
+        dims = self._dims
+        if dims is not None and dims[0] == grid and dims[1] == block_dims:
+            threads = dims[2]
+        else:
+            gx, gy, gz = _grid_dims(grid)
+            bx, by, bz = block_dims
+            threads = (gx * bx, gy * by, gz * bz)
+            # One tuple, so that a concurrent launch reads a whole entry.
+            self._dims = (grid, block_dims, threads)
+        keys_runs = self._keys_runs
+        key = self._launch_key(block_dims, args, by_value, keys_runs=keys_runs)
+        plan = self._plans.get(key)
+        if plan is None:
+            plan = self._plan(block_dims, args, by_value)
+            if self._keys_runs and not keys_runs:
+                # The first shader with runs: stored under the facts it rests
+                # on, never under the key that lacks them.
+                key = self._launch_key(block_dims, args, by_value, keys_runs=True)
+            self._plans[key] = plan
+        fn, dispatched, _ = plan
+        # The dispatched positions ascend, so as many as there are arguments
+        # are all of them.
+        bound = args if len(dispatched) == len(args) else [args[i] for i in dispatched]
+        if (seen := _DISPATCHES.get()) is not None:
+            seen.append(list(bound))
+        fn(*bound, threads=threads, group_size=block_dims)
+
+    def _launch_key(
+        self,
+        block_dims: tuple[int, int, int],
+        args: tuple[object, ...],
+        by_value: tuple[int, ...],
+        *,
+        keys_runs: bool,
+    ) -> tuple[object, ...]:
+        """The key of a launch's plan: :meth:`_plan_key`, then the facts of
+        the arguments that this kernel's shader also depends on, from
+        :func:`_launch_facts` where it covers the call and from the walks of
+        the arguments otherwise; ``keys_runs`` adds the facts of shaders
+        with straight-line runs (:meth:`_run_facts`)."""
+        relations = self._plan_keys_relations
+        atomic = self._has_atomic_add
+        owned = relations or atomic or keys_runs
+        overlaps = self._overlaps_matter()
+        facts = _launch_facts(args, by_value, owned=owned)
+        if facts is None:
+            key = self._plan_key(block_dims, args, by_value, overlaps)
+            overlapping = None
+        else:
+            entries, shared = facts
+            # Byte ranges only for a key that reads them.
+            overlapping = (
+                _overlapping(args, shared) if shared and (overlaps or owned) else ()
+            )
+            key = (block_dims, *entries, shared, overlapping if overlaps else ())
+        if relations:
+            # On buffers PyTorch's allocator owns, the pairs that may overlap
+            # are the intersecting views of one buffer, each proven.
+            key = (
+                *key,
+                lane_arg_relations(args)
+                if overlapping is None
+                else tuple((i, j, True) for i, j in overlapping),
+            )
+        if atomic:
             # The atomic alias check runs when a plan is made: a plan cached
             # for disjoint arguments must not serve overlapping ones.
-            key = (*key, _atomic_overlaps(args))
+            key = (*key, _atomic_overlaps(args) if overlapping is None else overlapping)
         if self._may_replay_visible_max:
             # Binding a constant address-space pointer at a nonzero buffer
             # offset imposes extra API alignment constraints. Only specialize
@@ -348,23 +415,17 @@ class _MetalKernel:
             key = (*key, _spans_fit(args))
         # Straight-line runs move accesses only between buffers apart and read
         # vectors only of buffers wide enough (``_generate_msl_kernel``).
-        keys_runs = self._keys_runs
         if keys_runs:
-            key = (*key, *self._run_facts(args))
-        plan = self._plans.get(key)
-        if plan is None:
-            plan = self._plan(block_dims, args, by_value)
-            if self._keys_runs and not keys_runs:
-                # The first shader with runs: stored under the facts it rests
-                # on, never under the key that lacks them.
+            if overlapping is None:
                 key = (*key, *self._run_facts(args))
-            self._plans[key] = plan
-        fn, dispatched, _ = plan
-        bound = [args[i] for i in dispatched]
-        if (seen := _DISPATCHES.get()) is not None:
-            seen.append(bound)
-        bx, by, bz = block_dims
-        fn(*bound, threads=(gx * bx, gy * by, gz * bz), group_size=block_dims)
+            else:
+                names = self._param_names
+                key = (
+                    *key,
+                    frozenset(names[i] for pair in overlapping for i in pair),
+                    _wide(names, args),
+                )
+        return key
 
     @functools.cached_property
     def _lane_alias_checks(self) -> tuple[tuple[str, str, bool], ...]:
@@ -849,6 +910,65 @@ def _shared_storage(args: tuple[object, ...]) -> tuple[tuple[int, ...], ...]:
         if isinstance(arg, torch.Tensor) and arg.numel() > 0:
             seen.setdefault(arg.untyped_storage().data_ptr(), []).append(i)
     return tuple(sorted(tuple(group) for group in seen.values() if len(group) > 1))
+
+
+# The classes and layout ``_launch_facts`` compares on every launch.
+_TENSOR = torch.Tensor
+_PARAMETER = torch.nn.Parameter
+_STRIDED = torch.strided
+
+
+def _launch_facts(
+    args: tuple[object, ...], by_value: tuple[int, ...], *, owned: bool
+) -> tuple[list[object], tuple[tuple[int, ...], ...]] | None:
+    """One pass over a launch's arguments: the arguments' entries of
+    :meth:`_MetalKernel._plan_key` and the groups of positions that share a
+    storage (:func:`_shared_storage`); None for a call it does not cover,
+    which the walks then key.  A launch runs this on every call, so it reads
+    each tensor's metadata and storage once and a buffer's owner once.
+
+    It covers calls whose tensor arguments are plain tensors or parameters,
+    each nonempty one on a storage at a nonzero address; with ``owned`` (a
+    key that also holds :func:`~.buffer_overlap.lane_arg_relations` or what
+    it derives from them), strided MPS tensors on buffers PyTorch's
+    allocator owns (:func:`mps_allocator_owns`).  Two such buffers are
+    apart, so the pairs that may overlap are the intersecting views of one
+    buffer (:func:`_overlapping`), each proven
+    (``buffer_overlap._owned_buffer_groups``)."""
+    entries: list[object] = []
+    # The position of the first tensor on each storage, and the positions
+    # of the tensors on a storage an earlier one is on, by that first one.
+    first: dict[int, int] = {}
+    shared: dict[int, list[int]] | None = None
+    for i, arg in enumerate(args):
+        if isinstance(arg, _TENSOR):
+            cls = type(arg)
+            if cls is not _TENSOR and cls is not _PARAMETER:
+                return None
+            nonempty = arg.numel() > 0
+            entries.append((arg.dtype, arg.ndim, nonempty))
+            if not nonempty:
+                continue
+            if owned and not (arg.is_mps and arg.layout == _STRIDED):
+                return None
+            storage = arg.untyped_storage()
+            ptr = storage.data_ptr()
+            j = first.get(ptr)
+            if j is not None:
+                if shared is None:
+                    shared = {}
+                shared.setdefault(j, [j]).append(i)
+                continue
+            if not ptr or (owned and not mps_allocator_owns(storage)):
+                return None
+            first[ptr] = i
+        elif i in by_value:
+            entries.append(type(arg))
+        else:
+            entries.append((type(arg), arg))
+    if shared is None:
+        return entries, ()
+    return entries, tuple(sorted(tuple(group) for group in shared.values()))
 
 
 def _overlapping(
@@ -2166,14 +2286,10 @@ def _can_replay_visible_max(
 
 def _byte_span(t: torch.Tensor) -> tuple[int, int, int]:
     """The storage of a non-empty ``t`` and the byte range in it its
-    elements lie in, first byte to one past the last."""
-    size = t.element_size()
-    first = int(t.storage_offset()) * size
-    last = sum(
-        (int(n) - 1) * int(stride)
-        for n, stride in zip(t.shape, t.stride(), strict=True)
-    )
-    return t.untyped_storage().data_ptr(), first, first + (last + 1) * size
+    elements lie in, first byte to one past the last: the range
+    ``buffer_overlap`` compares views of one buffer by."""
+    first, end = _byte_bounds(t)
+    return t.untyped_storage().data_ptr(), first, end
 
 
 def _reject_aliased_invariant_views(

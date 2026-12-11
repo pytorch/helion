@@ -10,6 +10,7 @@ import torch
 from torch._subclasses import FakeTensor
 
 from ..runtime_tensor_guards import mps_allocator_owns
+from ..tensor_utils import exact_tensor
 
 
 class _Span(NamedTuple):
@@ -46,9 +47,12 @@ def _span(tensor: torch.Tensor) -> _Span:
 
 def _byte_bounds(tensor: torch.Tensor) -> tuple[int, int]:
     """The ``[first, end)`` bytes, from its storage's start, that a strided
-    tensor's elements can occupy."""
+    tensor's elements can occupy: of a contiguous plain tensor, its own
+    bytes (a subclass answers ``is_contiguous`` as it likes)."""
     item = tensor.element_size()
     first = int(tensor.storage_offset()) * item
+    if exact_tensor(tensor) and tensor.is_contiguous():
+        return first, first + int(tensor.numel()) * item
     width = item * (
         1
         + sum(
@@ -101,9 +105,10 @@ def _owned_buffer_groups(
 ) -> list[list[int]] | None:
     """When every nonempty tensor argument is a strided MPS tensor on a buffer
     of PyTorch's allocator, the positions of the arguments that share a
-    buffer, in groups of two or more; else None.  A launch runs this on every
-    call, so it reads only a buffer's handle per tensor and its owner once
-    per buffer, not ``_span``'s dozen properties."""
+    buffer, in groups of two or more; else None.  It reads only a buffer's
+    handle per tensor and its owner once per buffer, not ``_span``'s dozen
+    properties.  A launch keys such calls from ``metal_jit._launch_facts``,
+    which derives the same relations in its pass over the arguments."""
     by_buffer: dict[int, list[int]] = {}
     for i, arg in enumerate(args):
         if not isinstance(arg, torch.Tensor) or arg.numel() == 0:
