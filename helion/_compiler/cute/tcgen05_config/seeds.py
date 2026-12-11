@@ -74,6 +74,7 @@ from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ..tcgen05_constants import TCGEN05_BATCHED_ONE_K_TILE_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES
@@ -1867,6 +1868,50 @@ def _paired_pipeline_seed_configs(
                                                 }
                                             )
                                         )
+                                if (
+                                    pipeline_facts.input_dtype_bytes == 1
+                                    and pipeline_facts.epilogue_transcendental_ops > 0
+                                    and not pipeline_facts.exchange_bytes
+                                    and not pipeline_facts.has_col_exchange
+                                    and not state.has_col_reduction_sink
+                                    and (bm, bn, bk) == (256, 256, 128)
+                                    and cluster_n == 1
+                                    and stages == maximum
+                                    and aux_mode == TCGEN05_AUX_LOAD_MODE_SIMT
+                                ):
+                                    # Transcendental-heavy FP8 epilogues (e.g.
+                                    # scaled_mm + bias + GELU) are SFU-bound on
+                                    # one 4-warp epilogue group; two epilogue
+                                    # warp groups double SFU throughput while
+                                    # keeping a 5-stage AB ring (GB300 4096^3:
+                                    # 58.74 -> 46.95 us, 1.25x speedup).
+                                    wg2_stages = max_pipeline_ab_stages(
+                                        pipeline_facts,
+                                        bm=bm,
+                                        bn=bn,
+                                        bk=bk,
+                                        c_stages=c_stages,
+                                        acc_stages=acc_stages,
+                                        max_stages=paired_pipeline_max_ab_stages(
+                                            pipeline_facts
+                                        ),
+                                        aux_load_placement=placement,
+                                        aux_load_mode=aux_mode,
+                                        epi_warp_groups=2,
+                                    )
+                                    if wg2_stages > 0:
+                                        wg2_cand = {
+                                            **seed.config,
+                                            "tcgen05_ab_stages": wg2_stages,
+                                            "tcgen05_epi_warp_groups": 2,
+                                        }
+                                        if (
+                                            repair.epi_warp_groups_refusal(
+                                                state, wg2_cand
+                                            )
+                                            is None
+                                        ):
+                                            seeds.append(Config.from_dict(wg2_cand))
                                 split_c_stages = (
                                     repair.split_n_cluster_c_stages(state)
                                     if cluster_n == 2
@@ -2564,10 +2609,17 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         or batch * -(-m // bm) * -(-n // bn) * 2 < state.device_sm_count
     ):
         return []
-    ab_stages = 6
-    if not smem.ab_stages_three_fits(
-        state, bm=bm, bn=bn, bk=bk, cluster_m=2, ab_stages=ab_stages
-    ):
+    ab_stages = next(
+        (
+            depth
+            for depth in range(6, 2, -1)
+            if smem.ab_stages_three_fits(
+                state, bm=bm, bn=bn, bk=bk, cluster_m=2, ab_stages=depth
+            )
+        ),
+        None,
+    )
+    if ab_stages is None:
         return []
     block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
     assert block_sizes is not None
@@ -2598,6 +2650,40 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         launched = repair._standalone_clc_launched_clusters(state, batched_clc.config)
         if launched is None or launched <= TCGEN05_CLC_MAX_GRID_CLUSTERS:
             seeds.append(batched_clc)
+            # FP32-output batched GEMMs (e.g. attention score prepass) cannot
+            # fit four (128, 32) C stages beside six AB stages, so emit a
+            # narrow 16-column subtile (64B TMA box) 4-stage C ring twin with
+            # L2 swizzle matching the M-tile grid (capped at 16).
+            pf = state.pipeline_smem_facts
+            if (
+                pf is not None
+                and pf.output_dtype_bytes == 4
+                and batched_clc.config.get("tcgen05_c_stages") != 4
+                and not ragged
+                and m // bm >= 4
+            ):
+                sw = 1
+                while sw * 2 <= min(16, m // bm):
+                    sw *= 2
+                for acc_stages in (2, 1):
+                    narrow_clc = dict(batched_clc.config)
+                    narrow_clc.update(
+                        {
+                            "tcgen05_c_stages": 4,
+                            "tcgen05_acc_stages": acc_stages,
+                            TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: sw,
+                            TCGEN05_EPI_SUBTILE_N_CONFIG_KEY: 16,
+                            TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY: 1,
+                        }
+                    )
+                    if repair.epi_subtile_refusal(state, narrow_clc) is None:
+                        try:
+                            check = dict(narrow_clc)
+                            state.config_spec.normalize(check, _fix_invalid=False)
+                        except InvalidConfig:
+                            pass
+                        else:
+                            seeds.append(Config.from_dict(narrow_clc))
     return seeds
 
 
@@ -5750,12 +5836,13 @@ def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
 
 
 def _col_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
-    """Single-CTA 128-row deep-AB persistent seeds for column-reduction sinks.
+    """Deep-AB persistent tcgen05 seeds for kernels with column-reduction sinks.
 
-    Column-reduction sinks (``axis == 0``, e.g. ``headmergecs`` / ``col_stats``)
-    reduce 128 rows inside a single CTA, so ``cluster_m == 1, bm == 128`` is
-    required; pairing that with deep AB staging (``bk=64`` up to 8 stages and
-    ``bk=128`` up to 4 stages) keeps the narrow 1-CTA matmul pipe saturated.
+    Column-reduction sinks lower on 128-row-per-CTA tiles with ``cluster_n=1``:
+    ``cluster_m=1, bm=128`` or, for whole-pair full-tile shapes when two-CTA
+    search is allowed (no explicit PDL and ``cluster_m=2`` not excluded),
+    ``cluster_m=2, bm=256``. Large non-batched GEMMs prefer 2-CTA seeds first
+    followed by 1-CTA seeds; batched or smaller shapes prefer 1-CTA seeds first.
     """
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
@@ -5771,23 +5858,32 @@ def _col_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         or "persistent_interleaved" not in state.allowed_pid_types
     ):
         return []
-    _m, n, k = cast("tuple[int, int, int]", extents)
+    m, n, k = cast("tuple[int, int, int]", extents)
     bm_fragment, bn_fragment, bk_fragment = fragments
-    bm = TCGEN05_ONE_CTA_MAX_BLOCK_M
-    if not (bm_fragment.low <= bm <= bm_fragment.high):
-        return []
-    bn_candidates = [
-        w
-        for w in (128, 64)
-        if bn_fragment.low <= w <= bn_fragment.high and (n >= w or w == 64)
-    ]
-    if not bn_candidates:
-        return []
-    bn = next((w for w in bn_candidates if n % w == 0), bn_candidates[0])
     seeds: list[Config] = []
-    for bk, max_ab in ((64, 8), (128, 4)):
+
+    def _emit_col_seed(
+        *,
+        cluster_m: int,
+        bm: int,
+        bn: int,
+        bk: int,
+        max_ab: int,
+        cluster_n: int = 1,
+        clc: bool = False,
+        aux_mode: str = TCGEN05_AUX_LOAD_MODE_SIMT,
+        aux_placement: str | None = None,
+        c_stages: int = 2,
+        epi_subtile_n: int | None = None,
+        l2_group: int = 1,
+        l2_swizzle: int = 1,
+    ) -> None:
         if k < bk or k % bk or not (bk_fragment.low <= bk <= bk_fragment.high):
-            continue
+            return
+        if cluster_n == 2 and (
+            cluster_m != 2 or state.matmul_has_leading_passthrough or n % (2 * bn) != 0
+        ):
+            return
         ab_stages = next(
             (
                 depth
@@ -5797,38 +5893,390 @@ def _col_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     bm=bm,
                     bn=bn,
                     bk=bk,
-                    cluster_m=1,
+                    cluster_m=cluster_m,
                     ab_stages=depth,
-                    c_stages=2,
+                    c_stages=c_stages,
                     stage_rows=False,
+                    aux_load_mode=aux_mode,
+                    aux_stages=TCGEN05_AUX_STAGE_COUNT_DEFAULT,
+                    epi_subtile_n=epi_subtile_n,
                 )
             ),
             None,
         )
         if ab_stages is None:
-            continue
+            return
         block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
         if block_sizes is None:
-            continue
+            return
         cand: dict[str, object] = {
             "block_sizes": block_sizes,
             "pid_type": "persistent_interleaved",
             "tcgen05_cta_group": "auto",
-            "tcgen05_cluster_m": 1,
-            "tcgen05_cluster_n": 1,
+            "tcgen05_cluster_m": cluster_m,
+            "tcgen05_cluster_n": cluster_n,
             "tcgen05_ab_stages": ab_stages,
-            "tcgen05_c_stages": 2,
+            "tcgen05_c_stages": c_stages,
             "tcgen05_acc_stages": 2,
-            "l2_groupings": [1],
-            TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
-            "tcgen05_persistence_model": "static_persistent",
-            "tcgen05_strategy": "role_local_monolithic",
+            "l2_groupings": [1 if (clc or cluster_n == 2) else l2_group],
+            TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1 if cluster_n == 2 else l2_swizzle,
+            "tcgen05_persistence_model": (
+                "clc_persistent" if clc else "static_persistent"
+            ),
+            "tcgen05_strategy": (
+                "role_local_with_scheduler" if clc else "role_local_monolithic"
+            ),
             "tcgen05_layout_strategy": "default",
             **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
         }
+        if clc:
+            cand["tcgen05_warp_spec_scheduler_warps"] = 1
+            if state.config_spec.indexing.length > 0:
+                cand["indexing"] = [
+                    "tensor_descriptor"
+                ] * state.config_spec.indexing.length
+        if aux_mode != TCGEN05_AUX_LOAD_MODE_SIMT:
+            cand[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = aux_mode
+            if repair.epi_tma_refusal(state, cand) is not None:
+                return
+        if aux_placement is not None:
+            cand[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = aux_placement
+        if epi_subtile_n is not None:
+            cand["tcgen05_epi_subtile_n"] = epi_subtile_n
+            if repair.epi_subtile_refusal(state, cand) is not None:
+                return
         if state.matmul_has_leading_passthrough:
             cand[TCGEN05_BATCH_RASTER_CONFIG_KEY] = TCGEN05_BATCH_RASTER_SLOWEST
+        try:
+            check = dict(cand)
+            state.config_spec.normalize(check, _fix_invalid=False)
+        except InvalidConfig:
+            return
         seeds.append(Config.from_dict(cand))
+
+    has_epi_tma_aux = (
+        state.pipeline_smem_facts is not None
+        and bool(state.pipeline_smem_facts.ring_aux_itemsizes)
+        and surface.epi_tma_search_enabled(state)
+    )
+    has_l2_grouping = len(state.config_spec.l2_groupings) == 1
+    output_is_f32 = (
+        state.pipeline_smem_facts is not None
+        and state.pipeline_smem_facts.output_dtype_bytes == 4
+    )
+    has_transcendentals = (
+        state.pipeline_smem_facts is not None
+        and state.pipeline_smem_facts.epilogue_transcendental_ops > 0
+    )
+    can_clc = surface._plain_clc_persistence_search_enabled(state)
+
+    def _emit_family(cluster_m: int, bm: int, bn_order: tuple[int, ...]) -> None:
+        if not (bm_fragment.low <= bm <= bm_fragment.high):
+            return
+        if cluster_m == 2 and m % bm != 0:
+            return
+        bn_candidates = [
+            w
+            for w in bn_order
+            if bn_fragment.low <= w <= bn_fragment.high
+            and (n >= w or w == 64)
+            and (cluster_m == 1 or n % w == 0)
+        ]
+        if not bn_candidates:
+            return
+        if has_epi_tma_aux:
+            epi_bn_order = (128, 256) if cluster_m == 2 and n <= 1024 else bn_order
+            for bn in epi_bn_order:
+                if bn not in bn_candidates or n % bn != 0:
+                    continue
+                epi_max_ab = (
+                    6
+                    if (cluster_m == 2 and bn <= 128)
+                    else (5 if (cluster_m == 1 and bn == 128) else 8)
+                )
+                if has_transcendentals and cluster_m == 2 and bn == 128:
+                    # Overlap aux load + transcendental epilogue math (e.g.
+                    # gelu_bwd erf/exp) ahead of acc_pipeline.consumer_wait().
+                    _emit_col_seed(
+                        cluster_m=2,
+                        bm=bm,
+                        bn=128,
+                        bk=64,
+                        max_ab=5,
+                        c_stages=4,
+                        aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                        aux_placement=TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT,
+                        l2_group=8 if has_l2_grouping else 1,
+                    )
+                    _emit_col_seed(
+                        cluster_m=2,
+                        bm=bm,
+                        bn=128,
+                        bk=64,
+                        max_ab=7,
+                        c_stages=2,
+                        aux_mode=TCGEN05_AUX_LOAD_MODE_SIMT,
+                        aux_placement=TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT,
+                        l2_group=8 if has_l2_grouping else 1,
+                    )
+                if cluster_m == 2:
+                    _emit_col_seed(
+                        cluster_m=cluster_m,
+                        bm=bm,
+                        bn=bn,
+                        bk=64,
+                        max_ab=epi_max_ab,
+                        cluster_n=2,
+                        aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                    )
+                    if can_clc and bn == TCGEN05_TWO_CTA_BLOCK_N:
+                        _emit_col_seed(
+                            cluster_m=cluster_m,
+                            bm=bm,
+                            bn=bn,
+                            bk=64,
+                            max_ab=epi_max_ab,
+                            cluster_n=2,
+                            aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                            clc=True,
+                        )
+                        _emit_col_seed(
+                            cluster_m=cluster_m,
+                            bm=bm,
+                            bn=bn,
+                            bk=64,
+                            max_ab=epi_max_ab,
+                            cluster_n=1,
+                            aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                            clc=True,
+                            l2_swizzle=8,
+                        )
+                        # Narrow 32-column epilogue subtiles halve epilogue
+                        # register pressure and C+aux SMEM staging, unlocking
+                        # ab_stages=5 with epi_tma + CLC on heavy column-sink
+                        # epilogues (e.g. GELU backward).
+                        _emit_col_seed(
+                            cluster_m=cluster_m,
+                            bm=bm,
+                            bn=bn,
+                            bk=64,
+                            max_ab=epi_max_ab,
+                            cluster_n=1,
+                            aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                            clc=True,
+                            epi_subtile_n=32,
+                            l2_swizzle=8,
+                        )
+                    if output_is_f32 and bn >= 128:
+                        _emit_col_seed(
+                            cluster_m=cluster_m,
+                            bm=bm,
+                            bn=bn,
+                            bk=64,
+                            max_ab=epi_max_ab,
+                            cluster_n=2,
+                            aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                            epi_subtile_n=32,
+                        )
+                _emit_col_seed(
+                    cluster_m=cluster_m,
+                    bm=bm,
+                    bn=bn,
+                    bk=64,
+                    max_ab=epi_max_ab,
+                    aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                    l2_group=4 if has_l2_grouping and cluster_m == 2 else 1,
+                )
+                if output_is_f32 and bn >= 128:
+                    _emit_col_seed(
+                        cluster_m=cluster_m,
+                        bm=bm,
+                        bn=bn,
+                        bk=64,
+                        max_ab=epi_max_ab,
+                        aux_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                        epi_subtile_n=32,
+                    )
+        bn = next((w for w in bn_candidates if n % w == 0), bn_candidates[0])
+        if cluster_m == 2 and n % bn == 0:
+            if can_clc:
+                _emit_col_seed(
+                    cluster_m=2, bm=bm, bn=bn, bk=64, max_ab=8, cluster_n=2, clc=True
+                )
+                _emit_col_seed(
+                    cluster_m=2,
+                    bm=bm,
+                    bn=bn,
+                    bk=64,
+                    max_ab=8,
+                    cluster_n=1,
+                    clc=True,
+                    l2_swizzle=8,
+                )
+                if 128 in bn_candidates and bn != 128 and n % 128 == 0:
+                    _emit_col_seed(
+                        cluster_m=2,
+                        bm=bm,
+                        bn=128,
+                        bk=64,
+                        max_ab=8,
+                        cluster_n=1,
+                        clc=True,
+                        l2_swizzle=8,
+                    )
+            _emit_col_seed(cluster_m=2, bm=bm, bn=bn, bk=64, max_ab=8, cluster_n=2)
+            _emit_col_seed(
+                cluster_m=2,
+                bm=bm,
+                bn=bn,
+                bk=64,
+                max_ab=8,
+                l2_group=4 if has_l2_grouping else 1,
+            )
+        for bk, max_ab in ((64, 8), (128, 4)):
+            _emit_col_seed(cluster_m=cluster_m, bm=bm, bn=bn, bk=bk, max_ab=max_ab)
+
+    allow_two_cta = (
+        not state.config_spec.has_explicit_pdl
+        and (
+            state.cluster_m_search_choices is None
+            or 2 in state.cluster_m_search_choices
+        )
+        and m >= TCGEN05_TWO_CTA_BLOCK_M
+    )
+    prefer_two_cta = (
+        allow_two_cta and not state.matmul_has_leading_passthrough and n >= 256
+    )
+    if prefer_two_cta:
+        _emit_family(2, TCGEN05_TWO_CTA_BLOCK_M, (256, 128))
+        if state.dense_gemm_facts is not None:
+            for aligned_seed in dense_aligned_n_search_seed_configs(state):
+                try:
+                    state.config_spec.normalize(
+                        dict(aligned_seed.config), _fix_invalid=False
+                    )
+                except InvalidConfig:
+                    continue
+                if not any(s.config == aligned_seed.config for s in seeds):
+                    seeds.append(aligned_seed)
+        _emit_family(1, TCGEN05_ONE_CTA_MAX_BLOCK_M, (128, 64))
+    else:
+        _emit_family(1, TCGEN05_ONE_CTA_MAX_BLOCK_M, (128, 64))
+        if allow_two_cta and n >= 128:
+            _emit_family(2, TCGEN05_TWO_CTA_BLOCK_M, (256, 128))
+    return seeds
+
+
+def _batched_epi_tma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """``epi_tma`` persistent seeds for batched rank-3 exact-shape aux kernels
+    (including boolean masks staged as ``cutlass.Uint8`` and pinned-N kernels
+    such as ``bmm_softmax_bwd``)."""
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    dtype = state.matmul_input_dtype
+    pf = state.pipeline_smem_facts
+    if (
+        not state.search_enabled
+        or not state.matmul_has_leading_passthrough
+        or state.kernel_has_atomics
+        or pf is None
+        or not pf.ring_aux_itemsizes
+        or not surface.epi_tma_search_enabled(state)
+        or extents is None
+        or fragments is None
+        or dtype not in (torch.float16, torch.bfloat16)
+        or any(value is None or value <= 0 for value in extents)
+        or "persistent_interleaved" not in state.allowed_pid_types
+    ):
+        return []
+    m, n, k = cast("tuple[int, int, int]", extents)
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    seeds: list[Config] = []
+    allow_two_cta = (
+        not state.config_spec.has_explicit_pdl
+        and (
+            state.cluster_m_search_choices is None
+            or 2 in state.cluster_m_search_choices
+        )
+        and m >= TCGEN05_TWO_CTA_BLOCK_M
+        and m % TCGEN05_TWO_CTA_BLOCK_M == 0
+    )
+    families: list[tuple[int, int]] = []
+    if allow_two_cta:
+        families.append((2, TCGEN05_TWO_CTA_BLOCK_M))
+    if m % TCGEN05_ONE_CTA_MAX_BLOCK_M == 0:
+        families.append((1, TCGEN05_ONE_CTA_MAX_BLOCK_M))
+    subtile_choices: tuple[tuple[int | None, int], ...] = (
+        ((32, 4), (32, 2), (64, 2), (None, 2))
+        if pf.output_dtype_bytes == 4
+        else ((None, 2),)
+    )
+    for cluster_m, bm in families:
+        if not (bm_fragment.low <= bm <= bm_fragment.high):
+            continue
+        for bn in (256, 128):
+            if not (bn_fragment.low <= bn <= bn_fragment.high) or n % bn != 0:
+                continue
+            for bk in (64, 32):
+                if k < bk or k % bk or not (bk_fragment.low <= bk <= bk_fragment.high):
+                    continue
+                for epi_subtile_n, aux_stages in subtile_choices:
+                    if epi_subtile_n is not None and bn % epi_subtile_n != 0:
+                        continue
+                    ab_stages = next(
+                        (
+                            depth
+                            for depth in range(6, 1, -1)
+                            if smem.default_layout_smem_fits(
+                                state,
+                                bm=bm,
+                                bn=bn,
+                                bk=bk,
+                                cluster_m=cluster_m,
+                                ab_stages=depth,
+                                c_stages=2,
+                                stage_rows=False,
+                                aux_load_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                                aux_stages=aux_stages,
+                                epi_subtile_n=epi_subtile_n,
+                            )
+                        ),
+                        None,
+                    )
+                    if ab_stages is None:
+                        continue
+                    block_sizes = facts._matmul_seed_block_sizes(
+                        state, bm=bm, bn=bn, bk=bk
+                    )
+                    if block_sizes is None:
+                        continue
+                    cand: dict[str, object] = {
+                        "block_sizes": block_sizes,
+                        "pid_type": "persistent_interleaved",
+                        "tcgen05_cta_group": "auto",
+                        "tcgen05_cluster_m": cluster_m,
+                        "tcgen05_cluster_n": 1,
+                        "tcgen05_ab_stages": ab_stages,
+                        "tcgen05_c_stages": 2,
+                        "tcgen05_acc_stages": 2,
+                        TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+                        "tcgen05_aux_stages": aux_stages,
+                        TCGEN05_BATCH_RASTER_CONFIG_KEY: TCGEN05_BATCH_RASTER_SLOWEST,
+                        "l2_groupings": [1],
+                        TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
+                        "tcgen05_persistence_model": "static_persistent",
+                        "tcgen05_strategy": "role_local_monolithic",
+                        "tcgen05_layout_strategy": "default",
+                        **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+                    }
+                    if epi_subtile_n is not None:
+                        cand["tcgen05_epi_subtile_n"] = epi_subtile_n
+                        if repair.epi_subtile_refusal(state, cand) is not None:
+                            continue
+                    if repair.epi_tma_refusal(state, cand) is not None:
+                        continue
+                    seeds.append(Config.from_dict(cand))
+                break
     return seeds
 
 
@@ -6229,7 +6677,10 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 Config.from_dict({**seed.config, "cute_pdl": True}) for seed in seeds
             ]
         return seeds
-    seeds: list[Config] = _batched_aux_clc_seed_configs(state)
+    seeds: list[Config] = [
+        *_batched_aux_clc_seed_configs(state),
+        *_batched_epi_tma_seed_configs(state),
+    ]
     paired_pipeline_seeds = _paired_pipeline_seed_configs(state)
     deferred_seeds: list[Config] = []
     deferred_seeds.extend(_narrow_n_stream_pair128_seed_configs(state))
@@ -6504,12 +6955,19 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
     L2 warm-up runs 20.47 / 27.14 us vs cuBLASLt 20.51 / 27.16 us (GB300:
     19.60 / 22.52 vs cuBLASLt 19.74 / 21.98 us)."""
     block_m = facts._dense_aligned_n_block_m(state)
-    if block_m is None or not facts._dense_aligned_n_sixteen_bit(state):
-        return []
     dense = state.dense_gemm_facts
+    is_fp8_pair256 = facts._dense_aligned_n_fp8_general_pair256(state)
+    if block_m is None or (
+        not facts._dense_aligned_n_sixteen_bit(state) and not is_fp8_pair256
+    ):
+        return []
+    if is_fp8_pair256 and not facts._dense_aligned_n_sixteen_bit(state):
+        block_m = TCGEN05_TWO_CTA_BLOCK_M
     found: list[Config] = []
 
-    def _append_l2_twin(entry: dict[str, Any], *, width: int, tile_m: int) -> None:
+    def _append_l2_twin(
+        entry: dict[str, Any], *, width: int, tile_m: int, group: int = 4
+    ) -> None:
         if (
             dense is not None
             and dense.batch is None
@@ -6522,7 +6980,7 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
                     entry
                     | {
                         "pid_type": "persistent_interleaved",
-                        "l2_groupings": [4],
+                        "l2_groupings": [group],
                     }
                 )
             )
@@ -6604,14 +7062,15 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
         for _cost, width in ranking:
             if width in seeded:
                 break
-            plans = list(facts._dense_aligned_n_proved_plans(state, width))
+            plans = list(
+                facts._dense_aligned_n_proved_plans(state, width, block_m=block_m)
+            )
             if plans:
                 for values, plan in plans:
-                    found.append(
-                        Config.from_dict(
-                            values | {"tcgen05_ab_stages": plan.max_ab_stages}
-                        )
-                    )
+                    entry = values | {"tcgen05_ab_stages": plan.max_ab_stages}
+                    found.append(Config.from_dict(entry))
+                    if dense is not None and not dense.plain_epilogue:
+                        _append_l2_twin(entry, width=width, tile_m=block_m, group=8)
                     if plan.odd_width_max_ab_stages is not None:
                         odd_values = values | {
                             "tcgen05_ab_stages": plan.odd_width_max_ab_stages

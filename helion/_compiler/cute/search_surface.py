@@ -40,6 +40,8 @@ from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
 from .state import CuteSearchFacts
 from .state import cute_env_state
+from .tcgen05.row_reduction import sink_uses_col_exchange
+from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from .tcgen05_config import facts
 
 if TYPE_CHECKING:
@@ -1103,6 +1105,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             config_spec._cute_tcgen05_config.dual_b_allowed_stores = (
                 dual_b.all_stores if dual_b is not None else None
             )
+            config_spec._cute_tcgen05_config.staged_epilogue = (
+                candidate.staged_epilogue is not None
+            )
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1144,15 +1149,71 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 dual_b_has_preact=dual_b_has_preact,
                 dual_b_preact_dtype_bytes=dual_b_preact_dtype_bytes,
                 dual_b_interleaved_only=dual_b_interleaved_only,
+                has_col_reduction_sink=any(
+                    sink_uses_col_exchange(sink)
+                    for sink in tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+                ),
             )
             if config_spec.tcgen05.dense_swap_ab_eligible:
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name
+            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+            per_cta_col_red_block_ids: set[int] = set()
+            if candidate.staged_epilogue is not None or any(
+                sink.per_cta_128 or sink.per_strip_128 for sink in col_sinks_for_mma
+            ):
+                from ..device_ir import ReductionLoopGraphInfo
+                from ..inductor_lowering import ReductionLowering
+
+                per_cta_owned: set[torch.fx.Node] = set()
+                if candidate.staged_epilogue is not None:
+                    per_cta_owned.update(candidate.staged_epilogue.owned_nodes)
+                for sink in col_sinks_for_mma:
+                    if sink.per_cta_128 or sink.per_strip_128:
+                        per_cta_owned.update(sink.owned)
+                owned_col_red = {
+                    lw.block_index
+                    for n in per_cta_owned
+                    if isinstance((lw := n.meta.get("lowering")), ReductionLowering)
+                    and lw.block_index is not None
+                    and lw.block_index != candidate.operands.k_block_id
+                }
+                external_col_red = {
+                    lw.block_index
+                    for gi in device_ir.graphs
+                    if not isinstance(gi, ReductionLoopGraphInfo)
+                    for n in gi.graph.nodes
+                    if n not in per_cta_owned
+                    and isinstance((lw := n.meta.get("lowering")), ReductionLowering)
+                    and lw.block_index is not None
+                }
+                per_cta_col_red_block_ids = owned_col_red - external_col_red
+                config_spec.reduction_block_ids.difference_update(
+                    per_cta_col_red_block_ids
+                )
+                config_spec.cute_inactive_tile_block_ids.update(
+                    per_cta_col_red_block_ids
+                )
+                m_bid = candidate.operands.m_block_id
+                n_bid = candidate.operands.n_block_id
+                has_per_cta = any(sink.per_cta_128 for sink in col_sinks_for_mma)
+                has_per_strip = any(sink.per_strip_128 for sink in col_sinks_for_mma)
+                for frag in config_spec.block_sizes:
+                    if (
+                        has_per_cta and frag.block_id == m_bid and frag.max_size >= 128
+                    ) or (
+                        has_per_strip
+                        and frag.block_id == n_bid
+                        and frag.max_size >= 128
+                    ):
+                        frag.update_min(128)
             if (
                 # one GEMM, or the chains of one members loop
                 len(mma_candidates) == max(1, len(candidate.member_chains))
                 and not cast_candidates
                 and not (
-                    config_spec.reduction_block_ids - {candidate.operands.k_block_id}
+                    config_spec.reduction_block_ids
+                    - {candidate.operands.k_block_id}
+                    - per_cta_col_red_block_ids
                 )
             ):
                 from .pipeline_smem import analyze_pipeline_smem_facts
@@ -1715,7 +1776,7 @@ def record_tile_loop_facts(
     config_spec.cute_tile_symbolic_fixed_blocks = frozenset(
         block_id for block_id, value in fixed.items() if type(value) is not int
     )
-    config_spec.cute_inactive_tile_block_ids = boundary_only_grid_blocks(
+    config_spec.cute_inactive_tile_block_ids |= boundary_only_grid_blocks(
         env, device_ir, device_ir.graphs
     )
     config_spec.cute_nd_tile_loops = frozenset(

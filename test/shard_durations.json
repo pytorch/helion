@@ -453,6 +453,7 @@
  "test/test_cute_tcgen05_small_grid_n_edge.py": 15.0,
  "test/test_cute_tcgen05_split_k.py": 11.6,
  "test/test_cute_tcgen05_staged_bulk_store.py": 30.4,
+ "test/test_cute_tcgen05_staged_epilogue_gpu.py": 22.3,
  "test/test_cute_tcgen05_swap_ab_bias.py": 10.5,
  "test/test_cute_tcgen05_swap_ab_cuda.py": 34.3,
  "test/test_cute_tcgen05_tall_narrow_pair.py": 8.4,

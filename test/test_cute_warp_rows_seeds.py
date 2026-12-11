@@ -94,3 +94,30 @@ def test_long_rows_get_no_warp_rows_seed() -> None:
         softmax_rows, (torch.empty(64, 16384, dtype=torch.bfloat16),)
     )
     assert seeds == []
+
+
+def test_subwarp_short_rows_get_blocked_multi_row_seeds() -> None:
+    """Short static rows (e.g. 32 FP32 GEMM row partials) pack multiple rows
+    per CTA with contiguous blocked vector loads instead of strided loads."""
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="full")
+    def fold_partials(p: torch.Tensor) -> torch.Tensor:
+        batch, m, _ = p.size()
+        out = torch.empty([batch, m], dtype=torch.float32, device=p.device)
+        for tile_b, tile_m in hl.tile([batch, m], block_size=[1, None]):
+            out[tile_b.begin, tile_m] = torch.amax(p[tile_b.begin, tile_m, :], 1)
+        return out
+
+    bound = cpu_bind(fold_partials, (torch.empty(32, 4096, 32, dtype=torch.float32),))
+    spec = bound.config_spec
+    seeds = CuteReductionTileHeuristic.subwarp_rows_seed_configs(
+        bound.env, bound.host_function.device_ir
+    )
+    assert seeds
+    assert any(s.config["block_sizes"] == [64] for s in seeds)
+    for s in seeds:
+        assert (
+            spec.cute_lane_layouts.config_get(s.config["cute_lane_layouts"], 2)
+            == "blocked"
+        )
+        assert s in spec.compiler_seed_configs

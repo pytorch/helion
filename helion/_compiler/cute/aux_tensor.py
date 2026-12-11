@@ -29,6 +29,8 @@ import operator
 from typing import TYPE_CHECKING
 
 import torch
+from torch._dynamo.source import LocalSource
+from torch._subclasses.fake_tensor import FakeTensor
 
 from ...language import _tracing_ops
 from ...language import matmul_ops
@@ -49,17 +51,23 @@ from .cute_fx_walk import reach_matmul_anchors
 from .register_loads import has_opaque_inline_asm
 from .register_loads import host_load_is_readonly
 from .register_loads import host_storage_is_exclusive
+from .tcgen05.row_reduction import canonical_store_and_rider_aux_leaves
+from .tcgen05.row_reduction import sink_uses_col_exchange
+from .tcgen05.row_reduction import tcgen05_row_reduction_rides
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
 from .tcgen05_constants import Tcgen05RowvecAuxFacts
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Sequence
 
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
     from ..host_function import HostFunction
+    from .tcgen05.row_reduction import Tcgen05RowReductionRide
+    from .tcgen05.row_reduction import Tcgen05RowReductionSink
 
 
 # Include ``matmul_ops.dot`` because Helion's public ``hl.dot`` API lowers to
@@ -93,16 +101,126 @@ def stages_through_smem_ring(
     )
 
 
+def _rank2_bool_row_aligned(host_tensor: torch.Tensor) -> bool:
+    """Whether a rank-2 boolean mask has contiguous, 16-byte-aligned rows
+    (``stride(1) == 1``, ``shape[1] % 16 == 0``, ``stride(0) % 16 == 0``).
+    Base-address 16-byte alignment is checked at bind time by
+    ``host_function_exact_aux_tma_provable`` under the TMA proof scope."""
+    return (
+        host_tensor.ndim == 2
+        and host_tensor.dtype is torch.bool
+        and host_tensor.stride(1) == 1
+        and host_tensor.shape[1] % 16 == 0
+        and host_tensor.stride(0) % 16 == 0
+    )
+
+
+def _rank3_bool_row_aligned(host_tensor: torch.Tensor) -> bool:
+    """Whether a rank-3 boolean mask has contiguous, 16-byte-aligned rows,
+    batch slices, storage offset, and base address (``stride(2) == 1``,
+    ``shape[2] % 16 == 0``, ``stride(1) % 16 == 0``, ``stride(0) % 16 == 0``,
+    ``storage_offset() % 16 == 0``, and 16-byte-aligned base pointer when
+    known from the concrete tensor, active runtime argument, or bound
+    alignment signature)."""
+    offset = host_tensor.storage_offset()
+    if not (
+        host_tensor.ndim == 3
+        and host_tensor.dtype is torch.bool
+        and host_tensor.stride(2) == 1
+        and host_tensor.shape[2] % 16 == 0
+        and host_tensor.stride(1) % 16 == 0
+        and host_tensor.stride(0) % 16 == 0
+        and isinstance(offset, int)
+        and offset % 16 == 0
+    ):
+        return False
+    if not host_tensor.is_meta and not isinstance(host_tensor, FakeTensor):
+        return host_tensor.data_ptr() % 16 == 0
+    if CompileEnvironment.has_current():
+        env = CompileEnvironment.current()
+        source = env.tensor_input_source(host_tensor)
+        if source is not None:
+            from .memory_ops import _bound_vec_alignment_signature
+
+            sig = _bound_vec_alignment_signature(env, source)
+            if sig is not None:
+                return sig[0] % 16 == 0
+            if isinstance(source, LocalSource):
+                rt = env.runtime_arg_values_by_name.get(source.local_name)
+                if (
+                    isinstance(rt, torch.Tensor)
+                    and not rt.is_meta
+                    and not isinstance(rt, FakeTensor)
+                ):
+                    return rt.data_ptr() % 16 == 0
+    return True
+
+
+def allow_rank2_bool_epi_tma_for_operands(
+    operands: Iterable[tuple[int | None, torch.Tensor]],
+) -> bool:
+    """Whether a matmul's exact-shape auxiliary operands may stage a row-aligned
+    rank-2 boolean mask through the ``epi_tma`` ring: True iff every
+    exact-shape operand (rank 2 or rank 3) of that matmul is a rank-2 boolean
+    mask (so any rank-3 operand — boolean or non-boolean — or any rank-2
+    non-boolean operand keeps rank-2 masks on direct reads). Computed once per
+    matmul across all analyzed stores so codegen, allocation facts, rowvec
+    facts, and the bind-time TMA proof always agree."""
+    return not any(
+        broadcast_axis is None
+        and tensor.ndim in (2, 3)
+        and not (tensor.ndim == 2 and tensor.dtype is torch.bool)
+        for broadcast_axis, tensor in operands
+    )
+
+
+def _matmul_canonical_store_aux_leaves(
+    analyzed_stores: Sequence[tuple[torch.fx.Node, Tcgen05UnaryEpilogueChain]],
+    sinks: Sequence[Tcgen05RowReductionSink],
+    rides: dict[torch.fx.Node, Tcgen05RowReductionRide],
+) -> list[tuple[_AuxiliaryTensorLoadExpr, ...]]:
+    """Collect canonical store + rider auxiliary leaves once per store."""
+    out: list[tuple[_AuxiliaryTensorLoadExpr, ...]] = []
+    for store_node, chain in analyzed_stores:
+        rider_chains = tuple(
+            sink.chain
+            for sink in sinks
+            if (ride := rides.get(sink.store)) is not None
+            and ride.store is store_node
+            and not ride.from_stored
+        )
+        canonical_leaves, _ = canonical_store_and_rider_aux_leaves(chain, rider_chains)
+        out.append(canonical_leaves)
+    return out
+
+
 def stages_through_epi_tma_ring(
-    broadcast_axis: int | None, host_tensor: torch.Tensor
+    broadcast_axis: int | None,
+    host_tensor: torch.Tensor,
+    *,
+    allow_rank2_bool: bool = True,
 ) -> bool:
     """Whether the epilogue-issued ``epi_tma`` aux ring carries an operand:
-    an exact-shape rank-2 or rank-3 tensor (not a boolean mask)."""
-    return (
-        broadcast_axis is None
-        and host_tensor.ndim in (2, 3)
-        and host_tensor.dtype is not torch.bool
-    )
+    an exact-shape rank-2 or rank-3 non-boolean tensor, a row- and base-aligned
+    rank-3 boolean mask (staged as 1-byte ``cutlass.Uint8``), or a row-aligned
+    rank-2 boolean mask when ``allow_rank2_bool`` is True (i.e. every
+    exact-shape operand of that matmul is a rank-2 boolean mask). Unaligned
+    rank-3 boolean masks stay on direct reads so they never fail the bind-time
+    TMA proof for sibling non-boolean operands. A row-aligned rank-2 mask whose
+    base address is not 16-byte aligned still enters the ring facts and is
+    turned off for ``epi_tma`` by ``host_function_exact_aux_tma_provable``
+    while preserving ``fallback_cluster_search_enabled``."""
+    if broadcast_axis is not None:
+        return False
+    if host_tensor.ndim == 3:
+        return host_tensor.dtype is not torch.bool or _rank3_bool_row_aligned(
+            host_tensor
+        )
+    if host_tensor.ndim != 2:
+        return False
+    if host_tensor.dtype is not torch.bool:
+        return True
+    return allow_rank2_bool and _rank2_bool_row_aligned(host_tensor)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,6 +275,7 @@ class Tcgen05AuxTensorDescriptor:
     host_tensor_val: torch.Tensor
     broadcast_axis: int | None
     store_value_node: torch.fx.Node
+    allow_rank2_bool_epi_tma: bool = True
 
     @property
     def stages_through_smem_ring(self) -> bool:
@@ -166,7 +285,11 @@ class Tcgen05AuxTensorDescriptor:
     @property
     def stages_through_epi_tma_ring(self) -> bool:
         """``stages_through_epi_tma_ring`` of this operand."""
-        return stages_through_epi_tma_ring(self.broadcast_axis, self.host_tensor_val)
+        return stages_through_epi_tma_ring(
+            self.broadcast_axis,
+            self.host_tensor_val,
+            allow_rank2_bool=self.allow_rank2_bool_epi_tma,
+        )
 
 
 def _output_global_shape_from_store(
@@ -523,6 +646,15 @@ def discover_tcgen05_aux_tensor_descriptors(
     if analyzed_stores is None:
         return ()
 
+    sinks = tcgen05_row_reduction_sinks(cg.codegen_graphs, matmul_fx_node)
+    rides = tcgen05_row_reduction_rides(
+        sinks,
+        [
+            store_node
+            for store_node, chain in analyzed_stores
+            if chain.reads_accumulator
+        ],
+    )
     descriptors: list[Tcgen05AuxTensorDescriptor] = []
     seen_values: set[torch.fx.Node] = set()
     for store_node, chain in analyzed_stores:
@@ -535,8 +667,22 @@ def discover_tcgen05_aux_tensor_descriptors(
         if store_value in seen_values:
             continue
         seen_values.add(store_value)
-        for step in chain.auxiliary_tensor_loads:
+        rider_chains = tuple(
+            sink.chain
+            for sink in sinks
+            if (ride := rides.get(sink.store)) is not None
+            and ride.store is store_node
+            and not ride.from_stored
+        )
+        canonical_leaves, _ = canonical_store_and_rider_aux_leaves(chain, rider_chains)
+        for step in canonical_leaves:
             descriptors.append(_aux_descriptor_from_step(step, store_value))
+    if not allow_rank2_bool_epi_tma_for_operands(
+        (d.broadcast_axis, d.host_tensor_val) for d in descriptors
+    ):
+        descriptors = [
+            dataclasses.replace(d, allow_rank2_bool_epi_tma=False) for d in descriptors
+        ]
     return tuple(descriptors)
 
 
@@ -668,8 +814,9 @@ def host_function_tcgen05_exact_shape_aux_tensors(
     """The auxiliary host tensors the staged aux modes bulk-load.
 
     The operands ``stages_through_epi_tma_ring`` admits (a non-broadcast
-    rank-2 or rank-3 leaf of a tcgen05 store chain that is not a boolean
-    mask), each host tensor once; the bind-time aux TMA proof
+    rank-2 or rank-3 leaf of a tcgen05 store chain, plus a row-aligned rank-2
+    boolean mask when every exact-shape operand of that matmul is a rank-2 boolean mask), each host tensor once; the bind-time aux TMA
+    proof
     (``cute_mma.host_function_exact_aux_tma_provable``) runs over them.
     """
     graphs = host_function.device_ir.graphs
@@ -683,10 +830,31 @@ def host_function_tcgen05_exact_shape_aux_tensors(
         )
         if analyzed_stores is None:
             continue
-        for _store_node, chain in analyzed_stores:
-            for leaf in chain.auxiliary_tensor_loads:
+        sinks = tcgen05_row_reduction_sinks(graphs, mma_node)
+        rides = tcgen05_row_reduction_rides(
+            sinks,
+            [
+                store_node
+                for store_node, chain in analyzed_stores
+                if chain.reads_accumulator
+            ],
+        )
+        matmul_store_leaves = _matmul_canonical_store_aux_leaves(
+            analyzed_stores, sinks, rides
+        )
+        allow_r2_bool = allow_rank2_bool_epi_tma_for_operands(
+            (leaf.broadcast_axis, _step_host_tensor(leaf)[1])
+            for leaves in matmul_store_leaves
+            for leaf in leaves
+        )
+        for canonical_leaves in matmul_store_leaves:
+            for leaf in canonical_leaves:
                 host_tensor = _step_host_tensor(leaf)[1]
-                if stages_through_epi_tma_ring(leaf.broadcast_axis, host_tensor):
+                if stages_through_epi_tma_ring(
+                    leaf.broadcast_axis,
+                    host_tensor,
+                    allow_rank2_bool=allow_r2_bool,
+                ):
                     tensors.setdefault(id(host_tensor), host_tensor)
     return tuple(tensors.values())
 
@@ -694,13 +862,34 @@ def host_function_tcgen05_exact_shape_aux_tensors(
 def host_function_has_tcgen05_col_reduction_sink(
     host_function: HostFunction,
 ) -> bool:
-    """Whether any tcgen05 matmul in ``host_function`` carries a column-reduction
-    sink (``axis == 0``, e.g. ``torch.sum(y.to(torch.float32), 0)``)."""
+    """Whether any tcgen05 matmul in ``host_function`` carries a column- or
+    2-D tile-reduction sink (``axis in (0, 2)``) requiring the 128-row-per-CTA
+    column/tile exchange buffer."""
     graphs = host_function.device_ir.graphs
     return any(
-        sink.axis == 0
+        sink_uses_col_exchange(sink)
         for mma_node in _tcgen05_aux_detector_mma_nodes(graphs)
         for sink in tcgen05_row_reduction_sinks(graphs, mma_node)
+    )
+
+
+def host_function_tcgen05_col_reduction_sink_count(
+    host_function: HostFunction,
+) -> int:
+    """Maximum number of ``axis == 0`` column-reduction sinks on any tcgen05
+    matmul in ``host_function`` (used to size the per-tile batched exchange
+    buffer in SMEM)."""
+    graphs = host_function.device_ir.graphs
+    return max(
+        (
+            sum(
+                1
+                for sink in tcgen05_row_reduction_sinks(graphs, mma_node)
+                if sink.axis == 0
+            )
+            for mma_node in _tcgen05_aux_detector_mma_nodes(graphs)
+        ),
+        default=0,
     )
 
 
@@ -742,11 +931,30 @@ def host_function_tcgen05_rowvec_aux_facts(
         )
         if analyzed_stores is None:
             continue
+        sinks = tcgen05_row_reduction_sinks(graphs, mma_node)
+        rides = tcgen05_row_reduction_rides(
+            sinks,
+            [
+                store_node
+                for store_node, chain in analyzed_stores
+                if chain.reads_accumulator
+            ],
+        )
         output_count = max(output_count, len(analyzed_stores))
         matmul_itemsize = 0
         seen_store_values: set[torch.fx.Node] = set()
         matmul_aux_operand_count = 0
-        for store_node, chain in analyzed_stores:
+        matmul_store_leaves = _matmul_canonical_store_aux_leaves(
+            analyzed_stores, sinks, rides
+        )
+        allow_r2_bool = allow_rank2_bool_epi_tma_for_operands(
+            (leaf.broadcast_axis, _step_host_tensor(leaf)[1])
+            for leaves in matmul_store_leaves
+            for leaf in leaves
+        )
+        for (store_node, chain), store_aux_leaves in zip(
+            analyzed_stores, matmul_store_leaves, strict=True
+        ):
             store_value = store_node.args[2]
             if (
                 isinstance(store_value, torch.fx.Node)
@@ -758,9 +966,11 @@ def host_function_tcgen05_rowvec_aux_facts(
             if output is None:
                 return None
             matmul_itemsize = max(matmul_itemsize, output.dtype.itemsize)
+
+            store_chain_leaf_set = frozenset(chain.auxiliary_tensor_loads)
             store_itemsizes = tuple(
                 _step_host_tensor(leaf)[1].dtype.itemsize
-                for leaf in chain.auxiliary_tensor_loads
+                for leaf in store_aux_leaves
                 if leaf.broadcast_axis is None
                 and _step_host_tensor(leaf)[1].ndim in (2, 3)
             )
@@ -768,12 +978,24 @@ def host_function_tcgen05_rowvec_aux_facts(
                 exact_aux_itemsizes = store_itemsizes
             store_ring_itemsizes = tuple(
                 host.dtype.itemsize
-                for leaf in chain.auxiliary_tensor_loads
+                for leaf in store_aux_leaves
                 for host in (_step_host_tensor(leaf)[1],)
-                if stages_through_epi_tma_ring(leaf.broadcast_axis, host)
+                if stages_through_epi_tma_ring(
+                    leaf.broadcast_axis,
+                    host,
+                    allow_rank2_bool=allow_r2_bool,
+                )
             )
             if sum(store_ring_itemsizes) > sum(ring_aux_itemsizes):
                 ring_aux_itemsizes = store_ring_itemsizes
+            store_producer_ring_itemsizes = tuple(
+                host.dtype.itemsize
+                for leaf in store_aux_leaves
+                for host in (_step_host_tensor(leaf)[1],)
+                if stages_through_smem_ring(leaf.broadcast_axis, host)
+            )
+            if sum(store_producer_ring_itemsizes) > sum(producer_ring_aux_itemsizes):
+                producer_ring_aux_itemsizes = store_producer_ring_itemsizes
             output_is_col_major = (
                 output.ndim >= 2
                 and type(output.stride(-2)) is int
@@ -790,15 +1012,7 @@ def host_function_tcgen05_rowvec_aux_facts(
                 else frozenset()
             )
             hoisted_rowvec_expr_count += len(hoisted_exprs)
-            store_producer_ring_itemsizes = tuple(
-                host.dtype.itemsize
-                for leaf in chain.auxiliary_tensor_loads
-                for host in (_step_host_tensor(leaf)[1],)
-                if stages_through_smem_ring(leaf.broadcast_axis, host)
-            )
-            if sum(store_producer_ring_itemsizes) > sum(producer_ring_aux_itemsizes):
-                producer_ring_aux_itemsizes = store_producer_ring_itemsizes
-            for leaf in chain.auxiliary_tensor_loads:
+            for leaf in store_aux_leaves:
                 if leaf.broadcast_axis != 1:
                     continue
                 host_tensor = leaf.load_node.args[0]
@@ -806,7 +1020,13 @@ def host_function_tcgen05_rowvec_aux_facts(
                 host_val = host_tensor.meta.get("val")
                 if not isinstance(host_val, torch.Tensor):
                     return None
-                row = tcgen05_rowvec_aux_row(chain, leaf, host_val.dtype.itemsize)
+                row = (
+                    tcgen05_rowvec_aux_row(chain, leaf, host_val.dtype.itemsize)
+                    if leaf in store_chain_leaf_set
+                    else Tcgen05RowvecAuxRow(
+                        itemsize=host_val.dtype.itemsize, promoted=False
+                    )
+                )
                 if not batched_rowvec_stride_aligned(host_val):
                     row = Tcgen05RowvecAuxRow(
                         itemsize=row.itemsize, promoted=False, stageable=False
@@ -926,17 +1146,18 @@ def host_function_has_tcgen05_exact_shape_aux_kernel_pattern(
     if not mma_nodes:
         return False
 
-    store_outputs: list[tuple[torch.fx.Node, torch.Tensor]] = []
+    store_outputs: list[tuple[torch.fx.Node, torch.fx.Node, torch.Tensor]] = []
     for graph_info in graphs:
         for store_node, store_value in _store_value_pairs_from_graph(graph_info.graph):
             tensor_val = _output_tensor_from_store_node(store_node)
             if tensor_val is not None:
-                store_outputs.append((store_value, tensor_val))
+                store_outputs.append((store_node, store_value, tensor_val))
     if not store_outputs:
         return False
 
     return _has_tma_compatible_analyzed_aux_store(
         store_outputs,
+        graphs=graphs,
         inner_outputs_by_graph_id=build_inner_outputs_index_from_graphs(graphs),
         target_fx_nodes=mma_nodes,
     )
@@ -1052,28 +1273,72 @@ def _tma_compatible_exact_aux_shape(
 
 
 def _has_tma_compatible_analyzed_aux_store(
-    store_outputs: list[tuple[torch.fx.Node, torch.Tensor]],
+    store_outputs: list[tuple[torch.fx.Node, torch.fx.Node, torch.Tensor]],
     *,
+    graphs: Sequence[GraphInfo],
     inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]],
     target_fx_nodes: set[torch.fx.Node],
 ) -> bool:
     # Dedup by store value so repeated stores of the same computed chain are
     # treated as one aux-TMA candidate at detector time.
-    compatible_store_values: set[torch.fx.Node] = set()
-    for store_value, output in store_outputs:
+    sinks_by_mma = {
+        mma_node: tcgen05_row_reduction_sinks(graphs, mma_node)
+        for mma_node in target_fx_nodes
+    }
+    analyzed_by_store: list[
+        tuple[
+            torch.fx.Node,
+            torch.fx.Node,
+            torch.Tensor,
+            Tcgen05UnaryEpilogueChain,
+            torch.fx.Node,
+        ]
+    ] = []
+    for store_node, store_value, output in store_outputs:
+        raw_index = store_node.args[1] if len(store_node.args) >= 2 else None
+        store_index_nodes = (
+            tuple(x for x in raw_index if isinstance(x, torch.fx.Node))
+            if isinstance(raw_index, (list, tuple))
+            and all(isinstance(x, torch.fx.Node) for x in raw_index)
+            else None
+        )
         analyzed = analyze_tcgen05_unary_epilogue_chain(
             None,
             store_value,
             output_global_shape=tuple(output.shape),
             target_fx_nodes=target_fx_nodes,
             inner_outputs_by_graph_id=inner_outputs_by_graph_id,
+            store_index_nodes=store_index_nodes,
         )
         if analyzed is None:
             continue
-        chain, _anchor = analyzed
-        exact_steps = [
-            step for step in chain.auxiliary_tensor_loads if step.broadcast_axis is None
-        ]
+        chain, anchor = analyzed
+        analyzed_by_store.append((store_node, store_value, output, chain, anchor))
+    rides_by_mma = {
+        mma_node: tcgen05_row_reduction_rides(
+            sinks,
+            [
+                store_node
+                for store_node, _sv, _out, chain, anchor in analyzed_by_store
+                if anchor is mma_node and chain.reads_accumulator
+            ],
+        )
+        for mma_node, sinks in sinks_by_mma.items()
+        if sinks
+    }
+    compatible_store_values: set[torch.fx.Node] = set()
+    for store_node, store_value, output, chain, anchor in analyzed_by_store:
+        sinks = sinks_by_mma.get(anchor, ())
+        rides = rides_by_mma.get(anchor, {})
+        rider_chains = tuple(
+            sink.chain
+            for sink in sinks
+            if (ride := rides.get(sink.store)) is not None
+            and ride.store is store_node
+            and not ride.from_stored
+        )
+        all_leaves, _ = canonical_store_and_rider_aux_leaves(chain, rider_chains)
+        exact_steps = [step for step in all_leaves if step.broadcast_axis is None]
         if not exact_steps:
             continue
         for step in exact_steps:

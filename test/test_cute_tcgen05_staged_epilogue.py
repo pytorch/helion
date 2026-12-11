@@ -1,0 +1,948 @@
+"""CPU-only codegen & analysis tests for the unified tcgen05 staged epilogue
+spine (``epilogue_dag.py`` + ``staged_epilogue.py`` + ``pointwise_epilogue.py``).
+
+Covers all multi-stage and sub-group regimes lowered through one shared
+``PointwiseLowering`` FX DAG without parallel mini-ASTs or source rewriters:
+- Online single-pass LSE + tail-N + target-logit gather (``lse_ce``)
+- Sub-group block quantization ``G=32`` (``mxfp8`` 1-CTA & 2-CTA ``bm=256``)
+- Sub-group ``G=16`` + 4-bit nibble-packed ``uint8`` TMA store + 0-D scalar (``nvfp4``)
+- Two-pass full-row normalization with runtime float scalar & col aux (``rmsnorm``)
+- Two-pass with 2-D row-col auxiliary tensor (``qk_norm_rc``)
+- Online softmax + register top-k ``k <= 8`` + renorm (``router_topk``)
+- Clean ``lanes`` ownership refusal on 1-CTA ``bm=64``
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import helion
+from helion import exc
+from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_dense_tcgen05 import gb300_target
+import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _lse_ce_kernel(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    tgt: torch.Tensor,
+    pmax: torch.Tensor,
+    psum: torch.Tensor,
+    ptgt: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    logits = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v = acc.to(x.dtype)
+        logits[tile_m, tile_n] = v
+        vf = v.to(torch.float32)
+        mx = torch.amax(vf, 1)
+        pmax[tile_m, tile_n.id] = mx
+        psum[tile_m, tile_n.id] = torch.sum(torch.exp(vf - mx[:, None]), 1)
+        hit = tile_n.index[None, :] == tgt[tile_m][:, None]
+        ptgt[tile_m, tile_n.id] = torch.sum(torch.where(hit, vf, 0.0), 1)
+    return logits, pmax, psum, ptgt
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mxfp8_wide_kernel(
+    x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    q = torch.empty([m, n], dtype=torch.float8_e4m3fn, device=x.device)
+    sf = torch.empty([m, n // 32], dtype=torch.uint8, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc.to(torch.bfloat16).to(torch.float32) + b[tile_n].to(torch.float32)
+        nb = tile_n.block_size // 32
+        yb = y.reshape(tile_m, nb, 32)
+        s = torch.amax(torch.abs(yb), -1) / 448.0
+        e = torch.clamp(torch.ceil(torch.log2(s)), -127.0, 127.0)
+        e = torch.where(s == 0.0, torch.full_like(e, -127.0), e)
+        q[tile_m, tile_n] = (
+            (yb / torch.exp2(e)[:, :, None])
+            .reshape(tile_m, tile_n)
+            .to(torch.float8_e4m3fn)
+        )
+        sf[tile_m, tile_n.begin // 32 + hl.arange(0, nb)] = (e + 127.0).to(torch.uint8)
+    return q, sf
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _nvfp4_wide_kernel(
+    x: torch.Tensor, wt: torch.Tensor, norm: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    q = torch.empty([m, n // 2], dtype=torch.uint8, device=x.device)
+    sf = torch.empty([m, n // 16], dtype=torch.float8_e4m3fn, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc.to(torch.bfloat16).to(torch.float32)
+        nb = tile_n.block_size // 16
+        yb = y.reshape(tile_m, nb, 16)
+        s = torch.clamp(torch.amax(torch.abs(yb), -1) / (6.0 * norm[0]), max=448.0).to(
+            torch.float8_e4m3fn
+        )
+        sfd = s.to(torch.float32) * norm[0]
+        r = torch.where(sfd > 0.0, 1.0 / sfd, 0.0)
+        z = yb * r[:, :, None]
+        az = torch.abs(z)
+        code = torch.where(
+            az >= 5.0,
+            7,
+            torch.where(
+                az >= 3.5,
+                6,
+                torch.where(
+                    az >= 2.5,
+                    5,
+                    torch.where(
+                        az >= 1.75,
+                        4,
+                        torch.where(
+                            az >= 1.25,
+                            3,
+                            torch.where(az >= 0.75, 2, torch.where(az >= 0.25, 1, 0)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        code = torch.where(z < 0.0, code + 8, code)
+        packed = torch.sum(
+            code.reshape(tile_m, tile_n.block_size // 2, 2) << (hl.arange(0, 2) * 4),
+            -1,
+        ).to(torch.uint8)
+        q[tile_m, tile_n.begin // 2 + hl.arange(0, tile_n.block_size // 2)] = packed
+        sf[tile_m, tile_n.begin // 16 + hl.arange(0, nb)] = s
+    return q, sf
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rmsnorm_2pass_kernel(
+    x: torch.Tensor, wt: torch.Tensor, nw: torch.Tensor, eps: float
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        t = acc.to(x.dtype).to(torch.float32)
+        rstd = torch.rsqrt(torch.mean(t * t, -1, keepdim=True) + eps)
+        out[tile_m, tile_n] = (t * rstd * nw[None, tile_n].to(torch.float32)).to(
+            x.dtype
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _qknorm_rc_kernel(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    nw: torch.Tensor,
+    cos: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        t = acc.to(x.dtype).to(torch.float32)
+        rstd = torch.rsqrt(torch.mean(t * t, -1, keepdim=True) + eps)
+        out[tile_m, tile_n] = (
+            t
+            * rstd
+            * nw[None, tile_n].to(torch.float32)
+            * cos[tile_m, tile_n].to(torch.float32)
+        ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _router_topk_kernel(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(0)
+    out_w = torch.empty([m, 4], dtype=torch.float32, device=x.device)
+    out_i = torch.empty([m, 4], dtype=torch.int32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[:, tile_k].T)
+        p = torch.softmax(acc, -1)
+        v, i = torch.topk(p, 4, -1)
+        v = v / torch.sum(v, -1, keepdim=True)
+        out_w[tile_m, :] = v
+        out_i[tile_m, :] = i.to(torch.int32)
+    return out_w, out_i
+
+
+def _staged_plan(bk: object) -> object:
+    with bk.env, bk.host_function:  # type: ignore[attr-defined]
+        graphs = bk.host_function.device_ir.graphs  # type: ignore[attr-defined]
+        mma = next(
+            fx_node
+            for g in graphs
+            for fx_node in g.graph.nodes
+            if fx_node.target is torch.ops.aten.addmm.default
+        )
+        return analyze_tcgen05_staged_epilogue(graphs, mma)
+
+
+def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 504), dtype=torch.bfloat16)
+        tgt = torch.empty((512,), dtype=torch.int32)
+        p = torch.empty((512, 4), dtype=torch.float32)
+        bk = _lse_ce_kernel._bind_isolated((x, wt, tgt, p, p, p))
+        plan = _staged_plan(bk)
+        assert plan is not None
+        assert not plan.needs_second_tmem_pass
+        assert len(plan.online_lse_pairs) == 1
+        cfg = helion.Config(
+            block_sizes=[128, 128, 64],
+            pid_type="flat",
+            tcgen05_persistence_model="non_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        code = bk.to_code(cfg)
+        assert "tcgen05_st_lse_nm" in code
+        assert "cute.where(" in code
+        assert "if tcgen05_warp_idx == cutlass.Int32(0):" in code
+        assert "for _st_s2 in" not in code
+        assert "unroll_full=True" not in code
+
+
+def test_mxfp8_subgroup_1cta_and_2cta_codegen() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 512), dtype=torch.bfloat16)
+        b = torch.empty((512,), dtype=torch.bfloat16)
+        bk = _mxfp8_wide_kernel._bind_isolated((x, wt, b))
+        plan = _staged_plan(bk)
+        assert plan is not None
+        assert plan.subgroup_width == 32
+        assert not plan.needs_second_tmem_pass
+        assert len(plan.stage2_dag.steps) <= 3
+        cfg_2cta = helion.Config(
+            block_sizes=[256, 128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_cta_group="two",
+            tcgen05_cluster_m=2,
+            tcgen05_c_stages=2,
+        )
+        code = bk.to_code(cfg_2cta)
+        assert "cutlass.Float8E4M3FN" in code
+        assert "tcgen05_st_gred" in code
+        assert "(128, 64)" in code
+        assert "tcgen05_st_sf_ptr" in code
+        assert "tcgen05_st_s1b_v" in code
+        assert "tcgen05_st_qtmp" not in code
+        assert "if tcgen05_warp_idx == cutlass.Int32(0):" in code
+        assert "tcgen05_st_s2" in code
+        assert "block_idx()[0] & cutlass.Int32(1)" in code
+
+        # Tail N (N=480 with BN=128, G=32, epi_tile_n=64): col_guard_needed is
+        # True, so coalesced Uint32 sf stores are declined cleanly and scalar
+        # guarded sf stores are emitted instead.
+        wt_tail = torch.empty((256, 480), dtype=torch.bfloat16)
+        b_tail = torch.empty((480,), dtype=torch.bfloat16)
+        bk_tail = _mxfp8_wide_kernel._bind_isolated((x, wt_tail, b_tail))
+        code_tail = bk_tail.to_code(
+            helion.Config(
+                block_sizes=[128, 128, 64],
+                pid_type="persistent_blocked",
+                tcgen05_persistence_model="static_persistent",
+                tcgen05_strategy="role_local_monolithic",
+                tcgen05_layout_strategy="default",
+                tcgen05_c_stages=2,
+            )
+        )
+        assert "tcgen05_st_sf_ptr" not in code_tail
+        assert "cutlass.Int32(15)" in code_tail
+
+
+def test_nvfp4_subgroup_nibble_pack_codegen() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 512), dtype=torch.bfloat16)
+        norm = torch.empty((1,), dtype=torch.float32)
+        bk = _nvfp4_wide_kernel._bind_isolated((x, wt, norm))
+        plan = _staged_plan(bk)
+        assert plan is not None
+        assert plan.subgroup_width == 16
+        assert any(s.kind == "tile_tma_nibble_pack" for s in plan.stores)
+        cfg = helion.Config(
+            block_sizes=[128, 128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        code = bk.to_code(cfg)
+        assert "_np_lo + _np_hi" in code
+        assert "tcgen05_st_s0" in code
+
+
+def test_rmsnorm_qknorm_2pass_and_lanes_refusal_codegen() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 128), dtype=torch.bfloat16)
+        nw = torch.empty((128,), dtype=torch.bfloat16)
+        cos = torch.empty((512, 128), dtype=torch.bfloat16)
+        bk_rms = _rmsnorm_2pass_kernel._bind_isolated((x, wt, nw, 1e-6))
+        plan_rms = _staged_plan(bk_rms)
+        assert plan_rms is not None
+        assert plan_rms.needs_second_tmem_pass
+        cfg = helion.Config(
+            block_sizes=[128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        code_rms = bk_rms.to_code(cfg)
+        assert "for _st_s1 in" in code_rms
+        assert "for _st_s2 in" in code_rms
+        # nw is only used in Pass 2 — never loaded redundantly in Pass 1.
+        s1_idx = code_rms.index("for _st_s1 in")
+        s2_idx = code_rms.index("for _st_s2 in")
+        assert "tcgen05_st_caux_r" not in code_rms[s1_idx:s2_idx]
+        assert "tcgen05_st_caux_r" in code_rms[s2_idx:]
+
+        # 1-CTA bm=64 uses 2-row ``lanes`` ownership and must refuse cleanly.
+        cfg_lanes = helion.Config(
+            block_sizes=[64, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        with pytest.raises((exc.BackendUnsupported, exc.InductorLoweringError)):
+            bk_rms.to_code(cfg_lanes)
+
+        bk_rc = _qknorm_rc_kernel._bind_isolated((x, wt, nw, cos, 1e-6))
+        code_rc = bk_rc.to_code(cfg)
+        assert "tcgen05_st_rcaux_r" in code_rc
+
+
+def test_router_topk_softmax_analysis() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        w = torch.empty((64, 256), dtype=torch.bfloat16)
+        bk = _router_topk_kernel._bind_isolated((x, w))
+        plan = _staged_plan(bk)
+        assert plan is not None
+        assert not plan.needs_second_tmem_pass
+        assert len(plan.online_lse_pairs) == 1
+        assert any(
+            r.op == "topk" and r.k_top == 4 and r.softmax_fused for r in plan.reductions
+        )
+        assert any(s.kind == "topk_values" and s.topk_renormalize for s in plan.stores)
+        assert not plan.has_tile_store
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiled_softmax_topk_codegen_kernel(
+    x: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    out_w = torch.empty([m, 4], dtype=torch.float32, device=x.device)
+    out_i = torch.empty([m, 4], dtype=torch.int32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        p = torch.softmax(acc, -1)
+        v, i = torch.topk(p, 4, -1)
+        v = v / torch.sum(v, -1, keepdim=True)
+        out_w[tile_m, :] = v
+        out_i[tile_m, :] = i.to(torch.int32)
+    return out_w, out_i
+
+
+def test_tiled_softmax_topk_codegen_and_all_neg_inf_lse_nan() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 128), dtype=torch.bfloat16)
+        bk = _tiled_softmax_topk_codegen_kernel._bind_isolated((x, wt))
+        cfg = helion.Config(
+            block_sizes=[128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+        )
+        code = bk.to_code(cfg)
+        assert "tcgen05_st_tkv_" in code
+        assert "tcgen05_st_lse_nm" in code
+        assert "tcgen05_st_tk_rsum" in code
+        assert "float('nan')" in code
+
+        # Masked load of tile_n.index in an online-LSE epilogue: accepted
+        # without extra_mask, declined with extra_mask (never drop extra_mask).
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def _unmasked_lse_tile_index_kernel(
+            x_in: torch.Tensor, w_in: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            m_d, k_d = x_in.size()
+            _, n_d = w_in.size()
+            pm = torch.empty([m_d, 1], dtype=torch.float32, device=x_in.device)
+            ps = torch.empty([m_d, 1], dtype=torch.float32, device=x_in.device)
+            pt = torch.empty([m_d, 1], dtype=torch.float32, device=x_in.device)
+            for tm, tn in hl.tile([m_d, n_d], block_size=[None, 128]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k_d):
+                    acc = torch.addmm(acc, x_in[tm, tk], w_in[tk, tn])
+                mx = torch.amax(acc, 1)
+                se = torch.sum(torch.exp(acc - mx[:, None]), 1)
+                cols = tn.index
+                pt[tm, tn.id] = torch.sum(torch.where(cols[None, :] == 0, acc, 0.0), 1)
+                pm[tm, tn.id] = mx
+                ps[tm, tn.id] = se
+            return pm, ps, pt
+
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def _masked_lse_tile_index_kernel(
+            x_in: torch.Tensor, w_in: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            m_d, k_d = x_in.size()
+            _, n_d = w_in.size()
+            pm = torch.empty([m_d, 1], dtype=torch.float32, device=x_in.device)
+            ps = torch.empty([m_d, 1], dtype=torch.float32, device=x_in.device)
+            pt = torch.empty([m_d, 1], dtype=torch.float32, device=x_in.device)
+            for tm, tn in hl.tile([m_d, n_d], block_size=[None, 128]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k_d):
+                    acc = torch.addmm(acc, x_in[tm, tk], w_in[tk, tn])
+                mx = torch.amax(acc, 1)
+                se = torch.sum(torch.exp(acc - mx[:, None]), 1)
+                cols = hl.load(tn.index, [slice(None)], extra_mask=tn.index >= 16)
+                pt[tm, tn.id] = torch.sum(torch.where(cols[None, :] == 0, acc, 0.0), 1)
+                pm[tm, tn.id] = mx
+                ps[tm, tn.id] = se
+            return pm, ps, pt
+
+        bk_unmasked = _unmasked_lse_tile_index_kernel._bind_isolated((x, wt))
+        assert bk_unmasked.config_spec.tcgen05.staged_epilogue
+        bk_masked = _masked_lse_tile_index_kernel._bind_isolated((x, wt))
+        assert not bk_masked.config_spec.tcgen05.staged_epilogue
+
+        # Stage-2 nibble-pack int64 proof: bounded OR+add chain is accepted,
+        # while the OR+add chain whose bound exceeds 32767 is declined.
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def _bounded_or_nibble_stage2_kernel(
+            x_in: torch.Tensor, w_in: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m_d, k_d = x_in.size()
+            _, n_d = w_in.size()
+            q = torch.empty([m_d, n_d // 2], dtype=torch.uint8, device=x_in.device)
+            sf = torch.empty([m_d, n_d // 16], dtype=torch.float32, device=x_in.device)
+            for tm, tn in hl.tile([m_d, n_d], block_size=[None, 128]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k_d):
+                    acc = torch.addmm(acc, x_in[tm, tk], w_in[tk, tn])
+                nb = tn.block_size // 16
+                s = torch.amax(acc.abs().reshape(tm, nb, 16), 2)
+                scaled = (acc.reshape(tm, nb, 16) / (s[:, :, None] + 1e-6)).reshape(
+                    tm, tn
+                )
+                c = scaled > 0.0
+                a_i = torch.where(c, 1, 2)
+                b_i = torch.where(c, 2, 1)
+                t_i = (a_i | b_i) + 4
+                code = torch.where(c, t_i, 1)
+                packed = torch.sum(
+                    code.reshape(tm, tn.block_size // 2, 2)
+                    << (hl.arange(0, 2) * 4)[None, None, :],
+                    2,
+                ).to(torch.uint8)
+                q[tm, tn.begin // 2 + hl.arange(0, tn.block_size // 2)] = packed
+                sf[tm, tn.begin // 16 + hl.arange(0, nb)] = s
+            return q, sf
+
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def _overflow_or_nibble_stage2_kernel(
+            x_in: torch.Tensor, w_in: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m_d, k_d = x_in.size()
+            _, n_d = w_in.size()
+            q = torch.empty([m_d, n_d // 2], dtype=torch.uint8, device=x_in.device)
+            sf = torch.empty([m_d, n_d // 16], dtype=torch.float32, device=x_in.device)
+            for tm, tn in hl.tile([m_d, n_d], block_size=[None, 128]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k_d):
+                    acc = torch.addmm(acc, x_in[tm, tk], w_in[tk, tn])
+                nb = tn.block_size // 16
+                s = torch.amax(acc.abs().reshape(tm, nb, 16), 2)
+                scaled = (acc.reshape(tm, nb, 16) / (s[:, :, None] + 1e-6)).reshape(
+                    tm, tn
+                )
+                c = scaled > 0.0
+                a_i = torch.where(c, 1, 2)
+                b_i = torch.where(c, 2, 1)
+                c32767 = torch.where(c, 32767, 32767)
+                code = ((a_i | b_i) + 32765) | c32767
+                packed = torch.sum(
+                    code.reshape(tm, tn.block_size // 2, 2)
+                    << (hl.arange(0, 2) * 4)[None, None, :],
+                    2,
+                ).to(torch.uint8)
+                q[tm, tn.begin // 2 + hl.arange(0, tn.block_size // 2)] = packed
+                sf[tm, tn.begin // 16 + hl.arange(0, nb)] = s
+            return q, sf
+
+        bk_ok_or = _bounded_or_nibble_stage2_kernel._bind_isolated((x, wt))
+        assert bk_ok_or.config_spec.tcgen05.staged_epilogue
+        bk_ovf = _overflow_or_nibble_stage2_kernel._bind_isolated((x, wt))
+        assert not bk_ovf.config_spec.tcgen05.staged_epilogue
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _amin_and_mean_2pass_kernel(
+    x: torch.Tensor, wt: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        mn = torch.amin(acc, 1, keepdim=True)
+        mu = torch.mean(acc, 1, keepdim=True)
+        out[tile_m, tile_n] = ((acc - mn - mu) * scale[1]).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _lse_ce_int64_target_kernel(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    target: torch.Tensor,
+    pmax: torch.Tensor,
+    psum: torch.Tensor,
+    ptl: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        vf = acc.to(x.dtype).to(torch.float32)
+        mx = torch.amax(vf, 1)
+        pmax[tile_m, tile_n.id] = mx
+        psum[tile_m, tile_n.id] = torch.sum(torch.exp(vf - mx[:, None]), 1)
+        hit = tile_n.index[None, :] == target[tile_m][:, None]
+        ptl[tile_m, tile_n.id] = torch.sum(torch.where(hit, vf, 0.0), 1)
+    return pmax, psum, ptl
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bad_multi_tile_store_kernel(
+    x: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    a_out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    b_out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        mx = torch.amax(acc, 1, keepdim=True)
+        a_out[tile_m, tile_n] = acc.to(x.dtype)
+        b_out[tile_m, tile_n] = (acc - mx).to(x.dtype)
+    return a_out, b_out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bad_dependent_var_kernel(x: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        mu = torch.mean(acc, 1, keepdim=True)
+        var = torch.mean((acc - mu) * (acc - mu), 1, keepdim=True)
+        out[tile_m, tile_n] = ((acc - mu) * torch.rsqrt(var + 1e-6)).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bad_topk_smallest_kernel(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(0)
+    out_w = torch.empty([m, 4], dtype=torch.float32, device=x.device)
+    out_i = torch.empty([m, 4], dtype=torch.int32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[:, tile_k].T)
+        v, i = torch.topk(acc, 4, -1, largest=False)
+        out_w[tile_m, :] = v
+        out_i[tile_m, :] = i.to(torch.int32)
+    return out_w, out_i
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bad_row_index_mask_kernel(
+    x: torch.Tensor, wt: torch.Tensor, pmax: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        masked = torch.where(
+            tile_m.index[:, None] >= tile_n.index[None, :], acc, float("-inf")
+        )
+        mx = torch.amax(masked, 1)
+        pmax[tile_m, tile_n.id] = mx
+    return pmax
+
+
+def test_staged_epilogue_guards_amin_mean_int64_target_and_ewg_refusal() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 512), dtype=torch.bfloat16)
+        scale = torch.empty((2,), dtype=torch.float32)
+        bk_am = _amin_and_mean_2pass_kernel._bind_isolated((x, wt, scale))
+        cfg = helion.Config(
+            block_sizes=[128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        code_am = bk_am.to_code(cfg)
+        assert "cute.arch.fmin(" in code_am
+        assert "scale[1]" in code_am
+        # Tiled mean divides by active tile width 128 (1/128 = 0.0078125), NOT global N=512.
+        assert "0.0078125" in code_am
+
+        # tcgen05_epi_warp_groups=2 is cleanly refused during normalization.
+        cfg_ewg2 = helion.Config(
+            block_sizes=[128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_epi_warp_groups=2,
+            tcgen05_c_stages=2,
+        )
+        with pytest.raises(exc.InvalidConfig):
+            bk_am.to_code(cfg_ewg2)
+
+        # int64 target row gather lowers with safe [0, n_size) Int32 clamping & -inf LSE guard.
+        target = torch.empty((512,), dtype=torch.int64)
+        pmax = torch.empty((512, 4), dtype=torch.float32)
+        psum = torch.empty((512, 4), dtype=torch.float32)
+        ptl = torch.empty((512, 4), dtype=torch.float32)
+        bk_ce = _lse_ce_int64_target_kernel._bind_isolated(
+            (x, wt, target, pmax, psum, ptl)
+        )
+        plan_ce = _staged_plan(bk_ce)
+        assert plan_ce is not None
+        code_ce = bk_ce.to_code(cfg)
+        assert "cutlass.Int64(" in code_ce
+        assert "tcgen05_st_lse_msub" in code_ce
+
+        # Negative admission guards: multi tile store, non-LSE dependent reduction,
+        # topk(largest=False), and tile_m.index must all be declined.
+        assert (
+            _staged_plan(_bad_multi_tile_store_kernel._bind_isolated((x, wt))) is None
+        )
+        assert _staged_plan(_bad_dependent_var_kernel._bind_isolated((x, wt))) is None
+        w64 = torch.empty((64, 256), dtype=torch.bfloat16)
+        assert _staged_plan(_bad_topk_smallest_kernel._bind_isolated((x, w64))) is None
+        assert (
+            _staged_plan(_bad_row_index_mask_kernel._bind_isolated((x, wt, pmax)))
+            is None
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gelu_bf16_new_var_lshift_slot_aux_kernel(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    b2: torch.Tensor,
+    tanh_approx: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=torch.uint8, device=x.device)
+    pmax = torch.empty([m, n // 128], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc
+        y = y + b2[tile_n, 1].to(torch.float32)
+        y16 = y.to(torch.bfloat16)
+        if tanh_approx:
+            g = F.gelu(y16, approximate="tanh").to(torch.float32)
+        else:
+            g = F.gelu(y16).to(torch.float32)
+        mx = torch.amax(torch.abs(g), 1)
+        pmax[tile_m, tile_n.id] = mx
+        code = ((g > mx[:, None] * 0.5).to(torch.int32) << 3) | (g > 0.0).to(
+            torch.int32
+        )
+        out[tile_m, tile_n] = code.to(torch.uint8)
+    return out, pmax
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, fast_math=True, autotune_effort="none"
+)
+def _lse_fastmath_overalloc_partials_kernel(
+    x: torch.Tensor, wt: torch.Tensor, pmax: torch.Tensor, psum: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    logits = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        logits[tile_m, tile_n] = acc.to(x.dtype)
+        mx = torch.amax(acc, 1)
+        pmax[tile_m, tile_n.id] = mx
+        psum[tile_m, tile_n.id] = torch.sum(torch.exp(acc - mx[:, None]), 1)
+    return logits, pmax, psum
+
+
+def test_gelu_bf16_rounding_new_var_lshift_slot_aux_and_fastmath_lse_codegen() -> None:
+    """Verify _new_var aliasing, bf16 result rounding on _gelu_erf and
+    _gelu_tanh_approx, constant-shift bitwise_left_shift, tiled col_aux
+    t[tile_n, slot], fast_math=True online-LSE, and that over-allocated
+    partial_row buffers still index by the physical tile BN."""
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 512), dtype=torch.bfloat16)
+        b2 = torch.empty((512, 2), dtype=torch.bfloat16)
+        cfg128 = helion.Config(
+            block_sizes=[128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        for tanh_approx, gelu_marker in (
+            (False, "_cute_gelu_erf_exact_f32x2"),
+            (True, "tanh("),
+        ):
+            bk = _gelu_bf16_new_var_lshift_slot_aux_kernel._bind_isolated(
+                (x, wt, b2, tanh_approx)
+            )
+            assert _staged_plan(bk) is not None
+            code = bk.to_code(cfg128)
+            assert gelu_marker in code
+            # bf16 GELU rounds back to BFloat16 before widening to Float32.
+            assert ".to(cutlass.BFloat16).to(cutlass.Float32)" in code
+            # Constant << 3 lowers to bit-exact * cutlass.Int32(8) on TensorSSA.
+            assert "* cutlass.Int32(8)" in code
+            # Tiled col_aux b2[tile_n, 1] indexes slot 1.
+            assert ", cutlass.Int32(1)]" in code
+
+        # fast_math=True online-LSE with over-allocated [512, 4] partials at
+        # BN=256 must keep tile_n.id == n_off // 256 (never infer 128-col strips).
+        pmax = torch.empty((512, 4), dtype=torch.float32)
+        psum = torch.empty((512, 4), dtype=torch.float32)
+        bk_lse = _lse_fastmath_overalloc_partials_kernel._bind_isolated(
+            (x, wt, pmax, psum)
+        )
+        assert _staged_plan(bk_lse) is not None
+        cfg256 = helion.Config(
+            block_sizes=[128, 256, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        code_lse = bk_lse.to_code(cfg256)
+        assert "fastmath=True" in code_lse
+        assert "tcgen05_st_lse_msub" in code_lse
+        assert "// cutlass.Int32(256)" in code_lse
+        assert "_st_strip" not in code_lse
+        # Unused terminal float->float cast is skipped in emit_fx_dag.
+        assert "tcgen05_st_p1_1" not in code_lse
+        assert "(128, 64)" in code_lse
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mxfp8_where_stage2_and_f32_sf_kernel(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    use_where: hl.constexpr,
+    bf16_div: hl.constexpr = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    q = torch.empty([m, n], dtype=torch.float8_e4m3fn, device=x.device)
+    sf = torch.empty([m, n // 32], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        g = acc.reshape(tile_m, -1, 32)
+        amax = torch.amax(torch.abs(g), dim=-1)
+        scale = torch.where(amax > 0.0, amax / 448.0, 1.0)
+        sf[tile_m, tile_n.begin // 32 + hl.arange(0, tile_n.block_size // 32)] = scale
+        if use_where:
+            qv = torch.where((amax > 0.0)[:, :, None], g / scale[:, :, None], 0.0)
+        elif bf16_div:
+            qv = (g.to(torch.bfloat16) / scale.to(torch.bfloat16)[:, :, None]).to(
+                torch.float32
+            )
+        else:
+            qv = g / scale[:, :, None]
+        q[tile_m, tile_n] = qv.reshape(tile_m, tile_n).to(torch.float8_e4m3fn)
+    return q, sf
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _aliased_terminal_cast_topk_kernel(
+    x: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    logits = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    vals = torch.empty([m, 4], dtype=torch.float32, device=x.device)
+    idxs = torch.empty([m, 4], dtype=torch.int32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v = acc.to(torch.bfloat16)
+        logits[tile_m, tile_n] = v
+        u = v
+        tv, ti = torch.topk(u.to(torch.float32), 4, dim=-1)
+        vals[tile_m, :] = tv
+        idxs[tile_m, :] = ti.to(torch.int32)
+    return logits, vals, idxs
+
+
+def test_hoist_s2_where_refusal_u64_sf_and_aliased_cast_skip_codegen() -> None:
+    """Verify (1) multi-group Stage 2 containing a scalar-broadcast ``where``
+    declines ``hoist_s2_vec`` (never passing a TensorSSA to ``cute.full``),
+    (2) contiguous 4-byte float32 scale factors coalesce into ``cutlass.Uint64``
+    stores, and (3) a terminal cast read through an alias is NOT skipped."""
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 512), dtype=torch.bfloat16)
+        cfg = helion.Config(
+            block_sizes=[128, 128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_layout_strategy="default",
+            tcgen05_c_stages=2,
+        )
+        # 1. Pure div Stage 2 hoists cleanly AND float32 sf coalesces via Uint64;
+        #    without fast_math it preserves vector division, while with fast_math
+        #    it broadcasts 1.0 / s1b_var and multiplies.
+        bk_div = _mxfp8_where_stage2_and_f32_sf_kernel._bind_isolated((x, wt, False))
+        code_div = bk_div.to_code(cfg)
+        assert "tcgen05_st_s1b_v" in code_div
+        assert "dtype=cutlass.Uint64" in code_div
+        assert "// cutlass.Int32(64)" in code_div
+        assert "cutlass.Float32(1.0) /" not in code_div
+
+        fm_k = helion.kernel(
+            _mxfp8_where_stage2_and_f32_sf_kernel.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+            fast_math=True,
+        )
+        bk_div_fm = fm_k._bind_isolated((x, wt, False, False))
+        code_div_fm = bk_div_fm.to_code(cfg)
+        assert "cutlass.Float32(1.0) /" in code_div_fm
+        assert "* tcgen05_st_s1b_l" in code_div_fm
+
+        # Low-precision (bf16) quotient must decline the reciprocal rewrite so
+        # its explicit 16-bit rounding is preserved even under fast_math=True.
+        bk_div_bf16 = fm_k._bind_isolated((x, wt, False, True))
+        code_div_bf16 = bk_div_bf16.to_code(cfg)
+        assert "cutlass.Float32(1.0) /" not in code_div_bf16
+        assert ".to(cutlass.BFloat16)" in code_div_bf16
+
+        # 2. Scalar-broadcast ``where`` in Stage 2 declines hoist_s2_vec cleanly.
+        bk_wh = _mxfp8_where_stage2_and_f32_sf_kernel._bind_isolated((x, wt, True))
+        code_wh = bk_wh.to_code(cfg)
+        assert "tcgen05_st_s1b_v" not in code_wh
+        assert "cute.full(" in code_wh
+
+        # 3. Aliased terminal cast consumed by top-k must NOT be skipped.
+        wt_tk = torch.empty((256, 128), dtype=torch.bfloat16)
+        bk_tk = _aliased_terminal_cast_topk_kernel._bind_isolated((x, wt_tk))
+        assert _staged_plan(bk_tk) is not None
+        code_tk = bk_tk.to_code(cfg)
+        assert "tcgen05_st_tkv_" in code_tk
+        assert "tcgen05_st_p1 = tcgen05_st_acc1.to(cutlass.BFloat16)" in code_tk
+        assert "tcgen05_st_p1_1 = tcgen05_st_p1.to(cutlass.Float32)" in code_tk
+
+        # 4. Reduction over a broadcast scalar constant (torch.full_like) must
+        #    be declined by analyze_tcgen05_staged_epilogue (falls back cleanly).
+        bk_const = _const_reduction_staged_decline_kernel._bind_isolated((x, wt_tk))
+        assert _staged_plan(bk_const) is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _const_reduction_staged_decline_kernel(
+    x: torch.Tensor, wt: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        mu = torch.mean(torch.full_like(acc, 1.0), dim=1, keepdim=True)
+        out[tile_m, tile_n] = (acc * mu).to(x.dtype)
+    return out

@@ -54,8 +54,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
     from ..device_function import DeviceFunction
+    from ..device_ir import GraphInfo
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import DeviceLoopOrGridState
 
@@ -210,7 +212,12 @@ def _codegen_common_cute(
     return result
 
 
-def reject_atomics_beside_warp_roles(*, ctas_per_tile: str | None) -> None:
+def reject_atomics_beside_warp_roles(
+    *,
+    ctas_per_tile: str | None,
+    excluded_nodes: frozenset[torch.fx.Node] = frozenset(),
+    graphs: Sequence[GraphInfo] | None = None,
+) -> None:
     """Refuse the kernel's atomics a warp-specialized tcgen05 matmul would misplace.
 
     Its warp roles (TMA producer, MMA issuer, epilogue) each walk the tiles in
@@ -220,21 +227,25 @@ def reject_atomics_beside_warp_roles(*, ctas_per_tile: str | None) -> None:
     on each other through their pipelines: a deadlock.  A relaxed atomic adds
     once per CTA, which is once per tile only when every tile has exactly one
     CTA; ``ctas_per_tile`` says why it has not (CTAs walking several tiles, or
-    a two-CTA pair sharing one), None when it has.  Relaxed ``hl.atomic_add``
-    row-scatter sinks (``tcgen05.row_scatter``) run inside the epilogue warp
-    role once per tile and are exempt.
+    a two-CTA pair sharing one), None when it has. Relaxed ``hl.atomic_add``
+    row-scatter sinks (``tcgen05.row_scatter``) and ``excluded_nodes``
+    (relaxed row-reduction sinks from ``tcgen05.row_reduction``) run inside
+    the epilogue warp role and are exempt.
     """
     from ..host_function import HostFunction
     from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
-    graphs = HostFunction.current().device_ir.graphs
-    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(graphs)
-    for graph in graphs:
+    target_graphs = (
+        HostFunction.current().device_ir.graphs if graphs is None else graphs
+    )
+    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(target_graphs)
+    for graph in target_graphs:
         for node in graph.graph.nodes:
             if (
                 node.op != "call_function"
                 or node.target not in ATOMIC_OPS
                 or node in owned_scatter_atomics
+                or node in excluded_nodes
             ):
                 continue
             name = node.target.__name__
@@ -2203,6 +2214,11 @@ def _atomic_rmw_codegen(
     keyword_names: tuple[str, ...],
 ) -> Callable[[CodegenState], ast.AST]:
     def codegen(state: CodegenState) -> ast.AST:
+        if cute_func == "atomic_add":
+            from .memory_ops import _try_codegen_tcgen05_row_reduction
+
+            if (row_reduction := _try_codegen_tcgen05_row_reduction(state)) is not None:
+                return row_reduction
         return _codegen_common_cute(
             cute_func,
             state,

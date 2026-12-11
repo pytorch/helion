@@ -280,6 +280,8 @@ class CuteTcgen05Config:
         # model of the ``pre_acc_wait`` row stages the seeds request.
         self.rowvec_aux_facts: Tcgen05RowvecAuxFacts | None = None
         self.has_col_reduction_sink: bool = False
+        self.staged_epilogue: bool = False
+        self.col_reduction_sink_count: int = 0
         # True when the kernel feeds a matmul an operand sourced from a load
         # whose dtype is not a tcgen05-native MMA dtype (e.g. an int16 tensor
         # cast to bf16, ``w.to(bfloat16)``). Such an operand cannot be TMA-staged
@@ -323,6 +325,7 @@ class CuteTcgen05Config:
         # search surface, the seeds and the normalizer mirror the proof.
         # Decided beside ``matmul_operands_tma_provable``.
         self.exact_aux_tma_provable: bool = True
+        self.exact_aux_tma_failure_is_rank2_bool_only: bool = False
         # Every MMA store's destination is exactly the GEMM's (M, N)
         # (``host_function_matmul_output_matches_extents``): the persistent
         # one-CTA N-edge tiles were measured on exact-shape outputs only.

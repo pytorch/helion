@@ -329,104 +329,71 @@ def prove_dense_gemm_facts(
     additive_aux = False
     pointwise_steps = False
     has_2d_aux = False
-    if base.dtype in (torch.float16, torch.bfloat16):
-        # General 16-bit fused epilogue admission: any chain lowered by the
-        # tcgen05 epilogue (unary/binary/select/pointwise, 1-D rowvec/colvec,
-        # 2-D residual/mask, multi-output shared fanout) leaves the MMA intact
-        # and reads auxiliary operands at the tile's own physical coordinates.
-        for chain in all_chains:
-            for leaf in chain.auxiliary_tensor_loads:
-                if not _general_aux_leaf_supported(leaf, base.shape):
-                    return None
-                if leaf.broadcast_axis is None:
-                    has_2d_aux = True
-            for step in chain.steps:
-                expr = step.expr
-                addend = _additive_aux(expr)
-                if addend is not None:
-                    tensor_node = addend.load_node.args[0]
-                    assert isinstance(tensor_node, torch.fx.Node)
-                    tensor = tensor_node.meta.get("val")
-                    if isinstance(tensor, torch.Tensor) and _additive_aux_supported(
-                        tensor, addend.broadcast_axis, addend.template, base.shape
-                    ):
-                        additive_aux = True
-                        continue
-                # Bare FP32 scale step preserves the non-extended scale family.
-                if (
-                    isinstance(expr, _BinaryTensorExpr)
-                    and expr.op_name == "mul"
-                    and expr.op_template == "{lhs} * {rhs}"
-                    and isinstance(expr.lhs, _CurrentTensorExpr)
-                ):
-                    scale = expr.rhs
-                    if isinstance(scale, _AuxiliaryTensorLoadExpr):
-                        t_node = scale.load_node.args[0]
-                        t_val = (
-                            t_node.meta.get("val")
-                            if isinstance(t_node, torch.fx.Node)
-                            else None
-                        )
-                        if (
-                            isinstance(t_val, torch.Tensor)
-                            and scale.template == "{aux}"
-                            and _scale_view_supported(
-                                t_val, scale.broadcast_axis, base.shape
-                            )
-                        ):
-                            continue
-                    elif isinstance(scale, _RuntimeScalarExpr) and isinstance(
-                        scale.source, torch.fx.Node
-                    ):
-                        t_node = scale.source.args[0]
-                        t_val = (
-                            t_node.meta.get("val")
-                            if isinstance(t_node, torch.fx.Node)
-                            else None
-                        )
-                        if (
-                            isinstance(t_val, torch.Tensor)
-                            and t_val.ndim == 0
-                            and t_val.dtype == torch.float32
-                        ):
-                            continue
-                pointwise_steps = True
-                if chain.auxiliary_tensor_loads:
-                    additive_aux = True
-    else:
-        # FP8 keeps the N-permuted 64-row D ring measured with FP32 scales alone.
-        for step in gemm.chain.steps:
+    # General 16-bit and FP8 fused epilogue admission
+    # (``prove_full_tile_schedule_facts`` restricts ``base.dtype`` to
+    # fp16/bf16/e4m3): any chain lowered by the tcgen05 epilogue (unary/binary/
+    # select/pointwise, 1-D rowvec/colvec, 2-D residual/mask, multi-output
+    # shared fanout) leaves the MMA intact and reads auxiliary operands at the
+    # tile's own physical coordinates.
+    for chain in all_chains:
+        for leaf in chain.auxiliary_tensor_loads:
+            if not _general_aux_leaf_supported(leaf, base.shape):
+                return None
+            if leaf.broadcast_axis is None:
+                has_2d_aux = True
+        for step in chain.steps:
             expr = step.expr
-            if not (
+            addend = _additive_aux(expr)
+            if addend is not None:
+                tensor_node = addend.load_node.args[0]
+                assert isinstance(tensor_node, torch.fx.Node)
+                tensor = tensor_node.meta.get("val")
+                if isinstance(tensor, torch.Tensor) and _additive_aux_supported(
+                    tensor, addend.broadcast_axis, addend.template, base.shape
+                ):
+                    additive_aux = True
+                    continue
+            # Bare FP32 scale step preserves the non-extended scale family.
+            if (
                 isinstance(expr, _BinaryTensorExpr)
                 and expr.op_name == "mul"
                 and expr.op_template == "{lhs} * {rhs}"
                 and isinstance(expr.lhs, _CurrentTensorExpr)
             ):
-                return None
-            scale = expr.rhs
-            if isinstance(scale, _AuxiliaryTensorLoadExpr):
-                tensor_node = scale.load_node.args[0]
-                assert isinstance(tensor_node, torch.fx.Node)
-                tensor = tensor_node.meta.get("val")
-                if not isinstance(tensor, torch.Tensor) or scale.template != "{aux}":
-                    return None
-                if not _scale_view_supported(tensor, scale.broadcast_axis, base.shape):
-                    return None
-            elif isinstance(scale, _RuntimeScalarExpr) and isinstance(
-                scale.source, torch.fx.Node
-            ):
-                tensor_node = scale.source.args[0]
-                assert isinstance(tensor_node, torch.fx.Node)
-                tensor = tensor_node.meta.get("val")
-                if not (
-                    isinstance(tensor, torch.Tensor)
-                    and tensor.ndim == 0
-                    and tensor.dtype == torch.float32
+                scale = expr.rhs
+                if isinstance(scale, _AuxiliaryTensorLoadExpr):
+                    t_node = scale.load_node.args[0]
+                    t_val = (
+                        t_node.meta.get("val")
+                        if isinstance(t_node, torch.fx.Node)
+                        else None
+                    )
+                    if (
+                        isinstance(t_val, torch.Tensor)
+                        and scale.template == "{aux}"
+                        and _scale_view_supported(
+                            t_val, scale.broadcast_axis, base.shape
+                        )
+                    ):
+                        continue
+                elif isinstance(scale, _RuntimeScalarExpr) and isinstance(
+                    scale.source, torch.fx.Node
                 ):
-                    return None
-            else:
-                return None
+                    t_node = scale.source.args[0]
+                    t_val = (
+                        t_node.meta.get("val")
+                        if isinstance(t_node, torch.fx.Node)
+                        else None
+                    )
+                    if (
+                        isinstance(t_val, torch.Tensor)
+                        and t_val.ndim == 0
+                        and t_val.dtype == torch.float32
+                    ):
+                        continue
+            pointwise_steps = True
+            if chain.auxiliary_tensor_loads:
+                additive_aux = True
     capacity = target_facts.per_cta_smem_capacity_bytes(
         gemm.candidate.operands.lhs.source_fake.device
     )

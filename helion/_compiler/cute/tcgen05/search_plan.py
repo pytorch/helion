@@ -2397,6 +2397,7 @@ def enable_cute_tcgen05_search(
     dual_b_has_preact: bool = False,
     dual_b_preact_dtype_bytes: int = 0,
     dual_b_interleaved_only: bool = False,
+    has_col_reduction_sink: bool = False,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2442,7 +2443,7 @@ def enable_cute_tcgen05_search(
                 _fixed_matmul_block_size(n_block_id),
                 _fixed_matmul_block_size(k_block_id),
             )
-            if has_leading_passthrough
+            if has_leading_passthrough or has_col_reduction_sink
             else (None, None, None)
         ),
     )
