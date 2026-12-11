@@ -595,32 +595,6 @@ def ml4_moe_tp4(
                 sa_re8.reshape(sa_rows, 1) + hl.zeros([sa_t, 4], dtype=torch.uint8),
             )
 
-    # 7. shared down: 128-row tiles over the full K -> the shared output (BF16)
-    # (per row block of 64 past 64 rows)
-    for sd_tile, sd_r in hl.tile([w2_tiles, mx_rows], block_size=[1, srb]):
-        sd_acc = hl.zeros([128, sd_r], dtype=torch.float32)
-        for sd_s in hl.tile(sd_steps, block_size=1):
-            sd_acc = hl.dot_scaled(
-                sw2_view[sd_tile.begin * 128 + hl.arange(128), sd_s.begin, :],
-                _scale_tile(sw2_mx[sd_tile.begin, sd_s.begin, :, :], 2),
-                "e4m3",
-                sact_q_steps[sd_r, sd_s.begin, :].permute(1, 0),
-                sact_s_blocks[sd_s.begin, sd_r.begin // srb, :, :].reshape(srb, 8),
-                "e4m3",
-                acc=sd_acc,
-                out_dtype=torch.float32,
-            )
-        sd_rows = sd_acc.permute(1, 0).to(torch.bfloat16)
-        hl.store(
-            shared_output,
-            [
-                sd_r.index[:, None],
-                (sd_tile.begin * 128 + hl.arange(128))[None, :],
-            ],
-            sd_rows,
-            extra_mask=(sd_r.index < tokens)[:, None],
-        )
-
     # 5. routed W13 per (row tile, distinct expert): the window's j-th distinct
     # expert (ascending ids), one 128-row tile over the full K, then SwiGLU and
     # the NVFP4 activation of its 64 intermediates for every window token.
@@ -691,6 +665,34 @@ def ml4_moe_tp4(
                 p_packed, p_bs = swiglu_nvfp4(p_up * p_alpha, p_gate * p_alpha, p_gs)
                 activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = p_packed
                 activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_bs
+
+    # 7. shared down: 128-row tiles over the full K -> the shared output (BF16)
+    # (after W13 in source order: its first wave on the workers W13 leaves first,
+    # its input long ready)
+    # (per row block of 64 past 64 rows)
+    for sd_tile, sd_r in hl.tile([w2_tiles, mx_rows], block_size=[1, srb]):
+        sd_acc = hl.zeros([128, sd_r], dtype=torch.float32)
+        for sd_s in hl.tile(sd_steps, block_size=1):
+            sd_acc = hl.dot_scaled(
+                sw2_view[sd_tile.begin * 128 + hl.arange(128), sd_s.begin, :],
+                _scale_tile(sw2_mx[sd_tile.begin, sd_s.begin, :, :], 2),
+                "e4m3",
+                sact_q_steps[sd_r, sd_s.begin, :].permute(1, 0),
+                sact_s_blocks[sd_s.begin, sd_r.begin // srb, :, :].reshape(srb, 8),
+                "e4m3",
+                acc=sd_acc,
+                out_dtype=torch.float32,
+            )
+        sd_rows = sd_acc.permute(1, 0).to(torch.bfloat16)
+        hl.store(
+            shared_output,
+            [
+                sd_r.index[:, None],
+                (sd_tile.begin * 128 + hl.arange(128))[None, :],
+            ],
+            sd_rows,
+            extra_mask=(sd_r.index < tokens)[:, None],
+        )
 
     # 8. routed W2 per (part, distinct expert): 128-row tiles of 3 K steps for
     # every window token that picked the expert, stored in the token's row of
