@@ -77,7 +77,8 @@ edit as well until its point is autotuned again.
   (`torch.exp`, `torch.rsqrt`, true division), not approximations of them;
   do not enable `fast_math`. Integer index math (iota, fmod, floor-divide)
   uses the same formulas as the graph. The split statistics of the next
-  rule are the exception: they are taken in fp64.
+  rule and one port's split sums in the rule after it are the exceptions:
+  they are taken in fp64.
   Keep the fusion of the captured shape point at every shape: which values
   stay in fp32 between the graph's bf16 casts and which pass through a bf16
   store that more math reads back. Where Inductor compiles another shape
@@ -85,18 +86,25 @@ edit as well until its point is autotuned again.
   port's differs from it by that rounding, which is not an approximation
   (`var_mean_mean_e790938418f4`'s pooled mean at 128x32x112x112, where
   Inductor averages the stored bf16 activations in kernels of their own).
-  Where a port's algorithm differs from the one in Inductor's kernel, its
-  results must not be less accurate on average than Inductor's, on the
-  inputs a model would feed it and not only on the repro's centered `randn`
-  inputs: random differences are fine (another summation order, FMA
-  contraction); a bias or a systematically larger error is not. The port's
-  docstring says what differs and why it is not less accurate; the next
-  rule says how to check it. This is the repository's numerics rule
-  (`AGENTS.md`, Compatibility guardrails) with Inductor's kernel in the
-  place of eager PyTorch, since that is what a port is compared with: no
-  approximation algorithm that is less accurate, while changes that are
-  neutral for accuracy, such as another order of the adds in a reduction,
-  are fine.
+  The order in which a reduction adds its terms is not an algorithm
+  difference under this rule, at any length and for any inputs, also where
+  one order's rounding error is larger than that of Inductor's order: the
+  search picks the order with the config (a looped sum's element block,
+  the threads along it), and the repository's numerics rule exempts it
+  (`AGENTS.md`, Compatibility guardrails: "Changes that are neutral for
+  accuracy are fine, such as another order of the adds in a reduction").
+  What bounds an order is step 4: every config the search can pick passes
+  the anchored gate on the graph's outputs.
+  Where a port's algorithm differs from the one in Inductor's kernel in
+  any other way, its results must not be less accurate on average than
+  Inductor's, on the inputs a model would feed it and not only on the
+  repro's centered `randn` inputs: random differences are fine (FMA
+  contraction, for one); a bias or a systematically larger error is not.
+  The port's docstring says what differs and why it is not less accurate;
+  the next rule says how to check it. This is the repository's numerics
+  rule with Inductor's kernel in the place of eager PyTorch, since that is
+  what a port is compared with: no approximation algorithm that is less
+  accurate.
 - **Counts and statistics.** fp32 `/` is not an IEEE division, on either
   backend or in Inductor's Triton: it multiplies by the divisor's correctly
   rounded reciprocal (`div.full`), so a quotient by a count that is not a
@@ -165,6 +173,16 @@ edit as well until its point is autotuned again.
   `test/test_better_benchmark_statistics.py` holds each kernel to the
   statistics of what it read and each port's `forward()` to the statistics
   of the activation, rounded once).
+  The fp64 statistics end at what Inductor's statistics kernels store. Where
+  they store the mean and m2 and leave the variance to the kernel that
+  normalizes (a split LayerNorm or InstanceNorm:
+  `kernels/var_mean_0b4143d6fc46.py`, `kernels/var_mean_02476d05a5a4.py`,
+  `kernels/var_mean_129ad79a9b02.py`), the port's combine stores the fp64
+  mean and m2 rounded once to those fp32 buffers, and the normalizing kernel
+  is ported like any other of Inductor's kernels: it divides the stored m2
+  by the count and takes `torch.rsqrt` in fp32, the same statements on the
+  same fp32 inputs as Inductor's, so both sides round alike (the first rule
+  of this item). Its rstd feeds bf16 outputs only.
   Two things go with fp64 statements. A Python scalar of the graph is an
   fp32 constant in the graph's fp32 ops (`add(var, 1e-05)` adds fp32's
   1e-05, in eager on CUDA and in Inductor's kernel alike), and in an fp64
@@ -199,6 +217,25 @@ edit as well until its point is autotuned again.
   effect: Inductor's mean error at CuTe's default and campaign configs and
   on Triton, 1.1 to 1.3 times it on near-constant rows at 3 of 6 random
   CuTe configs. Converting them to the fp64 moments above is open.
+- **Long split sums.** The order of a sum's adds is the search's ("Same
+  math"), and step 4's gate bounds it: where an fp32 sum fails the gate at
+  a config the search can pick, the port accumulates it in fp64 and rounds
+  once. One port does, `kernels/sum_sum_sum_ca662cf33758.py`, whose split
+  kernels sum blocks of 55797 elements in Inductor's accumulator structure
+  (accumulators with a dim on an `hl.register_block_size`, a lane's term
+  added to its accumulator in every step, one `torch.sum` after the loop).
+  With fp32 accumulators that structure fails the gate at every config
+  that gives a block one accumulator: an element block of one on either
+  backend and, on the CuTe backend, which holds such an accumulator as one
+  scalar per thread, one thread along the element block, as at its default
+  config at the ported shape point (the weight gradient of the repro's own
+  inputs is 4.04 to 4.07 off where the gate allows 3.43). So the
+  accumulators are fp64: the terms stay Inductor's fp32 terms, widened as
+  they are added, and a block's sum is rounded once, where it is stored.
+  The fp64 adds round at 2**-53 of the partial sums, far below an fp32
+  ulp, so every config stores each block's sum within an fp64 rounding of
+  its correctly rounded fp32 value. The fp64 additions are work that
+  Inductor's kernels do not do and part of the port's time.
 - **Let the autotuner tile.** `@helion.kernel(static_shapes=True)` with no
   config. Tile parallel dimensions with `hl.tile`, and express reductions as
   torch reductions over full slices (`x[tile_m, :].sum(-1)`, `torch.amax`,
@@ -232,7 +269,12 @@ edit as well until its point is autotuned again.
   for a quarter of Inductor's RNG work. With word0 the masks are
   bit-identical to Inductor's on both backends, so the checks compare the
   outputs that depend on them with Inductor's compiled outputs (eager draws
-  from its global generator).
+  from its global generator). A graph that draws its seed table itself
+  (`inductor_seeds(n)`) needs the same host draw in `forward()`, as its
+  first draw from PyTorch's generators: `n` int64 values of
+  `torch.randint(-(2**63), 2**63 - 1, [n])` on the inputs' device, with
+  `out=seeds` or with `dtype` and `device` (README, Seeds a graph draws
+  itself).
 - **Indexing.** Gathers and index math use `tile.index` arithmetic with
   tensor indexing (`x[idx, :]`) or `hl.load(x, [idx0, idx1])`. Strided or
   permuted inputs can be indexed directly; do not copy them to contiguous
@@ -252,7 +294,14 @@ edit as well until its point is autotuned again.
   output vs Inductor") with the number of elements in which Inductor's
   differs from eager's, and the autotune and bench records name it
   (`exact_vs_inductor`); say in the port's docstring what differs and why
-  (`pointwise_59acdb823e92`).
+  (`pointwise_59acdb823e92`). Where the graph's own op leaves a result
+  open, a port returns a result that the op allows, and its docstring says
+  where it can differ from Inductor's kernel. `sum_69989b880f6c` is such a
+  port: its `aten.sort.default` leaves the order of equal keys open,
+  Inductor lowers it to an unstable bitonic network
+  (`sort_with_index(stable=False)`) and Helion's `torch.sort` is stable.
+  Among the 16 `tl.rand` samples of a seed a tie occurs for about 6.6e-7
+  of the seeds, and for about a third of those the two orders differ.
 - **Leave the backend alone.** Do not set `backend=` in the decorator
   (`HELION_BACKEND` selects it) and do not edit Helion's compiler while
   porting. If the Triton backend passes but CuTe fails (compile error, crash,

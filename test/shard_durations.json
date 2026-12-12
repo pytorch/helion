@@ -35,6 +35,7 @@
  "test/test_cache.py": 9.7,
  "test/test_cache_modifier.py": 0.0,
  "test/test_closures.py": 3.7,
+ "test/test_cold_windows.py": 10.5,
  "test/test_constexpr.py": 5.5,
  "test/test_control_flow.py": 7.1,
  "test/test_cross_loop_codegen.py": 2.4,
