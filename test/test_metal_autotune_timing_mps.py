@@ -82,14 +82,30 @@ def _candidate(kernel: helion.Kernel, x: torch.Tensor) -> functools.partial:
     return functools.partial(_COMPILED[key], x)
 
 
-def _sync_each_call_ms(fn: object, baseline: object, reps: int = 30) -> float:
+#: GPU time (ms) of the filler queued ahead of each synchronized call that
+#: :func:`_sync_each_call_ms` reads.
+_FILLER_MS = 2.0
+
+
+def _sync_each_call_ms(fn: object, baseline: object, reps: int = 32) -> float:
     """The GPU time of ``fn`` read on the wall clock one synchronized call at
     a time, less that of ``baseline``, a minimal launch on the same path
-    (the host's launch and the synchronization)."""
+    (the host's launch and the synchronization).
+
+    The GPU drops its clock when it idles, as it does between synchronized
+    calls, so each call is queued right behind a filler of ``_FILLER_MS`` in
+    the same command encoder, whose dispatches run in order: the call starts
+    on a clocked GPU, and the filler's time cancels with the baseline's.
+    Calls of ``fn`` and ``baseline`` alternate, and each side is the median
+    of the shortest of each four of its ``reps`` calls in a row: other work
+    sharing the GPU only adds time to a call."""
+    feed = metal_autotune._feed()
+    iters = feed.iters_for(_FILLER_MS)
 
     def once(f) -> float:  # type: ignore[no-untyped-def]
         torch.mps.synchronize()
         begin = time.perf_counter()
+        feed.run(iters)
         f()
         torch.mps.synchronize()
         return (time.perf_counter() - begin) * 1000
@@ -97,8 +113,17 @@ def _sync_each_call_ms(fn: object, baseline: object, reps: int = 30) -> float:
     for _ in range(10):
         once(fn)
         once(baseline)
-    called = statistics.median(once(fn) for _ in range(reps))
-    return called - statistics.median(once(baseline) for _ in range(reps))
+    called, base = [], []
+    for _ in range(reps):
+        called.append(once(fn))
+        base.append(once(baseline))
+
+    def shortest_of_fours(times: list[float]) -> float:
+        return statistics.median(
+            min(times[at : at + 4]) for at in range(0, len(times), 4)
+        )
+
+    return shortest_of_fours(called) - shortest_of_fours(base)
 
 
 #: A kernel outside Helion's launches whose GPU time grows with ``reps``:
@@ -276,8 +301,8 @@ class TestMetalAutotuneTimingMps(unittest.TestCase):
         during its feed; ordered by the wait, it reads the GPU time a
         synchronized call shows (a kernel that reads its argument, ordered by
         its feed, likewise).  The first is compute-bound: a memory-bound call
-        runs faster in the warm state its feed leaves than after the idle of
-        a synchronization, behind the wait as when bound."""
+        reads several percent below even a clocked synchronized call, in the
+        state its feed leaves, behind the wait as when bound."""
         baseline = _candidate(_scaled, torch.zeros(256, device=DEVICE))
         for kernel, size, ordering in (
             (_spin, 1 << 20, "wait"),
