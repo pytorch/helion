@@ -327,8 +327,10 @@ class TritonBackend(Backend):
             # cross_loop_pipelines().
             return self.uses_triton_compiler
         if key == "cross_loop_inband_protocol":
-            # distributed_ops lowers the in-band transport.
-            return self.uses_triton_compiler and not _compat.is_hip()
+            # distributed_ops lowers the in-band transport.  On HIP its
+            # mailbox pushes/polls lower to sys-scope portable atomics
+            # (a volatile load is not guaranteed current across GPUs).
+            return self.uses_triton_compiler
         if key in ("load_cache_modifiers", "store_cache_modifiers"):
             return True
         if key == "prefetch_indexing":
