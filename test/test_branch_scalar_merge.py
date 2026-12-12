@@ -11,12 +11,13 @@ nothing, run on the CPU against the kernel's own Python (ref mode): Triton's
 code in Triton's interpreter, CuTe's thread by thread through stand-ins for
 the DSL's scalars.
 
-The stand-ins do not go through CuTe's DSL.  On a device the DSL does not
-compile a float that two arms of a branch bind, whatever it is computed
-from: it ends in a ``NameError`` for the name the arms join.  A float that
-is bound ahead of the branch and rebound in one arm compiles and is right
-under both backends; that is the shape the hint names and the float way out
-that runs here under both.
+The stand-ins do not go through CuTe's DSL.  On a device CuTe compiles a
+float that two arms of a branch bind where its values are of float arguments
+and constants; where an int makes a value a wider float, the join would
+round it and CuTe refuses the kernel by name (``BackendUnsupported``).  A
+float that is bound ahead of the branch and rebound in one arm compiles and
+is right under both backends; that is the shape the hint names and the float
+way out that runs here under both.
 """
 
 from __future__ import annotations
@@ -404,8 +405,9 @@ REFUSED = [
 # bool and for a constant; and a name of its own in each arm for a value that
 # nothing reads behind the branch.  The way out of the container hint: names
 # for the elements.  Then a branch that is decided when the kernel is
-# compiled, and one whose int does not leave its arm.  A float that both arms
-# bind merges as well and runs under Triton alone (``_TRITON_ALONE``).
+# compiled, and one whose int does not leave its arm.  A float of an int
+# argument that both arms bind merges as well and runs under Triton alone
+# (``_TRITON_ALONE``).
 COMPILED = [
     float_computed_from_the_float,
     float_computed_from_the_int,
@@ -416,9 +418,10 @@ COMPILED = [
     int_in_a_compile_time_branch,
     int_read_in_the_arm_that_binds_it,
 ]
-# Both arms of this kernel bind its float.  CuTe's DSL does not compile such
-# a kernel on a device (a ``NameError`` for the joined name; the module's
-# docstring), and the stand-ins that run CuTe's code here would pass it.
+# Both arms of this kernel bind a float that an int argument makes, to CuTe
+# a wider float than a float argument's.  On a device CuTe refuses the kernel
+# by name (the join would round the float; the module's docstring), and the
+# stand-ins that run CuTe's code here have one float type and would pass it.
 _TRITON_ALONE = {float_computed_from_the_int}
 
 
@@ -462,7 +465,7 @@ def test_the_ways_out_and_unmerged_scalars_are_right(
 ) -> None:
     backend = _backend(request)
     if backend == "cute" and fn in _TRITON_ALONE:
-        pytest.skip("CuTe's DSL does not compile a float that two arms bind")
+        pytest.skip("CuTe refuses a join that would round a float an int makes")
     # One compile for the two paths: they differ in the flag's value only.
     code = default_code_once(backend, fn, _inputs(2.0))
     actual = run_on_cpu(backend, code, _inputs(flag), tmp_path, monkeypatch)

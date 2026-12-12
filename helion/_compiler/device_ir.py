@@ -23,11 +23,17 @@ from typing import TypeAlias
 from typing import cast
 from unittest.mock import patch
 
+import sympy
 import torch
+from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.convert_frame import compile_lock
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
+from torch._inductor import inductor_prims
+from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.decomposition import select_decomp_table
+from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+from torch._prims_common import elementwise_dtypes
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
@@ -69,6 +75,9 @@ from .ast_read_writes import ReadWrites
 from .aten_lowering import resolve_reduction_sizes
 from .aten_lowering import restate_reduction_extents
 from .backend import DeviceIRStage
+from .clamp_bounds import drop_written_bounds
+from .clamp_bounds import mark_written_bounds
+from .clamp_bounds import written_clamp_bounds
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
@@ -82,12 +91,17 @@ from .fragment_comparison import guard_fragment_comparison
 from .fx_side_effects import is_impure_node
 from .host_function import HostFunction
 from .host_function import SymbolOrigin
+from .host_function import named_symbol
 from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import CodegenState
 from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
 from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
+from .inductor_lowering_extra import HOST_SCALAR_CHECKS
+from .inductor_lowering_extra import INTEGER_POWER_SCALAR
+from .inductor_lowering_extra import HostScalarCheck
+from .inductor_lowering_extra import host_number_read_in
 from .logical_reduction_dims import install_logical_reduction_decompositions
 from .matmul_utils import tensor_matmul_replacement
 from .matmul_utils import torch_matmul_replacement
@@ -164,14 +178,99 @@ tls: _TLS = cast("_TLS", threading.local())
 log = logging.getLogger(__name__)
 
 
-def _lerp_scalar_decomp(
-    start: torch.Tensor, end: torch.Tensor, weight: float
+def _lerp_decomp(
+    start: torch.Tensor, end: torch.Tensor, weight: torch.Tensor | float
 ) -> torch.Tensor:
-    # PyTorch nightly's inductor _lerp_scalar decomposition branches on
-    # `weight >= 0.5` for numerical stability.  Helion traces scalar kernel
-    # args as unbacked symfloats, so that comparison raises
-    # GuardOnDataDependentSymNode.  Use the simple algebraic form instead.
-    return start + weight * (end - start)
+    """``torch.lerp`` as eager's kernels compute it (``Lerp.h``):
+    ``start + weight * (end - start)`` for a weight below one half and
+    ``end - (end - start) * (1 - weight)`` from there on, each one fma.
+
+    Inductor's decompositions state the same formulas, but its scalar one
+    branches on the weight, which a scalar kernel argument (an unbacked
+    symfloat) cannot decide while the kernel is traced
+    (GuardOnDataDependentSymNode), and takes ``1 - weight`` of the unrounded
+    Python number, and its tensor one is an ``addcmul`` whose shape inference
+    does not broadcast a weight of fewer elements over a tile.  Here:
+
+    * a Python number is rounded to the dtype eager computes the operation
+      in first, fp32 for 16-bit tensors on every device, as eager's kernel
+      reads it (0.99999999 is 1 in fp32, and its complement 0; an int is
+      rounded once, not from its double: ``host_number_read_in``), and
+      selects its formula when the kernel is traced;
+    * a tensor of weights, and a scalar kernel argument as a tensor of its
+      value, select the formula per element.  Next to 16-bit operands that
+      are not widened (a device other than CUDA, ``_computed_as_eager``)
+      such a tensor would round the scalar to the dtype: the scalar keeps
+      the formula of a small weight there, in which it stays an fp32
+      factor.
+    """
+    difference = end - start
+    narrow = difference.dtype in (torch.float16, torch.bfloat16)
+    if isinstance(weight, (int, float)):
+        weight = host_number_read_in(
+            weight, torch.float32 if narrow else difference.dtype
+        )
+        if abs(weight) >= 0.5:
+            return torch.add(end, difference, alpha=-(1.0 - weight))
+        return torch.add(start, difference, alpha=weight)
+    if not isinstance(weight, torch.Tensor):
+        if narrow:
+            return start + weight * difference
+        weight = torch.full_like(difference, weight)
+    far = weight.abs() >= 0.5
+    return inductor_prims.fma(
+        torch.where(far, -(1.0 - weight), weight),
+        difference,
+        torch.where(far, end, start),
+    )
+
+
+def _computed_as_eager(
+    decomposition: Callable[..., torch.Tensor],
+) -> Callable[..., torch.Tensor]:
+    """``decomposition`` of a compound elementwise operation, on operands
+    converted as eager's CUDA kernel reads them.
+
+    Eager converts every tensor operand to the common dtype (a 0-dim fp32
+    weight next to bf16 tensors is rounded to bf16), computes a 16-bit
+    operation in fp32 and rounds the result once.  A decomposition makes
+    several nodes of the operation, each of which rounds a 16-bit result,
+    unless its operands are converted first; a node of several steps is
+    covered where it is lowered (``compound_sixteen_bit_dtype``).  PyTorch's
+    ``pw_cast_for_opmath`` is this conversion without the first step: it
+    widens a tensor of another dtype as it is.  As for a node, the
+    conversion to fp32 is for a CUDA device.
+    """
+
+    @functools.wraps(decomposition)
+    def as_eager(*args: object) -> torch.Tensor:
+        tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        _, dtype = elementwise_dtypes(
+            *tensors, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+        )
+        widen = (
+            dtype in (torch.float16, torch.bfloat16)
+            and tensors[0].device.type == "cuda"
+        )
+
+        def convert(arg: object) -> object:
+            if not isinstance(arg, torch.Tensor):
+                return arg
+            arg = arg.to(dtype)
+            return arg.to(torch.float32) if widen else arg
+
+        return decomposition(*map(convert, args)).to(dtype)
+
+    return as_eager
+
+
+def _floor_divide_in_place_decomp(
+    x: torch.Tensor, divisor: torch.Tensor | float
+) -> torch.Tensor:
+    # ``x.floor_divide_(y)`` is ``x.div_(y, rounding_mode="floor")`` in eager,
+    # the form that lowers: Inductor, which sees the method functionalized,
+    # has neither a lowering nor a decomposition for it.
+    return x.div_(divisor, rounding_mode="floor")
 
 
 def _host_tensor_stride(
@@ -244,8 +343,13 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
     # can decompose a small-k topk into argmax rounds and an aten.cat, which
     # would bypass that lowering.
     decomp_table.pop(torch.ops.aten.topk.default, None)
-    # Override lerp.Scalar to avoid data-dependent guard on the weight parameter.
-    decomp_table[torch.ops.aten.lerp.Scalar] = _lerp_scalar_decomp
+    # ``torch.lerp`` as eager computes it.
+    for overload in (torch.ops.aten.lerp.Scalar, torch.ops.aten.lerp.Tensor):
+        decomp_table[overload] = _computed_as_eager(_lerp_decomp)
+    for overload in torch.ops.aten.floor_divide_.overloads():
+        decomp_table[getattr(torch.ops.aten.floor_divide_, overload)] = (
+            _floor_divide_in_place_decomp
+        )
     # Map F.gelu(x, approximate="tanh") to a single _gelu_tanh_approx FX
     # node so the cute epilogue chain analyzer can fuse it; the inductor
     # default decomp expands the polynomial form and breaks the chain.
@@ -373,6 +477,12 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
             "matmul",
             tensor_matmul_replacement,
         ),
+        # As type propagation evaluates the same operations.  PyTorch infers
+        # the result of some of them (``addcmul``, ``addcdiv``, the shifts)
+        # with a Python function that expands the operands itself, and
+        # without the Python dispatcher ``Tensor.expand`` reaches a kernel
+        # that takes no symbolic size.
+        enable_python_dispatcher(),
     ):
         current_location().set_fx_location()
         return proxy_tensor.make_fx(fn, decomposition_table=_get_custom_decomp_table())(
@@ -460,6 +570,23 @@ class NodeArgsGraphInfo(GraphInfo):
             "node_args": [*self.node_args],
         }
 
+    def _carried_initials(self, state: CodegenState) -> dict[int, str]:
+        """The initial variable of each loop output, per output index, that
+        the phi after the loop merges the output with (the carried values)."""
+        if state.fx_node is None:
+            return {}
+        initials: dict[int, str] = {}
+        for user in state.fx_node.users:
+            if user.target is not operator.getitem:
+                continue
+            for phi in user.users:
+                if phi.target is not _tracing_ops._phi or phi.args[1] is not user:
+                    continue
+                initial = state.env.get(cast("torch.fx.Node", phi.args[0]))
+                if isinstance(initial, ast.Name):
+                    initials[cast("int", user.args[1])] = initial.id
+        return initials
+
 
 @dataclasses.dataclass
 class ForLoopGraphInfo(NodeArgsGraphInfo):
@@ -535,23 +662,6 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
         finally:
             # pyrefly: ignore [missing-attribute]
             state.codegen._cute_active_graph_info = previous_active_graph_info
-
-    def _carried_initials(self, state: CodegenState) -> dict[int, str]:
-        """The initial variable of each loop output, per output index, that
-        the phi after the loop merges the output with (the carried values)."""
-        if state.fx_node is None:
-            return {}
-        initials: dict[int, str] = {}
-        for user in state.fx_node.users:
-            if user.target is not operator.getitem:
-                continue
-            for phi in user.users:
-                if phi.target is not _tracing_ops._phi or phi.args[1] is not user:
-                    continue
-                initial = state.env.get(cast("torch.fx.Node", phi.args[0]))
-                if isinstance(initial, ast.Name):
-                    initials[cast("int", user.args[1])] = initial.id
-        return initials
 
 
 def _control_flow_graph_entries(
@@ -864,6 +974,8 @@ class IfGraphInfo(NodeArgsGraphInfo):
     # where each output is represented either as an index into the graph output,
     # or as a name of a non-local variable that is written to
     branches_outputs: list[tuple[int | str, ...]] | None = None
+    # The variable each entry of ``branches_outputs`` is the merge of.
+    output_variables: list[str] | None = None
 
     @property
     def name(self) -> str:
@@ -877,6 +989,7 @@ class IfGraphInfo(NodeArgsGraphInfo):
             "if_arg_names": self.if_arg_names,
             "else_arg_names": self.else_arg_names,
             "branches_outputs": self.branches_outputs,
+            "output_variables": self.output_variables,
         }
 
     def result_source(
@@ -1010,6 +1123,27 @@ class IfGraphInfo(NodeArgsGraphInfo):
 
         return {self.if_arg_names[i]: if_args[i].id for i in range(len(if_args))} | {
             self.else_arg_names[i]: else_args[i].id for i in range(len(else_args))
+        }
+
+    def outer_float_names(self, state: CodegenState) -> dict[str, str]:
+        """The outer variable of each branch argument (by the name of its
+        Python variable) whose value ahead of the branch is a float (a
+        ``SymFloat``).  An argument of another kind (a tensor that both arms
+        replace by a float) is left out."""
+        assert self.if_arg_names is not None
+        assert self.else_arg_names is not None
+        if_values = state.proxy_args[3]
+        else_values = state.proxy_args[4]
+        assert isinstance(if_values, list)
+        assert isinstance(else_values, list)
+        values = dict(zip(self.if_arg_names, if_values, strict=True)) | dict(
+            zip(self.else_arg_names, else_values, strict=True)
+        )
+        names = self._outer_arg_names(state)
+        return {
+            name: names[name]
+            for name, value in values.items()
+            if isinstance(value, torch.SymFloat)
         }
 
     def get_branch_return_names(
@@ -1196,7 +1330,10 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             # the merges after the loop give an input's name to its updated
             # value, which the body may compute before its last read of the
             # input.
-            outputs = codegen_call_with_graph(state.codegen, self.graph, args)
+            outputs = [*codegen_call_with_graph(state.codegen, self.graph, args)]
+            CompileEnvironment.current().backend.finish_while_loop_body(
+                state, outputs, self._carried_initials(state)
+            )
             loop_condition_update: list[ast.AST] = []
             cond_expr_loop = emit_condition(loop_condition_update)
         body_statements.extend(loop_condition_update)
@@ -2260,6 +2397,24 @@ class DeviceIR:
             self.config_codegen_graphs(config), self.root_ids
         )
 
+    def host_scalar_checks(self) -> Iterator[HostScalarCheck]:
+        """The checks that ``settle_host_scalar_checks`` kept, in the order
+        the program reaches their operations: the top-level loops in turn,
+        and a nested loop where it stands in the loop around it.  Eager
+        raises at the first operation whose check fails."""
+
+        def walk(graph_id: int) -> Iterator[HostScalarCheck]:
+            for node in self.graphs[graph_id].graph.nodes:
+                yield from node.meta.get(HOST_SCALAR_CHECKS, ())
+                if node.op == "call_function" and _tracing_ops.is_for_loop_target(
+                    node.target
+                ):
+                    for child in control_flow_child_graph_ids(node):
+                        yield from walk(child)
+
+        for root_id in self.root_ids:
+            yield from walk(root_id)
+
     def config_codegen_graphs(self, config: Config) -> list[GraphInfo]:
         """The graphs whose loads and stores the code for ``config`` lowers in
         their order: these graphs unless it rolls a reduction (the pieces of
@@ -2579,8 +2734,10 @@ def _merge_hint(lhs: object, rhs: object) -> str:
 
     The text names less than ``_phi`` takes: the shape that is right on
     every backend.  ``_phi`` also merges a float that two arms of a branch
-    bind, which one backend's DSL does not compile on a device, whatever
-    the float is computed from: the name is not defined behind the branch.
+    bind.  One backend types its scalars and keeps one type for the float
+    across the branch: on a device it compiles the kernel where the arms'
+    values are of float arguments and constants, and refuses it by name
+    where an int makes a value a wider float, which the join would round.
     A float of float arguments that is bound ahead of the branch and
     rebound in one arm, or that a loop carries, compiles and is right on
     every backend."""
@@ -3629,6 +3786,11 @@ class WalkDeviceAST(NodeVisitor):
         # Ordering: common -> if-only-nonlocal -> else-only-nonlocal,
         # (i.e. same as ordering of values in track_tensor_tree above)
         if_graph.branches_outputs = []
+        if_graph.output_variables = [
+            *common_output_names,
+            *if_nonlocal_outputs_names,
+            *else_nonlocal_output_names,
+        ]
 
         def get_output_idx(name: str, outputs: LiftGraphArgs) -> int:
             # A branch graph returns only its graph outputs
@@ -4351,6 +4513,14 @@ class WalkDeviceAST(NodeVisitor):
 
         if "origin" in kwargs and is_api_func(func):
             bind_compiler_api_call(func, args, kwargs)
+        # The clamp nodes that the call adds for a bound that it writes as an
+        # integer are marked (clamp_bounds).
+        written = written_clamp_bounds(func, node)
+        graph = last = None
+        mode = proxy_tensor.get_proxy_mode()
+        if written != (None, None) and mode is not None:
+            graph = mode.tracer.graph
+            last = next(iter(reversed(graph.nodes)), None)
         with device_assertion_context(func, args, kwargs):
             try:
                 # pyrefly: ignore [bad-argument-type]
@@ -4359,6 +4529,9 @@ class WalkDeviceAST(NodeVisitor):
                 if is_api_func(func):
                     bind_compiler_api_call(func, args, kwargs)
                 raise
+        if graph is not None:
+            added = itertools.takewhile(lambda n: n is not last, reversed(graph.nodes))
+            mark_written_bounds(written, added)
         if (
             func is tuple
             and len(args) == 1
@@ -4527,7 +4700,8 @@ class LiftGraphArgs:
         flat_values = [*self.flat_values]
         assert len(self.graph_indices) == len(args)
         for i, v in zip(self.graph_indices, args, strict=False):
-            flat_values[i] = _new_var(v) if copy_tensors else v
+            copy = copy_tensors or isinstance(v, torch.SymFloat)
+            flat_values[i] = _new_var(v) if copy else v
         return pytree.tree_unflatten(flat_values, self.spec)
 
     def get_graph_args(self) -> list[object]:
@@ -5074,6 +5248,247 @@ def warn_fast_math_unused(ops: list[str]) -> None:
         warning(exc.FastMathUnused(", ".join(ops)))
 
 
+def _traced_expr(value: object) -> sympy.Expr | None:
+    """``value`` (an int, a symbolic int, bool or float, or an FX node of
+    one) as the trace has it, before the shape environment replaced a
+    symbol of it by a value (``SymNode._expr``: ``b = n > 3`` keeps ``n``);
+    None for another value (a tensor's element)."""
+    if isinstance(value, torch.fx.Node):
+        value = value.meta.get("val")
+    if type(value) is int:
+        return sympy.Integer(value)
+    if isinstance(value, (torch.SymInt, torch.SymBool, torch.SymFloat)):
+        return cast("sympy.Expr", value.node._expr)
+    return None
+
+
+def _host_text(expr: sympy.Expr) -> str | None:
+    """``expr`` as host code from its symbols' host names, without the
+    shape environment's replacements; None where a symbol is no value of
+    the host function (the device loop computes it).  A name stands for
+    its symbol's kind (``named_symbol``): a float argument's symbol named
+    as an integer would print ``math.floor(s)`` as ``s``."""
+    origins = HostFunction.current().expr_to_origin
+    names = {}
+    for symbol in expr.free_symbols:
+        origin = origins.get(symbol)
+        if origin is None or not origin.origin.is_host():
+            return None
+        names[symbol] = named_symbol(
+            cast("sympy.Symbol", symbol), origin.origin.host_str()
+        )
+    return pexpr(expr.xreplace(names))
+
+
+def refuse_replaced_power_scalars(device_ir: DeviceIR) -> None:
+    """Refuse a kernel whose integer power has a scalar argument, exponent
+    or base, or a loop around it an extent, that the shape environment has
+    replaced by a value.  A comparison of a step argument with 1 does so
+    where the first call has 1 (``hl.grid(b, e, n)``: the device walk,
+    ``WalkDeviceAST``, compares the step of a grid from 0, code generation
+    that of any other):
+    the device code then computes with that value at every call, where
+    eager raises for a negative exponent, computes another power or runs
+    another number of iterations.  The powers are integer powers, which the
+    trees without these checks bind none of: an exponent's checks
+    (``settle_host_scalar_checks`` keeps them on their nodes) have a
+    ``refusal``, and a scalar without a check (a base, a bool exponent) is
+    recorded on its node with the extents of the loops around it, whatever
+    their step, under a branch as well (``INTEGER_POWER_SCALAR``).  Called
+    once the device code is generated, when every such replacement has been
+    made.  What is refused is a scalar or an extent that reaches the
+    lowering as a traced value; a tensor's size so replaced is refused too,
+    although dispatch keys it (``BoundKernel._guarded_input_facts``).  A
+    read of the argument after the device
+    loop that replaced it is the value already (``WalkDeviceAST.visit``
+    folds it), and the power computes with that value at every call
+    (KNOWN_GAPS.md, dispatch-does-not-key-guarded-values)."""
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            records = [
+                check
+                for check in node.meta.get(HOST_SCALAR_CHECKS, ())
+                if check.refusal
+            ]
+            if INTEGER_POWER_SCALAR in node.meta:
+                records.append(node.meta[INTEGER_POWER_SCALAR])
+            for check in records:
+                symbols = check.scalar.free_symbols.union(
+                    *(size.free_symbols for size in check.reached)
+                )
+                # A symbol that ``hl.specialize`` replaced is a key of the
+                # binding (``specialized_vars``): each value has its own.
+                replaced = sorted(
+                    origins[symbol].origin.host_str()
+                    for symbol in symbols
+                    if symbol in origins
+                    and symbol not in env.specialized_vars
+                    and env.shape_env.replace(symbol) != symbol
+                )
+                if not replaced:
+                    continue
+                name = replaced[0]
+                with node.meta["location"]:
+                    raise env.backend.unsupported(
+                        "an integer power whose scalar (its exponent or its "
+                        "base), or the extent of a loop around it, is an "
+                        f"argument `{name}` that the kernel also compares with a "
+                        "number where it is traced (a loop "
+                        f"`hl.grid(b, e, {name})` compares its step with 1): the "
+                        f"trace then holds `{name}` as its value at the first call, "
+                        "and the kernel would compute with that value at every "
+                        "call, where PyTorch computes with the argument and raises "
+                        "for a negative exponent. Step the loop by a number "
+                        "(`hl.grid(b, e, 2)`), or make the argument a value of the "
+                        f"kernel's binding (`{name} = hl.specialize({name})`)"
+                    )
+
+
+def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
+    """Keep the checks of host scalars (``HostScalarCheck``) of the
+    operations that the host function knows a launch to reach, and settle
+    the others.
+
+    The host function makes a check before the launch.  Eager raises when
+    it reaches the operation, which it does when every loop around the
+    operation has an iteration: a kept check records the sizes of those
+    loops (``reached``) and is made when all of them are positive.  Under a
+    branch (``if``, ``while``), or in a loop whose range or step the device
+    loop computes, the host function cannot tell whether the operation is
+    reached: the check is dropped (the kernel computes as it did without
+    one), or, when the check has a ``refusal``, the kernel is refused.
+    A check names its scalar and the sizes of its loops as the trace has
+    them (``_traced_expr``), so it reads the values of each call; a kept
+    check one of whose symbols the shape environment replaced by a value
+    is judged once the device code is generated
+    (``refuse_replaced_power_scalars``)."""
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
+
+    def sizes(
+        block_ids: Sequence[int], steps: Sequence[object]
+    ) -> tuple[sympy.Expr, ...] | None:
+        """For the loop over ``block_ids`` with ``steps``, the sizes that are
+        positive when it has an iteration: the extent of an ascending
+        dimension, and of a descending one its negation (the extent is the
+        end less the begin).  None when the host function cannot tell: an
+        extent that is no value of it, a step whose sign is not known."""
+        found = []
+        for block_id, step in zip(block_ids, steps, strict=True):
+            info = env.block_sizes[block_id]
+            if not isinstance(info.size, (int, torch.SymInt)):
+                return None
+            if not isinstance(step, int) or step == 0:
+                return None
+            # The extent as traced: a comparison of an argument with 1 can
+            # replace it by its value at the first call (``_traced_expr``).
+            numel = cast("sympy.Expr", _traced_expr(info.size))
+            if not all(
+                (origin := origins.get(symbol)) is not None and origin.origin.is_host()
+                for symbol in numel.free_symbols
+            ):
+                return None
+            found.append(numel if step > 0 else -numel)
+        return tuple(found)
+
+    reached: dict[int, tuple[sympy.Expr, ...]] = {}
+    pending: list[int] = []
+
+    def reach(
+        graph_id: int,
+        outer: tuple[sympy.Expr, ...],
+        block_ids: Sequence[int],
+        steps: Sequence[object],
+    ) -> None:
+        loop = sizes(block_ids, steps)
+        if loop is not None and graph_id not in reached:
+            reached[graph_id] = outer + loop
+            pending.append(graph_id)
+
+    for root_id, block_ids, root in zip(
+        device_ir.root_ids, device_ir.grid_block_ids, device_ir.root_nodes, strict=True
+    ):
+        # A top-level ``hl.grid`` runs one iteration a program, whatever its
+        # step, which the config spec holds where it is a literal
+        # (``literal_root_grid_steps``; None for any other step, whose sign
+        # the host function does not know).  A tile steps upward.
+        # pyrefly: ignore [missing-attribute]
+        inner = root.iter._type_info.inner
+        parts = inner.unpack() if isinstance(inner, SequenceType) else [inner]
+        steps: list[object] = []
+        for block_id, part in zip(block_ids, parts, strict=True):
+            if isinstance(part, GridIndexType):
+                steps.append(env.config_spec.literal_root_grid_steps[block_id])
+            else:
+                steps.append(1)
+        reach(root_id, (), block_ids, steps)
+    while pending:
+        graph_id = pending.pop()
+        for node in device_ir.graphs[graph_id].graph.nodes:
+            if node.op == "call_function" and _tracing_ops.is_for_loop_target(
+                node.target
+            ):
+                for child in control_flow_child_graph_ids(node):
+                    loop = device_ir.graphs[child]
+                    assert isinstance(loop, ForLoopGraphInfo)
+                    steps = [1] * len(loop.block_ids)
+                    if node.target is _tracing_ops._for_loop_step:
+                        steps = [1 if step is None else step for step in node.args[4]]
+                    reach(child, reached[graph_id], loop.block_ids, steps)
+
+    def extents(block_ids: Sequence[int]) -> tuple[sympy.Expr, ...]:
+        """The extents of the loop over ``block_ids`` as traced, whatever its
+        step: ``refuse_replaced_power_scalars`` reads their symbols alone."""
+        found = (_traced_expr(env.block_sizes[b].size) for b in block_ids)
+        return tuple(extent for extent in found if extent is not None)
+
+    # The extents of every loop around every graph, through branches as
+    # well: the scalar of an integer power that has no check (a base, a bool
+    # exponent) needs no reach for a check, and a loop extent around it that
+    # the shape environment replaced is refused wherever the power stands
+    # and whatever the loop's step (``refuse_replaced_power_scalars``).
+    around: dict[int, tuple[sympy.Expr, ...]] = {
+        root_id: extents(block_ids)
+        for root_id, block_ids in zip(
+            device_ir.root_ids, device_ir.grid_block_ids, strict=True
+        )
+    }
+    walk = list(around)
+    while walk:
+        graph_id = walk.pop()
+        for node in device_ir.graphs[graph_id].graph.nodes:
+            for child in control_flow_child_graph_ids(node):
+                if child in around:
+                    continue
+                own: tuple[sympy.Expr, ...] = ()
+                if _tracing_ops.is_for_loop_target(node.target):
+                    loop = device_ir.graphs[child]
+                    assert isinstance(loop, ForLoopGraphInfo)
+                    own = extents(loop.block_ids)
+                around[child] = around[graph_id] + own
+                walk.append(child)
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            checks = node.meta.pop(HOST_SCALAR_CHECKS, None)
+            if INTEGER_POWER_SCALAR in node.meta and info.graph_id in around:
+                node.meta[INTEGER_POWER_SCALAR] = node.meta[
+                    INTEGER_POWER_SCALAR
+                ]._replace(reached=around[info.graph_id])
+            if checks is None:
+                continue
+            if info.graph_id in reached:
+                node.meta[HOST_SCALAR_CHECKS] = [
+                    check._replace(reached=reached[info.graph_id]) for check in checks
+                ]
+                continue
+            for check in checks:
+                if check.refusal:
+                    with node.meta["location"]:
+                        raise env.backend.unsupported(check.refusal)
+
+
 def lower_to_device_ir(func: HostFunction) -> DeviceIR:
     device_ir = DeviceIR()
     device_ir.host_function = func
@@ -5103,6 +5518,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             raise exc.NoDeviceLoopsInKernel
         from ..language.random_ops import rewrite_implicit_random_ops
 
+        drop_written_bounds(graph.graph for graph in device_ir.graphs)
         # Resolve source-level sizes before RNG lowering introduces internal
         # size queries that identify physical tile coordinates.
         extents = restate_reduction_extents()
@@ -5144,6 +5560,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         with outer_nodes_of_placeholders(outer_nodes, nested_graphs):
             for graph in device_ir.graphs:
                 prepare_graph_lowerings(graph.graph)
+        settle_host_scalar_checks(device_ir)
         backend.rewrite_device_ir(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func, device_ir)
         pin_unflattened_loops(device_ir)
         is_pallas = CompileEnvironment.current().backend.name == "pallas"

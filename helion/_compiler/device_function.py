@@ -1878,6 +1878,62 @@ class DeviceFunction:
             )
         return name
 
+    def host_scalar_check(
+        self,
+        scalar: sympy.Expr,
+        failure: str,
+        message: str,
+        reached: tuple[sympy.Expr, ...] = (),
+    ) -> None:
+        """Raise a RuntimeError of ``message`` from the host function, before
+        the launch, when ``failure`` holds: a Python condition on ``{scalar}``,
+        the host scalar ``scalar`` as the host function names it.  It is a
+        check that eager makes when an op is called and device code cannot.
+        Eager reaches the op when the loops around it have an iteration: the
+        check is made when every size of ``reached`` is positive, and not at
+        all when one of them is known not to be.  Each check is made once."""
+        from .device_ir import _host_text
+
+        host = HostFunction.current()
+        # The scalar as the trace has it, before the shape environment
+        # replaced a symbol of it by its value at the first call, so that the
+        # check reads each call's value: by the host variable that holds it,
+        # else by its symbols' host names; a tunable without a host name
+        # takes the config's value.
+        origin = host.expr_to_origin.get(scalar)
+        if origin is not None and origin.origin.is_host():
+            text = origin.origin.host_str()
+        else:
+            text = _host_text(scalar) or host.sympy_expr(scalar, self.config)
+        condition = failure.format(scalar=text)
+        sizes = []
+        for size in reached:
+            if not size.is_number:
+                size_text = _host_text(size) or host.sympy_expr(size, self.config)
+                sizes.append(f"{size_text} > 0")
+            elif int(size) <= 0:
+                return
+        if sizes:
+            condition = " and ".join([*sizes, f"({condition})"])
+        # The builtin is named through the generated module's import of
+        # ``builtins`` (``import_from_module``, under an alias that no variable
+        # of the kernel has), as the root grid's checks name ``ValueError`` and
+        # ``OverflowError``: no name is reserved, so an argument or a local of
+        # the kernel may be called ``RuntimeError``, ``_RuntimeError`` or
+        # ``_global_source0``.  The import needs nothing of Helion, so
+        # Helion-free output raises too.
+        error = host.import_from_module(vars(builtins), "RuntimeError").host_str()
+        check = statement_from_string(
+            f"if {condition}:\n    raise {error}({message!r})"
+        )
+        statements = self.codegen.host_statements
+        if all(
+            ast.unparse(made) != ast.unparse(check)
+            for made in statements
+            if isinstance(made, ast.If)
+        ):
+            statements.append(check)
+
     def _format_constexpr_value(self, value: object) -> str:
         if isinstance(value, str):
             return value

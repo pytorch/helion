@@ -32,6 +32,7 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import lowering_input_nodes
+from .dtypes import cute_cast_text
 from .scalar_lowering import scalar_lowering_context
 
 if TYPE_CHECKING:
@@ -493,6 +494,15 @@ class RowFragmentEmitter:
                     raise self._unsupported(node, "ordinary lowering is not pointwise")
             if not isinstance(result, ast.AST):
                 raise self._unsupported(node, "pointwise result is not scalar")
+        if node.target in _CAST_TARGETS:
+            # A conversion that depends on what it converts (a float to
+            # uint64, an int8 or int16 to uint32: ``dtypes.cute_cast_text``).
+            source = _tensor(row_fragment_tensor_inputs(node)[0])
+            type_name = backend.dtype_str(output.dtype)
+            if source is not None:
+                text = cute_cast_text("{value}", type_name, source.dtype)
+                if text != cute_cast_text("{value}", type_name):
+                    return expr_from_string(text, value=result)
         return backend.cast_ast(result, output.dtype)
 
     def _emit_pointwise(self, node: Node) -> RowFragment:
@@ -641,8 +651,18 @@ class RowFragmentEmitter:
             accumulation_dtype = torch.float32
         dtype = backend.dtype_str(accumulation_dtype)
         output_dtype = backend.dtype_str(output.dtype)
+        # The reduction converts the source's elements itself: by their dtype,
+        # as ``.to`` does (a signed element that is narrower than an unsigned
+        # result is not zero-extended).  A source of the result's dtype keeps
+        # the direct text.
+        converts = reduction == "sum" and source.dtype != output.dtype
         if source.replicated:
-            self._add(f"{result.name}[0] = {output_dtype}({source.name}[0])")
+            element = f"{source.name}[0]"
+            if converts:
+                element = cute_cast_text(element, output_dtype, source.dtype)
+            else:
+                element = f"{output_dtype}({element})"
+            self._add(f"{result.name}[0] = {element}")
             return result
         fallback_guard = None
         if reduction == "max" and source.order is not None:
@@ -691,19 +711,20 @@ class RowFragmentEmitter:
                 return f"({left} if {condition} else {right})"
 
             input_value = f"{source.name}[{register}]"
-            if (
-                reduction == "sum"
-                and source.dtype != output.dtype
-                and accumulation_dtype != output.dtype
-            ):
+            if converts and accumulation_dtype != output.dtype:
                 # Explicit reduced-precision sums convert each input before
                 # widening it for accumulation, not just the final result.
-                input_value = f"{output_dtype}({input_value})"
+                input_value = cute_cast_text(input_value, output_dtype, source.dtype)
+                input_value = f"{dtype}({input_value})"
+            elif converts:
+                input_value = cute_cast_text(input_value, dtype, source.dtype)
+            else:
+                input_value = f"{dtype}({input_value})"
             self._add(
                 f"{accumulator} = {dtype}({identity})\n"
                 f"for {register} in cutlass.range_constexpr({source.num_registers}):\n"
                 f"    if ({self.valid_row}) and ({source.layout.column(register)} < {source.extent}):\n"
-                f"        {value} = {dtype}({input_value})\n"
+                f"        {value} = {input_value}\n"
                 f"        {accumulator} = {combine(accumulator, value)}"
             )
             for stage in range(source.layout.lanes.bit_length() - 1):

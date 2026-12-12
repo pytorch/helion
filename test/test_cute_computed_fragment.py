@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import ExitStack
 import itertools
 import math
+import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -6338,11 +6339,29 @@ def _completed_scan_source(x, threshold, kind="paired", threads=128, enabled=Tru
 
 
 def _completed_scan_model_source(source):
-    """Lift only full-mask shuffle-up into the existing lane scheduler."""
+    """Lift only full-mask shuffle-up into the existing lane scheduler, and
+    write a float32 constant that the kernel spells by its bits as that
+    float.
+
+    The backend writes a fill of a literal -0.0 as
+    ``cutlass.Int32(-2147483648).bitcast(cutlass.Float32)`` (the DSL's own
+    constant of it can be the 0.0 that the kernel made first).  The model's
+    ``cutlass.Int32`` is numpy's, which has no ``bitcast``."""
 
     class UpToIndex(ast.NodeTransformer):
         def visit_Call(self, node):
             node = self.generic_visit(node)
+            function = node.func
+            if (
+                isinstance(function, ast.Attribute)
+                and function.attr == "bitcast"
+                and isinstance(function.value, ast.Call)
+                and ast.unparse(function.value.func) == "cutlass.Int32"
+                and ast.unparse(node.args[0]) == "cutlass.Float32"
+            ):
+                bits = ast.literal_eval(function.value.args[0])
+                (value,) = struct.unpack("<f", struct.pack("<i", bits))
+                return ast.copy_location(ast.Constant(value), node)
             if ast.unparse(node.func) != "cute.arch.shuffle_sync_up":
                 return node
             keys = {k.arg: k.value for k in node.keywords}

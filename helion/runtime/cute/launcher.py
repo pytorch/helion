@@ -4441,6 +4441,7 @@ def _cute_arg_signature(
         args,
         _cute_kernel_param_is_constexpr(cute_kernel),
         _validate_cute_launcher_tensor if validate else _accept_launcher_tensor,
+        cute_kernel,
     )
 
 

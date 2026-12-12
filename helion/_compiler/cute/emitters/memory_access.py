@@ -40,6 +40,7 @@ from ..access_regions import access_address
 from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
 from ..cache_policy_loads import CachePolicy
+from ..dtypes import cute_unsigned_read
 from ..iota_utils import cute_arange_index_source
 from ..state import cute_codegen_state
 from ..tile_ops import cute_masked_block_end
@@ -1338,15 +1339,7 @@ def _cute_scalar_load_expr(
             f"{dtype_str}{kwargs})"
         )
     loaded = f"{_cute_scalar_pointer_expr(tensor_name, index_exprs)}.load()"
-    if dtype in (torch.uint8, torch.uint32):
-        # CuTe pointer offsets reconstruct signless MLIR integers as signed
-        # Numeric types. Restore the logical unsigned dtype before a masked
-        # zero joins the load or a later conversion extends its high bit.
-        from ...compile_environment import CompileEnvironment
-
-        dtype_str = CompileEnvironment.current().backend.dtype_str(dtype)
-        return f"{dtype_str}({loaded})"
-    return loaded
+    return cute_unsigned_read(loaded, dtype)
 
 
 def _cute_is_tile_scalar(

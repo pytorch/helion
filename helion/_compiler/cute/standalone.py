@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
+    import sympy
     from torch._guards import Source
 
     from ...runtime.kernel import BoundKernel
@@ -452,7 +453,11 @@ def _argument_schema(
         )
     constant = specialized_vars is not None
     if constant and isinstance(arg, (torch.SymBool, torch.SymInt, torch.SymFloat)):
-        constant = bool(arg._sympy_().free_symbols & specialized_vars)
+        # The symbols as traced: ``hl.specialize`` replaces its symbol by the
+        # value (``SymNode.expr`` reads the replacement), which would leave
+        # a specialized argument without the symbol that says so.
+        traced = cast("sympy.Basic", arg.node._expr)
+        constant = bool(traced.free_symbols & specialized_vars)
     if constant:
         if isinstance(arg, torch.device):
             return ("device", str(arg))
@@ -976,6 +981,92 @@ def check_standalone_export(bound: BoundKernel[Any]) -> None:
         raise NotImplementedError("Standalone CuTe export requires static_shapes=True")
 
 
+def _builtins_for_checks_alone(tree: ast.Module) -> set[str]:
+    """The aliases of the module's imports of ``builtins`` through which it
+    raises nothing but ``RuntimeError``, the host checks' builtin
+    (``DeviceFunction.host_scalar_check``).  A root grid's count checks raise
+    ``ValueError`` and ``OverflowError`` through the same import, and a
+    module with them stays refused: its host code reaches runtime functions
+    that the export has no copy of (``helion.runtime._grid_range_length``).
+    An annotation is no read: the module postpones its annotations, and the
+    alias avoids only the names of the code (``_unused_import_alias``), so
+    an annotation of the kernel's source can spell another module by it."""
+    aliases = {
+        alias.asname or alias.name
+        for statement in tree.body
+        if isinstance(statement, ast.Import)
+        for alias in statement.names
+        if alias.name == "builtins"
+    }
+    annotations: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and node.annotation is not None:
+            annotations.update(map(id, ast.walk(node.annotation)))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns:
+            annotations.update(map(id, ast.walk(node.returns)))
+        elif isinstance(node, ast.AnnAssign):
+            annotations.update(map(id, ast.walk(node.annotation)))
+    for node in ast.walk(tree):
+        if id(node) in annotations:
+            continue
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in aliases
+            and node.attr != "RuntimeError"
+        ):
+            aliases.discard(node.value.id)
+    return aliases
+
+
+def _is_host_check(statement: ast.stmt, builtins_aliases: set[str]) -> bool:
+    """Whether ``statement`` is a check that the host function makes before
+    the launch (``DeviceFunction.host_scalar_check``): ``if <condition>:
+    raise <alias>.RuntimeError(...)``, where ``<alias>`` is the module's
+    import of ``builtins``."""
+    if not (
+        isinstance(statement, ast.If)
+        and not statement.orelse
+        and len(statement.body) == 1
+        and isinstance(raised := statement.body[0], ast.Raise)
+        and isinstance(call := raised.exc, ast.Call)
+    ):
+        return False
+    error = call.func
+    return (
+        isinstance(error, ast.Attribute)
+        and error.attr == "RuntimeError"
+        and isinstance(error.value, ast.Name)
+        and error.value.id in builtins_aliases
+    )
+
+
+def _without_host_checks(source: str, kernel_name: str) -> str:
+    """``source`` with the host function's checks of its scalars left out
+    (``_is_host_check``), for the launch capture alone.  The capture runs
+    the host function with its float and bool arguments symbolic
+    (``_capture_launches``), where a condition on one cannot be decided
+    (``GuardOnDataDependentSymNode``) and making the argument concrete would
+    pin its value into the export; a check raises before any launch, so it
+    adds nothing to capture.  The exported module keeps the checks."""
+    tree = ast.parse(source)
+    aliases = {
+        alias.asname or alias.name
+        for statement in tree.body
+        if isinstance(statement, ast.Import)
+        for alias in statement.names
+        if alias.name == "builtins"
+    }
+    if not aliases:
+        return source
+    for statement in tree.body:
+        if isinstance(statement, ast.FunctionDef) and statement.name == kernel_name:
+            statement.body = [
+                kept for kept in statement.body if not _is_host_check(kept, aliases)
+            ]
+    return ast.unparse(tree)
+
+
 def build_standalone_code(
     bound: BoundKernel[Any], import_lines: list[str], body_root: ast.Module
 ) -> ast.Module:
@@ -1008,11 +1099,15 @@ def build_standalone_code(
         + ast.unparse(body_root)
     )
     wrappers, launch_specs, pinned = _capture_launches(
-        bound, source, pointer_residues, _scalar_values(bound)
+        bound,
+        _without_host_checks(source, bound.kernel.name),
+        pointer_residues,
+        _scalar_values(bound),
     )
     helpers = _Helpers()
     tree = ast.parse(source)
     statements = []
+    builtins_for_checks = _builtins_for_checks_alone(tree)
     for statement in tree.body:
         if isinstance(statement, ast.ImportFrom) and statement.module in (
             "__future__",
@@ -1024,9 +1119,19 @@ def build_standalone_code(
         ):
             continue
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            # The module's import of ``builtins`` is the compiler's own, a
+            # standard-library module, which the exported module imports as
+            # well: taken where the module raises only the host checks'
+            # RuntimeError through it (``_builtins_for_checks_alone``).
             if any(
                 alias.asname == "_source_module"
-                or (alias.asname or "").startswith("_global_source")
+                or (
+                    (alias.asname or "").startswith("_global_source")
+                    and not (
+                        isinstance(statement, ast.Import)
+                        and (alias.asname or alias.name) in builtins_for_checks
+                    )
+                )
                 for alias in statement.names
             ):
                 raise NotImplementedError(

@@ -31,8 +31,12 @@ from helion.runtime.cute.compile_cache import merge_default_compile_options
 pytestmark = pytest.mark.cpu_only
 
 IEEE_QUOTIENT = "rounding=cute.math.RoundingMode.NEAREST_EVEN"
-# A truncated or floored float64 quotient: IEEE as ``/``, spelled as a call.
+# A truncated float64 quotient: IEEE as ``/``, spelled as a call.  A floored
+# one divides the dividend less its remainder the same way.
 FLOAT64_QUOTIENT = "= cute.math.div(cutlass.Float64(load), cutlass.Float64(load_1))"
+FLOORED_FLOAT64_QUOTIENT = re.compile(
+    r"= cute\.math\.div\(cutlass\.Float64\(v_\d+\), cutlass\.Float64\(load_1\)\)"
+)
 
 
 def _divide(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -90,6 +94,13 @@ def _truncated_by_a_literal(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
         out[tile] = torch.div(x[tile], 49.0, rounding_mode="trunc")
+    return out
+
+
+def _floor_of_a_literal(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 7.0 // x[tile]
     return out
 
 
@@ -247,7 +258,10 @@ def test_fast_math_keeps_a_rounded_quotient_by_an_invariant_divisor() -> None:
     # the same division spelled as a call.
     for fn in (_truncated_by_a_scalar, _floored_by_a_scalar):
         code = _code(fn, torch.float64, config=lanes, fast_math=True)
-        assert FLOAT64_QUOTIENT in code, code
+        if fn is _truncated_by_a_scalar:
+            assert FLOAT64_QUOTIENT in code, code
+        else:
+            assert FLOORED_FLOAT64_QUOTIENT.search(code), code
         assert "_helion_inv_div" not in code
     # A plain quotient by the same divisor is a ``/`` it rewrites.
     for dtype in (torch.bfloat16, torch.float64):
@@ -265,6 +279,18 @@ def test_a_float64_truncated_quotient_keeps_its_division() -> None:
     # an fp32, where ``/`` converts it: the operands are spelled float64.
     literal = _code(_truncated_by_a_literal, torch.float64)
     assert "= cute.math.div(cutlass.Float64(load), cutlass.Float64(v_0))" in literal
+
+
+def test_a_float64_floor_division_selects_typed_values() -> None:
+    # A conditional expression of the DSL takes two values of one type and
+    # reads a number literal as an fp32: a literal dividend, which a zero
+    # divisor selects, is spelled float64.  (A float64 ``//`` did not compile
+    # while Inductor's lowering selected its bare -1.0 and NaN.)
+    code = _code(_floor_of_a_literal, torch.float64)
+    (dividend,) = re.findall(r"(v_\d+) = cutlass\.Float64\(v_\d+\)\n", code)
+    assert re.search(rf" = v_\d+ if v_\d+ else {dividend}\n", code), code
+    # Every other value it selects is computed from a float64.
+    assert not re.search(r" if v_\d+ else -?[\d.]+\n", code), code
 
 
 def test_fast_math_divides_approximately_in_fp32() -> None:

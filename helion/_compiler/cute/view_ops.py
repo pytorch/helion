@@ -1029,16 +1029,20 @@ def _cast_reread(
     ctx: LoweringContext, inner: ast.AST, source: torch.fx.Node, dtype: torch.dtype
 ) -> ast.AST:
     """``inner``, a re-read of ``source``, cast to ``dtype`` as the chain's
-    cast does: an integer or a bool through ``integer_to_float_expr``."""
+    cast does: an integer or a bool to a float through
+    ``integer_to_float_expr``, and to an unsigned dtype by what the element
+    is (``conversion_by_source_expr``: an int8 that holds -5 is 2**32 - 5 as
+    a uint32, where the direct cast zero-extends it to 251).  A float target
+    is converted by the first and an unsigned one by the second: no element
+    takes both."""
+    from .handler_ops import conversion_by_source_expr
     from .handler_ops import integer_to_float_expr
 
     src = source.meta.get("val")
-    converted = integer_to_float_expr(
-        inner,
-        dtype,
-        src.dtype if isinstance(src, torch.Tensor) else None,
-        ctx.cg.device_function,
-    )
+    src_dtype = src.dtype if isinstance(src, torch.Tensor) else None
+    converted = integer_to_float_expr(inner, dtype, src_dtype, ctx.cg.device_function)
+    if converted is None:
+        converted = conversion_by_source_expr(inner, dtype, src_dtype)
     if converted is not None:
         return converted
     return CompileEnvironment.current().backend.cast_ast(inner, dtype)

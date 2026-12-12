@@ -30,6 +30,7 @@ from torch.fx.node import map_arg
 from ... import exc
 from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
+from .dtypes import cute_cast_text
 from .register_tensor import emit_register_tensor
 from .register_tensor import plan_register_tensor
 from .row_fragment import RowFragment
@@ -850,16 +851,27 @@ class RegisterProgramEmitter:
         identity = "1" if kind == "all" else "0"
         operation = {"sum": "+", "any": "|", "all": "&"}[kind]
         accumulator = self._assign(f"{dtype}({identity})")
+        source = cast("Node", node.args[0]).meta.get("val")
+        source_dtype = source.dtype if isinstance(source, torch.Tensor) else None
         for value in values:
             if kind != "sum":
                 value = f"({value} != 0)"
+                summand = f"{dtype}({value})"
             elif accumulator_dtype != output_dtype:
                 # An explicit reduction dtype converts inputs before summing;
                 # reduced-precision sums still accumulate those values in FP32.
-                value = f"{self.dtype_str(output_dtype)}({value})"
-            accumulator = self._assign(
-                f"{dtype}({accumulator} {operation} {dtype}({value}))"
-            )
+                value = cute_cast_text(
+                    value, self.dtype_str(output_dtype), source_dtype
+                )
+                summand = f"{dtype}({value})"
+            elif source_dtype == output_dtype:
+                summand = f"{dtype}({value})"
+            else:
+                # The summands of ``sum(dtype=...)`` are the source's elements,
+                # converted as ``.to`` converts them: a signed element that is
+                # narrower than an unsigned sum's dtype is not zero-extended.
+                summand = cute_cast_text(value, dtype, source_dtype)
+            accumulator = self._assign(f"{dtype}({accumulator} {operation} {summand})")
         for stage in range(groups.bit_length() - 1):
             peer = self._assign(
                 f"cute.arch.shuffle_sync_bfly({accumulator}, offset={1 << stage})"
@@ -868,10 +880,14 @@ class RegisterProgramEmitter:
         if kind != "sum":
             result = self._assign(f"({accumulator} != 0)")
             if output_dtype != torch.bool:
-                result = self._assign(f"{self.dtype_str(output_dtype)}({result})")
+                result = self._assign(
+                    cute_cast_text(result, self.dtype_str(output_dtype))
+                )
             return result
         if accumulator_dtype != output_dtype:
-            return self._assign(f"{self.dtype_str(output_dtype)}({accumulator})")
+            return self._assign(
+                cute_cast_text(accumulator, self.dtype_str(output_dtype))
+            )
         return accumulator
 
     def _emit_reduction(self, node: Node, values: _Lanes) -> str:
@@ -1337,14 +1353,14 @@ def emit_register_program(
     def scalar(node: Node, arguments: list[str], add: Callable[[str], None]) -> str:
         if node.target in (torch.ops.aten._to_copy.default, torch.ops.aten.view.dtype):
             dtype = cast("torch.Tensor", node.meta["val"]).dtype
+            source = cast("Node", node.args[0]).meta["val"]
             if node.target is torch.ops.aten.view.dtype:
-                source = cast("Node", node.args[0]).meta["val"]
                 if source.dtype.itemsize != dtype.itemsize:
                     raise exc.BackendUnsupported(
                         "cute", "register bitcast changes element size"
                     )
                 return f"({arguments[0]}).bitcast({backend.dtype_str(dtype)})"
-            return f"{backend.dtype_str(dtype)}({arguments[0]})"
+            return cute_cast_text(arguments[0], backend.dtype_str(dtype), source.dtype)
         statements: list[ast.AST] = []
         with cg.set_statements(statements):
             result = pointwise.emit_pointwise_scalar(

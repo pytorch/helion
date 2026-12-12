@@ -709,24 +709,25 @@ _EXCHANGES: list[
         128,
         (_FOLDS, _FOLDS, _FOLDS),
     ),
-    # a value of ``torch.uint64`` is a ``cutlass.Int64`` in generated code:
-    # the emitted function subtracts where its left operand is negative,
-    # and the kernel's, for which no unsigned value is below zero, adds;
+    # A value of ``torch.uint64`` is a ``cutlass.Uint64`` in generated code,
+    # for which, as for the kernel, no unsigned value is below zero: the
+    # emitted function is the kernel's, a sum through floating point, which
+    # keeps the fold unless a config names the warp scan.
     (
         "a value through torch.uint64 in the combine function",
         _scan_of,
         _elements(torch.int64, "a value through uint64"),
         128,
-        (_FOLDS, _FOLDS, _FOLDS),
+        (_FOLDS, _FOLDS, _SCANS),
     ),
-    # the streams are values of the function too: a scan of such elements
-    # is the scan of ``cutlass.Int64`` elements in generated code.
+    # Unsigned 64-bit totals take their type back as the other unsigned
+    # totals do (``scan_ops._cute_warp_total``).
     (
         "a sum of unsigned 64-bit integers",
         _scan_of,
         _elements(torch.uint64, "a sum"),
         128,
-        (_FOLDS, _FOLDS, _FOLDS),
+        (_SCANS, _FOLDS, _SCANS),
     ),
     # With unsigned elements such a scan is refused
     # (``scan_ops._unsigned_warp_scan_refusal``), before any exchange.

@@ -22,6 +22,7 @@ import torch
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
+from helion._compiler.cute.standalone import _builtins_for_checks_alone
 from helion._compiler.cute.standalone import _check_staged_operand_alignment
 from helion._compiler.cute.standalone import _concretize_needed_scalars
 from helion._compiler.cute.standalone import _constexpr_schema
@@ -505,6 +506,40 @@ def test_under_aligned_staged_operands_are_refused() -> None:
         )
 
 
+def test_the_exported_launcher_refuses_an_int_that_int64_cannot_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exported wrapper takes a runtime int as ``cutlass.Int64``, as
+    Helion's launcher's does: a launch whose int argument does not fit
+    raises before the wrapper is compiled or called.  The module's own
+    arguments are not launch arguments: an int that only host code reads
+    (``m = n // 2``) is taken at any size, as Helion takes it."""
+
+    def _helion_kernel(n: int) -> None:
+        pass
+
+    monkeypatch.setitem(
+        standalone_launcher._STANDALONE_LAUNCHES,
+        "_helion_kernel",
+        ((("scalar", "int"),), None, (256, 1, 1), None, None),
+    )
+    for value in (2**63, 2**64 - 1, -(2**63) - 1):
+        _standalone_validate(value, ("scalar", "int"))
+        with pytest.raises(
+            OverflowError,
+            match=(
+                "The int argument `n` of the CuTe kernel _helion_kernel is "
+                f"{value}, which does not fit in int64"
+            ),
+        ):
+            standalone_launcher._default_cute_launcher(_helion_kernel, (1,), value)
+    # An int that fits gets past the check, to the launch's own: no tensor
+    # names a device.
+    for value in (2**62, 2**63 - 1, -(2**63)):
+        with pytest.raises(ValueError, match="must share one CUDA device"):
+            standalone_launcher._default_cute_launcher(_helion_kernel, (1,), value)
+
+
 def test_drop_parameters_keeps_defaults_aligned() -> None:
     """Dropping parameters (callables the export compiles in) keeps every
     remaining default with its parameter: positional-only, defaulted and
@@ -718,8 +753,8 @@ def test_a_non_finite_constexpr_scalar_is_not_exported() -> None:
 
 
 def test_float_constants_match_exactly() -> None:
-    """A pinned bool or float matches like the launcher's keys: by type,
-    floats to the sign of zero, and a NaN by its bits."""
+    """A pinned int, bool or float matches like the launcher's keys: by
+    type, floats to the sign of zero, and a NaN by its bits."""
     _standalone_validate(0.0, ("constant", 0.0))
     _standalone_validate(float("nan"), ("constant", float("nan")))
     _standalone_validate(True, ("constant", True))
@@ -731,6 +766,8 @@ def test_float_constants_match_exactly() -> None:
         (0, ("scalar_constexpr", "float", -0.0, -0.0)),
         (1, ("constant", True)),
         (1.0, ("constant", True)),
+        (2.0, ("constant", 2)),
+        (True, ("constant", 1)),
         (-float("nan"), ("constant", float("nan"))),
         (_PAYLOAD_NAN, ("constant", float("nan"))),
         (float("inf"), ("constant", float("nan"))),
@@ -783,3 +820,185 @@ def test_exports_no_config_has_are_refused_before_code_is_generated() -> None:
         generate_ast.assert_not_called()
         assert dict(bound.env.shape_env.replacements) == recorded
         assert bound.to_code(config) == fresh.to_code(config)
+
+
+def _export_on_the_cpu(kernel: helion.Kernel, args: tuple[object, ...]) -> str:
+    """``kernel``'s Helion-free CuTe export for ``args``, bound on the CPU;
+    the launch capture reads the device's SM count, the B200's as cpu_bind
+    models it."""
+    with (
+        cpu_render_target(),
+        patch(
+            "torch.cuda.get_device_properties",
+            return_value=types.SimpleNamespace(multi_processor_count=148),
+        ),
+    ):
+        bound = cpu_bind(kernel, args)
+        return bound.to_code(
+            bound.config_spec.default_config(),
+            options=helion.OutputCodeOptions(allow_helion_deps=False),
+        )
+
+
+def _load_on_the_cpu(
+    code: str, path: Path, monkeypatch: pytest.MonkeyPatch
+) -> types.ModuleType:
+    """The exported module ``code``, imported without Helion, with its checks
+    of CUDA arguments of the exported layout left out."""
+    path.write_text(code)
+    monkeypatch.setitem(sys.modules, "helion", None)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_standalone_validate_args", lambda *args: None)
+    monkeypatch.setattr(module, "_standalone_validate_alignment", lambda *args: None)
+    return module
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _half_power_by_a_float(x: torch.Tensor, p: float) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] ** p
+    return out
+
+
+def test_a_power_with_a_host_check_exports_without_helion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host function checks the float exponent of an fp16 power through
+    the generated module's import of ``builtins``.  The export keeps the
+    import and the check (its launch capture runs the host function without
+    it, as it cannot decide a condition on a float argument that it holds
+    symbolic): the exported function raises eager's error at an exponent
+    that fp16 cannot hold, before the launch, and launches at one that it
+    can."""
+    x = torch.ones(64, dtype=torch.float16)
+    code = _export_on_the_cpu(_half_power_by_a_float, (x, 2.0))
+    assert "import builtins as _global_source0" in code
+    module = _load_on_the_cpu(code, tmp_path / "exported_power.py", monkeypatch)
+    launches: list[tuple[object, ...]] = []
+
+    def launcher(*args: object, **kwargs: object) -> None:
+        launches.append(args)
+
+    module._half_power_by_a_float(x, 2.0, _launcher=launcher)
+    assert len(launches) == 1
+    with pytest.raises(
+        RuntimeError,
+        match="^value cannot be converted to type c10::Half without overflow$",
+    ):
+        module._half_power_by_a_float(x, 1e5, _launcher=launcher)
+    assert len(launches) == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _root_grid_over_an_argument(x: torch.Tensor, n: int) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for i in hl.grid(n):
+        out[i] = x[i] + 1
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _root_grid_stepped_by_an_argument(x: torch.Tensor, n: int) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for i in hl.grid(0, x.size(0), n):
+        out[i] = x[i] + 1
+    return out
+
+
+def test_a_root_grids_count_checks_keep_the_export_refused() -> None:
+    """A root grid over an int argument, and one stepped by an argument,
+    raise their count checks' ``OverflowError`` and ``ValueError`` through the
+    module's import of ``builtins``; the export takes that import for the
+    host checks' ``RuntimeError`` alone, and refuses these as before (one
+    counts its programs with ``helion.runtime._grid_range_length``, which the
+    export has no copy of)."""
+    x = torch.ones(64, dtype=torch.float16)
+    for kernel, args in (
+        (_root_grid_over_an_argument, (x, 8)),
+        (_root_grid_stepped_by_an_argument, (x, 2)),
+    ):
+        with pytest.raises(
+            NotImplementedError,
+            match="cannot import values from the original kernel module",
+        ):
+            _export_on_the_cpu(kernel, args)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _half_power_on_an_axis(
+    x: torch.Tensor, p: float, axis: helion.language.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(axis)):
+        out[tile] = x[tile] ** p
+    return out
+
+
+def test_an_annotation_spelled_in_full_is_no_read_of_the_export() -> None:
+    """An argument annotated `helion.language.constexpr` keeps its annotation
+    in the host function, which the exported module never evaluates: the
+    power with its host check exports."""
+    x = torch.ones(64, dtype=torch.float16)
+    code = _export_on_the_cpu(_half_power_on_an_axis, (x, 2.0, 0))
+    assert "import builtins as _global_source0" in code
+
+
+def test_the_builtins_alias_is_read_outside_annotations() -> None:
+    """The alias of the module's ``builtins`` avoids the names of the code
+    alone, so an annotation of the kernel's source can spell another module
+    by it (`x: _global_source0.Tensor`): the postponed annotation is no read
+    of it, an argument's, a return's or an assignment's.  A read in the
+    code, in a default and in a decorator is one, evaluated when the module
+    runs: only ``RuntimeError`` keeps the alias."""
+    head = "import builtins as _global_source0\n"
+    check = "    if p < 0:\n        raise _global_source0.RuntimeError('p')\n"
+    kept = (
+        "def k(x: _global_source0.Tensor, p) -> _global_source0.Tensor:\n"
+        "    y: _global_source0.Tensor = x\n" + check,
+        "def k(x, *rest: _global_source0.Tensor, **more: _global_source0.T):\n" + check,
+    )
+    for body in kept:
+        assert _builtins_for_checks_alone(ast.parse(head + body)) == {"_global_source0"}
+    dropped = (
+        "def k(x, p):\n" + check + "    raise _global_source0.ValueError('p')\n",
+        "def k(x, p=_global_source0.len):\n" + check,
+        "@_global_source0.staticmethod\ndef k(x, p):\n" + check,
+    )
+    for body in dropped:
+        assert _builtins_for_checks_alone(ast.parse(head + body)) == set()
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_by_a_specialized_int(x: torch.Tensor, k: int) -> torch.Tensor:
+    k = hl.specialize(k)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * k
+    return out
+
+
+def test_a_specialized_int_is_exported_as_a_constant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``hl.specialize`` replaces the argument's symbol by its value, and the
+    device code holds the value: the export records the argument as that
+    constant, by the symbols of its expression as traced, so the exported
+    module refuses a call with another value, where it multiplied by the
+    first."""
+    x = torch.ones(64, dtype=torch.float32)
+    code = _export_on_the_cpu(_scaled_by_a_specialized_int, (x, 2))
+    module = _load_on_the_cpu(code, tmp_path / "exported_scaled.py", monkeypatch)
+    entry = module._STANDALONE_ARGUMENTS[1]
+    assert entry == ("constant", 2)
+    assert type(entry[1]) is int
+    _standalone_validate(2, entry)
+    for other in (3, 2.0):
+        with pytest.raises(
+            ValueError, match="does not match the exported CuTe constant 2"
+        ):
+            _standalone_validate(other, entry)

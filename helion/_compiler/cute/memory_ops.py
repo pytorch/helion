@@ -97,6 +97,8 @@ from .cute_reshape import run_deferred_rebound_checks
 from .cute_reshape import store_rebound_dims
 from .cute_reshape import tcgen05_rebound_store_error
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_read
 from .emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
 from .emitters.lane_packets import _CUTE_TILE_BYTE_PACKET_WIDTHS
 from .emitters.lane_packets import _CUTE_VECTOR_DTYPES
@@ -145,6 +147,7 @@ from .indexing import match_cute_shifted_tile_index
 from .indexing import unwrap_cute_broadcast_index
 from .iota_utils import cute_free_arange_lanes
 from .state import cute_codegen_state
+from .state import cute_env_state
 from .store_only_loads import load_fill_is_dead
 from .store_only_loads import reduction_lane_fill_is_dead
 from .store_only_loads import rolled_reduction_copies
@@ -2639,7 +2642,9 @@ def _cute_affine_range_expr(
         return None
     expr = f"({affine.factor}) * ({index_var}) + cutlass.Int32({lane_var})"
     if dtype is not None:
-        expr = f"{CompileEnvironment.current().backend.dtype_str(dtype)}({expr})"
+        expr = cute_cast_text(
+            expr, CompileEnvironment.current().backend.dtype_str(dtype)
+        )
     return expr
 
 
@@ -3242,6 +3247,11 @@ def _codegen_cute_store_loaded_index_trailing_slices(
 
     if value_node.target is not load or len(value_node.args) < 2:
         return None
+    if len(value_node.args) > 2 and value_node.args[2] is not None:
+        # The load's ``extra_mask`` reads zero where it is unset; the copy
+        # below masks the source by its index alone, so the regular store
+        # takes a masked load.
+        return None
     source_tensor_node = value_node.args[0]
     if not isinstance(source_tensor_node, torch.fx.Node):
         return None
@@ -3343,7 +3353,9 @@ def _codegen_cute_store_loaded_index_trailing_slices(
     )
     masks = [mask for mask in (source_mask, target_mask) if mask is not None]
     mask_expr = " and ".join(f"({mask})" for mask in masks) if masks else None
-    load_expr = f"{source_name}[{', '.join(source_indices)}]"
+    load_expr = cute_unsigned_read(
+        f"{source_name}[{', '.join(source_indices)}]", source_tensor.dtype
+    )
     if mask_expr is not None:
         load_expr = f"({load_expr} if {mask_expr} else {source_dtype}(0))"
     store_expr = (
@@ -5362,15 +5374,20 @@ def _(state: CodegenState) -> ast.AST:
     site, value_readdressed, topk = _store_access_site(
         state, tensor, subscript, ast_subscript, extra_mask
     )
-    from .handler_ops import integer_to_float_expr
+    from .handler_ops import converted_scalar
     from .handler_ops import scalar_value_dtype
 
     backend = CompileEnvironment.current().backend
     target_dtype = backend.dtype_str(tensor.dtype)
-    # An integer or a bool scalar (a SymInt) becomes a float as in the
-    # pointwise lowering, where MLIR could fold an 8-bit float conversion into
-    # it; a tensor value already has the target's dtype.
-    converted = integer_to_float_expr(
+    # A scalar is converted as the operand of a pointwise operation is
+    # (``converted_scalar``).  To a 16-bit float dtype it is rounded as
+    # eager stores it, by eager: a literal here, a constant of the config
+    # when the kernel is traced.  An fp32 store keeps the DSL's conversion
+    # of a float, and takes an int as eager converts it.  An integer or a
+    # bool scalar (a SymInt) becomes a float as in the pointwise lowering,
+    # where MLIR could fold an 8-bit float conversion into it; a tensor
+    # value already has the target's dtype.
+    converted = converted_scalar(
         value,
         tensor.dtype,
         scalar_value_dtype(state.proxy_arg(2)),
@@ -10008,12 +10025,30 @@ def _(state: CodegenState) -> object:
         address = StackTensorAddress.from_site(
             state, tensor, subscript, ast_subscript, extra_mask, for_store=False
         )
-        return _cute_masked_value_expr(
-            f"({ast.unparse(address.pointer)}).load()",
-            address.mask,
-            dtype=tensor[0].dtype,
-            zero=address.target_dtype,
+        read = f"({ast.unparse(address.pointer)}).load()"
+        restored = cute_unsigned_read("{value}", tensor[0].dtype)
+        if (
+            restored == "{value}"
+            or cute_env_state(CompileEnvironment.current()).uses_unsigned_member_values
+        ):
+            # A kernel that computes on unsigned members keeps their signed
+            # words and restores them where they are computed on
+            # (``handler_ops.prepare_integer_promotions``).
+            return _cute_masked_value_expr(
+                read,
+                address.mask,
+                dtype=tensor[0].dtype,
+                zero=address.target_dtype,
+            )
+        # The DSL reads an unsigned element as the signed integer of its
+        # width: the masked zero joins the read in that type, and the
+        # selected value takes the element's type, so the load stays an arm
+        # of the select.
+        signed = restored.removesuffix("({value})").replace("Uint", "Int")
+        masked = _cute_masked_value_expr(
+            read, address.mask, dtype=tensor[0].dtype, zero=signed
         )
+        return expr_from_string(restored, value=masked)
     if not isinstance(tensor, torch.Tensor):
         raise exc.BackendUnsupported("cute", f"load tensor type: {type(tensor)}")
 

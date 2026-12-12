@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import symtable
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -251,6 +252,76 @@ def private_module_statements(
     ]
     ast.fix_missing_locations(module)
     return module.body
+
+
+def inlined_module_statements(source: str, name: str) -> list[ast.stmt]:
+    """Module ``source`` inlined as a module object ``name`` of its own, as
+    AST statements, for generated code that needs the module itself and not
+    some of its names on a namespace: the device helpers that a Triton
+    kernel calls.
+
+    The module's statements become the body of a function ``_define_<name>``
+    that declares every name they bind ``global``: the names that Python's
+    symbol table has as assigned or imported in the module's own scope
+    (definitions, assignments, imports, loop and ``with`` targets, also under
+    an ``if``).  The function is never called: its code runs once with the
+    new module's namespace for its globals, and the function is deleted.  So
+    the names land in that module and not in the generated one, where they
+    could clash with the kernel, and every function of the source has the
+    module's namespace for its globals, as in the imported module: a helper
+    finds the module's imports and its other functions there.  (In the
+    factory of :func:`private_module_statements` it would find them in a
+    closure, which Triton's compiler follows and its CPU interpreter does
+    not.)
+    """
+    statements = [
+        _UnannotatedModuleScope().visit(stmt)
+        for stmt in ast.parse(source).body
+        if not _is_future_import(stmt) and not _is_docstring_expr(stmt)
+    ]
+    scope = symtable.symtable(
+        ast.unparse(ast.Module(body=statements, type_ignores=[])), name, "exec"
+    )
+    names = sorted(
+        symbol.get_name()
+        for symbol in scope.get_symbols()
+        if symbol.is_assigned() or symbol.is_imported()
+    )
+    module = ast.parse(
+        f"def _define_{name}():\n"
+        "    pass\n"
+        f"{name} = types.ModuleType({name!r})\n"
+        f"types.FunctionType(_define_{name}.__code__, vars({name}))()\n"
+        f"del _define_{name}\n"
+    )
+    define = module.body[0]
+    assert isinstance(define, ast.FunctionDef)
+    if statements:
+        define.body = [*([ast.Global(names=names)] if names else []), *statements]
+    ast.fix_missing_locations(module)
+    return module.body
+
+
+class _UnannotatedModuleScope(ast.NodeTransformer):
+    """A module-scope ``name: T = value`` as ``name = value`` (a bare
+    ``name: T`` as ``pass``): a name that is declared ``global`` cannot be
+    annotated.  A function's and a class's body are other scopes."""
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        if node.value is None:
+            return ast.copy_location(ast.Pass(), node)
+        return ast.copy_location(
+            ast.Assign(targets=[node.target], value=node.value), node
+        )
 
 
 def dependency_free_runtime_source(info: LauncherInfo, body: ast.AST) -> str:

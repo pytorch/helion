@@ -249,6 +249,16 @@ def cute_cancelling_math(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute")
+def cute_hypot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([2, *x.shape], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size()):
+        value = torch.hypot(x[tile], y[tile])
+        out[0, tile] = value
+        out[1, tile] = value + y[tile]
+    return out
+
+
 def _exp(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size()):
@@ -12424,6 +12434,66 @@ class TestCuteBackend(TestCase):
         torch.testing.assert_close(out, expected, rtol=1e-6, atol=0, equal_nan=True)
         for name in ("erfc", "expm1", "log1p", "exp2"):
             self.assertIn(f"cute.math.{name}(", code)
+
+    def test_pointwise_hypot_is_eagers(self) -> None:
+        # The CUDA math library's hypotf and hypot, eager's: the operands are
+        # scaled by a power of two, the sum of their squares is one fma, and
+        # fp32 takes its correctly rounded root.  A 16-bit result is the fp32
+        # one rounded.  The sum after it is not fused with its last multiply.
+        generator = torch.Generator().manual_seed(0)
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                info = torch.finfo(dtype)
+                special = torch.tensor(
+                    [
+                        *(0.0, -0.0, 1.0, -3.0, 4.0, 255.0, 60000.0),
+                        *(float("inf"), -float("inf"), float("nan"), -float("nan")),
+                        # The largest and the smallest numbers, and subnormals.
+                        *(info.max, -info.max, info.max / 2, info.tiny),
+                        *(info.tiny / 4, -info.tiny / 64),
+                    ],
+                    dtype=torch.float64,
+                )
+                # Multiples (a, b) of the smallest fp32 subnormal with
+                # a * a + b * b = n * (n + 1): the root rounds to n + 1 / 2,
+                # so the last multiply of the library's hypotf rounds a tie.
+                ties = torch.tensor(
+                    [[2091.0, 2097.0, 2209.0], [165.0, 189.0, 47.0]],
+                    dtype=torch.float64,
+                ).mul(2.0**-149)
+                # Exponents over the dtype's whole range, the two operands'
+                # at most four apart: both squares count in most sums.
+                low = math.frexp(info.tiny)[1] - 12
+                high = math.frexp(info.max)[1]
+                exponent = torch.randint(low, high, (4096,), generator=generator)
+                apart = torch.randint(-4, 5, (4096,), generator=generator)
+                mantissa = torch.randn(
+                    2, 4096, generator=generator, dtype=torch.float64
+                )
+                x = torch.cat(
+                    [
+                        special.repeat_interleave(len(special)),
+                        ties[0],
+                        torch.ldexp(mantissa[0], exponent),
+                    ]
+                ).to(device=DEVICE, dtype=dtype)
+                y = torch.cat(
+                    [
+                        special.repeat(len(special)),
+                        ties[1],
+                        torch.ldexp(mantissa[1], exponent + apart),
+                    ]
+                ).to(device=DEVICE, dtype=dtype)
+                code, out = code_and_output(cute_hypot, (x, y))
+                expected = torch.hypot(x, y)
+                torch.testing.assert_close(
+                    out,
+                    torch.stack([expected, expected + y]),
+                    rtol=0,
+                    atol=0,
+                    equal_nan=True,
+                )
+                self.assertIn("_cute_hypot(", code)
 
     def test_pointwise_exp_reduces_its_argument_exactly(self) -> None:
         # exp2(x * log2(e)) rounds the product first: 2 + 1.17 |x| ulp, about

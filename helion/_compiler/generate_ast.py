@@ -1188,6 +1188,17 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             assert not node.orelse
 
             assert node._root_id is not None
+            if node._root_id == 0:
+                # The checks of host scalars that nodes of the device loops
+                # ask for (``HostScalarCheck``), before the launch: those of
+                # the operations that the launch is known to reach
+                # (``settle_host_scalar_checks``), in the order the program
+                # reaches them.  No host statement stands between two device
+                # loops, so every such scalar has its value here.
+                for check in self.host_function.device_ir.host_scalar_checks():
+                    self.device_function.host_scalar_check(
+                        check.scalar, check.failure, check.message, check.reached
+                    )
             if len(self.host_function.device_ir.root_ids) == 1:
                 body = self.device_function.body
             else:
@@ -1634,13 +1645,15 @@ def generate_ast(
     per-pass state of the memory transforms lives on the pass's
     ``GenerateAST`` (``prologue_first_indexing``), so a retry starts it afresh.
     """
+    from .device_ir import refuse_replaced_power_scalars
+
     prefix_length = len(_host_prefix) if _host_prefix is not None else 0
     backend = CompileEnvironment.current().backend
     policy = backend.retry_policy()
     with policy.scope():
         while True:
             try:
-                return _generate_ast(
+                module = _generate_ast(
                     func,
                     config,
                     emit_repro_caller,
@@ -1652,6 +1665,11 @@ def generate_ast(
                     _host_prefix=_host_prefix,
                     _bounded_cache_request=_bounded_cache_request,
                 )
+                # Every replacement that code generation makes has been
+                # made: a power's scalar that one replaced is judged here.
+                with func:
+                    refuse_replaced_power_scalars(func.device_ir)
+                return module
             except policy.signals as signal:
                 # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
                 # and every error propagates from the single pass above.

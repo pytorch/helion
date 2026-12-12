@@ -247,6 +247,8 @@ class TestCapabilityHooks(unittest.TestCase):
                         backend.finish_device_loop_body(arg, arg, outputs, {})
                     )
                 self.assertEqual(outputs, [arg])
+                self.assertIsNone(backend.finish_while_loop_body(arg, outputs, {}))
+                self.assertEqual(outputs, [arg])
                 if name == "pallas":
                     # pallas reads the kernel's name (it refuses a kernel
                     # named like a helper its code calls) and leaves a kernel

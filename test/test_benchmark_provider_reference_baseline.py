@@ -136,13 +136,20 @@ class _Spec:
         return helion.Config(**dict(config.config, block_sizes=sizes))
 
 
+def _cannot_launch(config: helion.Config) -> None:
+    raise RuntimeError(f"{config.config} cannot run")
+
+
 def _provider(
     spec: _Spec, runs: Any, value: Any = None, compiles: Any = None
 ) -> tuple[LocalBenchmarkProvider, list[helion.Config], list[str]]:
     """A provider around ``spec``; a compiled config runs ``runs(config)``:
-    True adds one to the input (``value(config)`` when given), False
-    raises (``runs`` may raise itself).  A config ``compiles(config)``
-    refuses raises ``InvalidConfig`` at compile time, as the backends do."""
+    True adds one to the input (``value(config)`` when given); False fails
+    in the launch, the call of the compiled function's ``_launcher`` (a
+    config the device rejects); an error it returns is raised by the
+    compiled function itself, as a statement of host code raises.  A
+    config ``compiles(config)`` refuses raises ``InvalidConfig`` at compile
+    time, as the backends do."""
     compiled: list[helion.Config] = []
     warnings: list[str] = []
 
@@ -153,9 +160,12 @@ def _provider(
                 f"{config.config} is refused at compile time"
             )
 
-        def run(x: torch.Tensor) -> torch.Tensor:
-            if not runs(config):
-                raise RuntimeError(f"{config.config} cannot run")
+        def run(x: torch.Tensor, *, _launcher: Any = _cannot_launch) -> torch.Tensor:
+            ran = runs(config)
+            if isinstance(ran, Exception):
+                raise ran
+            if not ran:
+                _launcher(config)
             return x + (1 if value is None else value(config))
 
         return run
@@ -1283,6 +1293,246 @@ def test_a_sample_refused_in_code_generation_is_not_collected(
     provider._compute_reference_baseline()
     assert len(compiled) == _MAX_REFERENCE_BASELINE_ATTEMPTS + refused_samples + 1
     assert len(collections) == 1
+
+
+def _whole_baseline(
+    runs: Any,
+    classification: str | None,
+    host: Callable[..., object] | None = None,
+    *,
+    compiles: Any = None,
+    execution: dict[str, Any] | None = None,
+) -> tuple[Callable[[], object], list[helion.Config]]:
+    """``_compute_baseline`` of a provider whose reference config has block
+    size 8 and is the execution default unless ``execution`` is another,
+    with one sampled config of 16, whose backend classifies every error as
+    ``classification`` (None: it leaves the error to the Triton
+    classification), and the configs it compiles.  With ``host`` every
+    config compiles to that function."""
+    reference = {"block_sizes": [8]}
+    spec = _Spec(reference, reference if execution is None else execution)
+    spec.backend = SimpleNamespace(
+        classify_autotune_exception=lambda error: classification
+    )
+    provider, compiled, _warnings = _provider(spec, runs, compiles=compiles)
+    if host is not None:
+
+        def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+            compiled.append(config)
+            return host
+
+        provider.kernel.compile_config = compile_config  # pyrefly: ignore[missing-attribute]
+    provider._sampled_baseline_configs = lambda count, tried: [  # pyrefly: ignore[bad-assignment]
+        helion.Config(block_sizes=[16])
+    ]
+    provider.settings = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
+        autotune_accuracy_check=False,
+        autotune_precompile=None,
+        autotune_baseline_fn=None,
+        autotune_baseline_accuracy_check_fn=None,
+    )
+    return provider._compute_baseline, compiled
+
+
+def _blocks(compiled: list[helion.Config]) -> list[int]:
+    return [config.config["block_sizes"][0] for config in compiled]
+
+
+@pytest.mark.parametrize(
+    ("classification", "attempts"), [(None, [8]), ("warn", [8, 4, 2, 1, 16])]
+)
+def test_the_kernels_own_error_for_the_arguments_is_raised_as_it_is(
+    classification: str | None, attempts: list[int]
+) -> None:
+    # A statement of the host function that raises for the call's arguments
+    # (a failed assert of the kernel) is no config's failure: reported as
+    # one, the first call of an autotuned kernel raised InvalidConfig with
+    # the advice to set a baseline function where every later call raises
+    # the assert.  The attempts stay those of any failure: one where the
+    # error is classified as a bug (Triton), the shrinks and the sampled
+    # configs where the backend backs every error off (CuTe); the error
+    # raised is the first attempt's.
+    errors: list[Exception] = []
+
+    def runs(config: helion.Config) -> Exception:
+        errors.append(AssertionError("n must not be negative"))
+        return errors[-1]
+
+    baseline, compiled = _whole_baseline(runs, classification)
+    with pytest.raises(AssertionError, match="n must not be negative") as raised:
+        baseline()
+    assert raised.value is errors[0]
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    # The errors are collected for the baseline only.
+    assert baseline.__self__._kernel_errors is None  # pyrefly: ignore[missing-attribute]
+    assert _blocks(compiled) == attempts
+
+
+def _refusing_launcher(*args: object) -> None:
+    raise AssertionError("the launcher refuses the config")
+
+
+def _require_positive(n: int) -> None:
+    if n <= 0:
+        raise ValueError("n must be positive")
+
+
+def _launch_twice(launcher: Any, x: torch.Tensor) -> None:
+    launcher(x)
+    launcher(x)
+
+
+@pytest.mark.parametrize("through_a_helper", [False, True])
+def test_an_error_of_a_launch_is_a_configs_failure(through_a_helper: bool) -> None:
+    # A launch is a call of the host function's `_launcher`, by the host
+    # function or by a helper that it hands the launcher to (the CuTe
+    # backend's host code has such helpers): what it raises (a compile
+    # error, a limit of the device) is the config's, as before, though the
+    # same error raised by the host code is the kernel's.
+    def host(x: torch.Tensor, *, _launcher: Any = _refusing_launcher) -> torch.Tensor:
+        if through_a_helper:
+            _launch_twice(_launcher, x)
+        else:
+            _launcher(x)
+        return x + 1
+
+    baseline, compiled = _whole_baseline(None, None, host)
+    with pytest.raises(
+        helion.exc.InvalidConfig,
+        match="Autotuning reference config failed while computing baseline",
+    ) as raised:
+        baseline()
+    assert isinstance(raised.value.__cause__, AssertionError)
+    assert _blocks(compiled) == [8]
+
+
+def test_an_error_of_a_host_call_that_is_no_launch_is_the_kernels_own() -> None:
+    # Python that a host statement calls (a helper of the kernel, a torch
+    # function written in Python) raises below the host function's frame,
+    # but in no launch.
+    def host(x: torch.Tensor, *, _launcher: Any = _refusing_launcher) -> torch.Tensor:
+        _require_positive(0)
+        return x + 1
+
+    baseline, compiled = _whole_baseline(None, None, host)
+    with pytest.raises(ValueError, match="n must be positive"):
+        baseline()
+    assert _blocks(compiled) == [8]
+
+
+def test_a_call_of_a_function_without_a_launcher_may_be_a_launch() -> None:
+    # A compiled function with no `_launcher` to tell a launch by (an
+    # external kernel's): an error from a call it makes stays the config's.
+    def host(x: torch.Tensor) -> torch.Tensor:
+        _require_positive(0)
+        return x + 1
+
+    baseline, compiled = _whole_baseline(None, None, host)
+    with pytest.raises(
+        helion.exc.InvalidConfig,
+        match="Autotuning reference config failed while computing baseline",
+    ) as raised:
+        baseline()
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert _blocks(compiled) == [8]
+
+
+def _refused_assert(config: helion.Config) -> Exception:
+    return AssertionError(f"n must not be negative ({config.config['block_sizes'][0]})")
+
+
+def test_a_sampled_configs_own_error_is_raised_after_a_refused_reference() -> None:
+    # The compiler refuses the reference config and every shrink of it, and
+    # the sampled config that compiles raises the kernel's own error.  The
+    # sampled configs run without the back-off: their errors are looked at
+    # too, and the reference's refusal is not what the call is told.
+    baseline, compiled = _whole_baseline(
+        _refused_assert,
+        "warn",
+        compiles=lambda config: config.config["block_sizes"][0] == 16,
+    )
+    with pytest.raises(AssertionError, match=r"n must not be negative \(16\)"):
+        baseline()
+    assert _blocks(compiled) == [8, 4, 2, 1, 16]
+
+
+def test_a_promoted_defaults_own_error_is_raised_when_no_config_runs() -> None:
+    # The execution default raises the kernel's own error, and the compiler
+    # refuses the reference config it falls back to and the sampled one.
+    baseline, compiled = _whole_baseline(
+        _refused_assert,
+        "warn",
+        compiles=lambda config: config.config["block_sizes"][0] == 64,
+        execution={"block_sizes": [64]},
+    )
+    with pytest.raises(AssertionError, match=r"n must not be negative \(64\)"):
+        baseline()
+    assert _blocks(compiled) == [64, 8, 4, 2, 1, 16]
+
+
+def test_an_unrecoverable_error_after_the_kernels_own_keeps_its_report() -> None:
+    # The device may be in a bad state: that is what the call is told, also
+    # after an attempt that raised the kernel's own error.
+    def runs(config: helion.Config) -> Exception:
+        if config.config["block_sizes"][0] == 64:
+            return AssertionError("n must not be negative")
+        return RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    baseline, compiled = _whole_baseline(runs, None, execution={"block_sizes": [64]})
+    with pytest.raises(
+        helion.exc.InvalidConfig,
+        match="Autotuning reference config failed while computing baseline",
+    ) as raised:
+        baseline()
+    assert "illegal memory access" in str(raised.value.__cause__)
+    assert _blocks(compiled) == [64, 8]
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [
+        # Out of memory in an allocation of the host code: a smaller config
+        # may fit, and the autotuner's own copies of the arguments count.
+        (torch.OutOfMemoryError("CUDA out of memory."), [8, 4, 2, 1, 16]),
+        # The device may be in a bad state.
+        (RuntimeError("CUDA error: an illegal memory access was encountered"), [8]),
+    ],
+)
+def test_a_device_failure_of_a_host_statement_is_a_configs_failure(
+    error: Exception, attempts: list[int]
+) -> None:
+    baseline, compiled = _whole_baseline(lambda config: error, None)
+    with pytest.raises(
+        helion.exc.InvalidConfig,
+        match="Autotuning reference config failed while computing baseline",
+    ) as raised:
+        baseline()
+    assert raised.value.__cause__ is error
+    assert _blocks(compiled) == attempts
+
+
+def test_a_reference_failing_with_the_kernels_own_error_keeps_the_default() -> None:
+    # A host statement that raises under the reference config where the
+    # promoted default ran reads the config (a tunable): the default's output
+    # stays the baseline, unchecked, as for every reference that cannot run.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    spec.backend = SimpleNamespace(classify_autotune_exception=lambda error: None)
+    provider, compiled, warnings = _provider(
+        spec,
+        lambda c: c.config["mode"] == "mma" or AssertionError("the tunable is small"),
+    )
+    provider.settings = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
+        autotune_accuracy_check=False,
+        autotune_precompile=None,
+        autotune_baseline_fn=None,
+        autotune_baseline_accuracy_check_fn=None,
+    )
+    output, _mutated, _post_args = provider._compute_baseline()
+    assert [c.config["mode"] for c in compiled] == ["mma", "simt"]
+    assert torch.equal(output, torch.ones(4))
+    assert "accuracy baseline unchecked" in warnings[-1]
 
 
 def test_a_baseline_holding_only_nans_is_warned_about() -> None:

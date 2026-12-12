@@ -137,6 +137,33 @@ def dedupe_preserve_order(items: list[str]) -> list[str]:
     return out
 
 
+def ldexp_product(x: torch.Tensor, n: torch.Tensor) -> str | None:
+    """What to write for a ``torch.ldexp(x, n)`` that a backend refuses, as
+    a sentence of the refusal, or None where no product is eager's ldexp.
+
+    Eager computes a float ``n``, and an integer or bool ``n`` under an
+    integer or bool ``x``, as ``x * pow(2.0, n)``: the power in the dtype of
+    ``n`` (fp32 for an integer or bool one), which is the dtype of the power
+    of two tensors.  For an ``n`` with dimensions that product is eager's
+    ldexp bit for bit (measured against eager on a B200).  ``x * 2.0 ** n``
+    is not: Inductor lowers a base of 2 as ``exp2``.
+
+    No product is named for a 0-dim ``n``, whose power eager computes under
+    an fp64 or 16-bit ``x`` in the dtype the two promote to, and none for a
+    float ``x`` with an integer or bool ``n``, which eager scales exactly: a
+    power of two overflows, or is rounded, where the scaled value is not."""
+    if n.ndim == 0 or (x.dtype.is_floating_point and not n.dtype.is_floating_point):
+        return None
+    if n.dtype.is_floating_point:
+        product = "`x * torch.full_like(n, 2.0) ** n`"
+    else:
+        product = "`x * torch.full_like(w, 2.0) ** w` with `w = n.float()`"
+    return (
+        f"Write the product with the power of a tensor, {product}, which is "
+        "what PyTorch computes for these operands"
+    )
+
+
 def _validate_subscript_indices(index: list[object]) -> int:
     """Validate supported kernel-tensor indices and count narrowing entries."""
     narrowed = 0
@@ -193,14 +220,60 @@ class HandlerOpOverrides:
         """The round-to-nearest fp32 quotient of a 32-bit or 16-bit float
         division (operands widened, the quotient left in fp32), on a backend
         whose ``/`` is not one; ``None`` where it is.  Asked for a quotient
-        that is then truncated or floored
-        (``GenerateASTFromInductor.truediv``), and for a lowering's
-        ``ops.div_rn`` (``GenerateASTFromInductor.div_rn``)."""
+        that is then truncated (``GenerateASTFromInductor.truediv``), and
+        for a lowering's ``ops.div_rn``, a floor division's among them
+        (``GenerateASTFromInductor.div_rn``)."""
+        return None
+
+    def mul_rn(
+        self, handler: GenerateASTFromInductor, a: object, b: object
+    ) -> str | None:
+        """The product a lowering rounds before it uses it (``ops.mul_rn``:
+        a floor division's by a host scalar's reciprocal, a scaled
+        ``addcmul``'s), on a backend where Inductor's form of it is not that
+        product; ``None`` where it is."""
         return None
 
     def integer_binary(
         self, handler: GenerateASTFromInductor, name: str, x: object, y: object
     ) -> str | None:
+        return None
+
+    def integer_shift(
+        self,
+        handler: GenerateASTFromInductor,
+        name: str,
+        x: object,
+        y: object,
+        dtype: torch.dtype | None,
+        *,
+        selected: bool,
+    ) -> str | None:
+        """``x << y`` or ``x >> y`` (``name`` is the op's), computed in
+        ``dtype``.  ``selected``: the count is not a literal, and a select
+        on it takes the result where the count is in range and zero
+        elsewhere."""
+        return None
+
+    def select_arm(
+        self, handler: GenerateASTFromInductor, value: object, dtype: torch.dtype
+    ) -> str | None:
+        """``value``, an integer literal or an operand, as an arm of a
+        select whose other arm has ``dtype``, on a backend where the two
+        arms have to be of one type; ``None`` where the value takes the
+        other arm's."""
+        return None
+
+    def join_arm(
+        self,
+        handler: GenerateASTFromInductor,
+        arm: object,
+        other: object,
+        dtype: torch.dtype,
+    ) -> str | None:
+        """``arm``, an arm of ``dtype`` (``select_arm``'s), in the type of
+        the select's ``other`` arm, a value of ``dtype`` that the backend
+        holds in another type; ``None`` where ``arm`` stands as it is."""
         return None
 
     def neg(self, handler: GenerateASTFromInductor, x: object) -> str | None:
@@ -249,6 +322,13 @@ class HandlerOpOverrides:
     ) -> str | None:
         return None
 
+    def pow(self, handler: GenerateASTFromInductor, a: object, b: object) -> str | None:
+        """The power a lowering asks for with ``ops.pow``, on a backend whose
+        parent handler cannot render it from the handler's operands, which
+        are names without a dtype.  The node being lowered says what dtype
+        the power is computed in (``_expected_tensor_dtype``)."""
+        return None
+
 
 class BackendState(enum.Enum):
     """Maturity of a codegen backend."""
@@ -256,6 +336,21 @@ class BackendState(enum.Enum):
     EXPERIMENTAL = "experimental"  # Warns on use
     BETA = "beta"  # No warning, but no backwards-compat guarantee
     STABLE = "stable"
+
+
+class FloorDivision(enum.Enum):
+    """How a backend lowers the floor division of floats
+    (``inductor_lowering_extra.div_mode``)."""
+
+    # Inductor's lowering, the floor of the rounded quotient: for a backend
+    # that cannot run the float remainder which eager's algorithm takes.
+    INDUCTOR = "inductor"
+    # ``c10::div_floor_floating`` in the operation's math dtype (float32 for
+    # a 16-bit one): eager's kernel on Metal.
+    EAGER = "eager"
+    # Eager's CUDA kernel, which multiplies by a host scalar's reciprocal
+    # and rounds to a 16-bit dtype twice.
+    EAGER_CUDA = "eager_cuda"
 
 
 class DeviceIRStage(enum.Enum):
@@ -847,6 +942,24 @@ class Backend(abc.ABC):
     def device_code_in_strings(self) -> bool:
         """Whether the generated module holds device code as the text of a
         string (Metal's MSL), where the names it reads are no Python names."""
+        return False
+
+    @property
+    def float_floor_division(self) -> FloorDivision:
+        """How a float floor division is lowered.  A backend that can run the
+        float remainder (``ops.fmod``) of eager's algorithm names the eager
+        kernel of the devices its kernels run on."""
+        return FloorDivision.INDUCTOR
+
+    @property
+    def refuses_bool_power_by_loop_bool(self) -> bool:
+        """Whether a power of a bool tensor by a bool that the device loop
+        computes (``x ** (n + n > 4)``) is refused by name
+        (``check_scalar_operand`` of ``inductor_lowering_extra``).  Eager has
+        no check of such an exponent: the power is the tensor or ones by
+        that bool, which the lowering selects (``pow_tensor_scalar``).  A
+        backend on which the form never compiled names itself and keeps
+        refusing it; one on which it compiled keeps compiling it."""
         return False
 
     @property
@@ -2274,6 +2387,13 @@ class Backend(abc.ABC):
             x=x,
         )
 
+    def pointwise_result_ast(self, node: torch.fx.Node, result: ast.AST) -> ast.AST:
+        """``result``, the completed value of the pointwise ``node``, as the
+        node's dtype holds it.  A backend whose generated code computes an
+        operation of numbers alone in another precision than the dtype's
+        rounds the result here; the others' values have their dtype."""
+        return result
+
     def join_cast_template(self) -> str | None:
         """An ``expr_from_string`` template casting ``{x}`` to ``{like}``'s type.
 
@@ -2300,6 +2420,17 @@ class Backend(abc.ABC):
         whose emitted scalar can carry another type cast it here.
         """
         return x
+
+    def scalar_integer_operand_ast(self, x: ast.AST) -> ast.AST:
+        """``x`` computes an integer operand (a SymInt, or an int a scalar
+        node holds) of an Inductor op on 16-bit float tensors.
+
+        The op computes with it as a float32 scalar
+        (``opmath_scalar_dtype``); on its own the integer would take the
+        16-bit operand's type.  A backend whose cast of the integer is not
+        torch's conversion of it converts it here.
+        """
+        return self.cast_ast(x, torch.float32)
 
     def cast_scalar_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         """Cast a plain scalar (e.g. a bare number lifted from an index expr) to
@@ -3212,6 +3343,14 @@ class Backend(abc.ABC):
         carried outputs are recorded: ``outputs`` are the loop's outputs (the
         phi after the loop merges ``outputs[i]`` with ``initials[i]``) and may
         be rewritten in place.  No-op by default."""
+        return None
+
+    def finish_while_loop_body(
+        self, state: CodegenState, outputs: list[object], initials: dict[int, str]
+    ) -> None:
+        """Run after the body of a ``while`` loop is rendered and before its
+        condition is evaluated again; ``outputs`` and ``initials`` are as in
+        ``finish_device_loop_body``.  No-op by default."""
         return None
 
     def split_persistent_post_loop(

@@ -365,6 +365,16 @@ class CompilerState:
     ssa_inputs: dict[torch.UntypedStorage, tuple[torch.Tensor, ...]] = (
         dataclasses.field(default_factory=dict)
     )
+    # Copies of float scalars (_new_var) -> the scalars they copy.
+    float_copies: dict[sympy.Basic, torch.SymFloat] = dataclasses.field(
+        default_factory=dict
+    )
+    # Numbers of a kernel's code that no expression of the config's values
+    # gives (``HostFunction.config_number``): symbol -> the number under a
+    # config.
+    config_numbers: dict[sympy.Basic, Callable[[Config], float]] = dataclasses.field(
+        default_factory=dict
+    )
     # Inputs of ambiguous joins: a loop body reads a carried value through them.
     ambiguous_ssa_inputs: set[torch.UntypedStorage] = dataclasses.field(
         default_factory=set
@@ -403,6 +413,33 @@ class CompilerState:
             return tensor
         sources = {id(s): s for s in map(self.ssa_source, self.ssa_inputs[storage])}
         return next(iter(sources.values())) if len(sources) == 1 else None
+
+    def float_source(self, value: torch.SymFloat) -> torch.SymFloat:
+        """The float scalar that ``value`` copies, through every copy, or
+        ``value`` when it copies none.
+
+        ``q = p`` in a device loop gives ``q`` a symbol of its own
+        (``_new_var``), also where a nested loop or a branch reads it.  The
+        copy has the scalar's value where it is made.  A name of the device
+        loop can be assigned again, and a copy made inside a loop that does
+        so is the value that the loop carries, another one in each
+        iteration: the graphs say which copy that is, the symbols do not
+        (``inductor_lowering_extra.reads_a_carried_value``), and the caller
+        asks them first."""
+        while (source := self.float_copies.get(value._sympy_())) is not None:
+            value = source
+        return value
+
+    def float_source_expr(self, expr: sympy.Basic) -> sympy.Basic:
+        """``expr`` with every copy of a float scalar replaced by the scalar
+        that it copies (``float_source``)."""
+        while copies := {
+            symbol: self.float_copies[symbol]._sympy_()
+            for symbol in expr.free_symbols
+            if symbol in self.float_copies
+        }:
+            expr = expr.xreplace(copies)
+        return expr
 
     def ssa_storages(self, tensor: torch.Tensor) -> set[torch.UntypedStorage]:
         """A fake's storage and those of the tensors it transitively copies."""
@@ -625,15 +662,38 @@ class HostFunction:
         if module_name not in self.global_imports:
             module = sys.modules[module_name]
             assert module.__dict__ is module_scope
-            alias = f"_global_source{len(self.global_imports)}"
             self.global_imports[module_name] = GlobalImport(
                 value=module,
                 module=module_name,
-                alias=alias,
+                alias=self._unused_import_alias(),
             )
         return AttributeOrigin(
             GlobalOrigin(self.global_imports[module_name].alias), name
         )
+
+    def _unused_import_alias(self) -> str:
+        """The alias of the next module that the generated code imports: the
+        first ``_global_source<n>``, from ``n = len(global_imports)`` on, that
+        no earlier import has and that is not the kernel's name and no
+        argument, local, cell or free variable of the kernel.  The generated
+        module defines the host function under the kernel's name, and the
+        host function binds the kernel's variables under their own names:
+        one called like the alias would shadow the module.  A global of the
+        kernel is read as an attribute of ``_source_module``, a library
+        module and a builtin under their own names, so no global of the
+        kernel can."""
+        code = self.fn.__code__
+        used = {
+            self.name,
+            *code.co_varnames,
+            *code.co_cellvars,
+            *code.co_freevars,
+            *(item.alias for item in self.global_imports.values()),
+        }
+        index = len(self.global_imports)
+        while f"_global_source{index}" in used:
+            index += 1
+        return f"_global_source{index}"
 
     def register_fake(self, obj: object, origin: Origin) -> object:
         value = CompileEnvironment.current().to_fake(obj, origin)
@@ -666,11 +726,33 @@ class HostFunction:
             for symbol in expr.free_symbols
         )
 
+    def config_number(self, value: Callable[[Config], float]) -> sympy.Symbol:
+        """A symbol for a number of the kernel's code that the config
+        settles and that no expression of the config's values gives:
+        ``value`` computes it for a config when that config's code is
+        generated (``resolve_tunable_expr``)."""
+        shape_env = CompileEnvironment.current().shape_env
+        with shape_env.ignore_fresh_unbacked_symbols():
+            symbol = shape_env.create_unbacked_symfloat()._sympy_()
+        assert isinstance(symbol, sympy.Symbol)
+        self.compiler_state.config_numbers[symbol] = value
+        return symbol
+
     def resolve_tunable_expr(
         self, expr: sympy.Expr, config: Config
     ) -> sympy.Expr | int | float | bool:
-        """Substitute config values whose declarations have no host origin."""
+        """Substitute config values whose declarations have no host origin,
+        and the numbers that a kernel's code holds for a config
+        (``config_number``)."""
         replacements: dict[sympy.Symbol, int | float | bool] = {}
+        numbers = self.compiler_state.config_numbers
+        if numbers:
+            if expr in numbers:
+                return numbers[expr](config)
+            for symbol in expr.free_symbols:
+                if symbol in numbers:
+                    assert isinstance(symbol, sympy.Symbol)
+                    replacements[symbol] = numbers[symbol](config)
         for (name, _), value in CompileEnvironment.current().tunable_values.items():
             symbol = value._sympy_()
             if symbol in self.expr_to_origin or expr.free_symbols.isdisjoint(

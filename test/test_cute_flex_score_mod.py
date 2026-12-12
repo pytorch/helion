@@ -104,6 +104,7 @@ class _StubDeviceFunction:
         self._counts: dict[str, int] = {}
         self.expr_to_var_info: dict[object, object] = {}
         self._constexpr_args: dict[str, object] = {}
+        self.arguments: list[object] = []
         self.config = helion.Config()
         self.cute_state = CuteDeviceFunctionState()
         self.tile_strategy = types.SimpleNamespace(
