@@ -22,8 +22,10 @@ q-LoRA + DeepGEMM's ``fp8_paged_mqa_logits``):
 - query, per (token, 8 heads): the partials in chunk order (BF16: DeepGEMM's
   output), RoPE of each head's leading 64 dims (the indexer's table: identity on
   a NoPE indexer), an FP8 scale per head (q_scale).
-- logits: ``glm5_3_indexer_tp4``'s (``page_logits``: DeepGEMM's FP32 epilogue),
-  the head weights the front's gates times softmax_scale * heads^-0.5 * q_scale.
+- logits, per (request, page of 64 keys): the window's 4 rows in one MMA, DeepGEMM's
+  FP32 epilogue, the head weights the front's gates times softmax_scale *
+  heads^-0.5 * q_scale; every request's pages split evenly over the tasks (a task
+  reads 1-2 requests' queries and a contiguous run of each one's pages).
 
 A request whose window's last row has at most 2048 keys (SGLang's top-k then
 takes every key, whatever its logits) gets zero logits over them; a step without a
@@ -49,6 +51,10 @@ from typing import Any
 
 from pretuned_kernels.megakernels._distributed import initialize
 from pretuned_kernels.megakernels._distributed import initialize_group
+from pretuned_kernels.megakernels._paged_logits import paged_page
+from pretuned_kernels.megakernels._paged_logits import paged_request
+from pretuned_kernels.megakernels._paged_logits import paged_run
+from pretuned_kernels.megakernels._paged_logits import paged_span
 from pretuned_kernels.megakernels._qwen3_5_tp4 import SIGNAL_PAD_BYTES
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
@@ -60,20 +66,20 @@ from pretuned_kernels.megakernels.glm5_3_tp4 import _setup as glm_setup
 from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_front_tp4 import (
     rope_interleaved,
 )
-from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_indexer_tp4 import page_logits
 from pretuned_kernels.megakernels.inkling2_small._common import _scale_tile
 from pretuned_kernels.megakernels.mistral_large4_tp4 import _setup
 from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import fp8_ue8m0_groups
 from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import mx_rows
 import torch
 import torch.distributed as dist
+import triton
 
 import helion
 import helion.language as hl
 
 # wq_b's stream rides the TMA ring with its scale bytes and the FP8 input's; every
 # other memory op is a pointer access.
-RING_LOADS = ("qb_view", "wq_mx", "xq8_steps", "xs8")
+RING_LOADS = ("qb_view", "wq_mx", "xq8_steps", "xs8", "cache_keys")
 CONFIG = {
     "block_sizes": [],
     "num_warps": 4,
@@ -168,16 +174,15 @@ def ml4_indexer_tp4(
         (b_chunks, mx_rows, heads * head_dim), dtype=torch.float32, device=dev
     )
     q_parts_heads = q_parts.view(b_chunks, mx_rows, heads, head_dim)
-    # The queries, scales and logits in R rows, the logits in groups of 2 rows of
-    # a request (a [keys, 2 * heads] MMA and its epilogue each); rows past
-    # ``rows`` are never read back.
-    row_groups = (window + 1) // 2
+    # The queries, scales and logits in R rows; rows past ``rows`` are never read
+    # back.
     rows_pad = mx_rows
     q8 = torch.empty((rows_pad, heads, head_dim), dtype=torch.float8_e4m3fn, device=dev)
     q8_rows = q8.view(rows_pad * heads, head_dim)
     q_scale = torch.empty((rows_pad, heads), dtype=torch.float32, device=dev)
     logits = torch.empty((rows_pad, pages_w * page), dtype=torch.float32, device=dev)
     logit_tasks = min(pages_w, 148)
+    req_lanes = triton.next_power_of_2(requests)
     # SGLang's top-k takes every key of a row with at most index_topk (2048) of them,
     # whatever its logits: a request whose window's last row has no more keys needs
     # none (finite logits), and a step without a longer request skips every root
@@ -296,37 +301,51 @@ def ml4_indexer_tp4(
             )
 
     hl.pdl_launch_dependents()
-    # logits per work item (``glm5_3_indexer_tp4``'s schedule), each request's
-    # items over every task
+    # logits (``paged_logits``): every request's pages in contiguous runs over the
+    # tasks, the window's 4 rows in one MMA, DeepGEMM's epilogue as sums; the head
+    # weights the front's gates times softmax_scale * heads^-0.5 * q_scale
     for lg_w in hl.tile(logit_tasks, block_size=1):
+        lg_run = paged_run(
+            lg_w,
+            logit_tasks,
+            requests,
+            window,
+            lengths,
+            req_lanes=req_lanes,
+            min_keys=top_k,
+            page=page,
+        )
         for lg_bt in hl.tile(requests, block_size=1):
-            lg_b = lg_bt.begin
-            lg_len = lengths[lg_b * window + window - 1]
-            lg_pages = torch.where(lg_len > top_k, (lg_len + page - 1) // page, 0)
-            lg_ipp = torch.where(lg_pages * row_groups <= logit_tasks, row_groups, 1)
-            lg_gpi = row_groups // lg_ipp
-            lg_items = lg_pages * lg_ipp
-            lg_steps = (lg_items - lg_w.begin + logit_tasks - 1) // logit_tasks
-            for lg_i in hl.tile(lg_steps, block_size=1):
-                lg_item = lg_w.begin + lg_i.begin * logit_tasks
-                lg_page = lg_item // lg_ipp
-                lg_g0 = lg_b * row_groups + lg_item % lg_ipp * lg_gpi
-                lg_phys = page_table[lg_b * window, lg_page]
-                lg_pos = lg_page * page + hl.arange(page)
-                lg_keys = cache_keys[lg_phys, :page, :]
-                lg_kscale = cache_scales[lg_phys, 32 * page + hl.arange(page)]
-                for lg_gt in hl.tile(lg_g0, lg_g0 + lg_gpi, block_size=1):
-                    lg_g = lg_gt.begin
-                    lg_rows = lg_g * 2 + hl.arange(2)
-                    lg_wts = gates[lg_rows, :heads] * weight_scale * q_scale[lg_rows, :]
-                    page_logits(
-                        lg_pos,
-                        lg_keys,
-                        lg_kscale,
-                        [q8_rows[lg_g * 2 * heads + hl.arange(2 * heads), :]],
-                        [lg_wts.reshape(2, 8, 4)],
+            lg_steps, lg_p0 = paged_span(lg_bt.begin, lg_run)
+            if lg_steps > 0:
+                lg_req, lg_ph1, lg_ph2, lg_ph3 = paged_request(
+                    lg_bt.begin,
+                    lg_steps,
+                    lg_p0,
+                    page_table,
+                    window,
+                    q8_rows,
+                    gates,
+                    q_scale,
+                    weight_scale,
+                    window=window,
+                    group=window,
+                    heads=heads,
+                    page=page,
+                )
+                for lg_i in hl.tile(lg_steps, block_size=1):
+                    lg_ph1, lg_ph2, lg_ph3 = paged_page(
+                        lg_i.begin,
+                        lg_req,
+                        lg_ph1,
+                        lg_ph2,
+                        lg_ph3,
+                        page_table,
+                        cache_keys,
+                        cache_scales,
                         logits,
-                        lg_g,
+                        group=window,
+                        page=page,
                     )
     return logits, q8, q_scale
 
