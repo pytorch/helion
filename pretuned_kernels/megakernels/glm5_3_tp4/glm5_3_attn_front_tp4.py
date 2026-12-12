@@ -63,6 +63,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
 import torch
@@ -104,7 +105,6 @@ CONFIG = {
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
     "num_stages": 4,
-    "cross_loop_inband_protocol": ["lamport"],
     # q_b's 8 weight tiles (all its K steps) stream into tensor memory ahead of its
     # tasks' waits (the absorb's W_UK loop takes none: its dot issues from the body).
     "cross_loop_tmem_prefetch": [8, 0],
@@ -116,8 +116,6 @@ REPLICATED_CONFIG = {
     **CONFIG,
     "block_sizes": [8, 512, 16, 128, 8, 512, 16, 64],
     "cross_loop_tmem_prefetch": [False, False],
-    # A 1-rank q_a group has no in-band transport to choose a protocol for.
-    "cross_loop_inband_protocol": [],
 }
 
 
@@ -125,12 +123,20 @@ def mk_config(bound) -> helion.Config:
     """The config (``CONFIG``, or ``REPLICATED_CONFIG`` with every q_a row on the
     rank: a 1-rank q_a group, as the kernel's ``is_replicated``) with the ring's
     indexing and warp specialization (the roots whose dots read a ring operand)
-    derived from ``bound``."""
+    derived from ``bound``, and Lamport words where in band (a 1-rank q_a group
+    has no in-band transport)."""
+    transport = lamport_transports(bound)
     if dist.distributed_c10d._resolve_process_group(bound.fake_args[-1]).size() == 1:
         return helion.Config(
-            **REPLICATED_CONFIG, **ring_config_fields(bound, REPLICATED_RING_LOADS)
+            **REPLICATED_CONFIG,
+            **ring_config_fields(bound, REPLICATED_RING_LOADS),
+            cross_loop_transport=transport,
         )
-    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
+    return helion.Config(
+        **CONFIG,
+        **ring_config_fields(bound, RING_LOADS),
+        cross_loop_transport=transport,
+    )
 
 
 def rope_interleaved(x, cos, sin, sin_first=False):

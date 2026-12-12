@@ -2191,7 +2191,7 @@ class TestConfigAPI(TestCase):
             assert isinstance(fragment, EnumFragment)
             self.assertEqual(fragment.choices, ("barrier", "static"))
             # The in-band multi-rank transport is still NVIDIA-only.
-            self.assertFalse(spec.supports_config_key("cross_loop_inband_protocol"))
+            self.assertFalse(spec.supports_config_key("cross_loop_transport"))
 
     def test_cross_loop_pipeline_is_not_supported_on_xpu(self) -> None:
         with patch("helion._compat.is_hip", return_value=False):
