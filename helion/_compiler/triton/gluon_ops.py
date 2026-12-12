@@ -1386,8 +1386,11 @@ def acc_get(tm):
         # registers. Two independent accumulator reads can then fail PTXAS
         # allocation. PTXAS can allocate the two x64 reads separately.
         # An eight-warp partition already uses x64 with the direct load.
-        left = tm.slice(0, 64)
-        right = tm.slice(64, 64)
+        # (Halves of a reinterpreted stack: Triton's allocator keeps an
+        # allocation live through those views, not through ``slice``.)
+        stack = reinterpret(tm, tm.dtype, [2, 128, 64], acc_layout(128, 64))  # pyrefly: ignore [bad-argument-count]
+        left = stack.index(0)
+        right = stack.index(1)
         halves = gl.join(
             left.load(left.get_reg_layout()), right.load(right.get_reg_layout())
         )
