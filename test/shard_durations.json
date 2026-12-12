@@ -358,6 +358,7 @@
  "test/test_cute_published_scalars.py": 14.5,
  "test/test_cute_pure_lane_packets.py": 55.5,
  "test/test_cute_q4_gs32_zpf16.py": 0.5,
+ "test/test_cute_q4_kv_attention_sm120.py": 26.4,
  "test/test_cute_radix_store_gpu.py": 2.7,
  "test/test_cute_ragged_k_gemm.py": 25.1,
  "test/test_cute_rank3_rhs_b_tma.py": 14.0,

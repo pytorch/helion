@@ -114,6 +114,9 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "attn_mx_scales_name",
     "attn_k_name",
     "attn_v_name",
+    # with attn_ks / attn_vs: the scales and offsets views of q4_gs32_zpf16 KV storage
+    "attn_ko_name",
+    "attn_vo_name",
     "attn_info_name",
     "attn_scale_name",
     "lhs_name",

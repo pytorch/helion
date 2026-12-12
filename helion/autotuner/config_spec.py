@@ -1546,6 +1546,9 @@ class ConfigSpec:
         self.cute_nvfp4_attention_available = False
         # Set by DeviceIR analysis (``bf16_kv_attention_sm120``): a proved BF16-KV pool prefill attention on SM120.
         self.cute_bf16_kv_attention_available = False
+        # Set with it when that attention reads q4_gs32_zpf16 storage (``q4_kv_attention_sm120``): its CTAs take more
+        # shared memory, which bounds the CTAs per SM.
+        self.cute_bf16_kv_attention_q4 = False
         self.cute_mxfp8_partition_key: str | None = None
         self.cute_proven_bounds_enabled = False
         self.cute_rng_packet_enabled = False
