@@ -286,7 +286,7 @@ def _hoisted(loop: ast.For, stores: collections.Counter[str], n: int) -> list[as
     """Triton's LICM of a local_alloc (Gluon runs none; LLVM hoists register math
     itself): an MMA operand ``loop`` does not vary is staged once ahead of it, with
     the pure assignments it is computed from (each name assigned once in the
-    kernel, not read before)."""
+    kernel, not read before), into one allocation for the MMAs staging it alike."""
     varying, read = _stored_names([loop]), set()
     for st in loop.body:
         target = st.targets[0] if isinstance(st, ast.Assign) else None
@@ -315,9 +315,11 @@ def _hoisted(loop: ast.For, stores: collections.Counter[str], n: int) -> list[as
     ]
     hoisted = _slice(loop.body, set().union(*(_names(op) for _, op in staged)))
     loop.body = [st for st in loop.body if st not in hoisted]
-    for k, (c, operand) in enumerate(staged):
-        name = f"_helion_staged{n}_{k}"
-        hoisted.append(statement_from_string(f"{name} = {{x}}", x=operand))
+    names: dict[str, str] = {}
+    for c, operand in staged:
+        if (name := names.get(key := ast.dump(operand))) is None:
+            name = names[key] = f"_helion_staged{n}_{len(names)}"
+            hoisted.append(statement_from_string(f"{name} = {{x}}", x=operand))
         loop.body = [_replaced(s, c, _name(name)) for s in loop.body]
     return hoisted
 
