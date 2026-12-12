@@ -1044,6 +1044,8 @@ class RingLowering:
         # per slot unless tensor memory runs short (``_emit_scale_buffers``).
         self.scale_slots: dict[tuple[bool, int, torch.dtype, int], _ScaleSlots] = {}
         self.scale_buffers = 0
+        # Each ring load's resolved eviction policy (``codegen_load``), by node.
+        self.eviction: dict[torch.fx.Node, ast.AST | None] = {}
         # An operand of several dots (each acquires its own slot), by name.
         self.deferred: dict[
             str, tuple[torch.fx.Node, torch.Tensor, BlockedSubscriptIndexing, int, bool]
@@ -1076,8 +1078,11 @@ class RingLowering:
         subscript: list[object],
         extra_mask: ast.AST | None,
         strategy: IndexingStrategy,
+        eviction_policy: ast.AST | None = None,
     ) -> SharedValue | ast.AST | None:
-        """A ring acquire in place of an eligible load, else None."""
+        """A ring acquire in place of an eligible load, else None; the load's
+        resolved ``eviction_policy`` goes with each of its TMA copies
+        (``DeviceFunction.record_tma_load``)."""
         node = state.fx_node
         if (
             node is None
@@ -1126,6 +1131,7 @@ class RingLowering:
             if self.open and joined is None:
                 log.info("the ring: %s is read inside an open step", node.name)
                 return None
+            self.eviction[node] = eviction_policy
             return self._register_read(
                 state,
                 node,
@@ -1149,6 +1155,7 @@ class RingLowering:
             return None
         (swizzle,) = swizzles
         tagged = self._tagged(state, tensor, indexing, swizzle)
+        self.eviction[node] = eviction_policy
         # An operand of several dots, or loaded ahead of another dot than its
         # own, takes its slot at its dot: a site's step is its dot's.
         if len(uses) > 1 or _dot_between(node, uses[0][0]):
@@ -1325,6 +1332,14 @@ class RingLowering:
             order = descriptor.permutation or range(len(block_shape))
             slot_type = (tensor.dtype, tuple(block_shape[i] for i in order), swizzle)
             name = f"_helion_ring_site{len(self.sites)}"
+            if tagged is None:
+                # A TMA copy (a tagged operand's producer polls): its policy.
+                load = cast(
+                    "torch.fx.Node", node[0] if isinstance(node, tuple) else node
+                )
+                self.device_function.record_tma_load(
+                    descriptor.name, self.eviction.get(load)
+                )
             site = self.sites[node] = _Site(
                 step,
                 group,

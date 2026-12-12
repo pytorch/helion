@@ -620,6 +620,9 @@ class DeviceFunction:
         # The roots before which the megakernel codegen ran hl.prefetch_code()
         # (``CompileEnvironment.prefetch_code_sites``); the others run at entry.
         self.prefetch_code_placed: set[int] = set()
+        # Each TMA load site's tensor-descriptor argument and resolved eviction
+        # policy ("" for none), in emission order (``tma_cache_policy_statement``).
+        self.tma_load_sites: list[tuple[str, str]] = []
         # How the megakernel schedule dispatches its tasks (None: barrier phases
         # or no megakernel schedule): static and claimed dispatch run each
         # resident root's tasks as a block of their own on a resident persistent
@@ -1429,6 +1432,38 @@ class DeviceFunction:
     def sync_names(self, *kinds: str) -> set[str]:
         return {name for name, role in self.sync_roles.items() if role.kind in kinds}
 
+    def record_tma_load(self, descriptor: str, eviction_policy: object) -> None:
+        """A TMA load site of ``descriptor`` and its resolved eviction policy (an
+        ``ast.Constant``, a string or None)."""
+        if isinstance(eviction_policy, ast.Constant):
+            eviction_policy = eviction_policy.value
+        policy = eviction_policy if isinstance(eviction_policy, str) else ""
+        self.tma_load_sites.append((descriptor, policy))
+
+    def tma_cache_policy_statement(self, signature: list[str]) -> ast.stmt | None:
+        """A Gluon kernel's TMA cache-policy marker (``tma_cache_policy``) when
+        one of its TMA load sites resolves to an eviction policy, else None:
+        Triton 3.8 drops the policy from a TMA copy, the marker's stage pass
+        restores it.  ``signature``: the kernel's parameter names, in order (its
+        tensor descriptors' order is their tensor-map parameters')."""
+        if CompileEnvironment.current().backend_name != "gluon" or not any(
+            policy for _, policy in self.tma_load_sites
+        ):
+            return None
+        from ..runtime.triton.tma_cache_policy import marker_asm
+
+        tensor_descriptors = {
+            arg.name for arg in self.arguments if isinstance(arg, TensorDescriptorArg)
+        }
+        descriptors = [name for name in signature if name in tensor_descriptors]
+        place = {name: i for i, name in enumerate(descriptors)}
+        sites = [
+            (place.get(name, len(descriptors)), name, policy)
+            for name, policy in self.tma_load_sites
+        ]
+        asm = marker_asm(len(descriptors), sites)
+        return statement_from_string(f"helion_tma_cache_policy.mark({asm!r})")
+
     def prefetch_code_statement(self) -> ast.stmt:
         """An hl.prefetch_code() site's call: each CTA passes its rank in a count
         of the CTAs that selects and numbers the readers, who split the text
@@ -2179,6 +2214,11 @@ class DeviceFunction:
             kernel_body, body_context
         )
         args.extend(extra_args)
+        # After the body and the signature are final: every TMA load site and
+        # descriptor parameter is known.
+        tma_marker = self.tma_cache_policy_statement([a.arg for a in args])
+        if tma_marker is not None:
+            kernel_body = [tma_marker, *kernel_body]
         definition = ast_rename(
             create(
                 ast.FunctionDef,
