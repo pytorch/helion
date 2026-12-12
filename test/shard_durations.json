@@ -601,6 +601,7 @@
  "test/test_tileir.py": 0.0,
  "test/test_torch_compile.py": 148.2,
  "test/test_triton_launch_options.py": 0.0,
+ "test/test_triton_narrow_floats.py": 0.1,
  "test/test_triton_overrides.py": 0.0,
  "test/test_triton_scalar_codegen.py": 1.1,
  "test/test_triton_selection.py": 0.1,

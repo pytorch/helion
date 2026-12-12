@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from ...autotuner.llm.profile import LlmPromptProfile
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ..aten_lowering import Lowering
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..compile_environment import CompileEnvironment
     from ..device_function import Argument
@@ -292,6 +293,50 @@ class TritonBackend(Backend):
     @property
     def dynamo_inline_capture_loses_view_writes(self) -> bool:
         return True
+
+    def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
+        if node.target is torch.ops.aten.sort.stable:
+            from ..aten_lowering import sort_lowering
+            from ..indexing_strategy import may_hold_padding_lanes
+
+            # ``torch.sort(..., stable=True)``: this backend's sort keeps
+            # equal elements in their input order by its keys or ranks, which
+            # ``_codegen_selection`` holds on to when the flag asks, and
+            # Inductor's lowering of the stable overload is no pointwise or
+            # reduction buffer that the shared path could take.
+            value = node.args[0]
+            assert isinstance(value, torch.fx.Node)
+            if value.meta["val"].ndim == 0:
+                # Inductor's stable sort returns a 0-dim value itself, at
+                # index 0, and has no dim to sort along.
+                return super().pre_inductor_lowering(node)
+            dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
+            assert isinstance(dim, int)
+            if may_hold_padding_lanes(value, dim):
+                # ``hl.arange(3)`` and ``hl.zeros([3])`` are four lanes.  The
+                # sort would order the fourth among the three elements, and
+                # what reads its result does not know which lane that is.
+                raise exc.BackendUnsupported(
+                    self.name,
+                    "a sort given the `stable` argument, of a value that may "
+                    "hold padding lanes: a dim that is no tile's and no "
+                    "slice's (a literal hl.arange or tensor size, a length "
+                    "computed from a block size) may be held in more lanes "
+                    "than it has elements, and neither the sort nor what "
+                    "reads its result can tell those lanes from elements. "
+                    "The sort is refused along such a dim, for a value with "
+                    "another such dim of more than one element, and for a "
+                    "value computed from one with such a dim (a reduction "
+                    "over it included) or, in a kernel that holds one, from "
+                    "a value that is not followed (the result of a loop or "
+                    "an if, a parameter of a function given to hl.reduce). "
+                    "Sort a value whose dims, and those of the values it is "
+                    "computed from, are tiles and slices, along one of them "
+                    "(torch.sort(x[tile, :], dim=-1, stable=True)), and "
+                    "index through the range afterwards",
+                )
+            return sort_lowering
+        return super().pre_inductor_lowering(node)
 
     def transform_host_arg(
         self,
@@ -1236,6 +1281,20 @@ class GluonBackend(TritonBackend):
         return "triton"
 
 
+_PACKED_FP4 = torch.float4_e2m1fn_x2
+_HALVES = frozenset({torch.float16, torch.bfloat16})
+# The fp8 dtypes that Triton holds as floats.
+_FP8 = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
+# Per float test of ``libdevice``, the float dtypes that it has no form for
+# and that are tested in fp32, which holds each of their values exactly.
+# Eager has no ``signbit`` for an fp8 dtype.
+_TESTED_IN_FP32 = {
+    "isnan": _HALVES | _FP8,
+    "isinf": _HALVES | _FP8,
+    "signbit": _HALVES,
+}
+
+
 class TritonHandlerOpOverrides(HandlerOpOverrides):
     @staticmethod
     def _bf16_helper_extremum(
@@ -1348,6 +1407,79 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
         self, handler: GenerateASTFromInductor, a: object, b: object
     ) -> str | None:
         return self._bf16_helper_extremum(handler, a, b, maximum=False)
+
+    def float_test(
+        self,
+        handler: GenerateASTFromInductor,
+        name: str,
+        x: object,
+        dtype: torch.dtype | None,
+    ) -> str | None:
+        # Inductor tests a float with ``libdevice.isnan``, ``libdevice.isinf``
+        # and ``libdevice.signbit``, which have a form for fp32 and for fp64
+        # and no other.  Triton refused to compile ``isnan`` and ``isinf`` of
+        # any other value, and ``signbit`` of one was ``x < 0``, which is
+        # False for -0.0 and for a NaN with its sign set.
+        #
+        # ``dtype`` is known for the ``torch.isnan`` / ``torch.isinf`` /
+        # ``torch.signbit`` node itself, whose value is an element of the
+        # tensor it tests.  Another node's lowering tests a value of its own
+        # (``torch.remainder``: one that it holds in fp32), and keeps the
+        # test it had.
+        #
+        # A packed fp4 tensor is bound as its bytes, and the packed dtype
+        # counts as a float.  Neither fp4 value of a byte is a NaN, and eager
+        # returns False for every element.  A byte compared with itself is
+        # that, and is what the CuTe backend emits.
+        if name == "isnan" and dtype is _PACKED_FP4:
+            return handler._lift(expr_from_string("({x} != {x})", x=handler._to_ast(x)))
+        # A narrower float is tested in fp32, which holds each of its values:
+        # a NaN stays a NaN there, an infinity an infinity, a sign a sign.
+        if dtype is not None and dtype in _TESTED_IN_FP32[name]:
+            if dtype in _HALVES:
+                # The value may be held in fp32 and not yet rounded: the
+                # quotient of two 16-bit tensors is, until what reads it
+                # casts it (``truediv``).  65504 / 0.5 is an infinity of
+                # float16 and the finite 131008 of fp32.
+                x = handler._create_cast_expr(x, dtype)
+                if name == "signbit":
+                    # The bit itself: a GPU's conversion of a float16 NaN to
+                    # fp32 gives the canonical NaN, whose sign is not set
+                    # (1,023 patterns, on a B200), and eager reads the bit
+                    # (eager's CUDA kernel did not before PyTorch 2.17).
+                    return handler._lift(
+                        expr_from_string("({x}.to(tl.int16, bitcast=True) < 0)", x=x)
+                    )
+            widened = handler._lift(handler._create_cast_expr(x, torch.float32))
+            return handler._default(name, (widened,), {})
+        return None
+
+    def compare(
+        self,
+        handler: GenerateASTFromInductor,
+        name: str,
+        a: object,
+        b: object,
+        dtypes: frozenset[torch.dtype],
+    ) -> str | None:
+        # Triton compiles no compare of two fp8 values (``PassManager::run
+        # failed``).  The two values of a compare node whose tensors are all
+        # fp8 are compared in fp32, which holds each fp8 value.  A number
+        # that the kernel compares such a tensor with arrives as the fp32
+        # constant of the value that eager converts it to
+        # (``compared_fp8_number`` of the Triton overrides), and the number
+        # of a decomposition's compare as Inductor's constant of the dtype.
+        #
+        # ``dtypes`` is empty for a compare that another node's lowering
+        # writes, and holds another dtype when a tensor of the node is not
+        # fp8 (eager has no promotion for an fp8 dtype): Inductor's compare.
+        if dtypes and dtypes <= _FP8:
+            widened = [
+                handler._lift(handler._create_cast_expr(value, torch.float32))
+                for value in (a, b)
+            ]
+            return handler._default(name, tuple(widened), {})
+        return None
 
     def div_rn(
         self, handler: GenerateASTFromInductor, a: object, b: object

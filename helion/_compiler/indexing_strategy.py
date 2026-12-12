@@ -55,6 +55,7 @@ from .variable_origin import TileIdOrigin
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..runtime.config import Config
@@ -744,23 +745,132 @@ def padded_index_dims(
     return tuple(next(iter(lengths), None) for lengths in found)
 
 
+def _kernel_nodes(node: torch.fx.Node) -> Iterator[torch.fx.Node]:
+    """The nodes of every graph of the kernel ``node`` belongs to."""
+    from .device_ir import tls
+
+    lowering = getattr(tls, "device_irs", None)
+    device_ir = lowering[-1] if lowering else HostFunction.current().device_ir
+    for graph in (node.graph, *(info.graph for info in device_ir.graphs)):
+        yield from graph.nodes
+
+
 def _kernel_has_padded_iota(node: torch.fx.Node) -> bool:
     """Whether a graph of the kernel ``node`` belongs to holds a static
     ``hl.arange`` whose length is not a power of two.  Without one no value
     has padded lanes, and a walk through loads, which can cover the whole
     graph feeding a reduction, is skipped: followed through a long chain of
     gathers (``cols = a[cols]``), it would recurse past Python's limit."""
-    from .device_ir import tls
-
-    lowering = getattr(tls, "device_irs", None)
-    device_ir = lowering[-1] if lowering else HostFunction.current().device_ir
     return any(
         other.target == torch.ops.prims.iota.default
         and isinstance(length := other.args[0], int)
         and length != next_power_of_2(length)
-        for graph in (node.graph, *(info.graph for info in device_ir.graphs))
-        for other in graph.nodes
+        for other in _kernel_nodes(node)
     )
+
+
+def _is_a_blocks_dim(size: object) -> bool:
+    """Whether a dim of extent ``size`` is typed as a block's, as a tile's
+    and a slice's are: ``size`` is the size of the block it resolves to
+    (``resolve_block_id``), and such a dim has the block's extent and mask.
+    A loop index of ``hl.grid`` resolves to its loop's block too and is no
+    block's size (``hl.zeros([i])``)."""
+    if not isinstance(size, torch.SymInt):
+        return False
+    env = CompileEnvironment.current()
+    block_id = env.resolve_block_id(size)
+    return block_id is not None and env.known_equal(size, env.block_sizes[block_id].var)
+
+
+def _has_a_dim_that_may_be_padded(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is a value of the kernel's device code with a dim
+    that may be held in more lanes than it has elements, with no mask that
+    tells them apart.
+
+    A static extent that is not a power of two is held in the next power of
+    two lanes (``hl.arange(3)`` and ``hl.zeros([3])`` are four), and where a
+    lowering reads such a value its dim is typed with the lane count: three
+    elements in four lanes and four elements have the same shape.  A length
+    computed from a block size is padded as well and is no block
+    (``hl.arange(3 * tile.block_size)`` is 24 elements in 32 lanes at a
+    block size of eight).  So every dim counts that is not typed as a
+    block's (``_is_a_blocks_dim``) and has more than one element.  A host
+    tensor has its elements and no lanes.
+    """
+    from ..language import _tracing_ops
+
+    if node.target is _tracing_ops._host_tensor:
+        return False
+    # A node of several values (a sort, a top-k) is read through a node of
+    # each: the walk meets those.
+    val = node.meta.get("val")
+    return isinstance(val, torch.Tensor) and any(
+        not _is_a_blocks_dim(size) and not (isinstance(size, int) and size == 1)
+        for size in val.shape
+    )
+
+
+def _padded_lanes_among_inputs(node: torch.fx.Node) -> bool:
+    """Whether a value with a dim that may be padded
+    (``_has_a_dim_that_may_be_padded``) is among the values ``node`` is
+    computed from, ``node`` included, or one of those values cannot be
+    followed.
+
+    ``_padded_iota_dims`` tells where it finds a padded literal range and
+    takes every op it does not follow for one that has none, so its finding
+    none says nothing (the old values of an atomic over the range).  Here
+    every argument of every node is followed (a load's index, an atomic's),
+    and a placeholder to the outer value it captures and, for a loop carry,
+    to the carry's update.  The result of a loop or an ``if``, whose body is
+    another graph, and a placeholder that captures nothing (a combine
+    function's parameter) are not followed and count as computed from such a
+    value where the kernel holds one: a known limit, as such a result need
+    not be.
+    """
+    from ..language import _tracing_ops
+
+    if not any(map(_has_a_dim_that_may_be_padded, _kernel_nodes(node))):
+        return False
+    seen: set[torch.fx.Node] = set()
+    pending = [node]
+    while pending:
+        value = pending.pop()
+        if value in seen:
+            continue
+        seen.add(value)
+        if value.op == "placeholder":
+            if (captured := _captured_value(value)) is None:
+                return True
+            pending.extend(v for v in captured if isinstance(v, torch.fx.Node))
+            continue
+        if (
+            value.target is _tracing_ops._phi
+            or value.target is _tracing_ops._while_loop
+            or value.target is _tracing_ops._if
+            or _tracing_ops.is_for_loop_target(value.target)
+            or _has_a_dim_that_may_be_padded(value)
+        ):
+            return True
+        pending.extend(value.all_input_nodes)
+    return False
+
+
+def may_hold_padding_lanes(value: torch.fx.Node, dim: int) -> bool:
+    """Whether ``value`` may hold lanes that are no elements, or values
+    computed from such lanes, for an op along its dim ``dim`` whose result is
+    read by code that no longer finds what ``value`` was computed from.
+
+    ``dim`` has to be typed as a block's (``_is_a_blocks_dim``), whatever
+    the value is computed from: ``torch.ones_like`` of a load through a
+    range reads none of the range's data and has its lanes.  And no value
+    with a dim that may be padded may be among those ``value`` is computed
+    from (``_padded_lanes_among_inputs``): another dim of ``value`` itself,
+    or a value reduced before it reaches ``value``, which is right only
+    where that reduction masks the lanes.
+    """
+    if not _is_a_blocks_dim(value.meta["val"].shape[dim]):
+        return True
+    return _padded_lanes_among_inputs(value)
 
 
 def _is_lowered_pointwise(node: torch.fx.Node) -> bool:

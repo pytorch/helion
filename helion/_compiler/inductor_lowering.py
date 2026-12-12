@@ -2177,6 +2177,91 @@ class GenerateASTFromInductor(DefaultHandler):
             return override
         return self._default("abs", (x,), {})
 
+    def isnan(self, x: object) -> str:  # type: ignore[override]
+        return self._float_test("isnan", x)
+
+    def isinf(self, x: object) -> str:  # type: ignore[override]
+        return self._float_test("isinf", x)
+
+    def signbit(self, x: object) -> str:  # type: ignore[override]
+        return self._float_test("signbit", x)
+
+    def eq(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("eq", a, b)
+
+    def ne(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("ne", a, b)
+
+    def lt(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("lt", a, b)
+
+    def le(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("le", a, b)
+
+    def gt(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("gt", a, b)
+
+    def ge(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("ge", a, b)
+
+    def _compare(self, name: str, a: object, b: object) -> str:
+        dtypes = self.compared_dtypes(name)
+        override = self.handler_overrides.compare(self, name, a, b, dtypes)
+        if override is not None:
+            return override
+        return self._default(name, (a, b), {})
+
+    @staticmethod
+    def compared_dtypes(name: str) -> frozenset[torch.dtype]:
+        """The dtypes of the tensors that the node being lowered compares,
+        when that node is the compare ``name`` itself (``torch.eq``, ``ne``,
+        ``lt``, ``le``, ``gt``, ``ge`` of two tensors or of a tensor and a
+        number): the values it compares are then elements of those tensors,
+        and a number in their dtype.  Empty when the node being lowered is
+        another operation, whose lowering compares values of its own."""
+        node = V.current_node
+        packet = getattr(torch.ops.aten, name)
+        if not isinstance(node, torch.fx.Node) or node.target not in (
+            packet.Tensor,
+            packet.Scalar,
+        ):
+            return frozenset()
+        values = (
+            operand.meta.get("val")
+            for operand in node.args
+            if isinstance(operand, torch.fx.Node)
+        )
+        return frozenset(
+            value.dtype for value in values if isinstance(value, torch.Tensor)
+        )
+
+    def _float_test(self, name: str, x: object) -> str:
+        dtype = self.tested_dtype(name)
+        override = self.handler_overrides.float_test(self, name, x, dtype)
+        if override is not None:
+            return override
+        return self._default(name, (x,), {})
+
+    @staticmethod
+    def tested_dtype(name: str) -> torch.dtype | None:
+        """The dtype of the tensor that the node being lowered tests, when
+        that node is ``torch.<name>`` itself (``isnan``, ``isinf``,
+        ``signbit``): the value it tests is then an element of that tensor.
+
+        None when the node being lowered is another operation, whose
+        lowering asks for the test of a value of its own:
+        ``torch.remainder`` for the signs of a remainder and a divisor that
+        it holds in fp32, floor division for its operands.  The dtypes of
+        such a node's tensors do not say what the tested value is.  None
+        also when what the node tests is no tensor."""
+        node = V.current_node
+        target = getattr(torch.ops.aten, name).default
+        if not isinstance(node, torch.fx.Node) or node.target is not target:
+            return None
+        operand = node.args[0]
+        value = operand.meta.get("val") if isinstance(operand, torch.fx.Node) else None
+        return value.dtype if isinstance(value, torch.Tensor) else None
+
     def maximum(self, a: object, b: object) -> str:  # type: ignore[override]
         override = self.handler_overrides.maximum(self, a, b)
         if override is not None:
