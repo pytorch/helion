@@ -220,7 +220,7 @@ def kernel_args(layer, state, x, rope, partial, group_name) -> tuple:
         cos_sin,
         state["positions"],
         axis_map,
-        kv_fused(state),
+        kv_fused(state).view(torch.int64),  # (the MK takes the pool as int64 words)
         layer["kv_scales"],
         state["cache_loc"],
         state["page_table"],
@@ -232,7 +232,20 @@ def kernel_args(layer, state, x, rope, partial, group_name) -> tuple:
         layer["norm_weight"],
         partial,
         group_name,
+        *split_plan(state["page_table"]),
     )
+
+
+def split_plan(page_table) -> tuple:
+    """The attention MK's split plan arguments (splits, merge_cols, per_box, slots): the
+    shared block's plan over the persistent workers (SMs x the config's num_sm_multiplier,
+    1), the requests (1 KV head a rank), the page-table width, 8 query-row tiles of 8 rows
+    (heads x window lanes) and head dim 256."""
+    from pretuned_kernels.megakernels.qwen3_5_attn_tp4 import (
+        qwen3_5_attn_mixer_tp4 as m,
+    )
+
+    return m.split_plan(page_table.device, page_table.size(0), page_table.size(1))
 
 
 def clone_state(state: dict) -> dict:

@@ -22,18 +22,25 @@ target-verify path (trtllm_mha backend, SM100):
   BF16), then ``fused_fp8_qkv_kv_cache``'s FP8: q with scale 1, K / V * (1 /
   scale). The kv prep reads each K chunk's k | v partial rows as one [token, 2, 256]
   load and the rope table (no dependent gathers behind its root barrier).
-- cache splits / merge: the attention core, query rows token * 8 + head (64-row FP8
-  tile). Up to 64 splits of the committed 64-key pages, at most one per 2 pages
-  (below 128 pages, an odd count leaves one split a single page), each with an
-  online softmax (TMA ring, page coordinates from the page table; the ring's KV
-  producer orders on nothing the splits wait for, so the pages stream while q is
-  prepared); BF16 partials + log2-sum-exp2 per row. The merge per (head, 32
-  columns): first the window's own keys (causal) for the head's 8 query rows, which
-  wait only for the q / kv prep (so they run while the splits finish), then every
-  group's lse loaded up front (their max), a loop over groups of 16 splits whose
-  partials are one [16 split, 8 token, 32] box of the workspace (ring), the output
-  gate (``fused_sigmoid_mul``: ``bf16(attn * sigmoid(gate))``) and o_proj's static
-  FP8 input quant.
+- cache splits / merge: the attention core on the shared split-decode block
+  (``_flash_decode``), query rows token * 8 + head (64-row FP8 tile). The caller's
+  plan (``split_plan``: ``fd.plan`` over the SMs and the requests, passed as
+  constexprs) gives each request SMs / requests split tasks (152 / 76 / 50 / 38 / 30 /
+  25 / 21 / 19 at 1..8 requests); the active ones (at most one per 2 committed pages)
+  take balanced contiguous page runs, each an online softmax over page pairs (TMA
+  ring, page coordinates from the page table; the ring's KV producer orders on nothing
+  the splits wait for, so the pages stream while q is prepared) with column-only
+  masks (this step's window stays out of the splits); BF16 partials + log2-sum-exp2
+  per row, in groups of ``per_box`` slots (one 16 KB box each). The merge per (head,
+  ``merge_cols`` columns, request), one wave of tasks: first the window's own keys
+  (causal) for the head's 8 query rows, which wait only for the q / kv prep (so they
+  run while the splits finish), then the active groups' lse max, then each group's
+  weights and weighted partials (fixed order: group, then slot), the output gate
+  (``fused_sigmoid_mul``: ``bf16(attn * sigmoid(gate))``) and o_proj's static FP8
+  input quant. The KV pool comes as int64 words ([2, slots, 32]; the kernel reads
+  its FP8 view through TMA page boxes and the cache write copies words): a served
+  pool's FP8 view passes 2^31 elements, which would widen every index of the kernel
+  to int64 (Helion sizes index math by its arguments; 1.6-2x on the splits).
 - o_proj: ModelOpt per-tensor FP8 ``[4096, 2048]`` as K-split FP32 partials, one
   publish task per (token, 512 columns): ``bf16(sum * input_scale * weight_scale)``
   into the symmetric partial.
@@ -83,6 +90,7 @@ import os
 import sys
 from typing import Any
 
+from pretuned_kernels.megakernels import _flash_decode as fd
 from pretuned_kernels.megakernels._qwen3_5_tp4 import FP8_MAX
 from pretuned_kernels.megakernels._qwen3_5_tp4 import NORM_EPS
 from pretuned_kernels.megakernels._qwen3_5_tp4 import all_reduce_norm
@@ -101,44 +109,6 @@ import torch.distributed as dist
 
 import helion
 import helion.language as hl
-
-
-def _pair_online(
-    q_tile,
-    key_a,
-    key_b,
-    value_a,
-    value_b,
-    valid_a,
-    valid_b,
-    run_max,
-    run_sum,
-    acc,
-    bmm1_log2,
-):
-    """Two pages as one online-softmax update: both QKs, the exact max over both,
-    one rescale, then both PVs (the second accumulates without a rescale)."""
-    s_a = hl.dot(q_tile, key_a.T, out_dtype=torch.float32)
-    s_b = hl.dot(q_tile, key_b.T, out_dtype=torch.float32)
-    s_a = torch.where(valid_a, s_a * bmm1_log2, float("-inf"))
-    s_b = torch.where(valid_b, s_b * bmm1_log2, float("-inf"))
-    new_max = torch.maximum(
-        run_max, torch.maximum(torch.amax(s_a, dim=1), torch.amax(s_b, dim=1))
-    )
-    correction = torch.exp2(run_max - new_max)
-    p_a = torch.exp2(s_a - new_max[:, None])
-    p_b = torch.exp2(s_b - new_max[:, None])
-    acc = hl.dot(
-        (p_a * 256.0).to(torch.float8_e4m3fn),
-        value_a,
-        acc=acc * correction[:, None],
-        out_dtype=torch.float32,
-    )
-    acc = hl.dot(
-        (p_b * 256.0).to(torch.float8_e4m3fn), value_b, acc=acc, out_dtype=torch.float32
-    )
-    run_sum = run_sum * correction + torch.sum(p_a, dim=1) + torch.sum(p_b, dim=1)
-    return new_max, run_sum, acc
 
 
 def _proj(parts, chunks, scale, t_tile, head, cols):
@@ -239,7 +209,9 @@ def _rope_rows(cos_sin, positions, axis_map, rows, head_dim):
 # ``qwen3_5_moe_tp4``), by root; every other memory op is a tensor descriptor
 # (TMA ring / bulk store). The schedule's readiness keys come from the tile
 # subscripts, so they stay as they are.
-_MEMORY_OPS = 101
+# Callers pass the KV pool as int64 words ([2, slots, head_dim // 8]); see the kernel's note.
+KV_WORDS = True
+_MEMORY_OPS = 99
 _POINTER_OPS = {
     3: "store q_parts",  # q projection partials
     13: "store kv_parts",  # k | v projection partials
@@ -257,18 +229,18 @@ _POINTER_OPS = {
     49: "load q8",  # cache splits
     # window attention: the window's key and V rows, row gathers kept pointer
     # accesses (as TMA gathers: not measured)
-    59: "load k_win",
-    61: "load v_win",
+    59: "load k_win_w",
+    61: "load v_win_w",
     71: "load q8",  # merge: the window's q rows, keys and V
     72: "load k_win",
     73: "load v_win",
-    85: "store op_partials",  # o_proj partials
-    88: "store symmetric_partial",  # publish
-    89: "load residual",  # all-reduce
-    94: "store residual_output",
-    98: "load norm_partial",  # norm
-    99: "load norm_input",
-    100: "store output",
+    83: "store op_partials",  # o_proj partials
+    86: "store symmetric_partial",  # publish
+    87: "load residual",  # all-reduce
+    92: "store residual_output",
+    96: "load norm_partial",  # norm
+    97: "load norm_input",
+    98: "store output",
 }
 
 
@@ -314,7 +286,7 @@ def qwen3_5_attn_mixer_tp4(
     cos_sin_cache,  # [max_position, 64] f32: cos | sin
     positions,  # [3, T] int64: mrope positions (temporal, height, width)
     axis_map,  # [32] int64: the mrope axis of each rotary lane
-    kv_cache,  # [2, slots, 256] e4m3: one layer's K | V pool allocation (1 KV head)
+    kv_cache,  # [2, slots, 32] int64: one layer's K | V pool allocation (1 KV head), its FP8 bytes as words
     kv_scales,  # [4] f32: 1 / k_scale, 1 / v_scale, k_scale * d^-0.5 * log2e, v_scale
     cache_loc,  # [T] int64: the window's slots
     page_table,  # [1, max_pages] int32
@@ -325,6 +297,12 @@ def qwen3_5_attn_mixer_tp4(
     norm_weight,  # [4096] bf16, the next norm's (1 + w)
     symmetric_partial,  # [T, 4096] bf16 symmetric memory
     group_name: hl.ProcessGroupName,
+    # The split plan (fd.plan(workers, requests, max_pages, 8, 256) in the caller): split tasks
+    # per request, merge task columns, splits per merge group box, workspace slots per request.
+    splits: hl.constexpr,
+    merge_cols: hl.constexpr,
+    per_box: hl.constexpr,
+    slots: hl.constexpr,
     local_partial: hl.constexpr = False,  # True: stop at this rank's o_proj partial
 ):
     hl.specialize(hidden_states.size())
@@ -373,30 +351,30 @@ def qwen3_5_attn_mixer_tp4(
     lanes_n = 8  # window token lanes (T <= 8)
     rows_n = 64  # heads * lanes: the attention's query rows
     page = 64
-    merge_n = 16  # splits per merge load
-    splits = 64
     ip_chunks = 4
     # Several requests (``seq_lens`` [B], B > 1): request b's window token t at row
     # b T + t of the inputs and outputs. The projections, o_proj and the all-reduce
     # take every row; the q / k prep, the cache splits, the merge and the cache write
     # run per request: the attention's buffers hold request b's 8 lanes at rows
     # 8 b .. 8 b + 7 (q8, k_win, v_win; a tile of those rows), its splits' partials
-    # at splits b r_splits .. (b + 1) r_splits - 1.
+    # at slots b r_slots .. b r_slots + r_splits - 1.
     reqs = hl.specialize(seq_lens.size(0))
     # (the input already in qkv_proj's static FP8: the projections read it as it is)
     fp8_in = hidden_states.dtype == torch.float8_e4m3fn
     win = tokens // reqs  # T, the window of each request
     pad_rows = lanes_n * reqs
-    # Each request's cache splits: 64 for one or two requests, then about 128 over
-    # all requests (16 at the least: one merge group).
-    r_splits = (
-        splits
-        if reqs <= 2
-        else max(merge_n, min(splits, 1 << ((128 // reqs).bit_length() - 1)))
-    )
-    r_groups = r_splits // merge_n
-    # The merge's columns a task (over 2 requests: 64, half the tasks)
-    mg_cols_n = 32 if reqs <= 2 else 64
+    # The split planner: each request's cache split tasks fill the SMs (the persistent
+    # workers) over the requests; the active ones follow the committed pages (at most
+    # one per 2 pages). Their partials sit in groups of merge_n slots (the last group
+    # part empty).
+    # Merge tasks (head, columns, request) in one wave of the workers; a group box
+    # [merge_n split, 8 token, columns] BF16 of 16 KB (the ring's slot).
+    # (the shared block's plan, _flash_decode.plan, computed by the caller)
+    mg_cols_n = merge_cols
+    merge_n = per_box
+    r_splits = splits
+    r_slots = slots
+    r_groups = slots // per_box
     assert tokens == reqs * win and win <= lanes_n and heads * lanes_n == rows_n
     assert page_table.size(0) == reqs and cache_loc.size(0) == tokens
     assert qkv_weight.shape == (2 * q_width + 2 * head_dim, hidden_dim)
@@ -433,14 +411,19 @@ def qwen3_5_attn_mixer_tp4(
     # The window's FP8 K / V rows (the merge reads them; then the cache write).
     k_win = torch.empty((pad_rows, head_dim), dtype=torch.float8_e4m3fn, device=dev)
     v_win = torch.empty((pad_rows, head_dim), dtype=torch.float8_e4m3fn, device=dev)
+    # The pool comes as int64 words: a served pool's FP8 view passes 2^31 elements, which
+    # would widen every index of the kernel to int64 (Helion sizes index math by its
+    # arguments). The splits read the FP8 view (TMA page boxes: per-dim coordinates);
+    # the cache write copies words.
+    assert kv_cache.dtype == torch.int64, kv_cache.dtype
+    kv_words = kv_cache
+    kv_cache = kv_words.view(torch.float8_e4m3fn)
+    k_win_w = k_win.view(torch.int64)
+    v_win_w = v_win.view(torch.int64)
     att_ws = torch.empty(
-        (reqs * r_splits, rows_n, head_dim), dtype=torch.bfloat16, device=dev
+        (reqs * r_slots, rows_n, head_dim), dtype=torch.bfloat16, device=dev
     )
-    lse_ws = torch.empty((reqs * r_splits, rows_n), dtype=torch.float32, device=dev)
-    merge_groups = splits // merge_n
-    # The merge root is unrolled over four lse groups (mg_l0..mg_l3; several
-    # requests: those past the request's r_groups masked).
-    assert merge_groups == 4, f"the merge reads 4 lse groups, not {merge_groups}"
+    lse_ws = torch.empty((reqs * r_slots, rows_n), dtype=torch.float32, device=dev)
     att_grp = att_ws.view(reqs * r_groups, merge_n, lanes_n, heads, head_dim)
     kv_pages = kv_cache.view(2, kv_cache.size(1) // page, page, head_dim)
 
@@ -697,7 +680,7 @@ def qwen3_5_attn_mixer_tp4(
     # of q, so the ring streams it before q is ready.
     # (several requests: per (request, split), the request's pages and q rows)
     for cs_s in hl.tile(
-        [splits] if reqs == 1 else [reqs, r_splits],
+        [r_splits] if reqs == 1 else [reqs, r_splits],
         block_size=[1] if reqs == 1 else [1, 1],
     ):
         split = cs_s[-1].begin
@@ -710,20 +693,7 @@ def qwen3_5_attn_mixer_tp4(
         else:
             q_tile = q8_r[cs_req, :, :]
         blocks = (cache_end + page - 1) // page
-        active = torch.maximum(
-            torch.minimum(cache_end * 0 + r_splits, (blocks + 1) // 2),
-            cache_end * 0 + 1,
-        )
-        base = blocks // active
-        extra = blocks - base * active
-        lo = torch.where(
-            split < active,
-            split * base + torch.minimum(cache_end * 0 + split, extra),
-            blocks,
-        )
-        hi = torch.where(
-            split < active, lo + base + (split < extra).to(torch.int32), blocks
-        )
+        lo, hi, _active = fd.split_pages(split, r_splits, blocks, 2)
         keys = hl.arange(page)
         run_max = hl.full([rows_n], float("-inf"), dtype=torch.float32)
         run_sum = hl.zeros([rows_n], dtype=torch.float32)
@@ -735,37 +705,31 @@ def qwen3_5_attn_mixer_tp4(
             key_b = kv_pages[0, pg_b, :, :]
             value_a = kv_pages[1, pg_a, :, :]
             value_b = kv_pages[1, pg_b, :, :]
+            # Column-only masks (this step's window stays out of the splits: the merge adds
+            # it), computed before the step's dots.
             valid_a = (blk * page + keys < cache_end)[None, :]
             valid_b = ((blk * page + page + keys < cache_end) & (blk + 1 < hi))[None, :]
-            run_max, run_sum, acc = _pair_online(
+            run_max, run_sum, acc = fd.attend_step(
                 q_tile,
-                key_a,
-                key_b,
-                value_a,
-                value_b,
-                valid_a,
-                valid_b,
+                [key_a, key_b],
+                [value_a, value_b],
+                [valid_a, valid_b],
                 run_max,
                 run_sum,
                 acc,
                 bmm1_log2,
+                True,
             )
-        seen = run_sum > 0.0
-        att_ws[split if reqs == 1 else cs_req * r_splits + split, :, :] = (
-            acc * (out_scale / torch.where(seen, run_sum, 1.0))[:, None]
-        ).to(torch.bfloat16)
+        cs_part, cs_lse = fd.split_finish(acc, run_max, run_sum, out_scale)
+        att_ws[split if reqs == 1 else cs_req * r_slots + split, :, :] = cs_part
         lse_rows = hl.arange(rows_n)
         hl.store(
             lse_ws,
             [
-                split if reqs == 1 else cs_req * r_splits + split,
+                split if reqs == 1 else cs_req * r_slots + split,
                 (lse_rows % heads) * lanes_n + lse_rows // heads,
             ],
-            torch.where(
-                seen,
-                run_max + torch.log2(torch.where(seen, run_sum, 1.0)),
-                float("-inf"),
-            ),
+            cs_lse,
         )
 
     # The window's K / V into their cache slots (after every cache reader: the splits; the merge's window reads k_win / v_win).
@@ -781,21 +745,21 @@ def qwen3_5_attn_mixer_tp4(
             [wr_lane if reqs == 1 else _wr_t.id * win + wr_lane],
             extra_mask=wr_live,
         )
-        wr_cols = hl.arange(head_dim)
+        wr_cols = hl.arange(head_dim // 8)  # (int64 words of a row)
         hl.store(
-            kv_cache,
+            kv_words,
             [0, wr_slot[:, None], wr_cols[None, :]],
             hl.load(
-                k_win,
+                k_win_w,
                 [(wr_lanes if reqs == 1 else _wr_t.index)[:, None], wr_cols[None, :]],
             ),
             extra_mask=wr_live[:, None],
         )
         hl.store(
-            kv_cache,
+            kv_words,
             [1, wr_slot[:, None], wr_cols[None, :]],
             hl.load(
-                v_win,
+                v_win_w,
                 [(wr_lanes if reqs == 1 else _wr_t.index)[:, None], wr_cols[None, :]],
             ),
             extra_mask=wr_live[:, None],
@@ -811,7 +775,7 @@ def qwen3_5_attn_mixer_tp4(
         block_size=[1, 1, mg_cols_n, lanes_n],
     ):
         mg_head = mg_j.begin * 2 + mg_h.begin
-        mg_cols = mg_cb.begin + hl.arange(32) if reqs == 1 else mg_cb.index
+        mg_cols = mg_cb.begin + hl.arange(mg_cols_n) if reqs == 1 else mg_cb.index
         mg_lanes = mg_t.index if reqs == 1 else mg_t.index - mg_t.begin
         mg_req = 0 if reqs == 1 else mg_t.id
         mg_live = mg_lanes < win
@@ -820,7 +784,7 @@ def qwen3_5_attn_mixer_tp4(
         mg_oscale = 1.0 / o_scales[0]
         # The gate (its GEMM long done): loaded ahead of the partials' wait.
         mg_gate = hl.zeros(
-            [lanes_n, 32] if reqs == 1 else [mg_t, mg_cb], dtype=torch.float32
+            [lanes_n, mg_cols_n] if reqs == 1 else [mg_t, mg_cb], dtype=torch.float32
         )
         for mg_c in hl.static_range(ip_chunks):
             mg_gate = mg_gate + hl.load(
@@ -842,128 +806,71 @@ def qwen3_5_attn_mixer_tp4(
         wm_oscale = kv_scales[3] / 256.0
         wm_keys = hl.arange(lanes_n)
         wm_valid = (wm_keys[None, :] <= mg_lane[:, None]) & (wm_keys[None, :] < win)
-        wm_scores = hl.dot(
+        mg_new, mg_lse_new = fd.window_partial(
             q8[mg_t, mg_head, :],
-            (k_win[:, :] if reqs == 1 else k_win[mg_t, :]).T,
-            out_dtype=torch.float32,
+            k_win[:, :] if reqs == 1 else k_win[mg_t, :],
+            v_win[:, mg_cb] if reqs == 1 else v_win[mg_t, mg_cb],
+            wm_valid,
+            wm_bmm1,
+            wm_oscale,
+            True,
         )
-        wm_scores = torch.where(wm_valid, wm_scores * wm_bmm1, float("-inf"))
-        wm_max = torch.amax(wm_scores, dim=1)
-        wm_prob = torch.exp2(wm_scores - wm_max[:, None])
-        wm_p8 = (wm_prob * 256.0).to(torch.float8_e4m3fn).to(torch.float32)
-        wm_acc = torch.sum(
-            torch.where(
-                wm_valid[:, :, None],
-                wm_p8[:, :, None]
-                * (v_win[:, mg_cb] if reqs == 1 else v_win[mg_t, mg_cb]).to(
-                    torch.float32
-                )[None, :, :],
-                0.0,
-            ),
-            dim=1,
-        )
-        wm_sum = torch.sum(wm_prob, dim=1)
-        mg_new = (
-            (wm_acc * (wm_oscale / wm_sum)[:, None])
-            .to(torch.bfloat16)
-            .to(torch.float32)
-        )
-        mg_lse_new = wm_max + torch.log2(wm_sum)
         mg_cache_end = seq_lens[mg_req] - win
-        # The splits' active count (0 with no committed keys).
-        mg_active = torch.minimum(
-            r_splits + mg_cache_end * 0, ((mg_cache_end + page - 1) // page + 1) // 2
-        )
-        # Every group's lse up front (loads issued together), the window's: their max.
+        # The splits' active count (split 0 writes lse -inf with no committed keys).
+        mg_active = fd.active_splits(r_splits, (mg_cache_end + page - 1) // page, 2)
+        # The active groups' lse, their max with the window's (a loop over the groups,
+        # as many as the request's splits fill: 1 to r_groups).
         mg_ids = hl.arange(merge_n)
-        mg_ok0 = 0 * merge_n + mg_ids < mg_active
-        mg_l0 = torch.where(
-            mg_ok0[:, None],
-            hl.load(
-                lse_ws,
-                [
-                    (mg_req * r_splits + 0 * merge_n + mg_ids)[:, None],
-                    (mg_head * lanes_n + mg_lanes)[None, :],
-                ],
-                extra_mask=mg_ok0[:, None],
-            ),
-            float("-inf"),
+        mg_groups = (mg_active + merge_n - 1) // merge_n
+        mg_mx = hl.full(
+            [lanes_n] if reqs == 1 else [mg_t], float("-inf"), dtype=torch.float32
         )
-        mg_ok1 = 1 * merge_n + mg_ids < mg_active
-        mg_l1 = torch.where(
-            mg_ok1[:, None],
-            hl.load(
-                lse_ws,
-                [
-                    (mg_req * r_splits + 1 * merge_n + mg_ids)[:, None],
-                    (mg_head * lanes_n + mg_lanes)[None, :],
-                ],
-                extra_mask=mg_ok1[:, None],
-            ),
-            float("-inf"),
+        for mg_g in hl.grid(mg_groups):
+            mg_ok = mg_g * merge_n + mg_ids < mg_active
+            mg_mx = fd.merge_max(
+                mg_mx,
+                hl.load(
+                    lse_ws,
+                    [
+                        (mg_req * r_slots + mg_g * merge_n + mg_ids)[:, None],
+                        (mg_head * lanes_n + mg_lanes)[None, :],
+                    ],
+                    extra_mask=mg_ok[:, None],
+                ),
+                mg_ok,
+            )
+        mg_max = torch.maximum(mg_lse_new, mg_mx)
+        mg_den, mg_num = fd.merge_add_one(
+            mg_max * 0.0, mg_new * 0.0, mg_max, mg_lse_new, mg_new
         )
-        mg_ok2 = 2 * merge_n + mg_ids < mg_active
-        mg_l2 = torch.where(
-            mg_ok2[:, None],
-            hl.load(
-                lse_ws,
-                [
-                    (mg_req * r_splits + 2 * merge_n + mg_ids)[:, None],
-                    (mg_head * lanes_n + mg_lanes)[None, :],
-                ],
-                extra_mask=mg_ok2[:, None],
-            ),
-            float("-inf"),
-        )
-        mg_ok3 = 3 * merge_n + mg_ids < mg_active
-        mg_l3 = torch.where(
-            mg_ok3[:, None],
-            hl.load(
-                lse_ws,
-                [
-                    (mg_req * r_splits + 3 * merge_n + mg_ids)[:, None],
-                    (mg_head * lanes_n + mg_lanes)[None, :],
-                ],
-                extra_mask=mg_ok3[:, None],
-            ),
-            float("-inf"),
-        )
-        mg_m = mg_l0
-        mg_m = torch.maximum(mg_m, mg_l1)
-        mg_m = torch.maximum(mg_m, mg_l2)
-        mg_m = torch.maximum(mg_m, mg_l3)
-        mg_max = torch.maximum(mg_lse_new, torch.amax(mg_m, dim=0))
-        mg_den = torch.exp2(mg_lse_new - mg_max)
-        mg_num = mg_den[:, None] * mg_new
-        # Groups of 16 splits: [split, token, cols] boxes. Splits past the active ones
-        # hold anything (NaN included): selected away, not multiplied by 0.
-        mg_den3 = hl.zeros(
-            [merge_n, lanes_n if reqs == 1 else mg_t], dtype=torch.float32
-        )
-        mg_num3 = hl.zeros(
-            [merge_n, lanes_n, 32] if reqs == 1 else [merge_n, mg_t, mg_cb],
-            dtype=torch.float32,
-        )
-        for mg_g in hl.grid((mg_active + merge_n - 1) // merge_n):
+        # Groups of merge_n splits: [split, token, cols] boxes, each group's weights and
+        # weighted partials summed into the running sums (fixed order: by group, then
+        # by slot). Splits past the active ones hold anything (NaN included): selected
+        # away, not multiplied by 0.
+        for mg_g in hl.grid(mg_groups):
             mg_use = mg_g * merge_n + mg_ids < mg_active
-            mg_sel = (mg_ids * 0 + mg_g)[:, None]
-            mg_lse = mg_l0
-            mg_lse = torch.where(mg_sel == 1, mg_l1, mg_lse)
-            mg_lse = torch.where(mg_sel == 2, mg_l2, mg_lse)
-            mg_lse = torch.where(mg_sel == 3, mg_l3, mg_lse)
-            mg_w = torch.where(
-                mg_use[:, None], torch.exp2(mg_lse - mg_max[None, :]), 0.0
+            mg_den, mg_num = fd.merge_add(
+                mg_den,
+                mg_num,
+                mg_max,
+                hl.load(
+                    lse_ws,
+                    [
+                        (mg_req * r_slots + mg_g * merge_n + mg_ids)[:, None],
+                        (mg_head * lanes_n + mg_lanes)[None, :],
+                    ],
+                    extra_mask=mg_use[:, None],
+                ),
+                att_grp[
+                    mg_g if reqs == 1 else mg_req * r_groups + mg_g,
+                    :,
+                    :,
+                    mg_head,
+                    mg_cb,
+                ],
+                mg_use,
             )
-            mg_part = att_grp[
-                mg_g if reqs == 1 else mg_req * r_groups + mg_g, :, :, mg_head, mg_cb
-            ].to(torch.float32)
-            mg_den3 = mg_den3 + mg_w
-            mg_num3 = mg_num3 + torch.where(
-                mg_use[:, None, None], mg_w[:, :, None] * mg_part, 0.0
-            )
-        mg_den = mg_den + torch.sum(mg_den3, dim=0)
-        mg_num = mg_num + torch.sum(mg_num3, dim=0)
-        mg_attn = (mg_num * (1.0 / mg_den)[:, None]).to(torch.bfloat16)
+        mg_attn = fd.merge_finish(mg_den, mg_num).to(torch.bfloat16)
         hl.store(
             attn,
             [
@@ -1093,6 +1000,16 @@ def _wide_indexing(spec) -> list[str]:
 _NORM_SLABS = frozenset({"norm_partial", "norm_input"})
 
 
+def split_plan(device, requests: int, max_pages: int) -> tuple:
+    """The kernel's split plan arguments (splits, merge_cols, per_box, slots) for ``requests``
+    requests and a ``max_pages``-wide page table: the shared block's plan over the persistent
+    workers (SMs x the config's num_sm_multiplier, 1), 8 merge row tiles of 8 rows (heads x
+    window lanes) and head dim 256. Callers pass it (a user call in the kernel's host code
+    would drop its TMA descriptors)."""
+    workers = helion.runtime.get_num_sm(device)
+    return tuple(fd.plan(workers, requests, max_pages, 8, 256))
+
+
 def token_lanes(rows: int) -> int:
     """The projections' token tile of ``rows`` window rows (16 up to 16 rows; a
     power of two over 16)."""
@@ -1134,6 +1051,8 @@ def mk_config(bound) -> helion.Config:
         config["cross_loop_inband_protocol"] = ["lamport"] * len(
             default["cross_loop_inband_protocol"]
         )
+    if os.environ.get("Q35_ATTN_STAGES"):  # (probe)
+        config["num_stages"] = int(os.environ["Q35_ATTN_STAGES"])
     return helion.Config(**config)
 
 
