@@ -279,6 +279,8 @@ def proportional_plan(
     then per request a multiply and a +-1 integer fix-up, so first_r is the exact quotient (W x steps < 2^24). The
     FP64 references mirror it with integer division."""
     n_req = len(steps)
+    if n_req == 1:  # (R is a build constant: one request takes every worker)
+        return [0], [workers]
     batch = steps[0]
     for s in steps[1:]:
         batch = batch + s
