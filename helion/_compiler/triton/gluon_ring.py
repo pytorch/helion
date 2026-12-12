@@ -2420,9 +2420,6 @@ class RingLowering:
         timeline = (
             df.timeline if df.timeline is not None and df.timeline.steps else None
         )
-        stamps: dict[str, set[str]] = {}
-        if timeline is not None:
-            stamps = _stamp_ring(body.body, timeline, channels, group_puts, mma)
         producers = {
             group: _Slice(df, puts, group == _GATED, tagged=(tagged, group_boxes))
             for group, puts in sorted(group_puts.items())
@@ -2455,6 +2452,15 @@ class RingLowering:
             task_depth = self.depth + _ACC_DEPTH + 1
         elif claims:
             slices.append(("claimer", _Slice(df, set(), False, claims=claims)))
+        stamps: dict[str, set[str]] = {}
+        if timeline is not None:
+            # Every slice holding a role writes its stamps: a role several hold
+            # (the gated producer's pollers) shares its task words.
+            held = collections.Counter(r for _, s in slices for r in _roles(s))
+            shared = {role for role, count in held.items() if count > 1}
+            stamps = _stamp_ring(body.body, timeline, channels, group_puts, mma, shared)
+            for _suffix, body_slice in slices:
+                _stamp_slice(body_slice, stamps, timeline, shared)
         # The weight producer paces its first fill (one load in flight) beside
         # gated producers on CTAs running a loading root ahead of the ring: there
         # the fill is a prefetch whose bulk loads would queue that root's; on the
@@ -2463,9 +2469,6 @@ class RingLowering:
         pace = int(_UNGATED in group_puts and _GATED in group_puts)
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
-        if timeline is not None:
-            for _suffix, body_slice in slices:
-                _stamp_slice(body_slice, stamps, timeline)
         for suffix, body_slice in slices:
             partition_body, read = _partition(body.body, body_slice)
             if body_slice.gated or read:
@@ -3711,6 +3714,7 @@ def _stamp_ring(
     channels: dict[bool, int],
     group_puts: dict[int, set[str]],
     mma: set[str],
+    shared: set[str],
 ) -> dict[str, set[str]]:
     """Insert the partitions' stamps into the body: around a step's first put of
     each producer, after a step's first acquire (its consumer), each dot (a
@@ -3718,7 +3722,8 @@ def _stamp_ring(
     register read or dot's release or a tail fill, takes its full wait's end)
     and the accumulator hand-offs, after the release syncs and atomics, and
     after each ticket take, written at the claimed task's head; at each task
-    mark, the channels' step counts.  Returns each role's stamps
+    mark, the channels' step counts.  The task words of a role in ``shared``
+    have several writers (``Timeline.part``).  Returns each role's stamps
     (``producer<g>``, ``mma``, ``claimer``, ``body``)."""
     tags: dict[str, set[str]] = collections.defaultdict(set)
     consumer = {c: "mma" if issued else "body" for issued, c in channels.items()}
@@ -3731,6 +3736,9 @@ def _stamp_ring(
     def tag(role: str, statement: ast.stmt) -> ast.stmt:
         tags[role] |= _stored_names([statement])
         return statement
+
+    def part(role: str, name: str, *value: str) -> ast.stmt:
+        return tag(role, timeline.part(name, *value, shared=role in shared))
 
     def first_put(node: ast.AST, group: int) -> bool:
         return any(
@@ -3775,13 +3783,13 @@ def _stamp_ring(
                 ]
                 if not top:
                     after += [
-                        tag(f"producer{g}", timeline.part(f"gwait{g}", gwaited[g]))
+                        part(f"producer{g}", f"gwait{g}", gwaited[g])
                         for g in group_puts
                         if first_put(task, g)
                     ]
                 if claimed:
-                    after.append(tag("body", timeline.part("taken", taken)))
-                    after.append(tag("claimer", timeline.part("posted", posted)))
+                    after.append(part("body", "taken", taken))
+                    after.append(part("claimer", "posted", posted))
             elif attr == "ring_acquire" and call is not None:
                 step = _arg_name(call, "step")
                 c = step_channel[step]
@@ -3839,21 +3847,21 @@ def _stamp_ring(
                 full = timeline.held(f"full{c}")
                 after.append(tag(consumer[c], timeline.step(c, step, "full", full)))
             elif attr == "acc_commit":
-                after.append(tag("mma", timeline.part("commit")))
+                after.append(part("mma", "commit"))
             elif attr == "acc_take":
-                after.append(tag("body", timeline.part("acc")))
+                after.append(part("body", "acc"))
             elif attr == "task_take":
                 after += [
                     tag("body", timeline.hold("taken")),
                     tag("claimer", timeline.hold("posted")),
                 ]
             elif _stored_names([statement]) & releases:
-                after.append(tag("body", timeline.part("drained")))
+                after.append(part("body", "drained"))
             elif attr.startswith("atomic") and any(
                 k.arg == "sem" and ast.literal_eval(k.value) in ("release", "acq_rel")
                 for k in cast("ast.Call", call).keywords
             ):
-                after.append(tag("body", timeline.part("released")))
+                after.append(part("body", "released"))
             out += [*before, statement, *after]
             stored = _stored_names([statement])
             acquired = {key for key in acquired if key[1] not in stored}
@@ -3878,28 +3886,39 @@ def _stamp_ring(
 
 
 def _stamp_slice(
-    body_slice: _Slice, stamps: dict[str, set[str]], timeline: Timeline
+    body_slice: _Slice,
+    stamps: dict[str, set[str]],
+    timeline: Timeline,
+    shared: set[str],
 ) -> None:
-    """Hand a slice its stamps: its role's (a producer of group g, any of its
-    pollers, ``producer<g>``'s) and, claiming, the claimer's.  A producer
-    keeping a wait spin stamps it: in a task, its word; ahead of one, the clock
-    the task's head writes."""
-    group = _GATED if body_slice.gated else _UNGATED
-    # (The MMA side's seeds are no puts, the claimer's an empty set.)
-    role = (
-        f"producer{group}"
-        if body_slice.puts
-        else ("mma" if body_slice.puts is None else "claimer")
-    )
-    roles = {role} | ({"claimer"} if body_slice.claims is not None else set())
+    """Hand a slice its roles' stamps.  A producer keeping a wait spin stamps
+    it: in a task, its word (``shared``: ``_stamp_ring``); ahead of one, the
+    clock the task's head writes."""
+    roles = _roles(body_slice)
     body_slice.stamps = set().union(*(stamps.get(r, set()) for r in roles))
+    # (Every stamp is the scheduler's, made after the slice.)
+    body_slice.scheduled = set(timeline.device_function.sync_roles)
     body_slice.is_mark = timeline.is_mark
     if body_slice.puts:
+        group = _GATED if body_slice.gated else _UNGATED
         body_slice.wait_stamp = lambda in_task: (
-            timeline.part(f"gwait{group}")
+            timeline.part(f"gwait{group}", shared=f"producer{group}" in shared)
             if in_task
             else timeline.hold(f"gwaited{group}")
         )
+
+
+def _roles(body_slice: _Slice) -> set[str]:
+    """The roles whose stamps a slice keeps: a producer of group g's (any of its
+    pollers') ``producer<g>``, the MMA side's ``mma`` and, claiming, the
+    claimer's."""
+    # (The MMA side's seeds are no puts, the claimer's an empty set.)
+    role = (
+        f"producer{_GATED if body_slice.gated else _UNGATED}"
+        if body_slice.puts
+        else ("mma" if body_slice.puts is None else "claimer")
+    )
+    return {role} | ({"claimer"} if body_slice.claims is not None else set())
 
 
 def _body_stamps(
