@@ -7,6 +7,7 @@ layouts from ``gluon_layout``), with every tcgen05 dot from ``codegen_tmem_dot``
 from __future__ import annotations
 
 import ast
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -77,6 +78,7 @@ from . import gluon_layout
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Iterator
 
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
@@ -123,15 +125,23 @@ class NativeJITFunction(GluonJITFunction):
         compile_source = self.compile
 
         def compile_native(*args: Any, **kwargs: Any) -> Any:
-            with _NATIVE_COMPILE_LOCK:
-                token = _COMPILING_NATIVE.set(True)
-                try:
-                    return compile_source(*args, **kwargs)
-                finally:
-                    _COMPILING_NATIVE.reset(token)
+            with compiling_native():
+                return compile_source(*args, **kwargs)
 
         self.compile = compile_native  # pyrefly: ignore [bad-override-param-name]
         return binder
+
+
+@contextlib.contextmanager
+def compiling_native() -> Iterator[None]:
+    """Compile native Gluon kernels in this block: their tracing takes
+    ``gluon_layout``'s semantic."""
+    with _NATIVE_COMPILE_LOCK:
+        token = _COMPILING_NATIVE.set(True)
+        try:
+            yield
+        finally:
+            _COMPILING_NATIVE.reset(token)
 
 
 def native_kernel(fn: Any = None, *, maxnreg: int | None = None, **options: Any) -> Any:
@@ -919,6 +929,27 @@ def _tl(name: str) -> object:
 # The generated code's ``tl`` (``GluonBackend.library_imports``).
 tl_namespace = types.ModuleType("helion_gluon_tl")
 tl_namespace.__getattr__ = _tl  # pyrefly: ignore [missing-attribute]
+
+
+# ---- in-band transports (``distributed_ops``) -----------------------------------
+
+
+@gl_builtin
+def store_layout(ptr: Any, value: Any, _semantic: Any = None) -> Any:
+    """``value`` in the layout a store of it through ``ptr`` takes (Triton's coalesced
+    one): a push packs its words from the registers its tile's local store writes, so
+    that store's conversion serves both (``HelionGluonSemantic.store_layout``)."""
+    return _semantic.store_layout(ptr, value)
+
+
+@gl_builtin
+def line_operands(*args: Any, LINE: Any = None, _semantic: Any = None) -> Any:
+    """``args`` (an asm store's element offsets, then its other operands) in a layout
+    each warp of which writes whole lines of ``LINE`` elements: a push's values arrive
+    in their producer's layout (a TMEM accumulator's holds a row a lane), whose warp
+    stores would each write many lines in part (``HelionGluonSemantic.line_operands``)."""
+    line = int(tl.core._unwrap_if_constexpr(LINE))  # pyrefly: ignore [bad-argument-type]
+    return tuple(_semantic.line_operands(list(args), line))
 
 
 # ---- dsmem transports (``cross_loop_dsmem``) ----------------------------------

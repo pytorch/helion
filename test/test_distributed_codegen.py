@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import contextlib
 import io
+import pathlib
 import re
+import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -35,6 +38,7 @@ from helion._testing.distributed_kernels import fake_world
 from helion._testing.distributed_kernels import inband_gated_kernel
 from helion._testing.distributed_kernels import pipelined_allreduce_kernel
 from helion._testing.distributed_kernels import remote_views
+from helion._testing.triton_codegen import compile_ttgir
 from helion._testing.triton_codegen import gluon_cpu_codegen
 import helion.language as hl
 
@@ -362,6 +366,85 @@ def unit_row_polls_kernel(
             for peer in peers:
                 acc2 = acc2 + peer[rows, cols].to(torch.float32)
             out[rows, cols] = acc2.to(x.dtype)
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
+def gluon_allreduce_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    """``pipelined_allreduce_kernel``'s exchange as a native Gluon kernel."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        symm[tile] = x[tile]
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for peer in peers:
+            acc = acc + peer[tile]
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
+def dot_allreduce_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    """The ranks' partial dot tiles summed: each rank pushes its tile from
+    the dot's accumulator."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(symm)
+    for tile_m, tile_n in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        symm[tile_m, tile_n] = acc.to(symm.dtype)
+    for tile_m, tile_n in hl.tile(symm.size()):
+        total = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for peer in peers:
+            total = total + peer[tile_m, tile_n].to(torch.float32)
+        out[tile_m, tile_n] = total.to(out.dtype)
+    return out
+
+
+@helion.kernel(
+    autotune_effort="none",
+    static_shapes=True,
+    backend="gluon",
+    index_dtype=torch.int64,
+)
+def scatter_row_sums_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    rows: torch.Tensor,
+    count: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    """Each task's rows' sums of squares scattered into the ranks' ``symm``
+    (int64 indices): a push of fewer values than the CTA has threads, from a
+    reduction of a loaded tile (the Muse layer's W2 sums of squares)."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty(symm.size(), dtype=torch.float32, device=symm.device)
+    for tile_h, tile_t in hl.tile([symm.size(1), x.size(0)], block_size=[1, 1]):
+        if tile_t.begin < count[0]:
+            row = rows[tile_t.begin, :]
+            vals = x[tile_t.begin, :, :].to(torch.float32)
+            hl.store(
+                symm,
+                [row, tile_h.begin],
+                torch.sum(vals * vals, dim=-1),
+                extra_mask=row >= 0,
+            )
+    for tile_m, tile_c in hl.tile(symm.size(), block_size=[8, 1]):
+        acc = hl.zeros([tile_m, tile_c], dtype=torch.float32)
+        for peer in peers:
+            acc = acc + peer[tile_m, tile_c]
+        out[tile_m, tile_c] = acc
     return out
 
 
@@ -1005,6 +1088,95 @@ class TestInbandCodegen(TestCase):
             cpu_bind(tagged_credit_in_push_kernel, (z, symm, x, w, s, group, 0))
         (line,) = [line for line in logs.output if "on z/z_peers" in line]
         self.assertTrue(line.endswith("; tagged candidate"), line)
+
+    @unittest.skipUnless(gluon_api_available(), "native gluon kernels: Triton >= 3.8")
+    def test_a_relayout_keeps_its_root_outlined(self) -> None:
+        """A push's register relayout (``line_operands``) is no ring or TMEM
+        site: its root stays in its noinline helper on sm_100."""
+        group = fake_world(4)
+        symm, x = torch.zeros(2, 4096, dtype=torch.bfloat16)
+        with gluon_cpu_codegen(), cuda_metadata_trace():
+            code = cpu_bind(gluon_allreduce_kernel, (symm, x, group)).to_triton_code()
+        root = code[code.index("def tile_dependency_root_0(") :]
+        root = root[: root.index("\ndef ")]
+        self.assertIn("= _helion_gluon.line_operands(", root)
+        self.assertIn("st.relaxed.sys.global", root)
+
+    @unittest.skipUnless(gluon_api_available(), "native gluon kernels: Triton >= 3.8")
+    def test_a_push_from_registers_writes_whole_lines(self) -> None:
+        """A push's value arrives in its producer's layout (the dot
+        accumulator's here, which spreads a warp over rows): a warp store
+        would write a 16-byte piece of each of many rows.  The push packs its
+        words from the registers its local store writes (one conversion
+        serves both), and within each warp its lanes take whole lines along
+        the rows (8 lanes of 16-byte pairs, 128 bytes), as the polls' loads
+        take theirs (32 lanes of 8-byte words along a row); checked on the
+        TTGIR compiled on the CPU for sm_100."""
+        world, m, k, n = 4, 128, 64, 64
+        group = fake_world(world)
+        symm = torch.zeros(m, n, dtype=torch.bfloat16)
+        x = torch.zeros(m, k, dtype=torch.bfloat16)
+        w = torch.zeros(k, n, dtype=torch.bfloat16)
+        with gluon_cpu_codegen(), cuda_metadata_trace():
+            bound = cpu_bind(dot_allreduce_kernel, (symm, x, w, group))
+            config = {
+                **bound.config_spec.default_config().config,
+                "block_sizes": [64, 64, 64, 16, 64],
+                "num_warps": 4,
+            }
+            code = bound.to_triton_code(helion.Config(**config))
+        self.assertEqual(code.count("= _helion_gluon.line_operands("), 1)
+        self.assertIn(", LINE=8)", code)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(f"{__name__}.remote_views", lambda t, _: (t,) * world),
+        ):
+            ttgir, _ = compile_ttgir(
+                code, (symm, x, w, group), pathlib.Path(directory) / "kernel.py"
+            )
+        layouts = dict(re.findall(r"^(#\w+) = (.*)$", ttgir, re.MULTILINE))
+
+        def lanes(line: str) -> str:
+            (layout,) = set(re.findall(r"tensor<[0-9x]+x[^,]*, (#\w+)>", line))
+            return layouts[layout]
+
+        lines = ttgir.splitlines()
+        pushes = [line for line in lines if "st.relaxed.sys.global.v2.u64" in line]
+        self.assertEqual(len(pushes), world)
+        for push in pushes:
+            self.assertIn("lane = [[0, 1], [0, 2], [0, 4]", lanes(push))
+        converts = [line for line in lines if "ttg.convert_layout" in line]
+        self.assertEqual(sum("tensor<64x64xbf16" in line for line in converts), 1)
+        polls = [line for line in lines if "tt.load" in line and "isVolatile" in line]
+        self.assertTrue(polls)
+        for poll in polls:
+            self.assertIn("threadsPerWarp = [1, 32], warpsPerCTA = [4, 1]", lanes(poll))
+
+    def test_a_small_push_takes_its_value_layout(self) -> None:
+        """A push of fewer values than the CTA has threads (32 row sums, their
+        rows cast to int64 indices) from a reduction, whose layout the value
+        keeps: the local store's pointer takes that layout, and so does the
+        push's copy of it (``store_layout``'s), which nothing else consumes;
+        without one, the Gluon frontend fails to resolve its layout.  Checked
+        on the TTGIR compiled on the CPU for sm_100."""
+        world = 4
+        group = fake_world(world)
+        args = (
+            torch.zeros(64, 2),
+            torch.zeros(4, 32, 128, dtype=torch.bfloat16),
+            torch.zeros(4, 32, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+            group,
+        )
+        with gluon_cpu_codegen(), cuda_metadata_trace():
+            code = cpu_bind(scatter_row_sums_kernel, args).to_triton_code()
+        self.assertEqual(code.count("= _helion_gluon.store_layout(symm + "), 1)
+        self.assertEqual(code.count("@p st.relaxed.sys.global.u64 [$1], $2; }"), world)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(f"{__name__}.remote_views", lambda t, _: (t,) * world),
+        ):
+            compile_ttgir(code, args, pathlib.Path(directory) / "kernel.py")
 
     def test_done_barrier_needs_full_polls(self) -> None:
         """Every rank's launch ends root 1, through the barrier into root 2, so

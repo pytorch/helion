@@ -2547,6 +2547,10 @@ def _outline_opaque_tile_body(
     )
 
 
+# ``gluon_ops`` calls of generated code that only relayout registers.
+_REGISTER_GLUON_CALLS = frozenset({"line_operands", "store_layout"})
+
+
 def _triton_root_requires_kernel_scope(
     body: list[ast.stmt],
     target_device_capability: tuple[int, int] | None,
@@ -2568,8 +2572,13 @@ def _triton_root_requires_kernel_scope(
         and (
             (node.func.value.id == "tl" and node.func.attr in {"dot", "dot_scaled"})
             # Gluon ring sites (``gluon_ring`` / ``gluon_ops`` in generated
-            # code) carry the kernel's ring step and TMEM accumulators.
-            or node.func.value.id in {"_helion_ring", "_helion_gluon"}
+            # code) carry the kernel's ring step and TMEM accumulators; a
+            # register relayout does not.
+            or node.func.value.id == "_helion_ring"
+            or (
+                node.func.value.id == "_helion_gluon"
+                and node.func.attr not in _REGISTER_GLUON_CALLS
+            )
         )
         for statement in body
         for node in ast.walk(statement)
