@@ -766,10 +766,13 @@ class TestFragmentMma(unittest.TestCase):
         )
         self.assertNotIn("_early", msl)
         self.assertNotIn("_helion_table", msl)
+        # Each element at its lane base plus its constant
+        # (``element_offsets``): the first element's constant is 0.
         self.assertRegex(
             msl,
-            r"\bx\[\(\(static_cast<int>\(\(offset_\d+ \+ _e_m\)\) \* 256\) \+ "
-            r"static_cast<int>\(\(offset_\d+ \+ _e_k\)\)\)\]",
+            r"\bx\[\(\(static_cast<int>\(\(offset_\d+ \+ static_cast<int>\(_fn\)\)\) "
+            r"\* 256\) \+ static_cast<int>\(\(offset_\d+ \+ "
+            r"static_cast<int>\(\(8 \* _fm\)\)\)\)\)\]",
         )
 
     def test_fp8(self) -> None:

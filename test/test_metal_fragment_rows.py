@@ -277,11 +277,15 @@ class TestFragmentRows(TestCase):
             ),
             fragment_config([16, 16, 16]),
         )
-        self.assertIn(
-            "x[((static_cast<long>((((offset_0 + _e_m) < m) ? (offset_0 + _e_m) : "
-            "offset_0)) * 32) + static_cast<long>((offset_2 + _e_k)))]",
-            msl,
+        # Each element's address is the lane base plus its constant
+        # (``element_offsets``): element 1 of the first step adds 2.
+        base = (
+            "(static_cast<long>((((offset_0 + _e_m) < m) ? (offset_0 + _e_m) : "
+            "offset_0)) * 32) + static_cast<long>((offset_2 + "
+            "static_cast<int>((2 * _fn)))))"
         )
+        self.assertIn(f"x[({base}]", msl)
+        self.assertIn(f"x[(({base} + 2)]", msl)
 
     def test_derived_index(self) -> None:
         """A load whose address reaches the M or N position through a name

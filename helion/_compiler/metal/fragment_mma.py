@@ -96,6 +96,7 @@ from .bit_windows import code_windows
 from .bit_windows import find_codes
 from .bit_windows import plan_windows
 from .coop_layout import fast_half_inputs
+from .element_offsets import split_element_offsets
 from .factored_dims import FactoredValue
 from .free_arange import live_graphs
 from .lane_fold import INSIDE_LOAD
@@ -902,10 +903,18 @@ def _dim_mode(
         )
         end = None if info is None else info.end_expr
         extent = _to_sympy(view.tensor.size(view.positions[d]))
+        # The tile's origin, which a position past the extent reads, lies
+        # inside the dim only where the loop begins at 0 or past it.
+        begin = None if info is None else static_int(info.begin_expr)
         # The same size, not two sizes equal at these inputs only: keying the
         # bound kernel on their equality (is_end_matching_keyed) would rebind
         # it for inputs where they differ, to save a select.
-        if end is not None and _specialized(end) == _specialized(extent):
+        if (
+            end is not None
+            and begin is not None
+            and begin >= 0
+            and _specialized(end) == _specialized(extent)
+        ):
             return _CLAMPED
     return _MASKED
 
@@ -1635,7 +1644,8 @@ def _view_terms(
         if masks[d] == _CLAMPED:
             # A row or column past the extent, the tile's loop end, is never
             # stored, so its value is free: it reads the tile's first, which
-            # lies inside the extent at every tile the loop runs.
+            # lies inside the extent at every tile the loop runs (or 0, where
+            # every lane's lies past a constant extent: element_offsets).
             at = f"({at} if {at} < {src(e)} else {src(o)})"
         offset.append(term(at, stride))
         if masks[d] in (_MASKED, _SIGNED):
@@ -2357,8 +2367,22 @@ def emit_fragment_run(
         registers loaded the iteration before."""
         decls = sides[side][3]
         body, env, element_facts = elements[side, step, i]
+        view = _side_view(sides[side][0])
         if early:
             body = _read_early(body, env, element_facts, k, early)
+        elif view is not None:
+            # A view's loads at a lane base plus the element's constant,
+            # over its dims other than one adding a base from data; 0 past a
+            # clamped dim's constant extent.
+            _, masks, _, index, _ = view
+            body = split_element_offsets(
+                body,
+                decls,
+                step,
+                i,
+                {n for n, mode in zip(index, masks, strict=True) if mode != _SIGNED},
+                {n for n, mode in zip(index, masks, strict=True) if mode == _CLAMPED},
+            )
         lines = [
             f"{at}{{",
             f"{at}    constexpr short _fi = {i};",
