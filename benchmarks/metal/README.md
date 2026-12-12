@@ -26,9 +26,14 @@ Both use the same operators, inputs, references, tolerances and providers
   Gemma 3 sliding windows, Gemma 2 softcapping), Qwen3-Next's short conv +
   SiLU, two gated RMSNorms and RoPE, each a Helion kernel run in MLX's runtime
   against the code mlx-lm runs (`campaign/track2.py`).
+- **Track 3**, memory-bound TorchInductor graphs: the 51 points of
+  `benchmarks/cute/better_benchmark`, each compiled by helion.inductor (Helion
+  kernels on the Metal backend) and by stock torch.compile, gated and timed
+  against each other in a fresh process per graph (`campaign/track3/`).
 - The DRAM copy roofline the report quotes (`campaign/roofline.py`).
 
-Every timed call yields three times, all in the report and the CSVs:
+Every timed call of Tracks 1 and 2 yields three times, all in the report and
+the CSVs:
 
 - **latency per call**, the headline: from the host call until the GPU
   finishes the last command buffer the call submitted (Python, launch and GPU
@@ -88,6 +93,14 @@ are in `campaign/supervisor.py` and in the report).
    uv pip install -e .
    ```
 
+4. For Track 3, better-benchmark at its pinned commit, next to the checkout
+   (or anywhere, with `BETTER_BENCHMARK_ROOT` naming it):
+
+   ```bash
+   git clone https://github.com/eellison/better-benchmark ../better-benchmark
+   git -C ../better-benchmark checkout f65c998a8bcee982ccbf67b52fd9788bbae7b1bb
+   ```
+
 ### The command
 
 From the checkout, with nothing else using the GPU, and under `caffeinate`
@@ -138,6 +151,12 @@ In the output directory:
   `report/reduced.json`, `report/pins.json` (pins plus the machine, the
   commit and the versions that ran);
 - `report/t2_cells.csv`, the same columns for Track 2's cells;
+- `report/t3_summary.json`, `report/t3_graphs.csv` (one row per graph: each
+  arm's wall and GPU time per call, speedups, roofline shares),
+  `t3_speedup.png` and, with a measured roofline, `t3_roofline.png`;
+- `t3/` with the graphs' records (`cases/<id>.<primary|rescue>/raw.jsonl`,
+  logs, generated code), `matrix.csv`, `rows.jsonl`, `summary.json` and
+  `events.jsonl`;
 - `t1/` (and `t2/`) with one JSON record per cell and phase (`tune/`, `time/`, earlier
   attempts in `time/attempts/`), worker logs, the compiled Metal source of
   every Helion kernel (`time/msl/`), the autotune cache and `events.jsonl`;
@@ -154,7 +173,8 @@ python benchmarks/run_metal_campaign.py report ~/metal-campaign \
 ### Running part of it
 
 `--tracks 1` runs one track; `--cells t1=softmax:0,gemm:5` times those cells
-instead of the suite (`KERNEL:INDEX`, from `run_metal.py --list`);
+instead of the suite (`KERNEL:INDEX`, from `run_metal.py --list`;
+`--cells t3=ID,...` runs those graphs of Track 3);
 `--extra-cells "t1=KERNEL:@P=V,...;KERNEL:@P=V,..."` replaces the int4 sweep
 with supplementary shapes outside the manifest (';'-separated, since a shape
 holds commas). One phase of one track runs directly with the supervisor:
@@ -189,3 +209,49 @@ wake-up. Records and metrics are Track 1's; A/A arms run on
 campaign's environment also pinned mlx-lm's own dependencies (transformers
 5.27.0, tokenizers 0.23.3, safetensors 0.8.0, sentencepiece 0.2.3, protobuf
 7.37.0); none of them is on a measured path.
+
+### Track 3: memory-bound TorchInductor graphs
+
+The points of `benchmarks/cute/better_benchmark` (the 51 graphs its
+`inductor_pretuned/` holds, at their pinned shapes, sized by
+`selection.json`; about 20 minutes of the run on an M5 Max, within a 9000 s
+budget). Each graph is compiled twice, both times with
+`emulate_precision_casts` and the graph's own Inductor policy:
+
+- by stock `torch.compile`, which generates Inductor's Metal kernels;
+- by helion.inductor, which generates Helion kernels on the Metal backend:
+  autotuned per kernel (6 s, two generations, seed 73) below 3 GiB, the
+  untuned default above.
+
+Gate: the eager MPS output at the dtype's tolerance; on a disagreement, a
+float64 CPU run of the graph anchored to eager's own error. The five graphs
+too large for an eager reference are checked against streamed CPU references
+instead, three more large sums by comparing the Helion arms with stock's own
+output, and the three graphs that draw random numbers against a Philox oracle
+of each arm's stream. Stock miscompiles three graphs at its default fusion; both
+arms rerun those at matched options.
+
+Time per call: wall time over synchronized batches of back-to-back calls,
+six per arm, every order of the arms equally often, after a 1 s warm-up (none
+for the large graphs). A batch holds as many calls as fit in 8 ms (1 to 32)
+by the slowest arm's first call in the timing loop; in the published runs,
+and on the M4 Max, every batch held a single call (`t3_summary.json`'s
+`numbers.batch_calls` records the range). Both arms run
+in torch, so the synchronize costs both the same. GPU time per call comes
+from a second pass of the same schedule, warm-up included, with the
+command-buffer timer on (it is loaded only after the wall samples, which
+therefore run without its hooks): the union of each batch's command buffers
+on the GPU clock. A batch that lost a buffer gives no sample, and the record
+keeps the pass's own wall time per call of each batch beside it. The report's speedup is
+stock / Helion wall time; `numbers.gpu` gives the same ratio for GPU time. Track 3 refuses a better-benchmark checkout at another
+commit or with local changes, and a selection whose 51 points (id, shape,
+bytes) differ from the published ones. It runs on its own too (resumable;
+a finished campaign of the same request is left as it is, another request's
+directory refused):
+
+```bash
+python -m benchmarks.metal.campaign.track3 run OUT/t3 --expected-head $(git rev-parse HEAD)
+python -m benchmarks.metal.campaign.track3 reduce OUT/t3 --to OUT/report
+```
+
+(`reduce --roof-gbps G` adds each arm's share of a measured copy roofline.)
