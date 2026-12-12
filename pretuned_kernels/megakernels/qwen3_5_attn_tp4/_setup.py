@@ -157,6 +157,10 @@ def make_state(seed: int, prefix: int, device="cuda") -> dict:
     g.manual_seed(seed)
     k_cache, v_cache = kv_buffers(device)
     prefixes = [prefix + 37 * b for b in range(B)]
+    # (Q35_ATTN_MIXED="p0:p1:...": each request's committed prefix, the case's ignored)
+    if os.environ.get("Q35_ATTN_MIXED"):
+        prefixes = [int(p) for p in os.environ["Q35_ATTN_MIXED"].split(":")]
+        assert len(prefixes) == B, prefixes
     counts = [(p + T + PAGE - 1) // PAGE for p in prefixes]
     assert sum(counts) <= POOL_PAGES
     # Page 0 holds slot 0 (the padding sentinel): requests never own it.

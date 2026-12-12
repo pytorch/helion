@@ -24,10 +24,11 @@ target-verify path (trtllm_mha backend, SM100):
   load and the rope table (no dependent gathers behind its root barrier).
 - cache splits / merge: the attention core on the shared split-decode block
   (``_flash_decode``), query rows token * 8 + head (64-row FP8 tile). The caller's
-  plan (``split_plan``: ``fd.plan`` over the SMs and the requests, passed as
-  constexprs) gives each request SMs / requests split tasks (152 / 76 / 50 / 38 / 30 /
-  25 / 21 / 19 at 1..8 requests); the active ones (at most one per 2 committed pages)
-  take balanced contiguous page runs, each an online softmax over page pairs (TMA
+  plan (``split_plan``, passed as constexprs): one split task per persistent worker,
+  the block's proportional plan giving each request a contiguous run of the workers
+  in proportion to its committed steps (one each at least; every worker for one
+  request); the active ones (at most one per 2 committed pages) take balanced
+  contiguous page runs, each an online softmax over page pairs (TMA
   ring, page coordinates from the page table; the ring's KV producer orders on nothing
   the splits wait for, so the pages stream while q is prepared) with column-only
   masks (this step's window stays out of the splits); BF16 partials + log2-sum-exp2
@@ -297,8 +298,8 @@ def qwen3_5_attn_mixer_tp4(
     norm_weight,  # [4096] bf16, the next norm's (1 + w)
     symmetric_partial,  # [T, 4096] bf16 symmetric memory
     group_name: hl.ProcessGroupName,
-    # The split plan (fd.plan(workers, requests, max_pages, 8, 256) in the caller): split tasks
-    # per request, merge task columns, splits per merge group box, workspace slots per request.
+    # The split plan (``split_plan`` in the caller): split tasks (the persistent workers),
+    # merge task columns, splits per merge group box, workspace slots per request.
     splits: hl.constexpr,
     merge_cols: hl.constexpr,
     per_box: hl.constexpr,
@@ -363,13 +364,13 @@ def qwen3_5_attn_mixer_tp4(
     fp8_in = hidden_states.dtype == torch.float8_e4m3fn
     win = tokens // reqs  # T, the window of each request
     pad_rows = lanes_n * reqs
-    # The split planner: each request's cache split tasks fill the SMs (the persistent
-    # workers) over the requests; the active ones follow the committed pages (at most
-    # one per 2 pages). Their partials sit in groups of merge_n slots (the last group
-    # part empty).
+    # The split planner: one cache split task per persistent worker, each request a
+    # contiguous run of them in proportion to its committed steps (the shared block's
+    # proportional plan, recomputed in the splits and the merge); the active ones follow
+    # the committed pages (at most one per 2 pages). A request's partials sit at its
+    # slots, in groups of merge_n slots (the last group part empty).
     # Merge tasks (head, columns, request) in one wave of the workers; a group box
     # [merge_n split, 8 token, columns] BF16 of 16 KB (the ring's slot).
-    # (the shared block's plan, _flash_decode.plan, computed by the caller)
     mg_cols_n = merge_cols
     merge_n = per_box
     r_splits = splits
@@ -674,17 +675,19 @@ def qwen3_5_attn_mixer_tp4(
         kp_vq = torch.where(torch.abs(kp_vq) < float("inf"), kp_vq, 0.0)
         v_win[kp_t, :] = kp_vq.to(torch.float8_e4m3fn)
 
-    # Cache splits: split s attends pages [lo, hi) of the committed keys, at most one
-    # split per 2 pages (fewer partials to merge at short prefixes; below 128 pages,
-    # an odd count leaves one split a single page). The first page is loaded ahead
-    # of q, so the ring streams it before q is ready.
-    # (several requests: per (request, split), the request's pages and q rows)
-    for cs_s in hl.tile(
-        [r_splits] if reqs == 1 else [reqs, r_splits],
-        block_size=[1] if reqs == 1 else [1, 1],
-    ):
-        split = cs_s[-1].begin
-        cs_req = 0 if reqs == 1 else cs_s[0].begin
+    # Cache splits, one task per persistent worker (the shared block's proportional
+    # plan): request r takes the contiguous workers from r + (W - R) C_r // T (C_r its
+    # predecessors' committed steps, T the batch's; one each at least, the rest in
+    # proportion to the steps; one request: every worker). Split s of a request
+    # attends pages [lo, hi) of its committed keys, at most one split per 2 pages
+    # (fewer partials to merge at short prefixes; below 128 pages, an odd count leaves
+    # one split a single page); its partial at the request's slot s. The first page is
+    # loaded ahead of q, so the ring streams it before q is ready.
+    for cs_s in hl.tile([r_splits], block_size=[1]):
+        cs_first, cs_count = fd.proportional_plan(
+            fd.request_steps(seq_lens, reqs, win, page), r_splits
+        )
+        cs_req, split, cs_n = fd.proportional_split(cs_s[0].begin, cs_first, cs_count)
         cache_end = seq_lens[cs_req] - win
         bmm1_log2 = kv_scales[2]
         out_scale = kv_scales[3] / 256.0
@@ -693,7 +696,7 @@ def qwen3_5_attn_mixer_tp4(
         else:
             q_tile = q8_r[cs_req, :, :]
         blocks = (cache_end + page - 1) // page
-        lo, hi, _active = fd.split_pages(split, r_splits, blocks, 2)
+        lo, hi, _active = fd.split_pages(split, cs_n, blocks, 2)
         keys = hl.arange(page)
         run_max = hl.full([rows_n], float("-inf"), dtype=torch.float32)
         run_sum = hl.zeros([rows_n], dtype=torch.float32)
@@ -721,12 +724,12 @@ def qwen3_5_attn_mixer_tp4(
                 True,
             )
         cs_part, cs_lse = fd.split_finish(acc, run_max, run_sum, out_scale)
-        att_ws[split if reqs == 1 else cs_req * r_slots + split, :, :] = cs_part
+        att_ws[cs_req * r_slots + split, :, :] = cs_part
         lse_rows = hl.arange(rows_n)
         hl.store(
             lse_ws,
             [
-                split if reqs == 1 else cs_req * r_slots + split,
+                cs_req * r_slots + split,
                 (lse_rows % heads) * lanes_n + lse_rows // heads,
             ],
             cs_lse,
@@ -816,8 +819,16 @@ def qwen3_5_attn_mixer_tp4(
             True,
         )
         mg_cache_end = seq_lens[mg_req] - win
-        # The splits' active count (split 0 writes lse -inf with no committed keys).
-        mg_active = fd.active_splits(r_splits, (mg_cache_end + page - 1) // page, 2)
+        # The request's active splits (its split count under the proportional plan;
+        # split 0 writes lse -inf with no committed keys).
+        _, mg_count = fd.proportional_plan(
+            fd.request_steps(seq_lens, reqs, win, page), r_splits
+        )
+        mg_active = fd.active_splits(
+            fd.proportional_count(mg_req, mg_count),
+            (mg_cache_end + page - 1) // page,
+            2,
+        )
         # The active groups' lse, their max with the window's (a loop over the groups,
         # as many as the request's splits fill: 1 to r_groups).
         mg_ids = hl.arange(merge_n)
@@ -862,7 +873,7 @@ def qwen3_5_attn_mixer_tp4(
                     extra_mask=mg_use[:, None],
                 ),
                 att_grp[
-                    mg_g if reqs == 1 else mg_req * r_groups + mg_g,
+                    mg_req * r_groups + mg_g,
                     :,
                     :,
                     mg_head,
@@ -1002,12 +1013,17 @@ _NORM_SLABS = frozenset({"norm_partial", "norm_input"})
 
 def split_plan(device, requests: int, max_pages: int) -> tuple:
     """The kernel's split plan arguments (splits, merge_cols, per_box, slots) for ``requests``
-    requests and a ``max_pages``-wide page table: the shared block's plan over the persistent
-    workers (SMs x the config's num_sm_multiplier, 1), 8 merge row tiles of 8 rows (heads x
-    window lanes) and head dim 256. Callers pass it (a user call in the kernel's host code
-    would drop its TMA descriptors)."""
+    requests (``max_pages``: the page table's width, unused): one split task per persistent
+    worker (SMs x the config's num_sm_multiplier, 1) under the shared block's proportional
+    plan, 8 merge row tiles of 8 rows (heads x window lanes), head dim 256, and the slots
+    of a request that holds every worker but one per other request (W - R + 1). Callers
+    pass it (a user call in the kernel's host code would drop its TMA descriptors)."""
+    del max_pages
     workers = helion.runtime.get_num_sm(device)
-    return tuple(fd.plan(workers, requests, max_pages, 8, 256))
+    cols, per_box, slots = fd.merge_plan(
+        workers, requests, 8, 256, workers - requests + 1, 8, 16384
+    )
+    return (workers, cols, per_box, slots)
 
 
 def token_lanes(rows: int) -> int:
@@ -1053,6 +1069,9 @@ def mk_config(bound) -> helion.Config:
         )
     if os.environ.get("Q35_ATTN_STAGES"):  # (probe)
         config["num_stages"] = int(os.environ["Q35_ATTN_STAGES"])
+    # The ring's two one-warp producers recompute the proportional plan: 40 registers
+    # each (the rule's 24 spills it; 40, 56 and 80 time the same).
+    config["worker_registers"] = [40, 40]
     return helion.Config(**config)
 
 
