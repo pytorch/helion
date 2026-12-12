@@ -83,7 +83,9 @@ class TestColonArange:
 
     def test_gathers_by_position(self) -> None:
         # Element e's word, nibble shift and group scale come from the head
-        # dim's index, at the default config and at one SIMD group.
+        # dim's index, at the default config and at one SIMD group: the word
+        # and the group fold to quotients of the slice lane alone, as each
+        # thread's elements lie apart by a multiple of its thread count.
         args = (torch.zeros(37, 16, dtype=I32), torch.zeros(37, 4, dtype=torch.float16))
         for config in (
             helion.Config(block_sizes=[16]),
@@ -91,8 +93,15 @@ class TestColonArange:
         ):
             msl = render_msl(dequant_rows, args, config)
             index = _slice_index(msl, "e")
-            assert re.search(r"floor_divide\(e, v_\d+\)", msl), msl
-            assert re.search(r"remainder\(e, v_\d+\)", msl), msl
+            assert "floor_divide(e" not in msl and "remainder(e" not in msl, msl
+            for buf, n in (("words", 16), ("scales", 4)):
+                m = re.search(
+                    rf"{buf}\[\(mask_0 \? \(\(indices_0 \* {n}\) \+ (v_\d+)\)", msl
+                )
+                assert m is not None, msl
+                term = re.search(rf"auto {m.group(1)} = (.*);", msl)
+                assert term is not None and "slice_lane_" in term.group(1), msl
+                assert "tid" not in term.group(1), msl
             assert f"out[((indices_0 * 128) + (0 + {index}))]" in msl, msl
         msl = render_msl(word_scales, args, helion.Config(block_sizes=[16]))
         index = _slice_index(msl, "wi")

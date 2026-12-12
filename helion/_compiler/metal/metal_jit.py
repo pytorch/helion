@@ -96,6 +96,7 @@ from .lane_fold import tl_load
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
+from .lane_index_fold import fold_lane_loops
 from .lane_reduction import ALIAS_CHECKS_PREFIX
 from .lane_vectors import RUN_LOAD_AT
 from .lane_vectors import RUN_LOADS
@@ -1417,6 +1418,21 @@ def _generate_msl_kernel(
             selections=topk_inits,
             taken=taken,
         )
+    )
+    # The lane loops' index arithmetic, over what their positions are known
+    # to be (``lane_index_fold``), with the literals and block sizes as
+    # constants: never a baked size, which an export may set at run time.
+    body_stmts = fold_lane_loops(
+        body_stmts,
+        {
+            **{
+                name: value
+                for name, value in kernel_constants(body_stmts).items()
+                if type(value) is int
+            },
+            **bound_constants,
+        },
+        required_threads_per_threadgroup,
     )
     lane_copies = frozenset(names_in(body_stmts) - codegen_names)
     body_stmts = round_bf16_scalar_casts(
