@@ -37,6 +37,7 @@ from ..output_code_utils import private_module_statements
 from .spin_loops import pin_spin_loops_of
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Generator
 
     from torch._inductor.ops_handler import OpsHandler
@@ -1122,7 +1123,7 @@ class TritonBackend(Backend):
             # an infinity is the largest finite value, where eager fills
             # with the infinity.
             if dtype == torch.float8_e5m2:
-                return float8_e5m2_of_number(value)
+                return float8_e5m2_of_number(value, lambda part: cg.lift(part))
             return value
         elif isinstance(traced, torch.Tensor):
             source = traced.dtype
@@ -1575,12 +1576,90 @@ def _e5m2_of_byte(bits: ast.AST) -> ast.AST:
     )
 
 
-def float8_e5m2_of_number(value: ast.AST) -> ast.AST:
+def _e5m2_ties_round_away() -> bool:
+    """Whether Triton's conversion of an fp32 value to ``fp8e5`` for the
+    kernel's target rounds a tie of two values of the dtype away from zero.
+
+    From compute capability 8.9 on Triton converts with an instruction that
+    rounds to the nearest even value.  Below 8.9 it converts in software,
+    and before Triton 3.9 that software truncates the value to fp16, clears
+    the last bit and adds half of the dtype's last place: 1.125, halfway
+    between 1.0 and 1.25, becomes 1.25 where eager has 1.0, and a NaN
+    becomes -0.0.  Triton 3.9 rounds to even there too.  Where the kernel's
+    PTX capability is not known (no CUDA target, ROCm, TileIR, whose
+    compiler is not Triton's) the conversion stays the backend's cast."""
+    from ..compile_environment import CompileEnvironment
+
+    if not CompileEnvironment.has_current():
+        return False
+    capability = CompileEnvironment.current().ptx_capability
+    return (
+        capability is not None
+        and capability < (8, 9)
+        and _compat.get_triton_version().release < (3, 9)
+    )
+
+
+def _e5m2_converted(f: ast.AST, lift: Callable[[ast.AST], ast.AST]) -> ast.AST:
+    """The ``float8_e5m2`` value of the fp32 ``f``, ties rounded to the even
+    value as eager rounds them; ``lift`` names a part of the expression (or
+    returns it as it is).
+
+    Triton's cast, where it rounds so (``_e5m2_ties_round_away``).
+    Otherwise the value is made as Triton 3.9 makes it: ``f`` truncated to
+    fp16 with its last bit set when the fp16 value is not ``f`` (fp16 has
+    more than two bits beyond the dtype's, so the bit keeps which side of a
+    tie ``f`` is on), then the fp16 bits rounded to the dtype's byte, the
+    high byte of an fp16 value, to the even one; a NaN is the dtype's NaN of
+    its sign, as eager's.  No carry reaches the sign: a value from 61440 on
+    is the infinity that ``_e5m2_byte`` selects, and the largest finite
+    fp16 value rounds to the dtype's infinity."""
+    if not _e5m2_ties_round_away():
+        return expr_from_string("tl.cast({f}, tl.float8e5)", f=f)
+    half = lift(
+        expr_from_string("tl.cast({f}, tl.float16, fp_downcast_rounding='rtz')", f=f)
+    )
+    odd = lift(
+        expr_from_string(
+            "tl.cast(tl.cast({half}, tl.uint16, bitcast=True), tl.int32)"
+            " | tl.cast(tl.cast({half}, tl.float32) != {f}, tl.int32)",
+            half=half,
+            f=f,
+        )
+    )
+    byte = lift(
+        expr_from_string("(({odd} + 127 + (({odd} >> 8) & 1)) >> 8) & 255", odd=odd)
+    )
+    nan = lift(
+        expr_from_string(
+            "((tl.cast({f}, tl.int32, bitcast=True) >> 24) & 128) | 127", f=f
+        )
+    )
+    return expr_from_string(
+        "tl.cast(tl.cast(tl.where({f} == {f}, {byte}, {nan}), tl.uint8), "
+        "tl.float8e5, bitcast=True)",
+        f=f,
+        byte=byte,
+        nan=nan,
+    )
+
+
+def float8_e5m2_of_number(
+    value: ast.AST, lift: Callable[[ast.AST], ast.AST]
+) -> ast.AST:
     """The ``float8_e5m2`` value of the float number ``value``, a name or a
-    constant, for a store: Triton's conversion of the number, with the
-    infinity of its sign from 61440 on, as a tensor's elements are
-    converted (``_e5m2_byte``)."""
-    converted = expr_from_string("tl.cast({f}, tl.float8e5)", f=value)
+    constant, for a store or a fill: its conversion as a tensor's elements
+    are converted, ties to the even value (``_e5m2_converted``, whose parts
+    ``lift`` names) and the infinity of its sign from 61440 on
+    (``_e5m2_byte``).  The number is converted to fp32 for the conversion
+    made in the kernel, which reads fp32 bits: Triton holds a float outside
+    fp32's normal range as an fp64 value, a written 1e100 or a tunable's
+    value of 1e100 or 1e-40 (1e100 is stored as an infinity, as fp32 holds
+    it); a float argument is fp32 already, and its cast is no operation."""
+    single = value
+    if _e5m2_ties_round_away():
+        single = lift(expr_from_string("tl.cast({f}, tl.float32)", f=value))
+    converted = _e5m2_converted(single, lift)
     return _e5m2_of_byte(_e5m2_byte(value, converted))
 
 
@@ -1781,9 +1860,14 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
             widened = handler._lift(handler._create_cast_expr(x, torch.float32))
         else:
             return None
-        converted = handler._lift(handler._create_cast_expr(widened, dtype))
         if dtype != torch.float8_e5m2:
-            return converted
+            return handler._lift(handler._create_cast_expr(widened, dtype))
+        converted = handler._lift(
+            _e5m2_converted(
+                expr_from_string(widened),
+                lambda part: expr_from_string(handler._lift(part)),
+            )
+        )
         bits = handler._lift(
             _e5m2_byte(expr_from_string(widened), expr_from_string(converted))
         )

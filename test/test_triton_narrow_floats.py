@@ -34,12 +34,14 @@ import os
 import re
 from typing import TYPE_CHECKING
 
+from packaging.version import Version
 import pytest
 import torch
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
+from helion import _compat
 from helion._compiler.ast_extension import expr_from_string
 from helion._compiler.backend import Backend
 from helion._compiler.inductor_lowering import GenerateASTFromInductor
@@ -48,12 +50,14 @@ from helion._compiler.triton.backend import TritonHandlerOpOverrides
 from helion._compiler.triton.overrides import compared_fp8_number
 from helion._compiler.triton.overrides import stored_fp8_number
 from helion._testing import DEVICE
+from helion._testing import patch_target_facts
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.triton_codegen import interpret_triton_selection
+from helion.autotuner import EnumFragment
 import helion.language as hl
 from helion.runtime.ref_mode import is_ref_mode_enabled
 
@@ -2731,6 +2735,365 @@ def test_a_rounding_that_fills_an_fp8_tile_equals_eager(dtype: torch.dtype) -> N
         result = _fill_with_a_rounding(x, _bytes_as(dtype, (2, 256)), scale)
         for row in range(2):
             assert _same_bytes(result[row], expected[row]).all(), (scale, row)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _to_e5m2_from_each_source(
+    singles: torch.Tensor,
+    halves: torch.Tensor,
+    brains: torch.Tensor,
+    doubles: torch.Tensor,
+    ints: torch.Tensor,
+    out: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Each kind of value that a kernel converts to ``float8_e5m2`` below
+    compute capability 8.9, a row each: elements of float32, float16,
+    bfloat16, float64 and int32 tensors, a fill with a float argument, the
+    store of one, and the stores of a written NaN of each sign and of a
+    written number past fp32's range, which Triton holds as an fp64 value.
+    (A ``float8_e4m3fn`` tensor, which converts through float32 too,
+    compiles from 8.9 on only; a written number within the dtype's finite
+    values is rounded on the host, ``stored_fp8_number``.)"""
+    for tile in hl.tile(out.size(1)):
+        out[0, tile] = singles[tile].to(out.dtype)
+        out[1, tile] = halves[tile].to(out.dtype)
+        out[2, tile] = brains[tile].to(out.dtype)
+        out[3, tile] = doubles[tile].to(out.dtype)
+        out[4, tile] = ints[tile].to(out.dtype)
+        out[5, tile] = hl.full([tile], scale, dtype=out.dtype)
+        out[6, tile] = scale
+        out[7, tile] = float("nan")
+        out[8, tile] = -float("nan")
+        out[9, tile] = 1e100
+    return out
+
+
+# The rows of ``_to_e5m2_from_each_source``, each a conversion.
+_E5M2_SOURCES = 10
+
+
+def _tritons_casts_to_e5m2(code: str) -> list[str]:
+    """The operands of Triton's casts to ``fp8e5`` in ``code``:
+    ``tl.cast(x, tl.float8e5)`` without ``bitcast``, but for a value cast
+    under its own name (``v = tl.cast(v, tl.float8e5)``, which
+    ``debug_dtype_asserts`` writes after a node of the dtype)."""
+
+    def cast(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "tl.cast"
+            and len(node.args) == 2
+            and ast.unparse(node.args[1]) == "tl.float8e5"
+            and not node.keywords
+        )
+
+    tree = ast.parse(code)
+    own = {
+        id(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and cast(node.value)
+        and ast.unparse(node.targets[0]) == ast.unparse(node.value.args[0])
+    }
+    return [
+        ast.unparse(node.args[0])
+        for node in ast.walk(tree)
+        if cast(node) and id(node) not in own
+    ]
+
+
+def _e5m2_ties(device: torch.device | str) -> torch.Tensor:
+    """Every finite ``float8_e5m2`` value, the midpoints of each two
+    neighbours (each a tie, which eager rounds to the even neighbour),
+    beside each midpoint its two float32 neighbours and the float64 values
+    that float32 rounds onto it, and the values at the ends of a conversion
+    through fp16: a NaN, the infinities, 61440 (eager's first infinity) and
+    the float32 below it, numbers beyond fp16's range, which a truncation
+    to fp16 makes its largest finite value, and numbers below its
+    subnormals, which it makes a zero; as float64."""
+    values = _every_value(torch.float8_e5m2, device).reshape(-1).double()
+    finite = values[values.isfinite()].unique()
+    middles = (finite[:-1] + finite[1:]) / 2
+    singles = middles.float()
+    beside = [
+        torch.nextafter(singles, torch.full_like(singles, -math.inf)).double(),
+        torch.nextafter(singles, torch.full_like(singles, math.inf)).double(),
+        middles - middles.abs() * 2.0**-30,
+        middles + middles.abs() * 2.0**-30,
+    ]
+    ends = torch.tensor(
+        [math.nan, math.inf, 61440.0, 61439.99609375, 65520.0, 1e10, 2.0**-26],
+        dtype=torch.float64,
+        device=device,
+    )
+    return torch.cat([finite, middles, *beside, ends, -ends])
+
+
+def _e5m2_sources(device: torch.device | str) -> tuple[torch.Tensor, ...]:
+    """The tensors that ``_to_e5m2_from_each_source`` converts:
+    ``_e5m2_ties`` in float32, float16, bfloat16 and float64, and as int32
+    the integers that are ties of the dtype (9, 18, 36, ... and their
+    negatives) and their neighbours, repeated to the same length."""
+    ties = _e5m2_ties(device)
+    whole = 2 ** torch.arange(3, 16, device=device) * 9 // 8
+    zero_one = torch.tensor([0, 1], device=device)
+    integers = torch.cat([whole, -whole, whole + 1, zero_one])
+    integers = integers.repeat(-(-ties.numel() // integers.numel()))
+    return (
+        ties.float(),
+        ties.half(),
+        ties.bfloat16(),
+        ties,
+        integers[: ties.numel()].int(),
+    )
+
+
+def _assert_each_source_converted(
+    result: torch.Tensor,
+    sources: tuple[torch.Tensor, ...],
+    scale: float,
+    *,
+    nan_bytes: bool = False,
+) -> None:
+    """``result`` of ``_to_e5m2_from_each_source`` on ``sources`` and
+    ``scale`` against eager's conversions, row by row.  The float64 row is
+    against its value rounded once: PyTorch 2.13 and 2.14 convert a float64
+    through fp32, which rounds the values beside a tie twice
+    (``_EAGER_ROUNDS_ONCE``).  The numbers are against their fp32 values
+    converted: 1e100 and a float argument past the dtype are an infinity,
+    where eager refuses to fill with them and, except under PyTorch 2.13
+    and 2.14, to store them (KNOWN_GAPS.md,
+    integer-number-stored-into-an-fp8-tensor).  ``_same_bytes`` takes any
+    NaN for a NaN; with ``nan_bytes`` a NaN is eager's byte as well, 0x7F
+    or 0xFF by the sign of the NaN converted."""
+    length, device = sources[0].numel(), sources[0].device
+    numbers = [
+        torch.tensor(number, dtype=torch.float32, device=device).expand(length)
+        for number in (scale, scale, math.nan, -math.nan, 1e100)
+    ]
+    expected = [source.to(torch.float8_e5m2) for source in (*sources, *numbers)]
+    # ``_rounded_once`` keeps no NaN's sign: a NaN stays eager's.
+    once = _rounded_once(sources[3], torch.float8_e5m2).view(torch.uint8)
+    eager = expected[3].view(torch.uint8)
+    expected[3] = torch.where(sources[3].isnan(), eager, once).view(torch.float8_e5m2)
+    for row, (source, wanted) in enumerate(
+        zip((*sources, *numbers), expected, strict=True)
+    ):
+        differ = ~_same_bytes(result[row], wanted)
+        if nan_bytes:
+            differ |= result[row].view(torch.uint8) != wanted.view(torch.uint8)
+        assert not differ.any(), (scale, row, source[differ][:6].tolist())
+
+
+@_READS_CODE
+@pytest.mark.parametrize(
+    ("capability", "triton", "ties_away"),
+    [
+        ((8, 6), "3.7.1", True),
+        ((8, 6), "3.8.0", True),
+        ((8, 6), "3.9.0", False),
+        ((8, 9), "3.7.1", False),
+        ((10, 0), "3.8.0", False),
+    ],
+)
+def test_a_conversion_to_e5m2_is_rounded_in_the_kernel_where_triton_rounds_ties_away(
+    capability: tuple[int, int],
+    triton: str,
+    ties_away: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Below compute capability 8.9 Triton converts fp32 to ``fp8e5`` in
+    software, which before Triton 3.9 rounds a tie away from zero (1.125 to
+    1.25, where eager has 1.0): there each conversion of
+    ``_to_e5m2_from_each_source`` is made in the kernel, through the fp16
+    value truncated with a sticky bit, and none is Triton's cast.  With
+    Triton 3.9 and from 8.9 on each is Triton's cast, and so it is under
+    TileIR, whose compiler is not Triton's.  (A conversion of a value that
+    is already of the dtype, ``v = tl.cast(v, tl.float8e5)``, which
+    ``debug_dtype_asserts`` writes, is none.)  The modelled NVIDIA target
+    stays in place through the code generation, which reads it."""
+    monkeypatch.setattr(_compat, "get_triton_version", lambda: Version(triton))
+    arguments = (
+        torch.zeros(64, dtype=torch.float32),
+        torch.zeros(64, dtype=torch.float16),
+        torch.zeros(64, dtype=torch.bfloat16),
+        torch.zeros(64, dtype=torch.float64),
+        torch.zeros(64, dtype=torch.int32),
+        torch.empty(_E5M2_SOURCES, 64, dtype=torch.float8_e5m2),
+        1.125,
+    )
+    with patch_target_facts(capability=capability, is_hip=False):
+        bound = cpu_bind(_to_e5m2_from_each_source, arguments, capability=capability)
+        code = bound.to_code(bound.config_spec.default_config())
+    rounded_here = ties_away and bound.env.backend.uses_triton_compiler
+    rounded = code.count("fp_downcast_rounding='rtz'")
+    assert rounded == (_E5M2_SOURCES if rounded_here else 0)
+    casts = _tritons_casts_to_e5m2(code)
+    assert len(casts) == (0 if rounded_here else _E5M2_SOURCES), casts
+
+
+@_READS_CODE
+@skipIfTileIR("TileIR's compiler is not Triton's: it makes no conversion in the kernel")
+@pytest.mark.cpu_render
+# The interpreter casts with numpy, which warns of a cast that overflows to
+# an infinity: the kernel has such casts, of 1e100 to fp32 among them.
+@pytest.mark.filterwarnings("ignore:overflow encountered in cast:RuntimeWarning")
+def test_the_conversion_to_e5m2_made_in_the_kernel_equals_eager_in_the_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The code of ``_to_e5m2_from_each_source`` for compute capability 8.6
+    under Triton 3.7.1, where each conversion to ``float8_e5m2`` is made in
+    the kernel, run in Triton's CPU interpreter: each row is eager's
+    conversion of ``_e5m2_sources`` and of the arguments 1.125, -18.0 and a
+    NaN of either sign (``_assert_each_source_converted``), and a NaN of
+    either sign, in the inputs, the argument or written, is the dtype's NaN
+    of that sign, byte for byte (the written ``float("nan")`` 0x7F, as
+    eager stores it).  The conversion made in the kernel is a truncation to
+    fp16 and integer arithmetic; Triton's own cast is the interpreter's
+    there, which does not round as a GPU does."""
+    monkeypatch.setattr(_compat, "get_triton_version", lambda: Version("3.7.1"))
+    sources = _e5m2_sources("cpu")
+    nans = sources[0][sources[0].isnan()]
+    assert sorted(torch.signbit(nans).tolist()) == [False, True]
+    out = torch.zeros(_E5M2_SOURCES, sources[0].numel(), dtype=torch.uint8)
+    arguments = (*sources, out.view(torch.float8_e5m2), 1.125)
+    with patch_target_facts(capability=(8, 6), is_hip=False):
+        bound = cpu_bind(_to_e5m2_from_each_source, arguments, capability=(8, 6))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert code.count("fp_downcast_rounding='rtz'") == _E5M2_SOURCES
+    for index, scale in enumerate((1.125, -18.0, math.nan, -math.nan)):
+        out = torch.zeros(_E5M2_SOURCES, sources[0].numel(), dtype=torch.uint8)
+        result = interpret_triton_selection(
+            code,
+            (*sources, out.view(torch.float8_e5m2), scale),
+            tmp_path / f"each_source_{index}.py",
+            monkeypatch,
+        )
+        assert isinstance(result, torch.Tensor)
+        _assert_each_source_converted(result, sources, scale, nan_bytes=True)
+
+
+@_READS_CODE
+@pytest.mark.cpu_render
+def test_a_written_nan_stored_by_a_kernel_named_float_is_eagers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store of a written NaN writes the NaN by its bits, with no name
+    that a kernel's own could shadow: the generated module defines the
+    kernel under its name, here ``float`` (KNOWN_GAPS.md,
+    kernel-named-like-a-builtin-breaks-its-generated-code).  Run in Triton's
+    CPU interpreter, the store writes eager's positive NaN."""
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def float(out: torch.Tensor) -> torch.Tensor:  # noqa: A001 - the kernel's name
+        for tile in hl.tile(out.size(0)):
+            out[tile] = math.nan
+        return out
+
+    out = torch.zeros(64, dtype=torch.float32)
+    code = _code(float, out)
+    result = interpret_triton_selection(
+        code, (out,), tmp_path / "named_float.py", monkeypatch
+    )
+    assert isinstance(result, torch.Tensor)
+    assert result.view(torch.int32).unique().tolist() == [0x7FC00000]
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _store_a_float_tunable(out: torch.Tensor) -> torch.Tensor:
+    """A float tunable stored and filled into ``out``, a row each.  Triton
+    holds each of its choices, outside fp32's normal range, as an fp64
+    constant."""
+    number = hl.register_tunable("number", EnumFragment((-1e-40, 1e100)))
+    for tile in hl.tile(out.size(1)):
+        out[0, tile] = number
+        out[1, tile] = hl.full([tile], number, dtype=out.dtype)
+    return out
+
+
+@_READS_CODE
+@skipIfTileIR("TileIR's compiler is not Triton's: it makes no conversion in the kernel")
+@pytest.mark.cpu_render
+# As above: numpy warns of the cast of 1e100 to fp32, an infinity.
+@pytest.mark.filterwarnings("ignore:overflow encountered in cast:RuntimeWarning")
+@pytest.mark.parametrize("number", [-1e-40, 1e100])
+def test_a_float_tunable_converted_to_e5m2_in_the_kernel_is_converted_from_fp32(
+    number: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The conversion to ``float8_e5m2`` made in the kernel (sm_86 under
+    Triton 3.7.1) reads fp32 bits, and Triton holds a tunable's value
+    outside fp32's normal range as an fp64 constant: the value is converted
+    to fp32 first.  In Triton's CPU interpreter -1e-40 is stored and filled
+    as -0.0, eager's conversion, and 1e100 as an infinity, fp32's value
+    converted (KNOWN_GAPS.md, integer-number-stored-into-an-fp8-tensor)."""
+    monkeypatch.setattr(_compat, "get_triton_version", lambda: Version("3.7.1"))
+    out = torch.zeros(2, 64, dtype=torch.uint8)
+    with patch_target_facts(capability=(8, 6), is_hip=False):
+        bound = cpu_bind(
+            _store_a_float_tunable, (out.view(torch.float8_e5m2),), capability=(8, 6)
+        )
+        config = {**dict(bound.config_spec.default_config()), "number": number}
+        code = bound.to_code(helion.Config(**config))
+    assert code.count("fp_downcast_rounding='rtz'") == 2
+    result = interpret_triton_selection(
+        code, (out.view(torch.float8_e5m2),), tmp_path / "tunable.py", monkeypatch
+    )
+    assert isinstance(result, torch.Tensor)
+    single = torch.tensor(number, dtype=torch.float32)
+    wanted = single.to(torch.float8_e5m2).view(torch.uint8).item()
+    assert result.view(torch.uint8).unique().tolist() == [wanted]
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _store_written_nans(out: torch.Tensor) -> torch.Tensor:
+    """A written NaN of each sign, stored, a row each."""
+    for tile in hl.tile(out.size(1)):
+        out[0, tile] = float("nan")
+        out[1, tile] = -float("nan")
+    return out
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=_case_id
+)
+def test_a_written_nan_is_stored_with_its_own_sign(dtype: torch.dtype) -> None:
+    """Helion's unparser writes a NaN constant as ``(1e309-1e309)``, which
+    Python evaluates on x86 to a NaN with its sign bit set: a written
+    ``float("nan")`` was stored as a negative NaN (0xFFC00000 in float32),
+    where eager stores a positive one.  The store writes the NaN of the
+    written sign, byte for byte as eager's assignment.  Eager's conversion
+    to bfloat16 makes every NaN 0x7FC0, so a negative NaN is only a NaN
+    there (which NaN a conversion returns is not compared)."""
+    result = _store_written_nans(torch.zeros(2, 64, dtype=dtype, device=DEVICE))
+    expected = torch.zeros(2, 64, dtype=dtype, device=DEVICE)
+    expected[0] = float("nan")
+    expected[1] = -float("nan")
+    bits = torch.int32 if dtype.itemsize == 4 else torch.int16
+    rows = 1 if dtype == torch.bfloat16 else 2
+    assert torch.equal(result[:rows].view(bits), expected[:rows].view(bits))
+    assert result[1].isnan().all()
+
+
+@skipIfRefEagerMark(
+    "compares the kernel's conversions with eager's: ref mode runs eager, "
+    "which refuses to fill with -1e10 and rounds a float64 twice under "
+    "PyTorch 2.13 and 2.14"
+)
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_each_kind_of_value_converted_to_e5m2_equals_eager_at_the_ties() -> None:
+    """``_to_e5m2_from_each_source`` against eager's conversions
+    (``_assert_each_source_converted``) of ``_e5m2_sources`` and of float
+    arguments, filled and stored: ties (1.125, -18.0, 7.5 * 2**-13), a NaN
+    and a number past fp16's range (-1e10)."""
+    sources = _e5m2_sources(DEVICE)
+    for scale in (1.125, -18.0, 7.5 * 2.0**-13, math.nan, -1e10):
+        out = _bytes_as(torch.float8_e5m2, (_E5M2_SOURCES, sources[0].numel()))
+        result = _to_e5m2_from_each_source(*sources, out, scale)
+        _assert_each_source_converted(result, sources, scale)
 
 
 @pytest.mark.cuda

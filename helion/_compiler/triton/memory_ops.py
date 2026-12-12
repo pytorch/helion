@@ -102,6 +102,16 @@ def _(state: CodegenState) -> ast.AST:
         # every other written -0.0 (KNOWN_GAPS.md,
         # written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8).
         stored = state.proxy_arg(2)
+        if type(stored) is float and math.isnan(stored):
+            # A written NaN: the unparser writes a NaN constant as
+            # ``(1e309-1e309)``, which Python evaluates on x86 to a NaN with
+            # its sign bit set.  The store writes the fp32 NaN of the written
+            # sign by its bits, as eager does (a positive NaN for
+            # ``float("nan")``), with no name a kernel's own could shadow.
+            bits = 0xFFC00000 if math.copysign(1.0, stored) < 0 else 0x7FC00000
+            value = expr_from_string(
+                f"tl.full([], {bits:#x}, tl.uint32).to(tl.float32, bitcast=True)"
+            )
         number = stored_fp8_number(stored, tensor.dtype)
         if number is not None:
             assert isinstance(stored, (int, float))
@@ -115,7 +125,7 @@ def _(state: CodegenState) -> ast.AST:
             # them: Triton's store gives the largest finite value for an
             # infinity, where eager stores the infinity.
             assert isinstance(value, ast.AST)
-            value = float8_e5m2_of_number(value)
+            value = float8_e5m2_of_number(value, state.codegen.lift)
     extra_mask = state.ast_args[3]
     assert isinstance(extra_mask, (type(None), ast.AST))
     extra_mask = mask_without_leading_ones(

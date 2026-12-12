@@ -6730,11 +6730,16 @@ these labelled lines.
 
   A float past the largest finite value, written or a float argument,
   compiles and is stored as Triton converts it, where eager refuses it
-  as it refuses the integer: on a B200, 60000.0, 1e9 and an infinity
+  as it refuses the integer (PyTorch 2.13 and 2.14 store what a tensor's
+  conversion gives instead): on a B200, 60000.0, 1e9 and an infinity
   are 448.0 in `float8_e4m3fn`, which has no infinity, and in
   `float8_e5m2` 60000.0 is 57344.0 and 1e9 an infinity (a float number
   stored there is an infinity from 61440 on, as a converted element
-  is).
+  is). Below compute capability 8.9 under Triton 3.7 and 3.8 the
+  conversion into `float8_e5m2` is made in the kernel instead, with
+  the same values; a written number past fp32's range, which Triton
+  holds as an fp64 value, is converted to fp32 first (1e100 is an
+  infinity).
 
   A fill follows the store. With an int argument,
   `hl.full([tile], n, dtype=out.dtype)`, `torch.full_like(out[tile], n)`
@@ -6801,7 +6806,15 @@ these labelled lines.
   (the fill with an element and with a rounding),
   `test_a_fill_with_a_number_past_an_fp8_dtype_is_refused` and
   `test_an_element_that_triton_does_not_convert_is_refused` (the two
-  refusals).
+  refusals),
+  `test_each_kind_of_value_converted_to_e5m2_equals_eager_at_the_ties`,
+  `test_the_conversion_to_e5m2_made_in_the_kernel_equals_eager_in_the_interpreter`
+  and
+  `test_a_float_tunable_converted_to_e5m2_in_the_kernel_is_converted_from_fp32`
+  (a written 1e100 stored into `float8_e5m2` as an infinity, in the first
+  a float argument of -1e10 filled and stored as one, in the third a float
+  tunable of 1e100; the last two where the conversion is made in the
+  kernel, below compute capability 8.9 under Triton 3.7 and 3.8).
 
 ## sum-of-negative-zeros-is-negative-zero
 
