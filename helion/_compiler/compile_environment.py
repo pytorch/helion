@@ -950,6 +950,8 @@ class CompileEnvironment:
         self.ring_fills_disabled: str | None = None
         # The warnings ``warn_dropped`` printed for this kernel.
         self.dropped_requests: set[str] = set()
+        # Whether ``warn_oversized_thread_tensor`` warned for this kernel.
+        self.thread_tensor_warned = False
         self._dispatch_guards_enforced: contextvars.ContextVar[bool] = (
             contextvars.ContextVar(
                 f"helion_dispatch_guards_enforced_{id(self)}",
@@ -1675,6 +1677,29 @@ class CompileEnvironment:
                 for symbol in symbols
             }
         )
+
+    def largest_thread_tensor(
+        self, config: Config, threads: int
+    ) -> tuple[tuple[int, ...], int] | None:
+        """The device tensor (``kernel_tensor_sizes``) with the most elements
+        per thread under ``config``, ``threads`` threads holding each: its
+        shape, its blocks at their sizes under ``config``, and that count.
+        None where no tensor's shape is static under ``config``."""
+        sizes: dict[sympy.Basic, sympy.Basic] = {}
+        for info in self.block_sizes:
+            if type(value := info.from_config(config)) is int:
+                # Reused reduction dims share a tile's symbol: its first owner.
+                sizes.setdefault(info.symbol(), sympy.Integer(value))
+        largest: tuple[tuple[int, ...], int] | None = None
+        for shape in self.kernel_tensor_sizes:
+            dims = [self.specialize_expr(dim).xreplace(sizes) for dim in shape]
+            if not all(isinstance(dim, sympy.Integer) for dim in dims):
+                continue
+            static = tuple(int(dim) for dim in dims)
+            elements = math.prod(static) // threads
+            if largest is None or elements > largest[1]:
+                largest = static, elements
+        return largest
 
     def register_tensor_descriptor_layout_guard(
         self,
@@ -5585,6 +5610,20 @@ def warn_dropped(key: str, value: object, reason: str) -> None:
     if str(dropped) not in reported:
         reported.add(str(dropped))
         warning(dropped)
+
+
+def warn_oversized_thread_tensor(config: Config, threads: int, limit: int) -> None:
+    """Warn (``exc.OversizedThreadTensor``), once per kernel, where a device
+    tensor holds more than ``limit`` elements per thread under ``config``,
+    ``threads`` threads holding it (``largest_thread_tensor``)."""
+    env = CompileEnvironment.current()
+    if env.thread_tensor_warned:
+        return
+    largest = env.largest_thread_tensor(config, threads)
+    if largest is not None and largest[1] > limit:
+        env.thread_tensor_warned = True
+        shape, elements = largest
+        warning(exc.OversizedThreadTensor(list(shape), elements, threads, limit))
 
 
 def _symint_sympy_expr(x: torch.SymInt) -> sympy.Expr:
