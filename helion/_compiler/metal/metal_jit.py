@@ -69,6 +69,8 @@ from .deferred_reduction import _reads
 from .deferred_reduction import compensate_private_sums
 from .deferred_reduction import defer_group_reductions
 from .exact_bf16 import convert_exact_bf16_casts
+from .exact_int_bf16 import integer_buffer_ranges
+from .exact_int_bf16 import widen_exact_int_bf16
 from .export import MetalArgument
 from .export import MetalLaunch
 from .fma_fusion import fuse_multiply_adds
@@ -1582,6 +1584,9 @@ def _generate_msl_kernel(
             - cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
             reserved=reserved,
         )
+    # A float widening of a bfloat conversion of an integer bfloat holds
+    # reads the integer's float (int4_gemm's codes).
+    body_stmts = widen_exact_int_bf16(body_stmts, integer_buffer_ranges(tensor_dtypes))
     # A conversion that would round a bfloat value to itself takes the value:
     # after the masked loads' selects, which keep a bfloat element's bits.
     body_stmts = convert_exact_bf16_casts(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 from typing import TYPE_CHECKING
 from typing import TypeVar
 from typing import overload
@@ -1457,3 +1458,15 @@ def walked_launch_key(
         return kernel._launch_key(
             LAUNCH_KEY_DIMS, args, LAUNCH_KEY_BY_VALUE, keys_runs=keys_runs
         )
+
+
+def bf16_conversions_unread(msl: str, value: str) -> bool:
+    """Whether ``msl`` converts ``value`` to bfloat through float
+    (``static_cast<bfloat>`` or a lane copy's ``helion_bf16_cast``) and never
+    widens such a conversion back to float (``metal/exact_int_bf16.py``)."""
+    names = re.findall(
+        r"auto (\w+) = (?:static_cast<bfloat>|helion_bf16_cast)\("
+        rf"static_cast<float>\({re.escape(value)}\)\);",
+        msl,
+    )
+    return bool(names) and all(f"static_cast<float>({n})" not in msl for n in names)
