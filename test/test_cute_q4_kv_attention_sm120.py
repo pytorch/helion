@@ -9,31 +9,43 @@ the scales and offsets views are not launch operands (a caller that lowers the c
 view there) and the host code checks all six views before the launch (``helion.runtime.cute.q4_kv_views``, which
 refuses views off their codes and checks fake tensors by their storage offsets); and
 its tensor-only form takes it too; kernels whose decode reads the scales where the offsets are, takes the offset twice
-or contracts the two roundings, or that decode a lazily negated view, are not proved; the BF16 source keeps the BF16 plan; the launch compiles for sm_120a
+or contracts the two roundings, or that decode a lazily negated view, are not proved, nor one whose pairs view is
+spelled at an absolute storage offset (with static shapes, the binding's probe at symbolic storage offsets refuses
+it); the BF16 source keeps the BF16 plan; the launch compiles for sm_120a
 with the mixed-precision add of the chunk decode.  The GPU tests compare the plan with an fp32 reference of
 ``triton::sdpa_varlen``'s semantics over the decoded pool, and with the BF16-KV plan over the decoded pool at the same
 config, which it matches bit for bit (it decodes into its tiles the values the pool holds), for every key block, both
 sweep directions, both warp counts, with and without the tail split, over packed steps of one and four segments; a
-storage whose codes are not 16-byte aligned is staged to the same bits, and scales and offsets views that do not start
-where the launch reads the pairs (a source spelling them at absolute storage offsets, called with a storage 16 bytes
-into its allocation) are refused before the launch.
+storage whose codes are not 16-byte aligned is staged to the same bits.
 """
 
 from __future__ import annotations
 
 import contextlib
 import math
-from pathlib import Path
-import tempfile
 from typing import TYPE_CHECKING
 
 import pytest
+import sympy
 import torch
+from torch._dynamo.source import LocalSource
+from torch._dynamo.source import TensorProperty
+from torch._dynamo.source import TensorPropertySource
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import DimDynamic
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
+from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute.bf16_kv_attention_sm120 import BF16_KV_ATTENTION_KIND
+from helion._compiler.cute.bf16_kv_attention_sm120 import _input_offsets_free
+from helion._compiler.cute.bf16_kv_attention_sm120 import (
+    _offset_guards_hold_when_aligned,
+)
+from helion._compiler.cute.bf16_kv_attention_sm120 import _storage_offset_symbols
 from helion._compiler.cute.q4_kv_attention_sm120 import plan_q4_kv_attention_sm120
+from helion._compiler.variable_origin import ArgumentOrigin
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
@@ -55,6 +67,7 @@ from helion.runtime.cute.q4_kv_views import checked_q4_kv_views
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from helion.runtime.kernel import Kernel
 
@@ -114,7 +127,9 @@ def _args(**kw: object) -> tuple[object, ...]:
     )  # pyrefly: ignore[bad-argument-type]
 
 
-def _tensor_only(directory: Path, scale: float, **edits: str) -> Kernel[torch.Tensor]:
+def _tensor_only(
+    directory: Path, scale: float, *, static_shapes: bool = True, **edits: str
+) -> Kernel[torch.Tensor]:
     """The tensor-only form of the source at ``scale``, with each ``edits`` key's spelling replaced by its value."""
     source = q4_kv_prefill_attention_module_source(scale)
     for old, new in edits.items():
@@ -123,7 +138,9 @@ def _tensor_only(directory: Path, scale: float, **edits: str) -> Kernel[torch.Te
     path = directory / f"q4_kv_attention_{len(list(directory.iterdir()))}.py"
     path.write_text(source)
     return _kernel(
-        load_generated_module(path).q4_kv_prefill_attention, autotune_effort="none"
+        load_generated_module(path).q4_kv_prefill_attention,
+        static_shapes=static_shapes,
+        autotune_effort="none",
     )
 
 
@@ -216,6 +233,159 @@ def test_other_spellings_are_not_proved(tmp_path: Path, edits: dict[str, str]) -
     with sm120_render_target():
         bound = kernel._bind_isolated(_args()[:4])
     assert not bound.config_spec.cute_bf16_kv_attention_available
+
+
+def _pairs_at(offset: str) -> dict[str, str]:
+    """The V pairs view spelled at the storage offset ``offset`` (fp16 elements) of the V storage's fp16 view."""
+    return {
+        "vp = vf[:, :, d // 2 :].view(torch.float16)": (
+            "vp = vf.view(torch.float16).as_strided("
+            f"(rows * columns, hkv, d // 16), (hkv * width // 2, width // 2, 1), {offset})"
+        )
+    }
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "runtime_length"])
+def test_absolute_offset_views_are_not_proved(tmp_path: Path, static: bool) -> None:
+    # the V pairs view at an absolute storage offset, right only for a V storage at offset 0: a binding that traced its
+    # storages at offset 0 (static shapes; dynamic shapes on a PyTorch that keeps a zero offset static) proves it, and
+    # its probe at symbolic storage offsets refuses the binding (the proof itself, not a failure of the probe's trace,
+    # whose refusal says so); a binding whose storage offsets are symbols already (dynamic shapes on an older PyTorch)
+    # does not take the plan
+    kernel = _tensor_only(
+        tmp_path, 1.0 / math.sqrt(128), static_shapes=static, **_pairs_at("d // 4")
+    )
+    with sm120_render_target():
+        try:
+            bound = kernel._bind_isolated(_args()[:4])
+        except helion.exc.BackendUnsupported as refusal:
+            assert "relative to their storage input" in str(refusal)
+            assert "raised" not in str(refusal)
+        else:
+            assert not static
+            assert not bound.config_spec.cute_bf16_kv_attention_available
+
+
+def test_offset_guards_hold_only_when_every_aligned_offset_meets_them() -> None:
+    # a guard the trace recorded on a storage offset limits a proof made on the offset's expression to the offsets it
+    # admits: the divisibility a dtype view guards holds at every 16-byte aligned offset of a uint8 storage; a bound, a
+    # specialization and an equality do not, nor a divisibility an input served at any element offset does not meet
+    def symbol(shape_env: ShapeEnv, name: str) -> sympy.Symbol:
+        return shape_env.create_symbol(
+            16,
+            TensorPropertySource(LocalSource(name), TensorProperty.STORAGE_OFFSET),
+            dynamic_dim=DimDynamic.DYNAMIC,
+            do_not_specialize_zero_one=True,
+        )
+
+    shape_env = ShapeEnv()
+    offset = symbol(shape_env, "k_cache")
+    assert _offset_guards_hold_when_aligned(shape_env, set(), {offset: 16})
+    shape_env.evaluate_expr(sympy.Eq(sympy.Mod(offset, 2), 0))
+    assert _offset_guards_hold_when_aligned(shape_env, set(), {offset: 16})
+    # the same divisibility on an input the launch serves at any element offset (the query's 16-bit units)
+    assert not _offset_guards_hold_when_aligned(shape_env, set(), {offset: 1})
+    assert not _offset_guards_hold_when_aligned(shape_env, {offset}, {offset: 16})
+    shape_env.evaluate_expr(sympy.Lt(offset, 32))
+    assert not _offset_guards_hold_when_aligned(shape_env, set(), {offset: 16})
+    pinned = ShapeEnv()
+    other = symbol(pinned, "v_cache")
+    pinned.evaluate_expr(sympy.Eq(other, 16))
+    assert pinned.replace(other) == 16
+    assert not _offset_guards_hold_when_aligned(pinned, set(), {other: 16})
+    # every input's storage offset is found, with its tensor's source
+    inputs = ShapeEnv()
+    k_offset, q_offset = symbol(inputs, "k_cache"), symbol(inputs, "q")
+    assert _storage_offset_symbols(inputs) == {
+        k_offset: LocalSource("k_cache"),
+        q_offset: LocalSource("q"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("static", "static_dims"),
+    [(True, False), (False, False), (False, True)],
+    ids=["static", "runtime_length", "runtime_length_static_dims"],
+)
+def test_probe_traces_every_input_at_a_symbolic_offset(
+    static: bool, static_dims: bool
+) -> None:
+    # whatever offset PyTorch would trace a tensor that starts its storage at (concrete with static shapes, with dims
+    # all static, and with dynamic sizes since pytorch/pytorch#208616), the probe's is a symbol
+    k_cache = torch.empty(16, 3, 2, 80, dtype=torch.uint8)
+    if static_dims:
+        setattr(k_cache, HELION_STATIC_DIMS_ATTR, (0, 1, 2, 3))
+    with (
+        sm120_render_target(),
+        CompileEnvironment(
+            k_cache.device,
+            helion.Settings(backend="cute", static_shapes=static),
+            symbolic_storage_offsets=True,
+        ) as probe,
+    ):
+        fk = probe.to_fake(k_cache, ArgumentOrigin("k_cache"))
+        assert isinstance(fk, torch.Tensor)
+        assert isinstance(fk.storage_offset(), torch.SymInt)
+        assert tuple(fk.stride()) == k_cache.stride()
+
+
+def test_probe_keeps_the_bindings_mark_static_dims(tmp_path: Path) -> None:
+    # a runtime-length binding whose V sizes only torch._dynamo.mark_static keys (no hl.specialize), with seq_info's
+    # dims all static so its offset is traced concrete and the binding is probed on any PyTorch: the probe specializes
+    # the same dims and proves what the binding proved (without them its runtime-length match fails, and the probe
+    # refused the binding)
+    kernel = _tensor_only(
+        tmp_path,
+        1.0 / math.sqrt(128),
+        static_shapes=False,
+        **{"    hl.specialize(v_cache.shape)\n": ""},
+    )
+    q, k_cache, v_cache, seq_info = _args()[:4]
+    assert isinstance(v_cache, torch.Tensor) and isinstance(seq_info, torch.Tensor)
+    for dim in range(v_cache.dim()):
+        torch._dynamo.mark_static(v_cache, dim)
+    setattr(seq_info, HELION_STATIC_DIMS_ATTR, (0, 1))
+    with sm120_render_target():
+        bound = kernel._bind_isolated((q, k_cache, v_cache, seq_info))
+    assert bound.config_spec.cute_bf16_kv_attention_available
+
+
+def test_probe_offsets_admit_zero_and_take_each_inputs_step() -> None:
+    # the static-shape probe's offset symbols admit 0, so comparing one with 0 records a guard the rule refuses; and the
+    # rule serves the two q4_gs32_zpf16 storages at 16-byte steps and every other input at single-element steps
+    q = torch.empty(32, 16, 128, dtype=torch.bfloat16)
+    k_cache = torch.empty(16, 3, 2, 80, dtype=torch.uint8)
+    with sm120_render_target():
+        env = CompileEnvironment(
+            k_cache.device,
+            helion.Settings(backend="cute", static_shapes=True),
+            symbolic_storage_offsets=True,
+        )
+        with env:
+            fk = env.to_fake(k_cache, ArgumentOrigin("k_cache"))
+            fq = env.to_fake(q, ArgumentOrigin("q"))
+            assert isinstance(fk, torch.Tensor) and isinstance(fq, torch.Tensor)
+            views = {"kc": fk, "vc": fk}
+            offset = fk.storage_offset()
+            assert isinstance(offset, torch.SymInt)
+            assert not offset.node.expr.is_positive
+            assert _input_offsets_free(views, lambda x: x)
+            # a divisibility a dtype view of the storage guards: accepted on the storage, refused on the query
+            assert offset % 2 == 0
+            assert _input_offsets_free(views, lambda x: x)
+            query_offset = fq.storage_offset()
+            assert isinstance(query_offset, torch.SymInt)
+            assert query_offset % 2 == 0
+            assert not _input_offsets_free(views, lambda x: x)
+        with CompileEnvironment(
+            k_cache.device,
+            helion.Settings(backend="cute", static_shapes=True),
+            symbolic_storage_offsets=True,
+        ) as zero:
+            fk = zero.to_fake(k_cache, ArgumentOrigin("k_cache"))
+            assert isinstance(fk, torch.Tensor)
+            assert fk.storage_offset() != 0  # at the hint; records a guard
+            assert not _input_offsets_free({"kc": fk, "vc": fk}, lambda x: x)
 
 
 def test_tensor_only_form_takes_the_plan(tmp_path: Path) -> None:
@@ -387,33 +557,3 @@ class TestQ4KvAttentionSm120(TestCase):
             shifted.append(y)
         out8 = kernel(q, shifted[0], shifted[1], info, scale)
         self.assertTrue(torch.equal(out.view(torch.int16), out8.view(torch.int16)))
-
-    def test_views_off_their_codes_are_refused(self) -> None:
-        # the V pairs view at an absolute storage offset: the proof sees it at the codes' relative offset (the binding's
-        # inputs at offset 0), and a call with a V storage 16 bytes into its allocation would read other bytes
-        with tempfile.TemporaryDirectory() as directory:
-            kernel = _tensor_only(
-                Path(directory),
-                1.0 / math.sqrt(128),
-                **{
-                    "vp = vf[:, :, d // 2 :].view(torch.float16)": (
-                        "vp = vf.view(torch.float16).as_strided("
-                        "(rows * columns, hkv, d // 16), (hkv * width // 2, width // 2, 1), d // 4)"
-                    )
-                },
-            )
-            args = q4_kv_attention_args(512, 0, 4096, columns=3, segments=8, packing=_GPU_PACKINGS["one_segment"],
-                                        device=DEVICE)  # fmt: skip
-            q, kc, vc, info, _ = args
-            reference = _kernel(config=_config())(*args)
-            out = kernel(q, kc, vc, info)
-            self.assertTrue(
-                torch.equal(out.view(torch.int16), reference.view(torch.int16))
-            )
-            assert isinstance(vc, torch.Tensor)
-            v16 = torch.empty(vc.numel() + 16, dtype=torch.uint8, device=vc.device)[
-                16:
-            ].view(vc.shape)
-            v16.copy_(vc)
-            with self.assertRaises(helion.exc.BackendUnsupported):
-                kernel(q, kc, v16, info)

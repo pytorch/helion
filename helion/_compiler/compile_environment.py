@@ -786,6 +786,7 @@ class CompileEnvironment:
         index_dtype: torch.dtype | None = None,
         wide_empty_grid: bool = False,
         is_distributed: bool = False,
+        symbolic_storage_offsets: bool = False,
     ) -> None:
         from ..autotuner.config_spec import ConfigSpec
 
@@ -793,6 +794,15 @@ class CompileEnvironment:
         # pyrefly: ignore [read-only]
         self.device = device
         self.settings = settings
+        # Trace each tensor argument that would be traced at a concrete storage
+        # offset (every one with static shapes; with dynamic shapes, one whose
+        # dims are all static, and one that starts its storage on a PyTorch
+        # that keeps a zero offset static) at a symbolic storage offset
+        # instead, its sizes and strides the argument's: a proof then holds at
+        # every offset a call's tensor may start at, which the binding does not
+        # key (``_at_symbolic_storage_offset``).  A probe binding sets it,
+        # never a binding that compiles.
+        self.symbolic_storage_offsets = symbolic_storage_offsets
         self.index_dtype: torch.dtype = (
             index_dtype or settings.index_dtype or torch.int32
         )
@@ -4426,6 +4436,8 @@ class CompileEnvironment:
                 dtype=tensor.dtype,
                 device=tensor.device,
             )
+            if self.symbolic_storage_offsets:
+                result = self._at_symbolic_storage_offset(result, source)
         else:
             result = self.fake_mode.fake_tensor_converter.from_real_tensor(
                 self.fake_mode,
@@ -4434,6 +4446,13 @@ class CompileEnvironment:
                 source=source,
                 symbolic_context=_static_dims_symbolic_context(tensor),
             )
+            # a concrete offset: the tensor's dims are all static (or it has
+            # none), or it starts its storage on a PyTorch that keeps a zero
+            # offset static with dynamic sizes (pytorch/pytorch#208616)
+            if self.symbolic_storage_offsets and not isinstance(
+                result.storage_offset(), torch.SymInt
+            ):
+                result = self._at_symbolic_storage_offset(result, source)
         result = self.backend.normalize_input_fake_tensor(result)
         previous_source = self.input_sources.get(result)
         if previous_source is not None and previous_source != source:
@@ -4450,6 +4469,40 @@ class CompileEnvironment:
                         f"{source.local_name}_size{i}", integer=True
                     )
         return result
+
+    def _at_symbolic_storage_offset(
+        self, tensor: torch.Tensor, source: Source
+    ) -> torch.Tensor:
+        """``tensor``'s sizes and strides at a storage offset that is a symbol
+        of its own (``symbolic_storage_offsets``): a view of a fresh storage
+        that holds it past that many elements.  The symbol's hint is 16 bytes
+        in, an aligned offset other than 0, which guards on it evaluate at;
+        the symbol admits 0 (it is not declared positive)."""
+        hint = max(1, 16 // tensor.element_size())
+        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+        offset = self.shape_env.create_symintnode(
+            self.shape_env.create_symbol(
+                hint,
+                offset_source,
+                dynamic_dim=DimDynamic.DYNAMIC,
+                # not positive: offset 0 is one of the offsets, so a comparison
+                # with it records a guard rather than folding to False
+                positive=None,
+                do_not_specialize_zero_one=True,
+            ),
+            hint=hint,
+            source=offset_source,
+        )
+        extent = (
+            1
+            + sum(
+                (n - 1) * s for n, s in zip(tensor.size(), tensor.stride(), strict=True)
+            )
+            if tensor.numel()
+            else 0
+        )
+        storage = torch.empty(offset + extent, dtype=tensor.dtype, device=tensor.device)
+        return storage.as_strided(tensor.size(), tensor.stride(), offset)
 
     def try_concretize_symint(self, size: int | torch.SymInt) -> int | torch.SymInt:
         """Convert a SymInt to a plain int when the value is provably concrete.

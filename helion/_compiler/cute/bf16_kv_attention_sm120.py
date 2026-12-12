@@ -86,6 +86,8 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.source import TensorProperty
+from torch._dynamo.source import TensorPropertySource
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from ...language import matmul_ops
@@ -121,6 +123,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
+
+    from torch._guards import Source
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
@@ -301,13 +306,62 @@ def _prove_q4_source(device_ir: DeviceIR) -> _Q4Proof:
     return proof
 
 
+def _aligned_offsets(
+    steps: Mapping[sympy.Basic, int], prefix: str
+) -> dict[sympy.Basic, sympy.Expr]:
+    """Each storage-offset symbol (in elements of its tensor) as an arbitrary multiple of its step, ``step * t``."""
+    return {
+        sym: sympy.Integer(steps[sym])
+        * sympy.Symbol(f"{prefix}_{i}", integer=True, nonnegative=True)
+        for i, sym in enumerate(sorted(steps, key=str))
+    }
+
+
+def _storage_offset_symbols(shape_env: ShapeEnv) -> dict[sympy.Basic, Source]:
+    """The symbols of the inputs' storage offsets, each with the source of its tensor: those a source names as a
+    tensor's ``STORAGE_OFFSET`` (a binding with dynamic shapes, or the probe at symbolic storage offsets)."""
+    return {
+        sym: source.base
+        for sym, sources in shape_env.var_to_sources.items()
+        for source in sources
+        if isinstance(source, TensorPropertySource)
+        and source.prop is TensorProperty.STORAGE_OFFSET
+    }
+
+
+def _offset_guards_hold_when_aligned(
+    shape_env: ShapeEnv,
+    specialized: set[sympy.Symbol],
+    steps: Mapping[sympy.Basic, int],
+) -> bool:
+    """Whether the trace left each storage-offset symbol of ``steps`` free over every multiple of its step (in elements:
+    the alignment the launch serves its tensor at, 16 bytes for a q4_gs32_zpf16 storage, any element offset for the
+    others): none specialized or replaced (an equality guard, ``hl.specialize``, pins it), and every guard recorded on
+    them true at every such offset.  A bound or a pin limits a proof made on an offset's expression to part of the
+    offsets, which neither a binding with static shapes nor a caller replaying a lowered call checks; the divisibility
+    a dtype view of a storage guards holds at every aligned offset."""
+    symbols = set(steps)
+    if any(sym in specialized or shape_env.replace(sym) != sym for sym in symbols):
+        return False
+    aligned = _aligned_offsets(steps, "q4_guarded")
+    return all(
+        sympy.simplify(guard.expr.xreplace(aligned)) is sympy.true
+        for guard in shape_env.guards
+        if guard.expr.free_symbols & symbols
+    )
+
+
 def _offset_from_base(x: torch.Tensor, base: torch.Tensor) -> int | None:
     """The bytes ``x``'s storage offset lies past that of ``base`` (a uint8 tensor) in every call the binding serves, or
     None.  A runtime-length binding's offsets are expressions in the base's offset symbol: their difference must not
-    depend on it or on any other symbol (for a byte view at a fp16 view's element offset, the base's offset is even:
-    the launch requires its codes 16-byte aligned).  A static binding's inputs are at offset 0, which the binding does
-    not key, so the difference is the one the source's views give here; the host code checks it in every call
-    (``_check_q4_kv_views_in_host_code``)."""
+    depend on it or on any other symbol (for a byte view at a fp16 view's element offset, the base's offset is even: the
+    launch requires its codes 16-byte aligned); ``_q4_layout_holds`` first checks that the trace limits no input's
+    storage offset (``_input_offsets_free``).  An input traced at a concrete offset (every input of a static binding;
+    with dynamic shapes, one whose dims are all static, and one that starts its storage on a PyTorch that keeps a zero
+    offset static) is at the offset it was traced at, which the binding does not key, so the difference is the one the
+    source's views give there; the host code checks it in every call (``_check_q4_kv_views_in_host_code``), and the
+    binding is probed again with such inputs at symbolic storage offsets, where it is an expression in them as above
+    (``q4_kv_attention_sm120.check_q4_views_follow_their_storage``)."""
     rel = x.storage_offset() * x.element_size() - base.storage_offset()
     if isinstance(rel, int):
         return rel
@@ -323,13 +377,31 @@ def _offset_from_base(x: torch.Tensor, base: torch.Tensor) -> int | None:
     )
     if not expr.free_symbols <= base_symbols:
         return None
-    aligned = {
-        sym: sympy.Integer(16)
-        * sympy.Symbol(f"q4_aligned_{i}", integer=True, nonnegative=True)
-        for i, sym in enumerate(sorted(expr.free_symbols, key=str))
-    }
-    value = sympy.simplify(expr.xreplace(aligned))
+    value = sympy.simplify(
+        expr.xreplace(
+            _aligned_offsets(dict.fromkeys(expr.free_symbols, 16), "q4_aligned")
+        )
+    )
     return int(value) if isinstance(value, sympy.Integer) else None
+
+
+def _input_offsets_free(
+    t: dict[str, torch.Tensor], input_of: Callable[[torch.Tensor], torch.Tensor | None]
+) -> bool:
+    """Whether the trace left every input's storage-offset symbol free over the offsets the launch serves
+    (``_offset_guards_hold_when_aligned``): the two q4_gs32_zpf16 storages at any 16-byte aligned offset, every other
+    input at any element offset.  A view may read any input's offset (the query's as well as its storage's)."""
+    env = CompileEnvironment.current()
+    storages = {
+        env.input_sources.get(base)
+        for base in (input_of(t["kc"]), input_of(t["vc"]))
+        if base is not None
+    }
+    steps = {
+        sym: 16 if source in storages else 1
+        for sym, source in _storage_offset_symbols(env.shape_env).items()
+    }
+    return _offset_guards_hold_when_aligned(env.shape_env, env.specialized_vars, steps)
 
 
 def _q4_layout_holds(
@@ -346,6 +418,9 @@ def _q4_layout_holds(
     view.  The launch reads the codes view's rows and each row's pairs 64 bytes past its codes; the host code checks, in
     every call, that the scales and offsets views start there (``_check_q4_kv_views_in_host_code``)."""
     width = Q4_ROW_BYTES
+    if not _input_offsets_free(t, input_of):
+        log.debug("the trace limits an input's storage offset")
+        return False
     for codes, scales, offsets in (("kc", "ks", "ko"), ("vc", "vs", "vo")):
         base = input_of(t[codes])
         if base is None or any(input_of(t[r]) is not base for r in (scales, offsets)):
