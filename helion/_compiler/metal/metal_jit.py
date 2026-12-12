@@ -158,6 +158,7 @@ from .msl_reduction import UNIFORM_PREAMBLE
 from .msl_reduction import compensated_reduction_preamble
 from .multi_root import is_marker_call
 from .online_softmax import ONLINE_SOFTMAX_GLOBAL
+from .online_softmax import defer_online_softmax
 from .online_softmax import fuse_online_softmax
 from .operand_elements import SIMDGROUP
 from .operand_elements import SPLIT_BUFFER
@@ -1291,6 +1292,20 @@ def _generate_msl_kernel(
             and collective is counted_pair.denominator_collective
         )
 
+    # The loops' bounds the tile passes may count on: literals and the block
+    # sizes, which the module's globals carry; never a baked size, which an
+    # export may set at run time (``MetalLaunch.to_mlx``).
+    bound_constants = {
+        name: value
+        for name, value in fn_globals.items()
+        if name.startswith("_BLOCK_SIZE_") and type(value) is int
+    }
+    body_stmts = defer_online_softmax(
+        body_stmts,
+        param_names,
+        {name: DTYPE_TO_METAL[dtype] for name, dtype in tensor_dtypes.items()},
+        bound_constants,
+    )
     body_stmts = defer_group_reductions(
         body_stmts,
         param_names,
@@ -1340,14 +1355,7 @@ def _generate_msl_kernel(
         stash_overlaps = _possible_overlaps(param_names, args)
         body_stmts, _ = stash_tile_loads(
             body_stmts,
-            # The loops' bounds: literals and the block sizes, which the
-            # module's globals carry; never a baked size, which an export
-            # may set at run time (``MetalLaunch.to_mlx``).
-            constants={
-                name: value
-                for name, value in fn_globals.items()
-                if name.startswith("_BLOCK_SIZE_") and type(value) is int
-            },
+            constants=bound_constants,
             stashable=frozenset(
                 name
                 for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
