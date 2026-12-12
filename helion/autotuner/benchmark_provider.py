@@ -27,6 +27,7 @@ from typing import Literal
 from typing import NamedTuple
 from typing import NoReturn
 from typing import cast
+import uuid
 
 import torch
 import torch.distributed as dist
@@ -64,6 +65,9 @@ from .benchmark_job import BenchmarkJob
 from .benchmark_job import CompiledFunctionLoadError
 from .benchmark_job import KernelTimerProbeJob
 from .benchmark_job import _cuda_device_of
+from .benchmark_job import (
+    release_phase_benchmark_cache as _worker_release_phase_benchmark_cache,
+)
 from .benchmark_prelude import BenchmarkPrelude
 from .benchmark_prelude import PreludeFailed
 from .benchmark_prelude import PreludeRefused
@@ -140,6 +144,7 @@ if TYPE_CHECKING:
     from .base_search import _AutotunableKernel
     from .logger import AutotuningLogger
     from .metrics import AutotuneMetrics
+    from .precompile_future import SerializedCompiledFunction
 
 
 # True while the autotuner compiles configs to measure them (a search's
@@ -1088,6 +1093,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     _benchmark_prelude: BenchmarkPrelude | None = None
     _prelude_path: str | None = None
     _private_argument_copies_disabled: bool = False
+    _benchmark_worker: BenchmarkWorker | None = None
+    _phase_cache_id: str | None = None
+    _phase_fn_slots: dict[int, int] | None = None
+    _phase_fn_specs: dict[int, SerializedCompiledFunction] | None = None
+    _phase_worker_touched: bool = False
     _measured_config_values: set[tuple[str, object]] | None = None
     _compile_failure_values: dict[tuple[str, object], tuple[int, str]] | None = None
     _config_roles: Mapping[Config, str] = MappingProxyType({})
@@ -4633,14 +4643,29 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     ) -> float | None:
         if self._precompile_args_path is None or self._subprocess_wrapper_unloadable:
             return None
-        try:
-            fn_spec = _serialize_compiled_fn(fn)
-        except RuntimeError:
-            if self._input_bank_count > 1:
-                raise
-            return None
+        phase_cache_key: tuple[str, int] | None = None
+        if (
+            self._phase_cache_id is not None
+            and self._phase_fn_slots is not None
+            and (fn_slot := self._phase_fn_slots.get(id(fn))) is not None
+        ):
+            phase_cache_key = (self._phase_cache_id, fn_slot)
+        fn_spec: SerializedCompiledFunction | None = None
+        if phase_cache_key is not None and self._phase_fn_specs is not None:
+            fn_spec = self._phase_fn_specs.get(phase_cache_key[1])
+        if fn_spec is None:
+            try:
+                fn_spec = _serialize_compiled_fn(fn)
+            except RuntimeError:
+                if self._input_bank_count > 1:
+                    raise
+                return None
+            if phase_cache_key is not None and self._phase_fn_specs is not None:
+                self._phase_fn_specs[phase_cache_key[1]] = fn_spec
 
         worker = self._get_benchmark_worker()
+        if phase_cache_key is not None:
+            self._phase_worker_touched = True
 
         job = BenchmarkJob(
             fn_spec=fn_spec,
@@ -4663,6 +4688,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             trace_kernel_durations=(
                 self.trace_search_candidates and l2_flush_mode is None
             ),
+            phase_cache_key=phase_cache_key,
         )
         if timeout is None:
             timeout = float(self.settings.autotune_benchmark_timeout)
@@ -4928,6 +4954,41 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f"{reason}. Discarding this phase's readings and restarting the entire "
             "phase without private finalist copies."
         )
+
+    def begin_phase_benchmark_cache(self, fns: Sequence[Callable[..., object]]) -> None:
+        """Retain compiled wrappers and shared read-only input banks in the
+        worker across repeated sweeps of one measurement phase."""
+        self._phase_cache_id = uuid.uuid4().hex
+        self._phase_fn_slots = {id(fn): index for index, fn in enumerate(fns)}
+        self._phase_fn_specs = {}
+        self._phase_worker_touched = False
+
+    def release_phase_benchmark_cache(self, *, release_worker: bool = True) -> None:
+        """Drop parent phase-cache state and unload worker-retained modules."""
+        touched = self._phase_worker_touched
+        self._phase_cache_id = None
+        self._phase_fn_slots = None
+        self._phase_fn_specs = None
+        self._phase_worker_touched = False
+        if (
+            not release_worker
+            or not touched
+            or self._benchmark_worker is None
+            or not self._benchmark_worker.alive()
+        ):
+            return
+        try:
+            self._benchmark_worker.run(
+                _worker_release_phase_benchmark_cache,
+                timeout=float(self.settings.autotune_benchmark_timeout),
+            )
+        except BenchmarkWorkerUnkillable:
+            raise
+        except (RuntimeError, BenchmarkSubprocessError) as error:
+            self.log.warning(
+                "Releasing the measurement phase's worker cache failed; "
+                f"the benchmark worker's next job proceeds without it: {error!r}"
+            )
 
     def release_private_argument_copies(self) -> None:
         """Free the finalists' private argument copies held by the worker.

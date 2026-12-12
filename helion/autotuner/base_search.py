@@ -2051,9 +2051,11 @@ class _WorkerFinalSelectionMeasurer:
         self.desc = desc
 
     def __enter__(self) -> Self:
+        self.provider.begin_phase_benchmark_cache(self.fns)
         return self
 
     def __exit__(self, exc_type: object, *exc_info: object) -> None:
+        self.provider.release_phase_benchmark_cache(release_worker=exc_type is None)
         # The worker stays up for later phases; its private argument copies
         # (up to half of the free device memory) must not. A worker that
         # raised on the way out (hung, died) is not asked to release them.

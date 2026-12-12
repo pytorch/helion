@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import gc
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -31,6 +32,7 @@ from .benchmarking import l2_flush_sweep
 from .benchmarking import prelude_trace_unready_reason
 from .benchmarking import steady_graph_dispatch
 from .benchmarking import synchronize_device
+from .input_banks import InputBankCycle
 from .input_banks import InputBankMemoryError
 from .input_banks import check_input_bank_mode
 from .input_banks import make_input_bank_cycle
@@ -48,6 +50,41 @@ if TYPE_CHECKING:
 
     from ..runtime.kernel import CompiledConfig
     from .precompile_future import SerializedCompiledFunction
+
+
+# Worker-process phase cache for repeated multi-sweep timings (mirrored bank
+# rebenchmarks and multi-round final selection). Holding the loaded modules
+# and shared read-only input banks across sweeps avoids re-exec'ing Python
+# wrappers, reloading disk-cached CUDA libraries, and re-cloning input banks
+# on every (sweep, candidate) job. Cleared by ``release_phase_benchmark_cache``
+# when the phase ends, when a new phase or uncached job begins, or on OOM.
+_PHASE_CACHE_ID: str | None = None
+_PHASE_COMPILED_FNS: dict[int, CompiledConfig] = {}
+_PHASE_WARMED_FNS: set[tuple[int, int, str, int | None, str | None]] = set()
+_PHASE_SHARED_BANKS: dict[tuple[str, int], InputBankCycle] = {}
+
+
+def release_phase_benchmark_cache() -> None:
+    """Unload every phase-retained compiled module and drop shared input banks."""
+    global _PHASE_CACHE_ID
+    fns = list(_PHASE_COMPILED_FNS.values())
+    _PHASE_COMPILED_FNS.clear()
+    _PHASE_WARMED_FNS.clear()
+    _PHASE_SHARED_BANKS.clear()
+    _PHASE_CACHE_ID = None
+    first_error: BaseException | None = None
+    for fn in fns:
+        try:
+            _unload_compiled_fn(fn)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if fns:
+        gc.collect()
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+    if first_error is not None:
+        raise first_error
 
 
 class CompiledFunctionLoadError(Exception):
@@ -69,11 +106,18 @@ def _load_compiled_fn_for_worker(
 class BenchmarkJob(PhasedJob):
     """Load, compile, run once and time one candidate in the worker.
 
-    The first call (the backend JIT -- for CuTe the DSL compile of the
-    generated wrapper -- plus one launch) is its own phase, reported to the
-    parent as :data:`PHASE_COMPILED` before the timing starts, so the parent
-    can hold the compile to a deadline of its own and give the timing the
-    whole benchmark window.
+    When ``phase_cache_key`` is ``None`` (the default), the first call (the
+    backend JIT -- for CuTe the DSL compile of the generated wrapper -- plus
+    one launch) is its own phase, reported to the parent as
+    :data:`PHASE_COMPILED` before timing starts, so the parent can hold the
+    compile to a deadline of its own and give the timing the whole benchmark
+    window, and the temporary module is unloaded before returning.
+
+    When ``phase_cache_key`` is set, the worker retains the loaded wrapper and
+    shared read-only input banks across sweeps of one measurement phase and
+    skips the warm call on later sweeps only when both the wrapper and the
+    exact tensor storage being timed were already warmed for the same retained
+    cycle count. :data:`PHASE_COMPILED` is still reported before timing starts.
     """
 
     fn_spec: SerializedCompiledFunction
@@ -119,6 +163,11 @@ class BenchmarkJob(PhasedJob):
     # and the prelude's work, or ``cycle``, back-to-back cycles of the work
     # and the candidate (``benchmark_prelude.time_sequence_cycles``).
     prelude_regime: str = "flush"
+    # Optional ``(phase_id, fn_slot)`` retaining the loaded module, warm state,
+    # and shared read-only input banks in the worker across repeated sweeps of
+    # one phase (``_WorkerFinalSelectionMeasurer``). ``None`` unloads the
+    # module after this single job.
+    phase_cache_key: tuple[str, int] | None = None
 
     def _check_prelude_mode(self) -> None:
         """A prelude needs a timer that flushes before every call and can
@@ -163,7 +212,26 @@ class BenchmarkJob(PhasedJob):
         if self.prelude_path is not None:
             self._check_prelude_mode()
         with capture_output(), l2_flush_sweep(self.l2_flush_sweep):
-            fn = _load_compiled_fn_for_worker(self.fn_spec)
+            global _PHASE_CACHE_ID
+            phase_key = self.phase_cache_key
+            if phase_key is None:
+                if _PHASE_CACHE_ID is not None:
+                    release_phase_benchmark_cache()
+                fn = _load_compiled_fn_for_worker(self.fn_spec)
+                loaded_fresh = True
+            else:
+                phase_id, fn_slot = phase_key
+                if phase_id != _PHASE_CACHE_ID:
+                    if _PHASE_CACHE_ID is not None:
+                        release_phase_benchmark_cache()
+                    _PHASE_CACHE_ID = phase_id
+                cached_fn = _PHASE_COMPILED_FNS.get(fn_slot)
+                if cached_fn is None:
+                    fn = _load_compiled_fn_for_worker(self.fn_spec)
+                    loaded_fresh = True
+                else:
+                    fn = cached_fn
+                    loaded_fresh = False
             try:
                 if self.args_slot is None:
                     args = load_trusted_kernel_args(self.args_path)
@@ -215,17 +283,81 @@ class BenchmarkJob(PhasedJob):
                     bank_flush_mode = "replay"
                     pre_timing: Callable[[], object] | None = None
                     if self.input_banks > 1:
-                        cycle = make_input_bank_cycle(fn, args, self.input_banks)
+                        reuse_shared_banks = (
+                            phase_key is not None
+                            and self.args_slot is None
+                            and not self.mutated_arg_indices
+                            and self.prelude_path is None
+                        )
+                        bank_key = (self.args_path, self.input_banks)
+                        reused_shared_banks = (
+                            reuse_shared_banks and bank_key in _PHASE_SHARED_BANKS
+                        )
+                        if reused_shared_banks:
+                            cycle = dataclasses.replace(
+                                _PHASE_SHARED_BANKS[bank_key], fn=fn
+                            )
+                        else:
+                            cycle = make_input_bank_cycle(fn, args, self.input_banks)
                         benchmark_fn = cycle
                         bank_flush_mode = _resolve_l2_flush_mode(self.l2_flush_mode)
                         if bank_flush_mode == "off":
                             pre_timing = cycle
-                        cycle.warm(retained_cycles=2 if pre_timing is not None else 1)
+                        retained_cycles = 2 if pre_timing is not None else 1
+                        # Compile and warm once on the exact tensor storage
+                        # being captured so timers can skip their setup call.
+                        # Only skip when both the wrapper and the shared bank
+                        # tensors were already warmed for this retained_cycles
+                        # count (fresh clones under private copies or mutated
+                        # args always re-warm and re-check the memory budget).
+                        if phase_key is not None and reused_shared_banks:
+                            warm_key = (
+                                phase_key[1],
+                                retained_cycles,
+                                self.args_path,
+                                self.args_slot,
+                                self.prelude_path,
+                            )
+                            if warm_key not in _PHASE_WARMED_FNS:
+                                cycle.warm(retained_cycles=retained_cycles)
+                                synchronize_device()
+                                _PHASE_WARMED_FNS.add(warm_key)
+                        else:
+                            cycle.warm(retained_cycles=retained_cycles)
+                            synchronize_device()
+                            if phase_key is not None and reuse_shared_banks:
+                                _PHASE_SHARED_BANKS[bank_key] = cycle
+                                _PHASE_WARMED_FNS.add(
+                                    (
+                                        phase_key[1],
+                                        retained_cycles,
+                                        self.args_path,
+                                        self.args_slot,
+                                        self.prelude_path,
+                                    )
+                                )
                     else:
-                        benchmark_fn()
-                    # Compile and run once; the timers then skip their setup
-                    # call.
-                    synchronize_device()
+                        reused_single_args = (
+                            phase_key is not None
+                            and not self.mutated_arg_indices
+                            and self.prelude_path is None
+                        )
+                        if reused_single_args:
+                            assert phase_key is not None
+                            warm_key = (
+                                phase_key[1],
+                                0,
+                                self.args_path,
+                                self.args_slot,
+                                self.prelude_path,
+                            )
+                            if warm_key not in _PHASE_WARMED_FNS:
+                                benchmark_fn()
+                                synchronize_device()
+                                _PHASE_WARMED_FNS.add(warm_key)
+                        else:
+                            benchmark_fn()
+                            synchronize_device()
                     if report_phase is not None:
                         report_phase(PHASE_COMPILED)
                     if self.input_banks > 1:
@@ -308,9 +440,28 @@ class BenchmarkJob(PhasedJob):
                             # one calls the timer as it always did)
                             **({} if prelude is None else {"prelude": prelude}),
                         )
-                return cast("float", result) / self.input_banks
-            finally:
+                latency = cast("float", result) / self.input_banks
+            except BaseException as error:
+                if phase_key is not None:
+                    _PHASE_COMPILED_FNS.pop(phase_key[1], None)
+                    _PHASE_WARMED_FNS.clear()
+                    if isinstance(
+                        error, (InputBankMemoryError, torch.OutOfMemoryError)
+                    ):
+                        with contextlib.suppress(Exception):
+                            _unload_compiled_fn(fn)
+                        with contextlib.suppress(Exception):
+                            release_phase_benchmark_cache()
+                    else:
+                        _unload_compiled_fn(fn)
+                else:
+                    _unload_compiled_fn(fn)
+                raise
+            if phase_key is None:
                 _unload_compiled_fn(fn)
+            elif loaded_fresh:
+                _PHASE_COMPILED_FNS[phase_key[1]] = fn
+            return latency
 
 
 @dataclasses.dataclass(frozen=True)
@@ -395,6 +546,8 @@ class AccuracyCheckJob:
     def __call__(self) -> AccuracyCheckResult:
         # Keep compile/launch diagnostics out of the autotune progress stream.
         with capture_output():
+            if _PHASE_CACHE_ID is not None:
+                release_phase_benchmark_cache()
             fn = _load_compiled_fn_for_worker(self.fn_spec)
             try:
                 args = load_trusted_kernel_args(self.args_path)

@@ -1,6 +1,7 @@
 """Tests for the subprocess benchmark path used to hang-protect autotune."""
 
 from __future__ import annotations
+import __future__
 
 import asyncio
 import dataclasses
@@ -30,6 +31,7 @@ from typing import cast
 import unittest
 from unittest.mock import Mock
 from unittest.mock import patch
+import uuid
 
 import pytest
 import torch
@@ -80,6 +82,7 @@ from helion.autotuner.logger import match_device_out_of_memory
 from helion.autotuner.logger import match_unrecoverable_runtime_error
 from helion.autotuner.logger import runtime_error_message
 from helion.autotuner.metrics import AutotuneMetrics
+from helion.autotuner.precompile_future import _INLINE_SOURCE_MODULES
 from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _load_compiled_fn
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
@@ -102,6 +105,22 @@ if TYPE_CHECKING:
 
 # Job callables: must be at module level so multiprocessing.spawn can
 # re-import them in the child.
+
+
+class _LoadAndCallInlineJob:
+    """Module-level job for testing spawned BenchmarkWorker loading of
+    inline (linecache-backed) source modules."""
+
+    def __init__(self, fn_spec: SerializedCompiledFunction, x: int) -> None:
+        self.fn_spec = fn_spec
+        self.x = x
+
+    def __call__(self) -> int:
+        fn = _load_compiled_fn(self.fn_spec)
+        try:
+            return int(fn(self.x))
+        finally:
+            _unload_compiled_fn(fn)
 
 
 def _precompile_after_ready(
@@ -1119,6 +1138,508 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                 BenchmarkJob(fn_spec, "unused-args.pt")()
 
         self.assertNotIn(origin_name, sys.modules)
+
+    def test_serialized_compiled_function_positional_compat(self) -> None:
+        """Adding ``inline_source_modules`` at the end preserves 7-arg
+        positional construction."""
+        fn_spec = SerializedCompiledFunction(
+            "call",
+            "def call():\n    return 1\n",
+            None,
+            None,
+            "abc",
+            [],
+            ("_helion_call",),
+        )
+        self.assertEqual(fn_spec.source_hash_globals, ("_helion_call",))
+        self.assertEqual(fn_spec.inline_source_modules, [])
+
+    def test_inline_source_module_serialize_and_load(self) -> None:
+        """Pure ``linecache``-backed synthetic origin modules are shipped in
+        ``inline_source_modules`` and re-registered by ``_load_compiled_fn``,
+        preserving unrelated ``sys.modules`` entries such as ``torch.ops``."""
+        origin_name = f"helion_test_inline_origin_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-inline-{origin_name}>"
+        origin_src = "import math\nSCALE = 7\ndef scale(v):\n    return v * SCALE\n"
+        compiled_name = f"helion_test_compiled_inline_{uuid.uuid4().hex[:10]}"
+        compiled_file = f"<helion-test-compiled-{compiled_name}>"
+        compiled_src = (
+            "import json\n"
+            f"import {origin_name} as _source_module\n"
+            "def call(x):\n"
+            "    return _source_module.scale(x)\n"
+        )
+        linecache.cache[origin_file] = (
+            len(origin_src),
+            None,
+            origin_src.splitlines(True),
+            origin_file,
+        )
+        linecache.cache[compiled_file] = (
+            len(compiled_src),
+            None,
+            compiled_src.splitlines(True),
+            compiled_file,
+        )
+        origin_mod = ModuleType(origin_name)
+        origin_mod.__file__ = origin_file
+        sys.modules[origin_name] = origin_mod
+        compiled_mod = ModuleType(compiled_name)
+        compiled_mod.__file__ = compiled_file
+        sys.modules[compiled_name] = compiled_mod
+        try:
+            exec(
+                compile(origin_src, origin_file, "exec", dont_inherit=True),
+                origin_mod.__dict__,
+            )
+            exec(compile(compiled_src, compiled_file, "exec"), compiled_mod.__dict__)
+            fn_spec = _serialize_compiled_fn(compiled_mod.call)
+            self.assertEqual(fn_spec.source_modules, [])
+            self.assertEqual(
+                fn_spec.inline_source_modules,
+                [(origin_name, origin_file, origin_src, 0)],
+            )
+
+            # Unused import of the same module ships an empty stub (zero re-exec).
+            unused_name = f"helion_test_compiled_unused_{uuid.uuid4().hex[:10]}"
+            unused_file = f"<helion-test-unused-{unused_name}>"
+            unused_src = (
+                f"import {origin_name} as _source_module\ndef call(x):\n    return x\n"
+            )
+            linecache.cache[unused_file] = (
+                len(unused_src),
+                None,
+                unused_src.splitlines(True),
+                unused_file,
+            )
+            unused_mod = ModuleType(unused_name)
+            unused_mod.__file__ = unused_file
+            sys.modules[unused_name] = unused_mod
+            try:
+                exec(compile(unused_src, unused_file, "exec"), unused_mod.__dict__)
+                unused_spec = _serialize_compiled_fn(unused_mod.call)
+                self.assertEqual(
+                    unused_spec.inline_source_modules,
+                    [(origin_name, origin_file, "", 0)],
+                )
+            finally:
+                sys.modules.pop(unused_name, None)
+                linecache.cache.pop(unused_file, None)
+
+            # Verify stub load followed by full load upgrades cleanly in the
+            # same process (long-lived worker reuse).
+            saved_origin = sys.modules.pop(origin_name)
+            saved_lc = linecache.cache.pop(origin_file)
+            try:
+                loaded_stub = _load_compiled_fn(unused_spec)
+                try:
+                    self.assertEqual(loaded_stub(5), 5)
+                finally:
+                    _unload_compiled_fn(loaded_stub)
+                # A later job referencing the module WITHOUT shipping it must
+                # NOT silently bind to the prior job's stub (must raise
+                # ModuleNotFoundError -> CompiledFunctionLoadError).
+                unshipped_spec = SerializedCompiledFunction(
+                    function_name="call",
+                    source_code=compiled_src,
+                    filename=None,
+                    module_name=None,
+                )
+                with self.assertRaisesRegex(
+                    CompiledFunctionLoadError,
+                    f"ModuleNotFoundError.*{origin_name}",
+                ):
+                    BenchmarkJob(unshipped_spec, "unused-args.pt")()
+
+                # Loading a stub then loading a full spec clears the stub first
+                # and leaves PyTorch's dynamic sys.modules entries intact.
+                loaded_stub2 = _load_compiled_fn(unused_spec)
+                try:
+                    self.assertEqual(loaded_stub2(5), 5)
+                finally:
+                    _unload_compiled_fn(loaded_stub2)
+                loaded = _load_compiled_fn(fn_spec)
+                try:
+                    self.assertEqual(loaded(6), 42)
+                    self.assertIn(origin_file, linecache.cache)
+                    self.assertIn("torch.ops", sys.modules)
+                    self.assertIn("torch.classes", sys.modules)
+                finally:
+                    _unload_compiled_fn(loaded)
+                sys.modules.pop(origin_name, None)
+                linecache.cache.pop(origin_file, None)
+            finally:
+                sys.modules[origin_name] = saved_origin
+                linecache.cache[origin_file] = saved_lc
+        finally:
+            sys.modules.pop(compiled_name, None)
+            sys.modules.pop(origin_name, None)
+            linecache.cache.pop(compiled_file, None)
+            linecache.cache.pop(origin_file, None)
+
+    def test_inline_source_module_preserves_inherited_future_annotations_flag(
+        self,
+    ) -> None:
+        """When an inline origin module inherits ``CO_FUTURE_ANNOTATIONS`` from
+        its caller without declaring it in source, the validated compiler flags
+        are shipped so the worker rebuilds functions with identical ``co_flags``."""
+        origin_name = f"helion_test_inh_origin_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-inh-{origin_name}>"
+        origin_src = "def probe():\n    return compile('v: Missing', '<p>', 'exec')\n"
+        compiled_name = f"helion_test_inh_comp_{uuid.uuid4().hex[:10]}"
+        compiled_file = f"<helion-test-inh-comp-{compiled_name}>"
+        compiled_src = (
+            f"import {origin_name} as _source_module\n"
+            "def call():\n"
+            "    return _source_module.probe()\n"
+        )
+        linecache.cache[origin_file] = (
+            len(origin_src),
+            None,
+            origin_src.splitlines(True),
+            origin_file,
+        )
+        linecache.cache[compiled_file] = (
+            len(compiled_src),
+            None,
+            compiled_src.splitlines(True),
+            compiled_file,
+        )
+        origin_mod = ModuleType(origin_name)
+        origin_mod.__file__ = origin_file
+        sys.modules[origin_name] = origin_mod
+        compiled_mod = ModuleType(compiled_name)
+        compiled_mod.__file__ = compiled_file
+        sys.modules[compiled_name] = compiled_mod
+        try:
+            # This test file has `from __future__ import annotations`, so
+            # compile(..., dont_inherit=False) inherits CO_FUTURE_ANNOTATIONS.
+            exec(compile(origin_src, origin_file, "exec"), origin_mod.__dict__)
+            exec(compile(compiled_src, compiled_file, "exec"), compiled_mod.__dict__)
+            parent_flags = origin_mod.probe.__code__.co_flags
+            self.assertTrue(parent_flags & __future__.annotations.compiler_flag)
+            fn_spec = _serialize_compiled_fn(compiled_mod.call)
+            self.assertEqual(
+                fn_spec.inline_source_modules,
+                [
+                    (
+                        origin_name,
+                        origin_file,
+                        origin_src,
+                        __future__.annotations.compiler_flag,
+                    )
+                ],
+            )
+            saved_origin = sys.modules.pop(origin_name)
+            saved_lc = linecache.cache.pop(origin_file)
+            try:
+                loaded = _load_compiled_fn(fn_spec)
+                try:
+                    rebuilt = sys.modules[origin_name]
+                    self.assertEqual(rebuilt.probe.__code__.co_flags, parent_flags)
+                    exec(loaded(), {})
+                finally:
+                    _unload_compiled_fn(loaded)
+                sys.modules.pop(origin_name, None)
+                linecache.cache.pop(origin_file, None)
+            finally:
+                sys.modules[origin_name] = saved_origin
+                linecache.cache[origin_file] = saved_lc
+        finally:
+            sys.modules.pop(compiled_name, None)
+            sys.modules.pop(origin_name, None)
+            linecache.cache.pop(compiled_file, None)
+            linecache.cache.pop(origin_file, None)
+
+    def test_inline_source_module_refuses_mutated_injected_side_effect_and_empty(
+        self,
+    ) -> None:
+        """Modules whose live state diverges from their ``linecache`` source,
+        that have top-level calls/side effects, that have empty ``linecache``
+        entries, or that are freshly importable on disk are NOT shipped as
+        inline source modules, preserving in-process fallback."""
+
+        def _rebind_f_to_g(mod: ModuleType) -> None:
+            mod.f = mod.g  # type: ignore[attr-defined]
+
+        def _mutate_defaults(mod: ModuleType) -> None:
+            mod.f.__defaults__ = (9,)  # type: ignore[attr-defined]
+
+        def _set_fn_attr(mod: ModuleType) -> None:
+            mod.f.extra = 1  # type: ignore[attr-defined]
+
+        def _replace_same_name(mod: ModuleType) -> None:
+            exec(
+                compile("def f(x):\n    return x * 9\n", mod.__file__ or "", "exec"),
+                mod.__dict__,
+            )
+
+        def _replace_different_filename(mod: ModuleType) -> None:
+            exec(
+                compile(
+                    "def f(x):\n    return x * 7\n",
+                    "<other-inline-filename>",
+                    "exec",
+                ),
+                mod.__dict__,
+            )
+
+        def _replace_foreign_globals(mod: ModuleType) -> None:
+            ns: dict[str, object] = {"__name__": mod.__name__}
+            exec(
+                compile("def f(x):\n    return x * 7\n", mod.__file__ or "", "exec"),
+                ns,
+            )
+            mod.__dict__["f"] = ns["f"]
+
+        cases: list[tuple[str, str, object]] = [
+            ("mutated", "SCALE = 7\ndef f(x):\n    return x * SCALE\n", {"SCALE": 9}),
+            ("injected", "SCALE = 7\ndef f(x):\n    return x * SCALE\n", {"EXTRA": 1}),
+            (
+                "injected_dunder",
+                "def f(x):\n    return x * __factor__\n",
+                {"__factor__": 3},
+            ),
+            ("top_call", "VAL = abs(-3)\ndef f(x):\n    return x + VAL\n", {}),
+            (
+                "class_body_exec",
+                "class C:\n    X = abs(-3)\ndef f(x):\n    return x + C.X\n",
+                {},
+            ),
+            (
+                "non_literal_default",
+                "def f(x, d=abs(-1)):\n    return x + d\n",
+                {},
+            ),
+            (
+                "eval_annotation",
+                "def f(x: abs(-1)):\n    return x\n",
+                {},
+            ),
+            (
+                "rebound_fn",
+                "def f(x):\n    return x * 7\ndef g(x):\n    return x * 9\n",
+                _rebind_f_to_g,
+            ),
+            (
+                "mutated_defaults",
+                "def f(x, k=7):\n    return x * k\n",
+                _mutate_defaults,
+            ),
+            (
+                "fn_attr",
+                "def f(x):\n    return x\n",
+                _set_fn_attr,
+            ),
+            (
+                "same_name_replacement",
+                "def f(x):\n    return x * 7\n",
+                _replace_same_name,
+            ),
+            (
+                "different_filename",
+                "def f(x):\n    return x * 7\n",
+                _replace_different_filename,
+            ),
+            (
+                "foreign_globals_fn",
+                "def f(x):\n    return x * 7\n",
+                _replace_foreign_globals,
+            ),
+            ("empty_lc", "SCALE = 7\ndef f(x):\n    return x * SCALE\n", None),
+        ]
+        for tag, origin_src, post_mutate in cases:
+            origin_name = f"helion_test_refuse_{tag}_{uuid.uuid4().hex[:8]}"
+            origin_file = f"<helion-test-refuse-{origin_name}>"
+            compiled_name = f"helion_test_comp_{tag}_{uuid.uuid4().hex[:8]}"
+            compiled_file = f"<helion-test-comp-{compiled_name}>"
+            compiled_src = (
+                f"import {origin_name} as _source_module\n"
+                "def call(x):\n"
+                "    return _source_module.f(x)\n"
+            )
+            if post_mutate is None:
+                # Empty linecache entry must be skipped.
+                linecache.cache[origin_file] = (0, None, [], origin_file)
+            else:
+                linecache.cache[origin_file] = (
+                    len(origin_src),
+                    None,
+                    origin_src.splitlines(True),
+                    origin_file,
+                )
+            linecache.cache[compiled_file] = (
+                len(compiled_src),
+                None,
+                compiled_src.splitlines(True),
+                compiled_file,
+            )
+            origin_mod = ModuleType(origin_name)
+            origin_mod.__file__ = origin_file
+            sys.modules[origin_name] = origin_mod
+            compiled_mod = ModuleType(compiled_name)
+            compiled_mod.__file__ = compiled_file
+            sys.modules[compiled_name] = compiled_mod
+            try:
+                exec(compile(origin_src, origin_file, "exec"), origin_mod.__dict__)
+                if isinstance(post_mutate, dict):
+                    origin_mod.__dict__.update(post_mutate)
+                elif callable(post_mutate):
+                    post_mutate(origin_mod)
+                exec(
+                    compile(compiled_src, compiled_file, "exec"), compiled_mod.__dict__
+                )
+                fn_spec = _serialize_compiled_fn(compiled_mod.call)
+                self.assertEqual(fn_spec.inline_source_modules, [], msg=tag)
+            finally:
+                sys.modules.pop(compiled_name, None)
+                sys.modules.pop(origin_name, None)
+                linecache.cache.pop(compiled_file, None)
+                linecache.cache.pop(origin_file, None)
+
+        # A real importable module (``json``) is never shipped even if present
+        # in the compiled module globals alongside a synthetic linecache entry.
+        comp2 = f"helion_test_comp_imp_{uuid.uuid4().hex[:8]}"
+        comp2_file = f"<helion-test-comp-{comp2}>"
+        comp2_src = "import json\ndef call(x):\n    return json.dumps(x)\n"
+        linecache.cache[comp2_file] = (
+            len(comp2_src),
+            None,
+            comp2_src.splitlines(True),
+            comp2_file,
+        )
+        comp2_mod = ModuleType(comp2)
+        comp2_mod.__file__ = comp2_file
+        sys.modules[comp2] = comp2_mod
+        try:
+            exec(compile(comp2_src, comp2_file, "exec"), comp2_mod.__dict__)
+            fn_spec = _serialize_compiled_fn(comp2_mod.call)
+            self.assertEqual(fn_spec.source_modules, [])
+            self.assertEqual(fn_spec.inline_source_modules, [])
+        finally:
+            sys.modules.pop(comp2, None)
+            linecache.cache.pop(comp2_file, None)
+
+    @pytest.mark.slow
+    def test_inline_source_module_loads_in_spawned_benchmark_worker(self) -> None:
+        """A real spawned ``BenchmarkWorker`` resolves ``import <origin>`` for
+        an in-memory ``linecache``-backed synthetic origin module."""
+        origin_name = f"helion_test_spawn_inline_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-spawn-inline-{origin_name}>"
+        origin_src = "FACTOR = 9\ndef mul(v):\n    return v * FACTOR\n"
+        fn_spec = SerializedCompiledFunction(
+            function_name="call",
+            source_code=(
+                f"import {origin_name} as _source_module\n"
+                "def call(x):\n"
+                "    return _source_module.mul(x)\n"
+            ),
+            filename=None,
+            module_name=None,
+            inline_source_modules=[(origin_name, origin_file, origin_src, 0)],
+        )
+        worker = BenchmarkWorker(device=None)
+        try:
+            result = worker.run(_LoadAndCallInlineJob(fn_spec, 7), timeout=30.0)
+            self.assertEqual(result, 63)
+        finally:
+            worker.shutdown()
+
+    def test_inline_source_module_exec_failure_is_classified_and_cleaned_up(
+        self,
+    ) -> None:
+        origin_name = f"helion_test_failing_inline_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-failing-inline-{origin_name}>"
+        sys.modules.pop(origin_name, None)
+        linecache.cache.pop(origin_file, None)
+        fn_spec = SerializedCompiledFunction(
+            function_name="call",
+            source_code=f"import {origin_name}\ndef call():\n    return None\n",
+            filename=None,
+            module_name=None,
+            inline_source_modules=[
+                (
+                    origin_name,
+                    origin_file,
+                    "PARTIAL = True\nraise RuntimeError('inline origin exec failed')\n",
+                    0,
+                )
+            ],
+        )
+
+        with self.assertRaisesRegex(
+            CompiledFunctionLoadError,
+            "RuntimeError.*inline origin exec failed",
+        ):
+            BenchmarkJob(fn_spec, "unused-args.pt")()
+
+        self.assertNotIn(origin_name, sys.modules)
+        self.assertNotIn(origin_file, linecache.cache)
+
+    def test_inline_source_module_reexecutes_when_source_or_flags_change(self) -> None:
+        origin_name = "_helion_test_inline_reregister_origin"
+        origin_file = f"<helion-test-inline-reregister-{origin_name}>"
+        sys.modules.pop(origin_name, None)
+        linecache.cache.pop(origin_file, None)
+        _INLINE_SOURCE_MODULES.pop(origin_name, None)
+
+        def _spec(scale_val: int | None, flags: int = 0) -> SerializedCompiledFunction:
+            inline = (
+                []
+                if scale_val is None
+                else [
+                    (
+                        origin_name,
+                        origin_file,
+                        f"SCALE = {scale_val}\ndef scale(v):\n    return v * SCALE\n",
+                        flags,
+                    )
+                ]
+            )
+            return SerializedCompiledFunction(
+                function_name="call",
+                source_code=(
+                    f"import {origin_name} as _source_module\n"
+                    "def call(x):\n"
+                    "    return _source_module.scale(x)\n"
+                ),
+                filename=None,
+                module_name=None,
+                inline_source_modules=inline,
+            )
+
+        try:
+            fn1 = _load_compiled_fn(_spec(7))
+            self.assertEqual(fn1(2), 14)
+            mod1 = sys.modules[origin_name]
+            _unload_compiled_fn(fn1)
+
+            fn2 = _load_compiled_fn(_spec(9))
+            self.assertEqual(fn2(2), 18)
+            mod2 = sys.modules[origin_name]
+            self.assertIsNot(mod2, mod1)
+            _unload_compiled_fn(fn2)
+
+            # Re-exec also triggers on changed compile flags (verifying both new
+            # module identity and updated function code flags).
+            ann_flag = __future__.annotations.compiler_flag
+            fn3 = _load_compiled_fn(_spec(9, flags=ann_flag))
+            self.assertEqual(fn3(2), 18)
+            mod3 = sys.modules[origin_name]
+            self.assertIsNot(mod3, mod2)
+            self.assertTrue(mod3.scale.__code__.co_flags & ann_flag)
+            _unload_compiled_fn(fn3)
+
+            # A later spec that stops shipping the inline module must drop the
+            # prior registration and fail to load instead of reusing stale globals.
+            with self.assertRaises(ModuleNotFoundError):
+                _load_compiled_fn(_spec(None))
+            self.assertNotIn(origin_name, sys.modules)
+            self.assertNotIn(origin_name, _INLINE_SOURCE_MODULES)
+        finally:
+            sys.modules.pop(origin_name, None)
+            linecache.cache.pop(origin_file, None)
+            _INLINE_SOURCE_MODULES.pop(origin_name, None)
 
     def test_benchmark_job_does_not_reclassify_post_load_failure(self) -> None:
         fn_spec = SerializedCompiledFunction(
