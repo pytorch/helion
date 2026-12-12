@@ -2997,9 +2997,9 @@ class TestLoopDots(TestCase):
         asynchronously: each score is read (waiting on its MMA's barrier, its
         restaged operands live until then) at its first use; the rescaled
         accumulator is read at the next step's rescale and after the loop, so
-        the P V products' restages wait on their own dot's barrier; and the
-        second P V product accumulates onto the first's tensor memory (no read
-        or put between them)."""
+        the P V products' restages wait on their own dot's barrier; the second
+        P V product accumulates onto the first's tensor memory (no read or put
+        between them); and both score MMAs read one staged Q."""
         args = (
             torch.empty([128, 128], dtype=torch.bfloat16),
             torch.empty([5, 2, 64, 128], dtype=torch.bfloat16),
@@ -3028,6 +3028,7 @@ class TestLoopDots(TestCase):
         self.assertEqual([r[4] for r in reads[2:]], ["", ""])
         self.assertIn(f", {reads[2][2]}, {reads[2][3]}, 1", mmas[3][0])
         self.assertEqual(mmas[3][0].count(f"{reads[2][2]}, {reads[2][3]}, 1"), 3)
+        self.assertEqual(code.count("stage(q_tile"), 1)
         self.assertLess(code.index(mmas[1][0]), code.index("s_a = _helion_gluon"))
         pv = code[code.index(mmas[2][0]) : code.index(mmas[3][0])]
         self.assertNotIn("acc_get(", pv)
