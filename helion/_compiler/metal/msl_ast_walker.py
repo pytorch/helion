@@ -95,6 +95,7 @@ from .operand_elements import SIMDGROUP
 from .operand_elements import split_range
 from .search_surface import STEP_HALF
 from .search_surface import STEP_K
+from .tile_stash import UNROLL
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -322,6 +323,10 @@ class EmitState:
     #: alignment (:func:`_emit_for`): the stepped form's gather and prefetch
     #: then write both versions of their reads (:data:`_PLAIN`).
     versioning: bool = False
+    #: Whether the loop being emitted sits in one the walker unrolls whole
+    #: (``tile_stash.UNROLL``): every lane loop inside it is unrolled whole
+    #: too, so the indices it computes from their targets are constants.
+    unroll_whole: bool = False
     #: The kernel's identifiers, its parameters' and its body's
     #: (:meth:`fresh`).
     taken: frozenset[str] = frozenset()
@@ -3028,6 +3033,15 @@ def _emit_for(
         state.barrier(parts, pad)
     cond = _range_condition(loop_var, end, args[2] if len(args) >= 3 else None)
     header = f"for (int {loop_var} = {start}; {cond}; {loop_var} += {step}) {{"
+    # A loop the tile stash reads its array across (``tile_stash``), and every
+    # lane loop inside one (``range``; a device loop's ``tl.range`` keeps its
+    # trips): unrolled whole, the array's indices are constants and it stays
+    # in registers (a plain ``#pragma unroll`` leaves it in memory).
+    whole = any(k.arg == UNROLL for k in it.keywords) or (
+        state.unroll_whole and isinstance(it.func, ast.Name) and it.func.id == "range"
+    )
+    if whole:
+        header = f"#pragma clang loop unroll(full)\n{pad}{header}"
     # The stepped form's reads whose alignment at the first K tile holds at
     # every one (NibblePipe.aligned) version the loop: one uniform test
     # before it picks a copy whose reads take no per-tile test or fallback,
@@ -3044,10 +3058,12 @@ def _emit_for(
     # The writes of the body's last iteration reach its start.
     state.tg_written = None
     saved_versioning, state.versioning = state.versioning, bool(tests)
+    saved_whole, state.unroll_whole = state.unroll_whole, whole
     with state.block_scope():
         state.declare(loop_var)
         _emit_stmts(stmt.body, lines, indent=indent + 4, state=state, subs=subs)
     state.versioning = saved_versioning
+    state.unroll_whole = saved_whole
     if tests and any(line.strip() == _PLAIN for line in lines):
         parts.append(f"{pad}if ({' && '.join(tests)}) {{")
         for aligned in (True, False):
