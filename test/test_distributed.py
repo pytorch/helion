@@ -338,6 +338,28 @@ def matrix_exchange_kernel(
     return out
 
 
+@helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
+def dot_exchange_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    peers = _remote_views(symm, group_name)
+    out = torch.empty_like(symm)
+    for tile_m, tile_n in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        symm[tile_m, tile_n] = acc.to(symm.dtype)
+    for tile_m, tile_n in hl.tile(symm.size()):
+        total = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for peer in peers:
+            total = total + peer[tile_m, tile_n].to(torch.float32)
+        out[tile_m, tile_n] = total.to(out.dtype)
+    return out
+
+
 @helion.kernel(autotune_effort="none", static_shapes=True)
 def scatter_exchange_kernel(
     symm: torch.Tensor,
@@ -845,6 +867,42 @@ class TestDistributed(TestCase, MultiProcessTestCase):
             world = self.world_size
             expected = world * (lane + 4 * step) + world * (world - 1) // 2
             torch.testing.assert_close(out, expected.to(out.dtype), rtol=0, atol=0)
+        self._cleanup_process()
+
+    @skipIfNotCUDA()
+    @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
+    @skip_if_lt_x_gpu(4)
+    def test_inband_push_from_the_dot_accumulator(self) -> None:
+        """Each rank pushes its dot's accumulator tile, taken from the MMA's
+        layout into one of whole lines: every element lands in its own place,
+        exactly, across skewed launches."""
+        if not supports_gluon():
+            self.skipTest(f"the gluon kernels need {GLUON_REQUIREMENT}")
+        self._init_process()
+        group = dist.group.WORLD
+        m, k, n = 128, 64, 128
+        symm = symm_mem.empty(m, n, device=self.device, dtype=torch.bfloat16)
+        symm_mem.rendezvous(symm, group=group)
+        x = torch.empty(m, k, device=self.device, dtype=torch.bfloat16)
+        w = torch.arange(k * n, device=self.device) % 3 - 1
+        w = w.to(torch.bfloat16).view(k, n)
+        args = (symm, x, w, group.group_name)
+        bound = dot_exchange_kernel.bind(args)
+        config = bound.config_spec.default_config().config
+        bound.set_config(
+            helion.Config(**{**config, "block_sizes": [64, 64, 64, 16, 64]})
+        )
+        self.assertIn("= _helion_gluon.line_operands(", bound.to_triton_code())
+        for step in range(4):
+            torch.cuda._sleep(100_000 * ((self.rank + step) % self.world_size))
+            values = torch.arange(m * k, device=self.device) + 3 * step + 11 * self.rank
+            # Partial sums within +-64 and their totals stay exact in bf16.
+            x.copy_((values % 3 - 1).to(torch.bfloat16).view(m, k))
+            out = bound(*args)
+            gathered = [torch.empty_like(x) for _ in range(self.world_size)]
+            dist.all_gather(gathered, x)
+            expected = sum(local.float() @ w.float() for local in gathered)
+            torch.testing.assert_close(out.float(), expected, rtol=0, atol=0)
         self._cleanup_process()
 
     @skipIfNotCUDA()
