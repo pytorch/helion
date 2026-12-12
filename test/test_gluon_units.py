@@ -73,6 +73,7 @@ from helion._compiler import loop_dependency_checker
 from helion._compiler.cross_loop_codegen import TaggedRefusal
 from helion._compiler.cross_loop_codegen import _allocation
 from helion._compiler.cross_loop_codegen import _argument_allocations
+from helion._compiler.cross_loop_timeline import PART_NAMES
 from helion._compiler.device_function import SyncRole
 from helion._compiler.triton import gluon_layout
 from helion._compiler.triton import gluon_ops
@@ -1921,6 +1922,55 @@ class TestRingTimeline(TestCase):
         lines = [line for line in code.splitlines() if "# src[" not in line]
         (ready,) = [i for i, line in enumerate(lines) if "* 4 + 2)" in line]
         self.assertRegex(lines[ready - 1], r"inband_word\w*, .* = tl\.inline_asm")
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_stamps_are_stores_but_shared_words(self) -> None:
+        """A timeline word one partition stamps is a plain store (an atomic on
+        the task path waits behind the memory operations ahead of it); only the
+        gated group's readiness word, which each of its pollers stamps, keeps
+        a relaxed atomic max."""
+        world, m, k, n = 4, 128, 64, 128
+        bf16 = torch.bfloat16
+        args = (
+            torch.zeros(m, world * k, dtype=bf16),
+            torch.zeros(256),
+            torch.ones(m, k, dtype=bf16),
+            torch.ones(world * k, n, dtype=bf16),
+            torch.zeros(256),
+            dist.group.WORLD.group_name,
+            0,
+        )
+        kernel = helion.kernel(
+            tagged_ring_exchange_kernel.fn,
+            autotune_effort="none",
+            static_shapes=True,
+            backend="gluon",
+            megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+            megakernel_timeline_steps=4,
+        )
+        with gluon_cpu_codegen():
+            bound = kernel.bind(args)
+            config = bound.config_spec.default_config().config
+            config.pop("range_warp_specializes")
+            code = bound.to_triton_code(helion.Config(**{**config, **TAGGED_RING}))
+        name = "_helion_tagged_ring_exchange_kernel"
+        functions = {
+            part.split("(")[0]: part.split("\n@")[0]
+            for part in code.split(f"def {name}_")[1:]
+        }
+        gwait = f"tile_dependency_timeline_task + {PART_NAMES.index('gwait1')})"
+        pollers = [f for f in functions if f.startswith("producer1")]
+        self.assertGreater(len(pollers), 1)
+        for function, text in functions.items():
+            stamps = [
+                line.strip()
+                for line in text.splitlines()
+                if "= tl.atomic_max(tile_dependency_timeline" in line
+            ]
+            with self.subTest(function=function):
+                self.assertTrue(all(gwait in line for line in stamps), stamps)
+                self.assertEqual(bool(stamps), function in pollers)
+        self.assertIn("= tl.store(tile_dependency_timeline_base + (", functions["body"])
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
