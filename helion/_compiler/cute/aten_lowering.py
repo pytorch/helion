@@ -1931,16 +1931,14 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
         terms.append(other_mask)
     mask_expr = " and ".join(f"({term})" for term in terms)
     tensor_name = ctx.cg.device_function.tensor_arg(tensor).name
-    load_expr = f"{tensor_name}[{', '.join(index_exprs)}]"
-    if tensor.dtype is torch.uint64:
-        # The read of an unsigned tensor is a signed value
-        # (``dtypes.cute_unsigned_read``).  A uint64 gather compiled while
-        # the zero of its masked lanes was an ``Int64``; the zero is a
-        # ``Uint64`` now, so the read is cast to go on joining it.  The
-        # subscript is untouched, and so is every other dtype's read: a
-        # masked gather of uint8 or uint32 elements does not compile, as
-        # before.
-        load_expr = cute_unsigned_read(load_expr, tensor.dtype)
+    # The read of an unsigned tensor is a signed value, and of a packed fp4
+    # tensor a signed byte (``dtypes.cute_unsigned_read``): cast back to the
+    # tensor's type, it joins the unsigned zero of its masked lanes (the DSL
+    # refuses a join of a signed and an unsigned value).  Signed, bool and
+    # float reads are returned as they are.
+    load_expr = cute_unsigned_read(
+        f"{tensor_name}[{', '.join(index_exprs)}]", tensor.dtype
+    )
     if tensor.dtype is torch.bool:
         load_expr = f"({load_expr} != cutlass.Uint8(0))"
         if mask_expr is None:

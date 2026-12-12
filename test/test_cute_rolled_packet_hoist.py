@@ -473,13 +473,18 @@ def test_a_pinned_reduction_slot_offers_no_bool_byte_packets() -> None:
     spec = bound.config_spec
     device_ir = bound.host_function.device_ir
     (slot,) = spec.reduction_loops
-    assert bool_reduction_row_blocks(bound.env, device_ir, spec) == {slot.block_id}
+    # The fact is taken inside the compile, with the kernel's environment
+    # and host function current.
+    with bound.env, bound.host_function:
+        offered = bool_reduction_row_blocks(bound.env, device_ir, spec)
+    assert offered == {slot.block_id}
     spec.reduction_loops[0] = ReductionLoopSpec(
         block_id=slot.block_id,
         size_hint=slot.size_hint,
         persistent_reason="rolled by older versions",
     )
-    assert not bool_reduction_row_blocks(bound.env, device_ir, spec)
+    with bound.env, bound.host_function:
+        assert not bool_reduction_row_blocks(bound.env, device_ir, spec)
 
 
 def test_bool_byte_packets_are_covered_on_rolled_seeds() -> None:

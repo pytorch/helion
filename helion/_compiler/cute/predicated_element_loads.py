@@ -101,6 +101,7 @@ from ...language.memory_ops import load
 from ..ast_read_writes import binding_names
 from ..ast_read_writes import binding_targets
 from ..indexing_strategy import subscript_index_chain
+from ..utils import dim_subscripts
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import same_expr
 from ._ast_pass_utils import statement_lists
@@ -160,7 +161,13 @@ def has_masked_gather_sites(env: CompileEnvironment, device_ir: DeviceIR) -> boo
             index = node.args[1]
             if not isinstance(index, (list, tuple)) or not index:
                 continue
-            last = index[-1]
+            # The subscript of the tensor's last dim: a new axis behind it
+            # (``hl.load(x, [tile, col, None], ...)``) indexes none
+            # (``dim_subscripts``).  A stack tensor's load has no traced
+            # tensor to count dims on and is read by its last entry.
+            tensor = node_tensor(node.args[0])
+            indexed = [] if tensor is None else dim_subscripts(tensor.ndim, index)
+            last = indexed[-1][1] if indexed else index[-1]
             if not (
                 isinstance(last, torch.fx.Node)
                 and isinstance(last.meta.get("val"), torch.Tensor)
@@ -171,7 +178,6 @@ def has_masked_gather_sites(env: CompileEnvironment, device_ir: DeviceIR) -> boo
             tile, scale, multiplied = subscript_index_chain(env, last)
             if tile is not None and scale == 1 and not multiplied:
                 continue
-            tensor = node_tensor(node.args[0])
             if (
                 tensor is not None
                 and tensor.dtype in _CUTE_VECTOR_UNROLL_DTYPES

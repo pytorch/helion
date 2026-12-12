@@ -299,6 +299,24 @@ def _shifted_cast_both_ways(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shifted_cast_both_ways_under_a_new_axis(
+    x: torch.Tensor, out_t: torch.Tensor, lane: hl.constexpr
+) -> torch.Tensor:
+    """``_shifted_cast_both_ways`` with a new axis ahead of every load's and
+    store's subscripts."""
+    rows, cols = out_t.shape[1], out_t.shape[0]
+    out = torch.empty([rows, cols], dtype=out_t.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([rows, cols]):
+        if lane:
+            value = x[None, tile_r, tile_c.index + 1]
+        else:
+            value = x[None, tile_r.index + 1, tile_c]
+        out_t[None, tile_c, tile_r] = value.permute(0, 2, 1).to(out_t.dtype)
+        out[None, tile_r, tile_c] = value.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _sum_both_ways(
     x: torch.Tensor, y: torch.Tensor, out_t: torch.Tensor
 ) -> torch.Tensor:
@@ -1777,6 +1795,33 @@ def test_a_mask_built_from_a_tile_scalar_of_another_graph(scalar: int) -> None:
         assert seed["num_threads"] == [2, 32]
         code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
         assert code.count("cute.arch.load(xt.iterator + ") == 1
+
+
+def test_a_new_axis_leaves_a_shifted_subscript_on_its_dim() -> None:
+    """Behind a new axis a subscript is one position past the dim it
+    indexes (``x[None, tile_r, tile_c.index + 1]``), and the access's fact
+    names the dims.  The load's packets are asked of the subscript on its
+    contiguous dim, as without the new axis: a scalar added there gets no
+    load-packet seed, one added to the other tile's index gets the seed and
+    its layout."""
+    out_t = _padded_rows(256, 1001, torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _shifted_cast_both_ways_under_a_new_axis,
+            (torch.empty(1001, 264), out_t, True),
+        )
+        assert _NAME in bound.config_spec.autotuner_heuristics
+        assert _load_packet_seeds(bound) == []
+
+        bound = cpu_bind(
+            _shifted_cast_both_ways_under_a_new_axis,
+            (torch.empty(1002, 256), out_t, False),
+        )
+        (seed,) = _load_packet_seeds(bound)
+        assert seed["cute_vector_widths"] == [1, 8]
+        code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+        assert "block=(2, 32, 1)" in code
+        assert "cute.arch.load(" in code
 
 
 def test_the_load_packet_seed_leaves_the_search_space_as_it_was() -> None:

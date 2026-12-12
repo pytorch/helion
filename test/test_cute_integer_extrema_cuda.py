@@ -64,6 +64,8 @@ from helion._testing.unsigned_value_kernels import converted_column_sums
 from helion._testing.unsigned_value_kernels import converted_rows
 from helion._testing.unsigned_value_kernels import converted_split_halves
 from helion._testing.unsigned_value_kernels import filled_with_an_element
+from helion._testing.unsigned_value_kernels import gathered_after_a_scalar_index
+from helion._testing.unsigned_value_kernels import gathered_rows_as_int64
 from helion._testing.unsigned_value_kernels import largest_pair_sums_into
 from helion._testing.unsigned_value_kernels import masked_adds_into
 from helion._testing.unsigned_value_kernels import packed_zero_bytes
@@ -697,14 +699,15 @@ def test_unsigned_elements_order_divide_shift_and_convert_as_unsigned(
 
 @pytest.mark.parametrize("dtype", _UNSIGNED, ids=str)
 def test_unsigned_rows_reduce_sort_and_gather_as_unsigned(dtype: torch.dtype) -> None:
-    """The extrema of a row and their positions, a sort, a top-k, a gather
-    of uint64 elements, rows through a loaded index, and a running maximum
-    that re-reads its column or exchanges warp totals through shared
-    memory.  The uint64 extrema, sort, top-k and scans ordered the upper
-    half of the range below the lower one; a sort, a top-k and such scans
-    of a uint32 or uint8 tensor did not compile (the DSL refused
-    the join of a signed element read with an unsigned zero).  Their masked
-    gather still does not (``test/test_cute_unsigned_values.py`` says why)."""
+    """The extrema of a row and their positions, a sort, a top-k, a gather,
+    rows through a loaded index, and a running maximum that re-reads its
+    column or exchanges warp totals through shared memory.  The uint64
+    extrema, sort, top-k and scans ordered the upper half of the range below
+    the lower one; a sort, a top-k, a gather and such scans of a uint32 or
+    uint8 tensor did not compile (the DSL refused the join of a signed
+    element read with an unsigned zero).  The gathered elements are stored
+    as they are and converted to int64, which shows a read that is taken as
+    signed (a uint8 of 200 as -56)."""
     rows = unsigned_rows_input(dtype)
     x = torch.from_numpy(rows).to(DEVICE)
     extrema, positions = unsigned_row_extrema(x)
@@ -715,11 +718,23 @@ def test_unsigned_rows_reduce_sort_and_gather_as_unsigned(dtype: torch.dtype) ->
     ascending = np.sort(rows, -1)
     assert np.array_equal(unsigned_row_sort(x).cpu().numpy(), ascending)
     assert np.array_equal(unsigned_row_topk(x).cpu().numpy(), ascending[:, :-4:-1])
-    if dtype is torch.uint64:
-        index = (5 * np.arange(16)[None, :] + np.arange(8)[:, None]) % 16
-        gathered = unsigned_row_gather(x, torch.from_numpy(index).to(DEVICE))
-        taken = np.take_along_axis(rows, index, 1)
-        assert np.array_equal(gathered.cpu().numpy(), taken)
+    index = (5 * np.arange(16)[None, :] + np.arange(8)[:, None]) % 16
+    gathered = unsigned_row_gather(x, torch.from_numpy(index).to(DEVICE))
+    taken = np.take_along_axis(rows, index, 1)
+    assert np.array_equal(gathered.cpu().numpy(), taken)
+    widened = gathered_rows_as_int64(x, torch.from_numpy(index).to(DEVICE))
+    assert np.array_equal(widened.cpu().numpy(), taken.astype(np.int64))
+    # The same after a scalar index: the rows of each of two blocks, gathered
+    # along the block's first dim.
+    blocks = rows.reshape(2, 4, 16)
+    block_index = (np.arange(16)[None, None, :] + np.arange(4)[None, :, None]) % 4
+    block_index = np.broadcast_to(block_index, blocks.shape).copy()
+    gathered = gathered_after_a_scalar_index(
+        torch.from_numpy(blocks.copy()).to(DEVICE),
+        torch.from_numpy(block_index).to(DEVICE),
+    )
+    taken = np.take_along_axis(blocks, block_index, 1)
+    assert np.array_equal(gathered.cpu().numpy(), taken)
     picked = (3 * np.arange(8) + 1) % 8
     looked_up = unsigned_row_lookup(x, torch.from_numpy(picked).to(DEVICE))
     assert np.array_equal(looked_up.cpu().numpy(), rows[picked])
@@ -737,15 +752,20 @@ def test_unsigned_rows_reduce_sort_and_gather_as_unsigned(dtype: torch.dtype) ->
 
 
 def test_the_bytes_of_a_packed_fp4_tensor_are_looked_up_and_copied() -> None:
-    """A ``float4_e2m1fn_x2`` tensor's bytes pack two values each; rows
-    through a loaded index and the elements of a stack tensor move them as
-    they are.  The rows here, 16 bytes wide, are read with the dtype's
-    scalar load, a ``Uint8`` without a cast; the stack tensor's element is
-    read through a pointer and cast to ``Uint8``, without which the DSL
+    """A ``float4_e2m1fn_x2`` tensor's bytes pack two values each; a gather,
+    rows through a loaded index and the elements of a stack tensor move
+    them as they are.  The rows here, 16 bytes wide, are read with the
+    dtype's scalar load, a ``Uint8`` without a cast; the gather's read and
+    the stack tensor's element are cast to ``Uint8``, without which the DSL
     refuses the join of the signed read with the ``Uint8`` zero of the
     masked lanes."""
     rows = unsigned_rows_input(torch.uint8)
     x = torch.from_numpy(rows).to(DEVICE).view(torch.float4_e2m1fn_x2)
+    index = (5 * np.arange(16)[None, :] + np.arange(8)[:, None]) % 16
+    gathered = unsigned_row_gather(x, torch.from_numpy(index).to(DEVICE))
+    assert gathered.dtype is torch.float4_e2m1fn_x2
+    taken = np.take_along_axis(rows, index, 1)
+    assert np.array_equal(gathered.view(torch.uint8).cpu().numpy(), taken)
     picked = (3 * np.arange(8) + 1) % 8
     looked_up = unsigned_row_lookup(x, torch.from_numpy(picked).to(DEVICE))
     assert looked_up.dtype is torch.float4_e2m1fn_x2

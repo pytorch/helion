@@ -90,6 +90,25 @@ def keeps_negative_nan_literal(value: object) -> bool:
     )
 
 
+def in_place_overload(op: torch._ops.OpOverload) -> torch._ops.OpOverload | None:
+    """The in-place overload of the aten overload ``op`` (``aten.abs_`` of
+    ``aten.abs``): the overload of that name whose arguments are ``op``'s,
+    if there is one.  ``aten.pow_.Scalar`` (a tensor to a number) is not that
+    of ``aten.pow.Scalar`` (a number to a tensor), nor ``aten.polygamma_`` that
+    of ``aten.polygamma``, which takes its arguments in the other order."""
+    namespace, _, name = op._schema.name.partition("::")
+    packet = getattr(torch.ops.aten, name + "_", None) if namespace == "aten" else None
+    in_place = getattr(packet, op._overloadname, None)
+    if in_place is None or _arguments(in_place) != _arguments(op):
+        return None
+    return in_place
+
+
+def _arguments(op: torch._ops.OpOverload) -> list[tuple[str, str]]:
+    """The names and types of the overload's arguments, in order."""
+    return [(argument.name, str(argument.type)) for argument in op._schema.arguments]
+
+
 def tensor_to_fp32(tensor: TensorBox, result_dtype: torch.dtype) -> TensorBox:
     """``tensor``, an operand of an operation whose result is the 16-bit
     ``result_dtype``, converted to fp32: through ``result_dtype`` when it has

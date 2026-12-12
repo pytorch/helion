@@ -9777,6 +9777,69 @@ class TestPallas(TestCase):
         ref = _scaled_bmm_ref(a, b, block_k=128)
         torch.testing.assert_close(result, ref, rtol=1e-2, atol=1e-2)
 
+    def test_pre_broadcast_keeps_the_dtype_of_an_in_place_method(self) -> None:
+        """An in-place method keeps the tensor's dtype where pre-broadcast
+        prepares a node's lowering a second time.  ``m_i.ge_(0)`` is the
+        compare and a ``copy_`` of its bool into the float32 ``m_i``, and the
+        first preparation takes the destination out of the ``copy_`` node;
+        ``m_i.logical_not_()`` is lowered as ``torch.logical_not`` with its
+        result converted, and its target is the functional one by then.  A
+        bool in ``m_i`` would make ``m_i + m_i`` a logical or."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def counted(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            batch, m, k = a.size()
+            _, _, n = b.size()
+            head_dim = hl.specialize(n)
+            out = torch.empty([batch, m, head_dim], device=a.device, dtype=a.dtype)
+            for tile_b, tile_m in hl.tile([batch, m]):
+                m_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+                acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    chunk = a[tile_b, tile_m, tile_k]
+                    row_sum = torch.sum(chunk, -1)
+                    m_i = m_i + row_sum
+                    m_i.ge_(0)
+                    m_i = m_i + m_i
+                    acc = acc + m_i[:, :, None]
+                out[tile_b, tile_m, :] = acc.to(out.dtype)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def negated(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            batch, m, k = a.size()
+            _, _, n = b.size()
+            head_dim = hl.specialize(n)
+            out = torch.empty([batch, m, head_dim], device=a.device, dtype=a.dtype)
+            for tile_b, tile_m in hl.tile([batch, m]):
+                m_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+                acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    chunk = a[tile_b, tile_m, tile_k]
+                    row_sum = torch.sum(chunk, -1)
+                    m_i = m_i + row_sum
+                    m_i = m_i - m_i
+                    m_i.logical_not_()
+                    m_i = m_i + m_i
+                    acc = acc + m_i[:, :, None]
+                out[tile_b, tile_m, :] = acc.to(out.dtype)
+            return out
+
+        a = torch.ones(2, 128, 256, device=DEVICE, dtype=torch.float32)
+        b = torch.ones(2, 256, 128, device=DEVICE, dtype=torch.float32)
+        # Two tiles of k: each adds the comparison's 1.0, or the negation of
+        # a zero, twice.
+        for method, kernel in (("ge_", counted), ("logical_not_", negated)):
+            with self.subTest(method=method):
+                _, result = code_and_output(
+                    kernel,
+                    (a, b),
+                    block_sizes=[2, 128, 128],
+                    pallas_loop_type="fori_loop",
+                    pallas_pre_broadcast=True,
+                )
+                torch.testing.assert_close(result, torch.full_like(result, 4.0))
+
     def test_pre_broadcast_reduction_unsqueeze(self) -> None:
         """Pre-broadcast inserts unsqueeze for reduction results feeding pre-broadcast ops.
 

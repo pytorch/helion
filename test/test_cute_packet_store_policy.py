@@ -197,6 +197,13 @@ def _scale_rows(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _scale_rows_under_a_new_axis(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        out[None, tile_m, :] = x[None, tile_m, :] * 2
+    return out
+
+
 def _row_softmax(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile_m in hl.tile(x.size(0)):
@@ -222,10 +229,11 @@ def _row_layout(bound: BoundKernel) -> dict[str, object]:
 
 # One kernel per way a store gets its lanes: the tiles of a grid, in tensor
 # order and transposed, the flattened tiles of a grid, and the full slice of
-# a row with and without a reduction over it.  Each with its operands, its
-# layout and the vector-width slot of the block on the stored tensor's
-# contiguous dim: the tile there, or the full slice's own block (the first
-# slot).
+# a row with and without a reduction over it, and behind a new axis of the
+# subscript (the slice is then the fact's second subscript and the index's
+# third).  Each with its operands, its layout and the vector-width slot of
+# the block on the stored tensor's contiguous dim: the tile there, or the
+# full slice's own block (the first slot).
 _LANE_KERNELS = {
     "tiles": (_add, 2, {"block_sizes": [1, 64], "num_threads": [0, 4]}, 1),
     "transposed": (
@@ -241,6 +249,7 @@ _LANE_KERNELS = {
         1,
     ),
     "row": (_scale_rows, 1, _row_layout, 0),
+    "row under a new axis": (_scale_rows_under_a_new_axis, 1, _row_layout, 0),
     "reduced row": (_row_softmax, 1, _row_layout, 0),
 }
 
@@ -573,14 +582,13 @@ def _doubled_under_a_new_axis(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def test_a_store_under_a_new_axis_keeps_the_policy() -> None:
+def test_a_store_under_a_new_axis_takes_the_lanes_of_its_column_tile() -> None:
     """``out[None, tile_m, tile_n]``: the ``None`` takes a position of the
-    index and no dim of ``out``, and the store's fact counts its subscripts
-    along the index, so it reads the row tile on the stride-1 dim.  Four
-    fp32 lanes of the column tile are a 16-byte packet all the same: the
-    store facts of such a kernel are not read, and the policy stays with
-    its flush.  (Without a ``None``, an integer among the subscripts or
-    not, the facts stay in use.)"""
+    index and no dim of ``out``, so the store's fact has the row tile on
+    dim 0 and the column tile on the stride-1 dim.  Four fp32 lanes of the
+    column tile are a 16-byte packet, and the policy stays with its flush;
+    two lanes there, and lanes of any width on the row tile, store no
+    packet and read the policy as the default, with the same code."""
     kernel = helion.kernel(
         _doubled_under_a_new_axis, backend="cute", static_shapes=True
     )
@@ -588,22 +596,25 @@ def test_a_store_under_a_new_axis_keeps_the_policy() -> None:
     spec = bound.config_spec
     row, column = spec.block_sizes.valid_block_ids()
     (store,) = [fact for fact in spec.memory_op_facts if fact.kind == "store"]
-    assert store.subscript_block_ids == (None, row)
+    assert store.subscript_block_ids == (row, column)
     assert store.subscript_strides == (64, 1)
-    assert spec.cute_new_axis_stores
-    requested = helion.Config(
-        block_sizes=[1, 64],
-        num_threads=[1, 8],
-        cute_vector_widths=[1, 4],
-        cute_store_policy="streaming",
-    )
-    assert _reset_keeps_the_code(bound, requested) == "streaming"
-    assert "_streaming(" in bound.to_code(spec.normalized_config(requested))
-    for name in ("tiles", "row"):
-        assert not _lane_bound(name).config_spec.cute_new_axis_stores
-    pairs = helion.kernel(_pairs, backend="cute", static_shapes=True)
-    spec = cpu_bind(pairs, (torch.empty(4096),)).config_spec
-    assert not spec.cute_new_axis_stores
+    assert spec.cute_sliced_store_dims == frozenset()
+
+    def policy_and_code(rows: int, columns: int) -> tuple[str, str]:
+        requested = helion.Config(
+            block_sizes=[8, 64],
+            num_threads=[2, 8],
+            cute_vector_widths=[rows, columns],
+            cute_store_policy="streaming",
+        )
+        policy = _reset_keeps_the_code(bound, requested)
+        return policy, bound.to_code(spec.normalized_config(requested))
+
+    policy, code = policy_and_code(1, 4)
+    assert policy == "streaming"
+    assert "_streaming(" in code
+    for rows, columns in ((1, 2), (2, 1), (4, 1)):
+        assert policy_and_code(rows, columns)[0] == "default", (rows, columns)
 
 
 def _doubled_into_a_view(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:

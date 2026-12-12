@@ -18,6 +18,7 @@ from ..compile_environment import _symint_sympy_expr
 from ..device_function import DeviceFunction
 from ..device_function import find_block_size_symbols
 from ..host_function import HostFunction
+from ..inductor_lowering_extra import in_place_overload
 from ..inductor_lowering_extra import keeps_negative_nan_literal
 from .backend import _FP8
 
@@ -195,18 +196,26 @@ def compared_fp8_number(value: bool | float, dtype: torch.dtype) -> float | None
     Triton compiles a constant of an fp8 dtype only for a value that the
     dtype holds, so the number itself could not be written.
 
-    Only for a compare that the kernel's author wrote.  A compare that a
-    decomposition wrote for another operation means the number as it is
+    Only for a compare that the kernel's author wrote, as the operation or
+    as its in-place method (``v.eq_(0.3)``, which the trace decomposes into
+    the compare: the node's ``original_aten`` is the method).  A compare that
+    a decomposition wrote for another operation means the number as it is
     (``torch.isposinf`` is ``x == inf``, and no ``float8_e4m3fn`` value is
     an infinity): its node's ``original_aten`` is that operation, and it
     keeps Inductor's constant.
     """
     node = V.current_node
+    if dtype not in _FP8 or not isinstance(node, torch.fx.Node):
+        return None
+    compare = node.target
     if (
-        dtype not in _FP8
-        or not isinstance(node, torch.fx.Node)
-        or node.target not in _COMPARES_WITH_A_NUMBER
-        or not _is_the_operation(node.meta.get("original_aten"), node.target)
+        not isinstance(compare, torch._ops.OpOverload)
+        or compare not in _COMPARES_WITH_A_NUMBER
+    ):
+        return None
+    written = node.meta.get("original_aten")
+    if not _is_the_operation(written, compare) and not _is_the_operation(
+        written, in_place_overload(compare)
     ):
         return None
     tensor = node.args[0]

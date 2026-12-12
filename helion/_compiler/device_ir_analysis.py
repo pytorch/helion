@@ -43,11 +43,15 @@ from .fx_side_effects import is_effectful_void_op
 from .fx_side_effects import is_impure_node
 from .indexing_strategy import _contiguous_integer_tensor_index
 from .indexing_strategy import is_block_size_index
+from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_index_scale
 from .indexing_strategy import subscript_tile_info
 from .tile_dependency import TILE_ACCESS_META
 from .tile_dependency import _relation_product_is_within_budget
 from .utils import compute_slice_size
+from .utils import dim_subscripts
+from .utils import fact_subscripts
+from .utils import indexed_dims
 from .utils import is_full_slice
 from .variable_origin import GridOrigin
 from .variable_origin import TileBeginOrigin
@@ -531,6 +535,75 @@ def _reads_memory(
     return False
 
 
+def _loop_rebinds(graph_info: GraphInfo, outer: torch.fx.Node) -> bool:
+    """Whether the loop of ``graph_info`` binds again the variable it is
+    passed ``outer`` for: it returns a value for it, which a ``_phi`` behind
+    the loop merges with ``outer``."""
+    for phi in outer.users:
+        if phi.target is not _tracing_ops._phi or phi.args[0] is not outer:
+            continue
+        returned = phi.args[1]
+        if not isinstance(returned, torch.fx.Node):
+            continue
+        if returned.target is not operator.getitem:
+            continue
+        call = returned.args[0]
+        if not isinstance(call, torch.fx.Node):
+            continue
+        if _tracing_ops.is_for_loop_target(call.target):
+            graph_ids = call.args[:1]
+        elif call.target is _tracing_ops._while_loop:
+            graph_ids = (*call.args[:2], *call.args[3:4])
+        else:
+            continue
+        if graph_info.graph_id in graph_ids:
+            return True
+    return False
+
+
+def enclosing_graph_fixed_value(
+    graphs: Sequence[GraphInfo], node: torch.fx.Node
+) -> torch.fx.Node:
+    """``node``, or the node whose value it carries: what a ``_new_var``
+    copies, and for a placeholder of a rolled or nested graph what the
+    enclosing graph passes in.  ``graphs`` are the graphs a lowering reads
+    (``DeviceFunction.graph_infos``: codegen works on copies).
+
+    For a fact about the value itself: the walk stops at a placeholder of a
+    loop that binds the variable again.  Such a placeholder holds what the
+    enclosing graph passes in only in the loop's first iteration
+    (``index = tile.index * 1`` ahead of a loop whose body ends in
+    ``index = index + 1``), so what is true of the value passed in is not
+    true of the placeholder."""
+    from .device_ir import HelperFunctionGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
+    graph_info_by_graph = {graph_info.graph: graph_info for graph_info in graphs}
+    seen: set[torch.fx.Node] = set()
+    while node not in seen:
+        seen.add(node)
+        value = node
+        if node.op == "placeholder":
+            graph_info = graph_info_by_graph.get(node.graph)
+            if isinstance(graph_info, NodeArgsGraphInfo) and not isinstance(
+                graph_info, HelperFunctionGraphInfo
+            ):
+                try:
+                    outer = graph_info.placeholder_to_outer_arg(node)
+                except KeyError:
+                    outer = node
+                if not _loop_rebinds(graph_info, outer):
+                    value = outer
+        elif node.target is _tracing_ops._new_var and isinstance(
+            node.args[0], torch.fx.Node
+        ):
+            value = node.args[0]
+        if value is node:
+            return node
+        node = value
+    return node
+
+
 def _index_dims(subscript: object) -> tuple[int | torch.SymInt, ...]:
     """The dims of an index tensor subscript that are not of size one (none for
     a scalar index)."""
@@ -556,11 +629,14 @@ def _indexed_region_sizes(
     )
     group = env.tensor_indexer_broadcast_group(index)
     sizes: list[int | torch.SymInt] = []
-    dims = iter(tensor.shape)
-    for position, k in enumerate(index):
-        if k is None:
-            continue  # A new axis of size one: it addresses no dim of the tensor.
-        size = next(dims)
+    # A new axis of size one addresses no dim of the tensor (``indexed_dims``);
+    # the broadcast group names an index tensor by its position.
+    for position, (dim, k) in enumerate(
+        zip(indexed_dims(tensor.ndim, index), index, strict=True)
+    ):
+        if dim is None:
+            continue
+        size = tensor.shape[dim]
         if isinstance(k, slice):
             sizes.append(compute_slice_size(k, size))
         elif isinstance(k, torch.Tensor):
@@ -1313,12 +1389,10 @@ def _store_axis_key(
     if fake is None or not isinstance(index_list, (list, tuple)):
         return ()
     key: list[int | None] = []
-    for position, subscript in enumerate(index_list):
-        if isinstance(subscript, int) or position >= fake.ndim:
-            continue
+    for dim, subscript in fact_subscripts(fake.ndim, index_list):
         block_id = _subscript_block_id(env, subscript)
         if block_id is None:
-            block_id = env.resolve_block_id(fake.shape[position])
+            block_id = env.resolve_block_id(fake.shape[dim])
         key.append(block_id)
     return tuple(key)
 
@@ -2372,8 +2446,10 @@ class DeviceIRAnalysis:
             gather_numel: int | None = None
             row_gather: bool | None = None
             loaded_index_block_ids: tuple[int | None, ...] = ()
+            subscript_is_scalar: tuple[bool, ...] = ()
             inner_extent: int | None = None
             accessed_numel = 0
+            new_axes = 0
             if fake is not None:
                 accessed_numel = 1
                 fake_strides = fake.stride()
@@ -2382,43 +2458,46 @@ class DeviceIRAnalysis:
                         accessed_numel *= env.size_hint(dim_size)
                 index_list = node.args[1] if len(node.args) >= 2 else None
                 if isinstance(index_list, (list, tuple)):
-                    indexed_positions = [
-                        position
-                        for position, subscript in enumerate(index_list)
-                        if not isinstance(subscript, int) and position < fake.ndim
-                    ]
+                    indexed = fact_subscripts(fake.ndim, index_list)
+                    new_axes = sum(subscript is None for subscript in index_list)
                     indexed_block_ids = tuple(
-                        env.resolve_block_id(fake.shape[position])
-                        for position in indexed_positions
+                        env.resolve_block_id(fake.shape[dim]) for dim, _ in indexed
                     )
                     subscript_block_ids = tuple(
-                        _subscript_block_id(env, index_list[position])
-                        for position in indexed_positions
+                        _subscript_block_id(env, subscript) for _, subscript in indexed
                     )
                     subscript_strides = tuple(
-                        env.size_hint(fake_strides[position])
-                        for position in indexed_positions
+                        env.size_hint(fake_strides[dim]) for dim, _ in indexed
                     )
                     affine = [
-                        subscript_index_scale(env, index_list[position])
-                        for position in indexed_positions
+                        subscript_index_scale(env, subscript)
+                        for _, subscript in indexed
                     ]
                     subscript_affine_block_ids = tuple(
                         block_id for block_id, _scale in affine
                     )
                     subscript_index_scales = tuple(scale for _block_id, scale in affine)
                     subscript_extents = tuple(
-                        env.size_hint(fake.shape[position])
-                        for position in indexed_positions
+                        env.size_hint(fake.shape[dim]) for dim, _ in indexed
                     )
-                    # ``None`` adds an axis and addresses no dim of the tensor.
-                    # In a rolled or nested graph a subscript computed outside
-                    # it is a placeholder: read what it stands for.
-                    subscripts = [
-                        resolve(k) if isinstance(k, torch.fx.Node) else k
-                        for k in index_list
-                        if k is not None
+                    subscript_is_scalar = tuple(
+                        is_scalar_subscript(subscript) for _, subscript in indexed
+                    )
+                    # Every subscript with the dim it addresses: ``None`` adds
+                    # an axis and addresses no dim of the tensor
+                    # (``dim_subscripts``).  In a rolled or nested graph a
+                    # subscript computed outside it is a placeholder: read
+                    # what it stands for.
+                    addressed = [
+                        (
+                            dim,
+                            resolve(k)
+                            if isinstance(k, torch.fx.Node)
+                            else cast("torch.fx.node.Argument", k),
+                        )
+                        for dim, k in dim_subscripts(fake.ndim, index_list)
                     ]
+                    subscripts = [k for _, k in addressed]
                     if any(_is_gather_subscript(env, k) for k in subscripts):
                         gather_numel = _numel_at_unit_tiles(
                             env, _indexed_region_sizes(env, fake, index_list)
@@ -2433,7 +2512,9 @@ class DeviceIRAnalysis:
                     if any(loaded):
                         row_gather = not any(
                             is_loaded and env.size_hint(fake_strides[dim]) == 1
-                            for dim, is_loaded in enumerate(loaded)
+                            for (dim, _), is_loaded in zip(
+                                addressed, loaded, strict=True
+                            )
                         ) and _spans_several(
                             env,
                             _indexed_region_sizes(
@@ -2449,8 +2530,8 @@ class DeviceIRAnalysis:
                         )
                         loaded_index_block_ids = tuple(
                             env.resolve_block_id(size)
-                            for dim, k in enumerate(subscripts)
-                            if loaded[dim]
+                            for k, is_loaded in zip(subscripts, loaded, strict=True)
+                            if is_loaded
                             for size in _index_dims(k)
                         )
                 if fake.ndim >= 2:
@@ -2482,6 +2563,8 @@ class DeviceIRAnalysis:
                         gather_numel=gather_numel,
                         row_gather=row_gather,
                         loaded_index_block_ids=loaded_index_block_ids,
+                        new_axes=new_axes,
+                        subscript_is_scalar=subscript_is_scalar,
                     ),
                 )
             )
@@ -2695,6 +2778,7 @@ class DeviceIRAnalysis:
                 subscript_dense_spans: tuple[tuple[int, int, int] | None, ...] = ()
                 affine_subscript_ranges = None
                 layout_is_symbolically_exact = False
+                new_axes = 0
 
                 if fake is not None:
                     # A peer view stands for the local allocation on its owner
@@ -2749,31 +2833,32 @@ class DeviceIRAnalysis:
                         )
                     index_list = node.args[1] if len(node.args) >= 2 else None
                     if isinstance(index_list, (list, tuple)):
-                        subscript_dims = tuple(range(min(len(index_list), fake.ndim)))
+                        # Each subscript with the dim it indexes: a ``None``
+                        # takes a position of the index and no dim.
+                        indexed = dim_subscripts(fake.ndim, index_list)
+                        new_axes = sum(subscript is None for subscript in index_list)
+                        subscript_dims = tuple(dim for dim, _ in indexed)
+                        subscripts = [subscript for _, subscript in indexed]
                         affine = tuple(
-                            _subscript_affine(env, host, index_list[position])
-                            for position in subscript_dims
+                            _subscript_affine(env, host, subscript)
+                            for subscript in subscripts
                         )
                         subscript_affine_block_ids = tuple(item[0] for item in affine)
                         subscript_index_scales = tuple(item[1] for item in affine)
                         subscript_offsets = tuple(item[2] for item in affine)
                         subscript_is_scalar = tuple(item[3] for item in affine)
-                        subscript_is_full_slice = tuple(
-                            is_full_slice(index_list[position])
-                            for position in subscript_dims
-                        )
+                        subscript_is_full_slice = tuple(map(is_full_slice, subscripts))
                         subscript_static_extents = tuple(
-                            _subscript_static_extent(index_list[position])
-                            for position in subscript_dims
+                            map(_subscript_static_extent, subscripts)
                         )
                         subscript_dense_spans = tuple(
-                            _subscript_dense_span(env, host, index_list[position])
-                            for position in subscript_dims
+                            _subscript_dense_span(env, host, subscript)
+                            for subscript in subscripts
                         )
                         if fake.ndim == 1 and subscript_dims == (0,):
                             affine_subscript_ranges = _affine_subscript_ranges(
                                 env,
-                                index_list[0],
+                                subscripts[0],
                             )
 
                 if allocation_id < 0 and env.process_group_name is not None:
@@ -2831,6 +2916,7 @@ class DeviceIRAnalysis:
                             graph_node_index=graph_node_index,
                             affine_subscript_ranges=affine_subscript_ranges,
                             hint=is_load and owner_root in hint_roots,
+                            new_axes=new_axes,
                         )
                     )
 

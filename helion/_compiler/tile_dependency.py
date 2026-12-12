@@ -4685,6 +4685,9 @@ class TileAccess:
     # conjunct does: such a mask gates the access as a whole.
     mask_uniform_terms: frozenset[object] = frozenset()
     mask_is_uniform: bool = False
+    # The new axes (``None``) of the subscript: axes of the access's value
+    # that are no dim of the tensor.
+    new_axes: int = 0
 
     def __post_init__(self) -> None:
         """Canonicalize layout values once at the dependency-analysis boundary."""
@@ -4812,7 +4815,8 @@ class TileDependencyGraph:
     # codegen sends the ones config cross_loop_inband_protocol enables so.
     lamport_candidate_ids: frozenset[int] = frozenset()
     # Symmetric allocations whose pushes may travel as tagged words (rules T1-T3,
-    # T5 of _tagged_failure); codegen picks the ones it enables for a config.
+    # T5 and T8 of _tagged_failure); codegen picks the ones it enables for a
+    # config.
     tagged_candidate_ids: frozenset[int] = frozenset()
     # The candidates this config enables: their dependency is "tagged".
     tagged_allocation_ids: frozenset[int] = frozenset()
@@ -6832,6 +6836,13 @@ def _inband_failure(
     world_size: int,
 ) -> str | None:
     """The first rule a symmetric allocation breaks for inband transport."""
+    # The push and the poll take the axes of an access's value for the
+    # tensor's dims: they pack lanes along the last one, which behind a
+    # trailing new axis (``symm[row, cols, None]``) is the unit axis.  The
+    # rule stands ahead of every other, so no form of the push (a gated
+    # store, Lamport words) takes such an access.
+    if any(access.new_axes for access in accesses):
+        return "R12: no access with a new axis in its subscript"
     stores = [access for access in accesses if access.kind == "store"]
     store = stores[0]
     # A store gated by a launch-uniform mask writes its whole tile or nothing
@@ -7698,6 +7709,12 @@ def _tagged_failure(
     loads = [access for access in accesses if access.kind == "load"]
     if not stores or not loads:
         return "T1: a pushed allocation with consumer loads"
+    # The push takes the axes of the value and of its mask for the tensor's
+    # dims, as the inband one does (R12): the rows of a masked push are the
+    # mask's dim before the last (``_push_presence``), which a new axis
+    # between the rows and the columns makes the unit axis.
+    if any(access.new_axes for access in accesses):
+        return "T8: no access with a new axis in its subscript"
     first = stores[0]
 
     def subscript(access: TileAccess) -> tuple[object, ...]:

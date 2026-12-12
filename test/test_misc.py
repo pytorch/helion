@@ -481,6 +481,205 @@ class TestMisc(RefEagerTestBase, TestCase):
             ],
         )
 
+    def _assert_eagers_bits(self, result: torch.Tensor, expected: torch.Tensor) -> None:
+        """``result`` has the bits of ``expected``, NaN payloads aside: the
+        same values, a NaN where ``expected`` has one, and zeros of the same
+        sign.  Through the checks that reference mode counts too."""
+        torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
+        numbers = ~torch.isnan(expected)
+        self.assertTrue(
+            torch.equal(
+                torch.signbit(result)[numbers], torch.signbit(expected)[numbers]
+            )
+        )
+
+    @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
+    def test_unary_in_place_methods_match_eager(self):
+        # ``x.floor_()`` and the other unary methods are their functional
+        # forms, kept in the tensor (``device_ir._kept_in_the_tensor``); they
+        # had no lowering.
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def in_place(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile] + 0
+                a.abs_()
+                out[0, tile] = a
+                b = x[tile] + 0
+                b.neg_()
+                out[1, tile] = b
+                c = x[tile] + 0
+                c.floor_()
+                out[2, tile] = c
+                d = x[tile] + 0
+                d.trunc_()
+                out[3, tile] = d
+                e = x[tile] + 0
+                e.ceil_()
+                out[4, tile] = e
+                f = x[tile] + 0
+                f.round_()
+                out[5, tile] = f
+                g = x[tile] + 0
+                g.sign_()
+                out[6, tile] = g
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def negated(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.neg(x[tile] + 0)
+            return out
+
+        special = [0.5, 1.5, 2.5, -0.5, -2.5, -0.0, float("nan"), float("inf")]
+        for dtype in (torch.float32, torch.float16):
+            with self.subTest(dtype=str(dtype)):
+                x = torch.randn(1000, device=DEVICE) * 8
+                x[: len(special)] = torch.tensor(special)
+                x = x.to(dtype)
+                _, result = code_and_output(in_place, (x,))
+                # The kernel's value is ``x + 0``: a -0.0 of ``x`` is +0.0 in it.
+                expected = torch.stack(
+                    [
+                        getattr(x + 0, method)()
+                        for method in (
+                            "abs_",
+                            "neg_",
+                            "floor_",
+                            "trunc_",
+                            "ceil_",
+                            "round_",
+                            "sign_",
+                        )
+                    ]
+                )
+                # Eager negates +0.0 to -0.0.  Triton 3.7 writes a float's
+                # unary minus as ``0 - x``, which is +0.0, in ``torch.neg``
+                # as in the method (KNOWN_GAPS.md,
+                # ``negation-of-positive-zero-is-positive-zero-under-triton-3-7``;
+                # the fix of that gap ends this control).  The control is the
+                # functional form's kernel under the installed Triton: a zero
+                # of the ``neg_`` row takes its sign from it, so the method is
+                # held to its functional form on every build, and to eager
+                # wherever that Triton negates as eager does.
+                zeros = expected[1] == 0
+                self.assertTrue(bool(zeros.any()))
+                _, control = code_and_output(negated, (x,))
+                expected[1] = torch.where(zeros, control, expected[1])
+                self._assert_eagers_bits(result, expected)
+
+    @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
+    @skipIfXPU("XPU 16-bit remainder results differ from XPU eager")
+    def test_pointwise_in_place_methods_match_eager(self):
+        # ``x.fmod_(y)``, ``x.eq_(y)``, the clamps, the square, the conjugate
+        # and the other pointwise methods are their functional forms too; a
+        # comparison's bool is stored in the tensor's dtype.
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def in_place(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([10, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile] + 0
+                a.fmod_(y[tile])
+                out[0, tile] = a
+                b = x[tile] + 0
+                b.remainder_(y[tile])
+                out[1, tile] = b
+                c = x[tile] + 0
+                c.copysign_(y[tile])
+                out[2, tile] = c
+                d = x[tile] + 0
+                d.conj_physical_()
+                out[3, tile] = d
+                e = x[tile] + 0
+                e.eq_(y[tile])
+                out[4, tile] = e
+                f = x[tile] + 0
+                f.lt_(0.5)
+                out[5, tile] = f
+                g = x[tile] + 0
+                g.ge_(y[tile])
+                out[6, tile] = g
+                h = x[tile] + 0
+                h.clamp_max_(0.5)
+                out[7, tile] = h
+                i = x[tile] + 0
+                i.clamp_(-0.5, 0.75)
+                out[8, tile] = i
+                j = x[tile] + 0
+                j.square_()
+                out[9, tile] = j
+            return out
+
+        special = [0.5, 1.5, 2.5, -0.5, -2.5, -0.0, float("nan"), float("inf")]
+        for dtype in (torch.float32, torch.float16):
+            with self.subTest(dtype=str(dtype)):
+                x = torch.randn(1000, device=DEVICE) * 8
+                x[: len(special)] = torch.tensor(special)
+                x = x.to(dtype)
+                y = (torch.randn(1000, device=DEVICE) * 3).to(dtype)
+                y[16:32] = x[16:32]
+                _, result = code_and_output(in_place, (x, y))
+                expected = [
+                    (x + 0).fmod_(y),
+                    (x + 0).remainder_(y),
+                    (x + 0).copysign_(y),
+                    (x + 0).conj_physical_(),
+                    (x + 0).eq_(y),
+                    (x + 0).lt_(0.5),
+                    (x + 0).ge_(y),
+                    (x + 0).clamp_max_(0.5),
+                    (x + 0).clamp_(-0.5, 0.75),
+                    (x + 0).square_(),
+                ]
+                self._assert_eagers_bits(result, torch.stack(expected))
+
+    def test_an_in_place_method_computes_in_a_wider_operands_dtype(self):
+        # ``x.remainder_(y)`` with an int8 ``x`` and an int64 ``y`` is the
+        # int64 remainder converted to int8, as ``torch.remainder(x, y)`` is:
+        # an operand narrowed to the tensor's dtype first gives another
+        # remainder for every ``y`` past the dtype.
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def in_place(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile] + 0
+                a.remainder_(y[tile])
+                out[0, tile] = a
+                b = x[tile] + 0
+                b.fmod_(y[tile])
+                out[1, tile] = b
+                c = x[tile] + 0
+                c.eq_(y[tile])
+                out[2, tile] = c
+                d = x[tile] + 0
+                d.lt_(y[tile])
+                out[3, tile] = d
+            return out
+
+        generator = torch.Generator().manual_seed(0)
+        for dtype in (torch.int8, torch.uint8, torch.int32):
+            with self.subTest(dtype=str(dtype)):
+                info = torch.iinfo(dtype)
+                x = torch.randint(
+                    info.min, info.max + 1, (1000,), generator=generator
+                ).to(dtype)
+                # Past the dtype's values; every fourth is the tile's own.
+                y = torch.randint(
+                    info.max + 2, info.max * 4 + 8, (1000,), generator=generator
+                )
+                y[::4] = x[::4]
+                y[y == 0] = 3
+                x, y = x.to(DEVICE), y.to(DEVICE)
+                _, result = code_and_output(in_place, (x, y))
+                expected = [
+                    (x + 0).remainder_(y),
+                    (x + 0).fmod_(y),
+                    (x + 0).eq_(y),
+                    (x + 0).lt_(y),
+                ]
+                self.assertTrue(torch.equal(result, torch.stack(expected)))
+
     @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
     def test_half_precision_libdevice_math_computes_in_fp32(self):
         # Triton's libdevice functions only take fp32/fp64 operands, so a 16-bit

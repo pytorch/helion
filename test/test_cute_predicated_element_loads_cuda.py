@@ -21,6 +21,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import pairwise
 from helion._testing.predicated_load_kernels import gathered_or_fill
+from helion._testing.predicated_load_kernels import gathered_or_fill_ahead_of_a_new_axis
 from helion._testing.predicated_load_kernels import gathered_or_fill_reference
 from helion._testing.predicated_load_kernels import gathered_under_row_mask
 from helion._testing.predicated_load_kernels import gathered_under_row_mask_reference
@@ -275,6 +276,25 @@ def test_gather_through_a_loaded_index_matches_eager(
     for knobs in ("predicated", "guarded"):
         kernel = _kernel(gathered_or_fill, {**config, **_KNOBS[knobs]})
         actual = kernel(x, index, fill)  # type: ignore[operator]
+        assert torch.equal(_bits(actual), _bits(expected)), knobs
+
+
+def test_gather_ahead_of_a_new_axis_matches_eager() -> None:
+    """A new axis behind the gathered index (``hl.load(x, [tile_r, col,
+    None], ...)``) is the last entry of the subscript and indexes no dim of
+    the tensor: the knob is offered to the gather (a config that set it was
+    invalid), and its predicated load stores what eager does."""
+    x = _image((6, 37), torch.float32, specials=False)
+    generator = torch.Generator().manual_seed(1)
+    index = torch.randint(-5, 42, (21,), generator=generator).to(torch.int32)
+    index = index.to(DEVICE)
+    expected = gathered_or_fill_reference(x, index, 2.5)
+    config = {"block_sizes": [2, 16], "num_threads": [2, 16]}
+    for knobs in ("predicated", "guarded"):
+        kernel = _kernel(
+            gathered_or_fill_ahead_of_a_new_axis, {**config, **_KNOBS[knobs]}
+        )
+        actual = kernel(x, index, 2.5)  # type: ignore[operator]
         assert torch.equal(_bits(actual), _bits(expected)), knobs
 
 

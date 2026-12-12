@@ -202,7 +202,12 @@ def _functional_twins() -> dict[OpOverload, OpOverload]:
     ``prepare_node_lowering`` since PyTorch nightly stopped swinging a realized
     buffer's data pointer onto the new value.  Only pairs Inductor can lower on
     both sides and with an SSA result are mapped. A void mutation has no
-    result for the functional twin to replace.
+    result for the functional twin to replace.  The in-place overload of
+    another pointwise op that Inductor lowers, with the same arguments, does
+    not reach a graph: the trace decomposes it into the op
+    (``device_ir._kept_in_the_tensor``).  One that Inductor does not lower
+    and the trace does not decompose reaches a graph and is refused there
+    (``aten.round_.decimals``, ``aten.ldexp_``).
     """
     from torch._inductor.lowering import lowerings
 
@@ -427,6 +432,36 @@ def _with_the_scale_eager_reads(
     return args, {**kwargs, keyword: scale}
 
 
+def _with_the_destination_of_a_copy(
+    node: Node, arguments: tuple[object, ...]
+) -> tuple[object, ...]:
+    """The positional and keyword ``arguments`` of ``node``'s lowering, with
+    the destination of a ``copy`` that is prepared a second time.
+
+    The lowering of ``x.copy_(y)`` reads the destination's dtype and size and
+    none of its values, so the first preparation takes it out of the node
+    (``strip_unused_inputs``).  A backend that rewrites the node prepares it
+    again (Pallas's pre-broadcast) and has no destination to give: the node's
+    own value has its dtype and its size."""
+    args, kwargs = arguments
+    assert isinstance(args, tuple)
+    if node.target is not torch.ops.aten.copy.default or args[0] is not None:
+        return arguments
+    value = node.meta["val"]
+    destination = TensorBox.create(
+        InputBuffer(
+            name=f"{node.name}_destination",
+            layout=FixedLayout(
+                value.device,
+                value.dtype,
+                [*map(_unpack_symint, value.size())],
+                [*map(_unpack_symint, value.stride())],
+            ),
+        )
+    )
+    return (destination, *args[1:]), kwargs
+
+
 def _rounded_result_dtype(node: Node) -> torch.dtype | None:
     """The 16-bit dtype ``node``'s float32 result is rounded to, as eager
     rounds it before the next op, or None to leave it as computed."""
@@ -563,6 +598,11 @@ def _eager_kernel_refusal(target: object) -> InductorLoweringError:
     )
 
 
+# The dtype of the tensor that an in-place method updates, on the node whose
+# target ``prepare_node_lowering`` swapped for the functional one.
+_IN_PLACE_DTYPE = "in_place_dtype"
+
+
 def prepare_node_lowering(
     graph_lowering: GraphLowering,
     node: Node,
@@ -574,16 +614,18 @@ def prepare_node_lowering(
 
     if node.target in _SELECTIONS:
         _refuse_a_0dim_selection(node)
-    inplace_dtype: torch.dtype | None = None
     if (twin := _functional_twins().get(node.target)) is not None:  # pyrefly: ignore [bad-argument-type]
         # ``x.mul_(y)`` lowers as ``aten.mul``; the in-place result keeps the
         # dtype of ``x`` where the functional op would promote.  The update
         # reaches only the receiver's later uses, not other views of its
         # storage: a backend that aliases a view to its source reads that
-        # the kernel updated a tensor here.
+        # the kernel updated a tensor here.  The dtype stays on the node: a
+        # node is prepared a second time where a backend rewrites it
+        # (Pallas's pre-broadcast), with the functional target then.
         node.target = twin
         node.meta["lowered_from_inplace"] = True
-        inplace_dtype = node.meta["val"].dtype
+        node.meta[_IN_PLACE_DTYPE] = node.meta["val"].dtype
+    inplace_dtype: torch.dtype | None = node.meta.get(_IN_PLACE_DTYPE)
 
     if node.target in (torch.ops.aten.pow.Tensor_Scalar, torch.ops.aten.pow.Scalar):
         check_scalar_operand(node)
@@ -716,6 +758,7 @@ def prepare_node_lowering(
                 map_arg((node.args, node.kwargs), convert_arg),
             )
             arguments = _with_the_scale_eager_reads(node, arguments)
+            arguments = _with_the_destination_of_a_copy(node, arguments)
             if _has_no_lowering(node.target):
                 raise _eager_kernel_refusal(node.target)
             try:

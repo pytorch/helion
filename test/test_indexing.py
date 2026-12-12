@@ -51,6 +51,10 @@ from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_fragment_models import _simulate_fragment_warp_reduction
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
+from helion._testing.new_axis_kernels import indices_new_axes
+from helion._testing.new_axis_kernels import indices_reference
+from helion._testing.new_axis_kernels import tiles_new_axes
+from helion._testing.new_axis_kernels import tiles_reference
 import helion.language as hl
 
 _LARGE_BF16_SHAPE = (51200, 51200)
@@ -244,6 +248,28 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(
             result, torch.arange(0, 100, device=DEVICE, dtype=torch.int32)
         )
+
+    @skipIfRefEager("checks the kernels compiled at their default configs")
+    def test_new_axes_in_subscripts_match_eager(self):
+        """A new axis takes a position of a subscript and indexes no dim of
+        the tensor: first, last, ahead of an integer and behind one, beside
+        an ellipsis (``tiles_new_axes``), and two of them around the row of
+        a store and of its loads through a tile, a scaled and a shifted
+        index and an index tensor (``indices_new_axes``).  The default
+        config follows the dims the tiles index."""
+        x = torch.randn(16, 256, device=DEVICE)
+        wide = torch.randn(16, 512, device=DEVICE)
+        bias = torch.randn(256, device=DEVICE)
+        col = torch.randn(16, device=DEVICE)
+        table = torch.randn(4, 256, device=DEVICE)
+        rows = torch.randint(0, 16, (16,), device=DEVICE)
+        for fn, args, reference in (
+            (tiles_new_axes, (x, bias, col, table), tiles_reference),
+            (indices_new_axes, (x, wide, rows), indices_reference),
+        ):
+            kernel = helion.kernel(fn, static_shapes=True)
+            _code, result = code_and_output(kernel, args)
+            torch.testing.assert_close(result, reference(*args))
 
     @onlyBackends(["triton"])
     @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")

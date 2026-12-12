@@ -59,6 +59,7 @@ from helion._testing.unsigned_value_kernels import converted_column_sums
 from helion._testing.unsigned_value_kernels import converted_rows
 from helion._testing.unsigned_value_kernels import converted_split_halves
 from helion._testing.unsigned_value_kernels import filled_with_an_element
+from helion._testing.unsigned_value_kernels import gathered_after_a_scalar_index
 from helion._testing.unsigned_value_kernels import largest_pair_sums_into
 from helion._testing.unsigned_value_kernels import masked_adds_into
 from helion._testing.unsigned_value_kernels import packed_zero_bytes
@@ -270,21 +271,13 @@ def test_element_reads_of_an_unsigned_tensor_are_cast_to_its_dtype(
     assert len(re.findall(operand, _code("arange_atomic", cutlass_name))) == 1
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _gather_after_a_scalar_index(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-    out = torch.empty_like(x)
-    for row in hl.grid(x.size(0)):
-        out[row, :, :] = torch.gather(x[row, :, :], 0, index[row, :, :])
-    return out
-
-
 def _gather_reads(cutlass_name: str) -> tuple[str, str]:
     """The one gather read of the rows of a tile and of the rows after a
     scalar index, for a dtype, in the default config's code."""
     with cpu_render_target():
         elements = torch.empty(2, 4, 6, dtype=_DTYPES[cutlass_name])
         index = torch.empty(2, 4, 6, dtype=torch.int64)
-        bound = cpu_bind(_gather_after_a_scalar_index, (elements, index))
+        bound = cpu_bind(gathered_after_a_scalar_index, (elements, index))
         after_a_scalar_index = bound.to_code(bound.config_spec.default_config())
     (of_a_tile,) = re.findall(
         r"gather\w* = (.*)$", _code("gather", cutlass_name), re.MULTILINE
@@ -299,15 +292,20 @@ def _gather_reads(cutlass_name: str) -> tuple[str, str]:
     "cutlass_name", ["Uint8", "Uint32", "Uint64", "Int32", "Float32"]
 )
 def test_a_gather_reads_the_subscript_it_read(cutlass_name: str) -> None:
-    """This change leaves what a ``torch.gather`` reads as it was: the
-    subscript of the rows of a tile, and of the rows after a scalar index,
-    is the one the same kernel reads of int64 elements, which this change
-    does not reach, for every dtype.  A uint64 gather compiled while the
-    zero of its masked lanes was an ``Int64``; the zero is a ``Uint64`` now,
-    so its read is cast to go on joining it: the cast stands around the
-    read, and the subscript inside it is the signed kernel's.  A masked
-    gather of uint8 or uint32 elements keeps its uncast read, which the DSL
-    refuses beside the unsigned zero (``TYPE_UNSTABLE_JOIN``), as before."""
+    """The cast of an unsigned read leaves what a ``torch.gather`` reads as
+    it is, for every dtype: the subscript of the rows of a tile, and of the
+    rows after a scalar index, is the one the same kernel reads of int64
+    elements, which no cast reaches.  The read of an unsigned tensor is cast
+    back to its dtype around that subscript, as every unsigned element read
+    is (``dtypes.cute_unsigned_read``), and joins the unsigned zero of its
+    masked lanes, which the DSL refuses of the uncast, signed read
+    (``TYPE_UNSTABLE_JOIN``: a masked gather of uint8 or uint32 elements
+    did not compile); a signed and a float read have no cast.  The gather's
+    dim counts the dims of the loaded value, and a scalar entry of the
+    load's subscript makes none: behind the block's index the gathered
+    coordinate stands at the first slice, entry 1 of the subscript (at
+    entry 0, the scalar's place, it would name blocks that the tensor does
+    not have)."""
     signed_zero = " else cutlass.Int64(0)"
     for read, signed in zip(
         _gather_reads(cutlass_name), _gather_reads("Int64"), strict=True
@@ -316,11 +314,25 @@ def test_a_gather_reads_the_subscript_it_read(cutlass_name: str) -> None:
         # without a cast.
         subscript, _, rest = signed.partition(" if ")
         assert rest.endswith(signed_zero)
-        assert "cutlass.Uint64(" not in signed
+        assert "cutlass.Uint" not in signed
         mask = rest.removesuffix(signed_zero)
-        if cutlass_name == "Uint64":
-            subscript = cute_unsigned_read(subscript, torch.uint64)
-        assert read == f"{subscript} if {mask} else cutlass.{cutlass_name}(0)"
+        expected = cute_unsigned_read(subscript, _DTYPES[cutlass_name])
+        # The cast is the dtype's own type around the whole read, and only
+        # an unsigned dtype has one.
+        cast = f"cutlass.{cutlass_name}({subscript})"
+        assert expected == (cast if cutlass_name.startswith("Uint") else subscript)
+        assert read == f"{expected} if {mask} else cutlass.{cutlass_name}(0)"
+    # The place of the gathered coordinate in the rows after a scalar index,
+    # counted by entries: the entry that the mask holds below the dim's four
+    # rows is entry 1; the block and the column keep the load's own indices.
+    _, after_an_index = _gather_reads(cutlass_name)
+    subscript, _, mask = after_an_index.partition(" if ")
+    entries = re.search(r"x\[(\w+), (\w+), (\w+)\]", subscript)
+    assert entries is not None, after_an_index
+    block, gathered, column = entries.groups()
+    assert f"{gathered} < 4" in mask, after_an_index
+    assert block.startswith("indices_") and column.startswith("indices_")
+    assert gathered not in (block, column)
 
 
 @pytest.mark.parametrize("cutlass_name", ["Uint8", "Uint32", "Uint64"])
@@ -369,16 +381,14 @@ def test_element_reads_of_a_float_tensor_stay_as_they_are() -> None:
 
 def test_the_bytes_of_a_packed_fp4_tensor_are_copied_as_uint8() -> None:
     """A byte of a ``float4_e2m1fn_x2`` tensor packs two values, and the
-    backend holds it as a ``Uint8``.  A row through a loaded index and an
-    element of a stack tensor copy bytes, and read them as a uint8 kernel
-    does: the text of the two kernels differs at most in the scalar tile
-    load, which has a form of its own for the dtype
+    backend holds it as a ``Uint8``.  A gather, a row through a loaded index
+    and an element of a stack tensor copy bytes, and read them as a uint8
+    kernel does: the text of the two kernels differs at most in the scalar
+    tile load, which has a form of its own for the dtype
     (``cute.arch.load(..., cutlass.Uint8)``, a ``Uint8`` read: the row's).
-    The element of a stack tensor is cast to ``Uint8``; without the cast
-    the DSL refuses it (the read is signed, the zero it joins unsigned).  A
-    gather is that of a uint8 tensor as well, whose read has no cast (the
-    test of a gather's subscript above): the DSL refuses a masked gather
-    of these bytes, as it did."""
+    The gather's read and the stack tensor's element are cast to ``Uint8``;
+    without the cast the DSL refuses each (the read is signed, the zero it
+    joins unsigned)."""
     for kernel_name, tile_loads in (("gather", 1), ("lookup", 1), ("stack_copy", 0)):
         packed = _code(kernel_name, "packed fp4").splitlines()
         plain = _code(kernel_name, "Uint8").splitlines()
@@ -390,7 +400,7 @@ def test_the_bytes_of_a_packed_fp4_tensor_are_copied_as_uint8() -> None:
     gather = re.findall(
         r"gather\w* = (.*)$", _code("gather", "packed fp4"), re.MULTILINE
     )
-    assert len(gather) == 1 and gather[0].startswith("x[")
+    assert len(gather) == 1 and gather[0].startswith("cutlass.Uint8(x[")
     assert gather[0].endswith(" else cutlass.Uint8(0)")
     # The row's reads are the dtype's scalar load, which reads a ``Uint8``
     # and takes no cast (the one line above that differs from the uint8
