@@ -191,10 +191,18 @@ _CALIBRATION_MS = 1.0
 #: dispatch's cost, and learning from it would shorten later feeds further).
 _RECENT_RATES = 64
 _MIN_TIMED_FEED_MS = 0.1
-#: The median rate times this bounds every feed's rate from above, which
-#: deciding that a sample was fed needs; a few short spans (feeds that ran
-#: beside a call) cannot move the median.
+#: The median rate times this bounds every feed's rate from above once the
+#: recent rates have caught up with the GPU's clock, which deciding that a
+#: sample was fed needs; a few short spans cannot move the median.
 _RATE_MARGIN = 1.25
+#: A feed that Metal orders after a call spans less than this fraction of its
+#: shortest time only if it ran beside the call: a GPU whose clock rose since
+#: the recent rates were measured runs the feed faster than ``_RATE_MARGIN``
+#: allows (an M5 ran it 1.5x faster in the samples than when the feed was
+#: built), and such spans teach the rate rather than mark the call.  With
+#: rates that have caught up, the check sees such a feed that ran beside a
+#: call when the overlap cut it below 40% of its time.
+_BESIDE_FRACTION = 0.5
 
 
 class _Feed:
@@ -271,19 +279,26 @@ class _Feed:
             self._rates.append(iters / (ms * 1000))
 
     def ran_after(self, previous: _Sample, sample: _Sample) -> bool:
-        """Whether ``sample``'s feed ran after ``previous``'s call, as a feed
-        that binds a tensor of that call does: the span from the call's end to
-        the feed's end then lasts the whole feed.  A shorter span (or a feed
-        that ended first) shows that the feed ran beside the call, whose
-        dispatch reads none of those tensors.  Learns the rate of a feed that
-        ran after the call; a pair whose order is not certain tells
-        nothing."""
+        """Whether ``sample``'s feed ran after ``previous``'s call, judged for
+        a pair whose candidates share a storage this feed binds
+        (:meth:`_Sample.feed_ms`): a span too short for the whole feed, or a
+        feed that ended first, shows that the feed ran beside the call.  A
+        pair that Metal orders (:meth:`_Sample.follows`) should never
+        overlap, so it is marked only under ``_BESIDE_FRACTION`` of the
+        feed's shortest time, which a GPU whose clock rose since the rates
+        were measured does not reach, and it teaches the feed's rate, a fast
+        one included (learning only the spans that reach ``min_ms`` would
+        keep the rates of such a GPU).  Any other judged pair may overlap: a
+        span under the whole ``min_ms`` marks it, and it teaches nothing."""
         feed_ms = sample.feed_ms(previous)
         if feed_ms is None:
             return True
-        if feed_ms < self.min_ms(sample.feed_iters):
+        follows = sample.follows(previous)
+        shortest = self.min_ms(sample.feed_iters)
+        if feed_ms < (_BESIDE_FRACTION * shortest if follows else shortest):
             return False
-        self.timed(sample.feed_iters, feed_ms)
+        if follows:
+            self.timed(sample.feed_iters, feed_ms)
         return True
 
 
@@ -385,6 +400,16 @@ def _ordered_by(
             )
             for dispatch in dispatches
         )
+    )
+
+
+def _storages_bound(dispatches: Sequence[Sequence[object]]) -> frozenset[int]:
+    """The storages (data pointers) of the tensors ``dispatches`` bound."""
+    return frozenset(
+        arg.untyped_storage().data_ptr()
+        for dispatch in dispatches
+        for arg in dispatch
+        if isinstance(arg, torch.Tensor)
     )
 
 
@@ -541,6 +566,8 @@ class _Sample:
     #: (:func:`_ordered_by`), decided right after the call so that the
     #: record holds no tensor of the call's.
     ordered: bool = False
+    #: The storages a bound call's shaders bound (data pointers only).
+    dispatched: frozenset[int] = frozenset()
 
     def gpu_ms(self) -> float | None:
         """The call's GPU time, or ``None`` when it ended before its feed
@@ -549,16 +576,22 @@ class _Sample:
 
     def feed_ms(self, previous: _Sample) -> float | None:
         """GPU time from the end of ``previous``'s call to the end of this
-        sample's feed (0 when the feed ended first), when both bound a tensor
-        that this feed binds; then the feed ran after that call if the call's
-        dispatch reads the tensor (:meth:`_Feed.ran_after`), its command buffer
-        queued while the GPU was busy with that call (see
-        ``_QUEUED_SAMPLES``).  ``None`` for any other pair."""
+        sample's feed (0 when the feed ended first), when both were bound and
+        their candidates share a storage that this feed binds, its command
+        buffer queued while the GPU was busy with that call (see
+        ``_QUEUED_SAMPLES``; :meth:`_Feed.ran_after` judges it).  ``None``
+        for any other pair."""
         if not (self.bound and previous.bound):
             return None
         if not self.candidate.storages & previous.candidate.storages:
             return None
         return _elapsed_ms(previous.end, self.start) or 0.0
+
+    def follows(self, previous: _Sample) -> bool:
+        """Whether Metal ran this sample's feed after ``previous``'s call: the
+        feed binds a storage the call's shaders bound (a storage the two
+        candidates share but the call never bound orders nothing)."""
+        return bool(self.candidate.storages & previous.dispatched)
 
 
 class _Session:
@@ -603,7 +636,16 @@ class _Session:
         end.record()
         host_ms = (time.perf_counter() - begin) * 1000
         ordered = bound and _ordered_by(dispatches, False, candidate.storages)
-        return _Sample(candidate, feed_iters, start, end, host_ms, bound, ordered)
+        return _Sample(
+            candidate,
+            feed_iters,
+            start,
+            end,
+            host_ms,
+            bound,
+            ordered,
+            _storages_bound(dispatches),
+        )
 
     def start(self, warm_ms: float) -> None:
         """Probe every candidate, plan its samples, and warm the GPU up."""

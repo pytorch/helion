@@ -10,6 +10,7 @@ import collections
 import functools
 import inspect
 import math
+import statistics
 import unittest
 from unittest.mock import patch
 
@@ -605,26 +606,127 @@ class TestMetalAutotuneTimingSamples(unittest.TestCase):
 
     def test_feed_rate_needs_neighbors_in_certain_order(self) -> None:
         """The span from one call's end to the next sample's feed's end is
-        judged only when both bound a tensor of that feed (then the feed ran
-        after the call if the call reads it); a sample ordered by an event
-        wait spans the wait's idle.  A feed that ended first spans 0."""
-        x = torch.zeros(4)
-        a = metal_autotune._Candidate(lambda: None, [x])
-        b = metal_autotune._Candidate(lambda: None, [x[1:]])
+        read when the two candidates share a storage that feed binds, not for
+        a sample ordered by an event wait; Metal ran the feed after the call
+        only when it binds a storage the call's shaders bound, not one the
+        candidates share but the call never bound.  A feed that ended first
+        spans 0."""
+        x, a_own, b_own = torch.zeros(4), torch.zeros(4), torch.zeros(4)
+        a = metal_autotune._Candidate(lambda: None, [x, a_own])
+        b = metal_autotune._Candidate(lambda: None, [x[1:], b_own])
         c = metal_autotune._Candidate(lambda: None, [torch.zeros(4)])
 
-        def sample(candidate, bound=True, end=None):  # type: ignore[no-untyped-def]
+        def sample(candidate, bound=True, end=None, bound_by_shaders=None):  # type: ignore[no-untyped-def]
+            dispatched = (
+                candidate.storages
+                if bound_by_shaders is None
+                else metal_autotune._storages_bound([bound_by_shaders])
+            )
             return metal_autotune._Sample(
-                candidate, 10, _StubEvent(0.4), end or _StubEvent(0.6), 0.0, bound
+                candidate,
+                10,
+                _StubEvent(0.4),
+                end or _StubEvent(0.6),
+                0.0,
+                bound,
+                bound,
+                dispatched,
             )
 
         self.assertEqual(sample(b).feed_ms(sample(a)), 0.6)
+        self.assertTrue(sample(b).follows(sample(a, bound_by_shaders=[x])))
+        # ``a``'s shaders bound only its own tensor: nothing orders b's feed,
+        # whose span is still read.
+        only_own = sample(a, bound_by_shaders=[a_own])
+        self.assertFalse(sample(b).follows(only_own))
+        self.assertEqual(sample(b).feed_ms(only_own), 0.6)
         self.assertIsNone(sample(c).feed_ms(sample(a)))
         self.assertIsNone(sample(a, bound=False).feed_ms(sample(a)))
         reversed_end = _StubEvent(
             error="End event 9 was not recorded after start event 8"
         )
         self.assertEqual(sample(b).feed_ms(sample(a, end=reversed_end)), 0.0)
+
+    def test_a_feed_after_a_call_teaches_its_rate_however_fast(self) -> None:
+        """A feed that ran after a call teaches its rate, a faster one than the
+        recent median allows included, so the rates follow a GPU whose clock
+        rose; only a span under ``_BESIDE_FRACTION`` of the feed's shortest
+        time, or a feed that ended first, shows a feed that ran beside the
+        call, and teaches nothing."""
+        feed = _stub_feed(rate=10.0)
+        x = torch.zeros(4)
+        candidate = metal_autotune._Candidate(lambda: None, [x])
+
+        def pair(span: float, error: str | None = None):  # type: ignore[no-untyped-def]
+            def sample(end: _StubEvent) -> metal_autotune._Sample:
+                return metal_autotune._Sample(
+                    candidate,
+                    10_000,
+                    _StubEvent(),
+                    end,
+                    0.0,
+                    True,
+                    True,
+                    candidate.storages,
+                )
+
+            return sample(_StubEvent(ms=span, error=error)), sample(_StubEvent())
+
+        self.assertTrue(feed.ran_after(*pair(1.0)))
+        # 15 iterations/us, past the margin: learned, never marked.
+        for _ in range(metal_autotune._RECENT_RATES):
+            self.assertTrue(feed.ran_after(*pair(10_000 / 15_000)))
+        self.assertAlmostEqual(statistics.median(feed._rates), 15.0)
+        cutoff = metal_autotune._BESIDE_FRACTION * feed.min_ms(10_000)
+        rates = list(feed._rates)
+        self.assertFalse(feed.ran_after(*pair(cutoff * 0.99)))
+        reversed_error = "End event 9 was not recorded after start event 8"
+        self.assertFalse(feed.ran_after(*pair(0.0, reversed_error)))
+        self.assertEqual(list(feed._rates), rates)  # the marked spans teach nothing
+        self.assertTrue(feed.ran_after(*pair(cutoff * 1.01)))
+        self.assertNotEqual(list(feed._rates), rates)
+
+    def test_a_pair_metal_does_not_order_is_judged_at_the_whole_feed(self) -> None:
+        """A pair whose candidates share a storage the call's shaders never
+        bound may well overlap: a span under the feed's whole shortest time
+        marks it (where a pair Metal orders passes down to
+        ``_BESIDE_FRACTION`` of it), and it teaches nothing."""
+        feed = _stub_feed(rate=10.0)
+        x, own = torch.zeros(4), torch.zeros(4)
+        other = metal_autotune._Candidate(lambda: None, [x, own])
+        after = metal_autotune._Candidate(lambda: None, [x])
+
+        def pair(span: float, bound_by_shaders: torch.Tensor):  # type: ignore[no-untyped-def]
+            dispatched = frozenset([bound_by_shaders.untyped_storage().data_ptr()])
+            previous = metal_autotune._Sample(
+                other,
+                5_000,
+                _StubEvent(),
+                _StubEvent(ms=span),
+                0.0,
+                True,
+                True,
+                dispatched,
+            )
+            sample = metal_autotune._Sample(
+                after,
+                5_000,
+                _StubEvent(),
+                _StubEvent(),
+                0.0,
+                True,
+                True,
+                after.storages,
+            )
+            return previous, sample
+
+        self.assertAlmostEqual(feed.min_ms(5_000), 0.4)  # 10 iterations/us
+        rates = list(feed._rates)
+        self.assertFalse(feed.ran_after(*pair(0.25, own)))  # not ordered
+        self.assertTrue(feed.ran_after(*pair(0.45, own)))
+        self.assertEqual(list(feed._rates), rates)
+        self.assertTrue(feed.ran_after(*pair(0.25, x)))  # ordered: learned
+        self.assertNotEqual(list(feed._rates), rates)
 
     def test_only_reversed_events_are_unreadable(self) -> None:
         """A span whose end came first (or is empty) is unreadable; any other
