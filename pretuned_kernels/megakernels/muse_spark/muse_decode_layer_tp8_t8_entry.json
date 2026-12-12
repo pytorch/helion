@@ -65,7 +65,7 @@
  "pid_type": "persistent_blocked",
  "cross_loop_pipeline": "dynamic",
  "num_sm_multiplier": 1,
- "cross_loop_inband_protocol": [
+ "cross_loop_transport": [
   "lamport"
  ]
 }

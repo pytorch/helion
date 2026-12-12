@@ -40,8 +40,11 @@ from .. import language as hl
 from .._utils import next_power_of_2
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import ConfigSpecFragment
+from ..autotuner.config_fragment import EnumFragment
+from ..autotuner.config_fragment import ListOfChoices
 from ..autotuner.config_spec import FULL_EXTENT_CATEGORIES
 from ..autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
+from ..autotuner.config_spec import TRANSPORTS
 from ..autotuner.config_spec import VALID_CROSS_LOOP_PIPELINES
 from ..autotuner.config_spec import CrossLoopTmemPrefetchSpec
 from ..autotuner.config_spec import MatmulWithReductionEpilogueFact
@@ -2195,7 +2198,7 @@ class DeviceIR:
         if roll_reductions:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
-        temp._hoist_inband_polls()
+        temp._hoist_inband_polls(config)
         temp._rebind_control_flow_captures()
         return temp.graphs
 
@@ -2286,19 +2289,24 @@ class DeviceIR:
         finally:
             env.bound_runtime_input_specialization_results = saved
 
-    def _hoist_inband_polls(self) -> None:
-        """Move each inband peer load, with its pure inputs, up to the previous
-        impure node or load, so consecutive polls share one wait.
+    def _hoist_inband_polls(self, config: Config) -> None:
+        """Move each inband peer load (of the inband allocations ``config``
+        leaves in band), with its pure inputs, up to the previous impure node
+        or load, so consecutive polls share one wait.
 
         Memory ops keep their order, and with it their config slots.
         """
         from ..language import memory_ops
         from ..language.inline_asm_ops import inline_asm_elementwise
         from .tile_dependency import TILE_ACCESS_META
+        from .tile_dependency import configured_transports
 
         dependency_graph = self.tile_dependency_graph
         if dependency_graph is None or not dependency_graph.inband_allocation_ids:
             return
+        dependency_graph = dependency_graph.with_transports(
+            configured_transports(config)
+        )
 
         def is_poll(node: torch.fx.Node) -> bool:
             ids = node.meta.get(TILE_ACCESS_META)
@@ -5234,9 +5242,16 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 )
             device_ir.tile_dependency_graph = graph
             cross_rank = device_ir.tile_dependency_graph.crosses_ranks()
-            if config_spec.supports_config_key("cross_loop_inband_protocol"):
-                config_spec.cross_loop_inband_protocol.length = len(
-                    device_ir.tile_dependency_graph.lamport_candidate_ids
+            if config_spec.supports_config_key("cross_loop_transport"):
+                # A mirror is polled by a Gluon ring's producers only.
+                entries = device_ir.tile_dependency_graph.transport_entries(
+                    mirrors=env.backend_name == "gluon"
+                )
+                config_spec.cross_loop_transport_entries = entries
+                config_spec.cross_loop_transport = ListOfChoices(
+                    EnumFragment(choices=TRANSPORTS),
+                    length=len(entries),
+                    choices=tuple(entry.choices for entry in entries),
                 )
             _install_dependency_phases(
                 device_ir,
@@ -5273,14 +5288,13 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 # (ConfigSpec.normalize checks the config), mark guard-skipped
                 # tasks for inband scatters.
                 graph = device_ir.tile_dependency_graph
-                config_spec.inband_scatter = any(
-                    graph.scatter_position(allocation_id) is not None
-                    for allocation_id in graph.inband_allocation_ids
-                )
                 allowed = (
                     ("static", "dynamic") if cross_rank else VALID_CROSS_LOOP_PIPELINES
                 )
-                if config_spec.inband_scatter and env.backend_name != "gluon":
+                if env.backend_name != "gluon" and any(
+                    graph.scatter_position(allocation_id) is not None
+                    for allocation_id in graph.inband_allocation_ids
+                ):
                     allowed = ("static",)
                 choices = tuple(
                     pipeline

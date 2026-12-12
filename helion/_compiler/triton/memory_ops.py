@@ -31,7 +31,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from ..compile_environment import CompileEnvironment
-from ..cross_loop_codegen import TaggedPeerFallback
+from ..cross_loop_codegen import TaggedRefusal
 from ..cross_loop_codegen import cta_threads
 from ..device_function import SymbolArgument
 from ..host_function import HostFunction
@@ -243,7 +243,7 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
             return ring_slot
         if (access := tagged_access(state)) is not None:
             # Only a ring producer reads a tagged allocation (its mirror).
-            raise TaggedPeerFallback(
+            raise TaggedRefusal(
                 f"T6: {access.tensor_name}: a consumer load that is not a ring operand"
             )
         if state.codegen.load_transform is not None:

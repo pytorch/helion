@@ -279,6 +279,9 @@ def mk_config(bound) -> helion.Config:
     the ring roots and their loops warp-specialized (``ring_config_fields``'
     ``"root_loops"``); the all-reduce in band (Lamport). Every positional list
     is derived from the bound kernel."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],
@@ -288,7 +291,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_inband_protocol=["lamport"],
+        cross_loop_transport=lamport_transports(bound),
     )
 
 

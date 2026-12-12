@@ -238,8 +238,10 @@ def mk_config(bound) -> helion.Config:
     warp-specialized; W_UV's weight tiles (all 8 of its K steps) stream into tensor
     memory ahead of its tasks' waits (T=1, cold: 2% faster; o_proj's tail, the other candidate, adds
     nothing); Lamport in-band all-reduce transport."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS)
-    default = bound.config_spec.default_config().config
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
@@ -249,8 +251,7 @@ def mk_config(bound) -> helion.Config:
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
         cross_loop_tmem_prefetch=[8, 0],
-        cross_loop_inband_protocol=["lamport"]
-        * len(default.get("cross_loop_inband_protocol", [])),
+        cross_loop_transport=lamport_transports(bound),
     )
 
 

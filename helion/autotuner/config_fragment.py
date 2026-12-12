@@ -685,6 +685,58 @@ class ListOf(ConfigSpecFragment):
         return encoded
 
 
+@dataclasses.dataclass
+class ListOfChoices(ListOf):
+    """A ``ListOf`` enum whose positions each take one of their own
+    ``choices`` (each a subset of ``inner``'s, its first the default): the
+    search proposes and mutates each position within its own choices, and
+    encodes it over ``inner``'s like a ``ListOf``."""
+
+    choices: tuple[tuple[object, ...], ...] = ()
+
+    def position(self, index: int) -> EnumFragment:
+        """The fragment of position ``index``: an enum of its own choices."""
+        return EnumFragment(choices=self.choices[index])
+
+    def default(self) -> list[object]:
+        return [choices[0] for choices in self.choices]
+
+    def random(self) -> list[object]:
+        return [random.choice(choices) for choices in self.choices]
+
+    def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
+        if not isinstance(current, list) or len(current) != self.length:
+            raise ValueError(f"Expected list of length {self.length}, got {current!r}")
+        neighbors: list[object] = []
+        for i in range(self.length):
+            for value in self.position(i).pattern_neighbors(current[i], radius):
+                neighbors.append([*current[:i], value, *current[i + 1 :]])
+        # The uniform lists of a value every position takes (``ListOf``'s).
+        for value in cast("EnumFragment", self.inner).choices:
+            uniform = [value] * self.length
+            if all(value in choices for choices in self.choices) and not any(
+                _same_search_value(uniform, other) for other in [current, *neighbors]
+            ):
+                neighbors.append(uniform)
+        return neighbors
+
+    def differential_mutation(self, a: object, b: object, c: object) -> list[object]:
+        assert isinstance(a, list) and isinstance(b, list) and isinstance(c, list)
+        return [
+            self.position(i).differential_mutation(a[i], b[i], c[i])
+            for i in range(self.length)
+        ]
+
+    def fingerprint(self) -> FragmentFingerprint:
+        return (
+            *super().fingerprint(),
+            *("|".join(map(str, choices)) for choices in self.choices),
+        )
+
+    def cardinality(self) -> int | None:
+        return math.prod(len(choices) for choices in self.choices)
+
+
 _BUILTIN_TUNABLE_FRAGMENTS = (
     BaseIntegerFragment,
     IntegerFragment,

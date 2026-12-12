@@ -27,10 +27,10 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
-from ..cross_loop_codegen import TaggedPeerFallback
+from ..cross_loop_codegen import TaggedRefusal
 from ..cross_loop_codegen import cta_threads
 from ..cross_loop_codegen import peer_state
-from ..cross_loop_codegen import tagged_allocations
+from ..cross_loop_codegen import tagged_codegen_graph
 from ..device_function import SyncRole
 from ..fx_side_effects import is_effectful_void_op
 from ..host_function import HostFunction
@@ -704,7 +704,7 @@ class InbandPoll:
 
 def _inband_access(state: CodegenState) -> tuple[TileAccess, tuple[int, ...]] | None:
     """The access an inband push or poll emits, and the node's access ids."""
-    graph = HostFunction.current().device_ir.tile_dependency_graph
+    graph = tagged_codegen_graph(state.device_function)
     assert state.fx_node is not None
     ids = state.fx_node.meta.get(TILE_ACCESS_META, ())
     if graph is None or not ids or not graph.is_inband(graph.accesses[ids[0]]):
@@ -1035,14 +1035,14 @@ def _epoch_words(
 def tagged_access(state: CodegenState) -> TileAccess | None:
     """The access of a memory op on an allocation this config sends as tagged
     words (``cross_loop_codegen``), else None."""
-    graph = HostFunction.current().device_ir.tile_dependency_graph
+    graph = tagged_codegen_graph(state.device_function)
     if graph is None or state.fx_node is None:
         return None
     ids = state.fx_node.meta.get(TILE_ACCESS_META, ())
     if not ids:
         return None
     access = graph.accesses[ids[0]]
-    if access.allocation_id not in tagged_allocations(state.device_function):
+    if access.allocation_id not in graph.tagged_allocation_ids:
         return None
     return access
 
@@ -1150,7 +1150,7 @@ def _push_presence(
             if isinstance(mask_node, torch.fx.Node)
             else None
         )
-        raise TaggedPeerFallback(
+        raise TaggedRefusal(
             f"{access.tensor_name}: a push masked by more than its rows "
             f"(mask {shape}, tile {list(output_size)})"
         )
@@ -1231,8 +1231,8 @@ def tagged_tile(
     count of) mirror words wide, every dimension tiling the tensor exactly from
     whole words (the ring producer polls the whole ``box``, unmasked: a box past
     the tensor would poll words nobody pushes). Returns the tensor's strides;
-    raises TaggedPeerFallback otherwise."""
-    fallback = TaggedPeerFallback
+    raises TaggedRefusal otherwise."""
+    fallback = TaggedRefusal
     assert state.fx_node is not None
     # Each task's run along each dimension, at the config's block sizes.
     ranges = state.device_function.memory_op_ranges(state.fx_node)

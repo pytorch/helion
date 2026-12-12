@@ -223,6 +223,9 @@ glmf_mtp_eh_tp4 = helion.kernel(
 def mk_config(bound) -> helion.Config:
     """The eh weight stream and its activation operand on the warp-specialized TMA ring,
     every other access by pointer; dynamic dispatch, Lamport in-band transport."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS)
     default = bound.config_spec.default_config().config
     return helion.Config(
@@ -234,8 +237,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_inband_protocol=["lamport"]
-        * len(default.get("cross_loop_inband_protocol", [])),
+        cross_loop_transport=lamport_transports(bound),
     )
 
 
