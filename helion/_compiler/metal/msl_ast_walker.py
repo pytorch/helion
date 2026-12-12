@@ -3632,6 +3632,24 @@ inline auto {MASKED_LOAD}(T v, bool m, O other) {{
     return m ? v : other;
 }}"""
 
+#: Beside :data:`MASKED_LOAD_PREAMBLE` in a kernel with bfloat tensors: a
+#: bfloat element with an integer or bfloat ``other`` (a bfloat result)
+#: selects its bits, read from the buffer, still unconditionally.  The
+#: template's select of a bfloat value passed to it goes through float,
+#: where Metal flushes bfloat subnormals: a bfloat row a kernel copies in
+#: lane copies beside a reduction stored 0 for each of its subnormal
+#: elements.  (A load that stays under its condition, ``mask ? x[i] : 0``,
+#: keeps them.)
+BF16_MASKED_LOAD_PREAMBLE = "\n".join(
+    f"""template <typename O, typename = metal::enable_if_t<
+    metal::is_integral_v<O> || metal::is_same_v<O, bfloat>>>
+inline bfloat {MASKED_LOAD}(const {space} bfloat& v, bool m, O other) {{
+    ushort bits = as_type<ushort>(v);
+    return as_type<bfloat>(m ? bits : as_type<ushort>(static_cast<bfloat>(other)));
+}}"""
+    for space in ("device", "constant")
+)
+
 
 def read_only_buffers(
     stmts: list[ast.stmt], candidates: frozenset[str]
