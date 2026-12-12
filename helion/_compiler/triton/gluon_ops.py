@@ -1375,11 +1375,12 @@ def acc_put(tm, value, _semantic: Any = None):
 
 
 @gluon.jit
-def acc_get(tm, done=None, count=0):
+def acc_get(tm, done=None, count=0, operands=()):
     """Tensor memory ``tm`` into registers; with ``done`` (an asynchronous
-    MMA's barrier, its MMA number ``count`` next), once that MMA completes."""
+    MMA's barrier, its MMA number ``count`` next), once that MMA completes,
+    the shared memory it reads (``operands``) live until then."""
     if done is not None:
-        mma_wait(done, count, 1)
+        mma_wait(done, count, 1, operands)
     if (
         tm.dtype == gl.float32
         and tm.shape[0] == 128
@@ -1468,7 +1469,8 @@ def tmem_dot(
     """``tm += a @ b`` (``=`` while ``fresh``), arriving on ``done[count % S]``
     and on ``own`` (its restages' barrier beside a ring channel's); with
     ``SYNC`` it waits for the MMA.  A tail step (``TAIL_INDEX`` >= 0) reads A
-    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``)."""
+    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``).  Its
+    operands, for the wait that frees them (``acc_get``)."""
     s = count % S
     if TAIL is not None:
         # (A tail's dot issues from the MMA partition: no restage barrier.)
@@ -1491,17 +1493,20 @@ def tmem_dot(
         )
     if SYNC:
         mma_wait(done, count + 1, S)
+    return a, b
 
 
 @gl_builtin
-def mma_wait(done, count, S, _semantic: Any = None):
-    """The MMA before number ``count`` complete (operands it reads free)."""
+def mma_wait(done, count, S, operands=(), _semantic: Any = None):
+    """The MMA before number ``count`` complete (operands it reads free: the
+    shared memory ``operands`` live until here)."""
     last = _semantic.to_tensor(count).__sub__(1, _semantic=_semantic)
     S = tl.core._unwrap_if_constexpr(S)
     mbarrier.wait(
         done.index(last.__mod__(S, _semantic=_semantic), _semantic=_semantic),
         last.__floordiv__(S, _semantic=_semantic).__and__(1, _semantic=_semantic),
         pred=last.__ge__(0, _semantic=_semantic),
+        deps=operands,
         _semantic=_semantic,
     )
 
@@ -2266,15 +2271,18 @@ def codegen_tmem_dot(
     read = not in_place and not chained(device_function, node)
     barrier = device_function.new_var("tmem_done")
     prefix: list[str] = []
-    # A dot in a loop issues asynchronously: on its own barrier ``own``, a
-    # restaged operand's next restage waits for its MMA (Triton's), and so does
-    # a statement reading its result (a loop-resident accumulator's commits
-    # once after the loop); memory it reads in place frees by its arrival (a
-    # ring or pipe slot) or is drained (``gluon_pipeline._synchronous``,
-    # ``_copy_buffer``).  Beside a ring channel's barrier the MMA arrives on
-    # both: a step of the channel may be a register read, which orders no MMA.
-    # (A scaled dot's block scales are tensor memory it allocates at the dot.)
+    # A dot in a loop issues asynchronously, on its own barrier ``own``: a
+    # statement reading its result waits for it (a loop-resident accumulator's
+    # commits once after the loop), and a restaged operand lives until then:
+    # to that read if the step makes it (``in_step``), else to the operand's
+    # next restage, which waits (Triton's).  Memory it reads in place frees by
+    # its arrival (a ring or pipe slot) or is drained (``gluon_pipeline.
+    # _synchronous``, ``_copy_buffer``).  Beside a ring channel's barrier the
+    # MMA arrives on both: a step of the channel may be a register read, which
+    # orders no MMA.  (A scaled dot's block scales are tensor memory it
+    # allocates at the dot.)
     lazy = bool(loops) and node.target is not dot_scaled
+    in_step = lazy and read and all(user.op != "output" for user in node.users)
     beside = (
         completion is not None
         and ring is None
@@ -2318,7 +2326,7 @@ def codegen_tmem_dot(
                 position == a_pos,
                 squeeze,
                 k_pad,
-                own if lazy else (),
+                own if lazy and not in_step else (),
             )
     if device_function.ring is not None:
         # Beside the ring's accumulators: what the dot allocates itself, its
@@ -2412,7 +2420,12 @@ def codegen_tmem_dot(
             a=operand_asts[a_pos],
             b=operand_asts[b_pos],
         )
-    cg.add_statement(create(ast.Expr, value=call))
+    tmem_ops = device_function.new_var("tmem_ops") if in_step else None
+    cg.add_statement(
+        statement_from_string(f"{tmem_ops} = {{call}}", call=call)
+        if tmem_ops
+        else create(ast.Expr, value=call)
+    )
     for counter in (count, own[1]) if beside else (count,):
         cg.add_statement(statement_from_string(f"{counter} = {counter} + 1"))
     if fresh not in ("0", "1"):
@@ -2425,6 +2438,7 @@ def codegen_tmem_dot(
         return create(ast.Name, id=name, ctx=ast.Load())
     # (An asynchronous MMA's result: once it completes.)
     wait = f", {own[0]}, {own[1]}" if lazy and read else ""
+    wait += f", {tmem_ops}" if tmem_ops else ""
     result = view(f"{ALIAS}.acc_get({tm}{wait})", 1)
     if (dtype := node.meta["val"].dtype) != torch.float32:
         result = f"{result}.to({CompileEnvironment.current().backend.dtype_str(dtype)})"

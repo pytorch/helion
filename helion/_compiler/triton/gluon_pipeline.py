@@ -234,6 +234,8 @@ def _carried_in_tmem(
             and isinstance(target, ast.Name)
             and stores[target.id] > 1  # carried: also assigned ahead of the loop
             and isinstance(tm := cast("ast.Call", value).args[0], ast.Name)
+            # (A read keeping its MMA's operands live stays in their step.)
+            and len(cast("ast.Call", value).args) < 4
         ):
             continue
         body = loop.body
@@ -563,8 +565,9 @@ def _slot_dots(body: list[ast.stmt], names: Collection[str]) -> list[ast.Call]:
 
 
 def _is_mma(statement: ast.stmt) -> bool:
-    """Whether ``statement`` issues a tcgen05 MMA."""
-    return isinstance(statement, ast.Expr) and _is_tl_call(
+    """Whether ``statement`` issues a tcgen05 MMA (its operands named for the
+    read that frees them, ``gluon_ops.acc_get``, or not)."""
+    return isinstance(statement, ast.Expr | ast.Assign) and _is_tl_call(
         statement.value, frozenset(["tmem_dot", "tmem_dot_scaled"]), _MODULES
     )
 
