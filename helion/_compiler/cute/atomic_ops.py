@@ -27,6 +27,7 @@ from ...language.atomic_ops import atomic_cas
 from ...language.atomic_ops import atomic_max
 from ...language.atomic_ops import atomic_min
 from ...language.atomic_ops import atomic_or
+from ...language.atomic_ops import atomic_sem
 from ...language.atomic_ops import atomic_xchg
 from ...language.atomic_ops import atomic_xor
 from ..ast_extension import _STATEMENT_LIST_FIELDS
@@ -229,7 +230,7 @@ def _codegen_common_cute(
         if emitted is not None:
             return emitted
 
-    sem = state.proxy_arg(len(state.ast_args) - 1)
+    sem = atomic_sem(state.proxy_args)
     reject_reads_of_collective_placeholders(state, "an atomic")
     statements = state.codegen.statements_stack[-1]
     start = len(statements)
@@ -307,7 +308,7 @@ def reject_atomics_beside_warp_roles(
             ):
                 continue
             name = node.target.__name__
-            sem = node.args[-1]
+            sem = atomic_sem(node.args)
             if sem != "relaxed":
                 raise exc.BackendUnsupported(
                     "cute",
@@ -344,7 +345,7 @@ def _codegen_cute_atomic_rmw(
     state = resolve_tensor_index_args(state)
     target = state.proxy_arg(0)
     index = state.proxy_arg(1)
-    sem = expr_from_string(repr(state.proxy_arg(len(state.ast_args) - 1)))
+    sem = expr_from_string(repr(atomic_sem(state.proxy_args)))
 
     assert isinstance(target, torch.Tensor)
     assert isinstance(index, list)
@@ -360,7 +361,7 @@ def _codegen_cute_atomic_rmw(
     # value right-aligned to the index as ``tl.atomic_*`` receives it) would
     # need another thread's element; the per-thread RMW has no exchange.
     indexed_block_ids = _cute_atomic_indexed_blocks(state, index)
-    for position in range(2, len(state.ast_args) - 1):
+    for position in range(2, len(state.ast_args) - 2):
         operand = state.proxy_arg(position)
         if not isinstance(operand, torch.Tensor) or operand.ndim == 0:
             continue
@@ -402,7 +403,7 @@ def _codegen_cute_atomic_rmw(
 
     cast_value_exprs = list(starmap(cast_operand, enumerate(value_exprs, start=2)))
     extra_predicates: list[str] = []
-    relaxed = state.proxy_arg(len(state.ast_args) - 1) == "relaxed"
+    relaxed = atomic_sem(state.proxy_args) == "relaxed"
     # The single-tensor-index forms below index their values per element and
     # keep their own guards; the elision applies to the relaxed pointer form
     # only (a release / acquire RMW is a fence-carrying write in the cell's
