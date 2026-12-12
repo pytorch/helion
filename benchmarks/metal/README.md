@@ -1,0 +1,162 @@
+# Metal benchmarks
+
+Two harnesses time Helion's Metal backend against MLX and PyTorch on Apple GPUs:
+
+- `benchmarks/run_metal.py` takes the dashboard snapshot (wall time around one
+  call plus a synchronize, TritonBench style), runs A/B comparisons of two
+  commits and calibrates their noise floor. Its docstring is the manual.
+- `benchmarks/run_metal_campaign.py` runs the measurement campaign behind the
+  published Helion-on-Metal blog numbers, with the protocol in
+  `benchmarks/metal/campaign/`. The rest of this file is about it.
+
+Both use the same operators, inputs, references, tolerances and providers
+(`benchmarks/metal/manifest.py`, `ops/`, `inputs.py`, `correctness.py`,
+`providers.py`).
+
+## Reproducing the blog numbers
+
+### What one run measures
+
+- **Track 1**, the operator suite: the 179 shapes of the 23 operators in
+  `manifest.py`, plus an int4_gemm row sweep at fixed (K, N), each timed for
+  Helion, MLX (its hand-written kernels where it has one, composed ops
+  otherwise, RoPE included; llama.cpp's kernels for Q6_K), mx.compile, torch
+  eager and torch.compile.
+- The DRAM copy roofline the report quotes (`campaign/roofline.py`).
+
+Every timed call yields three times, all in the report and the CSVs:
+
+- **latency per call**, the headline: from the host call until the GPU
+  finishes the last command buffer the call submitted (Python, launch and GPU
+  time together, ending at the GPU's own timestamp);
+- **GPU time per call**: the span of the call's command buffers on the GPU,
+  which separates kernel quality from launch cost;
+- **synchronized wall time per call**: latency plus how late the runtime's wait
+  returns after the GPU finished. torch.mps.synchronize wakes later than
+  MLX's mx.eval, so this metric charges the PyTorch side for a cost no kernel
+  controls; the report states the measured wake-up times beside it.
+
+The protocol (`campaign/protocol.py`): one worker process per cell; a tune
+phase, then a time phase that replays the tuned configs (a re-tune fails the
+cell); two sentinel-poisoned correctness checks per provider; a dispatch-count
+pass; a 5 s load streak; paired palindromic blocks over the providers, in two
+GPU-clock regimes (a spinner process holds the clock up, or pauses around
+each timed call), 3 clean blocks each, each provider reported in its faster
+regime per metric; thermal and foreign-CPU gates with retries; A/A arms on
+guard cells for the noise floor. GPU timestamps come from Metal's command
+buffers through a small hook library (`campaign/cbtrace.m`) that records them
+for torch's MPS backend and MLX alike.
+
+### Environment
+
+The published numbers come from a MacBook Pro with an M5 Max (40-core GPU)
+and 64 GB, on AC power, macOS 27.2.1, with the versions pinned in
+`benchmarks/metal/campaign/pins.json`. Any Apple-silicon Mac runs it; cells
+whose tensors do not fit a 64 GB machine are skipped by design (the reasons
+are in `campaign/supervisor.py` and in the report).
+
+1. Xcode Command Line Tools (`xcode-select --install`): the first worker
+   compiles `cbtrace.m` with clang into
+   `~/.cache/helion-metal-bench/cbtrace/` (`$HELION_METAL_BENCH_HOME`
+   overrides the directory).
+2. A Python 3.14.10 environment with the pinned wheels, e.g. with uv:
+
+   ```bash
+   uv venv --python 3.14.10 ~/venvs/helion-metal
+   source ~/venvs/helion-metal/bin/activate
+   curl -LO https://download.pytorch.org/whl/test/cpu/torch-2.16.0-cp314-cp314-macosx_14_0_arm64.whl
+   shasum -a 256 torch-2.16.0-cp314-cp314-macosx_14_0_arm64.whl
+   # d2187bb66749b9d65c567b829badbd1188ebff1bbecdca4311c783394e765fc6
+   uv pip install ./torch-2.16.0-cp314-cp314-macosx_14_0_arm64.whl
+   uv pip install mlx==0.32.5 mlx-metal==0.32.5 matplotlib pytest \
+     "mlx-lm @ git+https://github.com/ml-explore/mlx-lm@2d4df8d94a80c0f9f8794e54fafee08728b04fc6"
+   ```
+
+   (pytest because the operators load Helion's example kernels through
+   `helion._testing`.)
+
+3. A clean checkout of the Helion commit to measure (the one the blog names;
+   clone the repository that holds it), with its dependencies:
+
+   ```bash
+   git clone https://github.com/pytorch/helion && cd helion  # or the fork the blog names
+   git checkout <commit>
+   uv pip install -e .
+   ```
+
+### The command
+
+From the checkout, with nothing else using the GPU, and under `caffeinate`
+so the Mac does not sleep (a hangup stops the run, so start it under `nohup`,
+with its output outside the checkout, or in `tmux`):
+
+```bash
+nohup caffeinate -i python benchmarks/run_metal_campaign.py run ~/metal-campaign \
+  > ~/metal-campaign.out 2>&1 &
+```
+
+It takes about 11 hours on an M5 Max: Track 1's tune phase about 2.5 hours
+and its time phase about 6, the rest for the other tracks, the retry pass and
+the roofline. The run is resumable: after an interruption, the same command
+skips every finished cell. It refuses a checkout with local changes or
+untracked files (every record names the commit it measured), so keep the
+output directory outside the checkout.
+
+The campaign takes no GPU lock of its own: give it the machine. Quit apps
+that draw on the GPU (browsers, video, other PyTorch or MLX jobs), keep
+builds, tests and other benchmarks off the machine until the run ends, and
+on a shared machine hold your own exclusive lock around the whole command.
+
+A block counts only when no other process passed the foreign-CPU gate,
+checked right after the block (`ps`'s decaying CPU average, which covers
+the block): more than 80% CPU for one process, or 300% in total. A flagged
+block is retried, after waiting for the machine to quiet down, within the
+cell's block budget and deadline. In the M5 Max campaign of December 12,
+99 of the 860 blocks of the 120 Track 1 cells timed before it was stopped
+(11.5%) tripped the gate, nearly all because of a backup service using one
+core, and all 120 cells finished ok. Publish with this default.
+`--foreign-gate PROC,TOTAL` raises the gate on a machine whose background
+services pass it all the time (each record keeps the values used, and the
+report's method section states them).
+
+### Outputs
+
+In the output directory:
+
+- `report/report.md` with its charts (`fig3_shape_adaptivity.png`,
+  `fig4_handwritten_baselines.png`, `fig5_fusion.png`,
+  `int4_fixed_kn_sweep.png`): TL;DR, the operator tables, every baseline, the
+  method and the run's own wake-up times, noise floor and cell statuses;
+- `report/t1_cells.csv` (one row per cell: every provider's latency, GPU time,
+  synchronized wall time and wake-up, speedups per metric and per regime,
+  dispatch counts, kernel names, configs, MSL hashes), `report/columns.md`
+  (the columns), `report/t1_operators_<mapping>_<metric>.csv`,
+  `report/reduced.json`, `report/pins.json` (pins plus the machine, the
+  commit and the versions that ran);
+- `t1/` with one JSON record per cell and phase (`tune/`, `time/`, earlier
+  attempts in `time/attempts/`), worker logs, the compiled Metal source of
+  every Helion kernel (`time/msl/`), the autotune cache and `events.jsonl`;
+- `roof.jsonl`, `environment.json` and `campaign.log`.
+
+To redo the reduction and the report from the records, for example with a
+narrative or against an earlier snapshot:
+
+```bash
+python benchmarks/run_metal_campaign.py report ~/metal-campaign \
+  --findings findings.md --previous-t1 <report_tip dir> --previous-t2 <audit dir>
+```
+
+### Running part of it
+
+`--tracks 1` runs one track; `--cells t1=softmax:0,gemm:5` times those cells
+instead of the suite (`KERNEL:INDEX`, from `run_metal.py --list`);
+`--extra-cells "t1=KERNEL:@P=V,...;KERNEL:@P=V,..."` replaces the int4 sweep
+with supplementary shapes outside the manifest (';'-separated, since a shape
+holds commas). One phase of one track runs directly with the supervisor:
+
+```bash
+python -m benchmarks.metal.campaign.supervisor --track t1 --phase tune \
+  --out OUT/t1 --cells softmax:0
+python -m benchmarks.metal.campaign.supervisor --track t1 --phase time \
+  --out OUT/t1 --cells softmax:0 --aa helion,mlx
+```
