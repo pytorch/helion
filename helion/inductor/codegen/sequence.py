@@ -20,6 +20,12 @@ search would replay a call that does not run just before it. So does one
 after the second call of a kernel: in ``K(a, b); K(b, c); L(c, d)`` the
 runtime records only ``K(a, b)``, and behind it ``L`` would find in L2 what
 ``K(a, b)`` left, not the ``c`` that ``K(b, c)`` has just written.
+
+When a kernel is called back to back with no intervening GPU launch (as in
+``K(a, b); K(c, d)``), ``note_call()`` updates its definition line to pass
+``followed=True`` to ``helion_in_sequence()`` so the kernel's first call
+still runs inside ``followed_in_sequence(True)`` when no distinct kernel
+names it as ``after``.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ import weakref
 
 from torch._inductor.codegen.wrapper import CommentLine
 from torch._inductor.codegen.wrapper import FreeLine
+from torch._inductor.codegen.wrapper import KernelDefinitionLine
 from torch._inductor.codegen.wrapper import MemoryPlanningLine
 from torch._inductor.utils import LineContext
 
@@ -56,6 +63,17 @@ def _launches(line: object) -> bool:
 
 
 @dataclasses.dataclass
+class _Definition:
+    """A weak reference to a generated Helion kernel definition line, kept so
+    a later back-to-back call of the same kernel can swap in its pre-rendered
+    ``followed=True`` body without retaining the wrapper past compilation."""
+
+    line_ref: weakref.ref[KernelDefinitionLine]
+    followed_body: str
+    followed: bool = False
+
+
+@dataclasses.dataclass
 class _Calls:
     """The Helion kernel calls written so far for one generated module: its
     root wrapper's and those of its subgraphs and graph partitions, which
@@ -67,10 +85,15 @@ class _Calls:
     # line in that wrapper's lines), when it was its kernel's first call;
     # None when it was a later one.
     last: tuple[str, weakref.ref[PythonWrapperCodegen], int] | None = None
+    # The immediately preceding Helion kernel call, first or repeated, used to
+    # detect consecutive calls of the same kernel with no launch between them.
+    prev_call: tuple[str, weakref.ref[PythonWrapperCodegen], int] | None = None
     # The buffers each kernel's first call passed (``_buffer``), by position
     args: dict[str, list[str]] = dataclasses.field(default_factory=dict)
     # The key each kernel's module is loaded under (module_key)
     keys: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The KernelDefinitionLine written for each kernel when tune_in_sequence is on.
+    definitions: dict[str, _Definition] = dataclasses.field(default_factory=dict)
 
 
 _CALLS: weakref.WeakKeyDictionary[PythonWrapperCodegen, _Calls] = (
@@ -131,12 +154,47 @@ def module_key(
     return calls.keys[name]
 
 
+def note_definition(
+    wrapper: PythonWrapperCodegen,
+    name: str,
+    line: object,
+    followed_body: str,
+) -> None:
+    """Record a weak reference to the definition line written for kernel
+    ``name`` along with its pre-rendered ``followed=True`` body so a
+    consecutive repeat call in the same wrapper can swap it in."""
+    if not isinstance(line, KernelDefinitionLine) or line.kernel_name != name:
+        return
+    calls = _CALLS.setdefault(wrapper.get_root_graph(), _Calls())
+    calls.definitions[name] = _Definition(
+        line_ref=weakref.ref(line), followed_body=followed_body
+    )
+
+
 def note_call(wrapper: PythonWrapperCodegen, name: str, args: list[str]) -> None:
     """Record the call of kernel ``name`` with ``args`` just written to
-    ``wrapper``."""
+    ``wrapper``.  When the call directly follows an earlier call of the same
+    kernel in the same wrapper with no intervening GPU launch, mark the
+    kernel's definition ``followed=True`` while its line is alive; a line that
+    its wrapper has already rendered (an earlier graph partition's) keeps the
+    body it was rendered with."""
     calls = _CALLS.setdefault(wrapper.get_root_graph(), _Calls())
+    prev = calls.prev_call
+    if (
+        prev is not None
+        and prev[0] == name
+        and prev[1]() is wrapper
+        and not any(_launches(line) for line in wrapper.lines[prev[2] + 1 : -1])
+    ):
+        defn = calls.definitions.get(name)
+        if defn is not None and not defn.followed:
+            line = defn.line_ref()
+            if line is not None:
+                defn.followed = True
+                line.kernel_body = defn.followed_body
     first = name not in calls.called
     calls.called.add(name)
     calls.last = (name, weakref.ref(wrapper), len(wrapper.lines) - 1) if first else None
+    calls.prev_call = (name, weakref.ref(wrapper), len(wrapper.lines) - 1)
     if first:
         calls.args[name] = list(args)

@@ -6,6 +6,7 @@ import unittest
 import pytest
 import sympy
 import torch
+from torch._inductor import config
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.common import IndentedBuffer
@@ -1417,6 +1418,43 @@ class TestUnrollRuns(TestCase):
         self.assertIn("tmp14 = tmp9.reshape([tile_y, 1])", source)
         self.assertIn("2352*(hl.arange(rdim) // 49)", source)
         self.assertNotIn("tile_q", source)
+
+
+class TestGatherSubscript(TestCase):
+    def test_gather_subscript_for_atomic_add(self):
+        # An embedding-backward atomic_add into [V, E] at tile_x + E * tmp
+        # uses gather_subscript() to keep the trailing tile axis structured so
+        # backends can vectorize along E:
+        #     hl.atomic_add(out0, [tmp..., tile_x], ...)
+        # Without gather_subscript(), store() linearized the address to
+        # tile_x.index + E * tmp.reshape([tile_y, 1]), forcing scalar atomics.
+        def scatter_2d(idx, grad):
+            out = torch.zeros(64, 128, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources = helion_sources(
+                scatter_2d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256, 128),
+            )
+        (atomic_src,) = [s for s in sources if "hl.atomic_add" in s]
+        self.assertRegex(atomic_src, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
+        self.assertNotIn("128*tmp", atomic_src)
+
+        # A 1-D indirect atomic_add has no trailing tile axis and stays flat.
+        def scatter_1d(idx, grad):
+            out = torch.zeros(64, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources_1d = helion_sources(
+                scatter_1d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256),
+            )
+        (atomic_1d,) = [s for s in sources_1d if "hl.atomic_add" in s]
+        self.assertRegex(atomic_1d, r"hl\.atomic_add\(out0, \[tmp\d+\],")
 
 
 if __name__ == "__main__":
