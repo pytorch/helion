@@ -327,6 +327,16 @@ def _staged_operands(
             roles = (block_scaled_aligned_inputs(plan), ())
             if plan.get("tma_output") is True:
                 roles = (roles[0], ("out_idx",))
+        elif kind == "bf16_kv_attention_sm120" and plan.get("q4"):
+            # q4_gs32_zpf16 K and V are the codes views of the packed storage, whose staged copies would not keep the
+            # pairs the launch reads past each row's codes (the launch checks the codes views' alignment and their
+            # scales and offsets views); a runtime-length launch reads the query and writes the output in 16-bit
+            # units
+            roles = (
+                ((), ())
+                if plan.get("lq") is None
+                else (("attn_q_idx",), ("attn_out_idx",))
+            )
         elif kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
             # a runtime-length launch reads the query and writes the output in 16-bit units
             roles = (("attn_k_idx", "attn_v_idx"), ())
@@ -601,6 +611,10 @@ class CuteLaunchDescriptor:
     staged_input_alignment: int
     fastpath_excluded: bool
     static_tensor_maps: tuple[Tcgen05StaticTensorMap, ...]
+    # The positions of the codes, scales and offsets views of each q4_gs32_zpf16 KV storage a BF16-KV attention plan
+    # reads (``q4``), with the rows (``lk * columns``) and kv heads its launch was compiled for: the launcher checks the
+    # views against them and one another, and stages an under-aligned storage, on every call.
+    q4_kv_views: tuple[tuple[int, int, int, int, int], ...] = ()
 
     @staticmethod
     def of(
@@ -699,7 +713,22 @@ class CuteLaunchDescriptor:
                 else STAGED_OPERAND_ALIGNMENT
             ),
             fastpath_excluded=any(
-                plan.get("kind") in FASTPATH_EXCLUDED_KINDS for plan in plans
+                plan.get("kind") in FASTPATH_EXCLUDED_KINDS
+                # the q4 views' checks run on every call (``q4_kv_views``)
+                or (plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("q4"))
+                for plan in plans
+            ),
+            q4_kv_views=tuple(
+                (
+                    cast("int", plan[f"attn_{codes}_idx"]),
+                    cast("int", plan[f"attn_{scales}_idx"]),
+                    cast("int", plan[f"attn_{offsets}_idx"]),
+                    cast("int", plan["lk"]) * cast("int", plan["columns"]),
+                    cast("int", plan["hkv"]),
+                )
+                for plan in plans
+                if plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("q4")
+                for codes, scales, offsets in (("k", "ks", "ko"), ("v", "vs", "vo"))
             ),
             static_tensor_maps=(
                 ()
