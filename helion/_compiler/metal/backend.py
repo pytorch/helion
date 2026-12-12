@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 from typing import TYPE_CHECKING
 from typing import Any
@@ -292,6 +293,32 @@ def _slice_reductions() -> frozenset[int]:
         for info in CompileEnvironment.current().block_sizes
         if info.reduction
     )
+
+
+def _atomic_adds(device_ir: DeviceIR) -> tuple[bool, bool]:
+    """``MetalKernelFacts.atomic_adds`` and ``atomic_collisions``: whether
+    the kernel has ``hl.atomic_add`` calls that ``metal_atomic_combine`` can
+    combine (``atomic_ops.combinable_target``), and whether one of them may
+    give many lanes of a SIMD group one address: it does not give each lane
+    its own (``atomic_ops.lane_distinct``)."""
+    from ...language.atomic_ops import atomic_add
+    from .atomic_ops import combinable_target
+    from .atomic_ops import lane_distinct
+
+    def value(arg: object) -> object:
+        return arg.meta.get("val") if isinstance(arg, torch.fx.Node) else arg
+
+    atomics = [
+        (target, [value(k) for k in index])
+        for graph in device_ir.graphs
+        for node in graph.graph.nodes
+        if node.op == "call_function"
+        and node.target is atomic_add
+        and isinstance(target := value(node.args[0]), torch.Tensor)
+        and isinstance(index := node.args[1], (list, tuple))
+        and combinable_target(target)
+    ]
+    return bool(atomics), not all(itertools.starmap(lane_distinct, atomics))
 
 
 def _widen_k(config: Config, block: int) -> bool:
@@ -1347,6 +1374,13 @@ class MetalBackend(Backend):
         if slice_reductions := _slice_reductions():
             config_spec.backend_facts = dataclasses.replace(
                 kernel_facts(config_spec), slice_reductions=slice_reductions
+            )
+        atomic_adds, atomic_collisions = _atomic_adds(device_ir)
+        if atomic_adds:
+            config_spec.backend_facts = dataclasses.replace(
+                kernel_facts(config_spec),
+                atomic_adds=True,
+                atomic_collisions=atomic_collisions,
             )
 
     def _register_search_surface(

@@ -8,10 +8,13 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.metal import metal_jit
 from helion._compiler.metal.export import capture_metal_launches
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
+from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
@@ -373,3 +376,124 @@ def test_unproven_pairs_are_refused_where_torch_checks_mps_ownership(
     assert metal_jit._atomic_overlaps(args) == ((0, 2),)
     monkeypatch.delattr(torch._C, "_mps_host_alias_storage")
     assert metal_jit._atomic_overlaps(args) == ()
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _tile_2d_add(out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+        hl.atomic_add(out, [tile_m, tile_n], 1.0)
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def _bucket_add_dynamic(out: torch.Tensor, indices: torch.Tensor) -> None:
+    hl.specialize(out.size(0))
+    for tile in hl.tile(indices.size(0)):
+        hl.atomic_add(out, [indices[tile]], 1.0)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _named_cmb(_cmb_lead: torch.Tensor, indices: torch.Tensor) -> None:
+    for tile in hl.tile(indices.size(0)):
+        hl.atomic_add(_cmb_lead, [indices[tile]], 1.0)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _no_atomic(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _bucket_add(out: torch.Tensor, indices: torch.Tensor) -> None:
+    for tile in hl.tile(indices.size(0)):
+        hl.atomic_add(out, [indices[tile]], 1.0)
+
+
+def test_atomic_combine_is_searched_and_its_default_follows_collisions() -> None:
+    # Gathered adds, and adds into an expanded view, may give many lanes one
+    # address; adds at a tile's own index into a contiguous target give each
+    # lane its own.
+    indices = torch.empty(4096, dtype=torch.int64)
+    few = _bucket_add.bind((torch.zeros(37), indices)).config_spec
+    shared = _expanded.bind((torch.zeros(1).expand(67), "relaxed")).config_spec
+    own = _tile_past_end.bind((torch.zeros(8),)).config_spec
+    # Sliding windows: [0, 1] and [1, 0] name one element.  A dim of size 1
+    # and stride 0 names none twice.
+    windows = _tile_2d_add.bind((torch.zeros(8).as_strided((4, 5), (1, 1)),))
+    row = _tile_2d_add.bind((torch.zeros(5).as_strided((1, 5), (0, 1)),))
+    cases = (
+        (few, True),
+        (shared, True),
+        (windows.config_spec, True),
+        (own, False),
+        (row.config_spec, False),
+    )
+    for spec, on in cases:
+        field = spec._flat_fields()["metal_atomic_combine"]
+        assert isinstance(field, EnumFragment)
+        assert field.choices == (on, not on)
+        assert spec.default_config().config.get("metal_atomic_combine", False) is on
+    with pytest.raises(exc.InvalidConfig, match="must be a bool"):
+        few.normalize(helion.Config(block_sizes=[32], metal_atomic_combine=1))
+    # A config without the key adds lane by lane, as before the key, also as
+    # the search takes it in (a seed, a cached config).
+    generation = ConfigGeneration(few)
+    _, seed = generation.transfer_seed(helion.Config(block_sizes=[32], num_warps=4))
+    assert seed.config.get("metal_atomic_combine", False) is False
+    # A kernel without atomic adds has no such key to search.
+    x = torch.empty(64)
+    assert (
+        "metal_atomic_combine" not in _no_atomic.bind((x,)).config_spec._flat_fields()
+    )
+    # Nor a target whose element offsets pass an int, or whose strides a
+    # later call may change: its lanes add alone.
+    wide = torch.empty_strided((2,), (2**31,), device=torch.device("meta"))
+    spec = _expanded.bind((wide, "relaxed")).config_spec
+    assert "metal_atomic_combine" not in spec._flat_fields()
+    msl = render_msl(
+        _expanded,
+        (wide, "relaxed"),
+        helion.Config(**_POINTWISE.config, metal_atomic_combine=True),
+    )
+    assert "simd_broadcast_first" not in msl
+    args = (torch.zeros(37), indices)
+    spec = _bucket_add_dynamic.bind(args).config_spec
+    assert "metal_atomic_combine" not in spec._flat_fields()
+    msl = render_msl(
+        _bucket_add_dynamic,
+        args,
+        helion.Config(block_sizes=[256], num_warps=8, metal_atomic_combine=True),
+    )
+    assert "simd_broadcast_first" not in msl
+
+
+def test_atomic_combine_sums_each_address_per_simd_group() -> None:
+    args = (torch.zeros(37), torch.empty(4096, dtype=torch.int64))
+    base = {"block_sizes": [256], "num_warps": 8}
+    combined = render_msl(
+        _bucket_add, args, helion.Config(**base, metal_atomic_combine=True)
+    )
+    plain = render_msl(
+        _bucket_add, args, helion.Config(**base, metal_atomic_combine=False)
+    )
+    rounds = "_cmb_mine = _cmb_at == ::metal::simd_broadcast_first(_cmb_at);"
+    assert combined.count(rounds) == 2
+    assert combined.count("simd_sum(_cmb_mine ? _cmb_add : -0.0f)") == 2
+    assert "&out[_cmb_at], _cmb_amount," in combined
+    assert combined.count("atomic_fetch_add_explicit") == 1
+    assert "simd_broadcast_first" not in plain
+    assert "atomic_fetch_add_explicit" in _atomic_line(plain)
+    # Under a lane fold too; its names keep clear of the kernel's own.
+    x = torch.empty(8, 67, dtype=torch.bfloat16)
+    folded = render_msl(
+        _scatter,
+        (x, torch.empty(67, dtype=torch.int64), torch.zeros(3)),
+        helion.Config(**_SCATTER.config, metal_atomic_combine=True),
+    )
+    assert "simd_broadcast_first(_cmb_at)" in folded
+    clash = render_msl(
+        _named_cmb, args, helion.Config(**base, metal_atomic_combine=True)
+    )
+    assert "&_cmb_lead[_cmb___at]" in clash
