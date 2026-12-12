@@ -27,11 +27,14 @@ from the graph nodes (``MEMORY_OP_FACT_META``) to hand the seeds the two
 tensors, whose packets they prove; ``root_tile_begins_at_multiple`` is the part
 of that proof the root loop's iterator answers.
 
-``transposed_accesses``, ``batched_layout_stores``,
-``gathered_transposed_stores`` and ``permuted_inner_stores`` serve seeds
-planted on a packet proof and read only the graphs in which the lowering takes
-a tile's lanes as packets (``_packet_graph_ids``): a root loop's, and a
-branch's that codegen folds away.
+``transposed_accesses``, ``rank2_staged_load_stores``,
+``batched_layout_stores``, ``gathered_transposed_stores`` and
+``permuted_inner_stores`` serve seeds planted on a packet proof and read only
+the graphs in which the lowering takes a tile's lanes as packets
+(``_packet_graph_ids``): a root loop's, and a branch's that codegen folds away.
+``rank2_staged_load_stores`` mirrors ``batched_layout_stores`` for rank-2
+pure-tile transposes with no competing opposite-orientation store so the seed
+heuristic can plant 256-thread strided SMEM-staged transpose seeds.
 
 ``rolled_transposed_stores`` is the disagreement of a looped row reduction:
 ``out_t[:, tile_r] = rows.permute(1, 0)`` beside ``x[tile_r, :]``.  The row
@@ -145,6 +148,7 @@ class GatheredTransposedStore(NamedTuple):
     load_lane_dim: int
     load_masked: bool
     load_shifted: bool
+    blocks: tuple[int, ...]
 
 
 class RolledTransposedStore(NamedTuple):
@@ -474,6 +478,60 @@ def _shifted(node: torch.fx.Node, dim: int | None = None) -> bool:
     )
 
 
+def rank2_staged_load_stores(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> list[BatchedLayoutStore]:
+    """Rank-2 pure-tile stores in packet graphs whose contiguous tile differs
+    from a rank-2 load over the same two tiles, with no competing rank-2 store
+    in the opposite orientation.  Returned as ``BatchedLayoutStore`` with empty
+    ``batch`` so ``_rank2_staged_load_seeds`` can seed SMEM-staged transposes
+    for rank-2 kernels too."""
+    from ..device_ir import MEMORY_OP_FACT_META
+
+    spec = env.config_spec
+    if spec.matmul_facts or len(device_ir.phases) > 1:
+        return []
+    found: list[BatchedLayoutStore] = []
+    for graph_id in _packet_graph_ids(device_ir):
+        accesses: list[tuple[MemoryOpFact, tuple[int, int], torch.fx.Node]] = []
+        for node in device_ir.graphs[graph_id].graph.nodes:
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ()):
+                dims = _tile_dims(fact)
+                if dims is not None:
+                    accesses.append((fact, dims, node))
+        store_orientations = {
+            dims for fact, dims, _ in accesses if fact.kind == "store"
+        }
+        for fact, (contiguous, other), node in accesses:
+            if fact.kind != "store" or (other, contiguous) in store_orientations:
+                continue
+            store_lane_dim = fact.subscript_block_ids.index(contiguous)
+            for load, load_dims, load_node in accesses:
+                if load.kind != "load" or load_dims != (other, contiguous):
+                    continue
+                load_lane_dim = load.subscript_block_ids.index(other)
+                found.append(
+                    BatchedLayoutStore(
+                        other,
+                        contiguous,
+                        (),
+                        cast("torch.fx.Node", node.args[0]).meta["val"],
+                        store_lane_dim,
+                        node.args[3] is not None,
+                        _shifted(node),
+                        cast("torch.fx.Node", load_node.args[0]).meta["val"],
+                        load_lane_dim,
+                        _load_masked(env, device_ir, load_node, other),
+                        _shifted(load_node, load_lane_dim),
+                        cast("tuple[int, ...]", fact.subscript_block_ids),
+                        cast("tuple[int, ...]", load.subscript_block_ids),
+                        None,
+                    )
+                )
+                break
+    return found
+
+
 def batched_layout_stores(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> list[BatchedLayoutStore]:
@@ -693,6 +751,7 @@ def gathered_transposed_stores(
                         load_dim,
                         _load_masked(env, device_ir, load_node, other),
                         _shifted(load_node, load_dim),
+                        blocks,
                     )
                 )
     return found
