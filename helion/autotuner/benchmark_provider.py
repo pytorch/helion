@@ -300,9 +300,10 @@ def _raised_by_host_code(error: Exception, compiled: object) -> bool:
     host code raised it outside every launch, and it is none of the errors a
     config or the device is expected to fail with
     (``classify_triton_exception``: out of memory or resources, an
-    unrecoverable runtime error).  A failed ``assert`` of the kernel and a
-    host statement whose call refuses its arguments raise so, as they do in
-    a call that does not autotune.
+    unrecoverable runtime error, the guard of a config laid out for a smaller
+    power-of-2 bucket, ``logger.HINT_BUCKET_REFUSAL``).  A failed ``assert``
+    of the kernel and a host statement whose call refuses its arguments
+    raise so, as they do in a call that does not autotune.
 
     A launch is a call of the host function's ``_launcher``, by the host
     function or by a helper that it hands the launcher to: a frame below

@@ -54,6 +54,7 @@ from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.handoff_evaluation import _assert_exact
+from helion.autotuner.logger import HINT_BUCKET_REFUSAL
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.precompile_future import RemoteError
@@ -1366,6 +1367,32 @@ def test_the_kernels_own_error_for_the_arguments_is_raised_as_it_is(
     # The errors are collected for the baseline only.
     assert baseline.__self__._kernel_errors is None  # pyrefly: ignore[missing-attribute]
     assert _blocks(compiled) == attempts
+
+
+@pytest.mark.parametrize("classification", [None, "warn"])
+def test_a_config_laid_out_for_a_smaller_bucket_is_a_configs_failure(
+    classification: str | None,
+) -> None:
+    # The host code of a config whose layout was sized from the hints of a
+    # smaller power-of-2 bucket refuses the call's arguments (the guard of
+    # `emit_hint_bucket_guard`): the config's failure, which the binding of
+    # the arguments does not have.  Reported as `InvalidConfig`, the search's
+    # failure is what `BoundKernel.autotune` answers by searching on that
+    # binding; raised as the kernel's own error, it ended the call.
+    def runs(config: helion.Config) -> Exception:
+        return RuntimeError(
+            "CuTe kernel compiled for x.size(2) in the power-of-2 bucket 16: "
+            f"{HINT_BUCKET_REFUSAL}; call the Kernel itself (not the compiled "
+            "config) so it rebinds"
+        )
+
+    baseline, compiled = _whole_baseline(runs, classification)
+    with pytest.raises(helion.exc.InvalidConfig) as raised:
+        baseline()
+    assert HINT_BUCKET_REFUSAL in str(raised.value.__cause__)
+    # The attempts of a config's failure: the shrinks of the reference
+    # config, then the sampled config.
+    assert _blocks(compiled) == [8, 4, 2, 1, 16]
 
 
 def _refusing_launcher(*args: object) -> None:
