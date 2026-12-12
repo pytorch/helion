@@ -61,6 +61,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import expert_of
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
@@ -155,14 +156,13 @@ CONFIG = {
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
     "num_stages": 4,
-    "cross_loop_inband_protocol": ["lamport"],
 }
 
 
 def mk_config(bound) -> helion.Config:
     """``CONFIG`` with the per-op and per-loop lists derived from ``bound``: the
-    indexing (``POINTER_ACCESSES``), every loop warp-specialized and DSMEM on the
-    candidates that move ``DSMEM_TENSORS``."""
+    indexing (``POINTER_ACCESSES``), every loop warp-specialized, DSMEM on the
+    candidates that move ``DSMEM_TENSORS`` and Lamport words where in band."""
     spec = bound.config_spec
     accesses = {
         fact.indexing_index: f"{fact.kind} {fact.tensor_name}"
@@ -182,6 +182,7 @@ def mk_config(bound) -> helion.Config:
         cross_loop_dsmem=[
             load.tensor_name in DSMEM_TENSORS for _, load in graph.dsmem_candidates
         ],
+        cross_loop_transport=lamport_transports(bound),
     )
 
 

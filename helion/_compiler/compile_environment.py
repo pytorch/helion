@@ -928,10 +928,6 @@ class CompileEnvironment:
         self._runtime_args: contextvars.ContextVar[tuple[object, ...] | None] = (
             contextvars.ContextVar(f"helion_runtime_args_{id(self)}", default=None)
         )
-        # Set while ``generate_ast`` regenerates a kernel whose tagged peer
-        # transport failed a late precondition (``TaggedPeerFallback``):
-        # its cross-rank pushes keep keyed peer counters.
-        self.tagged_peer_disabled: bool = False
         # Set while ``generate_ast`` regenerates a kernel whose gluon ring the
         # lowering rejected (``RingFallback``): the rejection's reason.
         self.ring_disabled: str | None = None

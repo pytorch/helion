@@ -70,7 +70,7 @@ if _get_backend() != "triton" or not gluon_api_available():
 
 from helion._compiler import cross_loop_dsmem
 from helion._compiler import loop_dependency_checker
-from helion._compiler.cross_loop_codegen import TaggedPeerFallback
+from helion._compiler.cross_loop_codegen import TaggedRefusal
 from helion._compiler.cross_loop_codegen import _allocation
 from helion._compiler.cross_loop_codegen import _argument_allocations
 from helion._compiler.device_function import SyncRole
@@ -1838,6 +1838,44 @@ class TestTmemPrefetch(TestCase):
 @pytest.mark.usefixtures("fake_group")
 class TestRingTimeline(TestCase):
     @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_an_explicit_transport_survives_a_merge(self) -> None:
+        """A transport a config spells out stays when the config is merged into
+        one with a ring, even where it was the rule pick (z on counters
+        without a ring); the default config spells none, so the merge takes
+        the ring config's pick (z's mirror)."""
+        world, m, k, n = 4, 128, 64, 128
+        bf16 = torch.bfloat16
+        args = (
+            torch.zeros(m, world * k, dtype=bf16),
+            torch.zeros(256),
+            torch.ones(m, k, dtype=bf16),
+            torch.ones(world * k, n, dtype=bf16),
+            torch.zeros(256),
+            dist.group.WORLD.group_name,
+            0,
+        )
+        kernel = helion.kernel(
+            tagged_ring_exchange_kernel.fn,
+            autotune_effort="none",
+            static_shapes=True,
+            backend="gluon",
+        )
+        with gluon_cpu_codegen():
+            bound = kernel.bind(args)
+            spec = bound.config_spec
+            config = spec.default_config().config
+            config.pop("range_warp_specializes")
+            self.assertNotIn("cross_loop_transport", config)
+            names = [entry.name for entry in spec.cross_loop_transport_entries]
+            self.assertEqual(names, ["z/z_peers", "peers/symm"])
+            explicit = {**config, "cross_loop_transport": ["counter", "tagged"]}
+            spec.normalize(explicit)
+            ruled = bound.to_triton_code(helion.Config(**{**config, **TAGGED_RING}))
+            kept = bound.to_triton_code(helion.Config(**{**explicit, **TAGGED_RING}))
+        self.assertEqual(ruled.count("_helion_ring.tagged_load("), 2)
+        self.assertNotIn("_helion_ring.tagged_load(", kept)
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_entry_clock_joins_the_launch_state(self) -> None:
         """A timeline keeps a ring megakernel with peer launch state: only its
         entry clock joins the launch state's function, ahead of every epoch
@@ -2394,7 +2432,7 @@ class TestWorkerRegisters(TestCase):
         )
         self.assertEqual(gluon_ring._body_registers(4, ring, [40, 104, 104, 48]), 256)
         # An 8-warp body would lose registers to the added warpgroup: no tagging.
-        with self.assertRaises(TaggedPeerFallback):
+        with self.assertRaises(TaggedRefusal):
             gluon_ring._poller_registers(8, ring, floors, [1, 2], extra)
 
     def test_worker_registers_by_hand(self) -> None:

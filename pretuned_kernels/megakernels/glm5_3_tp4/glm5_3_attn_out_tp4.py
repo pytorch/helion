@@ -73,6 +73,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
@@ -127,7 +128,6 @@ CONFIG = {
     # step (the tail holds all 8 tiles beside a one-buffer accumulator ring),
     # so no slot holds a weight box.
     "num_stages": 8,
-    "cross_loop_inband_protocol": ["lamport"],
 }
 
 
@@ -148,9 +148,7 @@ def mk_config(bound) -> helion.Config:
     config = dict(CONFIG)
     # Lamport for every in-band transport of the binding (the all-reduce, and
     # with ``route`` the ranks' router terms).
-    config["cross_loop_inband_protocol"] = ["lamport"] * len(
-        default["cross_loop_inband_protocol"]
-    )
+    config["cross_loop_transport"] = lamport_transports(bound)
     if len(default["block_sizes"]) < len(CONFIG["block_sizes"]):
         # ``route=False``: the router fold's roots are empty, so their K loops
         # (block sizes 8 and 10) and its attention term's prefetch are gone.

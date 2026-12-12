@@ -55,7 +55,7 @@ from ..compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import warn_dropped
 from ..cross_loop_codegen import DESCRIPTOR_LOADS
-from ..cross_loop_codegen import TaggedPeerFallback
+from ..cross_loop_codegen import TaggedRefusal
 from ..cross_loop_codegen import _access_allocations
 from ..cross_loop_codegen import _all_names
 from ..cross_loop_codegen import _allocation
@@ -882,7 +882,7 @@ def _poller_registers(
     ctas: int = 1,
 ) -> list[int]:
     """Worker budgets once the tagged pollers (``added``: the extra ones) take what
-    the body leaves unused; raises ``TaggedPeerFallback`` if they cannot."""
+    the body leaves unused; raises ``TaggedRefusal`` if they cannot."""
     body = _body_registers(body_warps, workers, registers, ctas)
     while all(registers[i] + 8 <= MAX_REGISTERS for i in polling):
         more = [r + 8 * (i in polling) for i, r in enumerate(registers)]
@@ -895,7 +895,7 @@ def _poller_registers(
     )
     held = min(registers[i] for i in polling)
     if body < plain_body or held < _WORKER_REGS:
-        raise TaggedPeerFallback(
+        raise TaggedRefusal(
             f"tagged pollers would take body registers ({body} < {plain_body}) "
             f"or hold their words in {held}"
         )
@@ -1231,7 +1231,7 @@ class RingLowering:
         swizzle: bool,
     ) -> tuple[str, tuple[int, ...]] | None:
         """A tagged load's producer arguments (words, first word, epoch) and
-        geometry, else None; raises TaggedPeerFallback for a tile it cannot poll."""
+        geometry, else None; raises TaggedRefusal for a tile it cannot poll."""
         access = tagged_access(state)
         if access is None:
             return None
@@ -1243,7 +1243,7 @@ class RingLowering:
         strides = tagged_tile(state, tensor, access, lanes, box)
         descriptor = self._descriptor(tensor, indexing, swizzle)
         if descriptor.permutation is not None or not swizzle:
-            raise TaggedPeerFallback(
+            raise TaggedRefusal(
                 f"T6: {access.tensor_name}: a ring operand not in an unpermuted, "
                 "swizzled slot"
             )
@@ -1255,7 +1255,7 @@ class RingLowering:
             index = cast("torch.fx.Node", state.fx_node).args[1]
             assert isinstance(index, (list, tuple))
             if rows != [last - 1] or index[-2] != slice(None):
-                raise TaggedPeerFallback(
+                raise TaggedRefusal(
                     f"{access.tensor_name}: a consumer tile of part of a row block"
                 )
             presence, chunk, chunks = mirror.presence, mirror.chunk, mirror.chunks
@@ -2293,7 +2293,7 @@ class RingLowering:
             if not any(s.tagged for s in mine):
                 continue
             if not all(s.tagged for s in mine):
-                raise TaggedPeerFallback(
+                raise TaggedRefusal(
                     "T6: a ring step's operands of one group mix tagged and TMA ones"
                 )
             tagged |= {f"{s.name}_box": cast("tuple[int, ...]", s.tagged) for s in mine}
@@ -4330,10 +4330,6 @@ def _after_entry_prefetch(body: list[ast.stmt], state: set[str]) -> int:
 class GluonRegeneration(RetryPolicy):
     """Generate a gluon kernel again without what its codegen rejected.
 
-    - Tagged peer transport (``cross_loop_codegen``) is picked from the
-      dependency graph; when a precondition only codegen can check fails
-      (``TaggedPeerFallback``), the cross-rank pushes keep keyed peer counters
-      (``env.tagged_peer_disabled``).
     - A ring the lowering rejects (``RingFallback``) leaves the kernel's loads
       plain (``env.ring_disabled``, the rejection's reason).
     - Operand fills the ring rejects (``RingFillFallback``) leave the ring and
@@ -4344,24 +4340,16 @@ class GluonRegeneration(RetryPolicy):
     is invalid, ``DsmemRefusal``.)
     """
 
-    signals: tuple[type[BaseException], ...] = (
-        TaggedPeerFallback,
-        RingFallback,
-        RingFillFallback,
-    )
+    signals: tuple[type[BaseException], ...] = (RingFallback, RingFillFallback)
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
         env = CompileEnvironment.current()
-        saved = env.tagged_peer_disabled, env.ring_disabled, env.ring_fills_disabled
+        saved = env.ring_disabled, env.ring_fills_disabled
         try:
             yield
         finally:
-            (
-                env.tagged_peer_disabled,
-                env.ring_disabled,
-                env.ring_fills_disabled,
-            ) = saved
+            env.ring_disabled, env.ring_fills_disabled = saved
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -4373,23 +4361,18 @@ class GluonRegeneration(RetryPolicy):
             log.info("gluon ring fills disabled: %s", signal)
             env.ring_fills_disabled = str(signal) or "rejected"
             return config
-        ring = isinstance(signal, RingFallback)
-        if env.ring_disabled if ring else env.tagged_peer_disabled:
+        if env.ring_disabled:
             return None
-        what = "gluon ring" if ring else "tagged peer transport"
-        log.info("%s disabled: %s", what, signal)
-        if ring:
-            # The reason (finalize_ring names it), never empty: a set flag.
-            env.ring_disabled = str(signal) or "rejected"
-            if config.get("cross_loop_pipeline") is not None:
-                # A megakernel's ring: num_stages is its depth.
-                warn_dropped(
-                    "num_stages",
-                    config.num_stages,
-                    f"its Gluon ring falls back: {env.ring_disabled}",
-                )
-        else:
-            env.tagged_peer_disabled = True
+        log.info("gluon ring disabled: %s", signal)
+        # The reason (finalize_ring names it), never empty: a set flag.
+        env.ring_disabled = str(signal) or "rejected"
+        if config.get("cross_loop_pipeline") is not None:
+            # A megakernel's ring: num_stages is its depth.
+            warn_dropped(
+                "num_stages",
+                config.num_stages,
+                f"its Gluon ring falls back: {env.ring_disabled}",
+            )
         return config
 
 

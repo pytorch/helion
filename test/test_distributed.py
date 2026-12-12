@@ -732,7 +732,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         key = tile_dependency.LAMPORT_KEYS[dtype] - (1 << 8 * dtype.itemsize)
         bits = torch.int16 if dtype.itemsize == 2 else torch.int32
         keys = (
-            {"cross_loop_inband_protocol": ["lamport"], "block_sizes": [128, 128]}
+            {"cross_loop_transport": ["lamport"], "block_sizes": [128, 128]}
             if "lamport" in variant
             else {}
         )
@@ -2354,29 +2354,36 @@ class TestDistributedTileDependencies(TestCase):
             return any("ring_put(" in line and "z_ring_desc" in line for line in lines)
 
         self.assertFalse(puts_z(code))
-        with patch.object(bound.env, "tagged_peer_disabled", True):
-            dense = bound.to_triton_code(ring)
+        entries = bound.config_spec.cross_loop_transport_entries
+        self.assertEqual([e.name for e in entries if e.mirror], ["z/z_peers"])
+        counters = ["counter" if e.mirror else "tagged" for e in entries]
+        dense = bound.to_triton_code(
+            helion.Config(**{**config, **TAGGED_RING, "cross_loop_transport": counters})
+        )
         self.assertNotIn("tagged_load", dense)
         self.assertTrue(puts_z(dense))
         # The tagged pushes, beside the inband exchange's.
         push = "st.relaxed.sys.global.v2.u64"
         self.assertGreater(code.count(push), dense.count(push))
 
-        # A late tagged failure regenerates exactly the peer-counter kernel.
-        with patch.object(
-            cross_loop_codegen, "tagged_coverage_failure", lambda *_: "T4: forced"
+        # A late tagged failure refuses the config: no silent counters.
+        with (
+            patch.object(
+                cross_loop_codegen, "tagged_coverage_failure", lambda *_: "T4: forced"
+            ),
+            self.assertRaisesRegex(helion.exc.InvalidConfig, "T4: forced"),
         ):
-            self.assertEqual(bound.to_triton_code(ring), dense)
+            bound.to_triton_code(ring)
 
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     def test_tagged_masked_guarded_codegen(self) -> None:
         """A push under the root's guard travels tagged with row presence words,
         which the guard's skipped tasks mark, whatever the consumer's bound; a
-        push outside the guard keeps peer counters, as does one of a tile per
-        task; every rank picks the same transport and launches check shares."""
+        push under another branch refuses the config, and one of a tile per
+        task keeps peer counters; every rank picks the same transport and
+        launches check shares."""
         if not supports_gluon():
             self.skipTest(f"the gluon ring needs {GLUON_REQUIREMENT}")
-        from helion._compiler.triton import gluon_ring  # needs Triton >= 3.8
 
         ring = {
             "indexing": "tensor_descriptor",
@@ -2397,14 +2404,7 @@ class TestDistributedTileDependencies(TestCase):
             bound = tagged_masked_guarded_kernel.bind(args)
             config = bound.config_spec.default_config().config
             config.pop("range_warp_specializes", None)
-            with patch.object(gluon_ring.log, "info") as info:
-                generated = bound.to_triton_code(helion.Config(**{**config, **ring}))
-            fallbacks = [
-                f"tagged peer transport disabled: {call.args[2]}"
-                for call in info.call_args_list
-                if call.args[1:2] == ("tagged peer transport",)
-            ]
-            return generated + "".join(fallbacks)
+            return bound.to_triton_code(helion.Config(**{**config, **ring}))
 
         def skip_marks(generated: str) -> int:
             """Row presence words a guard-skipped task marks (no rows)."""
@@ -2420,13 +2420,11 @@ class TestDistributedTileDependencies(TestCase):
         self.assertIn("tagged_presence", tagged)
         self.assertEqual(skip_marks(tagged), 1)
         self.assertIn("_persistent_state_rank_shares=(0,)", tagged)
-        self.assertNotIn("tagged peer transport disabled", tagged)
         # The consumer skipping on another bound, an unmasked push (every row):
         # the guard's skipped tasks mark their tiles either way.
         for variant, rank, share in (("", 1, 1), ("bound", 0, 0), ("unmasked", 0, 0)):
             with self.subTest(variant=variant, rank=rank):
                 generated = code(variant, rank)
-                self.assertNotIn("tagged peer transport disabled", generated)
                 self.assertEqual(skip_marks(generated), 1)
                 self.assertIn(f"_persistent_state_rank_shares=({share},)", generated)
                 if variant == "unmasked":
@@ -2434,10 +2432,11 @@ class TestDistributedTileDependencies(TestCase):
         # Every rank pushing the same columns is tagged on every rank too (the
         # same transport): the first launch rejects the shares.
         self.assertIn("_persistent_state_rank_shares=(0,)", code("share", rank=1))
-        generated = code("branch")
+        # A rule only codegen checks refuses the config (z's entry may say
+        # "counter"); nothing falls back.
         rule = "T4: z: a push under a branch that is not the root's guard"
-        self.assertIn(f"tagged peer transport disabled: {rule}", generated)
-        self.assertNotIn("tagged_load", generated)
+        with self.assertRaisesRegex(helion.exc.InvalidConfig, re.escape(rule)):
+            code("branch")
         # Tasks sharing a tile would race on its row presence words, guarded or
         # masked.
         rule = "T1: a masked or guard-skipped push writes one tile per task"

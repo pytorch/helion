@@ -113,6 +113,7 @@ def describe_config_space(config_spec: ConfigSpec) -> str:
     """Build a human-readable description of the tunable config space."""
     from ..block_id_sequence import BlockIdSequence
     from ..config_fragment import ListOf
+    from ..config_fragment import ListOfChoices
 
     lines: list[str] = []
     for key, field in config_spec._flat_fields().items():
@@ -130,6 +131,9 @@ def describe_config_space(config_spec: ConfigSpec) -> str:
                 lines.append(f"  {key}: list of 1 x {items[0]}")
             else:
                 lines.append(f"  {key}: [{', '.join(items)}]")
+        elif isinstance(field, ListOfChoices):
+            items = [describe_fragment(field.position(i)) for i in range(field.length)]
+            lines.append(f"  {key}: [{', '.join(items)}]")
         elif isinstance(field, ListOf):
             lines.append(
                 f"  {key}: list of {field.length} x {describe_fragment(field.inner)}"

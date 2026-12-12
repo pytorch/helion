@@ -59,6 +59,7 @@ from .tile_dependency import TileDependencyKind
 from .tile_dependency import _concrete_integer
 from .tile_dependency import _entry_position
 from .tile_dependency import _logical_expression_bounds
+from .tile_dependency import configured_transports
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import instantiate_coordinate_domains
 from .tile_dependency import nested_logical_axes
@@ -1890,8 +1891,8 @@ class Scatter:
 # * T1-T3 and T5 of ``tile_dependency._tagged_failure`` on the graph: one push
 #   per task to every rank, a dense tensor all accesses share, one later
 #   consumer root, the parity credit;
-# * here, a native Gluon ring kernel (``Config.ring_depth``), whose producers poll
-#   the words;
+# * a native Gluon ring kernel (``Config.ring_depth``), whose producers poll the
+#   words (normalize refuses a mirror's tagged words without one);
 # * in ``peer_state``: T7, each rank pushing one share of the tensor (the
 #   launcher checks at the first launch that the ranks' shares differ), and
 #   mirrors within the inband push budget;
@@ -1901,10 +1902,10 @@ class Scatter:
 #   ring producer fills (``gluon_ring``), whole mirror words tiling the tensor;
 # * in ``gluon_ring``: the pollers' registers come from what the body leaves.
 #
-# A failed rule regenerates the kernel with keyed peer counters
-# (``generate_ast``).  The push still stores the tile to every rank's copy, after
-# its words and unordered (nothing in the launch reads the copy, and no rank
-# waits for those stores): the copy holds what peer counters leave once the
+# A failed rule refuses the config (``TaggedRefusal``); its ``cross_loop_transport``
+# entry may say "counter".  The push still stores the tile to every rank's copy,
+# after its words and unordered (nothing in the launch reads the copy, and no
+# rank waits for those stores): the copy holds what peer counters leave once the
 # pushing ranks' launches complete, which a later reader on another rank must
 # order itself after.  Inside the launch, rows no rank pushes read as zeros,
 # where peer counters read the copy's earlier contents (exact semantics cost a
@@ -1923,54 +1924,31 @@ class Scatter:
 # whatever the guards' bounds on each rank.
 
 
-class TaggedPeerFallback(exc.Base):
-    """A tagged-transport precondition failed during codegen: regenerate the kernel
-    with keyed peer counters."""
+class TaggedRefusal(exc.InvalidConfig):
+    """A mirror's tagged words break a rule only codegen checks: the config is
+    invalid (the autotuner drops it; a pinned config fails)."""
 
-    def report(self) -> str:
-        return f"tagged peer transport fallback: {self}"
-
-
-def tagged_allocations(device_function: DeviceFunction) -> frozenset[int]:
-    """The allocations this config sends as tagged words."""
-    if device_function.tagged_allocation_ids is None:
-        device_function.tagged_allocation_ids = frozenset(
-            _select_tagged(device_function)
-        )
-    return device_function.tagged_allocation_ids
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"cross_loop_transport: a mirror's tagged words: {reason}")
 
 
 def tagged_codegen_graph(device_function: DeviceFunction) -> TileDependencyGraph | None:
-    """The dependency graph whose transport is "tagged" (or "cluster") for the
-    allocations this config enables."""
+    """The dependency graph under this config's transports
+    (``cross_loop_transport``) and launch clusters (``cross_loop_dsmem``)."""
     if device_function.codegen_dependency_graph is None:
         graph = HostFunction.current().device_ir.tile_dependency_graph
         if graph is None:
             return None
-        tagged = tagged_allocations(device_function)
-        cluster = frozenset(dsmem_transports(device_function))
-        device_function.codegen_dependency_graph = (
-            dataclasses.replace(
-                graph, tagged_allocation_ids=tagged, dsmem_load_ids=cluster
-            )
-            if tagged or cluster
-            else graph
-        )
+        graph = graph.with_transports(configured_transports(device_function.config))
+        # A ring producer polls a mirror's words into its slots (``gluon_ring``
+        # sizes the pollers' warps and registers).
+        if graph.tagged_allocation_ids and device_function.ring is None:
+            fallback = CompileEnvironment.current().ring_disabled
+            raise TaggedRefusal(f"no Gluon ring polls them (it fell back: {fallback})")
+        if cluster := frozenset(dsmem_transports(device_function)):
+            graph = dataclasses.replace(graph, dsmem_load_ids=cluster)
+        device_function.codegen_dependency_graph = graph
     return device_function.codegen_dependency_graph
-
-
-def _select_tagged(device_function: DeviceFunction) -> list[int]:
-    graph = HostFunction.current().device_ir.tile_dependency_graph
-    if (
-        graph is None
-        or not graph.tagged_candidate_ids
-        or CompileEnvironment.current().tagged_peer_disabled
-        # A ring producer polls the words into its slots, in a native Gluon ring
-        # megakernel (where ``gluon_ring`` sizes the pollers' warps and registers).
-        or device_function.ring is None
-    ):
-        return []
-    return sorted(graph.tagged_candidate_ids)
 
 
 def tagged_coverage_failure(
@@ -2165,14 +2143,13 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
 
     mailboxes: dict[int, Mailbox] = {}
     words = 0
-    # One protocol per Lamport candidate, in allocation id order.
-    choices = cast("list[str]", config.config.get("cross_loop_inband_protocol") or [])
+    # The mailboxes the config sends as Lamport words, by entry.
     enabled = {
         allocation_id: entry
-        for entry, (allocation_id, choice) in enumerate(
-            zip(sorted(graph.lamport_candidate_ids), choices, strict=False)
+        for entry, (allocation_id, value) in enumerate(
+            configured_transports(config).items()
         )
-        if choice == "lamport"
+        if value == "lamport"
     }
     for allocation_id in sorted(graph.inband_allocation_ids):
         # Sub-word elements share a tagged word when tile rows align to it; a
@@ -2184,7 +2161,7 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
         lamport = allocation_id in enabled and row % (8 // itemsize) == 0
         if allocation_id in enabled and not lamport:
             raise exc.InvalidConfig(
-                f"cross_loop_inband_protocol[{enabled[allocation_id]}]='lamport': "
+                f"cross_loop_transport[{enabled[allocation_id]}]='lamport': "
                 f"{store.tensor_name}'s tiles' rows of {row} elements do not fill "
                 "8-byte words"
             )
@@ -2204,7 +2181,7 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
         store = graph.tagged_stores(allocation_id)[0]
         share = _pushed_share(graph, store, block_size, world_size)
         if share is None:
-            raise TaggedPeerFallback(
+            raise TaggedRefusal(
                 f"T7: {store.tensor_name}: each rank pushes a share of one dim"
             )
         assert store.dtype is not None
@@ -2240,7 +2217,7 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
     # Two mirrors per tagged allocation, 8 bytes a word, in every rank's state:
     # tagged words within the inband pushes' budget.
     if 16 * sum(m.words for m in mirrors.values()) > _INBAND_PUSH_BYTES:
-        raise TaggedPeerFallback("tagged mirrors past their budget")
+        raise TaggedRefusal("tagged mirrors past their budget")
     scatters, scatter_roots, flag = _scatter_layout(
         graph, block_size, world_size, words
     )
@@ -2392,7 +2369,7 @@ def _presence_layout(
         and row % lanes == 0
         and (shape[-1] // lanes) % (row // lanes) == 0
     ):
-        raise TaggedPeerFallback(
+        raise TaggedRefusal(
             f"{store.tensor_name}: a masked or guarded push of one row block of "
             "whole words"
         )
@@ -3523,9 +3500,9 @@ def emit_cross_loop_schedule(
     # Guard-skipped tasks mark their inband scatter done words from each
     # worker's lanes, which static and claimed roots keep; packets have none (a
     # ring kernel regenerated without its ring runs static).
-    if (
-        dispatch_mode == "dynamic"
-        and CompileEnvironment.current().config_spec.inband_scatter
+    if dispatch_mode == "dynamic" and any(
+        dependency_graph.scatter_position(allocation_id) is not None
+        for allocation_id in dependency_graph.inband_allocation_ids
     ):
         dispatch_mode = "static"
 
@@ -4643,7 +4620,7 @@ def emit_cross_loop_schedule(
     if tagged := dependency_graph.tagged_allocation_ids:
         failure = tagged_coverage_failure(dependency_graph, tagged, guarded_extents)
         if failure is not None:
-            raise TaggedPeerFallback(failure)
+            raise TaggedRefusal(failure)
     # Consumers wait on one done word per scatter task (or skip mark) per launch.
     for root in {} if peer is None else peer.scatter_roots:
         extent = guarded_extents.get(root)
@@ -6158,7 +6135,7 @@ def emit_cross_loop_schedule(
         for dim in range(len(store.tensor_shape)):
             interval = task_interval(store, dim, root_domains[store.root])
             if interval is None:
-                raise TaggedPeerFallback(
+                raise TaggedRefusal(
                     f"T4: {store.tensor_name}: a skipped task's tile is unknown"
                 )
             stride = _concrete_integer(

@@ -326,7 +326,7 @@ class TritonBackend(Backend):
             # pipelines emit PTX waits and stay NVIDIA-only, see
             # cross_loop_pipelines().
             return self.uses_triton_compiler
-        if key == "cross_loop_inband_protocol":
+        if key == "cross_loop_transport":
             # distributed_ops lowers the in-band transport.
             return self.uses_triton_compiler and not _compat.is_hip()
         if key in ("load_cache_modifiers", "store_cache_modifiers"):

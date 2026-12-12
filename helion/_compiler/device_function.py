@@ -613,9 +613,8 @@ class DeviceFunction:
         self.inband_polls: list[InbandPoll] = []
         self.inband_access_ids: set[int] = set()
         self.inband_scatter_done: dict[int, str] = {}
-        # Tagged peer transport (cross_loop_codegen): the allocations this config
-        # sends as tagged words and the graph whose transport says so.
-        self.tagged_allocation_ids: frozenset[int] | None = None
+        # The dependency graph under this config's transports
+        # (``cross_loop_codegen.tagged_codegen_graph``).
         self.codegen_dependency_graph: TileDependencyGraph | None = None
         # The roots before which the megakernel codegen ran hl.prefetch_code()
         # (``CompileEnvironment.prefetch_code_sites``); the others run at entry.
