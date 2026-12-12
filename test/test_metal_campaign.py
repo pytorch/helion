@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -11,6 +13,7 @@ from unittest.mock import patch
 
 from benchmarks.metal import manifest
 from benchmarks.metal.campaign import protocol
+from benchmarks.metal.campaign import reduce
 from benchmarks.metal.campaign import supervisor
 from benchmarks.metal.campaign import trace
 from benchmarks.metal.campaign import track1
@@ -402,6 +405,200 @@ class TestTimerBuild(unittest.TestCase):
     def test_cache_directory_follows_the_bench_home(self) -> None:
         with patch.dict("os.environ", {"HELION_METAL_BENCH_HOME": "/x/y"}):
             self.assertEqual(trace.cache_dir(), Path("/x/y/cbtrace"))
+
+
+def _record(
+    cell: str, label: str, params: dict, ratio: float, status: str = "ok"
+) -> dict:
+    """A dual-regime time record: Helion 1 ms, MLX ``ratio`` ms, every metric."""
+    names = ["helion", "mlx"]
+    blocks = [
+        _block(r, {"helion": (1.0, 1.0), "mlx": (ratio, ratio)})
+        for r in ("hold", "handoff")
+        for _ in range(3)
+    ]
+    by_regime = {
+        r: protocol.summarize([b for b in blocks if b["regime"] == r], names, "helion")
+        for r in ("hold", "handoff")
+    }
+    return {
+        "cell": cell,
+        "label": label,
+        "params": params,
+        "status": status,
+        "providers": {n: {"status": "ok"} for n in names},
+        "protocol": {"foreign_proc_pct": 80.0, "foreign_total_pct": 300.0},
+        "timing": {
+            "blocks": blocks,
+            "regimes": ["hold", "handoff"],
+            "blocks_per_regime": 3,
+            "clean_by_regime": {"hold": 3, "handoff": 3},
+            "clean_blocks": 6,
+            "summary_by_regime": by_regime,
+            "summary": protocol.combine_regimes(by_regime, names, "helion"),
+        },
+    }
+
+
+def _synthetic_run(test: unittest.TestCase) -> Path:
+    """A run directory with four Track 1 records (one supplementary)."""
+    tmp = Path(tempfile.mkdtemp())
+    test.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+    time_dir = tmp / "t1" / "time"
+    time_dir.mkdir(parents=True)
+    cells = {
+        "softmax:0": ("(2, 4)", {"M": 2, "N": 4}, 2.0),
+        "softmax:5": ("(2, 8)", {"M": 2, "N": 8}, 0.5),
+        "gemm:5": ("(4, 4, 4)", {}, 4.0),
+        # Supplementary shapes never enter the operator or suite figures.
+        "int4_gemm:@B=1,L=1,K=8,N=8": ("@", {"B": 1, "L": 1, "K": 8, "N": 8}, 9.0),
+    }
+    for cell, (label, params, ratio) in cells.items():
+        path = time_dir / (cell.replace(":", "__") + ".json")
+        path.write_text(json.dumps(_record(cell, label, params, ratio)))
+    return tmp
+
+
+class TestReduce(unittest.TestCase):
+    def test_operator_and_suite_geomeans(self) -> None:
+        tmp = _synthetic_run(self)
+        reduce.main(["--t1", str(tmp / "t1"), "--out", str(tmp / "out")])
+        red = json.loads((tmp / "out" / "reduced.json").read_text())
+        table = {r["kernel"]: r for r in red["tables"]["legacy_issue"]}
+        self.assertAlmostEqual(table["softmax"]["geomean"], 1.0)
+        self.assertEqual(table["softmax"]["at_or_above_1"], 1)
+        self.assertEqual((table["softmax"]["min"], table["softmax"]["max"]), (0.5, 2.0))
+        suite = red["suite"]["legacy_issue"]
+        self.assertEqual(suite["shapes"], 3)
+        self.assertAlmostEqual(suite["geomean"], math.exp(math.log(4.0) / 3))
+        self.assertIsNone(suite["rope_baseline"])  # no RoPE cell here
+        for metric in ("gpu", "wall"):
+            self.assertAlmostEqual(
+                red["suite"][f"legacy_{metric}"]["geomean"], suite["geomean"]
+            )
+        self.assertEqual(red["t1_statuses"], {"ok": 4})
+        self.assertEqual(red["gates"], [[80.0, 300.0]])
+        self.assertEqual(len(red["fig3"]["int4_sweep"]), 1)
+        self.assertAlmostEqual(red["wake"]["t1:helion"]["median"], 0.05)
+        rows = (tmp / "out" / "t1_cells.csv").read_text().splitlines()
+        self.assertEqual(len(rows), 1 + 4)
+
+    def test_a_record_without_its_cell_keeps_its_status(self) -> None:
+        tmp = _synthetic_run(self)
+        # Written by a worker that died before the supervisor filled it in.
+        (tmp / "t1" / "time" / "softmax__9.json").write_text(
+            json.dumps({"phase": "time", "status": "timeout"})
+        )
+        reduce.main(["--t1", str(tmp / "t1"), "--out", str(tmp / "out")])
+        red = json.loads((tmp / "out" / "reduced.json").read_text())
+        self.assertEqual(red["t1_statuses"], {"ok": 4, "timeout": 1})
+
+    def test_aa_arm_is_paired_in_the_providers_regime(self) -> None:
+        # The arm runs 10% slower than Helion under hold and 30% slower under
+        # handoff; Helion's own figure comes from hold, so its A/A pairs do.
+        names = ["helion", "helion_aa", "mlx"]
+        times = {
+            "hold": {"helion": (1.0, 1.0), "helion_aa": (1.1, 1.1), "mlx": (4.0, 4.0)},
+            "handoff": {
+                "helion": (2.0, 2.0),
+                "helion_aa": (2.6, 2.6),
+                "mlx": (3.0, 3.0),
+            },
+        }
+        blocks = [_block(r, times[r]) for r in ("hold", "handoff") for _ in range(3)]
+        by_regime = {
+            r: protocol.summarize(
+                [b for b in blocks if b["regime"] == r], names, "helion"
+            )
+            for r in ("hold", "handoff")
+        }
+        timing = {
+            "blocks": blocks,
+            "summary_by_regime": by_regime,
+            "summary": protocol.combine_regimes(by_regime, names, "helion"),
+        }
+        self.assertEqual(
+            timing["summary"]["providers"]["helion"]["issue_regime"], "hold"
+        )
+        ratios = reduce.aa_ratios(timing, "helion_aa", "helion", "issue")
+        self.assertEqual(_round(ratios), [1.1, 1.1, 1.1])
+
+
+@unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")
+class TestReport(unittest.TestCase):
+    def test_report_renders_from_reduced_records(self) -> None:
+        from benchmarks import run_metal_campaign
+        from benchmarks.metal.campaign import report
+
+        tmp = _synthetic_run(self)
+        out = tmp / "report"
+        reduce.main(["--t1", str(tmp / "t1"), "--out", str(out)])
+        # No environment.json: the machine and commit are reported unknown.
+        pins = run_metal_campaign.pins_for_run(tmp)
+        self.assertEqual(
+            pins["pinned_versions"]["helion_ref"], "unknown (no environment.json)"
+        )
+        (out / "pins.json").write_text(json.dumps(pins))
+        report.main([str(out), "--out", str(out)])
+        text = (out / "report.md").read_text()
+        for heading in (
+            "## How to read the numbers",
+            "## TL;DR",
+            "## Numbers to update in the draft",
+            "## Every Track 1 baseline",
+            "## Method",
+        ):
+            self.assertIn(heading, text)
+        with self.assertRaises(SystemExit):
+            report.main([str(out), "--out", str(out), "--findings", str(tmp / "no.md")])
+        # Latency leads; no RoPE cell, so no RoPE baseline is named.
+        tldr = text.split("## TL;DR")[1].splitlines()[2]
+        self.assertIn("by latency", tldr)
+        self.assertNotIn("RoPE", tldr)
+        both = {"latency": "mlx", "GPU time": "mlx"}
+        self.assertEqual(report.rope_phrase(both), "; RoPE against MLX's composed ops")
+        self.assertEqual(
+            report.rope_phrase({"latency": "mlx", "GPU time": "mx.fast.rope"}),
+            "; RoPE against MLX's composed ops by latency, mx.fast.rope by GPU time",
+        )
+        self.assertEqual(report.rope_phrase({"latency": None}), "")
+        self.assertEqual(
+            report.table(["cell", "reason"], [["x:0", "TypeError: | for str"]]),
+            "| cell | reason |\n|---|---|\n| x:0 | TypeError: \\| for str |",
+        )
+        self.assertEqual(
+            report.rope_phrase({"latency": None, "GPU time": "mx.fast.rope"}),
+            "; RoPE against mx.fast.rope by GPU time",
+        )
+
+
+class TestProvenance(unittest.TestCase):
+    def test_a_resumed_run_keeps_its_provenance(self) -> None:
+        from benchmarks import run_metal_campaign as rmc
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        env = {
+            "helion_commit": "abc",
+            "machine": {"id": "m1", "chip": "Apple M5 Max", "power": "AC power"},
+            "runtime_versions": {"torch": "2.16.0"},
+        }
+        self.assertEqual(rmc.provenance(tmp, env), (env, None))
+        on_battery = {**env, "machine": {**env["machine"], "power": "battery power"}}
+        self.assertIsNone(rmc.provenance(tmp, on_battery)[1])
+        other_mac = {**env, "machine": {**env["machine"], "id": "m2"}}
+        self.assertIn("another machine", rmc.provenance(tmp, other_mac)[1] or "")
+        # Records of unknown origin are not claimed for this Mac.
+        bare = tmp / "bare"
+        (bare / "t1" / "time").mkdir(parents=True)
+        (bare / "t1" / "time" / "softmax__0.json").write_text("{}")
+        self.assertIn("unknown", rmc.provenance(bare, env)[1] or "")
+        roof_only = tmp / "roof_only"
+        roof_only.mkdir()
+        (roof_only / "roof.jsonl").write_text("{}")
+        self.assertIn("unknown", rmc.provenance(roof_only, env)[1] or "")
+        no_id = {**env, "machine": {**env["machine"], "id": None}}
+        self.assertIn("machine id", rmc.provenance(tmp, no_id)[1] or "")
 
 
 if __name__ == "__main__":
