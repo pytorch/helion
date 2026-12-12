@@ -293,6 +293,11 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def lowers_histogram(self) -> bool:
+        # ``tl.histogram`` (``gl.histogram`` on Gluon, ``gluon_layout``).
+        return True
+
+    @property
     def lowers_mask_select(self) -> bool:
         return True
 
@@ -2078,6 +2083,10 @@ class TileIRBackend(TritonBackend):
 
     @property
     def lowers_chunk_unbind(self) -> bool:
+        return False
+
+    @property
+    def lowers_histogram(self) -> bool:
         return False
 
     @property
