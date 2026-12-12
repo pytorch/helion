@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import types
+from typing import TYPE_CHECKING
 from typing import ClassVar
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
@@ -17,15 +25,26 @@ from helion._testing import DEVICE
 from helion._testing import EXAMPLES_DIR
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 from helion._utils import counters
 from helion.autotuner import LocalAutotuneCache
 from helion.autotuner import StrictLocalAutotuneCache
+from helion.autotuner.base_cache import LooseAutotuneCacheKey
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.remote_cache import RemoteCacheBackend
 import helion.language as hl
 from helion.runtime.settings import _get_backend
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterator
+
+    from helion.runtime.kernel import Kernel
+
+_REPO_ROOT = Path(helion.__file__).resolve().parent.parent
 
 
 def _is_cute() -> bool:
@@ -852,6 +871,179 @@ class TestCache(RefEagerTestDisabled, TestCase):
 
 
 instantiate_parametrized_tests(TestCache)
+
+
+@contextlib.contextmanager
+def _modelled_hardware() -> Iterator[None]:
+    """A CUDA device as the autotune cache's key reads it, for a binding on
+    CPU under ``cpu_render_target``, whose guard still forbids CUDA work."""
+    with (
+        patch(
+            "helion.autotuner.local_cache.extract_device",
+            return_value=torch.device("cuda:0"),
+        ),
+        patch(
+            "helion.autotuner.local_cache.get_device_name",
+            return_value="cpu-test-target",
+        ),
+        patch("torch.cuda.is_available", return_value=True),
+    ):
+        yield
+
+
+def _cpu_cache_keys(
+    kernel: Kernel, args: tuple[object, ...]
+) -> tuple[LooseAutotuneCacheKey, LooseAutotuneCacheKey]:
+    """The keys of ``kernel``'s local and strict autotune caches for ``args``,
+    bound on CPU."""
+    with cpu_render_target():
+        bound = kernel.bind(args)
+        with _modelled_hardware():
+            search = BaseSearch(bound, args)
+            return (
+                LocalAutotuneCache(search).key,
+                StrictLocalAutotuneCache(search).key,
+            )
+
+
+def _matmul_epilogue_entries() -> dict[str, dict[str, object]]:
+    """Of the matmul example bound on CPU with its default epilogue, a
+    lambda, and with another lambda: the hashes of its local and strict
+    autotune cache keys, the text of its specialization key that the entry
+    stores, and whether the local cache held an entry for it, which is
+    written where it did not. ``test_function_argument_key_outlives_the_process``
+    runs this in fresh interpreters."""
+    matmul = import_path(EXAMPLES_DIR / "matmul.py").matmul
+    x = torch.empty(64, 64)
+    epilogues: dict[str, Callable[..., torch.Tensor]] = {
+        "default": matmul.normalize_args(x, x)[2],
+        "relu": lambda acc, tile: torch.relu(acc),
+    }
+    entries: dict[str, dict[str, object]] = {}
+    for name, epilogue in epilogues.items():
+        args = (x, x, epilogue)
+        with cpu_render_target():
+            bound = matmul.bind(args)
+            with _modelled_hardware():
+                search = BaseSearch(bound, args)
+                local = LocalAutotuneCache(search)
+                strict = StrictLocalAutotuneCache(search)
+                hit = local.get() is not None
+                if not hit:
+                    local.put(bound.config_spec.default_config())
+        entries[name] = {
+            "loose": local.key.stable_hash(),
+            "strict": strict.key.stable_hash(),
+            "text": local.key.field_text("specialization_key"),
+            "hit": hit,
+        }
+    return entries
+
+
+@pytest.mark.slow  # starts two fresh interpreters
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("builds the autotune cache key of a compiled binding")
+def test_function_argument_key_outlives_the_process(tmp_path: Path) -> None:
+    """The matmul example with its default epilogue, a lambda, keys its
+    autotune cache entries alike in two processes: the local and the strict
+    key hash the same in both runs, and the second run reads the entry that
+    the first one wrote. Another epilogue keys apart. A function argument
+    keys by its code object, whose repr has its address, so every process
+    hashed another file name and tuned again."""
+    program = (
+        "import json\n"
+        "from test.test_cache import _matmul_epilogue_entries\n"
+        "print(json.dumps(_matmul_epilogue_entries()))\n"
+    )
+    environment = {**os.environ, "HELION_CACHE_DIR": str(tmp_path)}
+    runs = []
+    for _ in range(2):
+        result = subprocess.run(
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            cwd=_REPO_ROOT,
+            env=environment,
+        )
+        assert result.returncode == 0, result.stderr
+        runs.append(json.loads(result.stdout.splitlines()[-1]))
+    first, second = runs
+    for name in ("default", "relu"):
+        assert first[name]["loose"] == second[name]["loose"], name
+        assert first[name]["strict"] == second[name]["strict"], name
+        assert first[name]["text"] == second[name]["text"], name
+        assert "<code object <lambda>, sha256 " in first[name]["text"], name
+        assert " at 0x" not in first[name]["text"], name
+        assert (first[name]["hit"], second[name]["hit"]) == (False, True), name
+    assert first["default"]["loose"] != first["relu"]["loose"]
+    assert first["default"]["strict"] != first["relu"]["strict"]
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("builds the autotune cache key of a compiled binding")
+def test_function_argument_key_is_its_code_contents() -> None:
+    """A function argument keys by its code object, which the cache keys
+    compare by contents and which prints its address: the hash of a key
+    (``stable_hash``) and the text that its entry stores (``field_text``)
+    print the code by its name and contents instead. A copy of the matmul
+    example's default epilogue at another address keys alike; an epilogue
+    with other code, another constant, a cell of another type or another
+    default keys apart. A key without such an object hashes its repr, as
+    before."""
+    matmul = helion.kernel(
+        import_path(EXAMPLES_DIR / "matmul.py").matmul.fn,
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    x = torch.empty(64, 64)
+    default = matmul.normalize_args(x, x)[2]
+    copy = types.FunctionType(default.__code__.replace(), default.__globals__)
+    assert copy.__code__ is not default.__code__
+
+    def scaled_by(scale: float) -> Callable[..., torch.Tensor]:
+        return lambda acc, tile: acc * scale
+
+    epilogues: dict[str, Callable[..., torch.Tensor]] = {
+        "default": default,
+        "a copy of its code": copy,
+        "other code": lambda acc, tile: torch.relu(acc),
+        "a constant 2": lambda acc, tile: acc * 2.0,
+        "a constant 3": lambda acc, tile: acc * 3.0,
+        "a float cell": scaled_by(2.0),
+        "an int cell": scaled_by(2),
+        "a default 2": lambda acc, tile, scale=2.0: acc * scale,
+        "a default 3": lambda acc, tile, scale=3.0: acc * scale,
+    }
+    keys = {
+        name: _cpu_cache_keys(matmul, (x, x, epilogue))
+        for name, epilogue in epilogues.items()
+    }
+    default_keys, copy_keys = keys["default"], keys["a copy of its code"]
+    for key, copied in zip(default_keys, copy_keys, strict=True):
+        assert repr(key) != repr(copied)
+        assert key.stable_hash() == copied.stable_hash()
+        text = key.field_text("specialization_key")
+        assert text == copied.field_text("specialization_key")
+        assert "<code object <lambda>, sha256 " in text
+        assert " at 0x" not in text
+    for which in range(2):
+        hashes = {
+            name: pair[which].stable_hash()
+            for name, pair in keys.items()
+            if name != "a copy of its code"
+        }
+        assert len(set(hashes.values())) == len(hashes), hashes
+    plain = LooseAutotuneCacheKey(
+        specialization_key=(torch.float32, torch.Size([4]), ("a", 1.5)),
+        extra_results=(),
+        kernel_source_hash="abc123",
+        hardware="NVIDIA B200",
+        runtime_name="13.0",
+        backend="triton",
+    )
+    assert plain.stable_hash() == hashlib.sha256(repr(plain).encode()).hexdigest()
 
 
 class InMemoryBackend(RemoteCacheBackend):

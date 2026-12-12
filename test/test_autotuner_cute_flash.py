@@ -7810,6 +7810,23 @@ class TestCuteFlashSearchPolicyCacheKey(unittest.TestCase):
         self.assertNotEqual(self._hash(identity), self._hash(atol))
         self.assertNotEqual(self._hash(identity), self._hash(rtol))
 
+    def test_baseline_function_policy_reads_no_reference_counts(self) -> None:
+        # Marshalled code reads how many references hold each constant (a
+        # second one marks it for back references), which another process
+        # need not share. The digest of the code's contents reads none.
+        def baseline(value):
+            return value * 1.375 + 0.0137
+
+        first = self._hash(self._search(baseline_fn=baseline))
+        held = [
+            constant
+            for constant in baseline.__code__.co_consts
+            if isinstance(constant, float)
+        ]
+        second = self._hash(self._search(baseline_fn=baseline))
+        self.assertEqual(len(held), 2)
+        self.assertEqual(first, second)
+
     def test_fp8_accuracy_mode_changes_policy(self) -> None:
         # The fp8 mode changes which configs the default check accepts.
         ulp = self._search(fp8_accuracy="ulp")
