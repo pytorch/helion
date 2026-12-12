@@ -22,6 +22,7 @@ from helion._testing.dot_scaled import decode_e2m1
 from helion._testing.dot_scaled import with_sign_bits
 from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import nvfp4_mm
+from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import split_k_mm
 import helion.language as hl
 
@@ -960,6 +961,32 @@ class TestGluon(TestCase):
         for k in range(0, 256, 64):
             expected = expected * 0.5 + x[:, k : k + 64].float() @ y[k : k + 64].float()
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
+    def test_flash_loop_dots_issue_asynchronously(self) -> None:
+        # Flash attention's loop dots issue asynchronously, each waited for where
+        # its result is first read or its restaged operand next written, the
+        # second P V product onto the first's tensor memory: with keys staged
+        # from registers, read from ring slots, and in an unrolled loop (its
+        # remainder takes the main loop's restage buffers).
+        torch.manual_seed(0)
+        q, k, v = (
+            (0.3 * torch.randn(shape, device=DEVICE)).to(torch.bfloat16)
+            for shape in ([128, 128], [5, 2, 64, 128], [5, 2, 64, 128])
+        )
+        s = q.float() @ k.flatten(0, 2).float().T
+        p = torch.exp2(s - s.amax(1, keepdim=True))
+        expected = p.bfloat16().float() @ v.flatten(0, 2).float() / p.sum(1)[:, None]
+        for config in (
+            {"indexing": "pointer", "num_stages": 1},
+            {"indexing": "tensor_descriptor", "num_stages": 3},
+            {"indexing": "pointer", "num_stages": 1, "range_unroll_factors": [0, 2]},
+        ):
+            with self.subTest(**config):
+                code, out = code_and_output(
+                    paired_attention, (q, k, v), block_sizes=[], num_warps=4, **config
+                )
+                self.assertNotRegex(code, r"tmem_dot\(.*, True(, \w+)?\)")
+                torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
 
     def test_invariant_copies_ahead_of_the_loop(self) -> None:
         # A small loop-invariant load (fewer elements than threads: it keeps an
