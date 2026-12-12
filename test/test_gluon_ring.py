@@ -40,6 +40,7 @@ from helion._testing.gluon_kernels import live_barrier_chain
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
+from helion._testing.gluon_kernels import mm_then_total_mm
 from helion._testing.gluon_kernels import scale_then_chunked_wx
 from helion._testing.gluon_kernels import scale_then_nested_wx
 from helion._testing.gluon_kernels import scale_then_normed_wx
@@ -3259,6 +3260,69 @@ class TestGluonRing(TestCase):
                     out, x.float() @ y.float(), atol=1e-2, rtol=1e-2
                 )
         self.assertIn("_helion_ring.unlane(", code)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_body_groups_across_roots(self) -> None:
+        """``cross_loop_body_groups`` per root of a kernel of several: a root at
+        two groups runs in a phase region of its own, each group an executor of
+        its CTA's alternate tasks.  Exact against one group, the producer, the
+        consumer or both at two: key-by-key readiness counters (``mm_then_mm``)
+        and a root barrier (``mm_then_total_mm``, its waiters counting the
+        executors with a task)."""
+        x = torch.randn([4096, 512], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([512, 1536], device=DEVICE, dtype=torch.bfloat16) / 16
+        v = torch.randn([1536, 1024], device=DEVICE, dtype=torch.bfloat16) / 16
+        for kernel, block_sizes in (
+            (mm_then_mm, [128, 64, 64, 128, 64, 64]),
+            (mm_then_total_mm, [128, 64, 128, 64, 64]),
+        ):
+            spec = kernel.bind((x, w, v)).config_spec
+            config = {
+                **RING,
+                "block_sizes": block_sizes,
+                "cross_loop_pipeline": "dynamic",
+                "range_warp_specializes": [True] * len(spec.range_warp_specialize),
+            }
+            _, expected = code_and_output(kernel, (x, w, v), **config)
+            for groups in ([2, 1], [1, 2], [2, 2]):
+                code, out = code_and_output(
+                    kernel, (x, w, v), **config, cross_loop_body_groups=groups
+                )
+                with self.subTest(kernel=kernel.name, groups=groups):
+                    self.assertEqual(code.count("gl.warp_specialize("), 2)
+                    self.assertIn("_body_w1(", code)
+                    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_body_groups_beside_launch_ops(self) -> None:
+        """A root at two body groups beside code prefetches and PDL ops (every
+        group may run them) or a root without dots (its groups' worker
+        partitions call the shared task body): exact against one group."""
+        x = torch.randn([256, 1024], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([1024, 256], device=DEVICE, dtype=torch.bfloat16) / 16
+        w2 = torch.randn([256, 128], device=DEVICE, dtype=torch.bfloat16) / 16
+        for kernel, args, block_sizes in (
+            (scale_then_mm, (x, w), [128, 64, 128, 64, 64]),
+            (mm_prefetch_mm, (x, w, w2), [128, 64, 64, 128, 64, 64]),
+        ):
+            slots = len(kernel.bind(args).config_spec.range_warp_specialize)
+            config = {
+                **RING,
+                "block_sizes": block_sizes,
+                "cross_loop_pipeline": "dynamic",
+                "range_warp_specializes": [True] * slots,
+            }
+            _, expected = code_and_output(kernel, args, **config)
+            for groups in ([2, 1], [1, 2]):
+                code, outs = code_and_output(
+                    kernel, args, **config, cross_loop_body_groups=groups
+                )
+                with self.subTest(kernel=kernel.name, groups=groups):
+                    self.assertIn("_body_w1(", code)
+                    for out, ref in zip(outs, expected, strict=True):
+                        torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

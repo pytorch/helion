@@ -1270,6 +1270,22 @@ class _ScaleSlots:
     )
 
 
+def _thread_slots(
+    df: DeviceFunction, ctas: int, workers: int, width: int | None
+) -> None:
+    """RingFallback unless ``ctas`` CTAs a SM of the body and ``workers`` warps
+    beside it (filled to ``width``) fit a CTA's 32 warps and the SM's thread
+    slots."""
+    warps = _cta_warps(df.config.num_warps, [(workers, False)], width)
+    device = CompileEnvironment.current().device
+    slots = torch.cuda.get_device_properties(device).max_threads_per_multi_processor
+    if warps > 32 or 32 * ctas * warps > slots:
+        raise RingFallback(
+            f"the ring: {ctas} CTAs a SM of {32 * warps} threads exceed a CTA's "
+            "32 warps or the SM's thread slots"
+        )
+
+
 @dataclasses.dataclass
 class _Region:
     """A phase's warp-specialized region (``RingLowering._region``): its body,
@@ -1321,16 +1337,7 @@ class _Region:
         # ``maxnreg``).
         ctas = df.config.num_sm_multiplier
         warps = self.worker_warps(df.config.num_warps)
-        threads = 32 * ctas * _cta_warps(df.config.num_warps, [(warps, False)], width)
-        device = CompileEnvironment.current().device
-        if (
-            threads
-            > torch.cuda.get_device_properties(device).max_threads_per_multi_processor
-        ):
-            raise RingFallback(
-                f"the ring: {ctas} CTAs a SM of {threads // ctas} threads "
-                "exceed the SM's thread slots"
-            )
+        _thread_slots(df, ctas, warps, width)
         # Idle partitions fill the region to ``width`` (``RingLowering.emit``).
         idle = _pieces(width - warps) if width else []
         partitions += [None] * len(idle)

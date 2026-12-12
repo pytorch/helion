@@ -663,6 +663,31 @@ def live_barrier_chain(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def mm_then_total_mm(x: torch.Tensor, w: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """A dot, then a dot of its output scaled by the output's total: each task
+    of the second root reads the row sums of every task of the first."""
+    m, k = x.size()
+    _, n = w.size()
+    _, n2 = v.size()
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    sums = torch.empty([n // 64, m], dtype=torch.float32, device=x.device)
+    out = torch.empty([m, n2], dtype=torch.float32, device=x.device)
+    for tile_n, tile_m in hl.tile([n, m], block_size=[64, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        y[tile_m, tile_n] = acc.to(x.dtype)
+        sums[tile_n.id, tile_m] = torch.sum(acc, dim=1)
+    for tile_p, tile_q in hl.tile([m, n2]):
+        total = torch.sum(sums[:, :], dim=[0, 1])
+        acc2 = hl.zeros([tile_p, tile_q], dtype=torch.float32)
+        for tile_j in hl.tile(n):
+            acc2 = hl.dot(y[tile_p, tile_j], v[tile_j, tile_q], acc=acc2)
+        out[tile_p, tile_q] = acc2 * total
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def live_mm_scale_mm(
     x: torch.Tensor, y: torch.Tensor, w: torch.Tensor, rows: torch.Tensor
 ) -> torch.Tensor:
