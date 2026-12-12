@@ -104,6 +104,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import same
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import sglang_quant
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels.qwen3_5_attn_tp4 import _setup as s
 import torch
 import torch.distributed as dist
@@ -1063,10 +1064,9 @@ def mk_config(bound) -> helion.Config:
             for facts in spec.cross_loop_dsmem_slabs
         ],
     )
-    if "cross_loop_inband_protocol" in default:  # (none with ``local_partial``)
-        config["cross_loop_inband_protocol"] = ["lamport"] * len(
-            default["cross_loop_inband_protocol"]
-        )
+    # Lamport words for every transport entry that can take them (none with
+    # ``local_partial``).
+    config["cross_loop_transport"] = lamport_transports(bound)
     if os.environ.get("Q35_ATTN_STAGES"):  # (probe)
         config["num_stages"] = int(os.environ["Q35_ATTN_STAGES"])
     # The ring's two one-warp producers recompute the proportional plan: 40 registers

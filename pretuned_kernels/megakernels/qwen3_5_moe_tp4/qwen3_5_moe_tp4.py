@@ -75,6 +75,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
@@ -795,8 +796,9 @@ def mk_config(bound) -> helion.Config:
             for facts in spec.cross_loop_dsmem_slabs
         ],
     )
-    if "cross_loop_inband_protocol" not in spec.default_config().config:
-        config.pop("cross_loop_inband_protocol", None)  # (``local_partial``)
+    # Lamport words for every transport entry that can take them (none with
+    # ``local_partial``).
+    config["cross_loop_transport"] = lamport_transports(bound)
     return helion.Config(**config)
 
 

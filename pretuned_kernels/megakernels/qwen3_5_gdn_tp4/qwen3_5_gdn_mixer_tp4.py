@@ -93,6 +93,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import same
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import sglang_quant
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4 import _setup as ms
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import conv_silu
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import finite
@@ -1016,7 +1017,6 @@ def mk_config(bound) -> helion.Config:
         return base
     lanes = token_lanes(bound.fake_args[0].size(0))
     spec = bound.config_spec
-    default = spec.default_config().config
     blocks = list(base.config["block_sizes"])
     for i in (0, 2):  # in_proj q|k|v and in_proj z token tiles
         blocks[i] = lanes
@@ -1035,10 +1035,9 @@ def mk_config(bound) -> helion.Config:
             for facts in spec.cross_loop_dsmem_slabs
         ],
     )
-    if "cross_loop_inband_protocol" in default:  # (none with ``local_partial``)
-        config["cross_loop_inband_protocol"] = ["lamport"] * len(
-            default["cross_loop_inband_protocol"]
-        )
+    # Lamport words for every transport entry that can take them (none with
+    # ``local_partial``).
+    config["cross_loop_transport"] = lamport_transports(bound)
     return helion.Config(**config)
 
 
