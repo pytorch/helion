@@ -36,6 +36,7 @@ from ...transposed_stores import batched_layout_stores
 from ...transposed_stores import gathered_transposed_stores
 from ...transposed_stores import moves_values
 from ...transposed_stores import permuted_inner_stores
+from ...transposed_stores import rank2_staged_load_stores
 from ...transposed_stores import rolled_transposed_stores
 from ...transposed_stores import root_tile_begins_at_multiple
 from ...transposed_stores import transposed_accesses
@@ -322,8 +323,16 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             # and the seed hooks do not.
             with host_function:
                 seed = cls._load_packet_seed(env, device_ir, stores[0])
-            if seed is not None and seed not in seeds:
-                seeds.append(seed)
+                if seed is not None and seed not in seeds:
+                    seeds.append(seed)
+                for r2 in rank2_staged_load_stores(env, device_ir):
+                    if not cls._layout_holds(
+                        env.config_spec, {r2.other, r2.contiguous}
+                    ):
+                        continue
+                    for rseed in cls._rank2_staged_load_seeds(env, device_ir, r2):
+                        if rseed not in seeds:
+                            seeds.append(rseed)
         batched_stores = cls._batched_stores(env, device_ir)
         if batched_stores:
             assert host_function is not None
@@ -401,6 +410,108 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     STAGED_ROW_THREADS = 16
     STAGED_ROW_BYTES = 128
     STAGED_4B_CTA_THREADS = 256
+
+    # Rank-2 pure-tile transposes stage 512-byte (32-thread warp-wide) and
+    # 256-byte load rows into SMEM with 256-thread CTAs and strided lane
+    # layouts so consecutive warp threads read consecutive SMEM columns and
+    # emit coalesced 128-byte stores (`(load_row_bytes, store_row_bytes,
+    # row_threads, col_threads)`).
+    RANK2_STAGED_SHAPES = (
+        (512, 128, 64, 4),
+        (256, 128, 32, 8),
+    )
+    RANK2_STAGED_MIN_CTAS = 128
+
+    @classmethod
+    def _rank2_staged_load_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
+    ) -> list[Config]:
+        """Seed 256-thread strided SMEM-staged transposes (``cute_staged_load=True``)
+        for rank-2 pure-tile stores whose store tile takes aligned 16-byte
+        packets and whose grid has at least ``RANK2_STAGED_MIN_CTAS`` CTAs.
+        512-byte / 256-byte load rows let a full warp coalesce 16-byte loads
+        from one row of the transposed input, and strided lane layouts avoid
+        SMEM bank conflicts and keep warp stores contiguous."""
+        spec = env.config_spec
+        if (
+            not spec.supports_config_key("cute_staged_load")
+            or not spec.cute_transposed_load_sites
+        ):
+            return []
+        packet = cls._packet(
+            env,
+            device_ir,
+            store.tensor,
+            store.lane_dim,
+            store.contiguous,
+            16,
+            store.masked,
+            store.shifted,
+        )
+        if packet is None:
+            return []
+        load_itemsize = store.load_tensor.dtype.itemsize
+        store_itemsize = store.tensor.dtype.itemsize
+        other_extent = env.block_sizes[store.other].size
+        store_extent = env.block_sizes[store.contiguous].size
+        if not isinstance(other_extent, int) or not isinstance(store_extent, int):
+            return []
+        results: list[Config] = []
+        for (
+            load_row_bytes,
+            store_row_bytes,
+            want_row_threads,
+            want_col_threads,
+        ) in cls.RANK2_STAGED_SHAPES:
+            want_rows = load_row_bytes // load_itemsize
+            if other_extent < want_rows:
+                continue
+            rows = cls._block_size(spec, store.other, want_rows)
+            columns = cls._block_size(
+                spec, store.contiguous, store_row_bytes // store_itemsize
+            )
+            if (
+                rows > other_extent
+                or columns < packet
+                or columns % packet != 0
+                or rows * columns * load_itemsize > static_smem_budget()
+                or (-(-other_extent // rows)) * (-(-store_extent // columns))
+                < cls.RANK2_STAGED_MIN_CTAS
+            ):
+                continue
+            col_threads = min(want_col_threads, columns // packet)
+            row_threads = min(want_row_threads, rows)
+            if (
+                col_threads < 1
+                or row_threads < 1
+                or rows % row_threads != 0
+                or (columns // packet) % col_threads != 0
+                or row_threads * col_threads < 32
+                or row_threads * col_threads > cls.SEED_CTA_THREADS
+            ):
+                continue
+            sizes = cls._default_block_sizes(spec)
+            sizes.update({store.other: rows, store.contiguous: columns})
+            values: dict[str, object] = {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(
+                    spec.num_threads,
+                    {store.other: row_threads, store.contiguous: col_threads},
+                ),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths,
+                    {store.other: 1, store.contiguous: packet},
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts,
+                    {store.other: "strided", store.contiguous: "strided"},
+                ),
+                "cute_staged_load": True,
+            }
+            cfg = Config.from_dict(values)
+            if cfg not in results:
+                results.append(cfg)
+        return results
 
     @classmethod
     def _staged_load_seed(
@@ -939,6 +1050,208 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         (16, 16, 16),
     )
 
+    # Linear 1D store-staging shapes (``cute_staged_store=True``) for gathered
+    # loads contiguous along ``store.other`` feeding a narrow/odd-inner-dim
+    # store (``2 <= store_extent < 16``, e.g. sliding-window unfolds with
+    # kernel size 7 or 9): ``(want_load_block, want_store_threads,
+    # want_load_bytes)``.  On a synthetic [32, 384, 256, 9] bf16 1D unfold on
+    # H100, these shapes run in 33.6-34.8 us (95% of memcpy bandwidth), versus
+    # 50.2 us for flattened scalar gathers (1.49x speedup) and 39.3 us for
+    # stock Inductor (1.17x).
+    GATHERED_LINEAR_STAGED_STORE_SHAPES = (
+        (512, 1, 32),
+        (512, 2, 32),
+        (256, 2, 32),
+        (256, 4, 32),
+        (256, 1, 16),
+        (256, 2, 16),
+        (128, 4, 32),
+        (128, 2, 16),
+        (128, 4, 16),
+        (64, 4, 16),
+    )
+    GATHERED_LINEAR_STAGED_STORE_MAX_SEEDS = 5
+
+    @classmethod
+    def _gathered_linear_staged_store_seeds(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: GatheredTransposedStore,
+    ) -> list[Config]:
+        """Seed 1D linear SMEM store staging (``cute_staged_store=True``) for
+        gathered/windowed loads contiguous along ``store.other`` feeding a
+        narrow/odd inner store dim (``2 <= store_extent < 16``) where 2D
+        swizzled staging cannot fire, while ``cute_lane_gather_store_sites``
+        exposes ``cute_staged_store`` and ``load_block * store_extent`` fills
+        whole 16-byte coalesced store packets."""
+        spec = env.config_spec
+        host_function = device_ir.host_function
+        store_dtype = store.tensor.dtype
+        if (
+            host_function is None
+            or not spec.supports_config_key("cute_staged_store")
+            or not spec.cute_lane_gather_store_sites
+            or store_dtype not in _CUTE_VECTOR_DTYPES
+        ):
+            return []
+        output, source = store.tensor, store.load_tensor
+        if not base_aligned_for_seed(env, output, PACKET_BYTES):
+            return []
+        tensors = {id(output): output}
+        if source in host_function.tensor_to_origin:
+            tensors[id(source)] = source
+        apart = tensor_pairs_with_proven_disjoint_storage(
+            env, tensors, allow_unbound=True
+        )
+        if output is source or (
+            id(source) in tensors and frozenset((id(output), id(source))) not in apart
+        ):
+            return []
+        store_dim = {block: dim for dim, block in enumerate(store.blocks)}
+        extents = {
+            block: cast("int", output.shape[dim]) for block, dim in store_dim.items()
+        }
+        if any(
+            env.block_sizes[block].size != extent for block, extent in extents.items()
+        ):
+            return []
+        store_itemsize = store_dtype.itemsize
+        store_extent = extents[store.contiguous]
+        load_extent = extents[store.other]
+        if not (2 <= store_extent < 16):
+            return []
+        store_block = cls._block_size(
+            spec, store.contiguous, 1 << (store_extent - 1).bit_length()
+        )
+        if store_block < store_extent:
+            return []
+        load_packets: dict[int, int] = {}
+        for cand_bytes in (32, 16):
+            pkt = cls._packet(
+                env,
+                device_ir,
+                source,
+                store.load_lane_dim,
+                store.other,
+                cand_bytes,
+                store.load_masked,
+                store.load_shifted,
+            )
+            if pkt is not None and pkt >= 2:
+                load_packets[cand_bytes] = pkt
+        if not load_packets:
+            return []
+        source_reach = sum(
+            (sz - 1) * st
+            for sz, st in zip(source.size(), source.stride(), strict=True)
+            if isinstance(sz, int) and isinstance(st, int) and sz > 0
+        )
+        # Largest power-of-2 divisor of `load_extent` so each CTA covers a
+        # complete unmasked slice `[load_block, store_extent]` without tail
+        # holes in the 1D staged store buffer.
+        max_aligned_load = load_extent & -load_extent
+        blocks = {store.other, store.contiguous, *store.batch}
+        orders: dict[int, list[int]] = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks:
+                ordered_blocks = [*store.batch, store.contiguous, store.other]
+                order = [item.block_ids.index(b) for b in ordered_blocks]
+                if order != list(range(len(item.block_ids))):
+                    orders[item.block_id] = order
+        results: list[Config] = []
+        for (
+            want_load_block,
+            want_store_threads,
+            want_load_bytes,
+        ) in cls.GATHERED_LINEAR_STAGED_STORE_SHAPES:
+            load_packet = load_packets.get(want_load_bytes)
+            if load_packet is None:
+                continue
+            target_load = min(want_load_block, max_aligned_load)
+            load_block = cls._block_size(spec, store.other, target_load)
+            if (
+                load_block > load_extent
+                or load_extent % load_block != 0
+                or load_block % load_packet != 0
+            ):
+                continue
+            load_threads = load_block // load_packet
+            store_threads = min(store_block, want_store_threads)
+            cta_threads = load_threads * store_threads
+            if (
+                load_threads < 1
+                or cta_threads < 32
+                or cta_threads > cls.SEED_CTA_THREADS
+            ):
+                continue
+            sizes = cls._default_block_sizes(spec)
+            sizes.update({store.contiguous: store_block, store.other: load_block})
+            threads: dict[int, int] = {
+                store.contiguous: store_threads,
+                store.other: load_threads,
+            }
+            for block_id in store.batch:
+                sizes[block_id] = max(
+                    1, spec.block_sizes.block_id_lookup(block_id).min_size
+                )
+                threads[block_id] = 1
+            counts = {block: -(-extents[block] // sizes[block]) for block in store_dim}
+            if store.batch and not grid_admitted(math.prod(counts.values())):
+                for block_id in store.batch:
+                    sizes[block_id] = cls._block_size(spec, block_id, 1)
+                counts = {
+                    block: -(-extents[block] // sizes[block]) for block in store_dim
+                }
+            if not grid_admitted(math.prod(counts.values())):
+                continue
+            elements = functools.reduce(
+                np.add.outer,
+                [
+                    np.arange(min(sizes[block], extents[block])) * output.stride(dim)
+                    for block, dim in store_dim.items()
+                ],
+            )
+            origins = [
+                np.arange(counts[block]) * (sizes[block] * output.stride(dim))
+                for block, dim in store_dim.items()
+            ]
+            output_reach = sum(
+                (counts[block] * sizes[block] - 1) * output.stride(dim)
+                for block, dim in store_dim.items()
+            )
+            if (
+                span_layout(
+                    elements.ravel(),
+                    origins,
+                    [output_reach, source_reach],
+                    itemsize=store_itemsize,
+                    smem_budget=static_smem_budget() // 2,
+                )
+                is None
+            ):
+                continue
+            values: dict[str, object] = {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths,
+                    dict.fromkeys(blocks, 1) | {store.other: load_packet},
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+                ),
+                "cute_staged_store": True,
+            }
+            if orders:
+                values["loop_orders"] = _seq_config_list(spec.loop_orders, orders)
+            cfg = Config.from_dict(values)
+            if cfg not in results:
+                results.append(cfg)
+                if len(results) >= cls.GATHERED_LINEAR_STAGED_STORE_MAX_SEEDS:
+                    break
+        return results
+
     @classmethod
     def _gathered_staged_store_seeds(
         cls,
@@ -949,18 +1262,22 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         """Seed ``cute_staged_load=True`` 2D swizzled store staging for
         gathered/windowed loads contiguous along ``store.other`` feeding a
         transposed store contiguous along ``store.contiguous`` (e.g.
-        channels-last max-pool writing channels-first)."""
+        channels-last max-pool writing channels-first), or 1D linear
+        ``cute_staged_store=True`` staging when the store's inner dim is narrow
+        (``2 <= store_extent < 16``)."""
         spec = env.config_spec
+        store_dtype = store.tensor.dtype
+        if store_dtype not in _CUTE_VECTOR_DTYPES:
+            return []
+        store_extent = env.block_sizes[store.contiguous].size
+        if isinstance(store_extent, int) and 2 <= store_extent < 16:
+            return cls._gathered_linear_staged_store_seeds(env, device_ir, store)
         if (
             not spec.supports_config_key("cute_staged_load")
             or not spec.cute_transposed_load_sites
         ):
             return []
-        store_dtype = store.tensor.dtype
-        if store_dtype not in _CUTE_VECTOR_DTYPES:
-            return []
         store_itemsize = store_dtype.itemsize
-        store_extent = env.block_sizes[store.contiguous].size
         if not isinstance(store_extent, int) or store_extent < 16:
             return []
         flush_width: int | None = None
