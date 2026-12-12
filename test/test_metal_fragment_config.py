@@ -17,17 +17,25 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.metal import mpp_support
+from helion._compiler.metal.fragment_matmul_heuristic import (
+    MetalFragmentMatmulHeuristic,
+)
+from helion._compiler.metal.fragment_mma import TILE_PREFIX
 from helion._compiler.metal.fragment_mma import _max_offset
+from helion._compiler.metal.nax_matmul_heuristic import MetalNaxMatmulHeuristic
 from helion._compiler.metal.search_surface import kernel_facts
 from helion._compiler.metal.search_surface import matmul_choices
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import addmm_k_loop
+from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import batched_k_loop
 from helion._testing.metal_fragment import batched_whole_k
 from helion._testing.metal_fragment import fp8_rows
+from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
+from helion._testing.metal_fragment import fragment_transposed
 from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import nvfp4_cpu_args
 from helion._testing.metal_fragment import nvfp4_rows
@@ -812,7 +820,13 @@ class TestFragmentConfig(unittest.TestCase):
                 kernel.bind(args).to_code(config)
 
     def test_factored_k(self) -> None:
-        """int4_gemm's K held as per-thread parts raises."""
+        """int4_gemm's K held as per-thread parts (two codes to a byte) runs
+        on fragments, the accumulator not transposed; on the 16x16 atom a
+        lane's B rows are the two codes of one byte
+        (``FragmentAtom.side_decls``' ``kperm``), and the activation's
+        widened view takes the same K order, unmasked over whole K tiles.
+        ``metal_fragment_stage`` copies no tile of it (a tile's loads take K
+        in natural order)."""
         matmul_bf16_int4 = helion.kernel(
             import_example("int4_gemm").matmul_bf16_int4.fn,
             backend="metal",
@@ -820,9 +834,74 @@ class TestFragmentConfig(unittest.TestCase):
         )
         a = torch.randn(16, 128, dtype=torch.bfloat16)
         b = torch.randint(-128, 127, (64, 64), dtype=torch.int8)
-        message = f"{REFUSED} a matmul over a K held as per-thread parts"
-        with self.assertRaisesRegex(exc.BackendUnsupported, re.escape(message)):
-            matmul_bf16_int4.bind((a, b)).to_code(fragment_config([16, 16, 16]))
+        for nax in (False, True):
+            with self.subTest(nax=nax), fragment_atom(nax):
+                msl = render_msl(
+                    matmul_bf16_int4, (a, b), fragment_config([32, 16, 32])
+                )
+                self.assertFalse(fragment_transposed(msl))
+                self.assertEqual("2 * _fm + ((_fi >> 2) & 1)" in msl, nax)
+                self.assertEqual(
+                    "4 * (_fn & 3) + 2 * (_fi & 3) + (_fn >> 2)" in msl, nax
+                )
+                # Each element picks its byte's code by the parity of its K
+                # position.
+                self.assertIn("(_e_k % 2) == 0", msl)
+                self.assertNotIn("_helion_masked(A[", msl)
+                staged = render_msl(
+                    matmul_bf16_int4,
+                    (a, b),
+                    fragment_config([32, 16, 32], metal_fragment_stage=True),
+                )
+                self.assertNotIn(TILE_PREFIX, staged)
+                # The fragment seeds' K tiles fit the 8x8 atom's 16 steps in
+                # the op's K, two positions per index of the packed K block
+                # (at K = 512 a 128-wide packed tile would take 32), and
+                # half of that.
+                wide = (a.repeat(1, 4), b.repeat(4, 1))
+                bound = matmul_bf16_int4.bind(wide)
+                seeds = heuristic_seeds(MetalFragmentMatmulHeuristic, bound)
+                tiles = {s.config["block_sizes"][0]: s for s in seeds}
+                self.assertEqual(set(tiles), {64, 32})
+                for seed in tiles.values():
+                    render_msl(matmul_bf16_int4, wide, seed)
+                self.assertTrue(
+                    any(
+                        s.config.get("metal_matmul") == "fragment"
+                        for s in bound.config_spec.autotune_seed_configs()
+                    )
+                )
+                # At one row and past 32 neither the heuristic nor the search
+                # surface seeds fragments: the scalar lowering's seeds serve
+                # the mat-vec, MPP's the larger products.
+                for rows in (1, 64):
+                    x = wide[0][:1].expand(rows, -1).contiguous()
+                    other = matmul_bf16_int4.bind((x, wide[1]))
+                    self.assertEqual(
+                        heuristic_seeds(MetalFragmentMatmulHeuristic, other), []
+                    )
+                    self.assertFalse(
+                        any(
+                            s.config.get("metal_matmul") == "fragment"
+                            for s in other.config_spec.autotune_seed_configs()
+                        )
+                    )
+        # Nor does the 16x16 atom's large-matmul heuristic, which seeds a
+        # row-split fragment config at 256 x 512 x 256 when K is held whole
+        # (a fresh kernel: a bound kernel keeps the atom it was bound under).
+        with fragment_atom(True):
+            large = helion.kernel(
+                import_example("int4_gemm").matmul_bf16_int4.fn,
+                backend="metal",
+                static_shapes=True,
+            ).bind(
+                (
+                    torch.randn(256, 512, dtype=torch.bfloat16),
+                    torch.randint(-128, 127, (256, 256), dtype=torch.int8),
+                )
+            )
+            self.assertTrue(kernel_facts(large.config_spec).fragment_nax)
+            self.assertEqual(heuristic_seeds(MetalNaxMatmulHeuristic, large), [])
 
 
 if __name__ == "__main__":
