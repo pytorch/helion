@@ -271,6 +271,75 @@ def _out_of_range_store_forms(
     return out
 
 
+def _zero_dim_index_without_a_dim_forms(
+    x: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    form: hl.constexpr,
+    access: hl.constexpr,
+) -> torch.Tensor:
+    """``hl.load`` and ``hl.store``, with and without a mask, through a 0-d
+    index tensor that stands behind a tile (a column of ``x``), beside a
+    slice (a plane) or beside a ``None`` (a row).  ``s`` is the 0-d index, or
+    has one dim and the body loads its element.  ``v`` has the shape of the
+    indexed elements: the stores write it, the masks are ``v > 0``.  The
+    loads return what they read, the stores ``x``."""
+    out = torch.zeros_like(v)
+    if form == "behind a tile":
+        for tile in hl.tile(x.size(0)):
+            col = s[0] if s.ndim else s
+            if access == "load":
+                out[tile] = hl.load(x, [tile, col])
+            elif access == "masked_load":
+                out[tile] = hl.load(x, [tile, col], extra_mask=v[tile] > 0)
+            elif access == "store":
+                hl.store(x, [tile, col], v[tile])
+            else:
+                hl.store(x, [tile, col], v[tile], extra_mask=v[tile] > 0)
+    elif form == "beside a slice":
+        for tile in hl.tile(x.size(0)):
+            plane = s[0] if s.ndim else s
+            if access == "load":
+                out[tile, :] = hl.load(x, [tile, plane, slice(None)])
+            elif access == "masked_load":
+                out[tile, :] = hl.load(
+                    x, [tile, plane, slice(None)], extra_mask=v[tile, :] > 0
+                )
+            elif access == "store":
+                hl.store(x, [tile, plane, slice(None)], v[tile, :])
+            else:
+                hl.store(
+                    x, [tile, plane, slice(None)], v[tile, :], extra_mask=v[tile, :] > 0
+                )
+    else:
+        for tile in hl.tile(x.size(1)):
+            row = s[0] if s.ndim else s
+            if access == "load":
+                out[:, tile] = hl.load(x, [row, None, tile])
+            elif access == "masked_load":
+                out[:, tile] = hl.load(x, [row, None, tile], extra_mask=v[:, tile] > 0)
+            elif access == "store":
+                hl.store(x, [row, None, tile], v[:, tile])
+            else:
+                hl.store(x, [row, None, tile], v[:, tile], extra_mask=v[:, tile] > 0)
+    return out if access.endswith("load") else x
+
+
+def _stores_under_a_mask_with_a_leading_dim(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``hl.store`` along one tile and along two, each under a mask that has
+    a dim of one element ahead of the stored elements' dims."""
+    out = torch.zeros_like(x)
+    out2 = torch.zeros_like(w)
+    for tile in hl.tile(x.size(0)):
+        hl.store(out, [tile], x[tile], extra_mask=(x[tile] > 0)[None, :])
+    for tile_m, tile_n in hl.tile(w.size()):
+        mask = (w[tile_m, tile_n] > 0)[None, :, :]
+        hl.store(out2, [tile_m, tile_n], w[tile_m, tile_n], extra_mask=mask)
+    return out, out2
+
+
 def _new_axis_index_forms(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
     """A ``None`` (ahead of index tensors, between them, behind them, two of
     them) or an ``...``, so that the index tensors are not at the positions
@@ -2251,6 +2320,105 @@ class TestRefEagerMisc(TestCase):
                     rtol=0,
                     atol=0,
                 )
+
+    @pytest.mark.cpu_only
+    def test_zero_dim_index_takes_no_dim_in_hl_load_and_hl_store(self):
+        """A 0-d index tensor indexes as the integer it holds, which takes no
+        dim of the indexed elements, in ``hl.load`` and ``hl.store`` as in a
+        subscript.  The two laid it out as an index tensor, with a dim of one
+        element.  Ahead of a tile that dim broadcast away; behind a tile,
+        beside a slice and beside a ``None`` the elements had another shape
+        than the stored value or the load's target (six columns of one
+        element for six elements), and the statement raised.  An index
+        outside ``[0, size)`` is an element out of range, one below zero too
+        (``KNOWN_GAPS.md``, ``index-tensor-out-of-bounds``; the next test
+        holds it under a mask), so the accesses are asked at indices inside
+        their dim here."""
+        kernel = helion.kernel(
+            _zero_dim_index_without_a_dim_forms,
+            static_shapes=True,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        shapes = {
+            "behind a tile": ((6, 4), lambda x, i: x[:, i]),
+            "beside a slice": ((5, 4, 6), lambda x, i: x[:, i]),
+            "beside a None": ((4, 6), lambda x, i: x[i : i + 1]),
+        }
+        for form, (shape, elements) in shapes.items():
+            for access in ("load", "masked_load", "store", "masked_store"):
+                # In the dim of 4: its second element as a host tensor, and
+                # its last one loaded.
+                for value, loaded in ((1, False), (3, True)):
+                    with self.subTest(form=form, access=access, value=value):
+                        x = torch.randn(shape)
+                        expected = x.clone()
+                        chosen = elements(expected, value % 4)
+                        v = torch.randn(chosen.shape)
+                        if access == "load":
+                            expected = chosen.clone()
+                        elif access == "masked_load":
+                            expected = torch.where(v > 0, chosen, 0.0)
+                        elif access == "store":
+                            chosen.copy_(v)
+                        else:
+                            chosen.copy_(torch.where(v > 0, v, chosen))
+                        s = torch.tensor([value] if loaded else value)
+                        out = kernel(x, v, s, form, access)
+                        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @pytest.mark.cpu_only
+    def test_zero_dim_index_out_of_range_under_a_mask_masks_the_access(self):
+        """Under an ``extra_mask`` a 0-d index tensor outside ``[0, size)`` is
+        an element out of range, one below zero too: the masked load reads
+        zeros and the masked store stores nothing, wherever the index stands.
+        The two did so only with the index ahead of a tile.  Behind a tile,
+        beside a slice and beside a ``None`` the masked load raised for the
+        shape of its result (a mask of six elements against six columns of
+        one), and beside a ``None`` the masked store raised as well."""
+        kernel = helion.kernel(
+            _zero_dim_index_without_a_dim_forms,
+            static_shapes=True,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        shapes = {
+            "behind a tile": ((6, 4), (6,)),
+            "beside a slice": ((5, 4, 6), (5, 6)),
+            "beside a None": ((4, 6), (1, 6)),
+        }
+        for form, (shape, value_shape) in shapes.items():
+            for access in ("masked_load", "masked_store"):
+                # Below zero, where an integer would count from the end, and
+                # past the end of the dim of 4; as a host tensor and loaded.
+                for value, loaded in ((-1, False), (-4, True), (4, False)):
+                    with self.subTest(form=form, access=access, value=value):
+                        x = torch.randn(shape)
+                        before = x.clone()
+                        # The mask ``v > 0`` is true from the fourth element on.
+                        count = torch.Size(value_shape).numel()
+                        v = (torch.arange(count) - 2.0).reshape(value_shape)
+                        s = torch.tensor([value] if loaded else value)
+                        out = kernel(x, v, s, form, access)
+                        expected = (
+                            torch.zeros(value_shape)
+                            if access == "masked_load"
+                            else before
+                        )
+                        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @pytest.mark.cpu_only
+    def test_store_mask_with_a_leading_dim_of_one_element(self):
+        """``hl.store`` takes a mask that has dims of one element ahead of
+        the stored elements' without them, as an assignment takes its value
+        and as compiled code takes the mask.  It raised ``IndexError: too
+        many indices`` where it selected the indices by the mask."""
+        kernel = helion.kernel(
+            _stores_under_a_mask_with_a_leading_dim, ref_mode=helion.RefMode.EAGER
+        )
+        x = torch.randn(48)
+        w = torch.randn(6, 10)
+        out, out2 = kernel(x, w)
+        torch.testing.assert_close(out, torch.where(x > 0, x, 0.0), rtol=0, atol=0)
+        torch.testing.assert_close(out2, torch.where(w > 0, w, 0.0), rtol=0, atol=0)
 
     @pytest.mark.cpu_only
     def test_store_through_none_refuses_a_value_of_too_few_dims(self):

@@ -109,6 +109,7 @@ from ..compile_environment import LoopSpecBlockSizeSource
 from ..compile_environment import shape_env_size_hint
 from ..compile_environment import shape_env_var_hints
 from ..host_function import named_symbol
+from ..indexing_strategy import scalar_index_may_be_negative
 from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from .analysis.match_common import root_grid_origin_is_canonical
@@ -1312,6 +1313,14 @@ class _Matcher:
         value_dims: list[int | None] = []
         next_dim = 0
 
+        def constant(value: int) -> IdxConst:
+            # A scalar subscript is a byte offset here, the entry times its
+            # dim's stride.  One below zero counts from the dim's end, which
+            # that offset is not: the generic lowering takes the kernel.
+            if value < 0:
+                raise _NotMine("a scalar subscript below zero counts from the end")
+            return IdxConst(value)
+
         def padded(extent: int) -> int:
             if next_dim >= len(value_shape):
                 raise _NotMine("subscript rank exceeds the value rank")
@@ -1346,7 +1355,7 @@ class _Matcher:
             if isinstance(entry, bool):
                 raise _NotMine("bool subscript")
             if isinstance(entry, int):
-                dims.append(IdxConst(entry))
+                dims.append(constant(entry))
                 value_dims.append(None)
                 continue
             if not isinstance(entry, torch.fx.Node):
@@ -1370,13 +1379,17 @@ class _Matcher:
                     continue
                 scalar = self.sym(val)
                 if isinstance(scalar, int):
-                    dims.append(IdxConst(scalar))
+                    dims.append(constant(scalar))
+                elif scalar_index_may_be_negative(val):
+                    # (``tile.begin - 1`` of the batch tile: -1 in the first
+                    # CTA, the last row to PyTorch.)
+                    raise _NotMine("a scalar subscript that may be below zero")
                 else:
                     dims.append(IdxScalar(scalar))
                 value_dims.append(None)
                 continue
             if isinstance(val, int):
-                dims.append(IdxConst(val))
+                dims.append(constant(val))
                 value_dims.append(None)
                 continue
             value = self.resolve(entry, values)

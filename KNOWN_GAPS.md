@@ -1005,33 +1005,77 @@ these labelled lines.
   broadcast, rank mismatch"; through `[x3, slice(None), x3]` and
   `[a2, 1, x3]` at every block, through `[x3, tile, x3]` at a block of 8);
   here, with the padding lanes masked, Triton takes that code, and the adds
-  have this layout.
+  have this layout. Of the kernels quoted here, these three atomic adds
+  compile under Triton 3.7.1 only with the masks of the padding lanes,
+  which upstream main does not have; so do other atomic adds of this
+  layout, such as the one through `[x, tile, z]` in a block of 8.
 - Since: on `main` when the entry was added.
 - Why deferred: index tensors that stand apart have no layout for one of
   several dims. Giving each of its dims a place takes the positions that
   the lowering computes for index tensors that broadcast together, in the
   typing of the value as well as in the code, and decides what two index
   tensors that stand apart select: PyTorch broadcasts them together and
-  puts their dims first, compiled code gives each a place of its own. It
+  puts their dims first, compiled code gives each a place of its own
+  (`reference-mode-index-tensors-apart-broadcast-together`). It
   changes kernels that compile today at some block sizes, and some of
   these subscripts are PyTorch's result at every block size
   (`out[x, 1, a2, z]`, `out[x, tile, a2]`), which the subscript's form
   does not tell from the others.
-- Pinned by: none.
+- Pinned by: `test/test_index_tensor_broadcast.py::test_an_index_of_two_dims_apart_from_one_with_a_dim_compiles_as_it_did` holds PyTorch's result where one block holds the tile; what smaller blocks give is not held. `test/test_index_tensor_broadcast.py::test_an_index_of_two_dims_apart_from_a_zero_dim_index_renders` holds that the code of such a subscript with a 0-d index tensor renders, and `test/test_index_tensor_broadcast.py::test_an_index_of_two_dims_beside_a_range_and_a_zero_dim_index_matches_eager` the store and the atomic add through `[x, 1, a2, z]` to PyTorch's result.
 
 ## zero-dim-index-counts-among-index-tensors
 
 - Area: type propagation of a subscript with index tensors
-  (`CompileEnvironment.tensor_indexer_broadcast_group` and
-  `tensor_indexer_broadcast_sources`), on Triton: a 0-d index tensor next
-  to the 1-D index tensors of two tiles.
-- What is wrong: the 1-D index tensors of two tiles index independently,
-  each a dim of its own, and an integer beside them changes nothing. A
-  0-d index tensor in the integer's place counts as an index tensor: the
-  three broadcast together, and the two 1-D ones share one dim of the
-  value. In an atomic, where no shape is compared, that compiles, and the
-  elements it reaches depend on the block sizes. With `out` of 2 x 2 x 3
-  zeros and `rows = [1, 0]`,
+  (`type_info._device_indexing_size`, through
+  `CompileEnvironment.tensor_indexer_broadcast_group`,
+  `tensor_indexers_are_cartesian` and `tensor_indexer_broadcast_sources`),
+  every backend: a 0-d index tensor in a group of consecutive index
+  tensors whose other index tensors are all 1-D, two or more of them,
+  whatever the 1-D ones are (index tensors of two tiles or of one tile
+  twice, an `hl.arange`, a 1-D host tensor). And reference mode's atomics
+  (`helion/language/atomic_ops.py`, `_ref_update`) and `hl.store`
+  (`helion/language/memory_ops.py`), which read such a 0-d index tensor
+  as an integer.
+- What is wrong: two or more 1-D index tensors index independently, each
+  a dim of its own, and an int beside them changes nothing:
+
+  ```python
+  for tile_m, tile_n in hl.tile(out.shape):
+      out[tile_m, tile_n] = x3[1, rows[tile_m], cols[tile_n]]
+  ```
+
+  is the [m, n] block. With a 0-d index tensor for the int
+  (`row = idx[0]`, `x3[row, rows[tile_m], cols[tile_n]]`) the three count
+  as index tensors that broadcast, the two 1-D ones are no longer all the
+  index tensors, and the value is broadcast like PyTorch, to [m] elements:
+  storing it to `out[tile_m, tile_n]` fails with `RankMismatch: Expected
+  ndim=2, but got ndim=1`. One tile's index tensor used twice changes
+  the same way and compiles: with `c = cols[tile_n]`, `x3[1, c, c]` has
+  the shape [n, n] and `x3[row, c, c]` the shape [n], the diagonal, which
+  is PyTorch's result for both spellings. The rule asks only for the
+  ranks, so index tensors that are no tile's change the same way: with
+  `c = hl.arange(4)`, `x3[1, c, c]` has the shape [4, 4] and `x3[row, c,
+  c]` the shape [4]. A store and an atomic follow the rule as the load
+  does: with `a = hl.arange(6)` and `b = hl.arange(6)`, `hl.store`, an
+  assignment of a number and `hl.atomic_add` through `[a, 3, 3, a]` or
+  `[3, a, b, 3]` reach the 36 elements of a dim each, in compiled code
+  (Triton's, in its CPU interpreter) and in reference mode alike, on
+  upstream main as well, where PyTorch's indexing on whole tensors
+  pairs the two ranges and reaches six; the index tensor of a tile of
+  one element in the integers' place (`[a, c, c, a]`, `[c, a, b, c]`
+  with `c = r[tile]` and one element in `r`) gives the integers'
+  result. Beside fewer than two 1-D index tensors a 0-d index tensor
+  indexes like an int. A 0-d host tensor given as the index
+  itself (a kernel argument) counts among the index tensors on Triton
+  as one that the body loads does (with `out` of 1 x 2 x 3 and a host
+  tensor for `rows[0]`, the atomic below adds to three of the six
+  elements with `block_sizes=[2, 2]`).
+
+  Where no shape is compared the pairing compiles: in an atomic, in a
+  store of a number, and in a store or a load through index tensors
+  gathered through the tiles. On Triton the elements such an access
+  reaches then depend on the block sizes. With `out` of 2 x 2 x 3 zeros
+  and `rows = [1, 0]`,
 
   ```python
   for tile_r, tile_c in hl.tile([out.size(1), out.size(2)]):
@@ -1042,19 +1086,152 @@ these labelled lines.
   where a block pairs the two tiles' lanes, and to all six with `[1, 2]`
   and `[1, 1]`. CuTe adds to all six at every block size. The same with
   index tensors gathered through the tiles (`r[tile_r]`, `c[tile_c]`).
-- Since: on `main` when the entry was added.
+  Any other 1-D index tensor in a tile's place is paired the same way:
+  beside one tile's index and a range (`[rows[0], tile_r.index,
+  hl.arange(out.size(2))]`) the atomic pairs the tile's lanes with the
+  range, which is code that Triton rejects with `block_sizes=[2, 2]`
+  and adds what the integer adds with `[1, 2]`.
+
+  Two kinds of such a subscript are refused by name. With a new axis in
+  front of or behind the three entries the value has a dim outside their
+  broadcast, and Triton's lowering refuses the subscript
+  (`BackendUnsupported`: "... whether the 1-D index tensors then pair up
+  or index a dim each is not decided"). A subscript whose first index
+  tensor stands in it again (`[row, row, r[tile_r], c[tile_c]]`, with
+  a 0-d index tensor that the body loads or a 0-d host tensor) is
+  refused wherever type propagation gives its shape to a result or
+  compares it with a value: loaded or assigned a tensor, in `hl.load`
+  and in an atomic. Which step refuses it depends on the backend.
+  Triton's lowering pairs the lanes, which is PyTorch's result at a
+  config whose blocks each hold their tile (below): there the kernel
+  binds, and the lowering refuses the subscript config by config. The
+  other backends refuse it when the kernel is bound, since none has
+  PyTorch's result at any block size: the code of CuTe and of Metal runs
+  a thread for every pair of the two tiles' lanes, and Pallas has no
+  such indirect access. `hl.store` and an assignment of a number compare
+  no shape and are left to each lowering: the one that Triton and Metal
+  share refuses them config by config, and CuTe compiles them, to the
+  tiles' block at every block size. The
+  refusals are of 1-D index tensors whose lanes two tiles give, or a
+  tile and a tensor that no tile gives: those pair by the block. The 1-D
+  index tensors of one tile (one of them twice, the tile's own index,
+  two gathered through it) and tensors of one length that no tile gives
+  (a range, a host tensor) pair the same elements at every block size:
+  such a subscript compiles beside the 0-d index tensor, to PyTorch's
+  pairs, also with a new axis and with its first index tensor standing
+  again. An operand is a lane source as well: where the value of the
+  store or atomic, or an `extra_mask`, has a dim that the region does
+  not have (a tile's block through a range, the block of another tile
+  than the index tensors'), the subscript stays refused. So is an
+  access with an operand that has dims ahead of the region's (`out[c, a,
+  z] = y[tile][None, :]`, Triton's own error on upstream main): without
+  the leading dim it would be the paired store of the value without it. A
+  mask that
+  runs along the region changes none of this: a masked `hl.load` or
+  `hl.store` through such a subscript compiles, pairs and is refused as
+  the access without the mask is. One difference: a masked `hl.load`
+  through a range that stands twice (`a = hl.arange(...)`, which no tile
+  gives), whose mask is a tile's block, is refused by name while the
+  tile's loop has several blocks: the mask is a second lane source. The
+  load without the mask compiles; its value has the range's lanes, and
+  stored to the tile (`res[tile] = hl.load(...)`) it is Triton's shape
+  error at those block sizes. A tile is a
+  lane source while its loop has several blocks. Where one block holds
+  its whole extent (both known when the kernel is compiled: the extent
+  of a static shape, and the block of the config or the one
+  `hl.tile(..., block_size=8)` fixes; the default config gives six
+  elements a block of 8) its lanes are the elements of that extent, as
+  a range's: the index tensors of two such tiles of one extent and such
+  a tile's block through a range of that extent compile, to PyTorch's
+  pairs, and are refused in smaller blocks. A tile's block counts as the
+  region's dim by its tile, not by its size: two tiles whose blocks the
+  kernel fixes at one number stay two lane sources while those blocks
+  do not hold their extents. A store through the
+  tiles' own indexes (`out[rows[0], tile_r.index, tile_c.index] = 1`) is
+  not among the refused subscripts: the tile-index rewrite makes the
+  entries tiles, and the store addresses their block.
+
+  A tile's own index among the paired index tensors (`tile.index`) is
+  replaced by its tile in a load or a store after type propagation, and
+  the lowering then addresses a region of more dims than the value was
+  typed with:
+
+  ```python
+  for tile_r, tile_c in hl.tile([out.size(1), out.size(2)]):
+      out[rows[0], r[tile_r], tile_c.index] = y[tile_r]
+  ```
+
+  passes type propagation with the three paired (one dim, the value's),
+  where the same assignment with an integer for `rows[0]` is a
+  `RankMismatch`, and would store to the two tiles' block. Triton's
+  lowering refuses such an assignment, and a load through such a
+  subscript, by name (`BackendUnsupported`: "... a 0-d index tensor that
+  was typed together with a tile's index ..."), but for two cases. One
+  tile's index twice in blocks of one element, where the block against
+  itself is the one pair: there the assignment compiles, to PyTorch's
+  pairs. And a copy through one subscript (`out[x, z, tile.index] =
+  src[x, z, tile.index] * 2.0`) whose region holds each tile's block at
+  one dim: its load and its store address the same region, and the
+  kernel is the one with the tile written in the place of its index, at
+  every block size. A number, and the value of an `hl.store` call, which
+  nothing compares with a region, are stored as beside an integer. CuTe
+  compiles the assignment (its code on a thread model stores the two
+  tiles' block at `block_sizes` of [1, 2] and [1, 1]).
+
+  Reference mode takes the other reading in an atomic and in `hl.store`
+  (a subscript assignment pairs the index tensors there as compiled code
+  does): it reads the 0-d
+  index tensor as an integer and gives each 1-D index tensor a dim of
+  its own, where compiled code pairs them; with a new axis beside such
+  index tensors it raises by name in an atomic, and in `hl.store` where
+  the new axis stands in front. With one tile's index tensor
+  used twice,
+
+  ```python
+  for tile in hl.tile(cols.size(0)):
+      row = rows[tile.begin]
+      c = cols[tile]
+      hl.atomic_add(out, [row, c, c], 1.0)
+  ```
+
+  compiled code adds to the pairs `(c[i], c[i])`, 4 elements for 4
+  columns, at blocks of 1, 2 and 4 on Triton and on CuTe; the kernel
+  with `ref_mode=RefMode.EAGER` adds to all 16 elements `(c[i], c[j])`.
+- Since: on `main` when this entry was added.
 - Why deferred: what a 0-d index tensor beside index tensors selects is a
   decision about the language, not a correction. Read as an integer it
   gives the tiles' block, which no block size changes; read as an index
   tensor, which it is where its range is checked (in range for
   `0 <= index < size`, not counted from the end), it pairs, as eager
   PyTorch does where the tiles are as long as each other. Either reading
-  changes kernels that compile today. What is wrong under both is that
-  the elements reached depend on the block sizes.
-- Pinned by: `test/test_index_tensor_tile_masks.py::test_index_tensors_of_two_tiles_beside_a_zero_dim_index_pair_by_block`
+  changes kernels that compile today: `x3[row, c, c]` with
+  `c = cols[tile]`, which reads `x3[row]` elementwise at `[c, c]` today
+  (the [n] diagonal, equal to eager PyTorch), would become the [n, n]
+  block. The two readings are reference mode's and compiled code's for
+  an atomic: bringing one to the other is that decision. What is wrong
+  under both is that the elements reached depend on the block sizes.
+- Pinned by: `test/test_zero_dim_index_subscripts.py::test_a_zero_dim_index_counts_among_the_tile_index_tensors`,
+  `test/test_zero_dim_index_subscripts.py::test_a_tensor_assigned_through_paired_tile_indexes_is_refused`,
+  `test/test_index_tensor_tile_masks.py::test_index_tensors_of_two_tiles_beside_a_zero_dim_index_pair_by_block`
   (through the tiles' own indexes and through gathered ones: three of the
   six elements with blocks of 2 x 2, all six with 1 x 2 and 1 x 1, and no
-  lane outside the tensor).
+  lane outside the tensor),
+  `test/test_index_tensor_broadcast.py::test_a_zero_dim_index_among_tiles_beside_a_new_axis_is_refused_by_name`,
+  `test/test_index_tensor_broadcast.py::test_a_zero_dim_index_among_tiles_with_its_first_tensor_twice_is_refused`
+  (two tiles that one fixed block each holds, and in fixed blocks of two:
+  `test/test_index_tensor_broadcast.py::test_two_tiles_that_one_block_each_holds_pair_as_on_whole_tensors`;
+  a number through the tiles' own indexes:
+  `test/test_index_tensor_broadcast.py::test_a_number_stored_through_two_tiles_own_indexes_keeps_binding`),
+  for `hl.store`,
+  `test/test_index_tensor_broadcast.py::test_hl_store_with_its_first_index_tensor_twice_is_refused_in_the_lowering`,
+  for a tile's own index
+  `test/test_index_tensor_broadcast.py::test_a_tensor_typed_for_a_paired_region_is_refused`
+  (the copy that compiles:
+  `test/test_index_tensor_broadcast.py::test_a_copy_through_a_tiles_own_index_is_the_copy_through_the_tile`),
+  and for an operand of another lane source
+  `test/test_index_tensor_broadcast.py::test_an_operand_of_another_lane_source_keeps_the_subscript_refused`
+  (blocks of 4 over six elements; a block that holds them:
+  `test/test_index_tensor_broadcast.py::test_a_tile_that_one_block_holds_is_no_lane_source_of_its_own`).
 
 ## reference-mode-index-tensors-apart-broadcast-together
 
@@ -2668,6 +2845,1416 @@ these labelled lines.
   operation of a device loop, in place of one expression: a change to
   how the device IR holds a scalar that a loop computes, on every
   backend.
+- Pinned by: none.
+
+## pallas-root-loop-bound-of-one-element
+
+- Area: Pallas backend, the launch of a kernel whose loop outside device
+  code has a tensor of one dim and one element for a bound (the
+  launcher's grid in the generated host function). Measured under
+  `pallas-interpret`; nothing ran on a TPU, so whether the device has
+  it is not known.
+- What is wrong: the kernel compiles, and its launch raises.
+
+  ```python
+  for tile in hl.tile(end):      # end = torch.tensor([3], dtype=torch.int32)
+      out[tile] = x[tile] + 1    # x and out of 64 elements
+  ```
+
+  raises `ValueError: Grid must consist of Python integers and JAX
+  Arrays: (<class 'torch.Tensor'>,)` when the kernel is called. The
+  host function writes the launcher's grid from the device's read of
+  the bound, `((max(0, end[0] - 0) + _BLOCK_SIZE_0 - 1) //
+  _BLOCK_SIZE_0,)`, and evaluates it over the torch tensor: the count
+  is a tensor where the launcher takes an integer. Called with a bound
+  of 0 the kernel launches, since `max(0, ...)` is the number 0 then,
+  and its result is eager's: the loop is empty. (A 0-dim tensor in the
+  same place has no element zero on the host: every launch of a grid
+  whose count reads it raised, and such a kernel is refused when its
+  code is generated.) Triton and CuTe compile the kernel.
+
+  On upstream main at a5e5b3a09.
+- Since: on `main` when this entry was added.
+- Why deferred: a refusal when the kernel is compiled would refuse a
+  call that works, the empty loop, and the fix that makes the launch
+  work cannot be judged here. The count of a loop's blocks is written
+  once for every backend, as the device's read of the bound
+  (`tile_strategy._range_tensor_value`, `Backend.scalar_load_expr`);
+  Pallas's launcher evaluates that text on the host and takes Python
+  integers. A fix writes the count a second time for the host, as an
+  integer read of the bound. The loop that launches then covers part
+  of its dim, which is the listed `pallas-tile-loop-over-part-of-a-dim`:
+  the same loop with its bound read by `Tensor.item()` launches today,
+  and writes elements 3 to 63 with what the statement computes from 0.
+  So the launch fix alone turns an error into a wrong result, and
+  judging the two together takes a TPU.
+- Pinned by: `test/test_pallas_tensor_loop_bound.py`, under Pallas's
+  interpreter: the launch error of the bound of one element, and the
+  empty loop that launches.
+
+## store-value-of-a-tiles-block-over-a-whole-dim
+
+- Area: compiled kernels, Triton and CuTe backends: a subscript
+  assignment, `hl.store` (also under an `extra_mask` of the tile's block),
+  `hl.atomic_add` and `hl.atomic_cas` whose value is a tile's block where
+  the subscript addresses a whole dim (a full slice, an `hl.arange` over
+  the dim). Metal refuses each form that has an integer beside the slice
+  or the range; with a 0-d index tensor in the integer's place it renders
+  the assignment and `hl.store` through the slice, on upstream main as
+  well (`out[row, :] = y[tile]`: in the rendered code every thread of the
+  tile stores its element to each element of the row; rendered on the
+  CPU, not run). Pallas refuses the range
+  and the masked store, and raises on the slice when the kernel runs.
+- What is wrong: no error by name, and a result at some block sizes. The
+  statement has a shape only where one block holds the dim:
+
+  ```python
+  for tile in hl.tile(y.size(0)):
+      out[1, :] = y[tile]
+  ```
+
+  Type propagation compares the rank of an assigned value with the
+  region's and no dim (`propagate_setitem`); `hl.store` and the atomics
+  compare nothing. With six elements, Triton's code in its CPU
+  interpreter on a view inside a larger buffer: at a block of 1 each
+  block's one element is broadcast over the row, and the row ends as six
+  times `y[5]`, the last block's; at blocks of 2 and 4 Triton raises its
+  shape error ("Cannot make_shape_compatible"). The same block sizes run
+  and raise for `hl.store(out, [1, slice(None)], y[tile])`, for the store
+  under `extra_mask=y[tile] > 0`, for the three through
+  `a = hl.arange(y.size(0))` in the slice's place, and for
+  `hl.store(out, [1, a, a], y[tile])` (the assignment through two ranges
+  is a `RankMismatch`: the ranks differ). `hl.atomic_add(out, [1,
+  slice(None)], y[tile])` and `hl.atomic_cas(out, [1, slice(None)], 0.0,
+  y[tile])` run at a block of 1 as well, to another result than the
+  statement on whole tensors, and raise at 2 and 4. The stores and
+  the compare-and-swap are the same under Triton 3.7.1, 3.8.0 and 3.9; the add's
+  result at a block of 1 differs between the versions: under 3.9 every
+  element of the row holds the sum of the tile's elements, and under
+  3.8.0 and 3.7.1 the first one holds it and others hold values that
+  change from run to run. So does `hl.atomic_add(out, [1, a, b],
+  v[tile_r, tile_c])` with two ranges and both tiles' blocks, at blocks
+  of 1. CuTe (its thread model): the assignment and
+  `hl.store` through the range store `y[5]` to the whole row at blocks of
+  1, 2 and 4, with no error at any; through the slice they run at a block
+  of 1 and are a `ShapeMismatch` at 2 and 4; the atomics are refused.
+  A 0-d index tensor in the integer's place changes none of this on
+  Triton and CuTe; the
+  subscripts that `zero-dim-index-counts-among-index-tensors` refuses are
+  refused with such a value as well. The atomics are the same with the
+  slice ahead of the scalar entries: `hl.atomic_add(out, [slice(None),
+  1], y[tile])` and `[slice(None), 1, 0]`, and with 0-d index tensors in
+  the integers' place, one (`[slice(None), z]`), two that stand apart
+  (`[slice(None), z, 1, q]`) and two that stand together (`[slice(None),
+  z, q]`), are the statement on whole tensors where one block holds the
+  dim (six elements in a block of 8), another result at a block of 1 and
+  Triton's shape error at 2 and 4.
+  One set of these statements is refused by name on Triton: through a
+  subscript in which the first index tensor stands twice (`[1, a, a]`),
+  with an operand of this kind (the value of an atomic, either operand of
+  `hl.atomic_cas`, the `extra_mask` of a load, an assigned tensor of the
+  region's rank) the lowering raises `BackendUnsupported`, also where a
+  0-d index tensor stands in the integer's place apart from the repeated
+  tensor (`[row, None, a, a]`) or is itself the repeated one
+  (`out[:, row, row] = y[tile]`), while the tile's loop has several
+  blocks. Where the block the lowering compiles with is known to hold
+  the tile's whole extent (the default config's block of 8 for six
+  elements, a block that `hl.tile` fixes), the statement has its shape
+  and compiles: through `[1, a, a]` the range runs along a dim at each
+  of its two places (`out[1, i, j]` takes `y[j]`, 36 elements, where
+  PyTorch's indexing on whole tensors pairs the two and reaches the
+  diagonal). `hl.store` through such a subscript compiles as above,
+  as does every access through a subscript without the repeat.
+  One more form is reached as on upstream main, because the refusal of
+  one tile's index tensors at two dims leaves alone a tile that no
+  config can split (one element, or a block size fixed at the extent
+  or more): a tile's block of eight lanes that holds one element
+  (`hl.tile(r.size(0), block_size=8)` with one element in `r` and `v`,
+  static shapes), stored over a range's dim by
+  `hl.store(out, [c, c, a], v[tile])` with `c = r[tile]` and
+  `a = hl.arange(6)`, as by `[c, a]`, `[0, a]` and `[c, 0, a]`, writes
+  the element to the row's first element and 0 to its other five where
+  the statement on whole tensors writes the element six times, and is
+  Triton's shape error with `a = hl.arange(r.size(0))`, on upstream
+  main as well (Triton's code in its CPU interpreter), while at
+  `block_size=1` and at the config's blocks it is the statement on
+  whole tensors. With two or four elements in that block the statement
+  raises on whole tensors and `[c, c, a]` writes the block's elements
+  to the first places of each row `out[r[i], r[j]]` and 0 to the
+  rest, on upstream main as well.
+- Since: on `main` when this entry was added.
+- Why deferred: the statement is right where one block holds the dim, as
+  reference mode runs it, so it cannot be an error when the kernel
+  binds. The check belongs where a config's block sizes are known, in
+  each backend's lowering of a store, an assignment and an atomic: a
+  value's dim that is a tile's block has to sit on a region dim of that
+  tile, told apart from the dims of one element that those lowerings
+  broadcast on purpose. It would refuse, at every block size, kernels
+  that run today where their shapes agree: judging it takes the generated
+  code of the suite and of the ports on every backend.
+- Pinned by: `test/test_index_tensor_broadcast.py::test_an_atomic_of_a_tiles_block_over_a_sliced_dim_is_right_where_one_block_holds_it` holds the atomics through a slice ahead of 0-d index tensors where one block holds the dim; what smaller blocks give is not held. The refused set:
+  `test/test_index_tensor_broadcast.py::test_an_operand_of_other_lanes_through_an_index_tensor_that_stands_twice`.
+
+## atomic-add-of-a-one-element-value-block-under-triton-3-8
+
+- Area: Triton backend under Triton 3.8.0 and 3.7.1: an atomic add of a
+  value through index tensors that stand together and a tile, at a
+  block size of 1 (`hl.atomic_add(out, [x, tile, 1], ...)` and
+  `[x, rows[0], tile]`, with `x` an index tensor of two dims and the
+  value the tile's block, one element along each other dim).
+- What is wrong: the same generated code is eager's under Triton 3.9
+  and another result under Triton 3.8.0 and 3.7.1 in Triton's CPU
+  interpreter: Helion renders one text for the kernel under the three
+  Tritons (by digest, at blocks of 1, 2 and 8). No device ran those two
+  versions here, and what compiled Triton 3.8.0 or 3.7.1 does with the
+  code is not measured (their TTIR was not read).
+
+  ```python
+  for tile in hl.tile(v.size(0)):
+      x = 6 * hl.arange(4)[:, None] + hl.arange(6)[None, :]
+      hl.atomic_add(out, [x, tile, 1], v[tile][None, None, :])
+  ```
+
+  With `out` of 24 x 6 x 3 zeros, `v` the six values 1 to 6 and
+  `block_sizes=[1]`, run as written on upstream main a5e5b3a09 in
+  Triton's CPU interpreter on a view inside a larger buffer: under 3.9
+  the 144 elements of PyTorch's `out[x, :, 1] += v` on whole tensors
+  hold eager's value and the rest of `out` stays zero; under 3.8.0 and
+  3.7.1, 6 of the 144 hold eager's value and the others values that
+  change from run to run (between 78 and 114 elements changed in 18 runs
+  of this add and the next, here and on upstream main). The same add
+  through `[x, rows[0], tile]` (`out` of 24 x 3 x 6, `rows = [1, 0]`)
+  does the same. Its reach is the block size of 1: at blocks of 2 and 8
+  both adds are eager's under each Triton, and `hl.store` of the same
+  value through `[x, tile, 1]` is eager's at each block under each.
+  Such a kernel's default config has a block of 8, and its config space
+  has block sizes from 1 to 8, so a search can pick the block of 1. A
+  value with dims of one element ahead of the region
+  (`v[tile][None, None, None, :]`) is this same add here, where those
+  dims are dropped, and Triton's rank error on upstream main.
+  `store-value-of-a-tiles-block-over-a-whole-dim` notes the same
+  behavior of these Tritons at a block of one element for its own forms.
+- Since: on `main` when the entry was added.
+- Why deferred: it is not Helion's code: the text is the same under the
+  three Tritons and is eager's under 3.9; what differs is the older
+  versions' interpreter. A refusal by Triton version would refuse
+  kernels that are right under 3.9, and the code that compiled Triton
+  3.8.0 and 3.7.1 runs is not measured.
+- Pinned by: none. Under those Tritons the result changes from run to
+  run, so no test can hold it.
+
+## negative-symbolic-int-index-not-normalized
+
+- Area: compiled kernels: a load, a store or an atomic in a device loop
+  through a subscript with an integer entry that is symbolic (an int
+  argument of the kernel, an int that a host statement computes from one, a
+  tunable, a coordinate of a loop). On the Triton and CuTe backends: such
+  an entry outside its dim when the kernel runs, and a literal entry
+  outside its dim; and the tile of a loop that begins below 0 as an entry.
+  On Pallas: a 0-d index tensor below 0 as the entry of a rolled scalar
+  load.
+- What is wrong: eager PyTorch counts a negative integer index from the
+  end of its dim and raises for one outside `[-size, size)`. Triton's and
+  CuTe's code count a symbolic integer in `[-size, 0)` from the end
+  (`index_0 = tl.where(i < 0, tl.where(i + 4 < 0, i, i + 4), i)`) and use
+  one outside `[-size, size)` as it is, as they use the elements of an
+  index tensor (`index-tensor-out-of-bounds`): memory outside the tensor is
+  read or written.
+
+  ```python
+  def kernel(x, v, i: int):
+      for tile in hl.tile(x.size(1)):
+          x[i, tile] = v[tile]
+  ```
+
+  With `x` a view of four rows of a larger buffer, an entry one past
+  either end of its dim (`i = 4` and `i = -5` in the first dim) writes
+  elements that are not its dim's, the buffer's rows behind and ahead of
+  the view or a neighbouring row's: the Triton code, run through Triton's
+  CPU interpreter, for a store and `hl.atomic_add` with an int argument,
+  with `j = i - 1` that a host statement computes and with a tunable, the
+  entry in the first dim and in the last, static and dynamic shapes (80 of
+  80 cells; a load returns the elements there, and `hl.atomic_cas`
+  compares them). The CuTe code, run thread by thread on the CPU with every
+  access checked against its tensor, loads and stores outside the tensor
+  in the same cells (its atomics have no CPU stand-in). Reference mode
+  follows eager.
+
+  A literal entry is in the same place. `x[-5, tile]` and `x[4, tile]` on
+  four rows, for which eager raises, compile, and where the kernel reaches
+  the statement they address the row ahead of `x` and the row behind it,
+  on Triton and on CuTe, under static and dynamic shapes (a load and a
+  store, the entry in the first dim and in the last, blocks of 2 and 8: 32
+  of 32 cells a backend, Triton's code in its CPU interpreter and CuTe's
+  thread by thread). On origin/main the 32 cells of each backend have the
+  same outcome and the same code. CuTe's fragment lowerings refuse some
+  such forms by errors of their own
+  (`test/test_cute_fragment_assertion.py::test_checked_literal_scalar_reads_require_an_in_bounds_row`,
+  `test/test_cute_fragment_index_domains.py::test_literal_fragment_row_addresses_match_positive_coordinates`).
+
+  On CuTe the count from the end is the general lowering's
+  (`_cute_resolve_subscript`) and the MMA-DAG lowering's
+  (`MmaDagEmitterBase.scalar`), which also uses an entry outside
+  `[-size, size)` as it is. The atomics of a computed fragment have a
+  select of their own under a range mask (`fragment_atomics.py`: an entry
+  outside its dim updates nothing). Register sub-blocks and the gated
+  flash bodies leave a kernel with a scalar entry that is or may be
+  negative to the general lowering.
+
+  The tile of a loop that begins below 0. `hl.tile` and `hl.grid` take a
+  begin of either sign (`hl.tile(-4, 0)`, an int argument). The loop's
+  coordinates (`tile.begin`, `tile.end`, `tile.id`, a grid index) are
+  symbolic integers and count from the end as above. The tile itself as
+  an entry does not:
+
+  ```python
+  def kernel(x, out, off: int):
+      for own in hl.tile(-4, 0):
+          for tile in hl.tile(x.size(1)):
+              out[own.begin + off, tile] = x[own, tile].sum(0)
+  ```
+
+  Triton's code addresses the tile's elements at `offset + arange`, which
+  are the rows ahead of `x`: with `x` a view of eight rows of a larger
+  buffer and `off = 4`, the sums are those of the buffer's four rows ahead
+  of the view (Triton's CPU interpreter; a literal begin and int
+  arguments, static and dynamic shapes, 6 of 6 cells, as on origin/main).
+  A store through such a tile writes ahead of its tensor:
+  `for t in hl.tile(-2, 2): out[t] = ...` stores `out[-2]` and `out[-1]`
+  outside `out` in its first block, on both backends (24 cells of a table
+  of a lone root tile from -2, 12 on each backend: Triton's code in its
+  CPU interpreter, with every tensor inside a buffer whose guard elements
+  each hold their own value, and CuTe's code thread by thread; on
+  origin/main as well). Where the begin comes from does not matter: an
+  int argument, a host statement's int, a size or a rank-zero tensor
+  that is below 0 when the kernel runs does the same (360 cells on each
+  backend of a kernel called with a begin of -2: a lone tile, a tile over
+  two dims and a tile inside a grid). Reference mode takes Python's
+  slice of the tile: `x[-4:-2]` counts from the end, and `x[-2:0]` is
+  empty.
+
+  Pallas has its own lowering of a scalar index. In its interpret mode on
+  the CPU, of 32 cells with a negative int argument inside its dim (a
+  load, a store, `hl.atomic_add` and `hl.atomic_cas`; the entry in the
+  first dim and in the last; `-1` and `-size`; static and dynamic shapes)
+  28 equal eager and 4 are refused (a load with the entry in the first dim
+  under dynamic shapes: "Pallas VMEM scalar load requires a static
+  resident extent"). A 0-d index tensor is no integer of the program, and
+  Pallas's rolled scalar load uses its element as it is: with a last dim
+  of 65 elements, which the load pads to 128 lanes, the roll counts a
+  negative element from the end of the 128 lanes, so -1 reads a padding
+  lane (zeros) and -65 reads column 63, for a tensor that the host holds
+  and for an element that the body loads (interpret mode; on origin/main
+  as well), where an int argument of -1 or -65 reads eager's column. That
+  is what `index-tensor-out-of-bounds` lists of an index tensor's
+  elements on Triton and CuTe; its area names this Pallas case and
+  points here. Metal's code is rendered and not run: it has Triton's
+  select.
+- Since: on `main` when this entry was added.
+- Why deferred: an index outside its dim is `index-tensor-out-of-bounds`'s
+  question asked of a scalar: what device code does with an index for
+  which eager raises (a bound on every access, or a refusal when the
+  kernel is called), and the answer has to be one for an index tensor's
+  elements and for a scalar. A tile of negative coordinates has no meaning
+  that eager gives it: a slice that ends at 0, or crosses it, is empty, so
+  "from the end" exists for the loop's coordinates and not for its tile.
+  What such a tile addresses (the elements from the end, nothing, or a
+  refusal where the begin is known to be negative) is a decision about
+  the language, and its code a select in every access through a tile.
+  What a 0-d index tensor below 0 selects on Pallas is
+  `index-tensor-out-of-bounds`'s question itself, asked of one more
+  backend. For a literal, a check when the kernel is compiled is no fix
+  either: a statement that never runs is no error in eager, and a kernel
+  may hold one (`bounds[1]` of a tensor of one element in a loop that may
+  run zero times,
+  `test/test_cute_mma_dag_uniform_bounds.py::test_loop_local_bound_without_bounds_proof_is_not_speculated`).
+- Pinned by: `test/test_zero_dim_index_subscripts.py::
+  test_a_negative_symbolic_int_index_counts_from_the_end` (the select's
+  text, which keeps an index below `-size` as it is; no test runs an index
+  outside its dim), and `test/test_pallas_load_store.py::
+  TestPallasVmemScalarLoad::test_a_zero_dim_index_tensor_keeps_the_roll_alone`
+  (the roll's text for a 0-d index tensor, run at an element inside its
+  dim). The test of `bounds[1]` above binds a kernel with a literal past
+  its dim.
+
+## load-through-scalars-is-rank-0
+
+- Area: compiled kernels, Triton backend, the pointer lowering: an unmasked
+  load whose subscript holds only scalars, `None`s and slices of one
+  element (`x[3, None]`, `x[row, None, None]`, `x[3:4]`), a consumer whose
+  code reads the load's rank, and a `bool` mask of one element that the
+  code holds as a block, at a pointer of fewer dims.
+- What is wrong: such a load is typed with its dims of one element, and in
+  Triton's code it is a scalar: no entry of the subscript gives the offset
+  a shape (a masked load gets a block shaped zero for it). A consumer whose
+  code subscripts the value by the rank its type has fails when Triton
+  compiles the kernel: "too many indices for tensor of rank 0".
+
+  ```python
+  for tile_m, tile_n in hl.tile([8, 4]):
+      out[tile_m, tile_n] = w[tile_m, tile_n] + x[3, None]
+  ```
+
+  Compiled natively on a B200, a table of five such load forms and their
+  scalar twins, 68 consumers and seven configs (3,689 cells): 348 cells
+  raise that error, among them a binary operand, both operands of
+  `hl.atomic_cas` and a read-modify-write at two tiles, and the mask of
+  an `hl.load` and of an `hl.store` of a stack tensor. On origin/main 268
+  raise it, and 80, masked stores to a stack tensor, are refused when the
+  kernel is rendered. No cell was found wrong: 1,743 have the outputs of
+  the statement they were compared with (the scalar twin, `x[3]` for
+  `x[3, None]`; for a stack tensor's mask the unmasked statement), and
+  1,104 compile with nothing to compare (a twin itself, a plain
+  statement, a twin that fails). CuTe's code does not take this path: it
+  stores the example above as eager does at blocks of [8, 4], [2, 2] and
+  [1, 1] (its code run thread by thread on the CPU).
+
+  The operands of one element. An assignment in eager drops the leading
+  dims of one element that a value has beyond its target's, and a mask
+  broadcasts the same way; Triton refuses an operand of more dims than
+  its pointer. An operand with a dim of more than one element (the value
+  of a store or of an atomic, either operand of `hl.atomic_cas`, a `bool`
+  mask) is a block in the code. Its leading dims of one element are
+  dropped where the dims that stay are the region's as they are typed
+  (each one element, the same tile's block, or as many elements of a dim
+  that no tile gives: `out[tile] = x[tile][None, :]`), and it gets one
+  dim of one element for the tiles that `flatten_loops` made one. Any
+  other operand with such dims ahead (a tile's block over a whole dim,
+  another tile's block, a range's elements at a tile's dim) keeps its
+  typed dims and Triton's error at every block size, as on upstream
+  main. Where an index tensor of two dims or more, but fewer than the
+  region's, stands apart from the subscript's other index tensors, the
+  pointer has more dims than the region and no operand's dims are
+  dropped: an operand keeps the dims it is written with. A value of a
+  store or an atomic add, or a mask, of more dims than the pointer is
+  Triton's rank error, and one of the pointer's rank broadcasts as on
+  upstream main; `hl.atomic_cas` broadcasts its operands to the region's
+  shape, so an operand of the pointer's rank is Triton's rank error
+  there, as on upstream main. An index tensor that makes up the whole
+  region (`out[z, 2, x]` with `x` of two dims) is not laid along one
+  dim, and the rule above drops an operand's leading dims there. An
+  operand of one element is passed as it is, and a `bool` mask
+  of one element that `hl.full` builds is a block:
+
+  ```python
+  for tile in hl.tile(out.size(0)):
+      mask = hl.full([1, 1], True, dtype=torch.bool)
+      hl.store(out, [tile], x[tile], extra_mask=mask)
+  ```
+
+  fails in Triton's compilation ("Expected pointer argument to have shape
+  ..."), and so does such a mask of `[1]` or of `[1, 1]` at a load and a
+  store of a stack tensor, and at a scalar pointer ("Mask argument cannot
+  be block type if pointer argument is not a block"): of a table of 3,778
+  cells compiled natively on a B200, 67 end in these two errors (55 and
+  12), each with a mask that `hl.full` builds. On origin/main 43 of them
+  raise the same errors, and 24, masked stores to a stack tensor, are
+  refused when the kernel is rendered. None of the 67 has a result.
+  CuTe's code stores through the mask above, and loads through it, as
+  eager does at blocks of 8, 2 and 1 (its code run thread by thread on
+  the CPU).
+- Since: on `main` when this entry was added.
+- Why deferred: the local fix (the block shaped zero for the unmasked load
+  as well) was built and reviewed three times. With its dims the load is a
+  block where every consumer had a scalar, and Triton pairs a block with a
+  pointer, a mask and another block by rank: the fix needed a rule for
+  every operand of a store, an atomic, the CAS and a mask, per kind of
+  pointer and of target, and still failed ten kernels that compile on
+  origin/main: a load of two dims of one element in a loop whose tiles are
+  flattened is a `[1, 1]` block beside blocks of one physical dim, and
+  `w[tile_m, tile_n] + x[3, None, None]` broadcasts to `[1, B]` where the
+  scalar gives `[B]`. A fix that is right there has to tell a kept block
+  from a scalar by something other than its typed dims, in every operand
+  rule and in pointwise arithmetic, in every config of the loops.
+
+  The operands of one element wait for the same thing: a rule that drops
+  such an operand's leading dims goes by its type, and the type does not
+  say what the code holds. `tl.reshape` of a scalar to `[1]` is an error
+  of Triton's compilation ("'dtype' object has no attribute 'numel'"),
+  and `out[tile] = x[3, None, None]` and
+  `extra_mask=x[3, None, None] > 0`, typed `[1, 1]` and scalars in the
+  code, compile today because Triton splats a scalar: a reshape of every
+  operand that is typed with one element would fail them, and none
+  leaves the mask of `hl.full` a block of more dims than its pointer.
+- Pinned by: none.
+
+## and-or-of-symbolic-numbers-in-device-code
+
+- Area: the language's `and` / `or` in device code between numbers that are
+  symbolic while the kernel is compiled, such as int and float arguments:
+  `_and` / `_or` of `helion/language/_tracing_ops.py`: their fakes, and the
+  code that the backends print for them. Bools, comparisons, a concrete
+  left operand and host statements are not part of it.
+- What is wrong: Python's `a or b` is `a` when `a` is true and `b`
+  otherwise, and `a and b` the reverse: one of the operands, not a bool. No
+  backend generates a select between two device values for it, which is
+  why the value of a symbolic number beside a true literal (`n or 1`) is
+  refused; a test of its truth (`if n and 2:`) needs no select and
+  compiles. Two symbolic numbers are typed as a number, traced with a bool
+  as their fake value and printed as Python's own `n or m`:
+
+  ```python
+  for tile in hl.tile(out.size(0)):
+      out[tile] = x[tile] + (n or m)
+  ```
+
+  Measured with `out` and `x` of six float32 and the int arguments
+  `(n, m)` = (5, 7) and (0, 7), float arguments for `a` and `b`, against
+  Python's values:
+  - Triton, compiled on a B200: `n or m`, `n and m`, `a or b`, `a and b`
+    and `not (n and m)` raise `triton.compiler.errors.CompilationError`
+    (`Cannot bitcast data-type of size 32 to data-type of size 1`). The
+    same code is right on Triton's CPU interpreter, which runs Python's
+    `or` on Python numbers and so does not show the failure.
+  - Pallas, interpret mode: `n or m` raises
+    `jax.errors.TracerBoolConversionError` (Python's own `or` asks a traced
+    number for its truth). `n and m` is refused: its code would be `&`,
+    which is Python's `and` for two bools only.
+  - CuTe: right, compiled on the B200.
+  - Metal: the kernels compile to code; it was not run.
+  - On every backend `(n and m) > 1` and `(n or m) + 1` raise
+    `helion.exc.InternalError` when the kernel is bound (`TypeError: '>' not
+    supported between instances of 'SymBool' and 'int'`, and
+    `GuardOnDataDependentSymNode`): the fake value is a bool where the type
+    is an int. `a = n and m` ahead of an `if` whose body reads `a` raises
+    `InductorLoweringError` (`no origin` for the fake's symbol; measured
+    under Pallas).
+  - The sign of a zero: `a or 0.0` is `a` and `a and 0.0` is 0.0 for every
+    `a`, and for `a = -0.0` Python's values are 0.0 and -0.0 (Triton's code
+    on its CPU interpreter, with `x` of -0.0).
+- Since: on `main` when this entry was added.
+- Why deferred: a fix has four parts, in every backend's device code. The
+  fakes give two symbolic numbers a fresh symbol of the operands' type and
+  a node, where they give a bool today. Each backend prints a select for
+  numbers: Triton has no code of its own for the two ops, Pallas needs
+  `jnp.where` for numbers while bools keep `&` and their own `or` (the
+  tests of statically unrolled loops must stay Python bools), Metal a
+  conditional expression, and CuTe's code for a literal operand has to be
+  checked.
+  Every `and` / `or` of bools and every chained comparison that compiles
+  today has to keep its generated code, which takes a census of the suite
+  and of the ported kernels. And the result is
+  judged per backend: on a GPU for Triton and CuTe, a TPU for Pallas and a
+  device for Metal. With the select, `n or 1` can be written in device code
+  again.
+  The order of the parts matters for Pallas. Its code for an `or` of two
+  bools (a helper that takes `|` for a traced left operand and is Python's
+  `or` for one that Python decides) judges an `and` / `or` node by its
+  operands and believes the fake value of every other node
+  (`_is_symbolic_bool` in `helion/_compiler/pallas/tracing_ops.py`). That
+  is right only while no other node carries the bool fake of an `or` of
+  numbers whose value is a traced number, such as
+  `(tile.block_size - 256) or n`, which is `n` at a block size of 256:
+  `5 | 7` is 7 where Python's `5 or 7` is 5. Today each such form is
+  refused ahead of the `or` that would read it. A name merged by an `if`
+  or carried around a loop, and a name read after the loop or `if` that
+  assigned it, are refused while the device IR is built (the fake of
+  `_phi` takes no symbolic bool). A name read inside a nested `if` or loop
+  is derived again
+  from the fake's expression, and its code generation raises the `no
+  origin` error above. A change that lets one of them compile, for example
+  by giving the fake's symbol an origin, has to give two symbolic numbers a
+  number for their fake value first.
+- Pinned by: none. `test/test_and_or_of_numbers.py` and
+  `test/test_pallas.py` (`test_and_of_two_numbers_is_refused`) hold the
+  refusals that stand in front of it, and
+  `test_or_of_numbers_is_not_handed_on_as_a_bool` the refusals that
+  Pallas's `or` of two bools relies on.
+
+## symbolic-bool-number-taken-at-a-hint
+
+- Area: tracing of scalars, every backend: a Python conversion of a
+  symbolic bool that runs where the kernel is traced and hands the kernel a
+  Python number or a Python bool. The bool is a comparison of a tile's
+  block size, of an integer argument of the kernel or, without static
+  shapes, of a size. A bool that compares a loop symbol (a grid index, or
+  a tile's `begin`, `end`, `id` or `count`) is not in this entry: its
+  conversions in the kernel's code, and in a Python function that the
+  kernel calls with the bool, the symbol or the tile, are refused with a
+  `TypeInferenceError`.
+- What is wrong: the conversion is `int(bool)` or `bool()`. It is written
+  (`int(b)`, `bool(b)`), or torch's own where the bool stands in `+`, `-`
+  or `*` (`SymBool.__add__`, `__sub__`, `__mul__` and their reflected
+  forms promote it with `int(bool)`), or made by a function that the
+  kernel calls with the bool (`sum`, `any`, `all`, `torch.sym_int`,
+  `operator.add`, `operator.truth`, an `if` in a helper function), by
+  `in`, or by `==` of two tuples or two lists, which takes the truth of
+  the `==` of each pair of items (`(n > 5,) == (True,)`, `(n,) == (9,)`).
+  It runs on the hint of the bool's symbol, and the code holds the
+  result as a constant: `v_0 = tl.full([], 1.0, tl.float32)` on Triton,
+  `v_0 = jnp.array(1, dtype=jnp.float32)` on Pallas and `v_0 = 1` on CuTe.
+  Each form is measured with `out[tile] = x[tile] + <form>` in
+  `for tile in hl.tile(x.size(0)):` over float32 elements, at origin/main
+  a2f18c2d0 and at the commit that added this entry, with the same outcome
+  at both.
+
+  1. A comparison of a block size. The hint is the loop's default block
+     size. `(tile.block_size > 64) + 1` over 1024 elements adds 1 at every
+     block size: right at a block size of 16, and every element wrong at
+     256 and at 1024. At a block size of 256 the other conversions of that
+     bool are wrong the same way, 25 uses in all: the arithmetic with the
+     bool on either side, with a float and with a second bool, `int(b)`,
+     `bool(b)`, the functions named above, a helper's `if` and `in`. Each
+     is the same in Triton's code in Triton's CPU interpreter, in the
+     kernel under pallas-interpret, and in CuTe's code bound on a CPU and
+     run on a model of its threads.
+  2. A comparison of an integer argument of the kernel. The hint is the
+     value of the call that binds the kernel.
+     `out[tile] = x[tile] + ((n > 5) + 1)` with `n: int`: the code bound
+     with `n = 9` holds 2.0 and the code bound with 3 holds 1.0, and a
+     later call with the other value reuses it. Under pallas-interpret one
+     kernel called with 9 and then with 3 adds 2 in the second call where
+     Python adds 1, and 1 for 2 in the other order; `int(n > 5)` is wrong
+     the same way. On Triton no call was made on a GPU: `Kernel.bind`
+     returns the same bound kernel for both values (on a CPU), and its
+     code, run in Triton's CPU interpreter with the second value, is wrong
+     the same way. So is the code of `x[tile] + ((n > 5,) == (True,))` and
+     of `x[tile] + ((n,) == (9,))`: bound with 9 it adds 1 at 3, and bound
+     with 3 it adds 0 at 9.
+  3. A comparison of a size, without static shapes. The hint is the size
+     of the call that binds the kernel.
+     `out[tile] = x[tile] + ((x.size(0) > 64) + 1)` in a kernel with
+     `static_shapes=False`: under pallas-interpret one kernel called with
+     1024 elements and then with 32 adds 2 in the second call where Python
+     adds 1, and 1 for 2 in the other order; `int(x.size(0) > 64)` is
+     wrong the same way. On Triton no call was made on a GPU:
+     `Kernel.bind` returns the same bound kernel for both sizes (on a
+     CPU), and its code, run in Triton's CPU interpreter with the second
+     size, is wrong the same way. With static shapes the comparison is a
+     Python bool, each size binds a kernel of its own, and both calls are
+     right.
+
+  The bool alone, its `not`, an `if` on it and its use beside a tensor
+  (`x[tile] * b`) are right: for a block size at 256, and for an argument
+  and a size in the call that binds the kernel and in a later call, in
+  both orders. `float(b)` of the bool of a block size or of an argument is
+  no number taken at a hint: binding fails with `TorchOpTracingError`,
+  which holds torch's `TypeError: float() argument must be a string or a
+  real number, not 'SymBool'`.
+- Since: on `main` when this entry was added.
+- Why deferred: the number is made in the trace, before a backend sees the
+  loop, so no backend's code is the place to stop it, and each of the two
+  fixes changes programs that work today on every backend. A refusal like
+  the one for a loop symbol would refuse kernels that are right: a kernel
+  that converts a comparison of a block size is right at the loop's
+  default block size, and one that converts a comparison of an argument or
+  of a size is right in every call whose comparison agrees with the first
+  call's. It needs a census of its own first, of the suite, the examples
+  and the ported benchmark kernels, for kernels that take such a number
+  and work today. Keeping the bool symbolic was tried for the arithmetic,
+  with a promotion in the one function that evaluates a binary operator
+  (`torch.sym_ite(b, 1, 0)`, whose expression is printed as a conditional
+  expression): for an argument, Triton's code is right in both call orders
+  in Triton's CPU interpreter, and the kernel raises
+  `TracerBoolConversionError` under pallas-interpret, whose code needs its
+  own text for the conditional; CuTe was not run on a device. It changes
+  the generated code of every such kernel on every backend, and it does
+  not reach `int()`, `bool()` or a conversion inside a called function,
+  which have no symbolic result to hand back. A third way, for an argument
+  and a size: put the bool's backed symbols into `env.specialized_vars`
+  when it is converted, as `CompileEnvironment.is_singleton_size` does
+  for a size that is 1, so that a call whose comparison disagrees binds a
+  kernel of its own. It changes the number of compiles, and with it the
+  code, of kernels that work today.
+- Pinned by: `test/test_loop_symbol_bool.py::test_a_bool_of_no_loop_symbol_is_not_refused`
+  holds that conversions of a bool of an argument, of a size and of a
+  block size bind; none for the numbers.
+
+## symbolic-bool-value-takes-float-comparisons-as-complementary
+
+- Area: tracing of scalars, every backend: a symbolic bool that compares
+  a float (`a > 5.0` with `a: float`) and is negated, or combined with
+  its opposite comparison, where device code is written from the bool's
+  value in the trace and not from what the kernel computes. A Python
+  conversion of a symbolic bool (`int(b)`, `b + 1`) is another defect:
+  `symbolic-bool-number-taken-at-a-hint`.
+- What is wrong: the value of a symbolic bool while the kernel is traced
+  is a sympy expression, and sympy's logic takes `a > 5.0` and `a <= 5.0`
+  as each other's negation: its `Not` of one is the other, so is its
+  `Xor` of one with `True`, its `Or` of the two is `True` and its `And`
+  `False`. A NaN makes both comparisons false, so Python's
+  `not (a > 5.0)` is `True` where `a <= 5.0` is `False`. The kernel
+  computes its own `not`, `and` and `or`, but device code that is written
+  from the value is wrong for a NaN, and right for every other float.
+  In a loop `for tile in hl.tile(x.size(0)):` with `a = NaN`:
+
+  1. The `not` beside the opposite comparison.
+     `out[0, tile] = x[tile] + (a > 5.0)` and
+     `out[1, tile] = x[tile] + (not (a <= 5.0))` compute one
+     `gt = a > 5.0` for both rows: 0 and 0 are added, Python adds 0 and 1.
+     The device walk reads the variable that holds an equal expression.
+  2. A comparison of the `not`.
+     `out[tile] = x[tile] + ((not (a > 5.0)) == False)` adds 1, Python 0:
+     the code compares `a <= 5.0` with `False`.
+  3. A host statement's `not`, read in the loop. With
+     `flag = not (a <= 5.0)` before the loop,
+     `out[0, tile] = x[tile] + (a > 5.0)` and
+     `out[1, tile] = x[tile] + flag` add 1 and 1, Python 0 and 1: the
+     loop's own comparison reads the host variable.
+  4. `^`. `out[tile] = x[tile] + ((a > 5.0) ^ True)` adds 0, Python 1.
+  5. `or` and `|` of the two comparisons, written again. With
+     `either = (a > 5.0) or (a <= 5.0)` before the loop,
+     `out[tile] = x[tile] + either` adds 1, Python 0; so does
+     `out[tile] = x[tile] + ((a > 5.0) | (a <= 5.0))`. The loop's own
+     `(a > 5.0) or (a <= 5.0)`, read where it stands, is right.
+  6. A function that the kernel calls on the bool.
+     `out[tile] = x[tile] + torch.sym_not(a > 5.0)` adds 0, Python 1.
+  7. An expression of integers that is a NaN. With `n: int` at 0,
+     `out[tile] = x[tile] + ((not (n * math.inf > 5.0)) == False)` adds
+     1, Python 0.
+
+  What was run: Triton's code in Triton's CPU interpreter, all seven
+  forms at origin/main a2f18c2d0 and at the commit that added this
+  entry, with the same additions at both; forms 1 to 6 are right there
+  at 7.0 and 2.0, form 7 at `n = 3`. Under pallas-interpret forms 1 and
+  2 at both trees and forms 3 to 6 at the commit, with the same wrong
+  additions; form 7 was not run there. CuTe was not run: its code is
+  written from the same values. By the code and not run: a `while`
+  loop's test, and the equality that a join of two branches asks of two
+  symbolic bools (`NumericType.known_equal`).
+
+  Loud, and no part of the defect: in device code `==` and `!=` of a
+  symbolic bool with the int 0 or 1, and `is` / `is not` with a bool,
+  are refused with `TypeInferenceError`, for every bool. They are not
+  computed from the bool's value instead (`b == 1` as `b == True`),
+  because of this defect: sympy folds the `|` of form 5 to `true`, so
+  `((a > 5.0) | (a <= 5.0)) == 1` computed that way adds 1 for a NaN
+  where Python adds 0 (measured), and no check of the value can see a
+  comparison that is no longer in it. `==` and `!=` with `True` or
+  `False` are computed from the value: right for a comparison that is no
+  negation (`(a > 5.0) == False` adds 1 for a NaN, as Python does), wrong
+  for form 2.
+- Since: on `main` when this entry was added.
+- Why deferred: the fix is a redesign of how device code takes a
+  symbolic bool, not a local correction. The value is built wherever
+  symbolic bools are negated or combined:
+  - the fake of `_not` in `helion/language/_tracing_ops.py`
+    (`sympy.Not`): the device walk's `not` (`_trace_not` in
+    `helion/_compiler/device_ir.py`). Forms 1 and 2.
+  - `_eval_unary_impl` in `helion/_compiler/type_info.py`
+    (`torch.sym_not`): type propagation's `not`, the value of a host
+    statement. Form 3.
+  - `_eval_binary_op` in the same file (`left ^ right`, sympy's `Xor`;
+    `left | right`, `left & right`), in both passes. Forms 4 and 5.
+  - the fakes of `_and` and `_or` in `helion/language/_tracing_ops.py`
+    (`sympy.And`, `sympy.Or`) and `_bool_op` in
+    `helion/_compiler/type_propagation.py` (`left.value | right.value`).
+    Form 5.
+  - `visit_Call` in `helion/_compiler/device_ir.py` and
+    `CallableType.propagate_call` in `helion/_compiler/type_info.py`: a
+    Python function that the kernel calls is run on the kernel's values
+    and uses torch's own operators (`torch.sym_not`, `operator.xor`, or
+    `^` in a helper function). Form 6.
+
+  A predicate in the first two places was built and measured: the value
+  `Eq(b, False)`, which sympy keeps, for a bool that names a symbol that
+  is no integer. Forms 1 to 3 are right with it; forms 4 to 7 are as
+  they are. A predicate on the sides of each comparison, which form 7
+  needs (the kind of the symbols does not say whether an expression can
+  be a NaN), could reach `^`, `|` and `&` in the same way. None reaches
+  form 6: there is no place in Helion that builds that value. So the
+  defect is not in the places that negate. It is that the value of a
+  comparison of a float is a sympy relation, which sympy's logic
+  rewrites wherever it meets one. The fix has to keep what the kernel
+  computes instead of that value wherever device code reads a symbolic
+  bool (a comparison of the bool, a variable reused for an equal
+  expression, a host variable read in a loop, a scalar that a nested
+  device graph captures, in every backend's printer), or give such a
+  comparison a value that sympy cannot rewrite. Either changes the
+  generated code of kernels that negate or combine such comparisons and
+  work today for every float but a NaN.
+- Pinned by: none.
+
+## lower-rank-operand-placed-at-the-first-dim-of-its-size
+
+- Area: where a pointwise operand of lower rank than the result is placed
+  (`TileStrategyDispatch.broadcast_expand_dims` in
+  `helion/_compiler/tile_dispatch.py`, and the code that states the same
+  rule: `rebound_dims.operand_positions`,
+  `cute/cute_reshape.py::rebound_block_dims`, Metal's
+  `free_arange._broadcast_positions` and
+  `positional_rebind._operand_positions`). Measured on Triton's CPU
+  interpreter and under pallas-interpret.
+- What is wrong: an operand's dim goes to the first dim of the result that
+  its block names, and the block of a literal dim is found by the dim's
+  size. Where two dims of the result have one size, an operand that
+  broadcasting aligns with the last of them is placed at the first:
+
+  ```python
+  for tile in hl.tile(out.size(0)):
+      values = (hl.arange(4).unsqueeze(1) * 10 + hl.arange(4)).float()
+      out[tile] = values.mean(1).sum() + tile.index * 0
+  ```
+
+  Triton's code has `iota[:, None]` for the second range, where
+  `[None, :]` is its place, so the value is 4 x 1: the kernel gives 16.5
+  where eager PyTorch gives 66 (`sum` 66 for 264, `amax` 66 for 72, `var`
+  317.625 for 6.667, `std` 28.579 for 5.164), the same numbers on Triton
+  and under pallas-interpret. With two dims of three elements `amax`
+  gives 33 for 36 on both. On Triton `var`, `std` and `var_mean` do not
+  compile there (`ShapeMismatch: Shape mismatch between [3, 3] and
+  [4, 1]`); under pallas-interpret `var` gives 134.444 and `std` 15.556
+  for 3. Triton's stop is an accident of padding, not a check of the
+  placement: the
+  variance's first buffer is the sum of the mean with the reduced dim
+  kept, 3 x 1 for any value of three rows; the node that stands for it
+  has a padded value, 4 x 1, and the broadcast check of the squared
+  deviations' lowering compares that with the value of 3 x 3.
+  `inductor_lowering.create_extra_node` keeps the padded value where the
+  buffer, or a value that it is computed from through any number of
+  statements, has two dims of one size
+  (`tensor_utils.sizes_tell_dims_apart`): the values in the bodies of the
+  `for` loops and the branches below the buffer are asked too, and a
+  `while` loop below it, which is not entered, keeps the padded value;
+  with the buffer's own size the two kernels would compile and give a
+  variance of 0 for 3. Nothing stops a value of 4 x 3 x 4 whose last
+  operand has one dim: its variance along the last dim is 0 for 20 on
+  Triton and 87525.4 under pallas-interpret. Both
+  operands written with the result's rank (`hl.arange(4)[:, None] * 10 +
+  hl.arange(4)[None, :]`) are right, and so are two dims of different
+  sizes.
+- Since: on `main` when this entry was added.
+- Why deferred: the rule stands in the five places above, which have to
+  agree, and the views, reshapes and reductions of every backend read it.
+  A correction alters results of programs that work today, in subsystems
+  that the lowering in which this entry was found does not touch. Two
+  kernels are right through the first match: another pass has dropped a
+  `None` of a subscript and typed the operand without it, and the first
+  match puts the operand where the `None` had it. With the operand placed
+  as it is typed, the gradient of `x` that `helion.experimental.backward`
+  gives for `acc = acc + (x[tile_k, tile_m] * c[tile_k, None]).sum(0)`
+  with `x` of 64 x 32 turns wrong
+  (`autodiff-subscript-entries-by-position`; its gradient of `c` is wrong
+  either way). And a Pallas kernel with `pallas_pre_broadcast=True` that
+  is right today no longer compiles: a `running` of [b, 2], carried
+  through an inner loop that uses `running[:, :, None]`, is added after
+  that loop to an `acc` of [b, 2, 128] as `acc[:, None, :, :] +
+  running[:, None, :, None]`, and the sum is expanded to [b, 2, 2, 128];
+  with 8 rows in one block JAX raises `ValueError` for [8, 8, 2, 128]
+  against [8, 2, 2, 128]. It is one of the
+  pre-broadcast kernels that `pallas-subscript-entries-by-position`
+  calls right today at the end of its form 16, where the pass drops both
+  `None`s of `running[:, None, :, None]`; it is not that form's own
+  kernel, which fails already. Those two passes have to keep the `None`
+  they drop before the placement can follow the typed operand; after
+  that it has to be judged on each backend's suite.
+- Pinned by: `test/test_padded_range_variance.py::test_a_value_with_two_dims_of_one_size_keeps_its_padded_buffer`
+  (the `ShapeMismatch` of the variance of 3 x 3).
+
+## padded-extra-buffer-of-a-value-with-two-dims-of-one-size
+
+- Area: `inductor_lowering.create_extra_node`, the fake value of a buffer
+  that a lowering makes beside its result (the sum of a `mean`; the mean
+  and the squared deviations of `var`, `std` and `var_mean`), on every
+  backend that pads the tensor factories (all but Pallas). Measured on
+  Triton's CPU interpreter.
+- What is wrong: where the buffer's shape, or the shape of a value it is
+  computed from through any number of statements, has
+  a literal size above one at two dims
+  (`tensor_utils.sizes_tell_dims_apart`; the values in the bodies of the
+  `for` loops and the branches below the buffer are asked too), or where
+  a `while` loop stands below the buffer, the buffer's fake value is made
+  by the padded factories, as every such buffer's was. A fully concrete
+  shape they round up, each dim to a power of two; a `_mask_to` of the
+  value then finds no block for a dim that is no power of two, and the
+  lanes past that dim join the reduction. (A shape that also holds a
+  symbol is not rounded: a literal dim below 16 stays and one of 16 or
+  more is named by the reduction dim of its size, so its mask is found.
+  This entry is about fully concrete shapes.)
+
+  ```python
+  for tile in hl.tile(out.size(0)):
+      values = (
+          hl.arange(4).unsqueeze(1).unsqueeze(2) * 100
+          + hl.arange(4).unsqueeze(0).unsqueeze(2) * 10
+          + hl.arange(3)
+      ).float()
+      out[tile] = values.var(2).sum(1).sum(0) + tile.index * 0
+  ```
+
+  gives 48 where eager PyTorch gives 16. The value is right here: the
+  last range has a size of its own and stands at its dim. The fourth lane
+  of the dim of three joins the sum of the squared deviations. A value
+  whose sizes all differ (3 x 5, 4 x 3, a range of three alone) has a
+  buffer of its own size and the right variance.
+- Since: on `main` when this entry was added.
+- Why deferred: sizes do not tell this value from one of the same shape
+  whose operand stands at the wrong one of two dims of one size
+  (`lower-rank-operand-placed-at-the-first-dim-of-its-size`). For such a
+  value the padded size can be what stops a kernel that would return a
+  wrong result: it is for the variance of 3 x 3 there, where the padding
+  changes the buffer of the mean; it stops nothing in the kernel above,
+  whose mean has a buffer of 4 x 4 x 1, the same padded or not. A guard
+  that reads sizes cannot single out the shapes where the stop fires, so
+  giving these buffers their own size takes the correction of that
+  placement first.
+- Pinned by: none (`test/test_padded_range_variance.py::test_sizes_tell_dims_apart`
+  holds which shapes keep the padded value).
+
+## epilogue-split-through-a-view-that-regroups-the-tile
+
+- Area: epilogue subtiling (`helion/_compiler/epilogue_subtiling.py`:
+  `_trace_pointwise_chain`, `_clone_pointwise_piece`), the tile split, under
+  a config that names `epilogue_subtile`.
+- What is wrong: the chain of ops ahead of a store takes every `aten` op,
+  views among them, and the split runs each op of the chain on the halves
+  of the tile with the op's own arguments. A view that keeps the split
+  tile's dim but regroups the tile's elements cannot run on a half:
+
+  ```python
+  for tile_m, tile_n in hl.tile([x.size(0), x.size(1)]):
+      tile = x[tile_m, tile_n]
+      out[tile_m, tile_n] = tile.transpose(0, 1).reshape(tile_m, tile_n) * 2.0
+  ```
+
+  With a 64 x 64 input, `block_sizes=[64, 64], epilogue_subtile=2` on
+  Triton (a B200): `ShapeMismatch: Shape mismatch between kernel operands`
+  at the compile of the split code; without the option the kernel is right.
+  The bind offers the split for it
+  (`ConfigSpec.epilogue_subtile_candidate_enabled`). A search draws the
+  option only for a kernel with a contraction of 1,024 elements or more, so
+  such a store meets the error through a config that names it.
+- Since: on `main` when this entry was added.
+- Why deferred: the other views of a chain split right, measured the same
+  way with 0 of 4,096 elements wrong: a view of the same dims
+  (`tile.reshape(tile_m, tile_n)`), a permute alone
+  (`out[tile_n, tile_m] = tile.permute(1, 0) * 2.0`) and a new axis with
+  its removal. Among the candidates of the suite's tests on Triton, 97 have
+  a view, a squeeze, a permute, an unsqueeze, an expand, an alias or a
+  matmul on the chain, and 9 of the 250 ported `better_benchmark` kernels a
+  permute. A rule that refuses the form above without taking the split from
+  those has to say, per op, which of its arguments a piece changes; it
+  needs a census of these chains and device runs of its own. The checks
+  that exist withhold the split from a chain that gives up a dim of the
+  tile (a reduction of it, a view that folds it into another dim) and from
+  a chain without a value ahead of it.
+- Pinned by: none.
+
+## epilogue-slice-split-beside-a-second-operand-or-a-reduction
+
+- Area: epilogue subtiling (`helion/_compiler/epilogue_subtiling.py`:
+  `_find_static_slice_split_candidate`, `_rewrite_chain`,
+  `_clone_pointwise_piece`), the split along a full slice of the store's
+  subscript, which a store through a tensor descriptor takes ahead of the
+  tile split: a Triton config that names `epilogue_subtile` and stores
+  through descriptors (`indexing="tensor_descriptor"`, which
+  `ConfigSpec.fix_epilogue_subtile_store_indexing` sets for the stores of
+  a subtiling config that lists its indexing per memory op).
+- What is wrong: the slice split halves the one value at the head of the
+  chain along its dim under the `:` and runs each op of the chain on a half
+  with the op's other arguments as they are. A chain whose elementwise
+  ops, ahead of any other op, meet an operand from outside it over the
+  slice is not offered that split
+  (`_whole_operand_spans_slice`). Three other kinds of chain do not follow
+  the halves either and are offered it: the config fails before anything
+  is stored, and without the option the kernels are right. The errors
+  below are those of static shapes. With symbolic shapes a descriptor
+  config with `epilogue_subtile=2` is refused when the code is rendered
+  (`BackendUnsupported`: "derived tensor shapes involving a padded or
+  rolled reduction axis"), for these three kernels and for three that
+  split right with static shapes. The head read by a second argument of
+  a product:
+
+  ```python
+  for tile_m in hl.tile(x.size(0), block_size=16):
+      v = x[tile_m, :]
+      out[tile_m, :] = torch.sigmoid(v) * v
+  ```
+
+  With `x` and `out` of 64 x 32 and
+  `indexing="tensor_descriptor", epilogue_subtile=2`: `ShapeMismatch: Shape
+  mismatch between [u0, 16] and [u0, (u1//2)]` when the code is rendered
+  (a select that reads the head twice, `torch.where(v > 0, v, 0.0)`,
+  splits right). An operand from outside over the slice that enters the
+  chain behind a reduction or a view: `out[tile_m, :] = x3[tile_m, :,
+  :].sum(-1) + y[tile_m, :]` with `x3` of 8 x 64 x 16, `y` of 8 x 64 and
+  a block of 4: `ShapeMismatch: Shape mismatch between [u0, 32] and [u0,
+  u1]` at render. A reduction of a dim ahead of the slice, which moves
+  the slice to another dim of the head:
+
+  ```python
+  for tile_n in hl.tile(x3.size(2), block_size=16):
+      out[:, tile_n] = x3[:, :, tile_n].sum(0)
+  ```
+
+  With `x3` of 8 x 64 x 16 and `out` of 64 x 16, the head is halved along
+  the summed dim, and each half's sum, of 64 rows, is reshaped to the 32
+  rows of a piece: `ValueError: reshape() cannot change total number of
+  elements in tensor` from Triton's shape check
+  (`triton/language/semantic.py`), measured in Triton's CPU interpreter,
+  which builds the code through that check. With pointer indexing this
+  store is split along its tile and is right (a B200).
+- Since: on `main` when this entry was added.
+- Why deferred: the slice split is right for other chains that leave the
+  head's rank or read the head twice, measured in the interpreter: the
+  select above, a transpose stored through `out[:, tile_n, tile_m]`, and a
+  row reduction behind the slice (`x[tile_m, :, :].sum(-1)`). A rule for
+  the three kinds has to follow the dim under the slice through each op of
+  the chain (a reduction, a view, a permute) and to know which arguments
+  of an op the split halves (the head in a select, not in a product). A
+  check of that reach, which admits a chain only when each op is
+  elementwise in the head's rank with no other operand over the slice's
+  dim, or reduces dims behind it, was measured and left out: beyond the
+  chains that are withheld now it takes the slice split from 65 more
+  candidates among the suite's tests on Triton, from 124 more on CuTe
+  and from 4 more in the 250 ported `better_benchmark` kernels, those
+  right chains among them; and a store it refused went on to the tile
+  split, which broke one that is right today (`out[:, tile_m, tile_n] =
+  x[:, tile_m, tile_n].transpose(1, 2).reshape(4, tile_m, tile_n) * 2.0`
+  at `block_sizes=[64, 64]`: right split along the leading slice, a
+  `reshape()` error where it runs split along the tile). Judging such a
+  rule takes a census of those chains by value.
+- Pinned by: none.
+
+## pallas-subscript-entries-by-position
+
+- Area: Pallas backend: two analyses of a subscript with a `None`, in
+  `helion/_compiler/pallas/` `backend.py` and `tracing_ops.py`. Form 14 at
+  the default config; form 16 needs `pallas_pre_broadcast=True`.
+- What is wrong: these sites take the position of a subscript entry for a
+  dim of the value or of the tensor. The two differ behind a `None` (a
+  position and a value dim, no tensor dim) and behind a scalar index (a
+  position and a tensor dim, no value dim). An audit of the backend found
+  sixteen forms; the two below are the ones that are left, under the
+  audit's numbers. The backend answers the other fourteen. It places
+  what stands behind a subscript entry by the dims of the value that the
+  entry makes, which corrects eight (1 to 3, 7 to 10 and 12) and, for an
+  int32 table, 13; it declines 11 and, for a float table, 13 with
+  errors of their own (`gather.build_gather_plan`,
+  `plan_tiling.minimum_resident_block_elements`), which makes them limits
+  of the backend; and 4, the float gather's `None` axis, is recorded in
+  `pallas-one-hot-products-spread-non-finite`. A store or an atomic
+  drops its subscript's new axes from the value it writes, which
+  corrects 5 and 6, and the backend declines 15, a store with a `None`
+  on a row tile that the ordered carry stitches, with an error of its
+  own (`ordered_carry.emit_carry_store`): a limit as well. Neither of
+  the two below returns a wrong result: form 14 is another block-size
+  space, form 16 an error on a valid program.
+
+  Measured under `pallas-interpret` (JAX's interpret mode on the CPU),
+  with fp32 inputs of 128 x 128 where no shape is given; reproduced on
+  upstream main at a2f18c2d0, and the same with the other fourteen
+  answered as above.
+  There is no TPU on the machine: nothing was compiled for one, and what
+  form 14's block does there is not known.
+
+  Form 14. `backend.adjust_block_size_constraints`: a load `b[None, t]`
+  that a helper function makes (`b` of 256) is charged to dim 1 of a 1-D
+  tensor, alignment 1 for 128: the block's minimum is 8 and its default
+  32, where `b[t]` gives 128 and 128. Bind only.
+
+  Form 16. `tracing_ops._annotate_pre_broadcast` and
+  `_rewrite_outer_subscripts_for_pre_broadcast` drop every `None` of a
+  subscript that ends in one. With a carried `running` of [b, 2],
+  `acc + running[:, None, :, None]` (also `[:, :, None, None]`) for an
+  `acc` of [b, 2, 2, 128] raises `ShapeMismatch: Shape mismatch between
+  [u0, 2, 2, 128] and [1, u0, 2, 128]` in the loop; the same add after
+  the loop raises `InductorLoweringError: AssertionError: expect_true
+  failed for Eq(2, u0)`. Both are right with `pallas_pre_broadcast=False`,
+  and the one after the loop also with the axes added in two steps
+  (`running[:, :, None][:, None, :, :]`). Dropping only the trailing
+  `None`, the one that stands for the pre-broadcast dim, makes the three
+  kernels right (tried). It also changes the code of kernels that are
+  right today: where the sizes tell the dims apart, a later step puts the
+  dropped axis back (`x[:, :]`, then `[:, None, :, :]`), and those
+  kernels would load `x[:, None, :]` instead.
+- Since: on `main` when this entry was added.
+- Why deferred: each of the two corrections is a few lines, and each
+  changes what kernels that work today get. Form 16's changes the code of
+  kernels that are right today in the pre-broadcast path, an optimization
+  for the TPU that cannot be judged without one. Form 14's moves the
+  block-size space, the minimum and the default, of every kernel whose
+  helper function loads with a `None`, which is a question of what a TPU
+  block may be and not of what the kernel computes.
+- Pinned by: none.
+
+## autodiff-subscript-entries-by-position
+
+- Area: `helion/experimental/autodiff.py` (`helion.experimental.backward`):
+  forward kernels with a `None` or a bare int in the subscript of a load or
+  a store. Triton backend.
+- What is wrong: the analysis of the forward graph takes the position of a
+  subscript entry for the host tensor's dim, and a load stands for its
+  whole host tensor. A `None` (a value dim, no host dim) or an int (a host
+  dim, no value dim) moves every dim behind it and changes the value's
+  rank, which the placeholder that stands for the load does not follow.
+
+  Measured on upstream main at a2f18c2d0, on CPU tensors: the generated
+  backward kernels ran through Triton's CPU interpreter
+  (`TRITON_INTERPRET=1`) and were compared with `torch.autograd`. No GPU
+  was used.
+
+  1. Wrong gradients without an error.
+     `GraphAnalyzer.extract_computation_graph` turns a load into a
+     placeholder that has the host tensor's dims:
+
+     ```python
+     for tile_m in hl.tile(m):
+         out[tile_m, None] = x[tile_m, :, None].sum(-2)
+     ```
+
+     With `x` of 8 x 12 the generated backward loads
+     `grad_out[None, tile_1]`, the rows' gradient by the tile of the
+     columns, where the twin `out[tile_m] = x[tile_m, :].sum(-1)` loads
+     `grad_out[tile_0, None]`. `grad_out` has 8 elements and the
+     columns' tile 12 lanes, so the load reads 4 lanes of memory behind
+     `grad_out`. The gradient of `x` is wrong in every run, by an amount
+     that differs from run to run of one generated backward: 3.69 where
+     the 4 lanes hold small numbers (the error of the 8 columns read
+     inside `grad_out`), and 1.5e+03, 1.22e+08, 2.14e+17 and 8.69e+19
+     in four of eight runs (upstream main at 9f249f95a among them).
+     With `x` of 8 x 8 no lane lies behind `grad_out`, and the gradient
+     is wrong by 2.76 in every run. Two more: `out[tile_m, tile_n] = x[tile_m,
+     tile_n] * t[3, None, tile_n]` with `x` and `t` of 4 x 12 takes
+     `t[3]` for every row of `t`, and both gradients are wrong (by up to
+     4.57 and 4.8); `acc = acc + (x[tile_k, tile_m] * c[tile_k,
+     None]).sum(0)` in a nested tile loop, with `x` of 64 x 32 and `c` of
+     64, gives a wrong gradient of `c` (by up to 21.6). With `x` of
+     8 x 12 and `t` of 4 x 12, or `x` of 64 x 16, the last two are
+     refused (`AutodiffNotSupported: ... scan-based autodiff failed
+     during AOT differentiation: Attempting to broadcast a dimension
+     ...`).
+  2. `IndexError: tuple index out of range` out of `backward()`.
+     `GraphAnalyzer._subscript_tile_dim` returns the position of the
+     scanned tile, and `_emit_scan_form_reshape` reads the host's shape
+     there: in the loop
+
+     ```python
+     for tile_m in hl.tile(m):
+         acc = hl.zeros([tile_m], dtype=torch.float32)
+         for tile_k in hl.tile(k):
+             acc = acc + (x[tile_m, tile_k] * w[tile_k]).sum(-1)
+         out[tile_m] = acc
+     ```
+
+     (`x` of 8 x 64, `w` of 64, gradients right) with `w[None, tile_k]`
+     for `w[tile_k]`, or with `x[tile_m, None, tile_k]` and an `acc` of
+     `[tile_m, 1]`.
+  3. The same error from `GraphAnalyzer._resolve_block_size_to_input_dim`:
+     the loop of form 2 with `out[None, tile_m] = acc[None, :]` for its
+     store.
+  4. `_validate_no_subscript_permutation` compares the positions of the
+     tiles between accesses: `out[tile_m, tile_n] = x[None, tile_m,
+     tile_n].squeeze(0) * y[tile_m, tile_n]` is refused as a "load/store
+     subscript permutation ... the same tile dims ['block_size_0',
+     'block_size_1'] are indexed in different orders". With the check
+     replaced by a no-op both gradients equal autograd's. The refusal is
+     the module's own error, for a permutation the kernel does not have.
+- Since: on `main` when this entry was added.
+- Why deferred: the backward generator models a load as its whole host
+  tensor and reads subscript positions as host dims at four places. New
+  axes and integer subscripts need a model of the subscript in that
+  analysis (which dim of the value each entry makes), with the gradient
+  checks of the experimental autodiff over its forms: a rework of the
+  analysis, not a local correction.
+- Pinned by: none.
+
+## cute-free-range-matched-to-a-tile-by-size
+
+- Area: CuTe backend: the placement of a free `hl.arange` (one bound to
+  no tile) on a thread axis, `cute/aten_lowering.py::_cute_iota_expr`,
+  where the lane model of free ranges (`cute/iota_utils.py`,
+  `FreeArangeLanes`) gives the range no lane of its own. Reached at
+  block sizes that are the range's length or a multiple of it, and at
+  every block size beside a full slice over a dim of the range's length
+  (static shapes).
+- What is wrong: without a lane from the model, the lowering gives a
+  free range the thread axis of an active block whose size is the
+  range's length or a multiple of it, as it does for a range that runs
+  along a tile. It takes such a block also where the block runs along
+  another entry of the range's own subscript, and the range is a dim of
+  its own. On one thread axis the two then address a diagonal. Four
+  stores, CPU binds and renders on upstream main at a2f18c2d0 with the
+  rendered code run thread by thread on the CPU; nothing ran on a GPU.
+
+  1. An integer beside the range:
+
+     ```python
+     for tile in hl.tile(src.size(0)):
+         value = src[tile, 0][:, None].expand(tile.block_size, 4)
+         hl.store(out, [idx[tile], 1, hl.arange(4)], value)
+     ```
+
+     The range renders as `thread_idx()[0]` at a block of 4, as that
+     `// 2` at 8 and `// 4` at 16: the row tile's axis. With 16 rows, 48
+     of the 64 stored elements are wrong at a block of 4, 8 and 16, and
+     none at 1 and 2, where no block matches and the range gets an axis
+     of its own. `out[idx[tile], 1, :]` is right at every block.
+  2. The range behind a tile that the store repeats for a value it
+     broadcasts along it (the store that
+     `memory_ops._codegen_cute_store_expand_broadcast_tile` lowers with a
+     loop over the tile), where the value comes from no load of the
+     range:
+
+     ```python
+     for tile in hl.tile(m):
+         index = rows[tile]
+         fill = hl.full([tile], 3.0, dtype=w.dtype)
+         value = fill[:, None].expand(index.size(0), 4)
+         hl.store(out, [index, tile.index, hl.arange(4)], value)
+     ```
+
+     The range renders as in the first store (`thread_idx()[0]` at a
+     block of 4, that `// 2` at 8 and `// 4` at 16). With 10 rows, 108,
+     204 and 300 of the 800 elements of `out` (10 x 20 x 4) differ from
+     the kernel's loop at a block of 4, 8 and 16, and none at 1 and 2.
+     The same with a value spread from one element
+     (`w[2].expand(n)[:, None].expand(n, 4)`). The store through `:` in
+     the range's place is right at every block, and so is the store of a
+     value loaded through the same range, whose coordinate the lowering
+     gives the store's range.
+  3. The range beside a full slice over a dim of its own length:
+
+     ```python
+     for tile in hl.tile(m):
+         index = rows[tile]
+         fill = hl.full([tile], 3.0, dtype=data.dtype)
+         value = fill[:, None, None].expand(index.size(0), 3, 1)
+         hl.store(out, [index, tile.index, slice(None), hl.arange(3)], value)
+     ```
+
+     The slice's dim has three elements, as the range has, and the range
+     renders as the slice's own coordinate (`iota = indices_1 - 0`). With
+     11 rows, 66, 126, 246, 438 and 726 of the 2,178 elements of `out`
+     (11 x 22 x 3 x 3) differ from the kernel's loop at a block of 1, 2,
+     4, 8 and 16. A block of one stores through the generic store, the
+     others through the loop of the second store: the placement is the
+     same in both.
+  4. A scalar of the tile beside the range, `tile.begin` or `tile.id`
+     in the integer's place of the first store:
+
+     ```python
+     hl.store(out, [idx[tile], tile.begin, hl.arange(4)], value)
+     ```
+
+     The range is placed as in the first store, and the counts are its
+     counts: 48 of the 1,024 elements of `out` differ from the loop's
+     result at a block of 4, 8 and 16, and none at 1 and 2, with either
+     scalar. On upstream main (a2f18c2d0) the range of this store is
+     placed in the same way (`thread_idx()[0]` at a block of 4, that
+     `// 2` at 8 and `// 4` at 16), under a second defect: the
+     expand-broadcast store lowering
+     (`memory_ops._codegen_cute_store_expand_broadcast_tile`) takes the
+     scalar's block for a tile to sweep and stores along the whole tile,
+     with the range's coordinate as the placement gave it. 64, 96, 160
+     and 288 elements differ there at a block of 2, 4, 8 and 16 with
+     `tile.begin`, and 176, 120, 176 and 288 with `tile.id`. Here that
+     lowering declines a scalar: the sweep is gone, and the placement of
+     this entry is what is left.
+- Since: on `main` when this entry was added.
+- Why deferred: a free range has no block, so its thread axis is decided
+  per kernel: a lane of its own where the lane model follows every value
+  of the range, and this match of sizes everywhere else. The match
+  cannot tell a block that the range runs along from one that only has
+  its size: for the stores above the lowering would have to know that
+  the matched block runs along another entry of the range's own
+  subscript, and in general which dim of each value a range ends up in.
+  That is the model extended to the kernels it leaves, or the match
+  replaced. Either changes which axis a range takes in kernels that
+  compile today, the right ones among them, so the fix needs the
+  generated code of every kernel with a free range compared before and
+  after: a project of its own.
+- Pinned by: none.
+
+## cute-free-ranges-met-through-a-value-on-two-thread-axes
+
+- Area: CuTe backend: the thread axis of a free `hl.arange` (one bound to
+  no tile), `cute/aten_lowering.py::_cute_iota_expr` and
+  `_cute_free_arange_axis_expr`, where two free ranges run along one dim
+  of the shape that a load's or store's index tensors broadcast to, and
+  one of them reaches the subscript through a value: an index tensor
+  loaded through it, or an op through which a range is not followed to
+  an index (`torch.abs`). Also a store through one free range of a value
+  that was loaded through another, in a kernel that the lane model of
+  free ranges leaves: where a loop carries the value, and at a block of
+  one element where another op the model has no rule for (a `view`)
+  stands among the kernel's ranges. Block sizes at which a free range
+  gets a thread axis of its own (not the range's length or a multiple
+  of it).
+- What is wrong: outside the lane model of free ranges
+  (`cute/iota_utils.py`, `FreeArangeLanes`), a free range gets its thread
+  axis by a key of its first use as an index
+  (`cute_free_arange_indexed_dim_key`: the entry's position and the size
+  of the dim it indexes; with the range's length, start and step). Two
+  ranges that have to run on one coordinate, because a subscript reads
+  element `j` of a dim at both, share an axis only when those keys
+  happen to be equal.
+
+  ```python
+  for tile in hl.tile(data.size(0)):
+      rows = hl.arange(8).unsqueeze(1)
+      cols = hl.arange(4)
+      shifted_rows = rows + hl.load(offsets, [hl.arange(4)])
+      value = hl.load(data, [tile, shifted_rows, cols])
+      hl.store(out, [tile, slice(None), cols], value)
+  ```
+
+  With `data` of 10 x 9 x 4, `offsets` of four integers and `out` of 10
+  x 8 x 4, static shapes: the range inside the offsets' load has the key
+  `(0, '4')` and renders as `cute.arch.thread_idx()[2]`, `cols` has
+  `(2, '4')` and renders as `cute.arch.thread_idx()[1]`, and 160 of the
+  320 elements of `out` differ from eager at blocks of 1 and 2 (CPU bind
+  and render on upstream main at a2f18c2d0, the rendered code run thread
+  by thread on the CPU; nothing ran on a GPU). With `weights =
+  hl.load(offsets, [cols])` ahead of those statements (and added to the
+  stored value), `cols` has the key `(0, '4')` as well, both ranges
+  render as `thread_idx()[1]`, and the kernel is right at those blocks.
+  So is `rows + hl.load(offsets, [cols])`, with one range, and a partner
+  `rows + torch.abs(other) // 2` whose range `other` has the key of
+  `cols` through a load of its own. (At blocks of 4, 8 and 16 each of
+  these kernels differs in 240 of 320:
+  cute-free-range-matched-to-a-tile-by-size.)
+
+  The stored value is one more way for two ranges to meet: the store
+  writes element `j` of the value at index `j` of its own range. The
+  lane model follows the loaded value through pointwise ops to the
+  store and gives the two ranges one axis; an operand made of fills
+  (`hl.zeros`, `hl.full`, `torch.zeros_like`, pointwise ops of them)
+  brings no coordinate and is left out. The model does not follow a
+  variable to the values a loop gives it:
+
+  ```python
+  for row in hl.tile(x.size(0)):
+      acc = hl.zeros([3], dtype=x.dtype)
+      for _ in hl.grid(2):
+          acc = acc + src[hl.arange(3)]
+      out3[hl.arange(3), row] = acc[:, None] + x[row, 0][None, :]
+  ```
+
+  With `x` of 6 x 4, `src` of eight elements and `out3` of 3 x 6, static
+  shapes: the load's range renders as `cute.arch.thread_idx()[1]` and
+  the store's as `cute.arch.thread_idx()[2]` (`block=(8, 3, 3)` at the
+  default config; axes 0 and 1 at a block of 1), so every element of
+  `out3` is stored three times, once with each element of the load's
+  lane. With the threads in launch order 12 of the 18 elements differ
+  from eager, at the default config and at blocks of 1, 2, 4 and 8 (CPU
+  bind and render, the rendered code run thread by thread on the CPU
+  with every store recorded: model only, not run on a device; the same
+  cells on upstream main at 9f249f95a). `hl.zeros([3]) + hl.full([3],
+  2.0)` as the start of `acc` gives the same cells. Triton's code of the
+  kernel is eager's in its CPU interpreter at those configs. Without
+  the loop (`acc = hl.zeros([3]) + src[hl.arange(3)]`, either operand
+  first, or a value made of fills in the fill's place) both ranges
+  render on one axis and the kernel is right, and so it is with one
+  `r = hl.arange(3)` for the load and the store.
+
+  A kernel that the model leaves for another op meets the same defect
+  where no refusal stands. `test/test_cute_repeated_block_ids.py`'s
+  `_loaded_row_beside_a_view` loads four columns through one range and
+  stores them through another across the rows of a tile, beside a
+  `view` of another value loaded through a range. Above a block of one
+  element its store is refused ("a store broadcast across a reused tile
+  of a value loaded through a range and without that tile, in a kernel
+  whose ranges are not all on one lane"). At a block of 1, with `data`
+  of 10 x 4 and `rows = arange(10)`, the columns are loaded at
+  `thread_idx()[0]` and stored at `thread_idx()[1]` (`block=(4, 4,
+  1)`): 40 of the 800 elements are stored four times with unequal
+  values and 30 differ from eager (the same model; the same cell on
+  upstream main at 9f249f95a). Two kernels of the same form are right
+  at a block of 1: `_loaded_columns_through_one_range_beside_a_view`,
+  with one range node for the load and the store, and the first
+  kernel with its columns loaded from `cube[0, 0, hl.arange(4)]`, whose
+  two range nodes have the same key at their first uses.
+
+  Two ranges that are both indexes of the subscript, each through the
+  ops a range is followed through, are refused ("two hl.arange() index
+  tensors of one load/store run along one dim of the shape they
+  broadcast to on different thread coordinates").
+- Since: on `main` when this entry was added.
+- Why deferred: whether the other range runs on this range's coordinate
+  is the outcome of that range's own placement (`_cute_iota_expr`: a
+  block by its size, a slice's coordinate, a lane of the model, the key
+  of its first use), made when that range is lowered, before this one or
+  after it. A refusal at the subscript cannot tell the kernel above from
+  its right twins without repeating that placement for another node.
+  The fix is a placement planned for all the free ranges of a kernel
+  before any is emitted, with one axis for the ranges that meet in a
+  broadcast dim through values: the lane model's work, which leaves
+  such a kernel without lanes today, and a change of the axes of ranges
+  in kernels that compile today.
+
+  The two stored-value kernels are that same work. The model reads a
+  kernel's values as nodes and joins lanes where nodes meet; where the
+  loop adds to it, `acc` is the loop's variable, and its lane would
+  have to come from the loop's assignments, the values the variable
+  takes later, not from the fill it starts as. For the kernel beside
+  the `view`, the refusal above a block of one element sits in the
+  lowering of the broadcast store
+  (`_codegen_cute_store_expand_broadcast_tile`), which returns at its
+  gate for a block of one element before it reads the value's load;
+  the generic store that then lowers the statement reads none of it,
+  and `_cute_refuse_ranges_of_one_broadcast_dim` compares two index
+  tensors of one access, where these ranges are in two. The refusal's
+  condition, moved ahead of the gate, holds for the two right kernels
+  named above as well. What tells the wrong kernel from them is the
+  thread coordinate that each range was given, which `_cute_iota_expr`
+  decides by its rules in order and records nowhere: the generic store
+  would have to walk the stored value to its load's range and compare
+  the two coordinates, for every store.
+- Pinned by: `test/test_cute_paired_free_ranges.py::
+  test_a_range_that_reaches_the_index_through_a_value_is_no_partner`
+  and `test_an_index_that_varies_with_the_same_range_is_no_partner`
+  hold the right twins of the first kernel, and
+  `test_ranges_that_meet_through_a_value_joined_with_a_fill_share_an_axis`
+  those of the loop-carried one. `test/test_cute_repeated_block_ids.py::
+  test_a_broadcast_store_of_loaded_columns_outside_the_lane_model_is_refused`
+  pins the refusal of `_loaded_row_beside_a_view` above a block of one
+  element. The first kernel, the loop-carried one and the block of 1
+  are pinned by none.
+
+## one-tiles-index-tensor-at-two-dims-indexes-by-block
+
+- Area: compiled kernels and reference mode: a subscript that holds one
+  tile's index tensor at two dims (`c = cols[tile]`, `x3[1, c, c]`) and no
+  index tensor that no tile gives, in a load, a subscript assignment,
+  `hl.store` and an atomic. Triton compiles it at every block size. CuTe
+  compiles the assignment and `hl.store` in blocks of one element and
+  refuses them by name in larger blocks, and the atomic at every block
+  size; Pallas and Metal refuse each access by name. Reference mode with
+  a block size fixed below the tile's extent.
+- What is wrong: 1-D index tensors index a dim each
+  (`zero-dim-index-counts-among-index-tensors`), so the statement on whole
+  tensors reaches the 36 elements `(c[i], c[j])` of six columns. The code
+  indexes the tile's block against itself, block after block, and what
+  it reaches depends on the block size:
+
+  ```python
+  for tile in hl.tile(cols.size(0)):
+      c = cols[tile]
+      hl.atomic_add(out, [1, c, c], 1.0)
+  ```
+
+  With `out` of 3 x 6 x 6 zeros and six columns, Triton's code in its CPU
+  interpreter adds to the six elements `(c[i], c[i])` at a block of 1
+  (the ones that PyTorch's indexing on whole tensors pairs), to 12
+  elements at a block of 2 and 20 at a block of 4 (each block against
+  itself: neither reading), and to the 36 at a block of 8, which holds
+  the tile. `out[1, c, c] = 5.0`, `hl.store(out, [1, c, c], 5.0)` and the
+  load `x3[1, c, c].sum(dim=(0, 1))` reach the same elements at each
+  block size. A block size that the kernel fixes at the tile's extent or
+  more (`hl.tile(cols.size(0), block_size=8)`) has one config and reaches
+  the 36; fixed below it (`block_size=2`) it reaches the 12. Reference
+  mode does the same: the 36 elements with `hl.tile(n)` and with
+  `block_size=8`, the 12 with `block_size=2`. The default config's block
+  holds a small tile (8 for six elements), so the kernel is the statement
+  on whole tensors until a search or a longer tensor gives it a smaller
+  block. With an index tensor that no tile gives beside the two
+  (`out[c, a, c]` with a range `a`) the subscript is refused by name when
+  the kernel is bound, unless no config can split the tile. CuTe (its
+  code on a thread model): the assignment and `hl.store` store the six
+  elements `(c[i], c[i])` at a block of 1 and are refused in other blocks
+  ("a store subscript indexes two axes of one tensor by block id 0"), the
+  atomic is refused at every block size, and the load above for its
+  reduction over two dims. Pallas (interpret mode) and Metal (its
+  render) refuse the four accesses by name.
+- Since: on `main` when this entry was added.
+- Why deferred: a refusal when the kernel is bound would take the configs
+  whose block holds the tile, the default config among them, where the
+  code is the statement on whole tensors. The check belongs in each
+  backend's lowering, config by config, so that a search skips the blocks
+  that split the tile and keeps the ones that hold it: a redesign of how
+  a tile at two dims is refused, on four backends, judged by the
+  generated code of the suite and of the ports.
 - Pinned by: none.
 
 ## triton-explicit-range-scans-lose-the-logical-lane-domain
@@ -4910,7 +6497,9 @@ these labelled lines.
 ## index-tensor-out-of-bounds
 
 - Area: compiled kernels, Triton and CuTe backends: a load or a store in a
-  device loop through an index tensor.
+  device loop through an index tensor. Pallas backend: a rolled scalar
+  load through a 0-d index tensor below 0, which
+  `negative-symbolic-int-index-not-normalized` measures.
 - What is wrong: compiled code does not consistently bound tensor indices.
   The CuTe scalar exchange for compressed split panels bounds explicit
   scalar coordinates, masked gathers and stores on both sides. An unmasked
@@ -5007,6 +6596,30 @@ these labelled lines.
   CuTe's ragged-K grouped GEMM also evaluates the wrapped flat subscript
   of this group, with per-element bounds. Its device regression compares
   the resulting NaNs to eager and to the ordinary lowering.
+
+  Under Pallas's one-hot lowering an element of an index tensor reads
+  and writes no memory outside the tensor. One in `[-size, 0)` counts
+  from the end, as eager counts it, in a gather and in a float store
+  through an index tensor. One outside `[-size, size)` has no row: a
+  gather gives 0 for it (NaN through the one-hot product where a float
+  table holds a NaN or an infinity:
+  `pallas-one-hot-products-spread-non-finite`) and a store stores
+  nothing, where eager raises. Measured under `pallas-interpret`, which
+  has no other lowering, with index tensors of one dim that fill their
+  block. An int32 store through an index tensor is refused by name, and
+  an atomic through one raises `NotImplementedError`. A 0-d index
+  tensor is a scalar index, not a gather:
+  `negative-symbolic-int-index-not-normalized`.
+
+  Under Pallas's DMA lowering (`pallas_indirect_access_mode="dma"`, on
+  a TPU only, and the default for a table too large for the one-hot
+  lowering) an index tensor's element is the leading index of each
+  member's HBM transfer as it is, with no clamp or check:
+  `dma.emit_immediate_indirect_transfer` builds the transfer's
+  `table.at[{index}, ...]` and `dma.indirect_group_statements` puts the
+  element there (`member_hbm.replace("{index}", ...)`). A gather reads
+  there and a paired `hl.store` writes there. This is known by reading
+  the code; it was not measured, for lack of a TPU.
 
 - Since: on `main` when this entry was added.
 - Why deferred: a fix decides what an index out of range means in device

@@ -207,7 +207,9 @@ def tile(
 
         Block sizes can be registered for autotuning explicitly with :func:`~helion.language.register_block_size`
         and passed as the ``block_size`` argument if one needs two loops to use the same block size.  Passing
-        ``block_size=None`` is equivalent to calling register_block_size.
+        ``block_size=None`` is equivalent to calling register_block_size.  The dimensions of one tile need a
+        block size each: ``block_size=[bs, bs]`` with one registered ``bs`` is refused when the kernel is
+        compiled, as are two nested loops over one registered block size.
 
         Use ``tile`` in most cases. Use ``grid`` when you need explicit control over the launch grid.
     """
@@ -376,6 +378,9 @@ def _(
                 f"got {got}: a block size is fixed when the kernel compiles. "
                 "Pass an int, or None to let the autotuner choose."
             )
+        CompileEnvironment.current().register_loop_start(
+            results[-1].block_id, begin_part
+        )
 
     _add_config_choices(
         [x.block_id for x in results],
@@ -786,6 +791,7 @@ def _(
     base = TileIndexType.allocate(None, origin)
     result = JaggedTileIndexType(origin, base.block_id, parent_block_ids)
     env.register_jagged_tile(base.block_id, parent_block_ids)
+    env.register_loop_start(base.block_id, 0)
 
     _add_config_choices(
         [result.block_id],
@@ -1023,6 +1029,7 @@ def _(
                 step_part if isinstance(step_part, int) else None
             )
         results.append(axis)
+        env.register_loop_start(axis.block_id, begin_part, step_part)
 
     _add_config_choices(
         [x.block_id for x in results],

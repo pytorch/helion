@@ -1254,15 +1254,21 @@ class HelionTemplateBuffer(TemplateBuffer):
             else:
                 state.device_function.sourceless_prologue_params.add(param_name)
         # The linearized offset + mask where the placeholder is emitted;
-        # elsewhere only the per-dimension offsets, to check them.
+        # elsewhere only the per-dimension offsets, to check them.  The
+        # sites are compared by the text of their offsets, so the select
+        # of a scalar index that may be negative is an expression here: as
+        # a statement it has another name at each site, and a site that
+        # only checks would leave one that nothing reads.
         indexing = (
             None
             if in_scope
-            else SubscriptIndexing.create(state, tensor, [*subscript], extra_mask)
+            else SubscriptIndexing.create(
+                state, tensor, [*subscript], extra_mask, select_statements=False
+            )
         )
         dims = (
             SubscriptIndexing.compute_per_dim_indexing(
-                state, tensor, [*subscript], extra_mask
+                state, tensor, [*subscript], extra_mask, select_statements=False
             )
             if indexing is None
             else indexing

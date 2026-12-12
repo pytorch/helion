@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import contextvars
 import dataclasses
 import functools
 from operator import getitem
+import traceback
 from typing import TYPE_CHECKING
 from typing import ContextManager
 from typing import NamedTuple
@@ -29,6 +31,7 @@ from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
+from torch._inductor.lowering import lowerings
 from torch._inductor.lowering import to_dtype
 from torch._inductor.ops_handler import DefaultHandler
 from torch._inductor.utils import triton_type
@@ -70,6 +73,8 @@ from .device_function import contains_only_block_size_symbols
 from .host_function import float_rounding
 from .node_masking import inductor_masked_value
 from .node_masking import mask_node_inputs
+from .tensor_utils import exact_tensor_factories
+from .tensor_utils import sizes_tell_dims_apart
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -365,6 +370,99 @@ def _refuse_a_0dim_selection(node: Node) -> None:
         )
 
 
+def _write_elsewhere(buffer: ComputedBuffer) -> tuple[str, str] | None:
+    """Where ``buffer`` writes and what a kernel can do instead, when it is
+    a write into another buffer at other positions than its own, else None.
+
+    Beside the buffers that hold values, a lowering can register a write
+    into one of them.  ``index_put`` and ``scatter`` clone their operand and
+    add an ``ir.Scatter``, a ``Pointwise`` by class, that ranges over the
+    index: its ``output_indexer`` says where each value goes and its
+    ``scatter_mode`` whether the value is added there.  ``diagonal_scatter``
+    and ``as_strided_scatter`` add a copy whose mutation layout has a view
+    of the clone for its target.  ``prepare_node_lowering`` makes of every
+    buffer a value at the loop's own positions, of the last one the node's,
+    so such a write would hand its values back where the loop stands.  (A
+    write over the whole of its target, position for position, would be the
+    target's new value and is left alone.  No lowering registers one today:
+    for a fresh value ``mutate_to`` swings the buffer instead, and the
+    in-place operations are lowered as their functional twins.)
+    """
+    if isinstance(buffer.data, ir.Scatter):
+        return (
+            "at the positions that an index gives (Inductor's Scatter)",
+            (
+                "Store the values through the index into a tensor of the "
+                "kernel instead: out[index[tile]] = values, or "
+                "hl.atomic_add(out, [index[tile]], values) to accumulate"
+            ),
+        )
+    layout = buffer.layout
+    if isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+        target = layout.target
+        while isinstance(target, ir.MutableBox):
+            target = target.data
+        if isinstance(target, ir.BaseView):
+            return (
+                "into a view of another value",
+                (
+                    "Select between the old and the new values with "
+                    "torch.where over a mask of the view's positions instead, "
+                    "or store the values into those positions of a tensor of "
+                    "the kernel"
+                ),
+            )
+    return None
+
+
+def _asked_for_the_eager_kernel(error: BaseException) -> bool:
+    """Whether a lowering failed where it asked Inductor for a call of the
+    operation's eager kernel (``ir.FallbackKernel.create``).
+
+    Inductor has no element-wise lowering for such an operation, or none
+    for these arguments: ``index_reduce``, whose whole lowering is the
+    fallback handler, and with a CPU device ``masked_scatter`` (the same)
+    and ``torch.isin`` (the lowering of ``searchsorted`` asks for the
+    kernel itself).  The call fails as it enters Inductor's fake mode,
+    which no Helion compile sets, and the ``LoweringException`` carries the
+    traceback of that failure.
+    """
+    create = ir.FallbackKernel.create.__func__.__code__
+    return any(
+        frame.f_code is create for frame, _ in traceback.walk_tb(error.__traceback__)
+    )
+
+
+def _has_no_lowering(target: object) -> bool:
+    """Whether Inductor has no lowering at all for the overload ``target``.
+
+    ``GraphLowering.call_function`` then registers its fallback handler for
+    the overload at the call (``make_fallback``) and lowers through it: a
+    call of the eager kernel as well.  Where the environment sets ``CI``
+    and the overload has a decomposition, ``make_fallback`` raises an
+    ``AssertionError`` instead ("a decomposition exists, we should switch
+    to it"), ahead of the lowering and so outside the ``LoweringException``
+    that ``_asked_for_the_eager_kernel`` reads.  The answer is taken ahead
+    of the call: it is the same with and without that variable, and
+    Inductor's table of lowerings stays as it was.
+    """
+    return isinstance(target, OpOverload) and target not in lowerings
+
+
+def _eager_kernel_refusal(target: object) -> InductorLoweringError:
+    """The refusal of a lowering that is a call of the eager kernel.  It
+    says what was asked for, not how the call ended."""
+    return InductorLoweringError(
+        f"Lowering {target} calls the operation's eager "
+        "kernel (Inductor's fallback: it has no element-wise "
+        "lowering of the operation for these arguments), which "
+        "Helion device loops do not support.  Call the "
+        "operation on whole tensors outside the device loop, "
+        "or write it with element-wise operations, reductions, "
+        "and loads and stores through an index."
+    )
+
+
 def prepare_node_lowering(
     graph_lowering: GraphLowering,
     node: Node,
@@ -501,6 +599,8 @@ def prepare_node_lowering(
         with node.meta["location"], graph_lowering.set_current_node(node):
             # pyrefly: ignore [bad-argument-type]
             args, kwargs = map_arg((node.args, node.kwargs), convert_arg)
+            if _has_no_lowering(node.target):
+                raise _eager_kernel_refusal(node.target)
             try:
                 with lowering_context(node):
                     result = graph_lowering.call_function(
@@ -511,6 +611,8 @@ def prepare_node_lowering(
                     )
             # pyrefly: ignore [implicit-import]
             except torch._inductor.exc.LoweringException as e:
+                if _asked_for_the_eager_kernel(e):
+                    raise _eager_kernel_refusal(node.target) from e
                 # Wrap in Helion exception to get location automatically
                 raise InductorLoweringError(str(e)) from e
             if inplace_dtype is not None and result.get_dtype() != inplace_dtype:
@@ -549,6 +651,13 @@ def prepare_node_lowering(
         ):
             raise InductorLoweringError(
                 f"Lowering {node.target} returned buffer type {type(buffer)}, expected ComputedBuffer(Pointwise|Reduction): {buffer}"
+            )
+        if (elsewhere := _write_elsewhere(buffer)) is not None:
+            where, instead = elsewhere
+            raise InductorLoweringError(
+                f"Lowering {node.target} writes its values {where}, which "
+                "Helion device loops do not support: element-wise ops are "
+                f"lowered position by position.  {instead}."
             )
         if i == len(new_buffers) - 1:
             new_node = node
@@ -646,6 +755,34 @@ def strip_unused_inputs(
     return [*seen_names], tuple(input_slots)
 
 
+# While the lowerings of a kernel's graphs are prepared: the placeholders of
+# the nested graphs with the nodes of the outer graphs that they stand for,
+# and the ``for`` loops and branches with the graphs of their bodies.
+_OUTER_NODES: contextvars.ContextVar[dict[torch.fx.Node, torch.fx.Node] | None] = (
+    contextvars.ContextVar("_OUTER_NODES", default=None)
+)
+_NESTED_GRAPHS: contextvars.ContextVar[
+    dict[torch.fx.Node, list[torch.fx.Graph]] | None
+] = contextvars.ContextVar("_NESTED_GRAPHS", default=None)
+
+
+@contextlib.contextmanager
+def outer_nodes_of_placeholders(
+    outer_nodes: dict[torch.fx.Node, torch.fx.Node],
+    nested_graphs: dict[torch.fx.Node, list[torch.fx.Graph]],
+) -> Iterator[None]:
+    """Inside the block ``create_extra_node`` knows the node of the outer
+    graph that each placeholder of a nested graph stands for, and the graphs
+    that each ``for`` loop and each branch of ``nested_graphs`` runs."""
+    outer = _OUTER_NODES.set(outer_nodes)
+    nested = _NESTED_GRAPHS.set(nested_graphs)
+    try:
+        yield
+    finally:
+        _NESTED_GRAPHS.reset(nested)
+        _OUTER_NODES.reset(outer)
+
+
 def create_extra_node(
     original_node: torch.fx.Node,
     buffer: ComputedBuffer,
@@ -653,7 +790,11 @@ def create_extra_node(
 ) -> torch.fx.Node:
     """When inductor lowerings produce multiple buffers,
     we add extra nodes to maintain a 1:1 mapping between fx nodes and buffers."""
+    from ..language._tracing_ops import _for_loop
+    from ..language._tracing_ops import _for_loop_step
+    from ..language._tracing_ops import _if
     from ..language._tracing_ops import _inductor_lowering_extra
+    from ..language._tracing_ops import _while_loop
 
     graph = original_node.graph
     with graph.inserting_before(original_node):
@@ -664,10 +805,69 @@ def create_extra_node(
             {},
             name=f"{original_node.name}_extra",
         )
-    with proxy_tensor.disable_proxy_modes_tracing():
+    # The buffer's own sizes.  Padded to powers of two, as the sizes of a
+    # factory that the kernel calls are, a buffer of three elements had a
+    # value of four, and a ``_mask_to`` of it found no block of that size.
+    # Not where the sizes of the buffer, or of a value it is computed from,
+    # do not tell their dims apart (``sizes_tell_dims_apart``): an operand
+    # of such a value may stand at the wrong one of two dims of one size.
+    # A variance of it is stopped today by an accident of the padding: the
+    # sum of its mean keeps the reduced dim, R x 1, and the padded value of
+    # that buffer fails the broadcast check of the squared deviations
+    # against the value (a ``ShapeMismatch``) where R is no power of two.
+    # The padded value stays there, so that the kernel stops as it did.
+    # Every value below the buffer is asked, not its inputs alone: a
+    # reduction of such a value has lost the dim of the repeated size, and
+    # what is computed from it is as wrong as the value.  The walk crosses
+    # the graphs (``outer_nodes_of_placeholders``):
+    # - a value that a ``for`` loop or a branch assigns is computed in the
+    #   body: every value of the graphs that the loop or the branch runs is
+    #   asked, whichever of them the assigned one is computed from;
+    # - a value that a nested graph is handed is followed to the node of the
+    #   outer graph that it stands for.  A loop carries a value from one
+    #   iteration to the next, and that value's update is in the loop's own
+    #   body, so every value of the placeholder's graph is asked as well.
+    # A ``while`` loop is not entered, and a placeholder may have no known
+    # outer node: what the value is computed from is then not known either,
+    # and the padded value stays.
+    sizes = [*map(to_symint, buffer.get_size())]
+    shapes: list[Sequence[object]] = [sizes]
+    outer_nodes = _OUTER_NODES.get() or {}
+    nested_graphs = _NESTED_GRAPHS.get() or {}
+    followed = True
+    pending = [*input_nodes]
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        below = pending.pop()
+        if below in seen:
+            continue
+        seen.add(below)
+        if below.target in (_for_loop, _for_loop_step, _if):
+            if below in nested_graphs:
+                for graph in nested_graphs[below]:
+                    pending.extend(graph.nodes)
+            else:
+                followed = False
+        elif below.target is _while_loop:
+            followed = False
+        if isinstance(value := below.meta.get("val"), torch.Tensor):
+            shapes.append([*value.shape])
+            if below.op == "placeholder":
+                if below in outer_nodes:
+                    pending.append(outer_nodes[below])
+                    pending.extend(below.graph.nodes)
+                else:
+                    followed = False
+        pending.extend(below.all_input_nodes)
+    exact = (
+        exact_tensor_factories()
+        if followed and all(map(sizes_tell_dims_apart, shapes))
+        else contextlib.nullcontext()
+    )
+    with proxy_tensor.disable_proxy_modes_tracing(), exact:
         node.meta["val"] = torch.empty(
             # pyrefly: ignore [no-matching-overload]
-            [*map(to_symint, buffer.get_size())],
+            sizes,
             dtype=buffer.get_dtype(),
             device=buffer.get_device(),
         )

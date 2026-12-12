@@ -1184,6 +1184,7 @@ def _index_range(index: object) -> _Range | None:
     one; None for anything else (a tile, a loaded index)."""
     from ..language.view_ops import subscript
     from .compile_environment import CompileEnvironment
+    from .indexing_strategy import is_block_size_index
 
     if type(index) is int:
         return (index, index) if index >= 0 else None
@@ -1197,6 +1198,11 @@ def _index_range(index: object) -> _Range | None:
         return None
     value = index.meta.get("val")
     if isinstance(value, torch.SymInt):
+        # A tile is its block-size symbol (``is_block_size_index``), also
+        # once the shape environment has replaced the symbol by its value:
+        # the simplified expression is that literal then, a single index.
+        if is_block_size_index(value):
+            return None
         tiles = {
             info.var._sympy_() for info in CompileEnvironment.current().block_sizes
         }

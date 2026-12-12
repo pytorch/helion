@@ -795,6 +795,20 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def refuses_paired_index_lanes_per_config(self) -> bool:
+        """Whether this backend's lowering refuses, config by config, a
+        subscript whose 1-D index tensors would pair the lanes of two
+        sources beside a 0-d index tensor (the refusal in
+        ``compute_per_dim_indexing`` of ``indexing_strategy``).  Its index
+        expressions pair such lanes, which is the statement on whole tensors
+        at a config whose blocks each hold their tile, so a kernel that one
+        of its configs gets right has to bind: the refusal at bind
+        (``CompileEnvironment.
+        refuse_repeated_first_indexer_beside_a_zero_dim_index``) is left to
+        the lowering."""
+        return False
+
+    @property
     def native_nested_tile_bounds(self) -> bool:
         """Whether nested tiles use the native range's counter, upper mask and edge."""
         return False
@@ -1062,6 +1076,14 @@ class Backend(abc.ABC):
         return texpr(expr)
 
     @property
+    def integer_quotient_truncates(self) -> bool:
+        """Whether ``a // b`` of two integer scalars in this backend's device
+        code rounds toward zero where Python floors: the two differ for a
+        negative quotient that is no integer (``-3 // 2`` is -1 and not
+        -2).  Triton's does; the CuTe DSL's floors."""
+        return False
+
+    @property
     def rounds_floats_as_floats(self) -> bool:
         """Whether ``float_rounding_expr`` has a text.  Where it has none,
         a float takes the integer that ``sympy_printer_expr`` prints for the
@@ -1096,6 +1118,10 @@ class Backend(abc.ABC):
         step: str | None,
     ) -> str | None:
         """Generate a backend-specific range expression, or None to use the default."""
+        return None
+
+    def validate_root_loop_bound(self, value: torch.Tensor) -> None:
+        """Validate a tensor bound that the count of a root loop's grid reads."""
         return None
 
     def device_error_stmt(self, message: str) -> str:

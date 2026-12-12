@@ -86,6 +86,7 @@ from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import CodegenState
 from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
+from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
 from .logical_reduction_dims import install_logical_reduction_decompositions
 from .matmul_utils import tensor_matmul_replacement
@@ -2617,6 +2618,8 @@ class WalkDeviceAST(NodeVisitor):
         # Preserve their actual input paths for folded comparison guards.
         self.scope_origins: dict[str, _StaticOrigin] = {}
         self.expression_origins: dict[ast.AST, _StaticOrigin] = {}
+        # The expression ``_visit_truth`` is visiting, for ``visit_BoolOp``.
+        self._truth_only: ast.AST | None = None
 
     def _value_origin(self, node: ast.AST) -> _StaticOrigin:
         if isinstance(node, ast.Name) and node.id in self.scope_origins:
@@ -2710,8 +2713,9 @@ class WalkDeviceAST(NodeVisitor):
                 # from a container, whose type a later statement can change
                 # (KNOWN_GAPS.md, container-changed-in-place).
                 raise exc.HostTensorDirectUsage(host_origin.host_str(), "store")
-            hl.store(
-                # pyrefly: ignore [bad-argument-type]
+            # Marked as the assignment statement's store is: the container is
+            # a tensor or a stack tensor (checked above), as it is there.
+            self._store_assigned(
                 self.visit(target.value),
                 self._subscript_slice_proxy(target.slice),
                 value,
@@ -2854,10 +2858,10 @@ class WalkDeviceAST(NodeVisitor):
             if isinstance(node.op, ast.Not)
             else None
         )
-        operand = length if length is not None else self.visit(node.operand)
         if isinstance(node.op, ast.Not):
+            operand = length if length is not None else self._visit_truth(node.operand)
             return self._trace_not(operand)
-        return _eval_unary(node.op, operand)
+        return _eval_unary(node.op, self.visit(node.operand))
 
     @staticmethod
     def _trace_not(operand: object) -> object:
@@ -2913,7 +2917,7 @@ class WalkDeviceAST(NodeVisitor):
                     and right_origin.captured,
                 )
             else:
-                result = _eval_compare(op, lhs, rhs)
+                result = _eval_compare(op, lhs, rhs, device=True)
             results.append(result)
             assert isinstance(lhs_node, ExtendedAST)
             assert isinstance(rhs_node, ExtendedAST)
@@ -2979,7 +2983,17 @@ class WalkDeviceAST(NodeVisitor):
                 _eval_compare(ast.Eq(), left, right),
             )
 
+    def _visit_truth(self, node: ast.AST) -> object:
+        """Visit an expression of which only the truth is used: the test of
+        an ``if``, a ``while`` or a conditional expression, the operand of
+        ``not`` and of ``bool()``, and the operands of an ``and`` / ``or`` in
+        such a place (``_tracing_ops.truth_only`` says what that changes)."""
+        self._truth_only = node
+        return self.visit(node)
+
     def visit_BoolOp(self, node: ast.BoolOp) -> object:
+        truth_only = node is self._truth_only
+        self._truth_only = None
         if isinstance(node.op, ast.And):
             combine_op = _tracing_ops._and
             early_exit = operator.not_
@@ -2987,13 +3001,17 @@ class WalkDeviceAST(NodeVisitor):
             assert isinstance(node.op, ast.Or)
             combine_op = _tracing_ops._or
             early_exit = operator.truth
+        visit = self._visit_truth if truth_only else self.visit
         results = []
         for value in node.values:
-            results.append(result := self.visit(value))
+            results.append(result := visit(value))
             if not isinstance(result, _tracing_ops._symbolic_types) and early_exit(
                 result
             ):
                 break
+        if truth_only:
+            with _tracing_ops.truth_only():
+                return functools.reduce(combine_op, results)
         return functools.reduce(combine_op, results)
 
     @staticmethod
@@ -3368,7 +3386,7 @@ class WalkDeviceAST(NodeVisitor):
         def build_condition(
             subgraph_walker: WalkDeviceAST,
         ) -> tuple[list[object], LiftGraphArgs]:
-            result = subgraph_walker.visit(node.test)
+            result = subgraph_walker._visit_truth(node.test)
             return [result], LiftGraphArgs({})
 
         cond_graph_id, _ = self._trace_graph(
@@ -3440,7 +3458,7 @@ class WalkDeviceAST(NodeVisitor):
         test = node.test
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             length = self._host_collection_length(test.operand)
-            operand = length if length is not None else self.visit(test.operand)
+            operand = length if length is not None else self._visit_truth(test.operand)
             if isinstance(operand, torch.Tensor) and tensor_may_have_many_elements(
                 operand
             ):
@@ -3451,7 +3469,7 @@ class WalkDeviceAST(NodeVisitor):
             test_proxy = self._trace_not(operand)
         else:
             length = self._host_collection_length(test)
-            test_proxy = length if length is not None else self.visit(test)
+            test_proxy = length if length is not None else self._visit_truth(test)
         if not isinstance(test_proxy, _tracing_ops._symbolic_types):
             body = node.body if test_proxy else node.orelse
             if body:
@@ -3461,7 +3479,7 @@ class WalkDeviceAST(NodeVisitor):
 
     def visit_IfExp(self, node: ast.IfExp) -> object:
         length = self._host_collection_length(node.test)
-        test_proxy = length if length is not None else self.visit(node.test)
+        test_proxy = length if length is not None else self._visit_truth(node.test)
         if isinstance(test_proxy, _tracing_ops._symbolic_types):
             raise exc.StatementNotSupported("dynamic conditional expression")
         return self.visit(node.body if test_proxy else node.orelse)
@@ -4021,13 +4039,37 @@ class WalkDeviceAST(NodeVisitor):
             target.value._type_info, StackTensorType
         )
 
-        return hl.store(
-            # pyrefly: ignore [bad-argument-type]
+        return self._store_assigned(
             self.visit(target.value),
             self._subscript_slice_proxy(target.slice),
-            # pyrefly: ignore [bad-argument-type]
             val,
         )
+
+    def _store_assigned(self, dst: object, index: list[object], value: object) -> None:
+        """The store of ``dst[index] = value``, marked as an assignment
+        (``indexing_strategy.SUBSCRIPT_ASSIGNMENT_META`` in the node's meta).
+
+        Type propagation compared the value's rank with the region the
+        subscript was typed with (``TensorType.propagate_setitem``); for a
+        call of ``hl.store`` it compares nothing, and the two are one kind of
+        node.  A lowering that addresses another region than the typed one
+        (``indexing_strategy._refuse_value_typed_for_a_paired_region``)
+        reads the mark to tell a value that was admitted for the typed
+        region from one that nothing judged."""
+        from .indexing_strategy import SUBSCRIPT_ASSIGNMENT_META
+
+        mode = proxy_tensor.get_proxy_mode()
+        assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
+        graph = mode.tracer.graph
+        before = next(reversed(graph.nodes), None)
+        # pyrefly: ignore [bad-argument-type]
+        hl.store(dst, index, value)
+        for node in reversed(graph.nodes):
+            if node is before:
+                break
+            if node.op == "call_function" and node.target is hl.store:
+                node.meta[SUBSCRIPT_ASSIGNMENT_META] = True
+                break
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
@@ -4091,8 +4133,10 @@ class WalkDeviceAST(NodeVisitor):
         return hl.subscript(self.visit(value), self._subscript_slice_proxy(node.slice))
 
     def _visit_call_args(
-        self, node: ast.Call
+        self, node: ast.Call, *, truth: bool = False
     ) -> tuple[list[object], list[_StaticOrigin]]:
+        """The call's positional arguments and their origins.  ``truth``: the
+        callee uses only the truth of each argument (``bool(x)``)."""
         args = []
         arg_origins = []
         for arg in node.args:
@@ -4105,7 +4149,7 @@ class WalkDeviceAST(NodeVisitor):
                     for index in range(len(args) - start)
                 )
             else:
-                args.append(self.visit(arg))
+                args.append(self._visit_truth(arg) if truth else self.visit(arg))
                 arg_origins.append(self._value_origin(arg))
         return args, arg_origins
 
@@ -4220,7 +4264,12 @@ class WalkDeviceAST(NodeVisitor):
                         "fragment constructor arguments changed during static unrolling"
                     )
             return node._type_info.as_literal()
-        args, arg_origins = self._visit_call_args(node)
+        # ``bool(x)`` uses the truth of ``x`` only.
+        args, arg_origins = self._visit_call_args(
+            node,
+            truth=isinstance(func_type_info, CallableType)
+            and func_type_info.value is bool,
+        )
         kwargs, kwarg_origins = self._visit_call_keywords(node)
 
         if isinstance(func_type_info, NestedFunctionType):
@@ -5068,8 +5117,33 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
         # After the backend's rewrites: a native plan they prove may ignore the setting.
         warn_fast_math_unused(fast_math_ops)
+        # The placeholders of a nested graph stand for its arguments one for
+        # one (``placeholder_to_outer_arg``).  A graph that has other
+        # placeholders too names no outer node here, and neither does a
+        # graph of a ``while`` loop, whose arguments are the loop's state.
+        outer_nodes: dict[torch.fx.Node, torch.fx.Node] = {}
+        nested_graphs: dict[torch.fx.Node, list[torch.fx.Graph]] = {}
+        graphs_by_id = {graph.graph_id: graph.graph for graph in device_ir.graphs}
         for graph in device_ir.graphs:
-            prepare_graph_lowerings(graph.graph)
+            for node in graph.graph.nodes:
+                if (
+                    _tracing_ops.is_for_loop_target(node.target)
+                    or node.target is _tracing_ops._if
+                ):
+                    # Only with every graph that the node runs: a node whose
+                    # graphs are not all found is not entered.
+                    child_ids = control_flow_child_graph_ids(node)
+                    if child_ids and all(i in graphs_by_id for i in child_ids):
+                        nested_graphs[node] = [graphs_by_id[i] for i in child_ids]
+            if isinstance(graph, NodeArgsGraphInfo) and not isinstance(
+                graph, (WhileConditionGraphInfo, WhileLoopGraphInfo)
+            ):
+                placeholders = graph.graph.find_nodes(op="placeholder")
+                if len(placeholders) == len(graph.node_args):
+                    outer_nodes.update(zip(placeholders, graph.node_args, strict=True))
+        with outer_nodes_of_placeholders(outer_nodes, nested_graphs):
+            for graph in device_ir.graphs:
+                prepare_graph_lowerings(graph.graph)
         backend.rewrite_device_ir(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func, device_ir)
         pin_unflattened_loops(device_ir)
         is_pallas = CompileEnvironment.current().backend.name == "pallas"

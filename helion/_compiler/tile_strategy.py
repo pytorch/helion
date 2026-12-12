@@ -2120,6 +2120,10 @@ class BlockSizeTileStrategy(TileStrategy):
 
         def bound(value: object, *, compare: bool = False) -> str:
             text = self._expr_str(value)
+            if root_axes is not None and isinstance(value, torch.Tensor):
+                # The launcher's grid is computed on the host from this
+                # count.  A literally empty grid, above, reads no bound.
+                CompileEnvironment.current().backend.validate_root_loop_bound(value)
             if isinstance(value, torch.Tensor) and value.dtype in (
                 torch.bool,
                 torch.int8,

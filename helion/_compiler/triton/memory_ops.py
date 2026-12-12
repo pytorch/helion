@@ -39,6 +39,7 @@ from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _has_active_codegen_block
 from ..indexing_strategy import _resolve_codegen_block_id
 from ..indexing_strategy import is_block_size_index
+from ..indexing_strategy import mask_without_leading_ones
 from .distributed_ops import inband_load_codegen
 from .distributed_ops import inband_store_codegen
 from .distributed_ops import tagged_access
@@ -90,6 +91,9 @@ def _(state: CodegenState) -> ast.AST:
             value = expr_from_string(text)
     extra_mask = state.ast_args[3]
     assert isinstance(extra_mask, (type(None), ast.AST))
+    extra_mask = mask_without_leading_ones(
+        state, extra_mask, state.proxy_arg(3), tensor, subscript
+    )
 
     if isinstance(tensor, torch.Tensor):
         device_fn = state.device_function
@@ -184,6 +188,9 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
     assert isinstance(ast_subscript, (list, tuple))
     extra_mask = state.ast_args[2]
     assert isinstance(extra_mask, (type(None), ast.AST))
+    extra_mask = mask_without_leading_ones(
+        state, extra_mask, state.proxy_arg(2), tensor, subscript
+    )
     eviction_policy = state.ast_args[3] if len(state.ast_args) > 3 else None
 
     device_fn = state.device_function

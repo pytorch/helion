@@ -332,6 +332,16 @@ class TileStrategyDispatch:
         self, block_ids: list[int], fn: DeviceFunction, config: Config
     ) -> None:
         env = CompileEnvironment.current()
+        if len(set(block_ids)) != len(block_ids):
+            # ``hl.tile([m, n], block_size=[bs, bs])`` with one registered
+            # block size hands both dimensions the same block.  Every
+            # strategy keeps a tile's offset, index and mask by block id, so
+            # the dimensions would share them and the kernel would walk the
+            # diagonal blocks.
+            raise env.backend.unsupported(
+                "a tile whose dimensions share one block size symbol "
+                f"(block ids {block_ids}); register a block size per dimension"
+            )
         strategy = env.backend.create_loop_strategy(fn, block_ids, config)
         self._register_strategy(block_ids, strategy)
 

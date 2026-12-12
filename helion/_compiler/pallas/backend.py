@@ -694,6 +694,17 @@ class PallasBackend(Backend):
             index_expr = "0"
         return f"({tensor_name})[{index_expr}]"
 
+    def validate_root_loop_bound(self, value: torch.Tensor) -> None:
+        # The launcher takes its grid as integers that the host computes from
+        # the device's read of the bound (``scalar_load_expr``), over the
+        # tensor as the kernel has it: a 0-dim tensor has no element zero
+        # there, and the launch raised.
+        if value.ndim == 0:
+            raise exc.BackendUnsupported(
+                self.name,
+                "a 0-dim tensor as a bound of a loop outside device code",
+            )
+
     def full_expr(
         self, shape_dims: list[str], value_expr: str, dtype: torch.dtype
     ) -> str:

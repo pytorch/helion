@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import contextvars
 from typing import TYPE_CHECKING
 from typing import TypeVar
 from typing import cast
@@ -10,6 +12,7 @@ import torch
 from torch.fx import has_side_effect
 from torch.fx.experimental.sym_node import SymNode
 
+from .. import exc
 from .._compiler.ast_extension import create
 from .._compiler.ast_extension import expr_from_string
 from .._compiler.ast_extension import statement_from_string
@@ -21,6 +24,7 @@ from . import _decorators
 from .tile_proxy import Tile
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from .._compiler.device_ir import GraphInfo
@@ -461,6 +465,66 @@ def _(state: CodegenState) -> None:
     )
 
 
+# Whether the ``and`` / ``or`` being traced is one of which only the truth is
+# used (``truth_only``).
+_TRUTH_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_TRUTH_ONLY", default=False
+)
+
+
+@contextlib.contextmanager
+def truth_only() -> Iterator[None]:
+    """Around the trace of a ``left and right`` / ``left or right`` of which
+    only the truth is used: the test of an ``if``, the operand of ``not``.
+
+    Beside a concrete, true ``right`` the fakes of ``_and`` / ``_or`` then hand
+    back the operand that has the result's truth for every value of ``left``
+    (``n and 2`` is true when ``n`` is; ``n or 1`` always).  The value takes a
+    select between the two operands (``_operand_by_truth``); its truth does
+    not.
+    """
+    token = _TRUTH_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _TRUTH_ONLY.reset(token)
+
+
+def _operand_by_truth(op: str, left: object, right: object) -> object:
+    """The value of ``left and right`` (``op`` "And") or ``left or right``
+    ("Or") in device code, for a symbolic ``left`` and a concrete, true
+    ``right`` that are not two bools.
+
+    Python hands back one of the operands by the truth of ``left``: ``n or 1``
+    is ``n`` unless ``n`` is 0, and ``n and 2`` is 2 unless ``n`` is 0.  The
+    fakes hand back an operand while the kernel is compiled, and no backend
+    generates a select between the two.  So the answer is one operand for
+    every value only when the truth of ``left`` is known here, which it is
+    for an expression without symbols (``n - n``).  Any other kernel is
+    refused: it computed the same operand for every value of ``left``.
+    """
+    kind = "value"
+    if isinstance(left, (torch.SymInt, torch.SymFloat)):
+        # The expression as it stands, with no question to the shape
+        # environment: asking would record a guard, and would call a size
+        # true because it is declared positive, though it can be 0.  A NaN's
+        # ``is_zero`` is None.  (``is_zero`` and not ``== 0``: sympy's
+        # ``Float(0.0) == 0`` is False.)
+        expr = left._sympy_()
+        if expr.is_number and expr.is_zero is not None:
+            if expr.is_zero == (op == "And"):
+                return left
+            return right
+        kind = "int" if isinstance(left, torch.SymInt) else "float"
+    raise exc.TypeInferenceError(
+        f"{op} not supported on a symbolic {kind} and {right!r} in device code: "
+        "Python's result depends on the truth of the left operand, which is "
+        "not known when the kernel is compiled. If both operands are known "
+        "ahead of the loop, evaluate the expression there, where host code "
+        "runs it as Python does."
+    )
+
+
 @_decorators.register_fake(_and)
 def _(left: object, right: object) -> object:
     if not isinstance(left, _symbolic_types):
@@ -470,7 +534,11 @@ def _(left: object, right: object) -> object:
     if not isinstance(right, _symbolic_types):
         if not right:
             return right
-        return left
+        if _TRUTH_ONLY.get() or (
+            isinstance(left, torch.SymBool) and isinstance(right, bool)
+        ):
+            return left
+        return _operand_by_truth("And", left, right)
     env = CompileEnvironment.current()
     if isinstance(left, torch.SymBool) and isinstance(right, torch.SymBool):
         return torch.SymBool(
@@ -498,9 +566,13 @@ def _(left: object, right: object) -> object:
             return left
         return right
     if not isinstance(right, _symbolic_types):
-        if right:
+        if not right:
+            return left
+        if _TRUTH_ONLY.get() or (
+            isinstance(left, torch.SymBool) and isinstance(right, bool)
+        ):
             return right
-        return left
+        return _operand_by_truth("Or", left, right)
     env = CompileEnvironment.current()
     if isinstance(left, torch.SymBool) and isinstance(right, torch.SymBool):
         return torch.SymBool(

@@ -78,6 +78,18 @@ def _resets_what_it_added_into(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def _reads_a_range_of_a_reshaped_tile_it_stored(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    first = torch.empty([x.size(0), 32], device=x.device)
+    for tile_m, tile_n in hl.tile(x.size(), block_size=[None, 64]):
+        # The reshape of the tile to its own shape makes the shape
+        # environment replace the tile's block size by 64: the store's index
+        # is still the tile, not the single index 64.
+        out[tile_m, tile_n] = x[tile_m, tile_n].reshape([tile_m, 64]) * 2.0
+        first[tile_m, :] = out[tile_m, 0:32]
+    return first
+
+
 def _gathers_and_updates(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     for tile in hl.tile(indices.size(0)):
         # Repeated indices put one element in several threads.
@@ -522,6 +534,13 @@ def _tma_code(fn: object, indexing: list[str], **config: object) -> str:
         (_resets_what_it_added_into, "tl.atomic_add(x", "tl.store(x", ()),
         (_packed_load_after_a_store, "tl.store(x", "tl.load(x.to(", ()),
         (_fp4_load_after_a_store, "tl.store(x", "tl.load(x.to(", ()),
+        # A store through a tile whose block size became a literal.
+        (
+            _reads_a_range_of_a_reshaped_tile_it_stored,
+            "tl.store(out",
+            "tl.load(out",
+            (),
+        ),
         # Loaded indices may name one element twice; a transpose moves values.
         (_gathers_and_updates, "tl.load(x", "tl.store(x", ()),
         (_transposes_its_own_tile, "tl.load(x", "tl.store(x", ()),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import re
 
 import pytest
 import sympy
@@ -725,6 +726,63 @@ def test_host_subscript_with_too_many_indices_is_refused(ellipsis):
         pytest.raises(exc.TypeInferenceError, match="too many indices"),
     ):
         copy.bind((torch.empty(4, 3), ellipsis))
+
+
+# What PyTorch refuses in a host subscript, by what the kernel wrote: an index
+# outside the tensor (read, counted from the end, assigned, a size), a float
+# as the index, a mask of another shape, a float tensor as the index and a
+# slice of a 0-dim tensor.  PyTorch raises RuntimeError for the last, and for
+# the float tensor in some of its versions; the kernel's error is the same.
+_REFUSED_BY_PYTORCH = {
+    "outside": "index 100 is out of bounds",
+    "from_the_end": "index -5 is out of bounds",
+    "assigned": "index 100 is out of bounds",
+    "size": "index 4 is out of bounds",
+    "float": "only integers, slices",
+    "mask": "shape of the mask",
+    "float_tensor": "tensors used as indices must be long",
+    "slice_of_0_dim": "slice() cannot be applied to a 0-dim tensor",
+}
+
+
+@pytest.mark.parametrize("form", list(_REFUSED_BY_PYTORCH))
+@skipIfRefEager("checks a compile-time error, which ref mode does not raise")
+def test_host_subscript_that_pytorch_refuses_is_the_kernels_error(form):
+    """PyTorch's refusal of a host subscript is the kernel's error, in
+    PyTorch's words and with the subscript; it was an internal error."""
+
+    @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4]))
+    def copy(x: torch.Tensor, y: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+        if form == "outside":
+            created = x[100]
+        elif form == "from_the_end":
+            created = x[-5]
+        elif form == "assigned":
+            x[100] = 0
+            created = x
+        elif form == "size":
+            created = x[x.size(0)]
+        elif form == "float":
+            created = x[1.5]
+        elif form == "mask":
+            created = x[y > 0]
+        elif form == "float_tensor":
+            created = x[y]
+        else:
+            created = y[0][1:]
+        out = torch.empty_like(created)
+        for tile in hl.tile(created.size(0)):
+            out[tile] = created[tile]
+        return out
+
+    with (
+        cpu_render_target(),
+        pytest.raises(
+            exc.TypeInferenceError, match=re.escape(_REFUSED_BY_PYTORCH[form])
+        ) as refusal,
+    ):
+        copy.bind((torch.empty(4), torch.empty(3), form))
+    assert "(subscript of TensorType(" in str(refusal.value)
 
 
 @pytest.mark.parametrize("whole", [False, True])

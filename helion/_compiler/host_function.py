@@ -5,6 +5,7 @@ from collections import Counter
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 import struct
 import sys
@@ -19,6 +20,7 @@ import sympy
 import torch
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.codegen.wrapper import pexpr
+from torch.utils._pytree import tree_leaves
 from torch.utils._sympy.functions import CeilToInt
 from torch.utils._sympy.functions import FloorToInt
 from torch.utils._sympy.functions import RoundToInt
@@ -715,6 +717,169 @@ class HostFunction:
             else expr
         )
 
+    def refuse_unnamed_root_loop_number(
+        self, expr: sympy.Basic, symbol: sympy.Symbol, config: Config | None
+    ) -> None:
+        """Raise the usage error when code generation, writing a root loop's
+        call, finds no name for ``symbol`` of ``expr`` (the expression as the
+        caller generates it for ``config``) and an argument of the call holds
+        that number; return otherwise, to the caller's internal error.
+
+        The launch passes a root loop's numbers by the host names that hold
+        them (``set_local_types``).  A number that host code computes inside
+        the call, as in ``hl.tile(b[0].item())``, has none unless code
+        generation has another name or value for it by the time it writes
+        the call: an origin that device IR records (a stride that the loop
+        body reads too), an ``hl.specialize`` after the loop, a config value
+        that removes the symbol.  So only the two places that find no name,
+        ``sympy_expr`` and ``DeviceFunction.sympy_expr``, can tell, for the
+        config being generated.  ``GenerateAST.visit_For`` processes the
+        call, the root loop's ``iter``, while it generates the loop's setup.
+
+        The argument named is the one whose value holds ``expr`` itself,
+        once its numbers are generated the same way; when none does (an
+        expression the setup derives from several arguments), the first one
+        that holds the symbol in a number that has no name as a whole.  An
+        argument that a host variable holds is named as a whole, as ``m`` in
+        ``hl.grid(m, 32, m + 1)`` for ``m = b[0].item() + 1``, so the step is
+        named, not ``m``.
+        """
+        nodes = ast_extension.ExtendedAST.current()
+        call = next(
+            (
+                inner
+                for outer, inner in itertools.pairwise(nodes)
+                if isinstance(outer, ast.For)
+                and outer._root_id is not None
+                and outer.iter is inner
+            ),
+            None,
+        )
+        if not isinstance(call, ast.Call):
+            return
+        holders = []
+        sharing = []
+        for argument in [*call.args, *call.keywords]:
+            value = (
+                argument.value
+                if isinstance(argument, (ast.Starred, ast.keyword))
+                else argument
+            )
+            assert isinstance(value, ast_extension.ExtendedAST)
+            assert value._type_info is not None
+            forms = [
+                self._generated_forms(leaf._sympy_(), config)
+                for leaf in tree_leaves(value._type_info.proxy())
+                if isinstance(leaf, (torch.SymInt, torch.SymFloat, torch.SymBool))
+            ]
+            # A number that code generation reads by the host name that holds
+            # it as a whole, before or after the config's values are in place,
+            # is not the one it found no name for, even where the config makes
+            # its generated form equal to that one.
+            unnamed = [
+                after
+                for before, after in forms
+                if not self.reads_by_host_name(before)
+                and not self.reads_by_host_name(after)
+            ]
+            if expr in unnamed:
+                raise exc.InvalidAPIUsage(
+                    self._unnamed_root_loop_number_message(call, argument, value)
+                )
+            if any(symbol in number.free_symbols for number in unnamed):
+                holders.append((argument, value))
+            elif any(symbol in after.free_symbols for _, after in forms):
+                sharing.append(argument)
+        if holders:
+            raise exc.InvalidAPIUsage(
+                self._unnamed_root_loop_number_message(call, *holders[0])
+            )
+        if sharing:
+            # Host variables hold each argument as a whole, but the setup
+            # derives a number from them (the extent ``32 - m`` of
+            # ``hl.grid(m, 32, step)``) that only a name of the number they
+            # are computed from could write.
+            written = ", ".join(
+                f"`{self._written_argument(argument)}`" for argument in sharing
+            )
+            raise exc.InvalidAPIUsage(
+                f"{ast.unparse(call.func)} argument{'s' if len(sharing) > 1 else ''} "
+                f"{written} {'are numbers' if len(sharing) > 1 else 'is a number'} "
+                "that host code computes from a number that no host variable "
+                "holds by itself, and the loop needs another number computed "
+                f"from {'them' if len(sharing) > 1 else 'it'}, which only a name "
+                "of that number can write. Assign that number to a new variable "
+                "before the first top-level loop and compute the "
+                f"argument{'s' if len(sharing) > 1 else ''} from the variable."
+            )
+
+    def _generated_forms(
+        self, expr: sympy.Basic, config: Config | None
+    ) -> tuple[sympy.Basic, sympy.Basic]:
+        """``expr`` as ``sympy_expr`` (and ``DeviceFunction.sympy_expr``)
+        generate it under ``config``: simplified and specialized, and then
+        with the config's values in place (a number when they settle it)."""
+        env = CompileEnvironment.current()
+        with contextlib.suppress(Exception):
+            expr = env.shape_env.simplify(expr)
+        expr = env.specialize_expr(expr)
+        if config is None:
+            return expr, expr
+        resolved = self.resolve_tunable_expr(expr, config)
+        if isinstance(resolved, (int, float, bool)):
+            return expr, sympy.sympify(resolved)
+        return expr, env.config_constants(resolved, config)
+
+    def reads_by_host_name(self, expr: sympy.Basic) -> bool:
+        """Whether generated code reads ``expr`` (simplified and specialized,
+        with or without the config's values in place) by the host name that
+        holds it as a whole: the lookup of ``sympy_expr`` and of
+        ``DeviceFunction.sympy_expr``, and of the refusal that names a root
+        loop's argument (``refuse_unnamed_root_loop_number``).  It holds for
+        every recorded origin, also those that the device printer writes as
+        device variables rather than host names (a ``GridOrigin``, a
+        ``BlockSizeOrigin``)."""
+        return expr in self.expr_to_origin
+
+    @staticmethod
+    def _written_argument(argument: ast.AST, value: str | None = None) -> str:
+        """An argument of a call as written, ``*`` and a keyword kept, with
+        ``value`` in place of its value when given."""
+        if isinstance(argument, ast.keyword):
+            return f"{argument.arg}={value or ast.unparse(argument.value)}"
+        if isinstance(argument, ast.Starred):
+            return f"*{value or ast.unparse(argument.value)}"
+        return value or ast.unparse(argument)
+
+    def _unnamed_root_loop_number_message(
+        self, call: ast.Call, argument: ast.AST, value: ast.AST
+    ) -> str:
+        """The usage error's text for ``argument`` of a root loop's ``call``:
+        the argument as written, and the spelling that a host variable takes
+        in its place (``*`` and a keyword kept)."""
+        written = self._written_argument(argument)
+        replacement = self._written_argument(argument, "<name>")
+        assert isinstance(value, ast_extension.ExtendedAST)
+        assert value._type_info is not None
+        is_number = isinstance(
+            value._type_info.proxy(), (torch.SymInt, torch.SymFloat, torch.SymBool)
+        )
+        message = (
+            f"{ast.unparse(call.func)} argument `{written}` "
+            f"{'is' if is_number else 'holds'} a number that host code computes "
+            "inside the loop call and that no host variable holds. A bound, "
+            "step or block size of a top-level loop that host code computes "
+            f"must be held by a host variable: write `<name> = {ast.unparse(value)}` "
+            f"before the first top-level loop and pass `{replacement}` in its "
+            "place."
+        )
+        if len(self.device_ir.root_ids) > 1:
+            message += (
+                " Host code runs before the kernel's loops, so a number that "
+                "one of them writes can be read only by a separate kernel."
+            )
+        return message
+
     def sympy_expr(self, expr: sympy.Expr, config: Config | None = None) -> str:
         """``expr`` as host code.  Under ``config`` a tunable without a host
         origin takes its selected value (``resolve_tunable_expr``), and a
@@ -734,21 +899,25 @@ class HostFunction:
             # value in where the config's values leave another symbol, which
             # no variable names alone (``block = next_power_of_2(foo) *
             # next_power_of_2(n)``).
-            if constants.free_symbols and expr in self.expr_to_origin:
+            if constants.free_symbols and self.reads_by_host_name(expr):
                 return self.expr_to_origin[expr].origin.host_str()
             expr = constants
         if not expr.free_symbols:
             return pexpr(expr)
-        if expr in self.expr_to_origin:
+        if self.reads_by_host_name(expr):
             return self.expr_to_origin[expr].origin.host_str()
         replacements = {}
         for sym in sorted(expr.free_symbols, key=lambda x: x.name):
             assert isinstance(sym, sympy.Symbol)
             if config is not None and sym not in self.expr_to_origin:
                 selected = self.resolve_tunable_expr(sym, config)
+                if not isinstance(selected, (int, float, bool)):
+                    self.refuse_unnamed_root_loop_number(expr, sym, config)
                 assert isinstance(selected, (int, float, bool))
                 replacements[sym] = named_symbol(sym, f"({constant_repr(selected)})")
                 continue
+            if sym not in self.expr_to_origin:
+                self.refuse_unnamed_root_loop_number(expr, sym, config)
             origin = self.expr_to_origin[sym].origin
             replacements[sym] = named_symbol(sym, origin.host_str())
         # pyrefly: ignore [bad-argument-type]

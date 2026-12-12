@@ -26,6 +26,7 @@ from .completed_matmul_sum import match_matmul_sum_path
 from .cute_reshape import CUTE_DIM_LOCAL_COORD_META
 from .matmul_utils import _CUTE_RHS_VIEW_PASSTHROUGH_TARGETS
 from .memory_ops import _cute_expand_broadcast_dim
+from .memory_ops import _cute_expand_broadcast_refusal
 
 if TYPE_CHECKING:
     from torch.fx.node import Node
@@ -199,11 +200,17 @@ def _check_store_target(cg: CodegenInterface, node: Node) -> None:
             continue
         others = [position for position in positions if position != broadcast]
         if (
-            broadcast is not None
+            value is not None
+            and broadcast is not None
             and len(others) == len(positions) - 1 == 1
             and isinstance(indices[broadcast], torch.SymInt)
             and isinstance(indices[others[0]], torch.Tensor)
         ):
+            # The lowering's own conditions: it reads ``broadcast``, a dim of
+            # the value, as the tile entry's position.
+            refusal = _cute_expand_broadcast_refusal(indices, value, broadcast)
+            if refusal is not None:
+                raise exc.BackendUnsupported("cute", refusal)
             continue
         raise exc.BackendUnsupported(
             "cute",

@@ -1219,6 +1219,10 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                 try:
                     iter_node = node.iter
                     assert isinstance(iter_node, ExtendedAST)
+                    # The loop's call stays the node being processed while
+                    # its setup is generated: a number of the call that code
+                    # generation finds no name for is refused by its argument
+                    # (``HostFunction.refuse_unnamed_root_loop_number``).
                     with iter_node:
                         assert isinstance(iter_node, ast.Call)
                         args = []

@@ -1171,6 +1171,9 @@ class CompileEnvironment:
         self._tensor_input_source_cache: dict[int, Source | None] = {}
         self.jagged_tile_parent_ids: dict[int, list[int]] = {}
         self.jagged_tile_mask_shapes: dict[int, list[torch.SymInt]] = {}
+        # block id -> (begin, step) of every loop over that block, as the
+        # loop's call gave them (``register_loop_start``).
+        self.loop_starts: dict[int, list[tuple[object, object]]] = {}
         # Set by the Pallas backend when worklist grouping is 1 or 2 and
         # detect_compact_worklist_plan succeeds; gates the compact-worklist
         # codegen path (see helion/_compiler/pallas/compact_worklist.py).
@@ -1206,6 +1209,9 @@ class CompileEnvironment:
         self.compact_worklist_offset_params: list[str] = []
         self._symint_cache: dict[object, torch.SymInt] = {}
         self._input_symint_cache: dict[Source, torch.SymInt] = {}
+        # Whether type propagation is typing the target of an assignment of
+        # a number (``subscript_that_nothing_compares``).
+        self._uncompared_subscript = False
         self._foreign_symint_cache: dict[
             tuple[int, sympy.Expr], int | torch.SymInt
         ] = {}
@@ -3649,6 +3655,234 @@ class CompileEnvironment:
             return None
         return positions[0], tensors
 
+    @contextlib.contextmanager
+    def subscript_that_nothing_compares(self) -> typing.Iterator[None]:
+        """While type propagation types the target of an assignment of a
+        number.  Nothing takes that subscript's shape and nothing is
+        compared with it, so the refusal of a repeated first indexer beside
+        a 0-d index tensor does not ask about it, as it does not about the
+        subscript of ``hl.store``: the subscript is each lowering's."""
+        previous = self._uncompared_subscript
+        self._uncompared_subscript = True
+        try:
+            yield
+        finally:
+            self._uncompared_subscript = previous
+
+    def refuse_repeated_first_indexer_beside_a_zero_dim_index(
+        self, index: typing.Sequence[object]
+    ) -> None:
+        """Refuse, for every backend, a subscript that binds into
+        KNOWN_GAPS.md's zero-dim-index-counts-among-index-tensors: tensor
+        indexers that broadcast together, a 0-d one beside two or more 1-D
+        index tensors with the lanes of two sources, where the first index
+        tensor of the subscript stands in it again (``[row, row, r[tile_r],
+        c[tile_c]]``).
+
+        Args:
+            index: The full index list (may contain torch.Tensor or TensorType)
+
+        1-D index tensors run along a dim each
+        (``tensor_indexers_are_cartesian``).  The 0-d index tensor among
+        them makes them share one dim, and where their lanes come from two
+        sources (the blocks of two tiles, a tile's block beside a tensor that
+        no tile gives) what a lowering then reaches or stores changes with
+        the block sizes.  Wherever type propagation gives that shape to a
+        result or compares it with a value (a subscript that is loaded or
+        assigned, ``hl.load``, the value an atomic returns), such a
+        subscript is an error, by name, until what it selects is decided.
+
+        That is refused when the kernel is bound only where no config of the
+        kernel has the result of the statement on whole tensors.  A lowering
+        that pairs the lanes (Triton's) has it at a config whose blocks each
+        hold their tile, and refuses the subscript at the other configs
+        itself (``Backend.refuses_paired_index_lanes_per_config``): there
+        this check does nothing, and a kernel binds that some config
+        compiles.  A lowering that runs each 1-D index tensor along a dim of
+        its own has another result at every config.
+
+        Left alone: 1-D index tensors of one lane source
+        (``_index_tensors_have_one_lane_source``), which pair the same
+        elements at every block size; ``hl.store``, ``hl.prefetch`` and an
+        assignment of a number, which have no result and compare nothing,
+        and are each lowering's (``compute_per_dim_indexing`` refuses them
+        config by config); a subscript in which
+        another index tensor than the first stands twice, and one tile's
+        index tensor beside a 0-d index tensor that stands twice.  The first
+        index tensor may be one that the body loads or a host tensor (a
+        kernel argument): both are refused."""
+        if (
+            self.backend.refuses_paired_index_lanes_per_config
+            or self._uncompared_subscript
+        ):
+            return
+        if self._first_indexer_stands_again_beside_a_zero_dim_index(
+            index
+        ) and not self._index_tensors_have_one_lane_source(index):
+            raise exc.BackendUnsupported(
+                self.backend_name,
+                "a 0-d index tensor beside two or more 1-D index tensors, in "
+                "a subscript whose first index tensor stands twice: whether "
+                "the 1-D index tensors then pair up or index a dim each is "
+                "not decided",
+            )
+
+    def refuse_repeated_first_indexer_beside_one_tile_at_two_dims(
+        self, index: typing.Sequence[object]
+    ) -> None:
+        """Refuse, for every backend, 1-D tensor indexers that broadcast
+        together, none of them 0-d, where the first of them stands in the
+        subscript again and two of them are index tensors of one tile
+        (``out[c, a, c]`` and ``out[c, c, a]`` with ``c = r[tile]`` and a
+        range ``a``).
+
+        Args:
+            index: The full index list (may contain torch.Tensor or TensorType)
+
+        1-D index tensors run along a dim each
+        (``tensor_indexers_are_cartesian``), so the tile's block indexes
+        against itself, block after block.  The elements that reaches change
+        with the block size, and are those of the statement on whole tensors
+        only where one block holds the tile.  Wherever type propagation
+        gives the broadcast's shape to a result or compares it with a value
+        (as for ``refuse_repeated_first_indexer_beside_a_zero_dim_index``),
+        the subscript of a tile that some config can split is an error, by
+        name, at every block size.
+
+        Index tensors broadcast together only where one of them is no
+        tile's block (a range, a host tensor): with a number, a slice or
+        another tile's index tensor beside the two, the subscript is left
+        alone.  So is one whose first index tensor stands once
+        (``out[a, c, c]``, ``tile.index`` written at each place), and a call
+        of ``hl.prefetch``, which reaches no element's value.  The first
+        index tensor may be a range or a host tensor: both are refused.  A
+        call of ``hl.store`` is asked too, though it has no result: the
+        elements it would reach change with the block size as well.
+
+        A tile that no config can split is left alone: its extent is known
+        when the kernel is bound (a static shape, a literal, a specialized
+        size), and it loops over ONE element or the kernel fixes a block
+        size of that extent or more (``hl.tile(n, block_size=8)`` for six
+        elements).  One block holds the tile at every config, so its index
+        tensor is the whole tile at both dims (one element is what an
+        integer in its place is: ``out[c, a, c]`` is ``out[r[0], :, r[0]]``)
+        and the subscript reaches the elements of the statement on whole
+        tensors.  What it reaches is the lowering's: index tensors of
+        several elements run along a dim each.  A block size fixed below
+        the extent, a block size that the config gives and an extent that
+        is a symbol when the kernel is bound stay refused: some block is
+        smaller than the tile there, or the kernel bound for one extent
+        serves longer tensors."""
+        # Import here to avoid circular import
+        from .type_info import TensorType
+
+        tensors = [
+            k.fake_value if isinstance(k, TensorType) else k
+            for k in index
+            if isinstance(k, (torch.Tensor, TensorType))
+        ]
+        if not (
+            self.tensor_indexers_are_cartesian(tensors)
+            and sum(t is tensors[0] for t in tensors) > 1
+            and self.should_broadcast_tensor_indexers(index)
+        ):
+            return
+
+        def tile_of(tensor: torch.Tensor) -> int | None:
+            block_id = self.get_block_id(tensor.size(0))
+            if block_id is None:
+                return None
+            info = self.block_sizes[block_id]
+            if info.reduction or not isinstance(
+                info.block_size_source,
+                (FixedBlockSizeSource, LoopSpecBlockSizeSource),
+            ):
+                return None
+            return block_id
+
+        def held_whole(block_id: int) -> bool:
+            info = self.block_sizes[block_id]
+            # A tile over a data-dependent bound, and a registered block
+            # that loops of other extents share, have no size.
+            if not isinstance(info.size, (int, torch.SymInt)):
+                return False
+            numel = info.numel
+            if not isinstance(numel, sympy.Integer):
+                return False
+            if numel == 1:
+                return True
+            source = info.block_size_source
+            if not isinstance(source, FixedBlockSizeSource):
+                return False
+            fixed = _to_sympy(source.value)
+            return isinstance(fixed, sympy.Integer) and bool(fixed >= numel)
+
+        tiles = [tile for t in tensors if (tile := tile_of(t)) is not None]
+        if len(set(tiles)) < len(tiles):
+            # A tile that no config can split has no smaller block to index
+            # against itself: one element, or an extent that a block size
+            # fixed by the kernel holds.  Its index tensor is the whole tile
+            # at every config, whatever else stands in the subscript.  That
+            # needs the extent when the kernel is bound (a static shape, a
+            # literal, a specialized size).
+            if all(held_whole(tile) for tile in tiles if tiles.count(tile) > 1):
+                return
+            raise exc.BackendUnsupported(
+                self.backend_name,
+                "two 1-D index tensors of one tile beside a 1-D index tensor "
+                "that no tile gives (a range), in a subscript whose first "
+                "index tensor stands twice: each runs along a dim of its "
+                "own, and the tile's block would index against itself, block "
+                "after block; for the whole tile at each dim, fix a block "
+                "size that holds it (`hl.tile(n, block_size=...)` with `n` "
+                "known when the kernel is bound)",
+            )
+
+    def _index_tensors_have_one_lane_source(
+        self, index: typing.Sequence[object]
+    ) -> bool:
+        """Whether the index tensors of ``index`` that have dims get their
+        lanes from one source: the block of one tile (the tile's own index,
+        index tensors gathered through it, one of them standing twice), or
+        dims of one length that no tile gives (a range, a host tensor).
+        Such lanes pair element by element at every block size, which is the
+        statement on whole tensors.  A tile's block beside a dim that no
+        tile gives, and the blocks of two tiles, pair within a block: which
+        elements meet changes with the block size."""
+        # Import here to avoid circular import
+        from .type_info import TensorType
+
+        lengths = [
+            tensor.size(0)
+            for k in index
+            if isinstance(k, (torch.Tensor, TensorType))
+            and (tensor := k.fake_value if isinstance(k, TensorType) else k).ndim > 0
+        ]
+        sources = {self.get_block_id(length) for length in lengths}
+        return len(sources) == 1 and (
+            None not in sources
+            or all(self.known_equal(length, lengths[0]) for length in lengths)
+        )
+
+    def _first_indexer_stands_again_beside_a_zero_dim_index(
+        self, index: typing.Sequence[object]
+    ) -> bool:
+        # Import here to avoid circular import
+        from .type_info import TensorType
+
+        tensors = [
+            k.fake_value if isinstance(k, TensorType) else k
+            for k in index
+            if isinstance(k, (torch.Tensor, TensorType))
+        ]
+        placed = [t for t in tensors if t.ndim > 0]
+        return (
+            len(placed) < len(tensors)
+            and self.tensor_indexers_are_cartesian(placed)
+            and sum(t is tensors[0] for t in tensors) > 1
+            and self.should_broadcast_tensor_indexers(index)
+        )
+
     def tensor_indexer_broadcast_shape(
         self, tensors: typing.Sequence[torch.Tensor]
     ) -> list[int | torch.SymInt]:
@@ -3660,6 +3894,14 @@ class CompileEnvironment:
         # Normalize the result to use canonical block size variables
         return self._normalize_shape_to_block_vars(result)
 
+    @staticmethod
+    def tensor_indexers_are_cartesian(tensors: typing.Sequence[torch.Tensor]) -> bool:
+        """Whether tensor indexers that broadcast together each run along a
+        dim of their own: several of them, all 1-D.  Any other set aligns its
+        dims from the trailing end, as PyTorch does.  The shape of the value
+        and the layout of the index expressions both follow this one rule."""
+        return len(tensors) > 1 and all(t.ndim == 1 for t in tensors)
+
     def tensor_indexer_broadcast_sources(
         self, tensors: typing.Sequence[torch.Tensor]
     ) -> list[list[tuple[int, int]]]:
@@ -3669,7 +3911,7 @@ class CompileEnvironment:
         (the Cartesian case), else the dims of the tensors that align with it
         from the trailing end, leaving out those of size 1."""
         shapes = [list(t.size()) for t in tensors]
-        if all(len(s) == 1 for s in shapes) and len(shapes) > 1:  # Cartesian
+        if self.tensor_indexers_are_cartesian(tensors):
             return [[(i, 0)] for i in range(len(shapes))]
         max_ndim = max(len(s) for s in shapes)
         return [
@@ -5109,6 +5351,20 @@ class CompileEnvironment:
 
     def is_jagged_tile(self, block_id: int) -> bool:
         return block_id in self.jagged_tile_parent_ids
+
+    def register_loop_start(
+        self, block_id: int, begin: object, step: object = 1
+    ) -> None:
+        """Record where a loop over ``block_id`` starts and how it steps.
+
+        ``hl.tile`` and ``hl.grid`` take a begin of either sign, and a
+        loop's coordinates (``tile.begin``, ``tile.end``, ``tile.id``, a
+        grid index) start there: what reads their sign asks this record.  A
+        block that several loops run over (one registered block size) holds
+        each loop's.  ``begin`` and ``step`` are the traced values: an int,
+        a symbolic int, or a tensor for a bound that is loaded.
+        """
+        self.loop_starts.setdefault(block_id, []).append((begin, step))
 
 
 class NoCurrentEnvironment(RuntimeError):

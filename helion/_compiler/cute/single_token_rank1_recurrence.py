@@ -39,6 +39,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 import torch
 
 from ..compile_environment import CompileEnvironment
+from ..indexing_strategy import is_block_size_index
 from ._mlir_compat import ir
 from .affine_recurrence_primitives import store_u32x4_if_valid as _store_u32x4_if_valid
 from .analysis.rank1_recurrence import _ADD_TARGETS
@@ -1361,11 +1362,15 @@ def _plan_single_token_rank1_recurrence(
         root_tile_block = root_tile_block.meta.get("val")
     if env.resolve_block_id(root_tile_block) != grid_coord_ids[0]:
         return None
-    zero_coord_ids = tuple(
-        env.resolve_block_id(cast("torch.fx.Node", zero_indices[index]).meta.get("val"))
+    zero_values = [
+        cast("torch.fx.Node", zero_indices[index]).meta.get("val")
         for index in (0, 2, 3)
-    )
-    if zero_coord_ids != grid_coord_ids:
+    ]
+    if tuple(map(env.resolve_block_id, zero_values)) != grid_coord_ids:
+        return None
+    # The plan zeroes the task's whole value tile.  A scalar of the value
+    # block has that block too and names one row (``block_scalar_origin``).
+    if not is_block_size_index(zero_values[2]):
         return None
     if topology == "one_warp" and not _xyz_grid_fits(
         (

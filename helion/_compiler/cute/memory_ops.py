@@ -58,6 +58,8 @@ from ..compile_environment import _to_sympy
 from ..fx_side_effects import is_impure_node
 from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _get_tile_with_offset_info
+from ..indexing_strategy import is_block_size_index
+from ..indexing_strategy import unit_tile_scalar_origin
 from ..lane_loop_context import lane_context
 from ..runtime_tensor_guards import _prepared_guard_source
 from ..utils import compute_slice_size
@@ -2976,6 +2978,13 @@ def _codegen_cute_affine_reshape_store(
     block_n = state.device_function.resolved_block_size(block_id_n)
     if not isinstance(block_n, int):
         return None
+    # The store walks the n tile.  A scalar of that block is one column
+    # (``block_scalar_origin``): it is the tile only where this config gives
+    # the tile one element and the scalar names it.
+    if not is_block_size_index(n_index) and not (
+        block_n == 1 and unit_tile_scalar_origin(n_index) is not None
+    ):
+        return None
 
     factor = affine.factor
     # Each lane resolves the chain at its own row; only a stack may select by
@@ -3432,6 +3441,262 @@ def _cute_expand_broadcast_dim(value_node: torch.fx.Node) -> int | None:
     return broadcast_dims[0]
 
 
+def _cute_subscript_dim_positions(subscript: Sequence[object]) -> list[int]:
+    """For each dim of the value that a load's or store's subscript makes,
+    the position of the entry it runs along.
+
+    A new axis, a tile and a slice make one dim, an integer and a scalar
+    index none, an index tensor its own.  Index tensors that broadcast
+    together make their broadcast shape at the first one's place, and each
+    of its dims runs along the tensor that sizes it
+    (``tensor_indexer_broadcast_sources``): ``[rows[tile], hl.arange(4)]``
+    makes two dims, of the positions 0 and 1."""
+    env = CompileEnvironment.current()
+    indexers = [
+        (position, idx)
+        for position, idx in enumerate(subscript)
+        if isinstance(idx, torch.Tensor)
+    ]
+    together = env.should_broadcast_tensor_indexers(subscript)
+    positions: list[int] = []
+    for position, idx in enumerate(subscript):
+        if idx is None or isinstance(idx, slice):
+            positions.append(position)
+        elif isinstance(idx, torch.SymInt):
+            positions.extend([position] * int(is_block_size_index(idx)))
+        elif isinstance(idx, torch.Tensor) and not together:
+            positions.extend([position] * len(env.tensor_indexer_dims(idx)))
+        elif isinstance(idx, torch.Tensor) and position == indexers[0][0]:
+            positions.extend(
+                indexers[sized_by[0][0]][0] if sized_by else position
+                for sized_by in env.tensor_indexer_broadcast_sources(
+                    [tensor for _, tensor in indexers]
+                )
+            )
+    return positions
+
+
+def _cute_pointwise(target: object) -> bool:
+    """Whether ``target`` computes each element of its result from its
+    operands' elements at that place, as they broadcast: the ops PyTorch tags
+    as pointwise (dtype conversion, arithmetic, comparisons, ``where``,
+    ``clamp``, math functions), but for the seeded random ones and those
+    that write into an operand; and Helion's own unary ops, which are no
+    PyTorch overloads (the two GELU forms)."""
+    if not isinstance(target, torch._ops.OpOverload):
+        return target in _ZERO_ARG_TARGETS
+    return (
+        torch.Tag.pointwise in target.tags
+        and torch.Tag.nondeterministic_seeded not in target.tags
+        and not target._schema.is_mutable
+    )
+
+
+# Reshapes that keep a value's elements in order.  Where one only adds or
+# drops dims of one element, the other dims are the operand's, in order.
+_CUTE_RESHAPES = frozenset(
+    {
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+    }
+)
+
+
+def _cute_entry_value_dims(
+    subscript: Sequence[object], positions: Sequence[int]
+) -> list[list[int]]:
+    """For each entry of a load's or store's subscript, the dims of the
+    subscript's result (the loaded value; the region a stored value stands
+    against from the right) that the entry has elements of its own along.
+    ``positions`` gives, for each of those dims, the position of the entry
+    that stands for it.
+
+    A new axis, a tile and a slice have the dim they make; an index tensor
+    its own dims.  Index tensors that broadcast together make their
+    broadcast shape at the first one's place, and a tensor has every dim of
+    that shape that it sizes, whichever tensor stands for the dim; a dim
+    that none of them sizes (one element in each) is no entry's.  A 0-d
+    index tensor, an integer and a scalar index have none."""
+    env = CompileEnvironment.current()
+    dims: list[list[int]] = [[] for _ in subscript]
+    indexers = [
+        (position, idx)
+        for position, idx in enumerate(subscript)
+        if isinstance(idx, torch.Tensor)
+    ]
+    together = bool(indexers) and env.should_broadcast_tensor_indexers(subscript)
+    tensors = {position for position, _ in indexers}
+    for dim, position in enumerate(positions):
+        if not (together and position in tensors):
+            dims[position].append(dim)
+    if together:
+        # The broadcast shape stands behind the dims of the entries ahead of
+        # the first index tensor.
+        first = indexers[0][0]
+        base = sum(position < first for position in positions)
+        for offset, sized_by in enumerate(
+            env.tensor_indexer_broadcast_sources([tensor for _, tensor in indexers])
+        ):
+            for which, _ in sized_by:
+                dims[indexers[which][0]].append(base + offset)
+    return dims
+
+
+def _cute_constant_along_needs(
+    node: torch.fx.Node, dim: int
+) -> list[tuple[object, int]] | None:
+    """One step of ``_cute_constant_along``: the values, each with a dim,
+    that all have to hold one element along that dim for ``node``'s value to
+    hold one along ``dim`` (an empty list: it does), or None when no rule
+    shows it."""
+    from ...language.view_ops import subscript as subscript_op
+
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor) or not 0 <= dim < value.ndim:
+        return None
+    env = CompileEnvironment.current()
+    if env.known_equal(value.shape[dim], 1):
+        return []
+    if node.target in (full, torch.ops.aten.full.default):
+        return []
+    if node.target in _CUTE_RESHAPES:
+        inner = node.args[0]
+        inner_value = (
+            inner.meta.get("val") if isinstance(inner, torch.fx.Node) else None
+        )
+        if not isinstance(inner_value, torch.Tensor):
+            return None
+        kept, inner_kept = (
+            [n for n, size in enumerate(shape) if not env.known_equal(size, 1)]
+            for shape in (value.shape, inner_value.shape)
+        )
+        if len(kept) != len(inner_kept) or not all(
+            env.known_equal(value.shape[made], inner_value.shape[given])
+            for made, given in zip(kept, inner_kept, strict=True)
+        ):
+            return None
+        return [(inner, inner_kept[kept.index(dim)])]
+    if node.target is subscript_op and isinstance(node.args[1], (list, tuple)):
+        value_dim = inner_dim = 0
+        for entry in node.args[1]:
+            if entry is None:
+                value_dim += 1
+            elif isinstance(entry, slice):
+                if value_dim == dim:
+                    break
+                value_dim += 1
+                inner_dim += 1
+            elif isinstance(entry, int):
+                inner_dim += 1
+            else:
+                return None
+        return [(node.args[0], inner_dim + dim - value_dim)]
+    if node.target is torch.ops.aten.where.self and node.args[1] is node.args[2]:
+        # ``where(c, x, x)`` is ``x``, whatever the condition.
+        operands = [node.args[1]]
+    elif node.target is torch.ops.aten.expand.default:
+        operands = [node.args[0]]
+    elif _cute_pointwise(node.target):
+        operands = [*node.args, *node.kwargs.values()]
+    else:
+        return None
+    # The operands line up from the right, as they broadcast (``expand``
+    # likewise).  A tensor operand without the dim is broadcast along it; a
+    # number, a dtype and a scalar operand hold one element along every dim.
+    needs: list[tuple[object, int]] = []
+    for operand in operands:
+        if isinstance(operand, (list, tuple)):
+            return None
+        if not isinstance(operand, torch.fx.Node):
+            continue
+        operand_value = operand.meta.get("val")
+        if isinstance(operand_value, torch.Tensor):
+            operand_dim = dim - (value.ndim - operand_value.ndim)
+            if operand_dim >= 0:
+                needs.append((operand, operand_dim))
+        elif not isinstance(
+            operand_value, (int, float, torch.SymInt, torch.SymFloat, torch.SymBool)
+        ):
+            return None
+    return needs
+
+
+def _cute_constant_along(node: object, dim: int) -> bool:
+    """Whether the value of ``node`` provably holds one element along its
+    dim ``dim``: a dim of one element, a fill, a dim that an ``expand``
+    broadcasts, and the same seen through an ``expand``, a subscript of
+    slices, integers and new axes, a reshape that only adds or drops dims of
+    one element, or a pointwise op (``_cute_pointwise``) whose every operand
+    holds one element along it; ``where(c, x, x)`` is read as ``x``.
+
+    The proof follows how a value is built, not what it holds: a value
+    that is one element along the dim through a load, an index tensor, a
+    reduction over another dim or a permutation is not shown to be.
+
+    Every rule asks the same of other values, so the proof is a walk over
+    (value, dim) pairs that looks at each pair once: a value that is used
+    twice at every step of a chain (``v = v + v``) is proved once, not once
+    per path to it.
+    """
+    pending: list[tuple[object, int]] = [(node, dim)]
+    seen: set[tuple[torch.fx.Node, int]] = set()
+    while pending:
+        value_node, value_dim = pending.pop()
+        if not isinstance(value_node, torch.fx.Node):
+            return False
+        if (value_node, value_dim) in seen:
+            continue
+        seen.add((value_node, value_dim))
+        needs = _cute_constant_along_needs(value_node, value_dim)
+        if needs is None:
+            return False
+        pending.extend(needs)
+    return True
+
+
+def _cute_expand_broadcast_refusal(
+    subscript: Sequence[object], value_node: torch.fx.Node, broadcast_dim: int
+) -> str | None:
+    """Why the lane loop of ``_codegen_cute_store_expand_broadcast_tile``
+    would not store ``value_node``'s value (an ``expand`` that broadcasts its
+    dim ``broadcast_dim``) through ``subscript``, or None.
+
+    The lowering reads ``broadcast_dim``, a dim of the VALUE, as the position
+    of the tile entry it repeats each thread's element along, and as that
+    entry's dim of the target.  Two things have to hold for that reading:
+
+    - no new axis stands ahead of that position: behind one an entry's
+      position is one more than its dim of the target, and the loop would
+      walk the next dim;
+    - the value holds one element along the dim that the tile entry makes.
+      The value's dims stand against the region's from the right, and the
+      entries ahead make the region's dims by their kind
+      (``_cute_subscript_dim_positions``), so behind a scalar entry, or for
+      a value of lower rank than the region, that dim is another than
+      ``broadcast_dim``: a value that varies along it has one element per
+      row of the tile, and the loop would repeat each thread's own.
+    """
+    if any(idx is None for idx in subscript[:broadcast_dim]):
+        return (
+            "a store broadcast across a reused tile through a new axis (None) "
+            "ahead of the tile's index"
+        )
+    value = value_node.meta["val"]
+    positions = _cute_subscript_dim_positions(subscript)
+    ahead = sum(position < broadcast_dim for position in positions)
+    value_dim = ahead - (len(positions) - value.ndim)
+    if value_dim >= 0 and not _cute_constant_along(value_node, value_dim):
+        return (
+            "a store broadcast across a reused tile whose value varies along "
+            "that tile: its dims stand against the subscript's from the right"
+        )
+    return None
+
+
 def _cute_block_tile_begin_expr(state: CodegenState, block_id: int) -> str | None:
     """Return the *per-block* tile start of ``block_id``, uniform over the tile.
 
@@ -3602,41 +3867,58 @@ def _cute_topk_store_index_exprs(
 
 
 def _cute_unsqueeze_expand_load_source(
-    value_node: torch.fx.Node, broadcast_dim: int
-) -> torch.fx.Node | None:
-    """Return the ``hl.load`` feeding ``expand(val[..., None, ...])``.
+    value_node: torch.fx.Node,
+) -> tuple[torch.fx.Node, list[int | None]] | None:
+    """Return the ``hl.load`` feeding ``expand(val[..., None, ...])``, and for
+    each dim of the expanded value the dim of the loaded value it is (None
+    for a new axis of the value's own subscript).
 
-    Walks ``value_node`` (an ``aten.expand``) back through a single
-    unsqueeze-style subscript op (``val[:, None, :]`` inserting the broadcast dim)
-    to the originating ``hl.load``. Returns ``None`` unless the chain is exactly
-    that shape, so the caller falls back to the load-agnostic path.
+    Walks ``value_node`` (an ``aten.expand``) back through at most one
+    unsqueeze-style subscript op to the originating ``hl.load``:
+    ``val[:, None, :]`` inserts the broadcast dim; further new axes
+    (``val[:, None, :, None]``) are dims of the value and none of the load,
+    an integer takes a dim of the load away, and the load can have the
+    broadcast dim itself (a new axis of ITS subscript, expanded as it is).
+    Returns ``None`` unless the chain is that shape, so the caller falls back
+    to the load-agnostic path.
     """
     from ...language.view_ops import subscript as subscript_op
 
     inner = value_node.args[0]
     if not isinstance(inner, torch.fx.Node):
         return None
+    value = value_node.meta["val"]
+    loaded_dims: list[int | None] = []
     if inner.op == "call_function" and inner.target is subscript_op:
         index_arg = inner.args[1] if len(inner.args) > 1 else None
         if not isinstance(index_arg, (list, tuple)):
             return None
-        # Exactly one ``None`` (the inserted broadcast dim) at ``broadcast_dim``.
-        index_arg_entries = tuple(cast("Any", index_arg))
-        none_positions = [
-            pos for pos, entry in enumerate(index_arg_entries) if entry is None
-        ]
-        if none_positions != [broadcast_dim]:
-            return None
+        loaded_dim = 0
+        for entry in cast("Any", index_arg):
+            if entry is None:
+                loaded_dims.append(None)
+            elif isinstance(entry, slice):
+                loaded_dims.append(loaded_dim)
+                loaded_dim += 1
+            elif isinstance(entry, int):
+                loaded_dim += 1
+            else:
+                return None
+        loaded_dims.extend(
+            range(loaded_dim, loaded_dim + value.ndim - len(loaded_dims))
+        )
         load_node = inner.args[0]
     else:
         load_node = inner
+        loaded_dims.extend(range(value.ndim))
     if (
         isinstance(load_node, torch.fx.Node)
         and load_node.op == "call_function"
         and load_node.target is load
         and len(load_node.args) >= 2
+        and len(loaded_dims) == value.ndim
     ):
-        return load_node
+        return load_node, loaded_dims
     return None
 
 
@@ -3677,14 +3959,17 @@ def _codegen_cute_store_expand_broadcast_tile(
     if broadcast_dim >= len(subscript):
         return None
     broadcast_idx = subscript[broadcast_dim]
-    # The broadcast position must be a bare tile index (a SymInt block id), and
-    # that same block id must be reused by another (tensor) index position — the
+    # The broadcast position must be a bare tile index (the tile of its block,
+    # which spans the tile: a scalar of the block, ``tile.begin`` or
+    # ``tile.id``, selects one element and is no tile to sweep), and that same
+    # block id must be reused by another (tensor) index position — the
     # collision the generic path mis-handles.
-    if not isinstance(broadcast_idx, torch.SymInt):
+    if not isinstance(broadcast_idx, torch.SymInt) or not is_block_size_index(
+        broadcast_idx
+    ):
         return None
     broadcast_block_id = env.get_block_id(broadcast_idx)
-    if broadcast_block_id is None:
-        return None
+    assert broadcast_block_id is not None
     block_size = state.device_function.resolved_block_size(broadcast_block_id)
     if not isinstance(block_size, int) or block_size <= 1:
         return None
@@ -3710,11 +3995,20 @@ def _codegen_cute_store_expand_broadcast_tile(
     # those non-broadcast positions keeps the register and the store address on
     # the same thread axis (otherwise thread ``(a, c_load, c_store)`` would write
     # ``out[..., c_store] = val[a, c_load]`` for ``c_load != c_store``).
-    load_node = _cute_unsqueeze_expand_load_source(value_node, broadcast_dim)
+    load_source = _cute_unsqueeze_expand_load_source(value_node)
     load_coords: list[str] | None = None
     load_subscript_args: tuple[Any, ...] = ()
     load_subscript_proxy: tuple[object, ...] | None = None
-    if load_node is not None:
+    loaded_dims: list[int | None] = []
+    load_along_tile = False
+    if load_source is not None:
+        load_node, loaded_dims = load_source
+        loaded_value = load_node.meta.get("val")
+        # By the block's own symbol: a dim that only has the tile's extent
+        # (columns of length ``m`` beside ``hl.tile(m)``) is no dim of it.
+        load_along_tile = isinstance(loaded_value, torch.Tensor) and any(
+            env.get_block_id(size) == broadcast_block_id for size in loaded_value.shape
+        )
         load_tensor_node = load_node.args[0]
         load_subscript = load_node.args[1]
         if isinstance(load_tensor_node, torch.fx.Node) and isinstance(
@@ -3750,10 +4044,27 @@ def _codegen_cute_store_expand_broadcast_tile(
     )
     if len(index_exprs) != tensor.ndim or "None" in index_exprs:
         return None
+    # ``broadcast_dim`` is a dim of the stored value.  Below it is read as the
+    # tile entry's position in the subscript and as its dim of the target
+    # (the lane loop's coordinate and its bound go to
+    # ``index_exprs[broadcast_dim]``, one coordinate per dim).  The stores
+    # for which that reading is wrong are refused: behind a new axis the
+    # loop walked the dim after the tile's (``[None, rows[tile], tile.index,
+    # hl.arange(4)]`` swept the range's dim and stored the tile's diagonal),
+    # and a value that varies along the tile entry's dim was stored as if
+    # broadcast along it.
+    refusal = _cute_expand_broadcast_refusal(subscript, value_node, broadcast_dim)
+    if refusal is not None:
+        raise exc.BackendUnsupported("cute", refusal)
 
     # Re-align each non-broadcast free-``hl.arange`` store position onto the
-    # load's matching coordinate. Value dim ``d`` maps to load dim ``d`` before
-    # the unsqueezed broadcast dim and ``d - 1`` after it. Only positions where
+    # load's matching coordinate.  A store entry and a load entry match when
+    # they make the same dim of the stored value, and each side is read by
+    # the dims its entries make (``_cute_subscript_dim_positions``), never by
+    # an entry's position: an integer is an entry and no dim of the value, a new
+    # axis is a dim of the value and none of the tensor, and the value has
+    # the load's dims with the new axes of its own subscript between them.
+    # Only positions where
     # *both* the store and the matching load entry are index tensors are
     # considered.  Dims on one lane (``FreeArangeLanes``) already agree, as do
     # two tensor indexers on tile axes (``idx[tile]``), and the load's
@@ -3765,37 +4076,112 @@ def _codegen_cute_store_expand_broadcast_tile(
         store_subscript = state.fx_node.args[1]
         assert isinstance(store_subscript, (list, tuple))
         lanes = cute_free_arange_lanes(state.codegen)
+        region = _cute_subscript_dim_positions(subscript)
+        lead = len(region) - value_node.meta["val"].ndim
+        loaded = _cute_subscript_dim_positions(load_subscript_proxy)
+        if not lanes.complete and not load_along_tile:
+            # Loaded columns: the value has no dim along the tile.  Outside
+            # the lane model an index tensor of the load gets its thread axis
+            # by its size, which can be this tile's (KNOWN_GAPS.md,
+            # cute-free-range-matched-to-a-tile-by-size): the load's
+            # coordinate would then walk the tile.  Decided from the load's
+            # side, ahead of the pairing below, whose filters are no way
+            # around it: on a dim of the value that an index tensor of the
+            # load makes, the store may have no index tensor of any shape
+            # (the same range, another, a tensor of several dims).  Through
+            # a slice there the load's range takes the slice's coordinate.
+            for value_dim, loaded_dim in enumerate(loaded_dims):
+                if (
+                    value_dim == broadcast_dim
+                    or loaded_dim is None
+                    or loaded_dim >= len(loaded)
+                ):
+                    continue
+                if isinstance(
+                    load_subscript_proxy[loaded[loaded_dim]], torch.Tensor
+                ) and isinstance(subscript[region[lead + value_dim]], torch.Tensor):
+                    raise exc.BackendUnsupported(
+                        "cute",
+                        "a store broadcast across a reused tile of a value "
+                        "loaded through a range and without that tile, in "
+                        "a kernel whose ranges are not all on one lane",
+                    )
+        stored_along = _cute_entry_value_dims(subscript, region)
+        loaded_along = _cute_entry_value_dims(load_subscript_proxy, loaded)
         for pos, idx in enumerate(subscript):
             if pos == broadcast_dim or not isinstance(idx, torch.Tensor):
                 continue
-            load_dim = pos if pos < broadcast_dim else pos - 1
-            if not (0 <= load_dim < len(load_coords)):
-                continue
-            if not isinstance(load_subscript_proxy[load_dim], torch.Tensor):
-                continue
-            load_index = load_subscript_args[load_dim]
             store_index = store_subscript[pos]
-            if load_index is store_index:
-                continue
-            if isinstance(load_index, torch.fx.Node) and isinstance(
-                store_index, torch.fx.Node
-            ):
-                # Both ``None`` in a modeled kernel: neither entry is an arange.
-                if lanes.complete and lanes.root(load_index) == lanes.root(store_index):
+            # Every dim of the region that this entry has elements along (the
+            # value stands against the region from the right), then the load's
+            # dim of it.  An index tensor of several dims is compared along
+            # each of them, and one of a broadcast along every dim it sizes,
+            # whichever entry stands for that dim; a 0-d one has none, and
+            # nothing to compare.
+            for region_dim in stored_along[pos]:
+                value_dim = region_dim - lead
+                if value_dim < 0 or value_dim == broadcast_dim:
                     continue
-                if (
-                    load_index.target is torch.ops.prims.iota.default
-                    and store_index.target is torch.ops.prims.iota.default
-                    and load_index.args == store_index.args
-                    and load_index.kwargs == store_index.kwargs
+                loaded_dim = loaded_dims[value_dim]
+                if loaded_dim is None or loaded_dim >= len(loaded):
+                    continue
+                # The index tensors of the load with elements along that dim.
+                # None: a slice or a tile makes it, and there is no index
+                # tensor to differ from.
+                load_positions = [
+                    load_pos
+                    for load_pos, along in enumerate(loaded_along)
+                    if loaded_dim in along
+                    and isinstance(load_subscript_proxy[load_pos], torch.Tensor)
+                ]
+                if not load_positions:
+                    continue
+                load_indexes = [load_subscript_args[p] for p in load_positions]
+                # What may stand for the load's index tensors along the dim
+                # is listed, and everything else is refused.  The load's own
+                # node, where it is the load's one index tensor along the
+                # dim.  In a modeled kernel, a node on the lane of each of
+                # them (``None`` for all: none is an arange).  And a plain
+                # range of one dim for the load's one plain range of the same
+                # arguments, whose coordinate the load's replaces.
+                if len(load_indexes) == 1 and load_indexes[0] is store_index:
+                    continue
+                if isinstance(store_index, torch.fx.Node) and all(
+                    isinstance(load_index, torch.fx.Node) for load_index in load_indexes
                 ):
-                    index_exprs[pos] = load_coords[load_dim]
-                    continue
-            raise exc.BackendUnsupported(
-                "cute",
-                "a store broadcast across a reused tile whose index tensor "
-                "differs from the loaded value's",
-            )
+                    if lanes.complete and all(
+                        lanes.root(load_index) == lanes.root(store_index)
+                        for load_index in load_indexes
+                    ):
+                        continue
+                    load_pos = load_positions[0]
+                    load_index = load_indexes[0]
+                    if (
+                        len(load_indexes) == 1
+                        and len(stored_along[pos]) == 1
+                        and len(loaded_along[load_pos]) == 1
+                        and load_index.target is torch.ops.prims.iota.default
+                        and store_index.target is torch.ops.prims.iota.default
+                        and load_index.args == store_index.args
+                        and load_index.kwargs == store_index.kwargs
+                    ):
+                        # The tensor's dim the load's entry indexes (the
+                        # load's coordinates are per dim of its tensor).
+                        # ``index_exprs`` has one coordinate per dim of the
+                        # target: a new axis ahead of ``pos`` is an entry and
+                        # no dim (behind the tile's index it is allowed).
+                        load_dim = sum(
+                            entry is not None
+                            for entry in load_subscript_proxy[:load_pos]
+                        )
+                        new_axes = sum(entry is None for entry in subscript[:pos])
+                        index_exprs[pos - new_axes] = load_coords[load_dim]
+                        continue
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a store broadcast across a reused tile whose index tensor "
+                    "differs from the loaded value's",
+                )
 
     # Replace the broadcast position's coordinate (currently the reused tile's
     # per-thread global index) with ``block_begin + lane`` so the lane loop sweeps
@@ -3888,15 +4274,9 @@ def _pure_epilogue_ancestors(value_node: torch.fx.Node) -> tuple[torch.fx.Node, 
         target = node.target
         if target in (view_ops.subscript, torch.ops.aten.unsqueeze.default):
             pass
-        elif isinstance(target, torch._ops.OpOverload):
-            if (
-                torch.Tag.pointwise not in target.tags
-                or torch.Tag.nondeterministic_seeded in target.tags
-                or target._schema.is_mutable
-                or node.is_impure()
-            ):
-                continue
-        elif target not in _ZERO_ARG_TARGETS:
+        elif not _cute_pointwise(target) or (
+            isinstance(target, torch._ops.OpOverload) and node.is_impure()
+        ):
             continue
         result.append(node)
         pending.extend(node.all_input_nodes)
@@ -8893,8 +9273,10 @@ def _cute_load_output_dims(
             keeps_dim = True
             block_id = tile_info.block_id
         elif isinstance(idx, torch.SymInt):
-            block_id = env.get_block_id(idx)
-            keeps_dim = block_id is not None
+            # A tile keeps its dim; a scalar of a block (``tile.begin``, a
+            # grid index: ``block_scalar_origin``) drops it like any scalar.
+            keeps_dim = is_block_size_index(idx)
+            block_id = env.get_block_id(idx) if keeps_dim else None
         elif isinstance(idx, slice):
             keeps_dim = True
             for candidate in _matching_block_ids(env, tensor.shape[tensor_dim]):
@@ -8961,11 +9343,26 @@ def _apply_cute_value_coord_meta(
     substitute the value's coordinate. Returns the subscript to build the
     mask from: re-addressed dims are always in bounds and drop their block
     mask.
+
+    The value's dims are the trailing dims of the access: ``hl.store`` takes
+    a value of fewer dims than its subscript and broadcasts it over the
+    leading ones. Only a subscript that ``_cute_load_output_dims`` maps is
+    re-addressed, which leaves out every subscript with a tensor index.
+    There a view dim whose coordinate varies would be stored at each
+    thread's own lane of a full slice; ``view_subtile._memory_op_conflict``
+    refuses that store before it gets here. It also refuses an
+    ``extra_mask`` with a split-view dim over a full slice that the value
+    does not re-address: the mask is read at the view's coordinate, the
+    slice at its own lane. A store into a stack tensor takes its address
+    from ``StackTensorAddress`` and does not come here: the same check
+    refuses a view dim of it on a full slice.
     """
     from .cute_reshape import CUTE_DIM_LOCAL_COORD_META
     from .cute_reshape import _get_block_local_coord
     from .cute_reshape import _get_tile_shape
     from .cute_reshape import _subtile_coord_expr
+    from .view_subtile import block_lane
+    from .view_subtile import view_lane_conflict
 
     mask_subscript = list(subscript)
     if not isinstance(value_node, torch.fx.Node):
@@ -8980,8 +9377,11 @@ def _apply_cute_value_coord_meta(
     ):
         return mask_subscript
     output_dims = _cute_load_output_dims(state, tensor, subscript, index_exprs)
-    if output_dims is None or len(output_dims) != value.ndim:
+    if output_dims is None or len(output_dims) < value.ndim:
         return mask_subscript
+    # A value of fewer dims than the access (``hl.store`` takes one)
+    # broadcasts over the leading dims: its own are the trailing ones.
+    value_dims = output_dims[len(output_dims) - value.ndim :]
     from ..generate_ast import GenerateAST
 
     cg = state.codegen
@@ -8989,7 +9389,11 @@ def _apply_cute_value_coord_meta(
     env = CompileEnvironment.current()
     value_shape = _get_tile_shape(value, env, cg.device_function.config)
     positions = [pos for pos, idx in enumerate(subscript) if idx is not None]
-    for info, mapping, extent in zip(meta, output_dims, value_shape, strict=True):
+    # The tensor dims addressed by a coordinate of the value's dim.
+    readdressed: dict[int, int] = {}
+    for dim, (info, mapping, extent) in enumerate(
+        zip(meta, value_dims, value_shape, strict=True)
+    ):
         if not isinstance(info, dict) or mapping is None:
             continue
         tensor_dim, block_id = mapping
@@ -8998,6 +9402,11 @@ def _apply_cute_value_coord_meta(
             continue
         size = tensor.shape[tensor_dim]
         if not env.known_equal(size, extent):
+            if env.known_equal(extent, 1):
+                # The store broadcasts the dim's one element along the slice,
+                # as an op would (``view_subtile._unwidened``): every thread
+                # holds that element and stores it at its own lane.
+                continue
             # The coordinate counts the view dim's elements from the slice's
             # start with no mask: a narrower dim leaves the rest of the slice
             # to every tile at once, a wider one writes past it.
@@ -9024,6 +9433,20 @@ def _apply_cute_value_coord_meta(
                 f"({index_exprs[tensor_dim]}) - ({own_coord}) + ({coord})"
             )
         mask_subscript[positions[tensor_dim]] = 0
+        readdressed[tensor_dim] = dim
+    # The other dims of the access keep the lane of their own block: none of
+    # them, and no two coordinates, may ride one thread axis where a thread
+    # would store only the pairs of its own lanes.
+    lanes = [
+        block_lane(cg, mapping[1])
+        for mapping in output_dims
+        if mapping is not None
+        and mapping[1] is not None
+        and mapping[0] not in readdressed
+    ]
+    conflict = view_lane_conflict(cg, value_node, value, readdressed.values(), lanes)
+    if conflict is not None:
+        raise exc.BackendUnsupported("cute", f"store of {value_node.name}: {conflict}")
     return mask_subscript
 
 

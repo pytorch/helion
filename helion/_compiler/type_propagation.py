@@ -236,6 +236,8 @@ class TypePropagation(ast.NodeVisitor):
         self.func = func
         self.scope = scope
         self.device_loop_depth = 0
+        # The target of the assignment of a number that is being typed.
+        self._number_assignment_target: ast.Subscript | None = None
         self.device_loop_count = 0
         self.range_sites: dict[ast.AST, str] = {}
         self.observed_range_sites: set[ast.AST] = set()
@@ -404,10 +406,11 @@ class TypePropagation(ast.NodeVisitor):
         )
 
     def _compare_values(self, op: ast.cmpop, left: object, right: object) -> object:
+        device = self.origin().is_device()
         if isinstance(op, (ast.Is, ast.IsNot)):
-            return _eval_compare(op, left, right)
+            return _eval_compare(op, left, right, device=device)
         with _track_host_storage_effects((left, right), self.origin()):
-            result = _eval_compare(op, left, right)
+            result = _eval_compare(op, left, right, device=device)
         if self.origin().is_host():
             _register_host_operator_allocation((left, right), result)
         return result
@@ -688,11 +691,29 @@ class TypePropagation(ast.NodeVisitor):
         if isinstance(lhs, ast.Subscript):
             # TODO(jansel): test different types of subscript
             lhs_base_type = self.visit(lhs.value)
-            if isinstance(lhs_base_type, (TensorType, StackTensorType)):
-                self.visit(lhs)  # need to populate shape info
-            updated_type = lhs_base_type.propagate_setitem(
-                self.visit(lhs.slice), rhs, self.origin()
+            # An assignment of a number gives the region's shape to no result
+            # and compares it with no value: the checks of that shape at bind
+            # leave its subscript to the lowering (``CompileEnvironment.
+            # subscript_that_nothing_compares``).
+            compared = isinstance(rhs, TensorType) or not isinstance(
+                lhs_base_type, TensorType
             )
+            if isinstance(lhs_base_type, (TensorType, StackTensorType)):
+                self._number_assignment_target = None if compared else lhs
+                try:
+                    self.visit(lhs)  # need to populate shape info
+                finally:
+                    self._number_assignment_target = None
+            slice_type = self.visit(lhs.slice)
+            if compared:
+                updated_type = lhs_base_type.propagate_setitem(
+                    slice_type, rhs, self.origin()
+                )
+            else:
+                with CompileEnvironment.current().subscript_that_nothing_compares():
+                    updated_type = lhs_base_type.propagate_setitem(
+                        slice_type, rhs, self.origin()
+                    )
             if (
                 isinstance(lhs.value, ast.Attribute)
                 and isinstance(lhs_base_type, (TensorType, StackTensorType))
@@ -1630,12 +1651,17 @@ class TypePropagation(ast.NodeVisitor):
             self._expand_ellipsis_in_subscript(node, value_type.fake_value.ndim)
             self._pad_trailing_dims(node, value_type.fake_value.ndim)
         slice_type = self.visit(node.slice)
-        if integer_choice and isinstance(value_type, TensorType):
-            result = value_type.propagate_getitem(
-                slice_type, self.origin(), sample_integer_row=True
-            )
-        else:
-            result = value_type.propagate_getitem(slice_type, self.origin())
+        with (
+            CompileEnvironment.current().subscript_that_nothing_compares()
+            if node is self._number_assignment_target
+            else contextlib.nullcontext()
+        ):
+            if integer_choice and isinstance(value_type, TensorType):
+                result = value_type.propagate_getitem(
+                    slice_type, self.origin(), sample_integer_row=True
+                )
+            else:
+                result = value_type.propagate_getitem(slice_type, self.origin())
         if (
             self.device_loop_depth == 0
             and isinstance(value_type, CollectionType)

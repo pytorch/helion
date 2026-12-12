@@ -25,7 +25,9 @@ def memory_index_coordinates(
     """
     tensor_positions = list(tensor_shapes)
     broadcast = env.should_broadcast_tensor_indexers(indices)
-    cartesian = all(len(shape) == 1 for shape in tensor_shapes.values())
+    cartesian = broadcast and env.tensor_indexers_are_cartesian(
+        [cast("torch.Tensor", indices[i]) for i in tensor_positions]
+    )
     position = 0
     shared_start = 0
     shared_rank = 0

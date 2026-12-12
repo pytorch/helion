@@ -63,6 +63,7 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_function import find_block_size_symbols
 from ..host_function import HostFunction
+from ..indexing_strategy import is_block_size_index
 from ..matmul_utils import kernel_has_half_precision_matmul
 from ..matmul_utils import matmul_contraction_block_ids
 from ..reduction_strategy import BlockReductionEmitter
@@ -255,10 +256,10 @@ def _cute_blocks_share_a_value(
                 for size in idx.shape:
                     found |= blocks_of(size)
             elif isinstance(idx, torch.SymInt):
-                # A tile's block; a point index (``tile.begin``, an int)
-                # spans none.
+                # A tile's block; a point index (``tile.begin``, a grid
+                # index, an int) spans none (``block_scalar_origin``).
                 block_id = env.get_block_id(idx)
-                if block_id is not None:
+                if block_id is not None and is_block_size_index(idx):
                     found.add(block_id)
             dim += 1
         return found

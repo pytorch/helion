@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import importlib
 import itertools
@@ -16,6 +17,7 @@ from helion._testing import onlyBackends
 from helion._testing.cute_fixed_token_rank1 import fixed_rank1
 from helion._testing.cute_fixed_token_rank1 import fixed_rank1_inputs
 from helion._testing.cute_fixed_token_rank1 import precise_fixed_rank1
+from helion._testing.cute_source import transform_kernel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -44,6 +46,38 @@ def _config(
     )
 
 
+class _SequenceScalar(ast.NodeTransformer):
+    """``sequence = sequence_tile.id`` with another scalar of that tile."""
+
+    def __init__(self, scalar: str) -> None:
+        self.scalar = scalar
+        self.rewrites = 0
+
+    def visit_Assign(self, node: ast.Assign) -> ast.Assign:
+        target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id == "sequence":
+            assert isinstance(node.value, ast.Attribute)
+            assert node.value.attr == "id"
+            node.value.attr = self.scalar
+            self.rewrites += 1
+        return node
+
+
+def _fixed_rank1_reading_sequence(scalar: str) -> helion.Kernel:
+    transform = _SequenceScalar(scalar)
+    kernel = transform_kernel(
+        fixed_rank1,
+        transform,
+        name=f"_fixed_rank1_body_sequence_{scalar}",
+        filename=f"<fixed rank1 sequence tile {scalar}>",
+        namespace=fixed_rank1.fn.__globals__,
+        static_shapes=False,
+        fast_math=True,
+    )
+    assert transform.rewrites == 1
+    return kernel
+
+
 # unittest runners see neither pytest marks nor the conftest path gate.
 @onlyBackends(["cute"])
 class TestCuteFixedTokenRank1Recurrence(unittest.TestCase):
@@ -64,6 +98,7 @@ class TestCuteFixedTokenRank1Recurrence(unittest.TestCase):
         fast_math: bool = True,
         shrink_sequence_axis: bool = False,
         dynamic_graph_tuning: bool = False,
+        kernel: helion.Kernel | None = None,
     ) -> str:
         with (
             cpu_render_target(capability=capability, fake_device_sm_count=148),
@@ -77,7 +112,8 @@ class TestCuteFixedTokenRank1Recurrence(unittest.TestCase):
             ),
             patch("helion._compat._min_dot_size", return_value=(16, 16, 16)),
         ):
-            kernel = fixed_rank1 if fast_math else precise_fixed_rank1
+            if kernel is None:
+                kernel = fixed_rank1 if fast_math else precise_fixed_rank1
             bound = kernel._bind_isolated(
                 (
                     *fixed_rank1_inputs(
@@ -372,6 +408,16 @@ class TestCuteFixedTokenRank1Recurrence(unittest.TestCase):
     def test_mismatched_logical_grid_extent_fails_closed(self) -> None:
         code = self._code(shrink_sequence_axis=True)
         self.assertNotIn("fixed_rank1_codegen_abi_version", code)
+
+    def test_only_a_task_coordinate_takes_the_plan(self) -> None:
+        # The plan reads the sequence off the launch grid.  The begin of the
+        # unit sequence tile is that coordinate.  Its end is one more, and
+        # took the plan by naming the same block: the rendered kernel was the
+        # one of ``sequence_tile.id``.
+        begin = self._code(kernel=_fixed_rank1_reading_sequence("begin"))
+        self.assertIn("fixed_rank1_codegen_abi_version", begin)
+        end = self._code(kernel=_fixed_rank1_reading_sequence("end"))
+        self.assertNotIn("fixed_rank1_codegen_abi_version", end)
 
 
 @pytest.mark.parametrize(
