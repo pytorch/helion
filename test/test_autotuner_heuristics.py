@@ -7673,6 +7673,16 @@ class TestSmallMReductionGrid(TestCase):
                 out[tile_m] = x[tile_m, ::8].sum(-1)
             return out
 
+        def column_sum(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([n], device=x.device, dtype=torch.float32)
+            for tile_n in hl.tile(n):
+                acc = hl.zeros([tile_n], dtype=torch.float32)
+                for tile_m in hl.tile(m):
+                    acc += x[tile_m, tile_n].to(torch.float32).sum(0)
+                out[tile_n] = acc
+            return out
+
         def half(*shape: int) -> torch.Tensor:
             return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
 
@@ -7682,16 +7692,17 @@ class TestSmallMReductionGrid(TestCase):
         ):
             with self.subTest(case=name):
                 self.assertPacks(bound, [4])
-        for name, bound in (
-            ("strided view", self._bind(row_sum, half(1024, 2048)[:, ::8])),
-            ("stepped slice", self._bind(stepped_sum, half(1024, 2048))),
-            ("transposed", self._bind(row_sum, half(256, 1024).t())),
+        for name, bound, blocks in (
+            ("strided view", self._bind(row_sum, half(1024, 2048)[:, ::8]), [1]),
+            ("stepped slice", self._bind(stepped_sum, half(1024, 2048)), [1]),
+            ("transposed", self._bind(row_sum, half(256, 1024).t()), [4]),
+            ("column sum", self._bind(column_sum, half(1024, 4096)), [16, 1024]),
         ):
             with self.subTest(case=name):
                 self.assertUnchanged(bound)
                 self.assertEqual(
                     _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False)[0],
-                    [1],
+                    blocks,
                 )
 
     def test_unprovable_vectors_keep_their_tile(self) -> None:
