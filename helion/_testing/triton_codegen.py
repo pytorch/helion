@@ -6,6 +6,7 @@ import ast
 from contextlib import ExitStack
 from contextlib import contextmanager
 import dataclasses
+import functools
 from functools import partial
 import importlib.util
 import sys
@@ -19,6 +20,7 @@ import pytest
 from .cute_codegen import cuda_metadata_trace
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Mapping
     from pathlib import Path
@@ -135,9 +137,10 @@ def gluon_cpu_codegen() -> Generator[None, None, None]:
     (``cute_codegen.cuda_metadata_trace``, so kernels with cross-loop
     dependencies bind), the Gluon, warp-specialization and tensor-descriptor
     probes report support, the device properties are
-    ``SM100_DEVICE_PROPERTIES``, the dsmem transports' residency probe sees
-    every SM in clusters of any size (``_cluster_capacity``), and initializing
-    CUDA fails the test."""
+    ``SM100_DEVICE_PROPERTIES``, the driver's cluster occupancy query sees
+    every SM in clusters of any size (``_cluster_capacity``; the launcher's
+    ``get_cluster_capacity`` applies its rule on top), and initializing CUDA
+    fails the test."""
     device = SimpleNamespace(**SM100_DEVICE_PROPERTIES)
     with ExitStack() as stack:
         stack.enter_context(cuda_metadata_trace())
@@ -151,17 +154,17 @@ def gluon_cpu_codegen() -> Generator[None, None, None]:
             stack.enter_context(patch(name, return_value=value))
         stack.enter_context(
             patch(
-                "helion._compiler.cross_loop_dsmem.get_cluster_capacity",
+                "helion.runtime.triton.launcher._cluster_capacity",
                 side_effect=_cluster_capacity,
             )
         )
         yield
 
 
-def _cluster_capacity(device: object, cluster_size: int) -> int:
-    """A model of ``launcher.get_cluster_capacity`` on a 148-SM GPU whose GPCs
-    all divide into clusters of any size (the driver's answer is smaller on
-    real parts: a GPC's leftover SMs stay idle)."""
+def _cluster_capacity(index: int, cluster_size: int) -> int:
+    """A model of the driver's query (``launcher._cluster_capacity``) on a
+    148-SM GPU whose GPCs all divide into clusters of any size (the driver's
+    answer is smaller on real parts: a GPC's leftover SMs stay idle)."""
     return 148 // cluster_size * cluster_size
 
 
@@ -240,20 +243,107 @@ def use_triton_cpu_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(JITFunction, "run", run)
 
 
+# The libdevice functions the interpreter runs, each with numpy's function of
+# the same name (a predicate's result becomes the int32 libdevice returns).
+_INTERPRETED_LIBDEVICE = (
+    "copysign",
+    "floor",
+    "fmod",
+    "isinf",
+    "isnan",
+    "ldexp",
+    "signbit",
+    "trunc",
+)
+# Triton compiles libdevice flush-to-zero (``enable_reflect_ftz``): on a GPU
+# the float32 forms of these read a subnormal operand as a zero of its sign
+# and return one for a subnormal result (measured on a B200; the float64
+# forms are not flushed).
+_FLUSHED_LIBDEVICE = ("__nv_floorf", "__nv_fmodf")
+
+
+def _interpret_libdevice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give Triton's CPU interpreter the calls of ``_INTERPRETED_LIBDEVICE``.
+
+    Generated code calls the target-independent ``libdevice`` stubs, which
+    the compiler maps to the target's library and which do nothing when
+    interpreted, and the interpreter's builder refuses a library call.  The
+    stubs become the CUDA declarations under the interpreter's semantic, and
+    the builder runs their symbols with numpy, flushing subnormals where the
+    compiled library does (``_FLUSHED_LIBDEVICE``).
+    """
+    import numpy as np
+    from triton.language.extra import libdevice
+    from triton.language.extra.cuda import libdevice as cuda_libdevice
+    from triton.runtime import interpreter
+
+    symbols: dict[str, Callable[..., np.ndarray]] = {}
+    for name in _INTERPRETED_LIBDEVICE:
+        # ``__nv_fmodf`` and ``__nv_fmod``, ``__nv_isinff`` and ``__nv_isinfd``.
+        for symbol in (f"__nv_{name}f", f"__nv_{name}", f"__nv_{name}d"):
+            symbols[symbol] = getattr(np, name)
+        monkeypatch.setattr(
+            libdevice,
+            name,
+            functools.partial(
+                getattr(cuda_libdevice, name),
+                _semantic=interpreter.interpreter_semantic,
+            ),
+        )
+
+    def flushed(data: np.ndarray) -> np.ndarray:
+        subnormal = np.abs(data) < np.finfo(np.float32).tiny
+        return np.where(subnormal, np.copysign(np.float32(0), data), data)
+
+    def extern_elementwise(
+        builder: object,
+        library: str,
+        path: str,
+        symbol: str,
+        arguments: list[interpreter.TensorHandle],
+        result_type: object,
+        is_pure: bool,
+    ) -> interpreter.TensorHandle:
+        operands = [argument.data for argument in arguments]
+        with np.errstate(all="ignore"):
+            if symbol in _FLUSHED_LIBDEVICE:
+                data = flushed(symbols[symbol](*map(flushed, operands)))
+            else:
+                data = symbols[symbol](*operands)
+        return interpreter.TensorHandle(
+            data.astype(interpreter._get_np_dtype(result_type)),  # pyrefly: ignore
+            result_type.scalar,  # pyrefly: ignore [missing-attribute]
+        )
+
+    monkeypatch.setattr(
+        type(interpreter.interpreter_builder),
+        "create_extern_elementwise",
+        extern_elementwise,
+    )
+
+
 def interpret_triton_selection(
     source: str,
     inputs: tuple[object, ...],
     path: Path,
     monkeypatch: pytest.MonkeyPatch,
     selected_ops: set[str] | None = None,
+    *,
+    libdevice: bool = False,
 ) -> object:
     """Execute the exact generated body through Triton's CPU interpreter.
 
     ``source`` is written to ``path`` and imported; its last function, the
     host wrapper, runs on ``inputs``. The names of the ``sort`` and ``topk``
-    helpers the kernel calls are added to ``selected_ops``.
+    helpers the kernel calls are added to ``selected_ops``.  A libdevice
+    call evaluates to nothing in the interpreter; ``libdevice`` runs those
+    of ``_INTERPRETED_LIBDEVICE`` with numpy.  The interpreter truncates
+    where a cast to bfloat16 rounds.
     """
     from triton.runtime.interpreter import interpreter_builder
+
+    if libdevice:
+        _interpret_libdevice(monkeypatch)
 
     # Compiled kernels check integer overflow only in debug mode, and the
     # ordered images (_emit_ordered_image) rely on unsigned wraparound. The

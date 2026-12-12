@@ -17,15 +17,21 @@ tensors.
 ``batched_layout_stores`` is the same disagreement with batch tiles around
 it, a layout change such as NCHW to channels-last: ``out[tile_n, tile_s,
 tile_c] = x[tile_n, tile_c, tile_s].permute(0, 2, 1)`` stores ``tile_c``
-contiguously and loads ``tile_s`` contiguously.  It reads the facts from the
-graph nodes (``MEMORY_OP_FACT_META``) to hand the seeds the two tensors,
-whose packets they prove; ``root_tile_begins_at_multiple`` is the part of
-that proof the root loop's iterator answers.
+contiguously and loads ``tile_s`` contiguously.  ``gathered_transposed_stores``
+extends that to gathered/windowed loads (such as channels-last max-pool
+writing channels-first) whose non-contiguous outer dimensions carry index
+expressions rather than bare tiles, and ``permuted_inner_stores`` matches 4D+
+copies that share their innermost unit-stride tile while swapping their next-
+smallest-stride tiles beneath outer batch dimensions.  All three read facts
+from the graph nodes (``MEMORY_OP_FACT_META``) to hand the seeds the two
+tensors, whose packets they prove; ``root_tile_begins_at_multiple`` is the part
+of that proof the root loop's iterator answers.
 
-``transposed_accesses`` and ``batched_layout_stores`` serve seeds planted on
-a packet proof and read only the graphs in which the lowering takes a tile's
-lanes as packets (``_packet_graph_ids``): a root loop's, and a branch's that
-codegen folds away.
+``transposed_accesses``, ``batched_layout_stores``,
+``gathered_transposed_stores`` and ``permuted_inner_stores`` serve seeds
+planted on a packet proof and read only the graphs in which the lowering takes
+a tile's lanes as packets (``_packet_graph_ids``): a root loop's, and a
+branch's that codegen folds away.
 
 ``rolled_transposed_stores`` is the disagreement of a looped row reduction:
 ``out_t[:, tile_r] = rows.permute(1, 0)`` beside ``x[tile_r, :]``.  The row
@@ -51,8 +57,11 @@ from ...language import tile_ops
 from ...language import view_ops
 from ...language._tracing_ops import _if
 from ..compile_environment import _to_sympy
+from ..utils import dim_subscripts
 from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
+from .indexing import _tile_index_block_id
+from .indexing import match_cute_flat_row_tile_index
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -120,6 +129,24 @@ class BatchedLayoutStore(NamedTuple):
     flat_row_shift_gcd: int | None = None
 
 
+class GatheredTransposedStore(NamedTuple):
+    """A pure-tile N-D store whose contiguous tile differs from the contiguous
+    tile of a gathered/windowed N-D load in the same packet graph (e.g.
+    channels-last max-pool writing channels-first: ``in0[window_expr, tile_x]``
+    feeding ``out0[tile_z, tile_y, tile_x]`` with ``out0`` stride-1 along
+    ``tile_y``)."""
+
+    other: int
+    contiguous: int
+    batch: tuple[int, ...]
+    tensor: torch.Tensor
+    lane_dim: int
+    load_tensor: torch.Tensor
+    load_lane_dim: int
+    load_masked: bool
+    load_shifted: bool
+
+
 class RolledTransposedStore(NamedTuple):
     """A store ``rolled_transposed_stores`` found: the block of the root
     tile on its contiguous dim and the block of the looped reduction whose
@@ -162,9 +189,16 @@ def stride_one_dims(tensor: torch.Tensor) -> list[int]:
 
 def _tile_dims(fact: MemoryOpFact) -> tuple[int, int] | None:
     """``(contiguous, other)``: the blocks of a rank-2 access indexed by two
-    tiles, the first on its stride-1 dim, else ``None``."""
+    tiles, the first on its stride-1 dim, else ``None``.  A scalar of a tile
+    (``y[tile_n, tile_m.begin]``: one column per tile) has the tile's block
+    in the fact and is no tile (``subscript_is_scalar``)."""
     blocks = fact.subscript_block_ids
-    if fact.ndim != 2 or len(blocks) != 2 or blocks[0] == blocks[1]:
+    if (
+        fact.ndim != 2
+        or len(blocks) != 2
+        or blocks[0] == blocks[1]
+        or any(fact.subscript_is_scalar)
+    ):
         return None
     first, second = blocks
     if first is None or second is None or 0 in fact.subscript_strides:
@@ -392,7 +426,13 @@ def _batched_blocks(fact: MemoryOpFact) -> tuple[int, ...] | None:
     in order.  This reads the subscripts alone, no stride and no extent: it
     holds at every shape of a kernel or at none."""
     blocks = fact.subscript_block_ids
-    if fact.ndim < 3 or len(blocks) != fact.ndim or len(set(blocks)) != fact.ndim:
+    if (
+        fact.ndim < 3
+        or len(blocks) != fact.ndim
+        or len(set(blocks)) != fact.ndim
+        # A scalar of a tile is no tile, as in ``_tile_dims``.
+        or any(fact.subscript_is_scalar)
+    ):
         return None
     if None in blocks:
         return None
@@ -413,14 +453,21 @@ def _batched_tile_dims(fact: MemoryOpFact) -> tuple[int, tuple[int, ...]] | None
     return unit[0], blocks
 
 
-def _shifted(node: torch.fx.Node, position: int | None = None) -> bool:
-    """Whether a subscript of the load or store ``node``, the one at
-    ``position`` or any, is a tile's index plus a scalar (``out[tile_n,
-    tile_s, tile_c.index + 3]``), which the access's fact reads as the tile
-    (``add_tile_with_offset_metadata``)."""
+def _shifted(node: torch.fx.Node, dim: int | None = None) -> bool:
+    """Whether a subscript of the load or store ``node``, the one that
+    indexes dim ``dim`` of its tensor or any, is a tile's index plus a
+    scalar (``out[tile_n, tile_s, tile_c.index + 3]``), which the access's
+    fact reads as the tile (``add_tile_with_offset_metadata``).  A new axis
+    in the subscript indexes no dim (``dim_subscripts``)."""
     subscripts = cast("list[object]", node.args[1])
-    if position is not None:
-        subscripts = [subscripts[position]]
+    if dim is not None:
+        # A fact with a rank is the fact of a traced tensor.
+        rank = cast("torch.fx.Node", node.args[0]).meta["val"].ndim
+        subscripts = [
+            subscript
+            for indexed, subscript in dim_subscripts(rank, subscripts)
+            if indexed == dim
+        ]
     return any(
         isinstance(subscript, torch.fx.Node) and "tile_with_offset" in subscript.meta
         for subscript in subscripts
@@ -438,10 +485,7 @@ def batched_layout_stores(
     layout change (NCHW to channels-last and back), once per tile a load has
     contiguous instead."""
     # The heuristics are imported while ``device_ir`` still is.
-    from ...language import memory_ops
     from ..device_ir import MEMORY_OP_FACT_META
-    from .indexing import _tile_index_block_id
-    from .indexing import match_cute_flat_row_tile_index
 
     spec = env.config_spec
     if spec.matmul_facts or len(device_ir.phases) > 1:
@@ -519,6 +563,7 @@ def batched_layout_stores(
                         _shifted(load_node, load_dim),
                         blocks,
                         load_blocks,
+                        None,
                     )
                 )
         flat_by_pair: dict[tuple[int, int], int] = {}
@@ -557,6 +602,206 @@ def batched_layout_stores(
                         (store_bid,),
                         load_blocks,
                         shift_gcd,
+                    )
+                )
+    return found
+
+
+def gathered_transposed_stores(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> list[GatheredTransposedStore]:
+    """Pure-tile N-D stores (rank >= 2, unmasked, unshifted) in a packet graph
+    whose contiguous tile differs from the contiguous tile of a gathered or
+    windowed N-D load (at least one non-tile subscript) in the same graph."""
+    from ..device_ir import MEMORY_OP_FACT_META
+
+    spec = env.config_spec
+    if spec.matmul_facts or len(device_ir.phases) > 1:
+        return []
+    found: list[GatheredTransposedStore] = []
+    for graph_id in _packet_graph_ids(device_ir):
+        stores: list[tuple[int, tuple[int, ...], torch.fx.Node, torch.Tensor]] = []
+        gathered_loads: list[tuple[int, int, torch.fx.Node, torch.Tensor]] = []
+        for node in device_ir.graphs[graph_id].graph.nodes:
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ()):
+                blocks = fact.subscript_block_ids
+                if (
+                    fact.ndim < 2
+                    or len(blocks) != fact.ndim
+                    or 0 in fact.subscript_strides
+                ):
+                    continue
+                unit = [
+                    dim
+                    for dim, stride in enumerate(fact.subscript_strides)
+                    if stride == 1
+                ]
+                if len(unit) != 1:
+                    continue
+                lane_dim = unit[0]
+                if fact.kind == "store":
+                    if (
+                        None in blocks
+                        or len(set(blocks)) != fact.ndim
+                        or node.args[3] is not None
+                        or _shifted(node)
+                    ):
+                        continue
+                    stores.append(
+                        (
+                            lane_dim,
+                            cast("tuple[int, ...]", blocks),
+                            node,
+                            cast("torch.fx.Node", node.args[0]).meta["val"],
+                        )
+                    )
+                elif fact.kind == "load" and None in blocks:
+                    other = blocks[lane_dim]
+                    non_none = [b for b in blocks if b is not None]
+                    if other is not None and len(set(non_none)) == len(non_none):
+                        gathered_loads.append(
+                            (
+                                lane_dim,
+                                other,
+                                node,
+                                cast("torch.fx.Node", node.args[0]).meta["val"],
+                            )
+                        )
+        for lane_dim, blocks, _store_node, store_tensor in stores:
+            store_contig = blocks[lane_dim]
+            store_contig_sym = env.block_sizes[store_contig].symbol()
+            others: set[int] = set()
+            for load_dim, other, load_node, load_tensor in gathered_loads:
+                if other not in blocks or other == store_contig or other in others:
+                    continue
+                load_val = load_node.meta.get("val")
+                if not isinstance(load_val, torch.Tensor) or not any(
+                    isinstance(d, torch.SymInt)
+                    and store_contig_sym in d._sympy_().free_symbols
+                    for d in load_val.shape
+                ):
+                    continue
+                others.add(other)
+                found.append(
+                    GatheredTransposedStore(
+                        other,
+                        store_contig,
+                        tuple(b for b in blocks if b not in (other, store_contig)),
+                        store_tensor,
+                        lane_dim,
+                        load_tensor,
+                        load_dim,
+                        _load_masked(env, device_ir, load_node, other),
+                        _shifted(load_node, load_dim),
+                    )
+                )
+    return found
+
+
+class PermutedInnerStore(NamedTuple):
+    """A store and a load that share the same unit-stride innermost tile
+    (``inner``) while swapping their next-innermost contiguous tiles
+    (``store_mid`` vs ``load_mid``) beneath one or more outer batch tiles
+    (e.g. ``[B, H, S, D] <-> [B, S, H, D]`` head permutes)."""
+
+    inner: int
+    store_mid: int
+    load_mid: int
+    batch: tuple[int, ...]
+    tensor: torch.Tensor
+    lane_dim: int
+    load_tensor: torch.Tensor
+    load_lane_dim: int
+    load_masked: bool
+    load_shifted: bool
+
+
+def permuted_inner_stores(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> list[PermutedInnerStore]:
+    """Pointwise static-shape N-D (>= 4) kernels whose load and store share
+    the same unit-stride tile ``inner`` while swapping their next-smallest-
+    stride tiles beneath at least one outer batch tile."""
+    from ..device_ir import MEMORY_OP_FACT_META
+
+    spec = env.config_spec
+    if spec.matmul_facts or len(device_ir.phases) > 1:
+        return []
+    found: list[PermutedInnerStore] = []
+    for graph_id in _packet_graph_ids(device_ir):
+        stores: list[tuple[int, tuple[int, ...], torch.Tensor]] = []
+        loads: list[tuple[int, tuple[int, ...], torch.fx.Node, torch.Tensor]] = []
+        for node in device_ir.graphs[graph_id].graph.nodes:
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ()):
+                blocks = fact.subscript_block_ids
+                if (
+                    fact.ndim < 4
+                    or len(blocks) != fact.ndim
+                    or None in blocks
+                    or len(set(blocks)) != fact.ndim
+                    or 0 in fact.subscript_strides
+                ):
+                    continue
+                unit = [
+                    dim
+                    for dim, stride in enumerate(fact.subscript_strides)
+                    if stride == 1
+                ]
+                if len(unit) != 1:
+                    continue
+                lane_dim = unit[0]
+                typed_blocks = cast("tuple[int, ...]", blocks)
+                tensor = cast("torch.fx.Node", node.args[0]).meta["val"]
+                if not all(
+                    type(value) is int for value in (*tensor.stride(), *tensor.size())
+                ):
+                    continue
+                if fact.kind == "store":
+                    if node.args[3] is not None or _shifted(node):
+                        continue
+                    stores.append((lane_dim, typed_blocks, tensor))
+                elif fact.kind == "load":
+                    loads.append((lane_dim, typed_blocks, node, tensor))
+        seen: set[tuple[int, int, int, tuple[int, ...]]] = set()
+        for s_lane, s_blocks, s_tensor in stores:
+            inner = s_blocks[s_lane]
+            s_other_dims = sorted(
+                (d for d in range(len(s_blocks)) if d != s_lane),
+                key=lambda d: s_tensor.stride(d),
+            )
+            store_mid = s_blocks[s_other_dims[0]]
+            s_set = set(s_blocks)
+            for l_lane, l_blocks, l_node, l_tensor in loads:
+                if l_blocks[l_lane] != inner or set(l_blocks) != s_set:
+                    continue
+                l_other_dims = sorted(
+                    (d for d in range(len(l_blocks)) if d != l_lane),
+                    key=lambda d: l_tensor.stride(d),
+                )
+                load_mid = l_blocks[l_other_dims[0]]
+                if load_mid == store_mid:
+                    continue
+                batch = tuple(
+                    b for b in s_blocks if b not in (inner, store_mid, load_mid)
+                )
+                if not batch:
+                    continue
+                key = (inner, store_mid, load_mid, batch)
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(
+                    PermutedInnerStore(
+                        inner=inner,
+                        store_mid=store_mid,
+                        load_mid=load_mid,
+                        batch=batch,
+                        tensor=s_tensor,
+                        lane_dim=s_lane,
+                        load_tensor=l_tensor,
+                        load_lane_dim=l_lane,
+                        load_masked=_load_masked(env, device_ir, l_node, inner),
+                        load_shifted=_shifted(l_node, l_lane),
                     )
                 )
     return found

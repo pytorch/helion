@@ -611,6 +611,7 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     aux_tensor_descriptors: tuple[Tcgen05AuxTensorDescriptor, ...] = dataclasses.field(
         default=(), compare=False
     )
+    allow_c_input_aux: bool = True
 
     def __post_init__(self) -> None:
         if self.row_union is not None:
@@ -673,9 +674,11 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         (``Tcgen05AuxTensorDescriptor.stages_through_smem_ring``).
 
         The producer scheduler is 2-D only: broadcast row vectors,
-        leading-passthrough rank-3 residuals and boolean masks stay on the
-        direct per-thread load path.
+        leading-passthrough rank-3 residuals, boolean masks, multi-member
+        loops, and swapped plans stay on the direct per-thread load path.
         """
+        if not self.allow_c_input_aux:
+            return ()
         return tuple(
             d for d in self.aux_tensor_descriptors if d.stages_through_smem_ring
         )
@@ -970,6 +973,21 @@ class CuteDeviceFunctionState:
         # its K loop (``cute_mma``): the MMA lowering types them (fp32, or
         # int32 for int8 operands), so a K-loop carry keeps them as emitted.
         self.mma_result_vars: set[str] = set()
+        # A constant of the config and the float dtype it is rounded to
+        # (``e_fp16``) -> the name that the kernel's preamble binds to the
+        # rounded number (``handler_ops.config_constant_in_dtype``).
+        self.rounded_constants: dict[str, str] = {}
+        # A node of the device graphs -> whether everything that it reads
+        # is a number when the kernel is traced
+        # (``handler_ops.reads_numbers_alone``): each node is asked once.
+        self.numbers_alone: dict[Node, bool] = {}
+        # A node -> whether a reciprocal root of a number in a power is
+        # among the numbers that it is computed from, and the numbers of
+        # the device function's graphs in an expression with such a root,
+        # which are left as the DSL computes them
+        # (``handler_ops.keeps_the_dsls_doubles``).
+        self.holds_a_root: dict[Node, bool] = {}
+        self.root_expressions: frozenset[Node] | None = None
         self.signed_byte_packets: dict[Node, SignedBytePacket] = {}
         # The load_eviction_policies slot each load node took
         # (``memory_ops._cute_load_eviction_slot``): a load lowered again (a
@@ -1277,7 +1295,7 @@ class CuteDeviceFunctionState:
     def register_tcgen05_aux_pipeline_plan(self, plan: _Tcgen05AuxPipelinePlan) -> None:
         self.tcgen05.aux_pipeline_plan = plan
 
-    def register_tcgen05_per_tile_stmts(self, stmts: list[ast.AST]) -> None:
+    def register_tcgen05_per_tile_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Keep per-tile setup inside the persistent work-tile loop.
 
         The splitter hoists everything else to once-per-CTA setup, so
@@ -1349,7 +1367,7 @@ class CuteDeviceFunctionState:
     def tcgen05_mma_exec_role_stmt_ids(self) -> frozenset[int]:
         return frozenset(self.tcgen05.mma_exec_role_stmt_ids)
 
-    def register_tcgen05_epi_role_stmts(self, stmts: list[ast.AST]) -> None:
+    def register_tcgen05_epi_role_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Mark acc consumer and TMEM-to-GMEM store work for epilogue warps."""
         self.tcgen05.epi_role_stmt_ids.update(id(stmt) for stmt in stmts)
 

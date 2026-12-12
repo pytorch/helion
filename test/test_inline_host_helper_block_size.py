@@ -282,6 +282,20 @@ def scale_unless_one(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _two_unless_one_in(tile: hl.Tile, value: int) -> int:
+    return 2 if value == 1 else 3
+
+
+@helion.kernel(autotune_effort="none")
+def scale_unless_one_given_a_tile(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty_like(x)
+    foo = hl.register_tunable("foo", IntegerFragment(1, 8))
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * _two_unless_one_in(tile_m, foo)
+    return out
+
+
 @helion.kernel(autotune_effort="none")
 def scale_unless_17(x: torch.Tensor) -> torch.Tensor:
     m, n = x.size()
@@ -940,6 +954,20 @@ def test_comparison_one_value_fails_is_refused(
         match=rf"by the test {re.escape(test)} \(.*in _two_unless",
     ):
         _render(kernel, torch.empty(64, 1000), foo=4)
+
+
+# A helper that is given a tile runs while torch's conversions of a loop
+# symbol are refused (type_info._loop_symbol_bool_conversions_refused).  The
+# checks that stand ahead of torch's methods there leave no frame in a guard:
+# the helper's test of the tunable is still the kernel's own and names the
+# helper.  (With a frame of the compiler it read as a size check, and every
+# config multiplied by 3.)
+def test_comparison_in_a_helper_given_a_tile_is_refused() -> None:
+    with pytest.raises(
+        helion.exc.TunableSpecialized,
+        match=r"by the test Ne\(foo, 1\) \(.*in _two_unless_one_in",
+    ):
+        _render(scale_unless_one_given_a_tile, torch.empty(64, 1000), foo=4)
 
 
 # A choice the search leaves out is still a config: 17 takes the helper's other

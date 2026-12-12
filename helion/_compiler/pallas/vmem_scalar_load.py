@@ -38,12 +38,18 @@ class VmemScalarLoad:
         static_indices: Normalized literal index for each scalar dim, or
             ``None`` when the index is only known at runtime.
         patterns: Per-dim indexing pattern, one entry per tensor dim.
+        counts_from_the_end: Whether the runtime index of each scalar dim is
+            a symbolic integer that can be below zero when the kernel runs
+            (``indexing_strategy.scalar_index_may_be_negative``): it then
+            counts from the end of its dim.  The element of a 0-d index
+            tensor does not.
     """
 
     scalar_dims: list[int]
     extents: dict[int, int]
     static_indices: dict[int, int | None]
     patterns: tuple[object, ...]
+    counts_from_the_end: dict[int, bool]
 
     def has_runtime_index(self, dim: int) -> bool:
         """Whether ``dim`` (may be negative) has a runtime-only scalar index."""
@@ -98,16 +104,33 @@ def _static_index(index: str, extent: int) -> int | None:
         return None
 
 
+def _runtime_index_counts_from_the_end(entry: object) -> bool:
+    """Whether a runtime scalar index counts from the end of its dim where it
+    is below zero: a symbolic integer that can be negative when the kernel
+    runs, by the sign analysis of the device subscripts.  The element of a
+    0-d index tensor is an index tensor's element, not an integer of the
+    program: it is not counted from the end and keeps the roll alone."""
+    from helion._compiler.indexing_strategy import scalar_index_may_be_negative
+
+    if isinstance(entry, torch.fx.Node):
+        entry = entry.meta.get("val")
+    return isinstance(entry, torch.SymInt) and scalar_index_may_be_negative(entry)
+
+
 def classify_vmem_scalar_load(
     state: CodegenState,
     tensor: torch.Tensor,
     index_parts: list[str],
     indexing_patterns: list[object],
+    entries: list[object],
 ) -> VmemScalarLoad | None:
     """Decide whether a load needs the VMEM scalar-load lowering.
 
     ``None`` means an ordinary load: no runtime scalar index on the two minor
     dims, or a form Mosaic already lowers (static 32-bit extracts).
+
+    ``entries`` are the subscript's entries that index a dim (its ``None``
+    entries left out), one per ``index_parts`` item.
     """
     from helion._compiler.device_function import PallasMemorySpace
     from helion._compiler.pallas.plan_tiling import NonePattern
@@ -140,6 +163,11 @@ def classify_vmem_scalar_load(
         extents=extents,
         static_indices=static_indices,
         patterns=patterns,
+        counts_from_the_end={
+            d: static_indices[d] is None
+            and _runtime_index_counts_from_the_end(entries[d])
+            for d in scalar_dims
+        },
     )
 
 
@@ -222,7 +250,13 @@ def _roll_load_expr(
         alignment = 128 if dim == tensor.ndim - 1 else sublane_tiling
         padded_extent = load.extents[dim] + (-load.extents[dim]) % alignment
         pads[axis] = (0, padded_extent - load.extents[dim])
-        rolls.append((axis, f"-({index_parts[dim]}) % {padded_extent}"))
+        index = index_parts[dim]
+        if load.counts_from_the_end[dim]:
+            # A negative integer counts from the end of the dim, as a Python
+            # int in that place does: not from the end of the padded window,
+            # where the roll alone would take it.
+            index = f"({index}) % {load.extents[dim]}"
+        rolls.append((axis, f"-({index}) % {padded_extent}"))
         selectors[axis] = "0"
     if expand_leading and rolls:
         pads[0] = (0, sublane_tiling - 1)

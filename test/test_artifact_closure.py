@@ -139,6 +139,24 @@ def test_unbound_global_is_rejected() -> None:
         close_artifact_source("class Wrapper:\n    value = factor\n    factor = 1\n")
 
 
+def test_inlined_helpers_have_separate_globals() -> None:
+    source = (
+        "from __future__ import annotations\nimport types\n"
+        + TritonBackend().embedded_helper_source("helion_triton_helpers.integer_full")
+        + "\n"
+    )
+    closed = close_artifact_source(source)
+    assert "def integer_full(" in closed
+    assert close_artifact_source(closed) == closed
+    with pytest.raises(ValueError, match="unbound global names: _promote_to_32_bits"):
+        close_artifact_source(
+            source + "def kernel(x):\n    return _promote_to_32_bits(x)"
+        )
+    altered = source.replace("vars(helion_triton_helpers)", "vars(other_module)")
+    with pytest.raises(ValueError, match="unbound global names: .*other_module"):
+        close_artifact_source(altered)
+
+
 @pytest.mark.parametrize(
     "body",
     [

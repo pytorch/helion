@@ -6,6 +6,8 @@ import torch
 
 from .._compiler.ast_extension import expr_from_string
 from .._compiler.compile_environment import CompileEnvironment
+from .._compiler.fill_value import fill_masked_value
+from .._compiler.fill_value import fill_value_ast
 from ..exc import NotInsideKernel
 from . import _decorators
 from .ref_tile import RefTile
@@ -135,16 +137,18 @@ def _full_codegen(state: CodegenState) -> ast.AST:
     shape_dims = state.device_function.tile_strategy.shape_dims(fake_value.size())
     backend = CompileEnvironment.current().backend
 
-    # Check if the value is static (literal) or dynamic (node)
+    # The value is a number written in the kernel (static), whose text
+    # literal_expr gives (it keeps float('-inf')), or a node (dynamic),
+    # whose expression ast_arg gives.
     proxy_value = state.proxy_arg(1)
-    if isinstance(proxy_value, (int, float, bool)):
-        # For static values, use literal_expr to preserve special representations like float('-inf')
-        value_str = state.device_function.literal_expr(proxy_value)
-        return expr_from_string(
-            backend.full_expr(shape_dims, value_str, fake_value.dtype)
-        )
-    # For dynamic values, use ast_arg to get the proper AST representation
-    value_ast = state.ast_arg(1)
+    static = isinstance(proxy_value, (int, float, bool))
+    value_ast = fill_value_ast(
+        state.codegen,
+        proxy_value,
+        proxy_value if static else state.ast_arg(1),
+        fake_value.dtype,
+        state.device_function.literal_expr,
+    )
     return expr_from_string(
         backend.full_expr(shape_dims, "{value}", fake_value.dtype), value=value_ast
     )
@@ -154,11 +158,8 @@ def _full_codegen(state: CodegenState) -> ast.AST:
 def _(
     node: torch.fx.Node,
 ) -> float | bool | None:
-    value = node.args[1]
-    if isinstance(value, (int, float, bool)):
-        return value
-    # Return None for dynamic values (like tensor elements)
-    return None
+    # None for dynamic values (like tensor elements)
+    return fill_masked_value(node.args[1], node.meta["val"].dtype)
 
 
 @_decorators.ref(full)

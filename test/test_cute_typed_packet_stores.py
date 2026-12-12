@@ -1,0 +1,426 @@
+"""Tests for CuTe typed tile packet stores and flattened multi-dim inner-row loads."""
+
+from __future__ import annotations
+
+import ast
+from unittest.mock import PropertyMock
+from unittest.mock import patch
+
+import pytest
+import torch
+
+import helion
+from helion._compiler.cute.autotune.heuristics import CutePointwiseVecHeuristic
+from helion._compiler.cute.packet_store_policy import lower_packet_store_policy
+from helion._testing import DEVICE
+from helion._testing import cpu_render_target
+from helion._testing.cute_codegen import cpu_bind
+import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_by_dtype(out: torch.Tensor) -> None:
+    for tile in hl.tile(out.size(0)):
+        idx = tile.index
+        if out.dtype == torch.bool:
+            out[tile] = (idx % 3) == 0
+        else:
+            out[tile] = (idx - 7).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_constant(out: torch.Tensor) -> None:
+    for tile in hl.tile(out.size(0)):
+        if out.dtype == torch.bool:
+            out[tile] = hl.full([tile], True, dtype=torch.bool)
+        else:
+            out[tile] = hl.full([tile], 5, dtype=out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_fresh_alloc(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=torch.bool, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] > 0
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_cat_bn(
+    in0: torch.Tensor,
+    in1: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    b, c_total, hw = out.shape
+    c0 = in0.size(1)
+    c1 = c_total - c0
+    for tile_z, tile_y, tile_x in hl.tile([b, c_total, hw]):
+        y_idx = tile_y.index.to(torch.int64)
+        m0 = y_idx < c0
+        m1 = y_idx >= c0
+        v0 = hl.load(
+            in0,
+            [tile_z, tile_y, tile_x],
+            extra_mask=m0.reshape([tile_y, 1]),
+        ).to(torch.float32)
+        v1 = hl.load(
+            in1,
+            [(y_idx - c0) + c1 * tile_z.index.reshape([tile_z, 1]), tile_x],
+            extra_mask=m1.reshape([tile_y, 1]),
+        ).to(torch.float32)
+        val = torch.where(m0.reshape([tile_y, 1]), v0, v1)
+        out[tile_z, tile_y, tile_x] = (
+            val + bias[tile_y].to(torch.float32).reshape([tile_y, 1])
+        ).to(torch.bfloat16)
+
+
+# 7 dtypes cover each new packet-store carrier width: 1B (bool/int8/uint8),
+# 2B (int16), 4B (int32), and 8B (int64/float64).
+@pytest.mark.parametrize(
+    ("dtype", "helper"),
+    [
+        (torch.bool, "_cute_store_u8_vec"),
+        (torch.int8, "_cute_store_u8_vec"),
+        (torch.uint8, "_cute_store_u8_vec"),
+        (torch.int16, "_cute_store_u16_vec"),
+        (torch.int32, "_cute_store_u32_vec"),
+        (torch.int64, "_cute_store_u64_vec"),
+        (torch.float64, "_cute_store_u64_vec"),
+    ],
+)
+def test_typed_tile_packet_store_codegen(dtype: torch.dtype, helper: str) -> None:
+    with cpu_render_target():
+        bound = cpu_bind(_store_by_dtype, (torch.empty(64, dtype=dtype),))
+        cfg = helion.Config(
+            block_sizes=[64],
+            num_threads=[32],
+            cute_vector_widths=[2],
+            cute_lane_layouts=["blocked"],
+        )
+        code = bound.to_code(cfg)
+    assert helper in code
+    assert ").store(" not in code
+
+
+@pytest.mark.parametrize("width", [2, 4])
+def test_u64_packet_store_policy_codegen(width: int) -> None:
+    with cpu_render_target():
+        bound = cpu_bind(_store_by_dtype, (torch.empty(128, dtype=torch.int64),))
+        cfg = helion.Config(
+            block_sizes=[128],
+            num_threads=[128 // width],
+            cute_vector_widths=[width],
+            cute_lane_layouts=["blocked"],
+            cute_store_policy="streaming",
+        )
+        code = bound.to_code(cfg)
+    assert "_cute_store_u64_vec_streaming" in code
+    if width == 4:
+        # 32B packet splits into two 16B policy flushes.
+        assert code.count("_cute_store_u64_vec_streaming(") == 2
+
+    # Direct policy lowering covers l2_evict_last on validated SM100+CUDA 13.0.
+    source = """
+vals = []
+for lane in cutlass.range_constexpr(2):
+    vals.append(cutlass.Int64(lane).bitcast(cutlass.Uint64))
+_cute_store_u64_vec(out.iterator + 0, vals)
+"""
+    lowered = lower_packet_store_policy(
+        ast.parse(source).body,
+        policy="l2_evict_last",
+        global_tensor_names=frozenset({"out"}),
+        target_device_capability=(10, 3),
+        cuda_version="13.0",
+    )
+    rendered = ast.unparse(ast.Module(body=lowered, type_ignores=[]))
+    assert "_cute_store_u64_vec_l2_evict_last(" in rendered
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int64])
+def test_unversioned_aot_declines_input_backed_typed_store_packet(
+    dtype: torch.dtype,
+) -> None:
+    with cpu_render_target():
+        bound = cpu_bind(_store_by_dtype, (torch.empty(64, dtype=dtype),))
+        cfg = helion.Config(
+            block_sizes=[64],
+            num_threads=[32],
+            cute_vector_widths=[2],
+            cute_lane_layouts=["blocked"],
+        )
+        with patch.object(
+            type(bound.env.config_spec),
+            "unversioned_aot_code",
+            new_callable=PropertyMock,
+            return_value=True,
+        ):
+            code = bound.to_code(cfg)
+    assert "_cute_store_u8_vec" not in code
+    assert "_cute_store_u64_vec" not in code
+    assert ").store(" in code
+
+    # Fresh compiler-allocated outputs stay vectorized under unversioned AOT.
+    with cpu_render_target():
+        bound_alloc = cpu_bind(
+            _store_fresh_alloc, (torch.empty(256, dtype=torch.bfloat16),)
+        )
+        cfg_alloc = helion.Config(
+            block_sizes=[256],
+            num_threads=[32],
+            cute_vector_widths=[8],
+            cute_lane_layouts=["blocked"],
+        )
+        with patch.object(
+            type(bound_alloc.env.config_spec),
+            "unversioned_aot_code",
+            new_callable=PropertyMock,
+            return_value=True,
+        ):
+            code_alloc = bound_alloc.to_code(cfg_alloc)
+    assert "_cute_store_u8_vec" in code_alloc
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_non_trailing_stride1_masked_load(x: torch.Tensor, out: torch.Tensor) -> None:
+    rows, cols = out.shape
+    for tile_r, tile_c in hl.tile([rows, cols]):
+        mask = tile_r.index < 4
+        val = hl.load(x, [tile_r, tile_c, 0], extra_mask=mask.reshape([tile_r, 1]))
+        out[tile_r, tile_c] = val
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_1d_linearized_masked_load(in0: torch.Tensor, out: torch.Tensor) -> None:
+    b, c, hw = out.shape
+    for tile_z, tile_y, tile_x in hl.tile([b, c, hw]):
+        mask = tile_y.index < (c - 1)
+        idx = (
+            tile_x.index
+            + hw * tile_y.index.reshape([tile_y, 1])
+            + (c * hw) * tile_z.index.reshape([tile_z, 1, 1])
+        )
+        out[tile_z, tile_y, tile_x] = hl.load(
+            in0, [idx], extra_mask=mask.reshape([tile_y, 1])
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _looped_int32_reduction(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :]
+        out[tile, :] = row - row.amax(-1, keepdim=True)
+
+
+def test_flattened_multidim_inner_row_packet_loads_and_seeds() -> None:
+    # Non-power-of-two inner extent (784) with extra_mask loads: keeps the
+    # primary N-D tile seed first and appends guarded flattened seeds.
+    args = (
+        torch.empty(4, 16, 784, dtype=torch.bfloat16),
+        torch.empty(32, 784, dtype=torch.bfloat16),
+        torch.empty(24, dtype=torch.bfloat16),
+        torch.empty(4, 24, 784, dtype=torch.bfloat16),
+    )
+    with cpu_render_target():
+        bound = cpu_bind(_flat_cat_bn, args)
+        cfg = helion.Config(
+            block_sizes=[1, 2, 1024],
+            flatten_loops=[True],
+            num_threads=[1, 1, 128],
+            cute_vector_widths=[1, 1, 8],
+            cute_guarded_lanes=True,
+            cute_proven_bounds=True,
+        )
+        code = bound.to_code(cfg)
+        seeds = CutePointwiseVecHeuristic._tile_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+    # Both masked/gathered inputs load as 16B predicated packets and the output
+    # flushes as a 16B packet store.
+    assert code.count("_cute_load_v16b_if(") == 2
+    assert "_cute_store_u16_vec(" in code
+    # Primary N-D tile seed stays first; guarded flattened seeds are appended.
+    assert seeds
+    assert not seeds[0].config.get("flatten_loops", [False])[0]
+    flat_seeds = [s for s in seeds[1:] if s.config.get("flatten_loops") == [True]]
+    assert flat_seeds
+    assert all(s.config.get("cute_guarded_lanes") is True for s in flat_seeds)
+    # On SM100 (B200/GB300), 784 % 16 == 0 also seeds the 32B (vw=16) twin.
+    assert any(s.config.get("cute_vector_widths") == [1, 1, 16] for s in flat_seeds)
+
+    # On SM90 (H100, widest packet 16B), vw=16 is NOT seeded.
+    with cpu_render_target(capability=(9, 0)):
+        sm90_bound = cpu_bind(_flat_cat_bn, args, capability=(9, 0))
+        sm90_seeds = CutePointwiseVecHeuristic._tile_seed_configs(
+            sm90_bound.env, sm90_bound.host_function.device_ir
+        )
+    sm90_flat = [s for s in sm90_seeds[1:] if s.config.get("flatten_loops") == [True]]
+    assert sm90_flat
+    assert not any(s.config.get("cute_vector_widths") == [1, 1, 16] for s in sm90_flat)
+
+    # Power-of-two inner extent (512): N-D tile has zero padding waste, so no
+    # flattened twin is appended.
+    pow2_args = (
+        torch.empty(4, 16, 512, dtype=torch.bfloat16),
+        torch.empty(32, 512, dtype=torch.bfloat16),
+        torch.empty(24, dtype=torch.bfloat16),
+        torch.empty(4, 24, 512, dtype=torch.bfloat16),
+    )
+    with cpu_render_target():
+        pow2_bound = cpu_bind(_flat_cat_bn, pow2_args)
+        pow2_seeds = CutePointwiseVecHeuristic._tile_seed_configs(
+            pow2_bound.env, pow2_bound.host_function.device_ir
+        )
+    assert pow2_seeds
+    assert not any(s.config.get("flatten_loops") == [True] for s in pow2_seeds)
+
+    # 1-D linearized masked load: flat_inner_base only vectorizes multi-dim
+    # loads, so no flattened twin is appended.
+    lin_args = (
+        torch.empty(4 * 24 * 784, dtype=torch.bfloat16),
+        torch.empty(4, 24, 784, dtype=torch.bfloat16),
+    )
+    with cpu_render_target():
+        lin_bound = cpu_bind(_flat_1d_linearized_masked_load, lin_args)
+        lin_seeds = CutePointwiseVecHeuristic._tile_seed_configs(
+            lin_bound.env, lin_bound.host_function.device_ir
+        )
+    assert lin_seeds
+    assert not any(s.config.get("flatten_loops") == [True] for s in lin_seeds)
+
+
+def test_flattened_transposed_non_trailing_stride1_stays_scalar() -> None:
+    # Stride-1 dimension is dim 1 of x (not the trailing dim 2): must stay
+    # scalar rather than writing lane_base % inner into the trailing coordinate.
+    x = torch.empty(4, 2, 48, dtype=torch.bfloat16).transpose(1, 2)
+    out = torch.empty(8, 48, dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(_flat_non_trailing_stride1_masked_load, (x, out))
+        cfg = helion.Config(
+            block_sizes=[1, 64],
+            flatten_loops=[True],
+            num_threads=[1, 8],
+            cute_vector_widths=[1, 8],
+            cute_guarded_lanes=True,
+        )
+        code = bound.to_code(cfg)
+    assert "_cute_load_v16b_if(" not in code
+    assert "cute.arch.load(x.iterator" not in code
+
+
+def test_looped_int32_reduction_store_stays_scalar() -> None:
+    # New integer packet stores are tile-unroll only; looped reductions keep
+    # their existing float/FP8 store set so unversioned AOT does not widen.
+    # Confirm with an identical float32 twin that the config itself vectorizes.
+    cfg = helion.Config(
+        block_sizes=[1],
+        num_threads=[1, 16],
+        reduction_loops=[128],
+        cute_vector_widths=[4, 4],
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound_i32 = cpu_bind(
+            _looped_int32_reduction,
+            (
+                torch.empty(4, 256, dtype=torch.int32),
+                torch.empty(4, 256, dtype=torch.int32),
+            ),
+        )
+        code_i32 = bound_i32.to_code(cfg)
+        bound_f32 = cpu_bind(
+            _looped_int32_reduction,
+            (
+                torch.empty(4, 256, dtype=torch.float32),
+                torch.empty(4, 256, dtype=torch.float32),
+            ),
+        )
+        code_f32 = bound_f32.to_code(cfg)
+    assert "_cute_store_u32_vec(" not in code_i32
+    assert ").store(" in code_i32
+    assert "_cute_store_u32_vec(" in code_f32
+
+
+def test_flattened_multidim_non_divisible_inner_stays_scalar() -> None:
+    args = (
+        torch.empty(4, 16, 50, dtype=torch.bfloat16),
+        torch.empty(32, 50, dtype=torch.bfloat16),
+        torch.empty(24, dtype=torch.bfloat16),
+        torch.empty(4, 24, 50, dtype=torch.bfloat16),
+    )
+    with cpu_render_target():
+        bound = cpu_bind(_flat_cat_bn, args)
+        cfg = helion.Config(
+            block_sizes=[1, 2, 64],
+            flatten_loops=[True],
+            num_threads=[1, 1, 16],
+            cute_vector_widths=[1, 1, 8],
+            cute_guarded_lanes=True,
+        )
+        code = bound.to_code(cfg)
+    assert "_cute_load_v16b_if(" not in code
+
+
+@pytest.mark.cuda
+def test_typed_packet_stores_gpu_numerics() -> None:
+    idx = torch.arange(128, device=DEVICE)
+    cfg = helion.Config(
+        block_sizes=[64],
+        num_threads=[32],
+        cute_vector_widths=[2],
+        cute_lane_layouts=["blocked"],
+    )
+    for dtype in (
+        torch.bool,
+        torch.int8,
+        torch.uint8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float64,
+    ):
+        out = torch.empty(128, device=DEVICE, dtype=dtype)
+        b = _store_by_dtype.bind((out,))
+        b.compile_config(cfg)(out)
+        expected = ((idx % 3) == 0) if dtype == torch.bool else (idx - 7).to(dtype)
+        torch.testing.assert_close(out, expected)
+
+        out_c = torch.empty(128, device=DEVICE, dtype=dtype)
+        bc = _store_constant.bind((out_c,))
+        bc.compile_config(cfg)(out_c)
+        expected_c = torch.full(
+            (128,), True if dtype == torch.bool else 5, device=DEVICE, dtype=dtype
+        )
+        torch.testing.assert_close(out_c, expected_c)
+
+    # Unaligned slice: alignment specialization must fall back safely without
+    # misaligned vector stores.
+    base_i64 = torch.zeros(129, device=DEVICE, dtype=torch.int64)
+    unaligned_i64 = base_i64[1:]
+    bound_unaligned = _store_by_dtype.bind((unaligned_i64,))
+    bound_unaligned.compile_config(cfg)(unaligned_i64)
+    torch.testing.assert_close(unaligned_i64, (idx - 7).to(torch.int64))
+    assert int(base_i64[0].item()) == 0
+
+
+@pytest.mark.cuda
+def test_flattened_multidim_inner_row_packets_gpu_numerics() -> None:
+    in0 = torch.randn(4, 16, 48, device=DEVICE, dtype=torch.bfloat16)
+    in1 = torch.randn(32, 48, device=DEVICE, dtype=torch.bfloat16)
+    bias = torch.randn(24, device=DEVICE, dtype=torch.bfloat16)
+    out = torch.empty(4, 24, 48, device=DEVICE, dtype=torch.bfloat16)
+    b = _flat_cat_bn.bind((in0, in1, bias, out))
+    cfg = helion.Config(
+        block_sizes=[1, 2, 64],
+        flatten_loops=[True],
+        num_threads=[1, 1, 16],
+        cute_vector_widths=[1, 1, 8],
+        cute_guarded_lanes=True,
+        cute_proven_bounds=True,
+    )
+    b.compile_config(cfg)(in0, in1, bias, out)
+    cat = torch.cat([in0, in1.view(4, 8, 48)], dim=1).float()
+    expected = (cat + bias.float()[None, :, None]).to(torch.bfloat16)
+    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)

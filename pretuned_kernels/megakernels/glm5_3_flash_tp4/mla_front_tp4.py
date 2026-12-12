@@ -177,8 +177,8 @@ RING_LOADS = frozenset(["w_a", "x_a", "w_qb", "q_lora_chunked", "w_uk"])
 
 def mk_config(bound) -> helion.Config:
     """The weights and their activation operands through the TMA ring; the dot roots
-    warp-specialized; q_b's weight tiles stream into tensor memory ahead of its
-    tasks' waits (T=1, cold: 13.4 vs 14.5 us; the absorb's W_UK loop, the other
+    warp-specialized; q_b's weight tiles (all 6 of its K steps) stream into tensor
+    memory ahead of its tasks' waits (T=1, cold: 13.4 vs 14.5 us; the absorb's W_UK loop, the other
     candidate, takes none: its dot issues from the body)."""
     fields = ring_config_fields(bound, RING_LOADS)
     return helion.Config(
@@ -189,7 +189,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_tmem_prefetch=[True, False],
+        cross_loop_tmem_prefetch=[6, 0],
     )
 
 

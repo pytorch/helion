@@ -155,7 +155,7 @@ def _access_shape(node: Node, why: str) -> list[int | torch.SymInt] | None:
     if (
         len(indexers) > 1
         and env.should_broadcast_tensor_indexers(subscript)
-        and not all(indexer.ndim == 1 for indexer in indexers)
+        and not env.tensor_indexers_are_cartesian(indexers)
     ):
         shape = env.tensor_indexer_broadcast_shape(indexers)
         for indexer in indexers:

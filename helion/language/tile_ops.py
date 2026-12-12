@@ -10,6 +10,7 @@ from .._compiler.ast_extension import expr_from_string
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.host_function import HostFunction
 from .._compiler.host_function import SymbolOrigin
+from .._compiler.indexing_strategy import tile_id_expr
 from .._compiler.variable_origin import BlockSizeOrigin
 from .._compiler.variable_origin import GridOrigin
 from .._compiler.variable_origin import TileBeginOrigin
@@ -302,7 +303,7 @@ def _(state: CodegenState) -> ast.AST:
     if block_size is None:
         expr_str = offset
     else:
-        expr_str = f"{offset} // {block_size}"
+        expr_str = tile_id_expr(offset, block_size, index)
     return expr_from_string(expr_str)
 
 

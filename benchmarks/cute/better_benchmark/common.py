@@ -61,8 +61,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 PACKAGE_DIR = Path(__file__).resolve().parent
 KERNELS_DIR = PACKAGE_DIR / "kernels"
 # helion.inductor's output code for the study's 48 selected points and the
-# three extras (not the next 99), its Helion kernels pinned to tuned configs
-# (inductor_pretuned.py writes them).
+# three extras (not the next 99 or the 100 after them), its Helion kernels
+# pinned to tuned configs (inductor_pretuned.py writes them).
 INDUCTOR_PRETUNED_DIR = PACKAGE_DIR / "inductor_pretuned"
 SELECTION_PATH = PACKAGE_DIR / "selection.json"
 BB_ROOT = Path(
@@ -150,10 +150,37 @@ def spans_overlap(kernel_us: float, kernel_span_us: float) -> bool:
     return kernel_span_us - kernel_us > 0.01 * kernel_span_us
 
 
+# The Inductor compiles of the default listing (``ALL_IMPLS``).
+DEFAULT_INDUCTOR_IMPLS = ("inductor", "inductor_cd", "inductor_cdmk", "inductor_max")
+# ``inductor_max`` without the bounds checks that Inductor compiles into
+# every kernel with indirect indexing (``inductor_options``;
+# ``assert_issue`` holds its kernels to having none). A bench times it only
+# when its ``--impls`` names it, and then only on a point whose kernels hold
+# such a check unless told otherwise (``bench.py --noassert``).
+NOASSERT_IMPL = "inductor_noassert"
 # The Inductor compiles ``bench.py`` can time (``inductor_options``). A
 # comparison takes the fastest of those a record holds, in each process of a
-# repeated bench.
-INDUCTOR_IMPLS = ("inductor", "inductor_cd", "inductor_cdmk", "inductor_max")
+# repeated bench: a record holds ``inductor_noassert`` or not, and one
+# without it reads as it did before the compile existed.
+INDUCTOR_IMPLS = (*DEFAULT_INDUCTOR_IMPLS, NOASSERT_IMPL)
+
+
+# A bounds check as Inductor writes it into a Triton kernel, for an indirect
+# index it cannot prove in range (``indirect_assert`` in its
+# ``codegen/common.py``): the statements that ``assert_indirect_indexing``
+# turns off. Inductor's other ``tl.device_assert`` statements, those of
+# ``aten._assert_async``, are written whatever that option says and are
+# none (with the option off they are compiled out all the same: Triton
+# compiles such a kernel without ``debug``).
+_BOUNDS_CHECK = re.compile(
+    r'^\s*tl\.device_assert\(.*, "index out of bounds: [^"\n]*"\)\s*$', re.MULTILINE
+)
+
+
+def bounds_checks(source: str) -> int:
+    """How many bounds checks of indirect indices the source of one of
+    Inductor's Triton kernels holds (``_BOUNDS_CHECK``)."""
+    return len(_BOUNDS_CHECK.findall(source))
 
 
 def _merged_activity(records: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
@@ -400,6 +427,13 @@ def aggregate_bench_records(
         out[key] = None if listed is None else sorted(listed)
     if "rotate_inputs" in first:
         out["rotate_inputs"] = first["rotate_inputs"]
+    # Whether the processes left inductor_noassert out, where their listing
+    # named it (bench.py's noassert): the point's kernels decide, so every
+    # process that says it says the same (one benched with a listing
+    # without the compile says nothing).
+    notes = [record["noassert"] for record in records if "noassert" in record]
+    if notes:
+        out["noassert"] = notes[0]
     # What ran right behind a Helion port in each counted process's rounds
     # (bench.py's behind_helion: an implementation that one process could
     # not time is in none of that process's rounds; None for a record made
@@ -419,14 +453,15 @@ def aggregate_bench_records(
     return out
 
 
-# The implementations ``bench.py`` times, in the order of a forward round (its
-# ``--impls``). ``helion_<backend>`` is the Helion port pinned to that
-# backend's autotune record.
+# The implementations ``bench.py`` times by default, in the order of a forward
+# round (its ``--impls``). ``helion_<backend>`` is the Helion port pinned to
+# that backend's autotune record. ``inductor_noassert`` is left to a listing
+# that names it, right behind ``inductor_max``: only the points whose
+# Inductor kernels hold a bounds check have that compile (README, Inductor's
+# bounds checks), and every other point is timed in the listing without it,
+# as the study's first records were (README, Timers).
 ALL_IMPLS = (
-    "inductor",
-    "inductor_cd",
-    "inductor_cdmk",
-    "inductor_max",
+    *DEFAULT_INDUCTOR_IMPLS,
     "oracle",
     "helion_triton",
     "helion_cute",
@@ -436,7 +471,8 @@ ALL_IMPLS = (
 # its kernels pinned to a B200's picks (``inductor_pretuned/``), and
 # helion.inductor compiled and its kernels autotuned from scratch, on their
 # first call. They stay out of the default listing, whose places the
-# README's Timers section measured.
+# README's Timers section measured. (``inductor_noassert`` needs naming as
+# well, but is an Inductor compile, ``INDUCTOR_IMPLS``, not Helion code.)
 OPT_IN_IMPLS = ("inductor_helion_pretuned", "inductor_helion")
 # Judged by the gate against the default Inductor compile ("inductor"),
 # which the gate judges too: against itself, that fails only an output that
@@ -615,7 +651,22 @@ def inductor_options(impl: str) -> dict[str, Any]:
     of the mode (the same options as ``mode="max-autotune-no-cudagraphs"``).
     ``torch.compile`` takes a mode or options, not both, and the compile
     policy is options. ``inductor_helion`` takes helion.inductor's
-    (``inductor_helion_options``)."""
+    (``inductor_helion_options``).
+
+    ``inductor_noassert`` is ``inductor_max`` with
+    ``assert_indirect_indexing`` off. By default Inductor writes a
+    ``tl.device_assert`` bounds check for every indirect index it cannot
+    prove in range and compiles every kernel with Triton's ``debug`` option,
+    which is what keeps those checks in the binary
+    (``torch._inductor.runtime.triton_heuristics``'s
+    ``_should_enable_triton_debug_asserts``): the compiled kernel compares
+    each index, branches to ``__assertfail`` and has a ``bar.sync`` behind
+    the check. ``mode="max-autotune"`` leaves that on. With the option off
+    Inductor writes no check and compiles without ``debug``; a kernel
+    without indirect indexing is then the same instructions as before
+    (``debug`` changes nothing else in Triton), under another name in
+    Triton's cache. A Helion port has no such check, and helion.inductor's
+    options turn it off as well."""
     if impl == "inductor":
         return {}
     if impl == "inductor_helion":
@@ -624,11 +675,13 @@ def inductor_options(impl: str) -> dict[str, Any]:
         return {"coordinate_descent_tuning": True}
     if impl == "inductor_cdmk":
         return {"coordinate_descent_tuning": True, "triton.multi_kernel": 1}
-    if impl == "inductor_max":
+    if impl in ("inductor_max", NOASSERT_IMPL):
         import torch._inductor
 
         options = dict(torch._inductor.list_mode_options("max-autotune"))
         del options["triton.cudagraphs"]
+        if impl == NOASSERT_IMPL:
+            options["assert_indirect_indexing"] = False
         return options
     raise ValueError(f"not an Inductor implementation: {impl!r}")
 
@@ -743,7 +796,12 @@ def inductor_kernel_configs(launched: Sequence[Any]) -> list[dict[str, Any]]:
     (``inductor_backend_hash``; None from an Inductor that does not), so a
     kernel that came back from Inductor's FX-graph cache names the build of
     the run that filled it. ``artifact_issue`` holds both against the
-    process's Triton build."""
+    process's Triton build. ``bounds_checks`` counts the bounds checks in
+    the kernel's source (``bounds_checks``: the ``tl.device_assert`` that
+    Inductor writes for an indirect index it cannot prove in range), which
+    are in the binary when its ``artifact`` says ``debug``
+    (``inductor_options``; ``assert_issue`` holds ``inductor_noassert`` to
+    having none)."""
     kernels = []
     for kernel in launched:
         meta = kernel.inductor_meta
@@ -768,6 +826,7 @@ def inductor_kernel_configs(launched: Sequence[Any]) -> list[dict[str, Any]]:
             "name": meta.get("kernel_name", kernel.fn.__name__),
             "grid_type": meta.get("grid_type"),
             "backend_hash": meta.get("backend_hash"),
+            "bounds_checks": bounds_checks(kernel.fn.src),
         }
         if meta.get("RSPLIT_SIZE") is not None:
             entry["rsplit_size"] = meta["RSPLIT_SIZE"]
@@ -803,7 +862,10 @@ def compiled_artifact(device: int, cache_hash: str) -> dict[str, Any] | None:
     ``ENABLE_TILE=1``), the ``triton_version`` that compiled it, the value
     of ``TRITON_USE_META_WS`` it was compiled under (``meta_ws``; Triton
     writes its cache-invalidating variables into the kernel's metadata, so
-    None means the variable was unset) and the ``kinds`` of files beside it
+    None means the variable was unset), whether it was compiled with
+    Triton's ``debug`` option, which is what keeps a kernel's
+    ``tl.device_assert`` checks in the binary (None from a Triton that
+    does not write its options there), and the ``kinds`` of files beside it
     (a Tile IR kernel has ``tileir`` and no ``ptx``). None when the cache
     holds no such entry.
 
@@ -824,12 +886,44 @@ def compiled_artifact(device: int, cache_hash: str) -> dict[str, Any] | None:
         "backend": found["target"]["backend"],
         "triton_version": found.get("triton_version"),
         "meta_ws": found.get("TRITON_USE_META_WS"),
+        "debug": found.get("debug"),
         "kinds": sorted(
             path.suffix[1:]
             for path in directory.iterdir()
             if path.stem == metadata[0].stem and path.suffix != ".json"
         ),
     }
+
+
+def assert_issue(impl: str, configs: Sequence[dict[str, Any]]) -> str | None:
+    """Why the kernels that the Inductor compile ``impl`` launches
+    (``configs``: ``inductor_kernel_configs``) are not what the
+    implementation's name says of Inductor's bounds checks, or None when
+    they are. Only ``inductor_noassert`` says anything: a kernel of it whose
+    source holds a bounds check (``bounds_checks``), or a launched binary
+    that Triton compiled with ``debug`` (which compiles such checks in), is
+    not a compile without them. It would be one that another compile left
+    behind in a cache that does not key on the option, and its timing would
+    pass for this one's. A binary whose metadata Triton's cache does not
+    hold, or that names no ``debug``, is judged by its kernel's source
+    alone."""
+    if impl != NOASSERT_IMPL:
+        return None
+    for kernel in configs:
+        if kernel["bounds_checks"]:
+            return (
+                f"{kernel['name']} holds {kernel['bounds_checks']} "
+                "tl.device_assert bounds check(s): it was not generated with "
+                "assert_indirect_indexing off"
+            )
+        for config in kernel.get("launchers", [kernel]):
+            artifact = config["artifact"]
+            if artifact is not None and artifact["debug"]:
+                return (
+                    f"{kernel['name']} launches a binary that Triton compiled "
+                    "with debug asserts on"
+                )
+    return None
 
 
 def inductor_helion_options() -> dict[str, Any]:
@@ -1248,6 +1342,18 @@ def default_regime(backend: str) -> str:
     return "port" if backend == "cute" else "alone"
 
 
+def polishes(backend: str, regime: str | None, no_polish: bool) -> bool:
+    """Whether an autotune ends with the cache-hint polish (``polish.py``):
+    on the CuTe backend in the port regime (``regime``; None: the backend's
+    default), unless ``--no-polish``. The polish reads the port's kernels in
+    sequence, as that regime's searches do, and one of its two moves is a
+    CuTe store policy; a Triton autotune, and one whose searches timed every
+    kernel alone, ends with its searches. ``campaign.py`` asks as well: a
+    job that polishes may run longer (``campaign.job_timeout_s``)."""
+    regime = regime or default_regime(backend)
+    return backend == "cute" and regime == "port" and not no_polish
+
+
 def record_regime(record: dict[str, Any]) -> str:
     """The regime an autotune record's searches ran in: its ``regime``, and
     ``alone`` for a record made before ``autotune.py`` named one."""
@@ -1589,7 +1695,7 @@ def fastest_inductor(impls: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     and ``debiased``, the same without what the choice among noisy readings
     takes off.
 
-    The headline is a minimum of up to three readings, and it reads low
+    The headline is the minimum of the compiles' readings, and it reads low
     where the compiles are close: over the processes of one campaign whose
     three compiles ended on the same kernel configs, it read 1.5% under the
     mean of the three for ports under 20 us (19 of 48 processes), 0.3% for
@@ -1606,6 +1712,13 @@ def fastest_inductor(impls: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     and distinct compiles that happen to be equally fast keep most of it
     (``debiased_fastest``). It stands beside the headline; which of the two
     defines a goal is for the reader of the report to say.
+    ``inductor_noassert`` is one code with no other compile: Triton hashes
+    the ``debug`` option it is compiled without, also for a kernel that
+    holds no bounds check and so has the same instructions either way. On
+    a point without indirect indexing it would therefore be one more
+    reading in the minimum that the figure cannot pool, which is one reason
+    why a bench leaves it out of such a point unless told otherwise
+    (``bench.py --noassert``).
 
     None when no compile is usable, and when one of them does not name its
     kernels' configs (``inductor_configs``: missing in a record made before
@@ -2350,6 +2463,69 @@ def inductor_outputs(repro_id: str, shape: str, instance: Any) -> Callable[[], A
     return outputs
 
 
+def pick_check_notes(
+    actual: Any,
+    expected: Any,
+    *,
+    rtol: float,
+    atol: float,
+    stochastic: set[int] | frozenset[int],
+    inductor: Callable[[], Any] | None,
+) -> dict[str, Any]:
+    """Judge a pick's outputs against eager's as an autotune does, and
+    return what its record notes of it.
+
+    Structure and exact outputs must match (:func:`check_outputs` raises
+    otherwise; an integer or boolean output that the default Inductor
+    compile's does not reproduce either must equal Inductor's instead). A
+    float drift beyond the loose tolerance is noted, not raised (``bench.py``
+    runs the anchored gate): ``eager_allclose_warning``. The outputs judged
+    against Inductor's are noted too: ``exact_vs_inductor``."""
+    notes: dict[str, Any] = {}
+    vs_inductor: list[dict[str, Any]] = []
+    try:
+        check_outputs(
+            actual,
+            expected,
+            rtol=rtol,
+            atol=atol,
+            stochastic=stochastic,
+            inductor=inductor,
+            vs_inductor=vs_inductor,
+        )
+    except FloatMismatch as error:
+        notes["eager_allclose_warning"] = str(error)[:1000]
+    if vs_inductor:
+        notes["exact_vs_inductor"] = vs_inductor
+    return notes
+
+
+def pinned_round_trip(
+    repro_id: str,
+    shape: str,
+    backend: str,
+    kernels: dict[str, dict[str, Any]],
+    check: Callable[[Any], object],
+) -> dict[str, bool]:
+    """Rebuild a port from the decorators of ``kernels`` (the entries of an
+    autotune record), as ``bench.py`` will, and check it as a pick is checked
+    before a record holds it: run on poisoned memory, every element written
+    (:func:`check_written`), its outputs through ``check`` (which raises on
+    a mismatch). Returns :func:`pin_roundtrip` of the rebuilt port: whether
+    each kernel generates the recorded code."""
+    pinned = load_port(
+        repro_id,
+        backend,
+        pinned={name: kernel["decorator"] for name, kernel in kernels.items()},
+    )
+    again = forward_on_poisoned_memory(pinned, repro_id, shape)
+    check_written(
+        again, lambda byte: forward_on_poisoned_memory(pinned, repro_id, shape, byte)
+    )
+    check(again)
+    return pin_roundtrip(pinned, kernels)
+
+
 def ulp_of(dtype: Any, magnitude: Any) -> Any:
     """Spacing of ``dtype``'s representable values at ``magnitude`` (a
     float64 tensor): one unit in the last place, per element."""
@@ -3021,6 +3197,144 @@ def _pmon_sample(uuid: str) -> list[tuple[int, int]] | None:
     return rows
 
 
+class _ActivityWindow:
+    """What one block of ``watch_foreign_gpu_activity`` saw: the samples
+    taken while it ran."""
+
+    def __init__(self) -> None:
+        self.opened = time.monotonic()
+        # When the block last knew its GPU's processes: as it started, then
+        # at each sample that read them.
+        self.told = self.opened
+        self.samples = 0
+        self.unknown_samples = 0
+        self.max_gap_s = 0.0
+        self.processes: dict[int, dict[str, Any]] = {}
+
+    def add(
+        self, rows: list[tuple[int, int]] | None, elapsed_s: float, done: float
+    ) -> None:
+        """A sample that ended at ``done``: the foreign processes' ``(pid, SM
+        utilization)``, None when it did not read them, and the seconds of
+        the block since the sample before it."""
+        self.samples += 1
+        if rows is None:
+            self.unknown_samples += 1
+            return
+        self.max_gap_s = max(self.max_gap_s, done - self.told)
+        self.told = done
+        for pid, sm in rows:
+            entry = self.processes.setdefault(
+                pid, {"max_sm": 0, "active_s": 0.0, "busy_s": 0.0}
+            )
+            entry["max_sm"] = max(entry["max_sm"], sm)
+            if sm > 0:
+                entry["active_s"] += elapsed_s
+            if sm >= CONTAMINATION_SM_PCT:
+                entry["busy_s"] += elapsed_s
+
+
+class _ActivitySampler:
+    """The thread that samples a job's GPU for ``watch_foreign_gpu_activity``
+    and the blocks it samples for: the one that started it and those that
+    run inside that one."""
+
+    def __init__(self) -> None:
+        self.uuid: str | None = None
+        self.own: set[int] = set()
+        # the foreign processes seen so far, by pid, and their users
+        self.users: dict[int, str] = {}
+        self.windows: list[_ActivityWindow] = []
+        # A sample is taken by the thread or by a block that ends.
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.last = time.monotonic()
+        # (``poll`` names the thread, ``Thread-N (poll)``, as the line of
+        # its traceback in a job's log does: ``audit_activity.sampler_died``)
+        self.thread = threading.Thread(target=self.poll, daemon=True)
+
+    def _read(self) -> list[tuple[int, int]] | None:
+        """``(pid, SM utilization)`` of the processes on the GPU that are
+        not the job's own; None when nvidia-smi did not tell them."""
+        if self.uuid is None:
+            # Asked again until nvidia-smi answers: one failed query must not
+            # leave every sample of the job unknown.
+            self.uuid = gpu_info().get("uuid")
+        rows = _pmon_sample(self.uuid) if self.uuid else None
+        if rows is None:
+            return None
+        if any(pid not in self.own and pid not in self.users for pid, _ in rows):
+            self.own.update(own_processes())
+        foreign = []
+        for pid, sm in rows:
+            if pid in self.own:
+                continue
+            if pid not in self.users:
+                if not Path(f"/proc/{pid}").exists():
+                    # Exited before the processes above were read: a worker
+                    # of the job's own would pass for foreign and contaminate
+                    # the record.
+                    continue
+                # The owner once, not at every sample: the lookup reads
+                # /proc and the user database while the autotuner forks.
+                self.users[pid] = _process_owner(pid)
+            foreign.append((pid, sm))
+        return foreign
+
+    def take(self) -> None:
+        """Read the GPU's processes once, for every block that is open."""
+        with self.lock:
+            now = time.monotonic()
+            try:
+                rows = self._read()
+            except Exception:
+                # Nothing a sample raises may end the sampling: a thread
+                # that died would leave a record that reads clean.
+                rows = None
+            done = time.monotonic()
+            for window in self.windows:
+                window.add(rows, now - max(self.last, window.opened), done)
+            self.last = now
+
+    def poll(self) -> None:
+        while not self.stop.wait(FOREIGN_ACTIVITY_INTERVAL_S):
+            self.take()
+
+    def open(self) -> _ActivityWindow:
+        with self.lock:
+            window = _ActivityWindow()
+            self.windows.append(window)
+        return window
+
+    def close(self, window: _ActivityWindow) -> dict[str, Any]:
+        """What ``window``'s block records as it ends, after one more sample
+        for the stretch since the last."""
+        self.take()
+        with self.lock:
+            self.windows.remove(window)
+            closed = time.monotonic()
+        return {
+            "interval_s": FOREIGN_ACTIVITY_INTERVAL_S,
+            "samples": window.samples,
+            "unknown_samples": window.unknown_samples,
+            "watched_s": round(closed - window.opened, 1),
+            "max_gap_s": round(max(window.max_gap_s, closed - window.told), 1),
+            "processes": {
+                f"{self.users[pid]}:{pid}": {
+                    "max_sm": entry["max_sm"],
+                    "active_s": round(entry["active_s"], 1),
+                    "busy_s": round(entry["busy_s"], 1),
+                }
+                for pid, entry in sorted(window.processes.items())
+            },
+        }
+
+
+# The sampler of the block that is running in this process, for the blocks
+# inside it.
+_activity_sampler: _ActivitySampler | None = None
+
+
 @contextlib.contextmanager
 def watch_foreign_gpu_activity(record: dict[str, Any]) -> Iterator[None]:
     """Record in ``record["foreign_gpu_activity"]`` how much processes other
@@ -3044,6 +3358,12 @@ def watch_foreign_gpu_activity(record: dict[str, Any]) -> Iterator[None]:
     end): :func:`activity_coverage_issue` checks that the samples cover the
     job.
 
+    A block inside another (a step of a job that is judged by its own
+    stretch of the job: the cache-hint polish at the end of an autotune)
+    starts no sampling of its own: its record is what the outer block's
+    samples saw while it ran, with one more sample as it ends, so that the
+    job still costs one query a second.
+
     The sampling goes on through the job's timing, where foreign work spoils
     a record and only these samples see it. That costs one nvidia-smi query
     a second, for the job's own GPU; the campaign's scheduler, whose queries
@@ -3051,101 +3371,30 @@ def watch_foreign_gpu_activity(record: dict[str, Any]) -> Iterator[None]:
     ``BB_FOREIGN_ACTIVITY=0`` in the environment turns the sampling off, to
     measure what it costs the timings for instance; the record then holds
     None."""
+    global _activity_sampler
     if os.environ.get("BB_FOREIGN_ACTIVITY") == "0":
         record["foreign_gpu_activity"] = None
         yield
         return
-    uuid: str | None = None
-    own: set[int] = set()
-    foreign: dict[int, dict[str, Any]] = {}
-    counts = {"samples": 0, "unknown_samples": 0}
-    coverage = {"watched_s": 0.0, "max_gap_s": 0.0}
-    stop = threading.Event()
-
-    def sample(elapsed_s: float) -> bool:
-        """Read the GPU's processes once; whether nvidia-smi told them."""
-        nonlocal uuid
-        if uuid is None:
-            # Asked again until nvidia-smi answers: one failed query must not
-            # leave every sample of the job unknown.
-            uuid = gpu_info().get("uuid")
-        rows = _pmon_sample(uuid) if uuid else None
-        if rows is None:
-            return False
-        if any(pid not in own and pid not in foreign for pid, _ in rows):
-            own.update(own_processes())
-        for pid, sm in rows:
-            if pid in own:
-                continue
-            if pid not in foreign:
-                if not Path(f"/proc/{pid}").exists():
-                    # Exited before the processes above were read: a worker
-                    # of the job's own would pass for foreign and contaminate
-                    # the record.
-                    continue
-                # The owner once, not at every sample: the lookup reads
-                # /proc and the user database while the autotuner forks.
-                foreign[pid] = {
-                    "user": _process_owner(pid),
-                    "max_sm": 0,
-                    "active_s": 0.0,
-                    "busy_s": 0.0,
-                }
-            entry = foreign[pid]
-            entry["max_sm"] = max(entry["max_sm"], sm)
-            if sm > 0:
-                entry["active_s"] += elapsed_s
-            if sm >= CONTAMINATION_SM_PCT:
-                entry["busy_s"] += elapsed_s
-        return True
-
-    def poll() -> None:
-        started = last = told = time.monotonic()
-
-        def take() -> None:
-            nonlocal last, told
-            now = time.monotonic()
-            counts["samples"] += 1
-            try:
-                ok = sample(now - last)
-            except Exception:
-                # Nothing a sample raises may end the sampling: a thread
-                # that died would leave a record that reads clean.
-                ok = False
-            last = now
-            if ok:
-                done = time.monotonic()
-                coverage["max_gap_s"] = max(coverage["max_gap_s"], done - told)
-                told = done
-            else:
-                counts["unknown_samples"] += 1
-
-        while not stop.wait(FOREIGN_ACTIVITY_INTERVAL_S):
-            take()
-        take()
-        coverage["max_gap_s"] = max(coverage["max_gap_s"], time.monotonic() - told)
-        coverage["watched_s"] = time.monotonic() - started
-
-    thread = threading.Thread(target=poll, daemon=True)
-    thread.start()
+    sampler = _activity_sampler
+    if sampler is not None:
+        window = sampler.open()
+        try:
+            yield
+        finally:
+            record["foreign_gpu_activity"] = sampler.close(window)
+        return
+    sampler = _ActivitySampler()
+    window = sampler.open()
+    sampler.thread.start()
+    _activity_sampler = sampler
     try:
         yield
     finally:
-        stop.set()
-        thread.join()
-        record["foreign_gpu_activity"] = {
-            "interval_s": FOREIGN_ACTIVITY_INTERVAL_S,
-            **counts,
-            **{key: round(value, 1) for key, value in coverage.items()},
-            "processes": {
-                f"{entry['user']}:{pid}": {
-                    "max_sm": entry["max_sm"],
-                    "active_s": round(entry["active_s"], 1),
-                    "busy_s": round(entry["busy_s"], 1),
-                }
-                for pid, entry in sorted(foreign.items())
-            },
-        }
+        _activity_sampler = None
+        sampler.stop.set()
+        sampler.thread.join()
+        record["foreign_gpu_activity"] = sampler.close(window)
 
 
 def write_json(path: Path, record: dict[str, Any]) -> None:
@@ -3260,7 +3509,12 @@ def activity_issue(
     its job contaminated it (:func:`foreign_activity`, or the campaign kept
     it, flagged ``contaminated``, as the cleanest of contaminated attempts),
     or its samples do not cover its job (:func:`activity_coverage_issue`);
-    None when they can.  ``include_unsampled`` admits a record made without
+    None when they can.  The same holds of the samples of a cache-hint
+    polish that moved the record's kernels (``record["polish"]``): they are
+    of the polish's own stretch, at the end of its autotune or in a job of
+    its own, so the seconds a foreign process needs to contaminate it are
+    counted against the polish, not against hours of searches.
+    ``include_unsampled`` admits a record made without
     the sampling (no ``foreign_gpu_activity`` at all: before it existed, or
     with ``BB_FOREIGN_ACTIVITY=0``), never one whose samples miss its job."""
     found = foreign_activity(record)
@@ -3271,7 +3525,22 @@ def activity_issue(
     if found is None and not (
         include_unsampled and record.get("foreign_gpu_activity") is None
     ):
-        return activity_coverage_issue(record)
+        issue = activity_coverage_issue(record)
+        if issue is not None:
+            return issue
+    # A polish holds the samples of its own stretch (``polish.polished``):
+    # where its readings picked the record's kernels, a few of them at a
+    # margin of a percent or two, they count as a record's own do, by the
+    # seconds of the polish; an entry without samples is one made without
+    # the sampling. (The step itself discards a polish that its samples
+    # speak against and keeps the searches' picks,
+    # ``polish.sampled_for_foreign_work``: a ``polished`` entry with such
+    # samples is not its work, and the kernels it holds do not count.)
+    polish = record.get("polish") or {}
+    if polish.get("status") == "polished":
+        issue = activity_issue(polish, include_unsampled)
+        if issue is not None:
+            return f"its cache-hint polish: {issue}"
     return None
 
 

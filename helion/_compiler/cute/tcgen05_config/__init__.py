@@ -204,11 +204,14 @@ class CuteTcgen05Config:
         # runs, one-CTA (``_stage_config`` projects each launch's pid type,
         # persistence model and cluster shape).
         self.region_pid_type_search_enabled: bool = False
-        # The chain's GEMM launches are independent roots (no barrier, no
-        # dependency between them) and every root is a GEMM launch:
-        # ``tcgen05_merge_roots`` may run them as one persistent launch
-        # (``merged_roots``).
+        # The chain's GEMM launches are either independent roots (no barrier)
+        # or an all-GEMM ``hl.barrier()`` chain whose inter-phase dependencies
+        # are proved (``region_phase_deps``): ``tcgen05_merge_roots`` may run
+        # them as one persistent launch (``merged_roots``).
         self.region_merge_search_enabled: bool = False
+        # Proved ``(producer_region, consumer_region, dep_part)`` edges for an
+        # all-GEMM ``hl.barrier()`` chain (empty for independent roots).
+        self.region_phase_deps: tuple[tuple[int, int, int], ...] = ()
         # The batch of each GEMM launch of a materialized chain (1 for a
         # matrix, 0 when it is not static), beside
         # ``materialized_matmul_shapes``.

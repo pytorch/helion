@@ -13,6 +13,30 @@ from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.triton.backend import TritonBackend
 
 
+def _artifact_scope(tree: ast.Module) -> ast.Module:
+    """Show Python's symbol table only the globals of the artifact itself."""
+    for index, node in enumerate(tree.body):
+        if not (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "_define_helion_triton_helpers"
+        ):
+            continue
+        # The compiler runs this initializer with a private module dictionary.
+        # Its global declarations neither read nor bind the kernel's globals.
+        # Match the entire block, including how the initializer is invoked.
+        canonical = TritonBackend()._device_helper_statements({None})
+        end = index + len(canonical)
+        block = tree.body[index:end]
+        if [ast.dump(stmt) for stmt in block] == [ast.dump(stmt) for stmt in canonical]:
+            # Only the module assignment survives the initializer and its del.
+            bindings = [stmt for stmt in block if isinstance(stmt, ast.Assign)]
+            return ast.Module(
+                body=[*tree.body[:index], *bindings, *tree.body[end:]],
+                type_ignores=[],
+            )
+    return tree
+
+
 def _artifact_global_reads(table: symtable.SymbolTable) -> set[str]:
     """Use Python's scope analysis, including nested functions and defaults."""
     names = {
@@ -166,12 +190,12 @@ def close_artifact_source(source: str) -> str:
     _check_artifact_helion_namespace(tree)
     _check_artifact_torch_namespace(tree)
     runtime_nodes = _artifact_runtime_nodes(tree)
-    source = ast.unparse(tree)
+    scope = _artifact_scope(tree)
+    source = ast.unparse(scope)
     table = symtable.symtable(source, "<helion-artifact>", "exec")
     class_reads = set().union(*class_fallback_reads(source).values())
-    referenced = (
-        _artifact_global_reads(table) | _artifact_annotation_reads(tree) | class_reads
-    )
+    reads = _artifact_global_reads(table) | class_reads
+    referenced = reads | _artifact_annotation_reads(scope)
     # These are dependencies of the emitted launcher/dispatcher, not an
     # allowlist of operations in the source Helion kernel.
     runtime_modules = {
@@ -250,10 +274,10 @@ def close_artifact_source(source: str) -> str:
         else:
             tree.body.remove(node)
     closed = ast.unparse(tree) + "\n"
-    closed_table = symtable.symtable(closed, "<helion-artifact>", "exec")
+    # We removed only imports whose bindings are absent from referenced.
     bound = {
         symbol.get_name()
-        for symbol in closed_table.get_symbols()
+        for symbol in table.get_symbols()
         if symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace()
     }
     implicit = {
@@ -265,12 +289,7 @@ def close_artifact_source(source: str) -> str:
         "__loader__",
         "__cached__",
     }
-    missing = (
-        (_artifact_global_reads(closed_table) | class_reads)
-        - bound
-        - set(vars(builtins))
-        - implicit
-    )
+    missing = reads - bound - set(vars(builtins)) - implicit
     if missing:
         raise ValueError(
             f"artifact source has unbound global names: {', '.join(sorted(missing))}"

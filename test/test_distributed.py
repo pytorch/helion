@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import contextlib
 from datetime import timedelta
+import functools
 import io
 import itertools
 import os
 import re
+import time
 from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
@@ -64,6 +66,8 @@ import helion.language as hl
 from helion.language import loops
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from helion.runtime.kernel import BoundKernel
 
 autotuner_names = ["fixed", *search_algorithms]
@@ -1268,8 +1272,15 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         kernel = helion.kernel(
             kernel, ignore_warnings=[helion.exc.TensorOperationInWrapper]
         )
+        # The test checks the autotuner's collectives, so it autotunes every run
+        # (a cached config would skip them).
         context = unittest.mock.patch.dict(
-            os.environ, {"HELION_AUTOTUNER": "LFBOTreeSearch"}
+            os.environ, {"HELION_AUTOTUNER": "LFBOTreeSearch", "HELION_SKIP_CACHE": "1"}
+        )
+        # The two TP groups autotune independently; a default-group collective
+        # waits for the slower one.
+        torch.distributed.distributed_c10d._set_pg_timeout(
+            timedelta(minutes=10), dist.group.WORLD
         )
 
         with context:
@@ -1537,6 +1548,114 @@ class TestTaggedShares(CommonTestCase):
         # Each tensor's shares a permutation of the ranks: on to the allocation.
         with self.assertRaisesRegex(RuntimeError, "allocated"):
             self._allocate([(1, 0), (0, 1), (3, 3), (2, 2)])
+
+
+@onlyBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("bounded waits are generated code, which ref mode does not run")
+class TestBoundedWait(TestCase, MultiProcessTestCase):
+    """``wait_deadline_s``: an armed wait that outlives its deadline writes the
+    device's record and traps; a late peer within it, or any delay while
+    unarmed, gives the right sums.  Two ranks; each test ends its processes
+    with ``os._exit`` (a trapped rank's context is lost)."""
+
+    DEADLINE = 2.0
+
+    def setUp(self) -> None:
+        if not (
+            torch.accelerator.is_available() and torch.accelerator.device_count() >= 2
+        ):
+            self.skipTest("Need at least 2 accelerator devices")
+        super().setUp()
+        self._spawn_processes()
+
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device(f"cuda:{self.rank}")
+
+    def _launch(self) -> tuple[Callable[[], Tensor], Tensor, dist.Store]:
+        """The bounded all-reduce, launched once on both ranks (its state and
+        record bind at the first launch); returns its launch, the expected
+        sum and the store."""
+        torch.cuda.set_device(self.device)
+        store = dist.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="nccl",
+            world_size=self.world_size,
+            rank=self.rank,
+            store=store,
+            device_id=self.rank,
+        )
+        group = dist.group.WORLD
+        assert group is not None
+        n = 4096
+        symm = symm_mem.empty(n, device=self.device, dtype=torch.float32)
+        symm_mem.rendezvous(symm, group=group)
+        x = torch.arange(n, device=self.device, dtype=torch.float32) % 16 + self.rank
+        kernel = helion.kernel(
+            pipelined_allreduce_kernel.fn,
+            autotune_effort="none",
+            static_shapes=True,
+            wait_deadline_s=self.DEADLINE,
+        )
+        args = (symm, x, group.group_name, "inband", self.world_size)
+        bound = kernel.bind(args)
+        expected = 2 * (torch.arange(n, device=self.device) % 16) + 1
+        torch.testing.assert_close(bound(*args), expected.float(), rtol=0, atol=0)
+        torch.cuda.synchronize()
+        dist.barrier()
+        return functools.partial(bound, *args), expected.float(), store
+
+    @skipIfNotCUDA()
+    @skip_if_lt_x_gpu(2)
+    def test_armed_wait_past_its_deadline_traps_with_a_record(self) -> None:
+        launch, _, store = self._launch()
+        helion.runtime.arm_wait_record(self.device)
+        if self.rank == 1:
+            # Never launches again: rank 0's polls of its words time out.
+            store.wait(["recorded"], timedelta(seconds=60))
+            os._exit(0)
+        start = time.monotonic()
+        try:
+            with self.assertRaises(RuntimeError):
+                launch()
+                torch.cuda.synchronize()
+            elapsed = time.monotonic() - start
+            record = helion.runtime.read_wait_record(self.device)
+        finally:
+            # Rank 1 waits for this, whatever rank 0 found.
+            store.set("recorded", "1")
+        # A trap, not a hang: on a loaded machine the error reaches the host
+        # seconds past the deadline (5.6 s in a full suite run). The record's
+        # elapsed_ms below checks the deadline itself.
+        self.assertLess(elapsed, self.DEADLINE + 30)
+        assert record is not None
+        self.assertEqual(record["kind"], 5)
+        self.assertRegex(str(record["where"]), r"^distributed_kernels\.py:\d+$")
+        self.assertGreater(record["epoch"], 0)
+        self.assertGreaterEqual(record["elapsed_ms"], 1000 * self.DEADLINE)
+        self.assertEqual(record["deadline_ms"], 1000 * self.DEADLINE)
+        os._exit(0)
+
+    @skipIfNotCUDA()
+    @skip_if_lt_x_gpu(2)
+    def test_late_peer_does_not_fault(self) -> None:
+        launch, expected, store = self._launch()
+        # Armed, rank 1 a quarter of the deadline late; unarmed, twice it.
+        for armed, late in ((True, self.DEADLINE / 4), (False, 2 * self.DEADLINE)):
+            helion.runtime.arm_wait_record(self.device, armed)
+            dist.barrier()
+            if self.rank == 1:
+                time.sleep(late)
+            torch.testing.assert_close(launch(), expected, rtol=0, atol=0)
+            torch.cuda.synchronize()
+        self.assertIsNone(helion.runtime.read_wait_record(self.device))
+        dist.barrier()
+        os._exit(0)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

@@ -176,6 +176,49 @@ def scale_then_normed_wx(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def wx_of_scaled_x(x: torch.Tensor, g: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Weight rows over an activation the body scales by a vector each K step,
+    in the weight's dtype, the weight tile loaded first: the activation's read
+    joins the weight's ring step."""
+    t, k = x.size()
+    n = w.size(0)
+    out = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    for tile_n, tile_t in hl.tile([n, t]):
+        acc = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            weight = w[tile_n, tile_k]
+            a = (
+                x[tile_t, tile_k].to(torch.float32)
+                * g[tile_k].to(torch.float32)[None, :]
+            ).to(w.dtype)
+            acc = hl.dot(weight, a.T, acc=acc)
+        out[tile_n, tile_t] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def gate_up_wx(
+    x: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two weights' rows over one activation tile a K step (an MLP's gate and
+    up): one load of the activation feeds both dots."""
+    t, k = x.size()
+    n = w1.size(0)
+    out1 = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    out3 = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    for tile_n, tile_t in hl.tile([n, t]):
+        acc1 = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        acc3 = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = x[tile_t, tile_k]
+            acc1 = hl.dot(w1[tile_n, tile_k], a.T, acc=acc1)
+            acc3 = hl.dot(w3[tile_n, tile_k], a.T, acc=acc3)
+        out1[tile_n, tile_t] = acc1
+        out3[tile_n, tile_t] = acc3
+    return out1, out3
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def wx_then_scaled_vx(
     x: torch.Tensor, w: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:
@@ -627,4 +670,31 @@ def live_mm_scale_mm(
             for tile_j in hl.tile(n):
                 acc2 = hl.dot(scaled[tile_q, tile_j], w[tile_j, tile_o], acc=acc2)
             out[tile_q, tile_o] = acc2
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    backend="gluon",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def gathered_attention(
+    cache: torch.Tensor, rows: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """A sparse attention split per block of ``rows`` (cache row indices): the
+    scores of the gathered key rows (128 latent columns, then 64 rope columns
+    indexed Triton's way) against the block's queries, then the keys'
+    transpose times the probabilities: one MMA reads the gathered rows as they
+    are, another their transpose."""
+    blocks = rows.size(0)
+    out = torch.empty([blocks, 128, q.size(1)], dtype=torch.float32, device=q.device)
+    for tile_b in hl.tile(blocks, block_size=1):
+        block = tile_b.begin
+        picked = rows[block, :]
+        keys = cache[picked, :128]
+        rope = hl.load(cache, [picked[:, None], (128 + hl.arange(64))[None, :]])
+        scores = hl.dot(keys, q[block, :, :128].T, out_dtype=torch.float32)
+        scores = hl.dot(rope, q[block, :, 128:].T, acc=scores, out_dtype=torch.float32)
+        prob = torch.exp2(scores - torch.amax(scores, dim=0)[None, :])
+        out[block, :, :] = hl.dot(keys.T, prob.to(cache.dtype), out_dtype=torch.float32)
     return out

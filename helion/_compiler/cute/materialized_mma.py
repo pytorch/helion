@@ -8,10 +8,13 @@ from typing import cast
 
 import torch
 
+from ...language import _tracing_ops
+from ...language import memory_ops
 from ..active_blocks import active_block_ids
 from . import target_facts
 from .materialized_fission_codegen import _region_graph_ids
 from .pipeline_smem import Tcgen05PipelineSmemFacts
+from .register_loads import host_storages_may_alias
 from .state import cute_env_state
 from .tcgen05_config import smem
 from .tcgen05_config import surface
@@ -527,6 +530,151 @@ def enable_materialized_mma_search(
     return True
 
 
+def _region_store_and_load_tensors(
+    region_graphs: Sequence[GraphInfo],
+    *,
+    mma_load_part_by_node: dict[torch.fx.Node, int],
+    num_parts: int,
+) -> (
+    tuple[
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[list[torch.Tensor]],
+        list[torch.Tensor],
+    ]
+    | None
+):
+    """Collect host tensors written and read by one GEMM region.
+
+    Returns ``(writes, reads_all, reads_by_part, reads_non_mma)``, or ``None``
+    if any memory effect cannot be attributed to a host tensor via the
+    allowlisted ``memory_ops.load`` / ``memory_ops.store`` ops (for example
+    atomics, distributed/inline-asm/PDL/quantized ops, prefetch, mutable aten
+    ops, or dynamic indirect targets).
+    """
+    disallowed_modules = frozenset(
+        {
+            "helion.language.atomic_ops",
+            "helion.language.distributed_ops",
+            "helion.language.inline_asm_ops",
+            "helion.language.inline_triton_ops",
+            "helion.language.pdl_ops",
+        }
+    )
+    writes: list[torch.Tensor] = []
+    reads_all: list[torch.Tensor] = []
+    reads_by_part: list[list[torch.Tensor]] = [[] for _ in range(num_parts)]
+    reads_non_mma: list[torch.Tensor] = []
+
+    def _tensor_of(node: torch.fx.Node) -> torch.Tensor | None:
+        target = node.args[0] if node.args else None
+        val = target.meta.get("val") if isinstance(target, torch.fx.Node) else None
+        return val if isinstance(val, torch.Tensor) else None
+
+    for info in region_graphs:
+        host_tensor_nodes = {
+            node
+            for node in info.graph.nodes
+            if node.op == "call_function" and node.target is _tracing_ops._host_tensor
+        }
+        for node in info.graph.nodes:
+            if node.op != "call_function" or node in host_tensor_nodes:
+                continue
+            target_mod = getattr(node.target, "__module__", "")
+            if target_mod in disallowed_modules or (
+                isinstance(node.target, torch._ops.OpOverload)
+                and node.target._schema.is_mutable
+            ):
+                return None
+            if node.target is memory_ops.store:
+                tensor = _tensor_of(node)
+                if tensor is None:
+                    return None
+                writes.append(tensor)
+            elif node.target is memory_ops.load:
+                tensor = _tensor_of(node)
+                if tensor is None:
+                    return None
+                reads_all.append(tensor)
+                part_idx = mma_load_part_by_node.get(node)
+                if part_idx is not None:
+                    reads_by_part[part_idx].append(tensor)
+                else:
+                    reads_non_mma.append(tensor)
+            elif any(inp in host_tensor_nodes for inp in node.all_input_nodes):
+                # Allowlist: any other call directly consuming a host tensor
+                # (e.g. memory_ops.prefetch, quantized_ops, custom memory ops)
+                # has unmodeled memory effects — decline merging.
+                return None
+    return writes, reads_all, reads_by_part, reads_non_mma
+
+
+def _analyze_region_phase_deps(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    regions: Sequence[frozenset[int]],
+    placed: _Placed,
+) -> tuple[tuple[int, int, int], ...] | None:
+    """Prove exact ``(producer, consumer, dep_part)`` edges across an all-GEMM
+    ``hl.barrier()`` chain via ``host_storages_may_alias``.
+
+    Declines if any phase has unproved memory effects, multi-member or batched
+    leading-passthrough GEMMs, or a consumer load outside the TMA-polled MMA
+    A/B operand loads (such as an epilogue aux load) that may alias a producer.
+    """
+    if len(placed) != len(regions) or len(regions) < 2:
+        return None
+    writes: list[list[torch.Tensor]] = []
+    reads_all: list[list[torch.Tensor]] = []
+    reads_by_part: list[list[list[torch.Tensor]]] = []
+    reads_non_mma: list[list[torch.Tensor]] = []
+    for index, region in enumerate(regions):
+        candidate, _plan = placed[index]
+        if candidate.member_chains or candidate.operands.has_leading_passthrough:
+            return None
+        region_graphs = [info for info in device_ir.graphs if info.graph_id in region]
+        mma_load_part = {
+            candidate.operands.lhs.load: 0,
+            candidate.operands.rhs.load: 0,
+        }
+        effects = _region_store_and_load_tensors(
+            region_graphs,
+            mma_load_part_by_node=mma_load_part,
+            num_parts=1,
+        )
+        if effects is None:
+            return None
+        w, r_all, r_parts, r_non_mma = effects
+        writes.append(w)
+        reads_all.append(r_all)
+        reads_by_part.append(r_parts)
+        reads_non_mma.append(r_non_mma)
+
+    def _may_overlap(
+        left: Sequence[torch.Tensor], right: Sequence[torch.Tensor]
+    ) -> bool:
+        return any(host_storages_may_alias(env, a, b) for a in left for b in right)
+
+    deps: list[tuple[int, int, int]] = []
+    for d in range(len(regions)):
+        for s in range(d + 1, len(regions)):
+            if _may_overlap(writes[d], reads_non_mma[s]):
+                return None
+            if _may_overlap(writes[s], reads_all[d]) or _may_overlap(
+                writes[s], writes[d]
+            ):
+                deps.append((d, s, 0))
+                continue
+            if _may_overlap(writes[d], reads_all[s]):
+                dep_part = 0
+                for p, part_reads in enumerate(reads_by_part[s]):
+                    if _may_overlap(writes[d], part_reads):
+                        dep_part = p
+                        break
+                deps.append((d, s, dep_part))
+    return tuple(deps)
+
+
 def enable_phase_mma_search(
     env: CompileEnvironment,
     device_ir: DeviceIR,
@@ -668,10 +816,15 @@ def enable_phase_mma_search(
         region_pid_types=True,
     )
     state = spec._cute_tcgen05_config
-    state.region_merge_search_enabled = independent
+    phase_deps: tuple[tuple[int, int, int], ...] | None = None
+    if not independent and len(placed) == len(regions) >= 2:
+        phase_deps = _analyze_region_phase_deps(env, device_ir, regions, placed)
+    mergeable = independent or phase_deps is not None
+    state.region_merge_search_enabled = mergeable
+    state.region_phase_deps = phase_deps or ()
     if independent:
         _register_region_dense_facts(env, device_ir, regions, placed)
-    if independent and surface.region_pid_type_choices(state) is not None:
+    if mergeable and surface.region_pid_type_choices(state) is not None:
         # A merged launch runs every root on one tile, so a root narrower or
         # shorter than that tile computes padding on the persistent region
         # pipeline: its loads zero-fill and its last tile's stores clip, on

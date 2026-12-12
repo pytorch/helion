@@ -35,6 +35,8 @@ from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import LoopSpecBlockSizeSource
 from .fx_side_effects import is_impure_node
+from .indexing_strategy import is_block_size_index
+from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_tile_info
 from .inductor_lowering import APIFuncLowering
 
@@ -213,6 +215,13 @@ def _iter_eligible_epilogue_chains(
         )
         if static_slice_candidate is not None:
             split_dim, output_split_dim, split_size = static_slice_candidate
+            if _slice_behind_scalar_entry(
+                output_node, output_split_dim
+            ) or _whole_operand_spans_slice(env, boundary, pointwise_nodes, split_dim):
+                # The walk read the slice against another dim of the value,
+                # or the slice split has no piece of that operand.  The store
+                # is not handed to the tile split instead: it stays whole.
+                continue
             block_id = None
         else:
             split_candidate = _find_split_candidate(
@@ -224,6 +233,8 @@ def _iter_eligible_epilogue_chains(
             if split_candidate is None:
                 continue
             split_dim, block_id, split_size = split_candidate
+            if not _chain_keeps_split_block(env, boundary, pointwise_nodes, block_id):
+                continue
             output_split_dim = _find_output_split_dim(env, output_node, block_id)
         if output_split_dim is None:
             continue
@@ -247,7 +258,11 @@ def _find_output_split_dim(
 
     Returns None if the tile is not indexed directly at exactly one position, or
     if it also feeds a tensor indexer (e.g. ``idx[tile_m]``), which would not be
-    split along with the stored value.  Also None when the store reads the
+    split along with the stored value.  None as well when an entry is a scalar
+    of the block (``tile.begin``, ``tile.id``, ``tile.end``, a grid index):
+    ``subscript_tile_info`` names the block of the tile and of its scalars
+    alike, and a scalar is one element of the target, which the pieces of the
+    stored value do not divide.  Also None when the store reads the
     tile's index off the size of a value from outside its loop (``sym_size``
     of a loop input, such as a row total carried into an inner loop): that
     index lowers to the size itself, not an expression the pieces' indices
@@ -262,6 +277,10 @@ def _find_output_split_dim(
             continue
         if (info := subscript_tile_info(env, subscript)) is not None:
             if info.block_id == block_id:
+                if "tile_with_offset" not in subscript.meta and not (
+                    is_block_size_index(subscript.meta.get("val"))
+                ):
+                    return None
                 positions.append(i)
             continue
         val = subscript.meta.get("val")
@@ -723,7 +742,14 @@ def _reshape_split_factor_dim_coord_meta(
 def _trace_pointwise_chain(
     value_node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, list[torch.fx.Node]] | None:
-    """Return the tensor-producing boundary and pointwise nodes feeding a store."""
+    """Return the tensor-producing boundary and pointwise nodes feeding a store.
+
+    The boundary is the value ahead of the chain, which a split takes apart.
+    None when the op at the head of the chain has no tensor argument (a
+    factory such as ``aten.full``, or a mean or a variance, which lower into
+    several buffers and read their operand through ``_extra_args``): there
+    is no value ahead of such a chain.
+    """
     pointwise_nodes: list[torch.fx.Node] = []
     current: torch.fx.Node | None = value_node
     while (
@@ -746,12 +772,11 @@ def _trace_pointwise_chain(
             None,
         )
 
-    if not pointwise_nodes:
+    if not pointwise_nodes or not isinstance(current, torch.fx.Node):
         return None
 
     pointwise_nodes.reverse()
-    boundary = current if isinstance(current, torch.fx.Node) else pointwise_nodes[-1]
-    return boundary, pointwise_nodes
+    return current, pointwise_nodes
 
 
 def _find_split_candidate(
@@ -789,6 +814,24 @@ def _find_split_candidate(
             continue
         return dim, block_id, size
     return None
+
+
+def _slice_behind_scalar_entry(output_node: torch.fx.Node, output_dim: int) -> bool:
+    """Whether a scalar entry of the store's subscript, an FX node, stands
+    ahead of position ``output_dim``.
+
+    ``_find_static_slice_split_candidate`` counts such an entry (a grid
+    index, ``tile.begin``, a 0-d index tensor) as a dim of the stored value,
+    which it does not make: a slice behind one is read against the next dim
+    of the value, and a split there would halve the value along one dim and
+    store the halves along another.
+    """
+    subscript = output_node.args[1]
+    assert isinstance(subscript, (list, tuple))
+    return any(
+        isinstance(entry, torch.fx.Node) and is_scalar_subscript(entry)
+        for entry in subscript[:output_dim]
+    )
 
 
 def _find_static_slice_split_candidate(
@@ -841,6 +884,88 @@ def _find_static_slice_split_candidate(
         value_dim += 1
 
     return candidate
+
+
+def _chain_keeps_split_block(
+    env: CompileEnvironment,
+    boundary: torch.fx.Node,
+    pointwise_nodes: list[torch.fx.Node],
+    block_id: int,
+) -> bool:
+    """Whether no op of the chain gives up a dim of the split tile.
+
+    A tile split halves the head of the chain and every other operand along
+    the block (``_split_node_for_block``) and gives each node of the chain
+    the halves (``_clone_pointwise_piece``).  A reduction of a dim of the
+    block would reduce each half alone: ``x[tile_m, tile_n].sum(1,
+    keepdim=True) - x[tile_m, tile_n]`` split along ``tile_n`` subtracts
+    each half from the sum of that half.  A reduction of another dim acts
+    on each half as it acts on the whole.  A view that folds a dim of the
+    block into another (``tile.reshape(-1)``) would be asked, with the size
+    it was traced with, for the elements of the whole tile.
+
+    Such an op's result has fewer dims of the block than its operand, the
+    value ahead of it in the chain: a reduction's has the operand's dims
+    without the reduced ones (``keepdim`` leaves them as 1), and a folded
+    dim has a product for its size.  An elementwise op keeps them.
+    """
+    previous = boundary
+    for node in pointwise_nodes:
+        if _block_dims(env, node, block_id) < _block_dims(env, previous, block_id):
+            return False
+        previous = node
+    return True
+
+
+def _block_dims(env: CompileEnvironment, node: torch.fx.Node, block_id: int) -> int:
+    """The number of dims of ``node``'s value that the tile ``block_id`` sizes."""
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return 0
+    return sum(env.get_block_id(size) == block_id for size in value.shape)
+
+
+def _whole_operand_spans_slice(
+    env: CompileEnvironment,
+    boundary: torch.fx.Node,
+    pointwise_nodes: list[torch.fx.Node],
+    split_dim: int,
+) -> bool:
+    """Whether an elementwise op of the chain has an operand over the slice's
+    dim that a split along the slice leaves whole.
+
+    A split along a full slice halves the value ahead of the chain and gives
+    each node of the chain the halves (``_rewrite_chain``); an operand from
+    outside the chain stays as it is.  Where it spans the slice's dim, a half
+    meets all of it: ``x[:, tile] + y[:, tile]`` would add half of ``x`` to
+    all of ``y``, whatever the chain does with the sum.  An operand with one
+    element along the dim broadcasts over each half.
+
+    The chain's ops are judged up to the first that is not elementwise at the
+    head's rank: up to there the slice's dim is dim ``split_dim`` of every
+    value.  Behind a reduction or a view it may be another dim, which this
+    does not follow.
+    """
+    rank = boundary.meta["val"].ndim
+    halved = {boundary, *pointwise_nodes}
+    for node in pointwise_nodes:
+        value = node.meta.get("val")
+        target = node.target
+        elementwise = target in _PYTHON_POINTWISE_TARGETS or (
+            isinstance(target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in target.tags
+        )
+        if not (elementwise and isinstance(value, torch.Tensor) and value.ndim == rank):
+            break
+        for operand in _tensor_input_nodes(node):
+            if operand in halved:
+                continue
+            operand_val = operand.meta["val"]
+            # Operands meet from the right, as they broadcast.
+            dim = split_dim - (rank - operand_val.ndim)
+            if dim >= 0 and not env.known_equal(operand_val.shape[dim], 1):
+                return True
+    return False
 
 
 def _find_split_dim_for_block(

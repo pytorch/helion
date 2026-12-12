@@ -66,7 +66,6 @@ def emit_intra_loop_raw_barrier(
     if state.fx_node is not None and state.fx_node.meta.get(
         INTRA_LOOP_RAW_BARRIER_META
     ):
-        from .compile_environment import CompileEnvironment
         from .cross_loop_codegen import _allocation
         from .cross_loop_codegen import _covering
 
@@ -84,17 +83,11 @@ def emit_intra_loop_raw_barrier(
             *state.fx_node.meta[INTRA_LOOP_RAW_BARRIER_COMPLETES_META],
         )
         tensors = [tensor for tensor in ordered if tensor is not None]
-        overlapped = set(CompileEnvironment.current().input_storage_aliases.values())
         # Its fence orders reads of the access's tensor, of what it flushes
         # and of what it completes alone: a ring partition reading none of
         # that drops the fence (and the loop it would replay for it).  Not
-        # after an access through device pointers (None), nor where an
-        # argument others overlap at run time stands for their storage
-        # (``CompileEnvironment.input_storage_aliases``), whose allocations
-        # differ.
-        if len(tensors) == len(ordered) and not any(
-            _storage_id(tensor) in overlapped for tensor in tensors
-        ):
+        # after an access through device pointers (None).
+        if len(tensors) == len(ordered):
             statements = _covering(
                 state.device_function,
                 statements,
@@ -760,27 +753,41 @@ class _Access(NamedTuple):
 
 
 class _Pending:
-    """The accesses issued since the last barrier."""
+    """The accesses issued since the last barrier, in the order the walk
+    issued them: a set's order would follow the nodes' and storages'
+    addresses, which vary from run to run, and a short-circuiting
+    ``conflicts`` would then query (``_apart``) a run-dependent subset of
+    the pairs, whose queries may specialize symbols."""
 
     __slots__ = ("accesses",)
 
     def __init__(self, accesses: Iterable[_Access] = ()) -> None:
-        self.accesses: set[_Access] = set(accesses)
+        self.accesses: dict[_Access, None] = dict.fromkeys(accesses)
 
     def copy(self) -> _Pending:
         return _Pending(self.accesses)
 
     def update(self, other: _Pending) -> None:
-        self.accesses |= other.accesses
+        self.accesses.update(other.accesses)
 
     def clear(self) -> None:
         self.accesses.clear()
 
     def add(self, node: Node, kind: str, storages: Iterable[int]) -> None:
-        self.accesses.update(_Access(node, kind, storage) for storage in storages)
+        self.accesses.update(
+            dict.fromkeys(_Access(node, kind, storage) for storage in storages)
+        )
+
+    def without(self, other: _Pending) -> _Pending:
+        """These accesses but ``other``'s."""
+        return _Pending(a for a in self.accesses if a not in other.accesses)
 
     def storages(self) -> set[int]:
         return {access.storage for access in self.accesses}
+
+    def storage_order(self) -> list[int]:
+        """``storages`` in the order of the accesses."""
+        return list(dict.fromkeys(access.storage for access in self.accesses))
 
     def writes(self) -> _Pending:
         """These accesses but the plain reads, for a walk that orders no
@@ -1177,6 +1184,7 @@ def _index_range(index: object) -> _Range | None:
     one; None for anything else (a tile, a loaded index)."""
     from ..language.view_ops import subscript
     from .compile_environment import CompileEnvironment
+    from .indexing_strategy import is_block_size_index
 
     if type(index) is int:
         return (index, index) if index >= 0 else None
@@ -1190,6 +1198,11 @@ def _index_range(index: object) -> _Range | None:
         return None
     value = index.meta.get("val")
     if isinstance(value, torch.SymInt):
+        # A tile is its block-size symbol (``is_block_size_index``), also
+        # once the shape environment has replaced the symbol by its value:
+        # the simplified expression is that literal then, a single index.
+        if is_block_size_index(value):
+            return None
         tiles = {
             info.var._sympy_() for info in CompileEnvironment.current().block_sizes
         }
@@ -1336,10 +1349,10 @@ def _op_accesses(
     every tensor it is given; one given device pointers reaches any storage."""
     from ..language import memory_ops
 
-    def storages(target: object) -> set[int]:
+    def storages(target: object) -> dict[int, None]:
         found = _storage_tensors(graphs, graph_id, target)
         tensors.update(found)
-        return set(found) | _pointer_storages(target)
+        return dict.fromkeys([*found, *_pointer_storages(target)])
 
     if node.op != "call_function":
         return None
@@ -1352,15 +1365,15 @@ def _op_accesses(
         kind = "write" if node.target is memory_ops.store else "atomic"
         accesses.add(node, kind, storages(target))
     elif (inputs := opaque_access_target(node)) is not None:
-        accessed = {
+        accessed = dict.fromkeys(
             storage
             for arg in inputs
             for storage in (
                 storages(arg)
                 if isinstance(arg.meta.get("val"), torch.Tensor)
-                else {_THROUGH_POINTERS}
+                else (_THROUGH_POINTERS,)
             )
-        }
+        )
         accesses.add(node, "read", accessed)
         accesses.add(node, "write", accessed)
         return accesses, True
@@ -1425,11 +1438,12 @@ class _IntraLoopRawBarrierMarker:
             self.barriered.add(node)
             if self.mark:
                 node.meta[INTRA_LOOP_RAW_BARRIER_META] = True
-                writes = pending.writes().storages()
+                writes = pending.writes().storage_order()
                 node.meta[INTRA_LOOP_RAW_BARRIER_FLUSHES_META] = self._tensors(writes)
                 node.meta[INTRA_LOOP_RAW_BARRIER_COMPLETES_META] = self._tensors(
                     storage
-                    for storage in pending.storages() - writes
+                    for storage in pending.storage_order()
+                    if storage not in writes
                     if _reaches(storage, self.written)
                 )
             pending.clear()
@@ -1509,7 +1523,7 @@ class _IntraLoopRawBarrierMarker:
                     divergent=divergent,
                 )
                 # Zero iterations preserve the input state.
-                issued = _Pending(loop_pending.accesses - pending.accesses)
+                issued = loop_pending.without(pending)
                 pending.update(issued.carried(loop, finished=True))
                 continue
             if node.target is _while_loop:
@@ -1562,7 +1576,7 @@ class _IntraLoopRawBarrierMarker:
             for graph_id in graph_ids:
                 pending = probe.run_graph(graph_id, pending, divergent=divergent)
             # What the iteration issued; what was pending before it stays.
-            left = _Pending(pending.accesses - start.accesses).carried(loop)
-            if left.accesses <= start.accesses:
+            left = pending.without(start).carried(loop)
+            if left.accesses.keys() <= start.accesses.keys():
                 return start
             start.update(left)

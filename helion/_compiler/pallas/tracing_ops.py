@@ -33,6 +33,7 @@ from ...language._tracing_ops import _mask_select
 from ...language._tracing_ops import _mask_to
 from ...language._tracing_ops import _new_var
 from ...language._tracing_ops import _not
+from ...language._tracing_ops import _or
 from ...language._tracing_ops import _phi
 from ...language._tracing_ops import _pre_broadcast_tile
 from ...language._tracing_ops import _while_loop
@@ -776,6 +777,7 @@ def _scalar_address_expr(
             tensor,
             [index],
             list(value.meta.get("indexing_patterns") or ()),
+            [subscript[0]],
         )
         if scalar_load is not None:
             return ast.unparse(
@@ -6164,10 +6166,117 @@ def _(state: CodegenState) -> list[object]:
     )
 
 
+def _is_symbolic_bool(operand: object, judged: dict[torch.fx.Node, bool]) -> bool:
+    """Whether an operand of a kernel's ``and`` / ``or`` is a symbolic bool:
+    a comparison, a ``not``, a bool argument, an ``and`` / ``or`` of such.
+
+    A SymBool for its fake value does not say so: the fake of an ``and`` /
+    ``or`` of two symbolic numbers is a SymBool as well, where Python's value
+    is one of the numbers.  Such an operand is judged by its own operands.
+    ``judged`` holds the answers so far, so that a node which both operands
+    reach, level after level, is judged once.
+
+    Every other node is believed by its fake value.  That holds while no
+    other node can carry the fake of an ``or`` of numbers, and today none
+    can.  A name merged by an ``if`` or carried around a loop is refused
+    while the device IR is built: the fake of ``_phi`` takes no symbolic
+    bool.  A name read after the loop or ``if`` that assigned it is refused
+    there as well.  A name read inside a nested ``if`` or loop is derived
+    again from the fake's expression (``_get_symnode``), whose unbacked
+    symbol has no origin, so its code generation raises ahead of the
+    ``or``'s.  ``test_or_of_numbers_is_not_handed_on_as_a_bool`` in
+    test/test_pallas.py holds each of them.  A change that lets one of them
+    through has to make the fake of such an ``or`` a number first
+    (KNOWN_GAPS.md, ``and-or-of-symbolic-numbers-in-device-code``).  A
+    number that Python decides would come out right, because for it the
+    helper of the ``or`` is Python's ``or``.  A traced one would not:
+    ``(tile.block_size - 256) or n`` is the traced ``n`` at a block size of
+    256, a traced left operand takes ``|``, and ``5 | 7`` is 7 where
+    Python's ``5 or 7`` is 5.
+    """
+    if not isinstance(operand, torch.fx.Node):
+        return False
+    if operand not in judged:
+        if operand.target in (_and, _or):
+            judged[operand] = all(
+                _is_symbolic_bool(arg, judged) or isinstance(arg, bool)
+                for arg in operand.args
+            )
+        else:
+            judged[operand] = isinstance(operand.meta["val"], torch.SymBool)
+    return judged[operand]
+
+
 @_decorators.codegen(_and, "pallas")
 def _(state: CodegenState) -> None:
+    assert state.fx_node is not None
+    left, right = state.fx_node.args
+    if not isinstance(left, torch.fx.Node):
+        # A Python value on the left decides while the kernel is traced.
+        right_value = state.proxy_arg(1)
+        if (
+            isinstance(left, bool)
+            and isinstance(right_value, torch.Tensor)
+            and right_value.dtype == torch.bool
+        ):
+            # ``True and flag``: the code it had.
+            # pyrefly: ignore [bad-return]
+            return expr_from_string(
+                "{lhs} & {rhs}", lhs=state.ast_arg(0), rhs=state.ast_arg(1)
+            )
+        # Python's own ``and`` hands back the right operand, whatever it is
+        # (``True and x[tile]`` with a float tile, which ``&`` does not take).
+        # pyrefly: ignore [bad-return]
+        return expr_from_string(
+            "{lhs} and {rhs}", lhs=state.ast_arg(0), rhs=state.ast_arg(1)
+        )
+    judged: dict[torch.fx.Node, bool] = {}
+    if not (_is_symbolic_bool(left, judged) and _is_symbolic_bool(right, judged)):
+        # ``&`` is Python's ``and`` for two bools only: ``5 & 7`` is 5 where
+        # ``5 and 7`` is 7, and in a test ``1 & 2`` is false.  Python's own
+        # ``and`` would ask a traced number for its truth.
+        raise BackendUnsupported(
+            "pallas",
+            "`and` of numbers in device code: Python's result is one of the "
+            "operands, chosen by the truth of the left one. If both operands "
+            "are known ahead of the loop, evaluate the expression there, where "
+            "host code runs it as Python does.",
+        )
     # pyrefly: ignore [bad-return]
     return expr_from_string("{lhs} & {rhs}", lhs=state.ast_arg(0), rhs=state.ast_arg(1))
+
+
+@_decorators.codegen(_or, "pallas")
+def _(state: CodegenState) -> None:
+    assert state.fx_node is not None
+    left, right = state.fx_node.args
+    judged: dict[torch.fx.Node, bool] = {}
+    if _is_symbolic_bool(left, judged) and _is_symbolic_bool(right, judged):
+        # Python's own ``or`` asks its left operand for its truth, which a
+        # JAX tracer does not give (``TracerBoolConversionError``), and ``|``
+        # takes a tracer.  But ``|`` is no replacement where Python decides
+        # the left operand while the kernel is traced: ``True or y`` is
+        # Python's ``True`` whatever ``y`` is, and the plain ``if`` of a
+        # statically unrolled loop needs that (``True | y`` is a JAX value
+        # when ``y`` is one).  Which of the two an operand is cannot be read
+        # off its node, so the code asks when it runs (``truth_ops``): a
+        # tracer takes ``|``, and any other value is treated as Python's
+        # ``or`` treats it.
+        # pyrefly: ignore [bad-return]
+        return expr_from_string(
+            "_helion_or({lhs}, lambda: {rhs})",
+            lhs=state.ast_arg(0),
+            rhs=state.ast_arg(1),
+        )
+    # Numbers, and a Python value on the left, keep Python's ``or``, which
+    # hands back an operand (``5 or 7`` is 5; ``5 | 7`` is 7).  It is right
+    # where Python decides the left operand while the kernel is traced (a
+    # literal, a block size, a tunable) and raises JAX's error for a traced
+    # number.
+    # pyrefly: ignore [bad-return]
+    return expr_from_string(
+        "{lhs} or {rhs}", lhs=state.ast_arg(0), rhs=state.ast_arg(1)
+    )
 
 
 def _pipeline_physical_mask_bounds(
@@ -6221,7 +6330,9 @@ def _tile_mask_expr(
         expand = state.tile_strategy.expand_str(input_sizes, dim)
         if env.is_jagged_tile(index):
             mask_shape = env.jagged_tile_mask_shapes[index]
-            expand = state.tile_strategy.jagged_tile_expand_str(mask_shape, input_sizes)
+            expand = state.tile_strategy.jagged_tile_expand_str(
+                mask_shape, input_sizes, dim
+            )
         # Cast bool mask to float before expanding — Mosaic cannot
         # reshape bool vectors (e.g. vector<32xi1> → vector<32x1xi1>).
         mask = " & ".join(f"({term})" for term in mask_terms)

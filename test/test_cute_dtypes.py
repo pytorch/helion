@@ -14,15 +14,21 @@ from helion._compiler.cute import dtypes
 from helion._compiler.cute.backend import CuteBackend
 
 
-def test_pointer_table_differs_from_register_names_on_bool_only() -> None:
+def test_pointer_table_differs_from_register_names_on_bool_and_uint64() -> None:
+    """A bool is a ``Boolean`` register behind a ``Uint8`` pointer, and a
+    uint64 an unsigned register behind the ``Int64`` pointer its tensors
+    have always travelled as (a signed register would order and divide the
+    upper half of the range as negative numbers)."""
     assert set(dtypes.CUTLASS_POINTER_DTYPE_NAME) == set(dtypes.CUTLASS_DTYPE_NAME)
     differing = {
         dtype
         for dtype, name in dtypes.CUTLASS_POINTER_DTYPE_NAME.items()
         if dtypes.CUTLASS_DTYPE_NAME[dtype] != name
     }
-    assert differing == {torch.bool}
+    assert differing == {torch.bool, torch.uint64}
     assert dtypes.CUTLASS_POINTER_DTYPE_NAME[torch.bool] == "cutlass.Uint8"
+    assert dtypes.CUTLASS_POINTER_DTYPE_NAME[torch.uint64] == "cutlass.Int64"
+    assert dtypes.CUTLASS_DTYPE_NAME[torch.uint64] == "cutlass.Uint64"
 
 
 def test_register_names_agree_with_the_backend_dtype_str() -> None:
@@ -32,10 +38,10 @@ def test_register_names_agree_with_the_backend_dtype_str() -> None:
 
 
 def test_the_dtypes_spelled_as_another_type_are_read_from_the_table() -> None:
-    # uint64 is the signed integer of its width in generated code and the
-    # packed float4 dtype its raw byte; every other dtype keeps its sign,
-    # its width and its kind.
-    assert {torch.uint64, torch.float4_e2m1fn_x2} == dtypes.CUTLASS_RESPELLED_DTYPES
+    # The packed float4 dtype is its raw byte in generated code; every other
+    # dtype keeps its sign, its width and its kind (a uint64 value is a
+    # ``cutlass.Uint64`` register, behind an ``Int64`` pointer).
+    assert {torch.float4_e2m1fn_x2} == dtypes.CUTLASS_RESPELLED_DTYPES
 
 
 def test_standalone_launcher_carries_the_pointer_table() -> None:

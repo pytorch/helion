@@ -75,6 +75,9 @@ from ...language.scan_ops import _associative_scan
 from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_RESPELLED_DTYPES
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_buffer_read
+from .dtypes import cute_unsigned_read
 from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
@@ -508,6 +511,23 @@ _COMBINE_MIN_OPS = (torch.minimum, torch.ops.aten.minimum.default)
 _COMBINE_MAX_OPS = (torch.maximum, torch.ops.aten.maximum.default)
 
 
+def _cute_combine_result_dtypes(helper_graph_info: object) -> list[torch.dtype | None]:
+    """The dtype of each result of a scan's combine function, in the order of
+    its streams (None for a result that is no tensor)."""
+    from ..device_ir import HelperFunctionGraphInfo
+
+    assert isinstance(helper_graph_info, HelperFunctionGraphInfo)
+    output = next(n for n in helper_graph_info.graph.nodes if n.op == "output")
+    results = output.args[0]
+    if not isinstance(results, (tuple, list)):
+        results = [results]
+    dtypes: list[torch.dtype | None] = []
+    for result in results:
+        value = result.meta.get("val") if isinstance(result, torch.fx.Node) else None
+        dtypes.append(value.dtype if isinstance(value, torch.Tensor) else None)
+    return dtypes
+
+
 def _cute_inline_combine_graph(
     state: CodegenState,
     helper_graph_info: object,
@@ -621,12 +641,21 @@ def _cute_inline_combine_graph(
             # A cast the combine function writes, or type promotion adds:
             # ``right.float() > left.float()`` of int64 operands compares
             # their fp32 roundings, which values 1 apart above 2**24 share.
+            # The operand's dtype goes with it: a signed value narrower than
+            # an unsigned target is widened in its own signedness first
+            # (``cute_cast_text``).
             dtype = node.args[1]
             assert isinstance(dtype, torch.dtype)
+            source = node.args[0]
+            converted = (
+                source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+            )
             emit(
                 node,
-                env.backend.cast_expr(
-                    operand(node.args[0]), env.backend.dtype_str(dtype)
+                cute_cast_text(
+                    operand(source),
+                    env.backend.dtype_str(dtype),
+                    converted.dtype if isinstance(converted, torch.Tensor) else None,
                 ),
             )
         else:
@@ -708,7 +737,6 @@ def _cute_codegen_serial_scan(
     from ..ast_extension import expr_from_string
     from ..ast_extension import statement_from_string
     from ..compile_environment import CompileEnvironment
-    from ..device_ir import HelperFunctionGraphInfo
     from .indexing import CuteSortableLoad
 
     # Fake-tensor metadata lives on the per-stream input nodes (the scan node
@@ -763,17 +791,26 @@ def _cute_codegen_serial_scan(
     # Cast each loaded scalar to the *scanned* element dtype (``vals[i].dtype``):
     # the recovered load may have a different storage dtype than the value
     # entering the scan (e.g. the index stream is ``indices`` int64 but scanned
-    # as float32 after ``idxs.float()``).  Each load is guarded so an
+    # as float32 after ``idxs.float()``).  That conversion is the load's dtype
+    # to the scanned one, as ``.to`` writes it (``cute_cast_text``): a signed
+    # element that is narrower than an unsigned scanned dtype is not
+    # zero-extended.  Each load is guarded so an
     # out-of-range position (partial final tile) reads 0 instead of faulting.
     value_lines: list[str] = []
     for val_var, load, val in zip(value_vars, loads, vals, strict=True):
         scan_dtype_str = env.backend.dtype_str(val.dtype)
         load_dtype_str = env.backend.dtype_str(load.dtype)
         index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
-        load_expr = f"{load.tensor_name}[{', '.join(index_exprs)}]"
+        load_expr = cute_unsigned_read(
+            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
+        )
         mask_expr = " and ".join(f"({term})" for term in mask_terms)
         load_expr = f"({load_expr} if {mask_expr} else {load_dtype_str}(0))"
-        value_lines.append(f"    {val_var} = {scan_dtype_str}({load_expr})")
+        if load.dtype == val.dtype:
+            scanned = f"{scan_dtype_str}({load_expr})"
+        else:
+            scanned = cute_cast_text(load_expr, scan_dtype_str, load.dtype)
+        value_lines.append(f"    {val_var} = {scanned}")
 
     include_expr = _cute_scan_include_expr(axis, position, out_pos, reverse)
 
@@ -784,17 +821,18 @@ def _cute_codegen_serial_scan(
     )
     # A combine that returns another dtype than its stream's (`l.float() +
     # r.float()` of fp16 values) casts back, as the parallel scan's merge
-    # does: the loop carries each stream in its own dtype.
-    assert isinstance(helper_graph_info, HelperFunctionGraphInfo)
-    output = next(n for n in helper_graph_info.graph.nodes if n.op == "output")
-    outputs = output.args[0]
-    if not isinstance(outputs, (tuple, list)):
-        outputs = [outputs]
+    # does: the loop carries each stream in its own dtype.  The cast is the
+    # result's dtype to the stream's, as ``.to`` writes it.
     combine_exprs = [
-        env.backend.cast_expr(expr, env.backend.dtype_str(val.dtype))
-        if isinstance(out, torch.fx.Node) and out.meta["val"].dtype != val.dtype
+        cute_cast_text(expr, env.backend.dtype_str(val.dtype), result)
+        if result is not None and result != val.dtype
         else expr
-        for expr, out, val in zip(combine_exprs, outputs, vals, strict=True)
+        for expr, result, val in zip(
+            combine_exprs,
+            _cute_combine_result_dtypes(helper_graph_info),
+            vals,
+            strict=True,
+        )
     ]
     # Fold: when this position is included and we already have a running prefix,
     # combine; on the first included element seed the accumulator with the
@@ -928,8 +966,8 @@ def _combine_emitted_as_written(helper_graph_info: HelperFunctionGraphInfo) -> b
     kernel wrote (``torch.add(a, b, alpha=2)`` is emitted as ``a + b``; an
     emitted floating-point maximum drops a NaN on its left; operands of two
     element types are promoted by the DSL's rule, not PyTorch's; what is
-    computed from ``a.to(torch.uint64)`` is computed as ``cutlass.Int64``,
-    with the sign PyTorch has wrapped away), and nothing says that one is
+    computed from a packed fp4 value is computed on its raw byte), and
+    nothing says that one is
     associative: only the grouping a scan has gives the values it gave.
     """
     return _unsigned_warp_scan_refusal(helper_graph_info) is None
@@ -976,7 +1014,9 @@ def cute_rank_sort_lines(
 
     def reread(position: str) -> str:
         index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
-        expr = f"{load.tensor_name}[{', '.join(index_exprs)}]"
+        expr = cute_unsigned_read(
+            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
+        )
         mask_expr = " and ".join(f"({term})" for term in mask_terms)
         return f"({expr} if {mask_expr} else {dtype_str}(0))"
 
@@ -1133,10 +1173,10 @@ def _cute_warp_total(stream: _CuteScanStream, slot: str) -> str:
     (where ``_cute_scalar_load_expr`` restores the type), so the total takes
     its stream's type back before a combine reads it: one that joins the
     reloaded total with an unsigned value, as ``torch.maximum`` selects one
-    of the two, is refused when the kernel is first launched."""
-    if stream.dtype_str in CUTLASS_UNSIGNED_DTYPE_NAMES:
-        return f"{stream.dtype_str}({slot})"
-    return slot
+    of the two, is refused when the kernel is first launched.  Every unsigned
+    type is (``cute_unsigned_buffer_read``): a uint64 value is a
+    ``cutlass.Uint64``."""
+    return cute_unsigned_buffer_read(slot, stream.dtype_str)
 
 
 def _combine_keywords(helper_graph_info: HelperFunctionGraphInfo) -> list[str]:
@@ -1164,9 +1204,8 @@ def _combine_respelled_dtypes(
     as another type (``CUTLASS_RESPELLED_DTYPES``), each with its spelling.
 
     The combine emitter computes such a value in the spelled type, so a
-    combine function with one is not emitted as written:
-    ``a.to(torch.uint64)`` becomes ``cutlass.Int64(a)``, and the difference
-    of two such values is negative where PyTorch has wrapped it."""
+    combine function with one is not emitted as written: a packed
+    ``float4_e2m1fn_x2`` value is its raw byte, a ``cutlass.Uint8``."""
     return sorted(
         {
             f"{value.dtype} as {CUTLASS_DTYPE_NAME[value.dtype]}"
@@ -1201,7 +1240,7 @@ def _unsigned_warp_scan_refusal(
       this kind);
     - no value has an element type that generated code spells as another
       type (``_combine_respelled_dtypes``): what the function computes
-      from ``a.to(torch.uint64)`` it computes as ``cutlass.Int64``.
+      from a packed fp4 value it computes on its raw byte.
 
     The first two leave an unsigned scan across warps no way to write a
     factor: the refusals say what is not taken and advise nothing.
@@ -1676,11 +1715,19 @@ class _CuteScanEmitter:
             use = self.new_var("scan_use")
             self.emit(f"{use} = ({take}) and ({left_valid})")
         outs: list[str] = []
-        for stream, left_var, right_var, expr in zip(
-            streams, left, right, exprs, strict=True
+        results = _cute_combine_result_dtypes(self.helper_graph_info)
+        for stream, left_var, right_var, expr, result in zip(
+            streams, left, right, exprs, results, strict=True
         ):
             out = self.new_var("scan_out")
-            merged = f"{stream.dtype_str}({expr})"
+            if result is None or self.env.backend.dtype_str(result) == stream.dtype_str:
+                merged = f"{stream.dtype_str}({expr})"
+            else:
+                # The function returned another dtype than its stream's: its
+                # result is converted as ``.to`` converts it (a signed result
+                # that is narrower than an unsigned stream is not
+                # zero-extended).
+                merged = cute_cast_text(expr, stream.dtype_str, result)
             if right_valid is None:
                 self.emit(f"{out} = ({merged}) if ({use}) else ({right_var})")
             else:

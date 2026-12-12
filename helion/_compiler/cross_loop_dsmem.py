@@ -41,13 +41,15 @@ Candidates (``TileDependencyGraph.dsmem_candidates``: a load and its
 allocation's stores, every write of it in one earlier root) do not depend on
 the config.  Every size a rule reads takes this config's value
 (``CompileEnvironment.config_value``: block sizes, tunables and host helpers
-over them), never a size hint.  ``ConfigSpec.normalize`` turns off the entries
+over them), never a size hint.  ``ConfigSpec.normalize`` refuses the entries
 whose slab facts (``dsmem_slab_facts``) break a rule of the config alone (the
-cluster size, the slabs' bytes, one cluster size for every entry), and
-codegen checks the rest; an enabled entry that fails regenerates the kernel
-with it off (``DsmemFallback``, logged), and a reason of the whole config
-(the pipeline, packet dispatch, continuations, the cluster occupancy query)
-turns off every entry at once:
+cluster size, the slabs' bytes, one cluster size for every entry) as invalid,
+and codegen checks the rest: an enabled entry that breaks a rule makes the
+config invalid (``exc.InvalidConfig``; ``DsmemRefusal`` names the entry and
+the rule), so the autotuner drops the config and a pinned config fails
+loudly, never compiling with the entry quietly off; a reason of the whole
+config (the pipeline, packet dispatch, continuations, the cluster occupancy
+query) names every enabled entry:
 
 - C1 (the slab, ``dsmem_transports``): the stores and the load run once a
   task (in their root's own graph, outside any loop or branch) and at most 8
@@ -164,17 +166,16 @@ CLUSTER_FLAG = "helion_cluster_flag"
 _MAX_CHECKED_ELEMENTS = 1 << 22
 
 
-class DsmemFallback(exc.Base):
-    """Enabled dsmem transports failed a rule only codegen checks: regenerate
-    the kernel with their ``cross_loop_dsmem`` entries off (every enabled one
-    for a reason of the whole config)."""
+class DsmemRefusal(exc.InvalidConfig):
+    """Enabled dsmem transports break a rule only codegen checks: the config
+    is invalid (the autotuner drops it; a pinned config fails), naming the
+    entries (every enabled one for a reason of the whole config) and the
+    rule."""
 
     def __init__(self, indices: Iterable[int], reason: str) -> None:
-        super().__init__(reason)
         self.indices = tuple(sorted(indices))
-
-    def report(self) -> str:
-        return f"cross_loop_dsmem fallback: {self}"
+        entries = ", ".join(f"cross_loop_dsmem[{i}]" for i in self.indices)
+        super().__init__(f"{entries}: {reason}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -241,16 +242,14 @@ class DsmemTransport:
         the slab keeps 16 or 8 bytes aligned, else 1."""
         return self.slab.vec
 
-    def fallback(self, rule: str) -> DsmemFallback:
-        return DsmemFallback((self.index,), f"{self.name}: {rule}")
+    def refusal(self, rule: str) -> DsmemRefusal:
+        return DsmemRefusal((self.index,), f"{self.name}: {rule}")
 
 
-def config_fallback(
-    transports: Mapping[int, DsmemTransport], rule: str
-) -> DsmemFallback:
-    """Every entry of ``transports`` goes off at once (every enabled one for a
+def config_refusal(transports: Mapping[int, DsmemTransport], rule: str) -> DsmemRefusal:
+    """The refusal of every entry of ``transports`` (every enabled one, for a
     reason of the whole config)."""
-    return DsmemFallback((t.index for t in transports.values()), rule)
+    return DsmemRefusal((t.index for t in transports.values()), rule)
 
 
 def dsmem_transports(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
@@ -275,10 +274,10 @@ def dsmem_worker_count(device_function: DeviceFunction, num_sm: int) -> int:
     env = CompileEnvironment.current()
     size = cluster_size(transports)
     if env.device.type != "cuda":
-        raise config_fallback(transports, "C2: clusters need an NVIDIA CUDA device")
+        raise config_refusal(transports, "C2: clusters need an NVIDIA CUDA device")
     if size == 1:
         # A launch without clusters faults on its slabs' sends.
-        raise config_fallback(
+        raise config_refusal(
             transports, "C2: local or replicated slabs without a cluster transport"
         )
     try:
@@ -286,12 +285,12 @@ def dsmem_worker_count(device_function: DeviceFunction, num_sm: int) -> int:
         capacity = get_cluster_capacity(env.device, size)
     except RuntimeError as error:
         # E.g. a cluster size the device (a MIG slice) cannot launch.
-        raise config_fallback(transports, f"C2: {error}") from None
+        raise config_refusal(transports, f"C2: {error}") from None
     workers = cluster_workers(
         num_sm, capacity, size, env.settings.persistent_reserved_sms
     )
     if workers < size:
-        raise config_fallback(
+        raise config_refusal(
             transports, f"C2: clusters of {size} keep {capacity} SMs resident"
         )
     return workers
@@ -364,10 +363,10 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
     device_ir = HostFunction.current().device_ir
     enabled = [
         index for index, flag in enumerate(flags) if flag
-    ]  # the entries a reason of the whole config turns off
+    ]  # the entries a reason of the whole config refuses
     if config.cross_loop_pipeline == "barrier":
         # Phase loops: no task lanes to put a key's tasks on one cluster.
-        raise DsmemFallback(enabled, "C2: cross_loop_pipeline='barrier'")
+        raise DsmemRefusal(enabled, "C2: cross_loop_pipeline='barrier'")
     transports: dict[int, DsmemTransport] = {}
     layout = DsmemLayout()
     for index, ((stores, load), flag) in enumerate(
@@ -378,7 +377,7 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
         name = load.tensor_name or f"allocation {load.allocation_id}"
         refusal = _static_refusal(stores, load, device_ir.root_ids)
         if refusal is not None:
-            raise DsmemFallback((index,), f"{name}: C1: {refusal}")
+            raise DsmemRefusal((index,), f"{name}: C1: {refusal}")
         slab = _slab(
             stores,
             load,
@@ -386,7 +385,7 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
             lambda value: config_int(value, config),
         )
         if isinstance(slab, str):
-            raise DsmemFallback((index,), f"{name}: C1: {slab}")
+            raise DsmemRefusal((index,), f"{name}: C1: {slab}")
         family = graph.task_families[load.root]
         unread = _unread_axes(
             load,
@@ -398,13 +397,13 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
             slab.size, [_axis_tasks(family, axis, config) for axis in unread]
         )
         if not replicated and len(unread) > (slab.size > 1):
-            raise DsmemFallback(
+            raise DsmemRefusal(
                 (index,), f"{name}: C1: consumer root axes the load does not index"
             )
         cluster = 1 if replicated else slab.size
         refusal = layout.refusal(cluster, slab.nbytes)
         if refusal is not None:
-            raise DsmemFallback((index,), f"{name}: C1: {refusal}")
+            raise DsmemRefusal((index,), f"{name}: C1: {refusal}")
         buffer, barrier = layout.take(cluster, slab.nbytes)
         transports[load.access_id] = DsmemTransport(
             index=index,
@@ -542,6 +541,15 @@ def _static_refusal(
         return "not 32-bit elements"
     if any(access.has_explicit_mask for access in accesses):
         return "a masked access"
+    if not all(access.layout_is_symbolically_exact for access in accesses):
+        # Such as an argument another overlaps at run time: the call places it.
+        return "a tensor whose place in its allocation is unknown"
+    if any(access.new_axes for access in accesses):
+        # The slab's strides are per dim of the tensor, and the send and
+        # the receive pair them with the entries of the subscript
+        # (``triton.dsmem._slab_offsets``), which has one entry more per
+        # new axis.
+        return "a subscript with a new axis"
     return None
 
 
@@ -742,9 +750,9 @@ def dsmem_slab_facts(
 
     facts: list[DsmemSlabFacts | None] = []
     for stores, load in graph.dsmem_candidates:
+        name = load.tensor_name or f"allocation {load.allocation_id}"
         if (refusal := _static_refusal(stores, load, root_ids)) is not None:
-            name = load.tensor_name or f"allocation {load.allocation_id}"
-            facts.append(DsmemSlabFacts((), (), refusal=f"{name}: C1: {refusal}"))
+            facts.append(DsmemSlabFacts((), (), refusal=f"C1: {refusal}", name=name))
             continue
         numel, tiles = factors(load), tuple(map(factors, stores))
         # A load of the whole allocation is replicated or not by its consumer
@@ -765,6 +773,7 @@ def dsmem_slab_facts(
                 numel=cast("tuple[object, ...]", numel),
                 tiles=cast("tuple[tuple[object, ...], ...]", tiles),
                 axes=axes,
+                name=name,
             )
         )
     return tuple(facts)
@@ -856,7 +865,7 @@ def check_dispatch(
                 *(() if transport.replicated else ((consumer, (True, producer)),)),
             ):
                 if roles.setdefault(root, role) != role:
-                    raise transport.fallback("C2: a root in two cluster roles")
+                    raise transport.refusal("C2: a root in two cluster roles")
             # ``dsmem_worker_count`` keeps every worker resident in whole
             # clusters.
             assert workers % size == 0, (workers, size)
@@ -865,7 +874,7 @@ def check_dispatch(
                 for t in transports.values()
                 if t.producer_root == producer
             ):
-                raise transport.fallback(
+                raise transport.refusal(
                     "C2: a producer root of replicated and other slabs"
                 )
             if transport.replicated:
@@ -878,7 +887,7 @@ def check_dispatch(
                 )
                 every = torch.arange(transport.numel, device="cpu")
                 if not _key_matches(stored, *loaded, every):
-                    raise transport.fallback(
+                    raise transport.refusal(
                         "C2: the producer tasks write other than the slab once"
                     )
                 continue
@@ -887,11 +896,11 @@ def check_dispatch(
             producers = _task_count(transport, producer, geometries)
             consumers = _task_count(transport, consumer, geometries)
             if producers > workers:
-                raise transport.fallback("C2: a producer root of more than one wave")
+                raise transport.refusal("C2: a producer root of more than one wave")
             if producers != (
                 consumers if transport.per_rank or transport.local else size * consumers
             ):
-                raise transport.fallback(
+                raise transport.refusal(
                     f"C2: {producers} producer tasks for {consumers} consumer tasks"
                 )
             stored = _task_elements(transport, "store", config, domains, geometries)
@@ -904,7 +913,7 @@ def check_dispatch(
                         transport, transports, accepted, consumer_multipliers, producers
                     )
                 ):
-                    raise transport.fallback(
+                    raise transport.refusal(
                         "C2: a consumer task reads other than what the producer"
                         " task of its CTA writes"
                     )
@@ -918,14 +927,14 @@ def check_dispatch(
                     geometries[consumer], transport.consumer_axis, size
                 )
                 if consumer_multiplier is None:
-                    raise transport.fallback(
+                    raise transport.refusal(
                         f"C2: the consumer root's split axis is not {size} tasks"
                     )
                 if (
                     consumer_splits.setdefault(consumer, consumer_multiplier)
                     != consumer_multiplier
                 ):
-                    raise transport.fallback(
+                    raise transport.refusal(
                         "C2: per-rank slabs of one consumer root on different axes"
                     )
                 consumer_task = _split_task_of(size, consumer_multiplier)
@@ -959,13 +968,13 @@ def check_dispatch(
                 ):
                     matching.append(multiplier)
             if not matching:
-                raise transport.fallback(
+                raise transport.refusal(
                     f"C2: no axis of {size} producer tasks whose tasks of one key"
                     " write exactly what that key's consumer task reads"
                 )
             common = [m for m in accepted.get(producer, matching) if m in matching]
             if not common:
-                raise transport.fallback(
+                raise transport.refusal(
                     "C2: allocations of one producer root split on different axes"
                 )
             accepted[producer] = common
@@ -998,12 +1007,12 @@ def check_replicated(transport: DsmemTransport, graph: TileDependencyGraph) -> N
     stored = {store.allocation_id for store in stores}
     for access in accesses:
         if access.is_atomic or access.owner_rank is not None:
-            raise transport.fallback(
+            raise transport.refusal(
                 "C2: an atomic or cross-rank access in a replicated slab's"
                 " producer root"
             )
         if access.kind == "load" and access.allocation_id in stored:
-            raise transport.fallback(
+            raise transport.refusal(
                 "C2: a replicated slab's producer root reads what it stores"
             )
     for edge in graph.edges:
@@ -1013,19 +1022,19 @@ def check_replicated(transport: DsmemTransport, graph: TileDependencyGraph) -> N
             if dependency.kind is not TileDependencyKind.READ_AFTER_WRITE or (
                 graph.transport(dependency) not in ("counter", "cluster")
             ):
-                raise transport.fallback(
+                raise transport.refusal(
                     "C2: a later root's write after a replicated slab's producer"
                     " root's access"
                 )
     if not all(_once_a_task(graph, store) for store in stores):
-        raise transport.fallback(
+        raise transport.refusal(
             "C2: a replicated slab's producer root stores in a loop"
         )
     for first, second in combinations(stores, 2):
         if first.allocation_id == second.allocation_id and not _stored_apart(
             first, second
         ):
-            raise transport.fallback(
+            raise transport.refusal(
                 "C2: a replicated slab's producer root may store an element twice"
             )
 
@@ -1135,7 +1144,7 @@ def _task_count(
     """The tasks of ``root`` (static counts only)."""
     axis_order, counts, _ = geometries[root]
     if not all(isinstance(counts[axis], int) for axis in axis_order):
-        raise transport.fallback("C2: a dynamic task count")
+        raise transport.refusal("C2: a dynamic task count")
     return math.prod(counts[axis] for axis in axis_order)  # pyrefly: ignore [no-matching-overload]
 
 
@@ -1201,7 +1210,7 @@ def _access_elements(
         transport.numel // transport.slab.size if kind == "store" else transport.numel
     )
     if tasks * touched > _MAX_CHECKED_ELEMENTS:
-        raise transport.fallback("C2: too many elements to check")
+        raise transport.refusal("C2: too many elements to check")
     coordinate_symbols = {coordinate_axis_symbol(axis) for axis in axis_order}
 
     def resolved(expr: object) -> sympy.Expr | None:
@@ -1238,11 +1247,11 @@ def _access_elements(
         config,
     )
     if None in intervals:
-        raise transport.fallback(
+        raise transport.refusal(
             f"C2: the {kind}'s interval of subscript {intervals.index(None)} is unknown"
         )
     if tensor_strides is None or storage_offset is None:
-        raise transport.fallback(
+        raise transport.refusal(
             f"C2: the {kind}'s strides or offset from the load's view are dynamic"
         )
     out = []

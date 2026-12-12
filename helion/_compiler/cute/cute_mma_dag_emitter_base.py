@@ -30,6 +30,7 @@ import torch
 from ...language import memory_ops
 from ..ast_extension import clone_ast
 from ..compile_environment import CompileEnvironment
+from ..host_function import named_symbol
 from ._ast_pass_utils import substitute_names
 from .cute_mma_dag import AXIS_LEAD
 from .cute_mma_dag import AXIS_LOOP
@@ -42,6 +43,7 @@ from .cute_mma_dag import Axis
 from .cute_mma_dag import Loop
 from .cute_mma_dag import MmaDagPlan
 from .cute_mma_dag import Operand
+from .cute_mma_dag import Subscript
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_pointwise
 from .cute_mma_dag import _node_inputs
@@ -1785,10 +1787,34 @@ class MmaDagEmitterBase:
                     values[symbols[symbol]], integer=True
                 )
             else:
-                replacements[symbol] = sympy.Symbol(
-                    self.df.sympy_expr(symbol), integer=True
-                )
+                replacements[symbol] = named_symbol(symbol, self.df.sympy_expr(symbol))
         return self.env.backend.sympy_printer_expr(expr.xreplace(replacements))
+
+    def scalar(self, subscript: Subscript, values: dict[int, str] | str) -> str:
+        """The coordinate of a scalar subscript at the loop indices ``values``
+        (``uniform``): its expression, counted from the end of its dim where
+        the entry can be negative (``Subscript.end``).
+
+        Only a value inside ``[-size, 0)`` changes; one below ``-size`` is
+        used as it is, as the generic lowering's select uses it
+        (``scalar_index_from_the_end``).  A literal with a static size is
+        the coordinate itself.  Anything else is the select, in 64 bits: the
+        DSL takes a conditional expression whose two values have one type,
+        and an int argument, a loop's value and a size that is not static
+        differ."""
+        assert subscript.expr is not None
+        end = subscript.end
+        if end is None:
+            return self.uniform(subscript.expr, values)
+        if isinstance(subscript.expr, sympy.Integer) and isinstance(end, sympy.Integer):
+            value, size = int(subscript.expr), int(end)
+            return str(value + size if -size <= value < 0 else value)
+        index = f"cutlass.Int64({self.uniform(subscript.expr, values)})"
+        size_text = f"cutlass.Int64({self.uniform(end, {})})"
+        return (
+            f"({index} + {size_text} if {index} < 0 and {index} + {size_text} >= 0"
+            f" else {index})"
+        )
 
     def bound(self, value: object) -> str:
         if isinstance(value, torch.fx.Node):
@@ -2044,9 +2070,8 @@ class MmaDagEmitterBase:
                         continue
                     terms.append(f"cutlass.Int64({self.axis_base(axis)}) * {scale}")
                 elif not subscript.loop_dependent:
-                    assert subscript.expr is not None
                     terms.append(
-                        f"cutlass.Int64({self.uniform(subscript.expr, {})}) * {scale}"
+                        f"cutlass.Int64({self.scalar(subscript, {})}) * {scale}"
                     )
             self.base_vars[access.node] = self.bind("md_base", " + ".join(terms))
             if access.node in scalar_nodes:
@@ -2089,9 +2114,8 @@ class MmaDagEmitterBase:
         for subscript, stride in zip(access.subscripts, access.strides, strict=True):
             scale = stride * es
             if subscript.kind == "scalar" and subscript.loop_dependent:
-                assert subscript.expr is not None
                 terms.append(
-                    f"cutlass.Int64({self.uniform(subscript.expr, values)}) * {scale}"
+                    f"cutlass.Int64({self.scalar(subscript, values)}) * {scale}"
                 )
             elif subscript.kind == "axis":
                 axis = subscript.axis

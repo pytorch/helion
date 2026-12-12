@@ -819,7 +819,9 @@ def region_merge_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         # (``_merged_split``).
         split = (
             None
-            if aux_regions or not surface.region_split_k_choices(state)
+            if aux_regions
+            or state.region_phase_deps
+            or not surface.region_split_k_choices(state)
             else _merged_split(state, bm, bn, bk, pairs_per_wave, greedy=False)
         )
         if split is not None:
@@ -829,7 +831,11 @@ def region_merge_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     {**twin.config, TCGEN05_REGION_SPLIT_K_CONFIG_KEY: split}
                 )
             )
-        if aux_regions or not surface.region_clc_plain(state):
+        if (
+            aux_regions
+            or state.region_phase_deps
+            or not surface.region_clc_plain(state)
+        ):
             continue
         # The CLC twin (``persistent_clc``) takes the tile on which greedy
         # dealing gains most over the static sweep (``_merged_dealing_gain``,
@@ -5360,11 +5366,13 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     for member_major in forms:
         for bm, cluster_m in tiles:
             bn = narrowed(bm, cluster_m, member_major)[0]
-            if cluster_m == 1 and member_major:
-                # the one-CTA persistent member-major launch runs whole tiles
-                # only: narrow bn to a divisor of N (e.g. 48 rows from 32 down
-                # to 16, or 24 from 16 to 8), and skip if an edge remains
-                if isinstance(n_extent, int):
+            if cluster_m == 1:
+                # One-CTA persistent member launches (both stacked and
+                # member-major) run whole tiles only: narrow bn to a divisor of
+                # N for member-major (e.g. 48 rows from 32 down to 16), and skip
+                # any one-CTA seed that still leaves an output edge (repair moves
+                # partial-output members to the two-CTA pair).
+                if member_major and isinstance(n_extent, int):
                     while bn // 2 >= n_low and n_extent % bn != 0:
                         bn //= 2
                 if any(
@@ -5399,6 +5407,8 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 **base,
                 "block_sizes": block_sizes,
                 "pid_type": "persistent_interleaved",
+                TCGEN05_STRATEGY_CONFIG_KEY: "role_local_monolithic",
+                TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: "static_persistent",
                 "l2_groupings": [1]
                 * len(cast("list[int]", base.get("l2_groupings", [1]))),
                 "tcgen05_cluster_m": cluster_m,

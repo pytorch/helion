@@ -12,9 +12,16 @@ from typing import cast
 
 from packaging import version
 import torch
+from torch._inductor.codegen.triton import TritonPrinter
 from torch._inductor.runtime.hints import DeviceProperties
 
 from ._utils import triton_is_available
+
+# Whether the installed Inductor prints the floor, the ceiling and the
+# truncation of a scalar through one method, ``_print_rounding_to_int``, and
+# its helper ``triton_helpers.rounding_to_int``.  A PyTorch without them
+# prints ``libdevice.floor(x).to(index_dtype)`` in a method of each rounding.
+INDUCTOR_ROUNDS_BY_HELPER = hasattr(TritonPrinter, "_print_rounding_to_int")
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

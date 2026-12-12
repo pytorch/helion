@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
+import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
+from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import import_path
@@ -16,11 +20,15 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
 datadir = Path(__file__).parent / "data"
 basic_kernels = import_path(datadir / "basic_kernels.py")
+host_scale = 3
 
 
 @helion.kernel
@@ -30,6 +38,566 @@ def cast_after_div(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
         a = x[tile].to(torch.float32)
         p = a / (1 + torch.exp(-a))
         out[tile] = p.to(ref.dtype)
+    return out
+
+
+def _global_statement(x: torch.Tensor) -> torch.Tensor:
+    global host_scale
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * host_scale
+    return out
+
+
+def _global_bound(x: torch.Tensor) -> torch.Tensor:
+    global host_scale
+    host_scale = 5
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * host_scale
+    return out
+
+
+def _global_in_a_dead_branch(x: torch.Tensor) -> torch.Tensor:
+    if False:
+        global host_scale
+    host_scale = 5
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * host_scale
+    return out
+
+
+def _global_in_a_dead_device_branch(
+    x: torch.Tensor, enabled: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if enabled:
+            global host_scale
+            host_scale = 5
+        out[tile] = x[tile] * host_scale
+    return out
+
+
+def _dict_with_unpacked_entries(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    """``x * 3 + 1``, with the dict built in host code or in the device loop."""
+    defaults = {"scale": 3, "offset": 0}
+    override = {"scale": 3}
+    host_options = {**defaults, "offset": 1}
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if form == "host":
+            options = host_options
+        elif form == "device_first":
+            options = {**defaults, "offset": 1}
+        else:
+            options = {"scale": 7, "offset": 1, **override}
+        out[tile] = x[tile] * options["scale"] + options["offset"]
+    return out
+
+
+def _dict_entries_in_order(x: torch.Tensor) -> torch.Tensor:
+    """``x * 100 + (x + 1)``: Python evaluates the entries of a dict in
+    order, each key before its value, so ``before`` holds ``x`` as it was
+    and the entry whose key adds one holds ``x`` after that."""
+    x = x.clone()
+    out = torch.empty_like(x)
+
+    def add_one(tile):
+        x[tile] += 1
+        return "after"
+
+    for tile in hl.tile(x.size(0)):
+        entries = {"before": x[tile], add_one(tile): x[tile]}
+        out[tile] = entries["before"] * 100 + entries["after"]
+    return out
+
+
+def _host_dict_key_before_value(x: torch.Tensor) -> torch.Tensor:
+    """``x + 2``: the key of the host dict's entry binds ``n`` before the
+    entry's value reads it."""
+    out = torch.empty_like(x)
+    n = 1
+    options = {(n := 2): n}
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + options[2]
+    return out
+
+
+def _runtime_number_in_a_device_comprehension(
+    x: torch.Tensor, n: int, form: hl.constexpr
+) -> torch.Tensor:
+    """``x`` times a number that only the run knows, read as an element of a
+    comprehension in the device loop: ``factor``, which is 2 or 3 by a
+    tensor's value; the integer argument ``n``; the tile's block size."""
+    factor = 2
+    if x.sum() > 1000000:
+        factor = 3
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if form == "branch":
+            numbers = [factor for _ in (0,)]
+        elif form == "argument":
+            numbers = [n for _ in (0,)]
+        else:
+            numbers = [tile.block_size for _ in (0,)]
+        out[tile] = x[tile] * numbers[0]
+    return out
+
+
+def _no_items() -> tuple[int, ...]:
+    return ()
+
+
+def _empty_tuples_in_sums(x: torch.Tensor) -> torch.Tensor:
+    """``x + 5``: the lengths of two tuples that a call's empty tuple is
+    added to."""
+    empty: list[int] = []
+    pair, triple = (2, 3), (2, 3, 4)
+    two = len(pair + tuple(empty))
+    three = len(triple + _no_items())
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + (two + three)
+    return out
+
+
+def _length_of_a_copy(x: torch.Tensor, items: tuple[int, ...]) -> torch.Tensor:
+    """``x`` plus the number of positive items after the first: the length
+    of a call's result whose items only the run knows."""
+    kept = [c for c in items if c > 0]
+    n = len(list(kept[1:]))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + n
+    return out
+
+
+def _tile_loop_in_a_function_that_device_code_calls(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x)
+
+    def add_one(row):
+        for cols in hl.tile(x.size(1)):
+            out[row, cols] = x[row, cols] + 1
+
+    for row in hl.grid(x.size(0)):
+        add_one(row)
+    return out
+
+
+def _grid_loop_in_a_function_that_device_code_calls(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x[:, 0])
+
+    def total(value, rows):
+        for col in hl.grid(x.size(1)):
+            value = value + x[rows, col]
+        return value
+
+    for rows in hl.tile(x.size(0)):
+        out[rows] = total(x[rows, 0] * 0, rows)
+    return out
+
+
+def _jagged_tile_loop_in_a_function_that_device_code_calls(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    out = torch.zeros_like(x[:, 0])
+
+    def total(value, rows, lengths):
+        for cols in hl.jagged_tile(lengths):
+            mask = cols.index[None, :] < lengths[:, None]
+            loaded = hl.load(
+                x, [rows.index[:, None], cols.index[None, :]], extra_mask=mask
+            )
+            value = value + loaded.sum(dim=-1)
+        return value
+
+    for rows in hl.tile(x.size(0)):
+        lengths = x[rows, 0].to(torch.int64) % 4
+        out[rows] = total(x[rows, 0] * 0, rows, lengths)
+    return out
+
+
+def _bind_and_interpret(fn, *args: object) -> tuple[str, torch.Tensor | None]:
+    """The code generated for ``fn`` bound on the CPU and, for Triton, what
+    it computes when it runs through Triton's CPU interpreter."""
+    with cpu_target():
+        bound = cpu_bind(helion.kernel(fn, static_shapes=True), args)
+        code = bound.to_code(bound.config_spec.default_config())
+    if bound.settings.backend != "triton":
+        return code, None
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        result = interpret_triton_selection(
+            code, args, Path(tmp) / "kernel.py", monkeypatch
+        )
+    assert isinstance(result, torch.Tensor)
+    return code, result
+
+
+def _loop_over_nothing(
+    x: torch.Tensor, nothing: tuple[torch.Tensor, ...], form: hl.constexpr
+) -> torch.Tensor:
+    """``x * 2`` in Python: a loop over a sequence without elements runs
+    nothing."""
+    out = torch.empty_like(x)
+    factor = 2
+    if form == "range":
+        for _ in range(0):
+            factor = 3
+    elif form == "shape":
+        for size in x.shape[1:]:
+            factor = factor * size
+    elif form == "display":
+        for _ in ():
+            factor = 3
+    elif form == "argument":
+        for _ in nothing:
+            factor = 3
+    elif form == "comprehension":
+        factor += len([1 for _ in nothing])
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile] * factor
+        if form == "device loop":
+            for value in nothing:
+                acc = acc + value[tile]
+        elif form == "device comprehension":
+            acc = acc + sum([value[tile] for value in nothing])
+        out[tile] = acc
+    return out
+
+
+def _loop_over_a_slice_of_run_time_contents(x: torch.Tensor) -> torch.Tensor:
+    """``x * 7`` in Python: the slice holds 2 and 3."""
+    out = torch.empty_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    factor = 2
+    for item in kept[1:]:
+        factor = factor + item
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _loop_over_no_survivor(x: torch.Tensor) -> torch.Tensor:
+    """``x * 2``: the sequence has no element when the kernel runs, and the
+    compiler holds it for one of run-time contents."""
+    out = torch.empty_like(x)
+    kept = [item for item in (1, 2) if x.sum() > 1000000]
+    for _ in kept:
+        pass
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * 2
+    return out
+
+
+def _max_of_a_slice_of_run_time_contents(x: torch.Tensor) -> torch.Tensor:
+    """``x * 3`` in Python: the slice holds 2 and 3."""
+    out = torch.empty_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    factor = max(kept[1:])
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _min_of_a_slice_of_run_time_contents(x: torch.Tensor) -> torch.Tensor:
+    """``x * 2`` in Python: the slice holds 2 and 3."""
+    out = torch.empty_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    factor = min(kept[1:])
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _len_with_two_arguments_of_a_slice_of_run_time_contents(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """Python raises ``TypeError``, whatever the slice holds."""
+    out = torch.empty_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    factor = len(kept[1:], 0)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _max_with_a_key_of_a_slice_of_run_time_contents(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """Python raises ``TypeError`` for the key, on the slice's 2 and 3; the
+    stand-in holds nothing to call the key for."""
+    out = torch.empty_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    factor = max(kept[1:], key=5)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _max_of_a_sequence_known_to_be_empty(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``ValueError``: the slice holds nothing in every run."""
+    out = torch.empty_like(x)
+    sizes = (1, 2, 3)
+    factor = max(sizes[3:])
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _max_with_a_key_that_is_no_function(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``TypeError``: the list holds elements, and the key is
+    called for them."""
+    out = torch.empty_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    factor = max(kept, key=5)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _device_loop_with_else(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    """``(x + 3) * 2`` over a tuple and ``(x + 3) * 10`` over a range, in
+    Python: a loop without ``break`` runs its ``else`` block."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        if form == "tuple":
+            for v in (1, 2):
+                acc = acc + v
+            else:
+                acc = acc * 2
+        else:
+            for _ in range(3):
+                acc = acc + 1
+            else:
+                acc = acc * 10
+        out[tile] = acc
+    return out
+
+
+def _device_loop_with_else_in_a_branch_that_never_runs(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """``x + 3``.  The lowering unrolls the outer loop with each value and
+    drops the branch; type propagation types it once, for both."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for value in (1, 2):
+            if value == 3:
+                for inner in (1, 2):
+                    acc = acc + inner
+                else:
+                    acc = acc * 2
+            acc = acc + value
+        out[tile] = acc
+    return out
+
+
+def _append_five(items: list[int]) -> None:
+    items.append(5)
+
+
+def _set_key_b(entries: dict[str, int]) -> None:
+    entries["b"] = 5
+
+
+def _clear(items: list[int]) -> None:
+    items.clear()
+
+
+def _call_adds_an_item_to_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """``x + 2`` in Python: the list holds two items after the call."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [1]
+        _append_five(items)
+        out[tile] = x[tile] + len(items)
+    return out
+
+
+def _call_adds_a_key_to_a_dict_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """``x + 2`` in Python: the dict holds two keys after the call."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        entries = {"a": 1}
+        _set_key_b(entries)
+        out[tile] = x[tile] + len(entries)
+    return out
+
+
+def _call_clears_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """``x``: the list is empty after the call."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [1, 2]
+        _clear(items)
+        out[tile] = x[tile] + len(items)
+    return out
+
+
+def _index_past_the_end_of_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``IndexError``: the list holds two items and no call
+    changes it."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [x[tile], x[tile]]
+        acc = x[tile]
+        for i in hl.static_range(3):
+            acc = acc + items[i]
+        out[tile] = acc
+    return out
+
+
+def _index_past_the_end_of_a_tuple_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``IndexError``, as for the list."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = (x[tile], x[tile])
+        acc = x[tile]
+        for i in hl.static_range(3):
+            acc = acc + items[i]
+        out[tile] = acc
+    return out
+
+
+def _last_item_of_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """``x + 2``: a call reads the list, and the last item is read by a
+    negative index."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [1, 2]
+        out[tile] = x[tile] + len(items) - items[-2] + items[-1] - 1
+    return out
+
+
+def _remove_key_a(entries: dict[str, int]) -> None:
+    entries.pop("a")
+
+
+def _index_before_the_start_of_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``IndexError``: the third read is ``items[-3]`` of two
+    items."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [1, 2]
+        acc = x[tile]
+        for i in hl.static_range(3):
+            acc = acc + items[-i - 1]
+        out[tile] = acc
+    return out
+
+
+def _assignment_past_the_end_of_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``IndexError``: the list has no third item to assign."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [x[tile], x[tile]]
+        for i in hl.static_range(3):
+            items[i] = x[tile] + 1
+        out[tile] = items[0] + items[1]
+    return out
+
+
+def _assignment_by_a_literal_past_the_end_of_a_list(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``IndexError``.  The index is a literal, so type
+    propagation comes to it before the lowering does."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [x[tile], x[tile]]
+        items[2] = x[tile] + 1
+        out[tile] = items[0] + items[1]
+    return out
+
+
+def _item_of_a_list_that_a_call_cleared(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``IndexError``: the list is empty after the call."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [1, 2]
+        _clear(items)
+        out[tile] = x[tile] + items[0]
+    return out
+
+
+def _key_that_a_call_removed_from_a_dict(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``KeyError``: the call removes the key."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        entries = {"a": 1, "b": 2}
+        _remove_key_a(entries)
+        out[tile] = x[tile] + entries["a"]
+    return out
+
+
+def _string_index_of_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``TypeError``: a list takes no string for an index."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [1, 2]
+        out[tile] = x[tile] + items["a"]
+    return out
+
+
+def _assignment_by_a_string_index_of_a_list(x: torch.Tensor) -> torch.Tensor:
+    """Python raises ``TypeError``, as for the read."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [x[tile], x[tile]]
+        items["a"] = x[tile] + 1
+        out[tile] = items[0]
+    return out
+
+
+def _assignments_within_a_list_of_device_code(x: torch.Tensor) -> torch.Tensor:
+    """``x * 2 + 1``: both items are assigned, the second by a negative
+    index."""
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [x[tile], x[tile]]
+        for i in hl.static_range(2):
+            items[-i] = x[tile] + i
+        out[tile] = items[0] + items[1]
+    return out
+
+
+def _index_of_an_item_that_a_host_call_added(x: torch.Tensor) -> torch.Tensor:
+    """``x + 8`` in Python: the list holds 1, 2 and 5 after the call."""
+    out = torch.zeros_like(x)
+    items = [1, 2]
+    _append_five(items)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for i in hl.static_range(3):
+            acc = acc + items[i]
+        out[tile] = acc
+    return out
+
+
+def _item_of_a_slice_of_run_time_contents(x: torch.Tensor) -> torch.Tensor:
+    """``x + 3`` in Python: the slice holds 2 and 3."""
+    out = torch.zeros_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    factor = kept[1:][1]
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + factor
+    return out
+
+
+def _assignment_into_a_list_of_run_time_contents(x: torch.Tensor) -> torch.Tensor:
+    """``x + 7`` in Python: the list holds three items when the kernel
+    runs.  The compiler holds a stand-in for its contents."""
+    out = torch.zeros_like(x)
+    kept = [item for item in (1, 2, 3) if x.sum() > 0]
+    kept[2] = 7
+    factor = kept[2]
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + factor
     return out
 
 
@@ -470,6 +1038,551 @@ class TestGenerateAst(RefEagerTestBase, TestCase):
             torch.testing.assert_close(
                 result, torch.div(x, y, rounding_mode="trunc"), atol=0, rtol=0
             )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestStatementsWithListsOfOtherThings(RefEagerTestDisabled, TestCase):
+    """Statements whose syntax tree has a list that holds no nodes: the None
+    key of a dict's ``**`` entry, the names of a ``global`` statement.
+    Generating the wrapper took every item of a list for a node, and the
+    device lowering took the None for a key."""
+
+    def _compile(self, fn, *args: object) -> tuple[str, torch.Tensor | None]:
+        return _bind_and_interpret(fn, *args)
+
+    def test_dict_with_unpacked_entries(self):
+        x = torch.arange(8.0)
+        for form in ("host", "device_first", "device_last"):
+            with self.subTest(form=form):
+                _, result = self._compile(_dict_with_unpacked_entries, x, form)
+                if result is not None:
+                    torch.testing.assert_close(result, x * 3 + 1, rtol=0, atol=0)
+
+    def test_dict_entries_are_evaluated_in_order(self):
+        x = torch.arange(8.0)
+        _, result = self._compile(_dict_entries_in_order, x)
+        if result is not None:
+            torch.testing.assert_close(result, x * 100 + (x + 1), rtol=0, atol=0)
+
+    def test_host_dict_types_a_key_before_its_value(self):
+        """The kernel is compiled from the types of a host dict's entries:
+        typed value first, ``{(n := 2): n}`` held the 1 that ``n`` was."""
+        x = torch.arange(8.0)
+        python = helion.kernel(
+            _host_dict_key_before_value, ref_mode=helion.RefMode.EAGER
+        )(x)
+        torch.testing.assert_close(python, x + 2, rtol=0, atol=0)
+        _, result = self._compile(_host_dict_key_before_value, x)
+        if result is not None:
+            torch.testing.assert_close(result, python, rtol=0, atol=0)
+
+    def test_global_statement_in_host_code_is_refused(self):
+        """The wrapper is another module than the kernel's: it reads that
+        module's globals through it and binds names of its own.  The
+        statement holds for the whole function, also from a branch that is
+        never taken."""
+        x = torch.arange(8.0)
+        for fn in (_global_statement, _global_bound, _global_in_a_dead_branch):
+            with (
+                self.subTest(kernel=fn.__name__),
+                self.assertRaisesRegex(exc.StatementNotSupported, "Global"),
+            ):
+                self._compile(fn, x)
+
+    def test_global_statement_in_a_dead_device_branch_compiles(self):
+        """The lowering drops the branch with the statement, as before."""
+        x = torch.arange(8.0)
+        code, result = self._compile(_global_in_a_dead_device_branch, x, False)
+        # The wrapper reads the global of the kernel's module.
+        self.assertIn("_source_module.host_scale", code)
+        if result is not None:
+            torch.testing.assert_close(result, x * 3, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestRunTimeNumbersInDeviceComprehensions(RefEagerTestDisabled, TestCase):
+    """An element of a comprehension in a device loop that is a symbolic
+    integer was replaced by ``int()`` of it.  For a number that only the
+    run knows that is no value of the run: the first call's argument, the
+    placeholder of a number merged over a branch (8192), the hint of a
+    block size (64)."""
+
+    def test_merged_over_a_branch(self):
+        x = torch.arange(8.0)
+        code, result = _bind_and_interpret(
+            _runtime_number_in_a_device_comprehension, x, 5, "branch"
+        )
+        self.assertNotIn("8192", code)
+        if result is not None:
+            torch.testing.assert_close(result, x * 2, rtol=0, atol=0)
+
+    def test_integer_argument(self):
+        """Bound with 5, the kernel serves a call with 7: integer arguments
+        are keyed by their type."""
+        x = torch.arange(8.0)
+        fn = _runtime_number_in_a_device_comprehension
+        with cpu_target():
+            bound = cpu_bind(helion.kernel(fn, static_shapes=True), (x, 5, "argument"))
+            code = bound.to_code(bound.config_spec.default_config())
+        self.assertIn(", n", code.split("def _helion")[1].split(":")[0])
+        if bound.settings.backend == "triton":
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                pytest.MonkeyPatch.context() as monkeypatch,
+            ):
+                result = interpret_triton_selection(
+                    code, (x, 7, "argument"), Path(tmp) / "kernel.py", monkeypatch
+                )
+            torch.testing.assert_close(result, x * 7, rtol=0, atol=0)
+
+    def test_block_size(self):
+        x = torch.arange(8.0)
+        code, result = _bind_and_interpret(
+            _runtime_number_in_a_device_comprehension, x, 5, "block_size"
+        )
+        self.assertNotIn("64", code)
+        if result is not None:
+            torch.testing.assert_close(result, x * 8, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestHostCallsThatReturnNoItems(RefEagerTestDisabled, TestCase):
+    """The wrapper writes a host call whose result is a list of block sizes
+    as that list.  A call typed as a sequence WITHOUT items was taken for
+    one, since ``all`` over no items is true, and written as ``[]``: a tuple
+    became a list, and a call whose items only the run knows became an empty
+    one."""
+
+    def _statements(self, code: str) -> str:
+        """``code`` without its comments, which quote the kernel's source."""
+        lines = code.splitlines()
+        return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+    def test_an_empty_tuple_stays_a_tuple(self):
+        x = torch.arange(8.0)
+        code, result = _bind_and_interpret(_empty_tuples_in_sums, x)
+        statements = self._statements(code)
+        self.assertIn("len(pair + tuple(empty))", statements)
+        self.assertIn("_no_items())", statements)
+        if result is not None:
+            torch.testing.assert_close(result, x + 5, rtol=0, atol=0)
+
+    def test_length_of_a_call_on_a_filtered_slice(self):
+        """Bound with three positive items, the kernel serves a call with
+        one."""
+        x = torch.arange(8.0)
+        with cpu_target():
+            bound = cpu_bind(
+                helion.kernel(_length_of_a_copy, static_shapes=True), (x, (1, 2, 3))
+            )
+            code = bound.to_code(bound.config_spec.default_config())
+        self.assertIn("n = len(list(kept[1:]))", self._statements(code))
+        if bound.settings.backend == "triton":
+            for items, expected in (((1, 2, 3), 2), ((1, -2, -3), 0)):
+                with (
+                    tempfile.TemporaryDirectory() as tmp,
+                    pytest.MonkeyPatch.context() as monkeypatch,
+                ):
+                    result = interpret_triton_selection(
+                        code, (x, items), Path(tmp) / "kernel.py", monkeypatch
+                    )
+                torch.testing.assert_close(result, x + expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestLoopsOverNothing(RefEagerTestDisabled, TestCase):
+    """The body of a loop is typed with the type of an element of its
+    sequence.  A sequence without elements has none: the loop ended in an
+    InternalError (``reduce() of empty iterable``)."""
+
+    def test_loop_over_a_sequence_without_elements_is_refused(self):
+        """In host code and in device code, for a ``for`` statement and
+        for a comprehension, with an error that names the sequence."""
+        x = torch.arange(8.0)
+        fn = _loop_over_nothing
+        for form in (
+            "range",
+            "shape",
+            "display",
+            "argument",
+            "comprehension",
+            "device loop",
+            "device comprehension",
+        ):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, (), form)
+                torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.TypeInferenceError,
+                        "^Iteration over .* is not supported: it has no elements",
+                    ),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, (), form))
+        # A slice of a sequence whose contents only the run knows keeps no
+        # element type, and may hold elements: the error does not call it
+        # empty.
+        fn = _loop_over_a_slice_of_run_time_contents
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+        torch.testing.assert_close(python, x * 7, rtol=0, atol=0)
+        with (
+            cpu_target(),
+            self.assertRaisesRegex(
+                exc.TypeInferenceError,
+                "^Iteration over .* is not supported: "
+                "the type of its elements is not known",
+            ),
+        ):
+            cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+
+    def test_loop_over_run_time_contents_without_a_survivor_compiles(self):
+        """A sequence whose contents only the run knows has an element
+        type; that the run leaves it empty is no reason to refuse it."""
+        x = torch.arange(8.0)
+        fn = _loop_over_no_survivor
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+        torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
+        _, result = _bind_and_interpret(fn, x)
+        if result is not None:
+            torch.testing.assert_close(result, x * 2, rtol=0, atol=0)
+
+    def test_call_on_a_slice_of_run_time_contents_names_the_stand_in(self):
+        """A host call runs on the compiler's stand-in for such a slice,
+        which holds nothing.  What the call raises there (``max() iterable
+        argument is empty``) need not be true of the values the kernel
+        runs with, so the error says what the call ran on.  It keeps what
+        the call raised: a call that Python fails as well for its number
+        of arguments shows that; one that Python fails for an argument
+        that the stand-in never reaches (the ``key`` of ``max``) shows the
+        stand-in's error, with the same note."""
+        x = torch.arange(8.0)
+        note = r" \(the call ran on a stand-in for .* that holds no elements: "
+        for fn, python, text in (
+            (
+                _max_of_a_slice_of_run_time_contents,
+                x * 3,
+                r"ValueError: max\(\) (arg|iterable argument) is (an )?empty",
+            ),
+            (
+                _min_of_a_slice_of_run_time_contents,
+                x * 2,
+                r"ValueError: min\(\) (arg|iterable argument) is (an )?empty",
+            ),
+            (
+                _len_with_two_arguments_of_a_slice_of_run_time_contents,
+                TypeError,
+                r"TypeError: len\(\) takes exactly one argument \(2 given\)",
+            ),
+            (
+                _max_with_a_key_of_a_slice_of_run_time_contents,
+                TypeError,
+                r"ValueError: max\(\) (arg|iterable argument) is (an )?empty",
+            ),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                reference = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)
+                if isinstance(python, torch.Tensor):
+                    torch.testing.assert_close(reference(x), python, rtol=0, atol=0)
+                else:
+                    with self.assertRaises(python):
+                        reference(x)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(exc.TorchOpTracingError, text + note),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+
+    def test_call_that_fails_on_known_contents_says_nothing_of_a_stand_in(self):
+        """The note is for a stand-in that holds nothing: not for a sequence
+        that is empty in every run, nor for a list of run-time contents
+        whose stand-in holds elements."""
+        x = torch.arange(8.0)
+        for fn, error, text in (
+            (
+                _max_of_a_sequence_known_to_be_empty,
+                ValueError,
+                r"max\(\) (arg|iterable argument) is (an )?empty",
+            ),
+            (
+                _max_with_a_key_that_is_no_function,
+                TypeError,
+                "'int' object is not callable",
+            ),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                with self.assertRaises(error):
+                    helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(exc.TorchOpTracingError, text) as caught,
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+                self.assertNotIn("stand-in", str(caught.exception))
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestContainersThatACallChangesInDeviceCode(RefEagerTestDisabled, TestCase):
+    """The lowering keeps a record of where the items of a list, tuple or
+    dict that device code builds come from, as the container was built.  A
+    call that adds an item in place does not reach the record, and looking
+    the item up ended in an InternalError (``IndexError: list index out of
+    range``, ``KeyError`` for a dict)."""
+
+    def test_item_that_a_call_added_is_refused(self):
+        x = torch.arange(8.0)
+        for fn, expected, kind in (
+            (_call_adds_an_item_to_a_list_of_device_code, x + 2, "list"),
+            (_call_adds_a_key_to_a_dict_of_device_code, x + 2, "dict"),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+                torch.testing.assert_close(python, expected, rtol=0, atol=0)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.StatementNotSupported,
+                        f"an item that a call added to a {kind} built in device code",
+                    ),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+
+    def test_items_that_the_record_holds_are_found_as_before(self):
+        """A list that a call made shorter (every item that is left has its
+        place in the record) and an item read by a negative index: such
+        kernels compiled before and do now."""
+        x = torch.arange(8.0)
+        for fn, expected in (
+            (_call_clears_a_list_of_device_code, x),
+            (_last_item_of_a_list_of_device_code, x + 2),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+                torch.testing.assert_close(python, expected, rtol=0, atol=0)
+                _, result = _bind_and_interpret(fn, x)
+                if result is not None:
+                    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestItemThatAContainerOfDeviceCodeDoesNotHave(RefEagerTestDisabled, TestCase):
+    """A subscript of a list, tuple or dict in device code is evaluated when
+    the kernel is compiled, on the container as the compiler holds it.  For
+    an index or a key that the container does not hold there, type
+    propagation raises ``TypeInferenceError`` with Python's text when the
+    index is a literal that is read; the other forms ended in an
+    InternalError, and so did an index of the wrong type.  In the first
+    two tests Python raises the same error.  The compiler's container can
+    be behind Python's (an item that a host call added) or a stand-in for
+    contents that only the run knows (the last test).
+
+    The first two kernels of the first test are also the guard of the
+    refusal above: an index past the end of a list or a tuple that no call
+    changed gets the container's error, not "an item that a call added"."""
+
+    def test_missing_item_is_reported_with_pythons_text_and_the_statement(self):
+        x = torch.arange(8.0)
+        for fn, error, text, statement in (
+            (
+                _index_past_the_end_of_a_list_of_device_code,
+                IndexError,
+                "IndexError: list index out of range",
+                "acc = acc + items[i]",
+            ),
+            (
+                _index_past_the_end_of_a_tuple_of_device_code,
+                IndexError,
+                "IndexError: tuple index out of range",
+                "acc = acc + items[i]",
+            ),
+            (
+                _index_before_the_start_of_a_list_of_device_code,
+                IndexError,
+                "IndexError: list index out of range",
+                "acc = acc + items[-i - 1]",
+            ),
+            (
+                _assignment_past_the_end_of_a_list_of_device_code,
+                IndexError,
+                "IndexError: list assignment index out of range",
+                "items[i] = x[tile] + 1",
+            ),
+            (
+                _assignment_by_a_literal_past_the_end_of_a_list,
+                IndexError,
+                "IndexError: list assignment index out of range",
+                "items[2] = x[tile] + 1",
+            ),
+            (
+                _item_of_a_list_that_a_call_cleared,
+                IndexError,
+                "IndexError: list index out of range",
+                "out[tile] = x[tile] + items[0]",
+            ),
+            (
+                _key_that_a_call_removed_from_a_dict,
+                KeyError,
+                "KeyError: 'a'",
+                'out[tile] = x[tile] + entries["a"]',
+            ),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                with self.assertRaises(error):
+                    helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.TypeInferenceError, re.escape(text)
+                    ) as caught,
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+                self.assertIn(statement, str(caught.exception))
+
+    def test_index_of_the_wrong_type_is_reported_with_pythons_text(self):
+        x = torch.arange(8.0)
+        for fn in (
+            _string_index_of_a_list_of_device_code,
+            _assignment_by_a_string_index_of_a_list,
+        ):
+            with self.subTest(kernel=fn.__name__):
+                with self.assertRaises(TypeError):
+                    helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.TypeInferenceError,
+                        "TypeError: list indices must be integers",
+                    ),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+
+    def test_assignments_within_the_list_compile_as_before(self):
+        x = torch.arange(8.0)
+        fn = _assignments_within_a_list_of_device_code
+        expected = x * 2 + 1
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+        torch.testing.assert_close(python, expected, rtol=0, atol=0)
+        _, result = _bind_and_interpret(fn, x)
+        if result is not None:
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    def test_item_that_a_host_call_added_gets_the_error_of_a_literal_index(self):
+        """KNOWN_GAPS.md, container-changed-in-place: a call that changes a
+        container in place does not reach the compiler's copy of it.  The
+        index is in range in Python; the compiler evaluates it on the list
+        as it was built, and the kernel ends in the error that a literal
+        index of that list gets (it ended in an InternalError)."""
+        x = torch.arange(8.0)
+        fn = _index_of_an_item_that_a_host_call_added
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+        torch.testing.assert_close(python, x + 8, rtol=0, atol=0)
+        with (
+            cpu_target(),
+            self.assertRaisesRegex(
+                exc.TypeInferenceError, "IndexError: list index out of range"
+            ) as caught,
+        ):
+            cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+        self.assertNotIn("stand-in", str(caught.exception))
+
+    def test_subscript_of_run_time_contents_names_the_stand_in(self):
+        """The compiler holds a stand-in for a list whose contents are known
+        when the kernel runs: one item here, and none for a slice of it.  A
+        subscript past the stand-in is refused (the assignment ended in an
+        InternalError, the read in ``TypeInferenceError: IndexError: list
+        index out of range``), and Python has the item: the error says that
+        the subscript ran on a stand-in."""
+        x = torch.arange(8.0)
+        for fn, expected, text in (
+            (
+                _assignment_into_a_list_of_run_time_contents,
+                x + 7,
+                "IndexError: list assignment index out of range",
+            ),
+            (
+                _item_of_a_slice_of_run_time_contents,
+                x + 3,
+                "IndexError: list index out of range",
+            ),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+                torch.testing.assert_close(python, expected, rtol=0, atol=0)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.TypeInferenceError,
+                        re.escape(f"{text} (the subscript ran on a stand-in for"),
+                    ),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestElseBlockOfALoop(RefEagerTestDisabled, TestCase):
+    """In device code the lowering has no ``else`` block for a loop over a
+    sequence or a range, and asserted that."""
+
+    def test_else_block_that_the_lowering_never_reaches_compiles(self):
+        """The refusal is the lowering's: a loop with an ``else`` block in
+        a branch that it drops, when it unrolls the loop around it, has
+        always compiled."""
+        x = torch.arange(8.0)
+        fn = _device_loop_with_else_in_a_branch_that_never_runs
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+        torch.testing.assert_close(python, x + 3, rtol=0, atol=0)
+        _, result = _bind_and_interpret(fn, x)
+        if result is not None:
+            torch.testing.assert_close(result, x + 3, rtol=0, atol=0)
+
+    def test_device_loop_with_an_else_block_is_refused(self):
+        """In device code the lowering has no ``else`` block for a loop
+        over a sequence or a range, as for ``hl.tile`` and ``hl.grid``
+        loops, which are refused with one: such a loop ended in an
+        assertion and is refused with an error of Helion's own."""
+        x = torch.arange(8.0)
+        fn = _device_loop_with_else
+        for form, expected in (("tuple", (x + 3) * 2), ("range", (x + 3) * 10)):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
+                torch.testing.assert_close(python, expected, rtol=0, atol=0)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(exc.StatementNotSupported, "for ... else"),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestDeviceLoopInANestedFunction(RefEagerTestDisabled, TestCase):
+    """A function that the kernel defines, with an ``hl.tile`` or
+    ``hl.grid`` loop in it, is refused when host code calls it
+    (``NestedGridLoop``).  Called from a device loop it got past type
+    propagation, and generating the host code of its ``def``, where the
+    loop has no form, ended in an assertion (``Expected loop type:
+    LoopType.DEVICE``); with an ``hl.jagged_tile`` loop it ended in
+    ``NotInsideKernel``, which asks for the kernel's decorator."""
+
+    def test_call_from_device_code_is_refused(self):
+        x = torch.arange(32.0).reshape(8, 4)
+        for fn in (
+            _tile_loop_in_a_function_that_device_code_calls,
+            _grid_loop_in_a_function_that_device_code_calls,
+            _jagged_tile_loop_in_a_function_that_device_code_calls,
+        ):
+            with (
+                self.subTest(kernel=fn.__name__),
+                self.assertRaises(exc.NestedGridLoop),
+            ):
+                _bind_and_interpret(fn, x)
 
 
 if __name__ == "__main__":

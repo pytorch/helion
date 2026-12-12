@@ -142,8 +142,10 @@ class LanePlacement:
 
 _PLAIN_STORE_HELPERS = frozenset(
     {
+        "_cute_store_u8_vec",
         "_cute_store_u16_vec",
         "_cute_store_u32_vec",
+        "_cute_store_u64_vec",
         "_cute_store_fp8e4m3fn_vec",
         "_cute_store_fp8e5m2_vec",
     }

@@ -41,6 +41,7 @@ from .promote_output_axis import _read_only_host_dsl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ...runtime.config import Config
     from ..device_ir import DeviceIR
@@ -717,6 +718,7 @@ def generate_ordered_phases(
     store_transform: Callable[..., ast.AST] | None = None,
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
+    merged_phase_sync_plans: Sequence[object] | None = None,
 ) -> ast.Module:
     """Bundle one complete root per explicit barrier phase, or per root of a
     kernel whose roots are independent (``independent_roots``).
@@ -737,4 +739,5 @@ def generate_ordered_phases(
         store_transform=store_transform,
         load_transform=load_transform,
         extra_params=extra_params,
+        merged_phase_sync_plans=merged_phase_sync_plans,
     )

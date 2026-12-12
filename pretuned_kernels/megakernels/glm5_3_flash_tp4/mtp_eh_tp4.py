@@ -3,24 +3,21 @@
 """GLM-5.3 Flash MTP draft input at TP4 (one request: 1 row a draft decode step, 6 the
 draft extend), from the token ids and the previous hidden states to the decoder layer's
 normed input and residual, as one persistent Gluon megakernel. Replaces the stock
-vocab-parallel embedding + its all-reduce, fused_eh_norm, the replicated eh_proj GEMM
-(BF16 [4096, 8192], 67 MB a rank) and the decoder's input RMSNorm. GLM-5.3's
-``glm5_3_tp4/glm5_3_draft_eh_tp4.py`` with the embedding kept vocab parallel (no
-replicated table: the target's configuration is unchanged) and the eh GEMV in K
-chunks on the TMA ring.
+embedding lookup (the replicated table: ``SGLANG_ENABLE_EMBED_REPLICATION=1``),
+fused_eh_norm, the replicated eh_proj GEMM (BF16 [4096, 8192], 67 MB a rank) and the
+decoder's input RMSNorm. Derived from GLM-5.3's ``glm5_3_tp4/glm5_3_draft_eh_tp4.py``
+(the same chain and replicated table at hidden 6144), with the eh GEMV in K chunks on
+the TMA ring, each norm in one root and the gather fused with the input norm.
 
 The roots:
 
-- e publish: per (token, 512 columns), when the token is in this rank's vocab shard, its embedding row
-  (stock: the masked local lookup) through enorm in FP32 rounded once to BF16 (stock
-  fused_eh_norm: bf16(x * r * w)), else zeros, into this rank's symmetric slot.
+- e norm: per (token, 512 columns), the token's row of the replicated embedding table
+  through enorm in FP32 rounded once to BF16 (stock fused_eh_norm: bf16(x * r * w); each
+  task reads the whole row for its sum of squares).
 - h norm: per token, hnorm of the previous hidden state likewise.
-- e gather: per (token, 128 columns), the ranks' slots summed (stock: the embedding
-  all-reduce; one rank holds the row, so the sum is exact).
-- eh (two roots: the h half, then the e half of K): this rank's 4096 / world eh_proj
+- eh (two roots: the e half, then the h half of K): this rank's 4096 / world eh_proj
   output rows (column parallel, a row slice of the weight, 16.8 MB at TP4) over the whole
-  K = 8192, as FP32 partials of K chunks (the h half runs while the e row crosses the
-  ranks).
+  K = 8192, as FP32 partials of K chunks.
 - publish: per (token, 128 columns), the chunk-order sum rounded to BF16 (the GEMM's
   output) into this rank's symmetric slice.
 - gather: per (token, 128 columns of every rank's slice), the ranks' columns in rank
@@ -29,13 +26,14 @@ The roots:
 - norm: per (token, 512 columns), the decoder's input RMSNorm of the residual (SGLang's
   JIT RMSNorm: bf16((x * w) * r)).
 
-Every cross-rank read reads a slot a root of the same launch wrote. The K chunks are
+The gather is the only cross-rank read; it reads slots the publish of the same
+launch wrote. The K chunks are
 summed in order and the slices gathered in rank order (no atomics): the outputs are
 run-to-run deterministic and the same on every rank.
 
 ``correctness_check()`` compares with a torch reference of the stock chain
-(``glm5_3_tp4._setup.eh_reference``: tokens on every rank's shard, back-to-back
-launches); ``main()`` runs it, then times the kernel with cold weights::
+(``glm5_3_tp4._setup.eh_reference`` on the replicated table: tokens across the table,
+back-to-back launches); ``main()`` runs it, then times the kernel with cold weights::
 
     NVSHMEM_DISABLE_CUDA_VMM=1 PYTHONPATH=. \\
       python -m torch.distributed.run --standalone --nproc-per-node=4 \\
@@ -77,7 +75,7 @@ RING_LOADS = ("eh_w", "e_in", "h_in")
 
 def glmf_mtp_eh(
     input_ids,  # [T] int64
-    embed,  # [V / W, 4096] bf16: this rank's vocab shard of the embedding table
+    embed,  # [V, 4096] bf16: the replicated embedding table
     prev_hidden,  # [T, 4096] bf16: the target's (draft extend) or the previous step's hidden states
     enorm,  # [4096] bf16
     hnorm,  # [4096] bf16
@@ -87,12 +85,10 @@ def glmf_mtp_eh(
     h_in,  # [T, chunks, 4096 / chunks] bf16 scratch: hnorm(h)
     e_parts,  # [chunks, T, 4096 / W] fp32 scratch
     h_parts,  # [chunks, T, 4096 / W] fp32 scratch
-    symmetric_e,  # [T, 4096] bf16 symmetric: this rank's masked embedding rows
     symmetric_eh,  # [T, 4096 / W] bf16 symmetric: this rank's eh columns
     residual_out,  # [T, 4096] bf16 out: the eh output (the decoder's residual)
     output,  # [T, 4096] bf16 out: input_layernorm(residual)
     group_name: hl.ProcessGroupName,
-    rank: hl.constexpr,
 ):
     hl.specialize(input_ids.size())
     hl.specialize(embed.size())
@@ -112,8 +108,6 @@ def glmf_mtp_eh(
     hl.specialize(e_parts.stride())
     hl.specialize(h_parts.size())
     hl.specialize(h_parts.stride())
-    hl.specialize(symmetric_e.size())
-    hl.specialize(symmetric_e.stride())
     hl.specialize(symmetric_eh.size())
     hl.specialize(symmetric_eh.stride())
     hl.specialize(residual_out.size())
@@ -122,44 +116,32 @@ def glmf_mtp_eh(
     hl.specialize(output.stride())
 
     rows, hidden = prev_hidden.shape
-    shard = embed.size(0)
     n_local, _, chunks, chunk_k = eh_w.shape
     assert rows <= 8 and chunks * chunk_k == hidden
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     eps = 1e-5
     e_flat = e_in.view(rows, hidden)
     h_flat = h_in.view(rows, hidden)
-    remote_e = torch.ops.symm_mem.get_remote_tensors(symmetric_e, group_name)
     remote_eh = torch.ops.symm_mem.get_remote_tensors(symmetric_eh, group_name)
 
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # e publish per token: when this rank's shard holds the token, its embedding
-    # row (stock: the masked local lookup) through enorm in FP32 rounded once to
-    # BF16 (stock fused_eh_norm: bf16(x * r * w)), else zeros, into this rank's
-    # symmetric slot. (Per 512 columns: eight tasks push a row's columns; each
-    # reads the whole row for its sum of squares.)
-    for ep_t, ep_n in hl.tile([rows, hidden], block_size=[1, 512]):
-        ep_local = input_ids[ep_t] - rank * shard
-        ep_mine = (ep_local >= 0) & (ep_local < shard)
-        ep_row = torch.where(ep_mine, ep_local, 0)
-        ep_all = hl.arange(hidden)
-        ep_full = hl.load(
-            embed, [ep_row[:, None], ep_all[None, :]], extra_mask=ep_mine[:, None]
-        ).to(torch.float32)
-        ep_inv = torch.rsqrt(torch.sum(ep_full * ep_full, dim=1) / hidden + eps)
-        ep_x = hl.load(
-            embed, [ep_row[:, None], ep_n.index[None, :]], extra_mask=ep_mine[:, None]
-        ).to(torch.float32)
-        ep_y = ep_x * ep_inv[:, None] * enorm[ep_n].to(torch.float32)[None, :]
-        symmetric_e[ep_t, ep_n] = torch.where(ep_mine[:, None], ep_y, 0.0).to(
-            torch.bfloat16
-        )
+    # e norm per (token, 512 columns): the token's row of the replicated table
+    # through enorm in FP32 rounded once to BF16 (stock fused_eh_norm:
+    # bf16(x * r * w)); each task reads the whole row for its sum of squares, and
+    # the e GEMV's K chunk c waits for its one task.
+    for en_t, en_n in hl.tile([rows, hidden], block_size=[1, 512]):
+        en_row = input_ids[en_t]
+        en_all = hl.arange(hidden)
+        en_full = hl.load(embed, [en_row[:, None], en_all[None, :]]).to(torch.float32)
+        en_inv = torch.rsqrt(torch.sum(en_full * en_full, dim=1) / hidden + eps)
+        en_x = hl.load(embed, [en_row[:, None], en_n.index[None, :]]).to(torch.float32)
+        e_flat[en_t, en_n] = (
+            en_x * en_inv[:, None] * enorm[en_n].to(torch.float32)[None, :]
+        ).to(torch.bfloat16)
 
-    # h norm per (token, 512 columns): hnorm likewise (each task reads the whole
-    # row for its sum of squares; the h GEMV's K chunk c waits for its one
-    # task).
+    # h norm per (token, 512 columns): hnorm likewise.
     for hn_t, hn_n in hl.tile([rows, hidden], block_size=[1, 512]):
         hn_all = hl.arange(hidden)
         hn_full = prev_hidden[hn_t, hn_all].to(torch.float32)
@@ -169,32 +151,9 @@ def glmf_mtp_eh(
             hn_x * hn_inv[:, None] * hnorm[hn_n].to(torch.float32)[None, :]
         ).to(torch.bfloat16)
 
-    # e gather per (token, 512 columns): the ranks' slots summed (stock: the
-    # embedding all-reduce; one rank holds the row, so the sum is exact).
-    # (Remote reads indexed by the column tile itself: the dependency analysis
-    # proves every word is polled, so the words travel in band as Lamport words;
-    # the token by .begin, see below.)
-    for eg_t, eg_n in hl.tile([rows, hidden], block_size=[1, 512]):
-        eg_x = hl.zeros([eg_n], dtype=torch.float32)
-        for eg_r in hl.static_range(len(remote_e)):
-            eg_x = eg_x + remote_e[eg_r][eg_t.begin, eg_n].to(torch.float32)
-        e_flat[eg_t.begin, eg_n] = eg_x.to(torch.bfloat16)
-
-    # eh: this rank's output rows, FP32 partials of the K chunks. The h half
-    # first (its operand is ready before the e row has crossed the ranks), then
-    # the e half. (At T=1 TP4 the roots so far are 8 + 8 + 8 + 64 + 64 = 152
-    # tasks, one wave: the e half's weight streams from the launch. A root that
-    # would wrap onto busy workers is placed W-aligned behind the earlier roots'
-    # tasks, so 32 e-gather tasks delayed the e half ~3 us.)
-    for ha_c, ha_n, ha_t in hl.tile([chunks, n_local, rows], block_size=[1, 128, 16]):
-        ha_acc = hl.zeros([ha_n, ha_t], dtype=torch.float32)
-        for ha_kk in hl.tile(chunk_k, block_size=256):
-            ha_acc = hl.dot(
-                eh_w[ha_n, 1, ha_c.begin, ha_kk],
-                h_in[ha_t, ha_c.begin, ha_kk].T,
-                acc=ha_acc,
-            )
-        h_parts[ha_c.begin, ha_t, ha_n] = ha_acc.T
+    # eh: this rank's output rows, FP32 partials of the K chunks: the e half,
+    # then the h half. (At T=1 TP4 the roots are 8 + 8 + 64 + 64 tasks, one wave:
+    # both halves' weights stream from the launch.)
     for ea_c, ea_n, ea_t in hl.tile([chunks, n_local, rows], block_size=[1, 128, 16]):
         ea_acc = hl.zeros([ea_n, ea_t], dtype=torch.float32)
         for ea_kk in hl.tile(chunk_k, block_size=256):
@@ -204,6 +163,15 @@ def glmf_mtp_eh(
                 acc=ea_acc,
             )
         e_parts[ea_c.begin, ea_t, ea_n] = ea_acc.T
+    for ha_c, ha_n, ha_t in hl.tile([chunks, n_local, rows], block_size=[1, 128, 16]):
+        ha_acc = hl.zeros([ha_n, ha_t], dtype=torch.float32)
+        for ha_kk in hl.tile(chunk_k, block_size=256):
+            ha_acc = hl.dot(
+                eh_w[ha_n, 1, ha_c.begin, ha_kk],
+                h_in[ha_t, ha_c.begin, ha_kk].T,
+                acc=ha_acc,
+            )
+        h_parts[ha_c.begin, ha_t, ha_n] = ha_acc.T
 
     # Publish per (token, 128 columns): the chunk-order sum (K order: the e
     # half's chunks, then the h half's) rounded to BF16.
@@ -245,6 +213,7 @@ glmf_mtp_eh_tp4 = helion.kernel(
     glmf_mtp_eh,
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
@@ -283,42 +252,27 @@ def scratch(device: torch.device, tokens: int, n_local: int) -> dict[str, torch.
 
 # Symmetric buffers live for the process (torch finds a handle by address).
 @functools.cache
-def symmetric_buffers(
-    tokens: int, n_local: int, group_name: str, device
-) -> list[tuple]:
-    """Two (e rows [T, 4096], eh columns [T, 4096 / W]) BF16 symmetric pairs for
-    consecutive launches to alternate between."""
+def symmetric_buffers(tokens: int, n_local: int, group_name: str, device) -> list:
+    """Two eh-column buffers [T, 4096 / W] (BF16, symmetric) for consecutive launches
+    to alternate between."""
     return [
-        tuple(
-            symmetric_buffer((tokens, width), torch.bfloat16, group_name, device)
-            for width in (HIDDEN, n_local)
-        )
+        symmetric_buffer((tokens, n_local), torch.bfloat16, group_name, device)
         for _ in range(2)
     ]
 
 
 def kernel_args(
-    ids,
-    embed_shard,
-    prev,
-    enorm,
-    hnorm,
-    eh_local,
-    input_norm,
-    sym,
-    out,
-    group_name,
-    rank,
+    ids, embed, prev, enorm, hnorm, eh_local, input_norm, sym, out, group_name
 ) -> tuple:
-    """``glmf_mtp_eh_tp4``'s arguments: ``embed_shard`` this rank's vocab shard of the
-    embedding [V / W, 4096], ``eh_local`` its [4096 / W, 8192] eh_proj rows, ``sym``
-    one ``symmetric_buffers`` pair, ``out`` = (residual, normed) [T, 4096] BF16."""
+    """``glmf_mtp_eh_tp4``'s arguments: ``embed`` the replicated embedding table
+    [V, 4096], ``eh_local`` this rank's [4096 / W, 8192] eh_proj rows, ``sym`` one of
+    the ``symmetric_buffers``, ``out`` = (residual, normed) [T, 4096] BF16."""
     tokens = prev.shape[0]
     n_local = eh_local.shape[0]
     sc = scratch(prev.device, tokens, n_local)
     return (
         ids,
-        embed_shard,
+        embed,
         prev,
         enorm,
         hnorm,
@@ -328,12 +282,10 @@ def kernel_args(
         sc["h_in"],
         sc["e_parts"],
         sc["h_parts"],
-        sym[0],
-        sym[1],
+        sym,
         out[0],
         out[1],
         group_name,
-        rank,
     )
 
 
@@ -351,10 +303,10 @@ TOKENS = (1, 6)
 def _args(ids, prev, w, rank, world, sym, group_name, out) -> tuple:
     """``kernel_args`` of the replicated weights ``w`` (``glm5_3_tp4._setup.eh_weights``)
     at ``rank`` of ``world``."""
-    n_local, shard = HIDDEN // world, w["embed"].shape[0] // world
+    n_local = HIDDEN // world
     return kernel_args(
         ids,
-        w["embed"][rank * shard : (rank + 1) * shard],
+        w["embed"],
         prev,
         w["enorm"],
         w["hnorm"],
@@ -363,7 +315,6 @@ def _args(ids, prev, w, rank, world, sym, group_name, out) -> tuple:
         sym,
         out,
         group_name,
-        rank,
     )
 
 
@@ -375,22 +326,23 @@ def _outputs(tokens: int, device) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
-    """Against ``glm5_3_tp4._setup.eh_reference`` (the stock chain): tokens on every
-    rank's vocab shard (its edges included), six back-to-back launches with
-    changing tokens and hidden states (no host synchronization), the residual and
-    the normed output within 1e-2 relative RMS and identical on every rank; then a
-    repeat bitwise."""
+    """Against ``glm5_3_tp4._setup.eh_reference`` (the stock chain on the replicated
+    table, as ``glm5_3_tp4/glm5_3_draft_eh_tp4.py`` checks): tokens across the table
+    (the edges of every quarter included), six back-to-back launches with changing
+    tokens and hidden states (no host synchronization), the residual and the normed
+    output within 1e-2 relative RMS and identical on every rank; then a repeat
+    bitwise."""
     rank, world = group.rank(), group.size()
     device = torch.device("cuda", torch.cuda.current_device())
     w = eh_weights(device, hidden=HIDDEN)
-    shard = VOCAB // world
+    quarter = VOCAB // 4
     ok = True
     for tokens in TOKENS:
         sym = symmetric_buffers(tokens, HIDDEN // world, group.group_name, device)
         cases = []
         for seed in range(6):
             ids, prev = eh_inputs(tokens, device, seed + 1, hidden=HIDDEN)
-            ids[0] = (seed % world) * shard + (0 if seed < world else shard - 1)
+            ids[0] = (seed % 4) * quarter + (0 if seed < 4 else quarter - 1)
             cases.append((ids, prev, _outputs(tokens, device)))
         torch.cuda.synchronize()
         dist.barrier()

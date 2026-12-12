@@ -28,8 +28,8 @@ of the selection it grew. The earlier points keep the shares of the sweep
 they were picked from: growing with another sweep is allowed, and says on
 stderr how many of them that sweep gives another time or share.
 
-The committed ``selection.json`` came from two steps: the study's first 51
-points, and then the next 99 by share::
+The committed ``selection.json`` came from three steps: the study's first 51
+points, then the next 99 by share, and then the next 100::
 
     python benchmarks/cute/better_benchmark/select_kernels.py \\
         --sweep artifacts/bb-sweep-2026-11-07/inductor_all_shapes.json \\
@@ -39,6 +39,10 @@ points, and then the next 99 by share::
     python benchmarks/cute/better_benchmark/select_kernels.py \\
         --sweep artifacts/bb-sweep-2026-11-07/inductor_all_shapes.json \\
         --after benchmarks/cute/better_benchmark/selection.json --count 99 \\
+        --output benchmarks/cute/better_benchmark/selection.json
+    python benchmarks/cute/better_benchmark/select_kernels.py \\
+        --sweep artifacts/bb-sweep-2026-11-07/inductor_all_shapes.json \\
+        --after benchmarks/cute/better_benchmark/selection.json --count 100 \\
         --output benchmarks/cute/better_benchmark/selection.json
 """
 

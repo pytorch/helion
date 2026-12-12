@@ -3023,8 +3023,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         for position, dim in enumerate(spec.dims):
             subscript = access.subscripts[dim]
             if subscript.kind == "scalar":
-                assert subscript.expr is not None
-                value = self.uniform(subscript.expr, loop_value)
+                value = self.scalar(subscript, loop_value)
             else:
                 axis = subscript.axis
                 assert axis is not None

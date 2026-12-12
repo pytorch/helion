@@ -230,6 +230,10 @@ _POINTER_OPS = {
     42: "store kv_x",
     43: "store k_rope",
     49: "load q8",  # cache splits
+    # window attention: the window's key and V rows, row gathers kept pointer
+    # accesses (as TMA gathers: not measured)
+    59: "load k_win",
+    61: "load v_win",
     71: "load q8",  # merge: the window's q rows, keys and V
     72: "load k_win",
     73: "load v_win",

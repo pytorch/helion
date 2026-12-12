@@ -403,6 +403,8 @@ def _canonical_root_axis_ids(
 
     from ..compile_environment import CompileEnvironment
     from ..host_function import HostFunction
+    from ..indexing_strategy import block_scalar_origin
+    from ..indexing_strategy import unit_tile_scalar_origin
     from ..variable_origin import AttributeOrigin
     from ..variable_origin import GlobalOrigin
 
@@ -465,5 +467,16 @@ def _canonical_root_axis_ids(
         if coordinate is not None:
             coordinate_value = coordinate.meta.get("val")
             if env.resolve_block_id(coordinate_value) != block_id:
+                return None
+            # The block is the axis's; which value of the axis the node is, is
+            # another question (``block_scalar_origin``).  The replacement
+            # reads the task off the launch grid: the tile, or a scalar that
+            # is the tile's first element (the callers ask for a block size
+            # of one where they take it for the coordinate).  ``tile.end``
+            # and ``tile.count`` name the same block and other values.
+            if (
+                block_scalar_origin(coordinate_value) is not None
+                and unit_tile_scalar_origin(coordinate_value) is None
+            ):
                 return None
     return root_grid_ids

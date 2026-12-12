@@ -393,8 +393,9 @@ def test_padded_sums_of_16_byte_packets_of_bytes_match_eager(
 ) -> None:
     """Sixteen bytes load as four 32-bit words: the padded packets
     predicated, with the knob and without it and each with its cache hint,
-    and the packet of the element itself anchored (partial tiles on H and
-    W, two packets per tile of the channels)."""
+    and the packet of the element itself anchored when the knob is off and
+    guarded by the lane-loop mask once the byte output flushes as a packet
+    store (partial tiles on H and W, two packets per tile of the channels)."""
     config = {
         "block_sizes": [4, 4, 32],
         "num_threads": [4, 4, 2],

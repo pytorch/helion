@@ -128,6 +128,21 @@ def store_u32_vec(ptr: object, vals: list) -> None:
     cute.arch.store(ptr, packed)
 
 
+def store_u64_vec(
+    ptr: object,
+    vals: list,
+    *,
+    packet_store: Callable[[object, object], None] | None = None,
+) -> None:
+    """``store_u32_vec`` for ``cutlass.Uint64`` lanes (int64/float64 stores
+    bitcast their values to Uint64 first): one ST.128/ST.256 instead of
+    per-element 8-byte stores."""
+    store = cute.arch.store if packet_store is None else packet_store
+    vecty = ir.VectorType.get([len(vals)], cutlass.Uint64.mlir_type)
+    packed = _vector_dialect.from_elements(vecty, [v.ir_value() for v in vals])
+    store(ptr, packed)
+
+
 def red_add_f32_vec(ptr: object, vals: list) -> None:
     """One ``red.global.add.v2/v4.f32`` for ``len(vals)`` fp32 lanes at ``ptr``.
 

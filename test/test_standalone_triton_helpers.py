@@ -17,6 +17,18 @@ from helion.autotuner.aot_compile import generate_standalone_file
 pytestmark = pytest.mark.cpu_only
 
 
+def test_standalone_distinguishes_builtin_from_module_access() -> None:
+    backend = TritonBackend()
+    check = "def check():\n    helion_triton_helpers.device_error('overflow')\n"
+    builtin = backend.embedded_helper_source(check)
+    assert "def device_error(" in builtin
+    assert "def integer_full(" not in builtin
+    aliased = backend.embedded_helper_source(check + "alias = helion_triton_helpers\n")
+    assert "def integer_full(" in aliased
+    with pytest.raises(ValueError, match="unsupported standalone Triton helpers.*size"):
+        backend.embedded_helper_source("helion_triton_helpers.size()")
+
+
 def test_embedded_triton_helpers_support_dependency_hashing() -> None:
     pytest.importorskip("triton")
     from torch._inductor.codecache import PyCodeCache

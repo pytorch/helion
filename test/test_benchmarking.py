@@ -280,13 +280,13 @@ class _FakeCuda:
     def is_current_stream_capturing(self):
         return self.capturing
 
-    def Stream(self):
+    def Stream(self, device=None):
         return _FakeStream()
 
     def stream(self, stream):
         return _FakeStreamContext()
 
-    def current_stream(self):
+    def current_stream(self, device=None):
         return self.current_stream_obj
 
     def synchronize(self):

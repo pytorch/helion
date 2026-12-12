@@ -9,6 +9,7 @@ from .. import exc
 from .._compiler.ast_extension import expr_from_string
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.utils import is_full_slice
+from .._compiler.utils import refuse_bool_index_entry
 from ..exc import NotInsideKernel
 from . import _decorators
 
@@ -160,6 +161,8 @@ def subscript(tensor: torch.Tensor, index: list[object]) -> torch.Tensor:
 @_decorators.register_fake(subscript)
 def _(tensor: torch.Tensor, index: list[object]) -> torch.Tensor:
     env = CompileEnvironment.current()
+    for entry in index:
+        refuse_bool_index_entry(entry)
     output_size = env.backend.fake_subscript_shape(tensor, index)
     return env.new_index_result(tensor, output_size, keep_static_extents=True)
 

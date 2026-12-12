@@ -40,7 +40,10 @@ The jobs:
   every config it benchmarks to
   ``<run>/logs/search/<repro>__<shape>__<backend>/search.csv`` (``SEARCH_LOG``;
   ``--no-search-logs`` keeps none), so a campaign's searches can be analysed
-  afterwards without replaying them.
+  afterwards without replaying them. A CuTe autotune in the port regime
+  ends with the polish of the port's cache hints (``polish.py``), for which
+  the job may run ``--polish-timeout-s`` beyond ``--autotune-timeout-s``;
+  ``--no-polish`` ends every autotune with its searches.
 - ``bench``: ``bench.py`` for one (repro, shape) once its autotunes have
   finished, whether or not they succeeded (a backend without a usable
   autotune record fails on its own; the other implementations are timed),
@@ -197,6 +200,20 @@ run's rounds. Where Helion cannot run in an environment, ``--phases bench
 --bench-impls inductor,inductor_cd,inductor_cdmk,inductor_max,oracle,memcopy``
 without ``--configs-from`` benches that listing without the port.
 
+No default listing times ``inductor_noassert``, Inductor's max-autotune
+compile without its bounds checks (``common.inductor_options``): name it in
+``--bench-impls``, right behind ``inductor_max``
+(``inductor,inductor_cd,inductor_cdmk,inductor_max,inductor_noassert,oracle,helion_cute,memcopy``).
+One listing serves every point: a bench times the compile only where a
+kernel of the point's default Inductor compile holds such a check
+(``bench.py --noassert checked``, its default) and leaves it out elsewhere,
+where it would be ``inductor_max``'s code compiled once more, so the other
+points pay no fifth compile and are timed in the rounds of the listing
+without it.
+A record that holds the compile makes it one of those that ``report.py``
+takes the fastest of. Like any change of the listing, this does not bench a
+finished point again (``--rebench``).
+
 ``--seeds-from RUN`` pairs this run's searches with another run's, for a
 before/after comparison of two trees. On a large kernel the pick of a cold
 autotune follows the initial population its random seed draws: one seed
@@ -308,6 +325,32 @@ class Running:
     started: float
     log: Any
     marker: str
+
+
+# What an autotune that ends with the cache-hint polish may run beyond
+# --autotune-timeout-s (--polish-timeout-s): twice the polish's budget
+# (``polish.BUDGET_S``, 600 s; that module imports the compiler, which this
+# scheduler does not). The budget bounds the polish's moves; the searched
+# picks rebuilt before them and the polished port rebuilt and checked behind
+# them come on top (the polishes measured took 48 to 262 s in all).
+POLISH_TIMEOUT_S = 1200.0
+
+
+def job_timeout_s(job: Job, args: argparse.Namespace) -> float:
+    """How long ``job`` may run before the campaign kills it: a bench
+    ``--bench-timeout-s``, an autotune ``--autotune-timeout-s``, and an
+    autotune that ends with the cache-hint polish (``common.polishes``)
+    ``--polish-timeout-s`` more. The polish runs inside the job, behind
+    searches whose picks are checked by then and written only when the job
+    ends: without its own allowance it would cost searches that ended just
+    within their timeout their picks. (Searches that are still running at
+    their timeout are killed that much later.)"""
+    if job.kind != "autotune":
+        return args.bench_timeout_s
+    assert job.backend is not None
+    if common.polishes(job.backend, args.regime, args.no_polish):
+        return args.autotune_timeout_s + args.polish_timeout_s
+    return args.autotune_timeout_s
 
 
 def gpu_uuid(gpu: str) -> str | None:
@@ -827,14 +870,31 @@ def main() -> None:
         "existed did, for a comparison with one of them (default: each "
         "backend's own, port for cute and alone for triton)",
     )
+    parser.add_argument(
+        "--no-polish",
+        action="store_true",
+        help="end every autotune with its searches (autotune.py --no-polish): "
+        "no polish of the cache hints on the port's own time, which the CuTe "
+        "autotunes of the port regime end with otherwise",
+    )
     parser.add_argument("--autotune-timeout-s", type=float, default=4 * 3600)
+    parser.add_argument(
+        "--polish-timeout-s",
+        type=float,
+        default=POLISH_TIMEOUT_S,
+        help="what an autotune that ends with the cache-hint polish may run "
+        "beyond --autotune-timeout-s, so that the polish cannot cost searches "
+        "that ended within their timeout their picks (default: twice the "
+        "polish's budget, for the builds and checks it runs outside it)",
+    )
     parser.add_argument("--bench-timeout-s", type=float, default=3600)
     parser.add_argument(
         "--bench-impls",
         default=None,
         help="the implementations the benches time (bench.py --impls; "
-        "default: all of them, with --configs-from the Helion code of "
-        "--backends only)",
+        "default: common.ALL_IMPLS, with --configs-from the Helion code of "
+        "--backends only; inductor_noassert only when named here, and then "
+        "on the points whose Inductor kernels hold a bounds check)",
     )
     parser.add_argument(
         "--configs-from",
@@ -1173,7 +1233,7 @@ def main() -> None:
         has now (``common.timed_on_record``), those of ``--backends``: the
         records this campaign makes or copies, and under ``--configs-from``
         the only ones a bench started now would pin. ``bench.py`` records
-        an entry for every implementation it is given, so a port without
+        an entry for every Helion port it is given, so a port without
         one was left out of that bench. Where a bench started now would
         leave it out too (``bench_impls``) there is nothing to compare;
         where it would time the port, the record names no autotune record
@@ -1566,6 +1626,9 @@ def main() -> None:
                 job.backend,
                 # (unnamed: autotune.py's default for the backend)
                 *(["--regime", args.regime] if args.regime else []),
+                # (every autotune job gets it: autotune.py polishes none
+                # but the CuTe ports of the port regime)
+                *(["--no-polish"] if args.no_polish else []),
                 "--output",
                 str(out),
             ]
@@ -1683,11 +1746,7 @@ def main() -> None:
         last_renew = time.monotonic()
         while pending or running:
             for gpu, job in list(running.items()):
-                timeout = (
-                    args.autotune_timeout_s
-                    if job.job.kind == "autotune"
-                    else args.bench_timeout_s
-                )
+                timeout = job_timeout_s(job.job, args)
                 if job.proc.poll() is None:
                     if time.monotonic() - job.started <= timeout:
                         continue
@@ -1817,6 +1876,7 @@ def main() -> None:
         run_dir=str(run_dir),
         python=sys.executable,
         triton_backend=triton_backend,
+        no_polish=args.no_polish,
     )
     error: BaseException | None = None
     try:

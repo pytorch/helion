@@ -868,11 +868,13 @@ def test_sixteen_byte_packets_of_bytes_load_predicated_words() -> None:
     """Sixteen int8 lanes are the bytes of four 32-bit words, which a
     predicated load returns: the padded packets load predicated with the
     knob and without it, and their lanes take no select.  The packet whose
-    fill no store observes stays anchored.  A sort takes its load's masked
-    value as the lowering records it, so its packet has no predicated form,
-    and anchored it would read the tensor's first element where the
-    ``extra_mask`` fails: its bytes load one at a time behind the mask, as
-    they did before the word packet."""
+    fill no store observes stays anchored without ``cute_guarded_lanes``, and
+    drops its anchor under the knob once the int8 output flushes as a packet
+    store (the whole lane body then sits inside ``if mask_0 and mask_1:``).
+    A sort takes its load's masked value as the lowering records it, so its
+    packet has no predicated form, and anchored it would read the tensor's
+    first element where the ``extra_mask`` fails: its bytes load one at a time
+    behind the mask, as they did before the word packet."""
     for guarded in (False, True):
         code = _code(
             padded_sum,
@@ -884,7 +886,7 @@ def test_sixteen_byte_packets_of_bytes_load_predicated_words() -> None:
         )
         assert _calls(code, "_cute_load_v16b_if") == 2
         assert _calls(code, "cute.arch.load") == 1
-        assert code.count(" else x.iterator") == 1
+        assert code.count(" else x.iterator") == (0 if guarded else 1)
         assert code.count("ir.VectorType.get([4], cutlass.Uint32.mlir_type)") == 3
         assert " else cutlass.Int8(0)" not in code
     code = _code(

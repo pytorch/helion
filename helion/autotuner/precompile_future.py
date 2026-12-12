@@ -1,13 +1,18 @@
 from __future__ import annotations
+import __future__
 
+import ast
 import collections
 import contextlib
 import dataclasses
+import functools
 import importlib.util
 import inspect
+from itertools import starmap
 import linecache
 import multiprocessing as mp
 from multiprocessing import connection
+import operator
 import os
 from pathlib import Path
 import pickle
@@ -142,6 +147,14 @@ class SerializedCompiledFunction:
     # gives them the hash again, so each has the on-disk compile-cache key it
     # has in the parent.
     source_hash_globals: tuple[str, ...] = ()
+    # (origin_module_name, origin_filename, source_code, compile_flags) for
+    # in-memory ``linecache``-backed synthetic kernel-origin modules (e.g.
+    # ``exec`` / dynamic-codegen modules whose ``__file__`` is not on disk).
+    # Empty ``source_code`` registers a bare stub when the generated code
+    # imports the module without referencing any attribute on it.
+    inline_source_modules: list[tuple[str, str, str, int]] = dataclasses.field(
+        default_factory=list
+    )
 
 
 @dataclasses.dataclass
@@ -201,14 +214,16 @@ def _serialize_compiled_fn(fn: CompiledConfig) -> SerializedCompiledFunction:
         source_hash_globals = _source_hash_globals(fn, fn_globals, source_hash)
     else:
         source_hash_globals = ()
+    source_modules, inline_source_modules = _collect_origin_modules(module, source_code)
     return SerializedCompiledFunction(
         function_name=fn.__name__,
         source_code=source_code,
         filename=filename,
         module_name=module_name,
         source_hash=source_hash,
-        source_modules=_collect_source_modules(module),
+        source_modules=source_modules,
         source_hash_globals=source_hash_globals,
+        inline_source_modules=inline_source_modules,
     )
 
 
@@ -228,21 +243,351 @@ def _source_hash_globals(
     )
 
 
-def _collect_source_modules(module: types.ModuleType | None) -> list[tuple[str, str]]:
-    """Capture (name, file) for every kernel-origin module the generated module
-    imports into its globals.
+def _module_alias_is_referenced(source_code: str, target_module_name: str) -> bool:
+    """Whether ``source_code`` reads any alias bound to ``target_module_name``
+    by a top-level ``import`` statement.
+
+    When ``False`` (e.g. codegen emitted ``import <origin> as _source_module``
+    but every reference was folded away before rendering), registering an empty
+    stub module in the worker satisfies the import without re-executing any
+    user code.
+    """
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError:
+        return True
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == target_module_name:
+                    aliases.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == target_module_name:
+                return True
+    if not aliases:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in aliases:
+                return True
+    return False
+
+
+_SAFE_INLINE_LITERAL_TYPES = (int, float, bool, str, bytes, type(None))
+_MODULE_METADATA_KEYS = frozenset(
+    {
+        "__name__",
+        "__doc__",
+        "__file__",
+        "__builtins__",
+        "__loader__",
+        "__spec__",
+        "__package__",
+        "__cached__",
+        "__annotations__",
+    }
+)
+
+_INLINE_STUB_MODULES: dict[str, types.ModuleType] = {}
+# Inline source modules registered by ``_register_inline_source_module``:
+# ``name -> (module, file, source, compile_flags)``. Tracking the exact spec
+# lets a long-lived worker reuse an identical module while re-executing when a
+# later job ships changed source or flags under the same synthetic module name.
+_INLINE_SOURCE_MODULES: dict[str, tuple[types.ModuleType, str, str, int]] = {}
+_FUTURE_FLAGS_MASK: int = functools.reduce(
+    operator.or_,
+    (
+        int(getattr(__future__, feature).compiler_flag)
+        for feature in __future__.all_feature_names
+    ),
+    0,
+)
+
+
+def _is_immutable_literal(value: object) -> bool:
+    if isinstance(value, _SAFE_INLINE_LITERAL_TYPES):
+        return True
+    if isinstance(value, tuple):
+        return all(_is_immutable_literal(elem) for elem in value)
+    return False
+
+
+def _exact_literal_equal(actual: object, expected: object) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, tuple):
+        assert isinstance(expected, tuple)
+        return len(actual) == len(expected) and all(
+            starmap(_exact_literal_equal, zip(actual, expected, strict=True))
+        )
+    return bool(actual == expected)
+
+
+def _eval_immutable_literal(node: ast.AST) -> tuple[bool, object]:
+    try:
+        val = ast.literal_eval(node)
+    except (ValueError, TypeError):
+        return False, None
+    if not _is_immutable_literal(val):
+        return False, None
+    return True, val
+
+
+def _extract_pure_def_defaults(
+    stmt: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    allow_annotations: bool,
+) -> tuple[bool, tuple[object, ...] | None, dict[str, object] | None]:
+    if stmt.decorator_list:
+        return False, None, None
+    args = stmt.args
+    if not allow_annotations:
+        if stmt.returns is not None:
+            return False, None, None
+        all_args = [
+            *args.posonlyargs,
+            *args.args,
+            *args.kwonlyargs,
+            *([args.vararg] if args.vararg is not None else []),
+            *([args.kwarg] if args.kwarg is not None else []),
+        ]
+        if any(a.annotation is not None for a in all_args):
+            return False, None, None
+    defaults_list: list[object] = []
+    for d in args.defaults:
+        ok, val = _eval_immutable_literal(d)
+        if not ok:
+            return False, None, None
+        defaults_list.append(val)
+    kwdefaults: dict[str, object] = {}
+    for arg, d in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        if d is None:
+            continue
+        ok, val = _eval_immutable_literal(d)
+        if not ok:
+            return False, None, None
+        kwdefaults[arg.arg] = val
+    return (
+        True,
+        tuple(defaults_list) if defaults_list else None,
+        kwdefaults or None,
+    )
+
+
+def _inline_source_compile_flags(
+    module: types.ModuleType, name: str, file: str, source: str
+) -> int | None:
+    """Return the validated ``__future__`` compiler flags to re-execute
+    ``source`` in a fresh ``ModuleType`` so it faithfully reconstructs
+    ``module``'s current live state with no top-level side effects, or ``None``
+    when the module cannot be rebuilt faithfully.
+
+    Accepts only top-level imports, undecorated function definitions with
+    immutable-literal defaults (and no runtime-evaluated annotations unless
+    ``from __future__ import annotations`` is active), immutable-literal
+    assignments, and docstrings — refusing classes, top-level calls, control
+    flow, mutated/rebound globals, and externally injected globals (including
+    custom dunder names) so those continue to fall back via
+    ``CompiledFunctionLoadError``.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    has_future_annotations = False
+    defined_names: set[str] = set()
+    literal_bindings: dict[str, object] = {}
+    def_bindings: dict[
+        str, tuple[tuple[object, ...] | None, dict[str, object] | None]
+    ] = {}
+    import_bindings: dict[str, tuple[str, str | None]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound in defined_names:
+                    return None
+                target_mod = alias.name if alias.asname else alias.name.split(".")[0]
+                defined_names.add(bound)
+                import_bindings[bound] = (target_mod, None)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level != 0 or not stmt.module:
+                return None
+            for alias in stmt.names:
+                if alias.name == "*":
+                    return None
+                bound = alias.asname or alias.name
+                if bound in defined_names:
+                    return None
+                if stmt.module == "__future__" and alias.name == "annotations":
+                    has_future_annotations = True
+                defined_names.add(bound)
+                import_bindings[bound] = (stmt.module, alias.name)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name in defined_names:
+                return None
+            ok, expected_defaults, expected_kwdefaults = _extract_pure_def_defaults(
+                stmt, allow_annotations=has_future_annotations
+            )
+            if not ok:
+                return None
+            defined_names.add(stmt.name)
+            def_bindings[stmt.name] = (expected_defaults, expected_kwdefaults)
+        elif isinstance(stmt, ast.Assign):
+            if not all(isinstance(t, ast.Name) for t in stmt.targets):
+                return None
+            ok, val = _eval_immutable_literal(stmt.value)
+            if not ok:
+                return None
+            for t in stmt.targets:
+                assert isinstance(t, ast.Name)
+                if t.id in defined_names:
+                    return None
+                defined_names.add(t.id)
+                literal_bindings[t.id] = val
+        elif isinstance(stmt, ast.AnnAssign):
+            if not has_future_annotations or not isinstance(stmt.target, ast.Name):
+                return None
+            if stmt.value is not None:
+                ok, val = _eval_immutable_literal(stmt.value)
+                if not ok:
+                    return None
+                if stmt.target.id in defined_names:
+                    return None
+                defined_names.add(stmt.target.id)
+                literal_bindings[stmt.target.id] = val
+        elif (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            # Module docstring.
+            continue
+        else:
+            return None
+
+    live = vars(module)
+    for k in live:
+        if k in _MODULE_METADATA_KEYS:
+            continue
+        if k not in defined_names:
+            return None
+    for k, expected in literal_bindings.items():
+        if k not in live or not _exact_literal_equal(live[k], expected):
+            return None
+    compile_flags = 0
+    top_level_codes: dict[str, types.CodeType] = {}
+    if def_bindings:
+        live_future_flags: int | None = None
+        for k in def_bindings:
+            obj = live.get(k)
+            if not isinstance(obj, types.FunctionType):
+                return None
+            fn_flags = obj.__code__.co_flags & _FUTURE_FLAGS_MASK
+            if live_future_flags is None:
+                live_future_flags = fn_flags
+            elif fn_flags != live_future_flags:
+                return None
+        assert live_future_flags is not None
+        compile_flags = live_future_flags
+        declared_flags = (
+            __future__.annotations.compiler_flag if has_future_annotations else 0
+        )
+        if live_future_flags & ~(declared_flags | __future__.annotations.compiler_flag):
+            return None
+        try:
+            compiled_mod = compile(
+                source, file, "exec", flags=live_future_flags, dont_inherit=True
+            )
+        except SyntaxError:
+            return None
+        for const in compiled_mod.co_consts:
+            if isinstance(const, types.CodeType) and const.co_name in def_bindings:
+                if const.co_name in top_level_codes:
+                    return None
+                top_level_codes[const.co_name] = const
+    for k, (expected_defaults, expected_kwdefaults) in def_bindings.items():
+        obj = live.get(k)
+        if not isinstance(obj, types.FunctionType):
+            return None
+        expected_code = top_level_codes.get(k)
+        if (
+            expected_code is None
+            or obj.__globals__ is not live
+            or obj.__module__ != name
+            or obj.__qualname__ != k
+            or obj.__code__.co_filename != file
+            or obj.__code__ != expected_code
+            or obj.__closure__
+            or obj.__dict__
+        ):
+            return None
+        if expected_defaults is None:
+            if obj.__defaults__ is not None:
+                return None
+        elif obj.__defaults__ is None or not _exact_literal_equal(
+            obj.__defaults__, expected_defaults
+        ):
+            return None
+        if expected_kwdefaults is None:
+            if obj.__kwdefaults__ is not None:
+                return None
+        else:
+            if obj.__kwdefaults__ is None or set(obj.__kwdefaults__) != set(
+                expected_kwdefaults
+            ):
+                return None
+            if not all(
+                _exact_literal_equal(obj.__kwdefaults__[kw], ev)
+                for kw, ev in expected_kwdefaults.items()
+            ):
+                return None
+    for k, (mod_name, attr_name) in import_bindings.items():
+        if k not in live:
+            return None
+        imported_mod = sys.modules.get(mod_name)
+        if imported_mod is None:
+            return None
+        if attr_name is None:
+            if live[k] is not imported_mod:
+                return None
+        else:
+            sentinel = object()
+            expected_attr = getattr(imported_mod, attr_name, sentinel)
+            if expected_attr is sentinel:
+                expected_attr = sys.modules.get(f"{mod_name}.{attr_name}", sentinel)
+            if live[k] is not expected_attr:
+                return None
+    return compile_flags
+
+
+def _collect_origin_modules(
+    module: types.ModuleType | None,
+    source_code: str,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str, str, int]]]:
+    """Capture kernel-origin modules imported into ``module``'s globals.
 
     Helion codegen emits ``import <origin> as _source_module`` (and
     ``_global_source<N>`` for other modules) whenever the kernel references a
     module-global. The worker re-execs the generated source in a fresh process,
-    so any such import must resolve there. A kernel defined in a normal importable
-    module is fine, but one loaded by path / exec / notebook lives under a
-    synthetic module name that only exists in the parent process. Shipping the
-    origin module's real file lets the worker re-register it under the same name.
+    so any such import must resolve there.
+
+    Returns ``(file_modules, inline_modules)``:
+    - ``file_modules``: ``(name, file)`` for synthetic on-disk modules loaded
+      by path that a fresh worker cannot import by name.
+    - ``inline_modules``: ``(name, file, source, compile_flags)`` for synthetic
+      in-memory ``exec`` / dynamic-codegen modules whose ``__file__`` is not on
+      disk (e.g. ``<...>``), where ``compile_flags`` carries the validated
+      ``__future__`` flags (``0`` for a stub): empty ``source`` when the
+      generated code never reads the imported alias, or the ``linecache``
+      source when it is pure side-effect-free definitions matching the
+      module's current live state.
     """
     if module is None:
-        return []
-    out: list[tuple[str, str]] = []
+        return [], []
+    file_out: list[tuple[str, str]] = []
+    inline_out: list[tuple[str, str, str, int]] = []
     seen: set[str] = set()
     for value in vars(module).values():
         if not isinstance(value, types.ModuleType):
@@ -251,27 +596,41 @@ def _collect_source_modules(module: types.ModuleType | None) -> list[tuple[str, 
         file = getattr(value, "__file__", None)
         if not isinstance(name, str) or name in seen:
             continue
-        if not isinstance(file, str) or not os.path.exists(file):
+        if not isinstance(file, str):
             continue
-        # Skip modules a fresh worker can import on its own (real packages like
-        # torch/triton, or an example on PYTHONPATH) -- shipping/re-exec'ing them
-        # would be wasteful or harmful. A by-path / notebook / exec module lives
-        # under a synthetic name that only the parent's sys.modules knows about,
-        # so it is NOT freshly importable and gets shipped with its real file.
         if _is_freshly_importable(name, file):
             continue
+        if os.path.exists(file):
+            seen.add(name)
+            file_out.append((name, file))
+            continue
+        if "." in name:
+            continue
+        if not _module_alias_is_referenced(source_code, name):
+            seen.add(name)
+            inline_out.append((name, file, "", 0))
+            continue
+        if file not in linecache.cache:
+            continue
+        lines = linecache.getlines(file)
+        if not lines:
+            continue
+        origin_source = "".join(lines)
+        compile_flags = _inline_source_compile_flags(value, name, file, origin_source)
+        if compile_flags is None:
+            continue
         seen.add(name)
-        out.append((name, file))
-    return out
+        inline_out.append((name, file, origin_source, compile_flags))
+    return file_out, inline_out
 
 
 def _is_freshly_importable(name: str, loaded_file: str) -> bool:
     """Would a fresh process import ``name`` and get the file we actually loaded?
 
     ``importlib.util.find_spec`` normally returns the cached ``sys.modules``
-    entry, which would mask synthetic by-path modules. Temporarily drop the
-    cached entry (restoring it afterwards) so the lookup reflects what a worker
-    -- with an empty module cache -- would resolve.
+    entry, which would mask synthetic by-path or ``exec`` modules. Temporarily
+    drop the cached entry (restoring it afterwards) so the lookup reflects what
+    a worker -- with an empty module cache -- would resolve.
     """
     saved = sys.modules.pop(name, None)
     try:
@@ -282,6 +641,8 @@ def _is_freshly_importable(name: str, loaded_file: str) -> bool:
         if saved is not None:
             sys.modules[name] = saved
     origin = getattr(spec, "origin", None)
+    if origin in ("built-in", "frozen"):
+        return True
     if not isinstance(origin, str):
         return False
     return os.path.realpath(origin) == os.path.realpath(loaded_file)
@@ -312,9 +673,90 @@ def _register_source_module(name: str, file: str) -> None:
         raise
 
 
+def _register_inline_source_module(
+    name: str, file: str, source: str, compile_flags: int = 0
+) -> None:
+    """Re-register an in-memory ``linecache``-backed origin module under
+    ``name`` so ``import <name> as _source_module`` resolves in the worker.
+
+    An empty ``source`` registers a stub module tracked in
+    ``_INLINE_STUB_MODULES``; ``_load_compiled_fn`` clears prior stubs before
+    loading each spec so a later job that does not ship a stub for ``name``
+    never binds to a stale empty stub. A non-empty inline module is tracked in
+    ``_INLINE_SOURCE_MODULES`` by ``(file, source, compile_flags)`` so a later
+    spec shipping changed source or flags under the same name re-executes into
+    a fresh module instead of binding to stale globals.
+    """
+    existing = sys.modules.get(name)
+    prev_inline = _INLINE_SOURCE_MODULES.get(name)
+    if existing is not None:
+        if prev_inline is None or prev_inline[0] is not existing:
+            return
+        if prev_inline[1:] == (file, source, compile_flags):
+            return
+    module = types.ModuleType(name)
+    module.__file__ = file
+    if not source:
+        sys.modules[name] = module
+        _INLINE_STUB_MODULES[name] = module
+        _INLINE_SOURCE_MODULES.pop(name, None)
+        return
+    prev_linecache = linecache.cache.get(file)
+    lines = source.splitlines(True)
+    linecache.cache[file] = (len(source), None, lines, file)
+    sys.modules[name] = module
+    try:
+        exec(
+            compile(source, file, "exec", flags=compile_flags, dont_inherit=True),
+            module.__dict__,
+        )
+    except BaseException:
+        if existing is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = existing
+        if prev_linecache is None:
+            linecache.cache.pop(file, None)
+        else:
+            linecache.cache[file] = prev_linecache
+        raise
+    _INLINE_SOURCE_MODULES[name] = (module, file, source, compile_flags)
+
+
 def _load_compiled_fn(fn_spec: SerializedCompiledFunction) -> CompiledConfig:
+    # Drop tracked inline stubs and any previously registered inline full
+    # modules not shipped by this spec (never inspecting arbitrary sys.modules
+    # entries, whose __getattr__ hooks such as torch.ops / torch.classes mutate
+    # state on unknown attributes). Dropping unshipped inline modules ensures a
+    # later spec whose origin became unserializable raises
+    # CompiledFunctionLoadError instead of silently binding to stale globals.
+    for stub_name, stub_mod in list(_INLINE_STUB_MODULES.items()):
+        if sys.modules.get(stub_name) is stub_mod:
+            sys.modules.pop(stub_name, None)
+        _INLINE_STUB_MODULES.pop(stub_name, None)
+    shipped_inline_names = {
+        origin_name for origin_name, *_ in fn_spec.inline_source_modules
+    }
+    for inline_name, (inline_mod, inline_file, _src, _flags) in list(
+        _INLINE_SOURCE_MODULES.items()
+    ):
+        if inline_name in shipped_inline_names:
+            continue
+        if sys.modules.get(inline_name) is inline_mod:
+            sys.modules.pop(inline_name, None)
+        linecache.cache.pop(inline_file, None)
+        _INLINE_SOURCE_MODULES.pop(inline_name, None)
     for origin_name, origin_file in fn_spec.source_modules:
         _register_source_module(origin_name, origin_file)
+    for (
+        origin_name,
+        origin_file,
+        origin_source,
+        origin_flags,
+    ) in fn_spec.inline_source_modules:
+        _register_inline_source_module(
+            origin_name, origin_file, origin_source, origin_flags
+        )
     module_name = f"_helion_autotune_subprocess_{uuid.uuid4().hex}"
     module = types.ModuleType(module_name)
     module.__file__ = fn_spec.filename or "<helion-autotune-subprocess>"
@@ -403,8 +845,14 @@ def _unload_compiled_fn(fn: CompiledConfig) -> None:
     process) loses its libraries, its launchers and its relaunch state
     when the first of them is released, and the other compiles or reloads
     it at its next launch. The handoff evaluation holds one copy at a
-    time. The benchmark worker holds its candidate and, for as long as it
-    lives, the steps of a benchmark prelude
+    time. Outside a phase-cached measurement the benchmark worker holds
+    one candidate at a time; during a phase-cached measurement
+    (``BenchmarkJob.phase_cache_key``), the worker retains every
+    candidate of that phase together and releases them when the phase
+    ends, clearing ``_PHASE_WARMED_FNS`` if a failing candidate is
+    unloaded mid-phase so surviving siblings re-warm (reloading any
+    shared stage kernel) outside CUDA graph capture. For as long as it
+    lives, the worker also holds the steps of a benchmark prelude
     (``benchmark_prelude.load_prelude``), which its timing jobs run ahead
     of their candidate: a step that shares a stage kernel with a candidate
     loads it again in the next job.

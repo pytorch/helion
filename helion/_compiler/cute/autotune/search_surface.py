@@ -6750,6 +6750,7 @@ def normalize_after_defaults(
         config,
         available=config_spec.cute_bf16_kv_attention_available,
         fix_invalid=fix_invalid,
+        q4=config_spec.cute_bf16_kv_attention_q4,
     )
     normalize_block_scaled_config(
         config,

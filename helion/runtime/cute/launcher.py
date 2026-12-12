@@ -32,6 +32,8 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.utils.weak import WeakIdKeyDictionary
 
 from ... import exc
+from ..._compiler.cute.bf16_kv_attention_config import Q4_PAIRS_BYTES
+from ..._compiler.cute.bf16_kv_attention_config import Q4_ROW_BYTES
 from ..._compiler.cute.device_state import Tcgen05GroupedSchedulerMode
 from ..._compiler.cute.dtypes import CUTLASS_DTYPE_NAME
 from ..._compiler.cute.dtypes import cutlass_pointer_dtype
@@ -909,6 +911,94 @@ def _cute_refuse_negative_views(args: tuple[object, ...]) -> None:
             )
 
 
+# The byte offsets of a q4_gs32_zpf16 row's first scale and first offset past its codes (head dim 128).
+_Q4_KV_SCALES_BYTES = Q4_PAIRS_BYTES
+# A row's code bytes: everything before its pairs.
+_Q4_KV_CODES_BYTES = Q4_PAIRS_BYTES
+_Q4_KV_OFFSETS_BYTES = Q4_PAIRS_BYTES + 2
+# Whether the launcher has warned that it stages an under-aligned q4_gs32_zpf16 storage (once per process).
+_Q4_KV_STAGING_WARNED = False
+
+
+def _cute_q4_kv_views(
+    cute_kernel: object, args: tuple[object, ...]
+) -> tuple[object, ...]:
+    """Check the codes, scales and offsets views of each q4_gs32_zpf16 KV storage of the launch
+    (``CuteLaunchDescriptor.q4_kv_views``) and stage an under-aligned storage.
+
+    The launch reads each packed row's (scale, offset) pairs 64 bytes past its codes, in 16-byte packets: the scales
+    and offsets views must start 64 and 66 bytes past the codes view, which a binding (keying sizes and strides, not
+    storage offsets) cannot tell, so a mismatch raises here.  A storage whose codes are not 16-byte aligned is copied
+    whole into an aligned allocation and the three views are moved onto the copy at the same relative offsets.  The
+    launch checks the same and aborts (``trap``) for a launcher that calls it without these checks.
+    """
+    views = cute_launch_descriptor(cute_kernel).q4_kv_views
+    if not views:
+        return args
+    staged: list[object] | None = None
+    for codes_idx, scales_idx, offsets_idx, rows, hkv in views:
+        codes, scales, offsets = (args[codes_idx], args[scales_idx], args[offsets_idx])
+        if not (
+            isinstance(codes, torch.Tensor)
+            and isinstance(scales, torch.Tensor)
+            and isinstance(offsets, torch.Tensor)
+        ):
+            continue
+        base = codes.data_ptr()
+        # the views' layouts too, as the launch bakes them in (the plan's rows and kv heads, dense rows of
+        # Q4_ROW_BYTES at head dim 128): a binding keys them, but a source may compute one from a storage property it
+        # read at trace time (KNOWN_GAPS.md, ``tensor-storage-property-taken-at-trace-time``)
+        if (
+            tuple(codes.shape) != (rows, hkv, _Q4_KV_CODES_BYTES)
+            or codes.stride() != (hkv * Q4_ROW_BYTES, Q4_ROW_BYTES, 1)
+            or any(
+                tuple(x.shape) != (rows, hkv, 4)
+                or x.stride() != (hkv * Q4_ROW_BYTES // 2, Q4_ROW_BYTES // 2, 2)
+                for x in (scales, offsets)
+            )
+            or scales.data_ptr() - base != _Q4_KV_SCALES_BYTES
+            or offsets.data_ptr() - base != _Q4_KV_OFFSETS_BYTES
+            or codes.untyped_storage().data_ptr() != scales.untyped_storage().data_ptr()
+            or codes.untyped_storage().data_ptr()
+            != offsets.untyped_storage().data_ptr()
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "the q4_gs32_zpf16 codes, scales and offsets views are not the [rows, Hkv, 64] and [rows, Hkv, 4] "
+                "views of the dense 80-byte rows the launch was compiled for, the scales and offsets 64 and 66 bytes "
+                "past the codes in one storage: the launch reads them there",
+            )
+        if base % 16 == 0:
+            continue
+        global _Q4_KV_STAGING_WARNED
+        if not _Q4_KV_STAGING_WARNED:
+            _Q4_KV_STAGING_WARNED = True
+            log.warning(
+                "a q4_gs32_zpf16 KV storage whose codes are not 16-byte aligned is copied whole into an aligned "
+                "allocation on every call; allocate it 16-byte aligned to avoid the copy"
+            )
+        # the rows the codes view spans: through its last row's Q4_ROW_BYTES
+        nbytes = (
+            (codes.shape[0] - 1) * codes.stride(0)
+            + (codes.shape[1] - 1) * codes.stride(1)
+            + Q4_ROW_BYTES
+        )
+        region = torch.as_strided(codes, (nbytes,), (1,), codes.storage_offset())
+        copy = torch.empty(nbytes, dtype=torch.uint8, device=codes.device)
+        copy.copy_(region)
+        if staged is None:
+            staged = list(args)
+        halves = copy.view(torch.float16)
+        staged[codes_idx] = copy.as_strided(codes.shape, codes.stride())
+        staged[scales_idx] = halves.as_strided(
+            scales.shape, scales.stride(), _Q4_KV_SCALES_BYTES // 2
+        )
+        staged[offsets_idx] = halves.as_strided(
+            offsets.shape, offsets.stride(), _Q4_KV_OFFSETS_BYTES // 2
+        )
+    return args if staged is None else tuple(staged)
+
+
 def _aligned_copy(tensor: torch.Tensor) -> torch.Tensor:
     """``tensor`` in a fresh allocation (at least 16-byte aligned) with its
     strides, which the kernel may have been compiled for (a non-dense view's
@@ -1045,7 +1135,11 @@ def _cute_stream_workspace_plan_present(cute_kernel: object) -> bool:
     (``_tcgen05_split_k_workspace``) or the MMA DAG fix-up workspace
     (``_mma_dag_fixup_workspace``)."""
     descriptor = cute_launch_descriptor(cute_kernel)
-    return descriptor.split_k_plan is not None or descriptor.fixup_plan is not None
+    return (
+        descriptor.split_k_plan is not None
+        or descriptor.merged_sync_plan is not None
+        or descriptor.fixup_plan is not None
+    )
 
 
 def _tcgen05_grouped_device_split_sizes(plan: dict[str, object]) -> bool:
@@ -1143,6 +1237,30 @@ def _tcgen05_split_k_workspace(
         device=device,
         nbytes=partial_bytes + counter_bytes,
         zero_from=partial_bytes,
+        capture_id=capture_id,
+        limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
+    )
+
+
+def _tcgen05_merged_sync_workspace(
+    cute_kernel: object,
+    *,
+    device: torch.device,
+    num_slots: int,
+) -> torch.Tensor:
+    """Self-resetting int32 completion/reset counter workspace of a merged
+    barrier-phase tcgen05 launch: zeroed once per ``(device, num_slots, stream,
+    capture)`` and reset back to zero by the last consumer tile of every launch
+    so captured CUDA graphs reuse the pointer with no per-launch memset."""
+    nbytes = max(256, -(-num_slots * 4 // 256) * 256)
+    stream_handle, capture_id = _cuda_stream_capture_context(device)
+    return _cached_exchange_workspace(
+        cute_kernel,
+        "_helion_tcgen05_merged_sync_workspace_cache",
+        (device.type, device.index, num_slots, stream_handle, capture_id),
+        device=device,
+        nbytes=nbytes,
+        zero_from=0,
         capture_id=capture_id,
         limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
     )
@@ -4351,6 +4469,7 @@ def _cute_arg_signature(
         args,
         _cute_kernel_param_is_constexpr(cute_kernel),
         _validate_cute_launcher_tensor if validate else _accept_launcher_tensor,
+        cute_kernel,
     )
 
 
@@ -4812,6 +4931,22 @@ def _build_cute_schema_and_args(
         launch_args.append(int(workspace.data_ptr()))
         owned_tensors.append(workspace)
 
+    if descriptor.merged_sync_plan is not None:
+        plan = descriptor.merged_sync_plan
+        param = _plan_str_value(plan, "param")
+        num_slots = int(cast("int", plan["num_slots"]))
+        tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        if not tensor_args or num_slots <= 0:
+            raise exc.BackendUnsupported("cute", "invalid tcgen05 merged-sync launch")
+        workspace = _tcgen05_merged_sync_workspace(
+            cute_kernel,
+            device=tensor_args[0].device,
+            num_slots=num_slots,
+        )
+        schema.append(("wrapper_host_scalar", param, "int"))
+        launch_args.append(int(workspace.data_ptr()))
+        owned_tensors.append(workspace)
+
     if descriptor.fixup_plan is not None:
         plan = descriptor.fixup_plan
         tiles, rounds, slabs, rows = (
@@ -5058,7 +5193,9 @@ def _cute_build_fast_relaunch(
     if _cute_dynamic_tensormap_contexts(cute_kernel, args):
         return None
     # The whole-root plans that pass host-encoded TensorMap descriptors stay
-    # on the pointer-keyed launch cache (``FASTPATH_EXCLUDED_KINDS``).
+    # on the pointer-keyed launch cache (``FASTPATH_EXCLUDED_KINDS``), and
+    # q4 BF16-KV attention plans on the full path, whose per-call view checks
+    # run there (``_cute_q4_kv_views``).
     if descriptor.fastpath_excluded:
         return None
     if signature is None:
@@ -5441,6 +5578,7 @@ def _default_cute_launcher_normalized(
     # Negative views never reach the compiled wrapper either: the fast path's
     # tensor guard rejected them above (``compile_fastpath_tensor_guard``).
     _cute_refuse_negative_views(args_tuple)
+    args_tuple = _cute_q4_kv_views(cute_kernel, args_tuple)
     # Under-aligned TMA/vector operands of the staged plan kinds never reach
     # the compiled wrapper: the fast path's alignment guard rejected them
     # above, and the copies below are what the slower paths see and cache.

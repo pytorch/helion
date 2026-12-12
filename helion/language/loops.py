@@ -207,7 +207,9 @@ def tile(
 
         Block sizes can be registered for autotuning explicitly with :func:`~helion.language.register_block_size`
         and passed as the ``block_size`` argument if one needs two loops to use the same block size.  Passing
-        ``block_size=None`` is equivalent to calling register_block_size.
+        ``block_size=None`` is equivalent to calling register_block_size.  The dimensions of one tile need a
+        block size each: ``block_size=[bs, bs]`` with one registered ``bs`` is refused when the kernel is
+        compiled, as are two nested loops over one registered block size.
 
         Use ``tile`` in most cases. Use ``grid`` when you need explicit control over the launch grid.
     """
@@ -376,6 +378,9 @@ def _(
                 f"got {got}: a block size is fixed when the kernel compiles. "
                 "Pass an int, or None to let the autotuner choose."
             )
+        CompileEnvironment.current().register_loop_start(
+            results[-1].block_id, begin_part
+        )
 
     _add_config_choices(
         [x.block_id for x in results],
@@ -562,7 +567,9 @@ def _(
     block_size: int | torch.Tensor | list[int | torch.Tensor] | None = None,
 ) -> Iterator[RefTile | tuple[RefTile, ...]]:
     begin, end = _normalize_begin_end_ref(begin_or_end, end_or_none)
-    scalar_input = not isinstance(begin, list) and not isinstance(end, list)
+    scalar_input = not isinstance(begin, (list, tuple)) and not isinstance(
+        end, (list, tuple)
+    )
     begin_list = _normalize_to_list(begin)
     end_list = _normalize_to_list(end)
 
@@ -784,6 +791,7 @@ def _(
     base = TileIndexType.allocate(None, origin)
     result = JaggedTileIndexType(origin, base.block_id, parent_block_ids)
     env.register_jagged_tile(base.block_id, parent_block_ids)
+    env.register_loop_start(base.block_id, 0)
 
     _add_config_choices(
         [result.block_id],
@@ -797,6 +805,17 @@ def _(
 
 @_decorators.codegen(jagged_tile, "common")
 def _(state: CodegenState) -> ast.AST:
+    # A jagged loop is lowered with the device loop around it and has no
+    # code of its own.  The host code of the kernel holds one as the loop
+    # of a function that the kernel defines and that device code calls:
+    # the same case as in `_codegen_loop_helper`, and the same error.
+    current = ExtendedAST.current()
+    if (
+        len(current) >= 2
+        and isinstance(for_loop := current[-2], ast.For)
+        and for_loop.iter is current[-1]
+    ):
+        raise exc.NestedGridLoop
     raise exc.NotInsideKernel
 
 
@@ -822,7 +841,14 @@ def _codegen_loop_helper(
         step = state.proxy_args[2] if isinstance(indices[0], GridIndexType) else None
         state.tile_strategy.codegen_grid(state, block_ids, step)
         return expr_from_string("None")
-    raise AssertionError(f"Expected loop type: {loop_type}")
+    # The host code of the kernel holds this loop without its being a
+    # top-level loop of the kernel: it stands in a function that the kernel
+    # defines and that device code calls.  Device code inlines the call.
+    # The function's `def` is emitted into the wrapper as host code all the
+    # same, for host code that gets the function, and the loop has no host
+    # form.  Type propagation refuses a host call of such a function with
+    # this error.
+    raise exc.NestedGridLoop
 
 
 @overload
@@ -1003,6 +1029,7 @@ def _(
                 step_part if isinstance(step_part, int) else None
             )
         results.append(axis)
+        env.register_loop_start(axis.block_id, begin_part, step_part)
 
     _add_config_choices(
         [x.block_id for x in results],
@@ -1419,7 +1446,11 @@ def _(
     begin_or_end: int,
     end_or_none: int | None = None,
     step: int = 1,
-) -> range:
+) -> tuple[int, ...]:
+    # The values as a tuple, which is what compiled code gets: a kernel may
+    # concatenate or repeat it.
     if end_or_none is not None:
-        return range(begin_or_end, end_or_none, step)
-    return range(begin_or_end)
+        begin, end = begin_or_end, end_or_none
+    else:
+        begin, end = 0, begin_or_end
+    return tuple(range(begin, end, step))

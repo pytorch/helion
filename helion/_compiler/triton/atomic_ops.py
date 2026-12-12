@@ -30,6 +30,7 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
 from ..indexing_strategy import SubscriptIndexing
+from ..indexing_strategy import operand_without_leading_ones
 from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
 
 if TYPE_CHECKING:
@@ -113,6 +114,12 @@ def _codegen_common(
         raise exc.AtomicOnDeviceTensor(op)
 
     device_fn = state.device_function
+    # One rounding of float scalars for a float tensor: the float rounding,
+    # with no integer in between.
+    if target.dtype.is_floating_point:
+        text = device_fn.float_rounding_expr(state.proxy_arg(2))
+        if text is not None:
+            value_exprs = [expr_from_string(text)]
     _sync_before(state, target)
     fx_node = state.fx_node
     epilogue_subtile_group_id = (
@@ -208,20 +215,29 @@ def _(state: CodegenState) -> ast.AST:
         # such lanes in bounds without piling them onto a few addresses.
         fn = state.device_function
         terms = []
-        for i, index in enumerate(indices.dim_index_exprs):
+        for i, dim_index in enumerate(indices.dim_index_exprs):
             if CompileEnvironment.current().known_equal(target.size(i), 1):
                 continue
             size = fn.tensor_size(target, i).name
             stride = fn.tensor_stride(target, i).name
             terms.append(
-                f"tl.minimum(tl.where({index} < {size}, {index}, {index} - {size}),"
-                f" {size} - 1) * {stride}"
+                f"tl.minimum(tl.where({dim_index} < {size}, {dim_index},"
+                f" {dim_index} - {size}), {size} - 1) * {stride}"
             )
         if terms:
             indices = indices._replace(index_expr=expr_from_string(" + ".join(terms)))
     offset = indices.broadcast_offset(state, output_size)
 
     exp_ast, val_ast = _to_ast_values([exp_expr, val_expr])
+    # One rounding of float scalars for a float tensor: the float rounding,
+    # with no integer in between, as the other atomics' value.
+    if target.dtype.is_floating_point:
+        exp_text = device_fn.float_rounding_expr(state.proxy_arg(2))
+        if exp_text is not None:
+            exp_ast = expr_from_string(exp_text)
+        val_text = device_fn.float_rounding_expr(state.proxy_arg(3))
+        if val_text is not None:
+            val_ast = expr_from_string(val_text)
     # Triton's CAS neither broadcasts nor converts cmp and val to the
     # pointer's block and element type (a value computed in float32 for a
     # float16 target is not converted either), so make them match.
@@ -239,11 +255,18 @@ def _(state: CodegenState) -> ast.AST:
             ) or (isinstance(proxy, float) and target.dtype == torch.float32):
                 return value
             return expr_from_string(f"tl.cast({{value}}, {dtype})", value=value)
-        rank = proxy.ndim if isinstance(proxy, torch.Tensor) else 0
-        if 0 < rank < len(output_size):
-            # Broadcasting aligns trailing dims
-            dims = ["None"] * (len(output_size) - rank) + [":"] * rank
-            value = expr_from_string(f"{{value}}[{', '.join(dims)}]", value=value)
+        if isinstance(proxy, torch.Tensor):
+            # ``tl.broadcast_to`` refuses another rank than its shape's: the
+            # operand gets one dim for each dim of the POINTER, whatever its
+            # own rank and wherever it has one element.
+            value = operand_without_leading_ones(
+                state,
+                value,
+                tuple(proxy.shape),
+                output_size,
+                index=index,
+                every_dim=True,
+            )
         return expr_from_string(
             f"tl.broadcast_to(tl.cast({{value}}, {dtype}), {shape})", value=value
         )

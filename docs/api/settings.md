@@ -191,9 +191,15 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    quotients differ from eager PyTorch's in the last bits, 16-bit ones almost
    never. The generated code keeps ``/``: the launcher compiles the kernel with
    libNVVM's ``-prec-div=0``. A 32-bit or 16-bit quotient that is then
-   truncated or floored (``torch.div(..., rounding_mode=...)``, ``//``) is the
-   correctly rounded one in every mode, and float64 division is IEEE under
-   both division options.
+   truncated (``torch.div(..., rounding_mode="trunc")``) is the correctly
+   rounded one in every mode, a floor division (``//``,
+   ``rounding_mode="floor"``) is computed as eager PyTorch computes it in
+   every mode, and float64 division is IEEE under both division options.
+   A truncating division by a Python number is no quotient on a CUDA
+   device: it is the product with the number's reciprocal, as eager PyTorch
+   computes it there (``torch.div(x, 41, rounding_mode="trunc")`` is 0
+   where ``x`` is 41; by a tensor, a scalar kernel argument or a tunable
+   holding 41 it is 1).
 
    When ``True`` (``HELION_CUTE_EXACT_DIVISION=1``) fp32 division is the IEEE
    round-to-nearest quotient, eager's, bit for bit. An fp32 division by a

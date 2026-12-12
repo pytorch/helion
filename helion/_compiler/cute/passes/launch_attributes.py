@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from ...ast_extension import iter_statements
 from ...ast_extension import statement_from_string
+from ...compile_environment import CompileEnvironment
 from ...source_location import SyntheticLocation
 from .._ast_pass_utils import phase_barrier_call
 from ..active_phase_joins import apply_active_joins
@@ -24,6 +25,7 @@ from ..autotune.config_keys import PIPELINE_ROW_PACKETS_KEY
 from ..autotune.config_keys import STAGED_GRID_KEY
 from ..compile_options import config_compile_options
 from ..pdl_ops import has_explicit_pdl
+from ..state import cute_env_state
 from ..thread_block_projection import update_launch_block
 from ..thread_block_projection import update_launch_keyword
 from .pdl import pdl_applies
@@ -37,10 +39,16 @@ if TYPE_CHECKING:
 def module_statements(fn: DeviceFunction, fn_def: ast.FunctionDef) -> list[ast.stmt]:
     """The statements that follow ``fn``'s kernel definition in the module."""
     result: list[ast.stmt] = []
-    # A peer join also spins on the local grid. Inspect statement
-    # scopes, including wrappers, without walking every arithmetic expression.
-    if any(
-        phase_barrier_call(stmt) is not None for stmt in iter_statements(fn_def.body)
+    # A peer join or a merged inter-phase barrier poll spins on CTAs across the
+    # whole grid, so the driver must guarantee full-grid residency via a
+    # cooperative launch.
+    if (
+        any(
+            phase_barrier_call(stmt) is not None
+            for stmt in iter_statements(fn_def.body)
+        )
+        or cute_env_state(CompileEnvironment.current()).active_merged_phase_sync
+        is not None
     ):
         result.append(
             statement_from_string(f"{fn.name}._helion_cute_cooperative = True")

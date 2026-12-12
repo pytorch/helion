@@ -386,7 +386,7 @@ class HelionParam:
 # The ops Inductor writes as Python operators (BasicMathOpsMixin), which take
 # a Python number for an operand: ops.add(x, 0.5) is x + 0.5.
 OPERATOR_OPS = OrderedSet(
-    ["add", "sub", "mul", "truediv", "pow", "eq", "ne", "lt", "le", "gt", "ge", "neg"]
+    ["add", "sub", "mul", "truediv", "eq", "ne", "lt", "le", "gt", "ge", "neg"]
 )
 
 
@@ -1274,7 +1274,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 )
 
     def note_axis_divisors(
-        self, index: sympy.Expr, output: bool, itemsize: int
+        self,
+        index: sympy.Expr,
+        output: bool,
+        itemsize: int,
+        bounds: dict[str, sympy.Expr] | None = None,
     ) -> None:
         """Keep the sizes by which `index`, over the tile indices, divides an
         axis or takes it modulo them (axis_splits()): 256 for y of the store of
@@ -1290,12 +1294,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         For a load (`not output`) whose modular terms all divide bare tile
         indices, also record `load_divisors` for any axis split into both a
         quotient (`a // K`, or `(a // K) % m` covering the remaining extent)
-        and a contiguous remainder (`a % K` with unit stride, or stride equal
-        to the innermost axis's integer extent when that axis has unit stride)
-        whose remainder size `K` fills whole 16-byte packets (`K * itemsize %
-        PACKET_BYTES == 0`): splitting `a` at `K` turns a reshaped permute-copy
-        load into a strided view without touching broadcasts (`a % K` alone) or
-        non-contiguous band gathers."""
+        and a contiguous remainder (`a % K` with stride `step == 1`, or `step`
+        equal to the innermost axis's integer extent or its masked bound in
+        `bounds` from `masked_extents()`, when that axis has unit stride) whose
+        contiguous byte span fills whole 16-byte packets (`K * step * itemsize
+        % PACKET_BYTES == 0`): splitting `a` at `K` turns a reshaped
+        permute-copy or masked slice-scatter load into a strided view without
+        touching broadcasts (`a % K` alone) or non-contiguous band gathers."""
         axis_of = {symbol: axis for axis, symbol in self.symbols.items()}
         atoms = index.atoms(FloorDiv, ModularIndexing, sympy.Mod)
         if not atoms:
@@ -1328,12 +1333,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return
         coeffs = sympy.expand(index).as_coefficients_dict()
         innermost = self.outer_axes[-1]
-        inner_extent = (
-            int(self.extents[innermost])
-            if isinstance(self.extents[innermost], sympy.Integer)
-            and coeffs.get(self.symbols[innermost]) == 1
-            else None
-        )
+        inner_extents: set[int] = set()
+        if coeffs.get(self.symbols[innermost]) == 1:
+            for candidate in (
+                self.extents[innermost],
+                bounds.get(innermost) if bounds else None,
+            ):
+                if isinstance(candidate, sympy.Integer) and int(candidate) > 0:
+                    inner_extents.add(int(candidate))
         for axis, terms in remainders.items():
             q_sizes = quotients.get(axis)
             if not q_sizes:
@@ -1341,14 +1348,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             for size, term in terms:
                 if size not in q_sizes:
                     continue
-                if (size * itemsize) % PACKET_BYTES != 0:
-                    continue
                 coeff = coeffs.get(term)
-                if coeff == 1 or (
-                    axis != innermost
-                    and inner_extent is not None
-                    and coeff == inner_extent
-                ):
+                if not isinstance(coeff, sympy.Integer):
+                    continue
+                step = int(coeff)
+                if (step == 1 or (axis != innermost and step in inner_extents)) and (
+                    size * step * itemsize
+                ) % PACKET_BYTES == 0:
                     self.load_divisors.setdefault(axis, OrderedSet()).add(size)
 
     def axis_splits(self) -> list[tuple[str, list[int]]]:
@@ -1404,14 +1410,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         The exception (`load_divisors`, pointwise kernels only) is a load whose
         modular terms all divide bare tile symbols and split an axis `a` at `K`
         into BOTH a quotient (`a // K`) and a contiguous remainder (`a % K`
-        with stride 1, or stride equal to a unit-stride innermost axis's
-        integer extent) filling whole 16-byte packets (`K * itemsize %
-        PACKET_BYTES == 0`). That excludes the Longformer band gather (stride
-        2052), the G02 broadcast (no `z // 256`), and Swin's roll (no `z % 28`),
-        while turning reshaped permute-copy loads into direct 4D strided views
-        (GB300 cold full autotune, 3 draws: `[32, 128, 16, 128]` permute-copy
-        6.16 -> 5.22 us = 1.18x speedup; `[16, 16, 512, 64]` transpose-copy
-        8.63 -> 5.60 us = 1.54x speedup)."""
+        with stride `step == 1`, or `step` equal to a unit-stride innermost
+        axis's integer extent or masked bound) whose contiguous byte span fills
+        whole 16-byte packets (`K * step * itemsize % PACKET_BYTES == 0`). That
+        excludes the Longformer band gather (stride 2052), the G02 broadcast
+        (no `z // 256`), and Swin's roll (no `z % 28`), while turning reshaped
+        permute-copy and masked slice-scatter loads into direct 4D strided views
+        (GB300 cold full autotune, 4 re-times: `[32, 128, 16, 128]`
+        permute-copy 6.16 -> 5.22 us = 1.18x speedup; `[16, 16, 512, 64]`
+        transpose-copy 8.63 -> 5.60 us = 1.54x speedup; `[32, 512, 12, 64]`
+        head-permute 14.40 -> 11.75 us = 1.23x speedup; `[512, 256, 4, 36]`
+        masked slice-scatter 18.70 -> 15.42 us = 1.21x speedup)."""
         splits: list[tuple[str, list[int]]] = []
         innermost = self.outer_axes[-1]
         # Outermost first, the order split_axes() names the tiles in: the
@@ -2147,7 +2156,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return quotient
         # No view reads the index: it may divide an axis that tiled as two
         # tiles would read through one (axis_splits()).
-        self.note_axis_divisors(index, output, buffer.get_dtype().itemsize)
+        self.note_axis_divisors(index, output, buffer.get_dtype().itemsize, bounds)
         if spans and (span := self.span_subscript(buffer, index, axes, output)):
             return span
         return self.flat_subscript(buffer, index, axes, output=output)

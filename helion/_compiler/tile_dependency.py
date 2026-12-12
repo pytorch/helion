@@ -4685,6 +4685,9 @@ class TileAccess:
     # conjunct does: such a mask gates the access as a whole.
     mask_uniform_terms: frozenset[object] = frozenset()
     mask_is_uniform: bool = False
+    # The new axes (``None``) of the subscript: axes of the access's value
+    # that are no dim of the tensor.
+    new_axes: int = 0
 
     def __post_init__(self) -> None:
         """Canonicalize layout values once at the dependency-analysis boundary."""
@@ -4812,7 +4815,8 @@ class TileDependencyGraph:
     # codegen sends the ones config cross_loop_inband_protocol enables so.
     lamport_candidate_ids: frozenset[int] = frozenset()
     # Symmetric allocations whose pushes may travel as tagged words (rules T1-T3,
-    # T5 of _tagged_failure); codegen picks the ones it enables for a config.
+    # T5 and T8 of _tagged_failure); codegen picks the ones it enables for a
+    # config.
     tagged_candidate_ids: frozenset[int] = frozenset()
     # The candidates this config enables: their dependency is "tagged".
     tagged_allocation_ids: frozenset[int] = frozenset()
@@ -4927,53 +4931,11 @@ class TileDependencyGraph:
     ) -> int | None:
         """Elements a store tile writes along ``dim`` from a multiple of their
         count, or None if unknown."""
-        extent = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-        if dim not in store.subscript_dims:
-            return extent
-        position = store.subscript_dims.index(dim)
-        block_id = store.subscript_affine_block_ids[position]
-        family = self.task_families[store.root]
-        axis = None if block_id is None else family.axis(block_id)
-        span = (
-            store.subscript_dense_spans[position]
-            if position < len(store.subscript_dense_spans)
-            else None
-        )
-        if store.subscript_is_full_slice[position]:
-            return extent
-        if span is not None:
-            extent = block_size(span[0]) * span[1]
-            return None if span[2] % extent else extent
-        if (
-            axis is not None
-            and axis.canonical_origin
-            and store.subscript_index_scales[position] == 1
-            and store.subscript_offsets[position] == 0
-            and not store.subscript_is_scalar[position]
-        ):
-            return block_size(axis.block_id)
-        offset = store.subscript_offsets[position]
-        if block_id is None and store.subscript_is_scalar[position]:
-            return None if offset is None else 1
-        static = (
-            store.subscript_static_extents[position]
-            if position < len(store.subscript_static_extents)
-            else None
-        )
-        # A proved contiguous static vector, like hl.arange(n), from its offset.
-        if block_id is None and offset is not None and static:
-            return None if offset % static else static
-        return None
+        return _inband_extent(self.task_families, store, dim, block_size)
 
     def inband_row(self, store: TileAccess, block_size: Callable[[int], int]) -> int:
         """Consecutive elements each store tile writes, aligned to their count."""
-        dim = len(store.tensor_shape) - 1
-        row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-        extent = self.inband_extent(store, dim, block_size) or 1
-        stride = _concrete_integer(
-            store.tensor_strides[dim], description="inband stride"
-        )
-        return extent if stride == 1 and row % extent == 0 else 1
+        return _inband_row(self.task_families, store, block_size)
 
     def scatter_position(self, allocation_id: int) -> int | None:
         """The data-dependent row subscript of an inband scatter store, else None."""
@@ -5744,6 +5706,7 @@ def _rectangular_overlap_sources(
     owner: CoordinateRelation,
     query: CoordinateRelation,
     over_approximate: bool = False,
+    whole_query_axes: bool = False,
 ) -> CoordinateRelation | None:
     if (
         owner.target_domain != query.target_domain
@@ -5771,6 +5734,12 @@ def _rectangular_overlap_sources(
             if (
                 sympy.simplify(owner_begin) == 0
                 and sympy.simplify(owner_end - allocation_counts[allocation_axis]) == 0
+            ) or (
+                # A query reading the whole axis meets every owner range on it,
+                # whatever owner coordinates move that range (e.g. a row s * 8 + t).
+                whole_query_axes
+                and sympy.simplify(query_begin) == 0
+                and sympy.simplify(query_end - allocation_counts[allocation_axis]) == 0
             ):
                 continue
             fixed = _constant_range(owner_begin, owner_end)
@@ -5998,8 +5967,11 @@ def _access_incidence(
     query_relation, _ = query
     if over_approximate:
         # The rectangular over-approximation (which a wait may take), whose
-        # keys must be its converse to agree with it.
-        items = _rectangular_overlap_sources(owner_relation, query_relation, True)
+        # keys must be its converse to agree with it; a query reading a whole
+        # axis meets every owner range on it.
+        items = _rectangular_overlap_sources(
+            owner_relation, query_relation, True, whole_query_axes=True
+        )
     else:
         items = _rectangular_overlap_sources(
             owner_relation, query_relation
@@ -6016,6 +5988,11 @@ def _access_incidence(
     )
 
 
+def _element_size(access: TileAccess) -> int | None:
+    """The bytes per element of the view ``access`` indexes (None: unknown)."""
+    return None if access.dtype is None else access.dtype.itemsize
+
+
 def _symbolic_dependency_incidence(
     *,
     producer_access: TileAccess,
@@ -6025,7 +6002,7 @@ def _symbolic_dependency_incidence(
     prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
 ) -> Incidence | str:
     """Which producer tasks each consumer task depends on, or why that has no
-    form. The exact form on the tensors' axes or on byte addresses comes
+    form. The exact form on the tensors' axes or on element addresses comes
     first; a rectangular over-approximation is the last resort."""
     # A masked access touches a subset of its tile: the tile over-approximates
     # what it may write or read, so a wait on it is still sufficient.
@@ -6034,10 +6011,14 @@ def _symbolic_dependency_incidence(
             return f"the {side}'s tensor has a data-dependent shape, stride or offset"
     if producer_access.allocation_id != consumer_access.allocation_id:
         return "the accesses are of different allocations"
+    if _element_size(producer_access) != _element_size(consumer_access):
+        # Shapes, strides and offsets count elements of each view's own dtype:
+        # views of one buffer with different element sizes share no units.
+        return "the accesses view the allocation with different element sizes"
     producer_layout = _access_layout(producer_access, prove_nonnegative)
     consumer_layout = _access_layout(consumer_access, prove_nonnegative)
     producer_dimensions, consumer_dimensions = producer_layout[4], consumer_layout[4]
-    # Why the tensors' own axes give no incidence (the byte-address form then may).
+    # Why the tensors' own axes give no incidence (the address form then may).
     axes_failure = "a tensor's strides are not provably injective"
     # The maps with no exact incidence, axes first: over-approximated only once
     # neither form is exact.
@@ -6810,14 +6791,58 @@ def _scatter_position(store: TileAccess) -> int | None:
     return indirect[0] if len(indirect) == 1 else None
 
 
+def scatter_operands(
+    device_ir: DeviceIR, store: TileAccess
+) -> tuple[list[object], object]:
+    """The subscript and the mask of a row scatter ``store``'s ``hl.store``."""
+    node = next(
+        node
+        for node in device_ir.graphs[store.graph_id].graph.nodes
+        if store.access_id in node.meta.get(TILE_ACCESS_META, ())
+    )
+    return cast("list[object]", node.args[1]), node.args[3]
+
+
+def _scatter_rows_fit(store: TileAccess, index: list[object], mask: object) -> bool:
+    """Whether a row scatter keys and masks its tile by row alone: its row index
+    is a vector (or one row) and its mask, broadcast against the tile from the
+    right, varies along the rows' axis only."""
+    from .compile_environment import CompileEnvironment
+    from .indexing_strategy import index_axes
+
+    position = _scatter_position(store)
+    assert position is not None
+    rows = index[position]
+    assert isinstance(rows, torch.fx.Node)
+    if rows.meta["val"].ndim > 1:
+        return False
+    if not isinstance(mask, torch.fx.Node):
+        return True
+    rank, axes = index_axes(index)
+    shape = mask.meta["val"].shape
+    env = CompileEnvironment.current()
+    return all(
+        dim + rank - len(shape) in axes[position] or env.known_equal(size, 1)
+        for dim, size in enumerate(shape)
+    )
+
+
 def _inband_failure(
     accesses: list[TileAccess],
     task_families: tuple[TaskFamily, ...],
     runs_at_root: Callable[[TileAccess], bool],
     runs_in_root_branch: Callable[[TileAccess], bool],
+    scatter_rows_fit: Callable[[TileAccess], bool],
     world_size: int,
 ) -> str | None:
     """The first rule a symmetric allocation breaks for inband transport."""
+    # The push and the poll take the axes of an access's value for the
+    # tensor's dims: they pack lanes along the last one, which behind a
+    # trailing new axis (``symm[row, cols, None]``) is the unit axis.  The
+    # rule stands ahead of every other, so no form of the push (a gated
+    # store, Lamport words) takes such an access.
+    if any(access.new_axes for access in accesses):
+        return "R12: no access with a new axis in its subscript"
     stores = [access for access in accesses if access.kind == "store"]
     store = stores[0]
     # A store gated by a launch-uniform mask writes its whole tile or nothing
@@ -6867,6 +6892,8 @@ def _inband_failure(
         )
     ):
         return "R1: one unmasked store through the local view, one tile per task"
+    if scatter and not scatter_rows_fit(store):
+        return "R10: a scatter keys and masks its tile by row alone"
     region = _inband_store_region(store, task_families[store.root])
     numel = math.prod(region.layout[0]) if region.layout is not None else 0
     row_major = True
@@ -6890,6 +6917,9 @@ def _inband_failure(
         and store.dtype.itemsize <= 4
         and store.dtype is not torch.bool
         and not store.dtype.is_complex
+        # Places in the buffer compare only for known ones (a scatter's region
+        # is the whole buffer whatever its store's layout).
+        and all(access.layout_is_symbolically_exact for access in accesses)
         and all(
             (
                 (load.tensor_shape, load.tensor_strides, load.storage_offset) == layout
@@ -7059,13 +7089,80 @@ LAMPORT_KEYS: dict[torch.dtype, int] = {
 }
 
 
-def _lamport_failure(accesses: list[TileAccess], read_in_full: bool) -> str | None:
+def _inband_extent(
+    task_families: tuple[TaskFamily, ...],
+    store: TileAccess,
+    dim: int,
+    block_size: Callable[[int], int],
+) -> int | None:
+    """``TileDependencyGraph.inband_extent``."""
+    extent = _concrete_integer(store.tensor_shape[dim], description="inband shape")
+    if dim not in store.subscript_dims:
+        return extent
+    position = store.subscript_dims.index(dim)
+    block_id = store.subscript_affine_block_ids[position]
+    family = task_families[store.root]
+    axis = None if block_id is None else family.axis(block_id)
+    span = (
+        store.subscript_dense_spans[position]
+        if position < len(store.subscript_dense_spans)
+        else None
+    )
+    if store.subscript_is_full_slice[position]:
+        return extent
+    if span is not None:
+        extent = block_size(span[0]) * span[1]
+        return None if span[2] % extent else extent
+    if (
+        axis is not None
+        and axis.canonical_origin
+        and store.subscript_index_scales[position] == 1
+        and store.subscript_offsets[position] == 0
+        and not store.subscript_is_scalar[position]
+    ):
+        return block_size(axis.block_id)
+    offset = store.subscript_offsets[position]
+    if block_id is None and store.subscript_is_scalar[position]:
+        return None if offset is None else 1
+    static = (
+        store.subscript_static_extents[position]
+        if position < len(store.subscript_static_extents)
+        else None
+    )
+    # A proved contiguous static vector, like hl.arange(n), from its offset.
+    if block_id is None and offset is not None and static:
+        return None if offset % static else static
+    return None
+
+
+def _inband_row(
+    task_families: tuple[TaskFamily, ...],
+    store: TileAccess,
+    block_size: Callable[[int], int],
+) -> int:
+    """``TileDependencyGraph.inband_row``."""
+    dim = len(store.tensor_shape) - 1
+    row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
+    extent = _inband_extent(task_families, store, dim, block_size) or 1
+    stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
+    return extent if stride == 1 and row % extent == 0 else 1
+
+
+def _lamport_failure(
+    accesses: list[TileAccess],
+    read_in_full: bool,
+    task_families: tuple[TaskFamily, ...],
+    fixed_block_size: Callable[[int], int | None],
+) -> str | None:
     """Why an inband allocation's words cannot travel as Lamport words, else None.
 
     A reader zeroes the Lamport words it read in the previous launch's slot,
     and a source writes a slot again three launches on, after reading this
     rank's pushes of the launch in between: every rank must surely poll every
-    word, every launch.
+    word, every launch.  A Lamport word holds 8 bytes of one tile row
+    (``_inband_row``): codegen refuses a config whose rows do not fill words,
+    so rows no config fills (``fixed_block_size``: the block size of an axis
+    no config moves, else None) make no candidate the search would propose.
     """
     store = next(access for access in accesses if access.kind == "store")
     if _scatter_position(store) is not None:
@@ -7078,6 +7175,26 @@ def _lamport_failure(accesses: list[TileAccess], read_in_full: bool) -> str | No
         return f"{store.dtype}: no spare NaN encoding to mean unwritten"
     if not read_in_full:
         return "a rank may not poll every word"
+    lanes = 8 // store.dtype.itemsize
+    moved = False
+
+    def block_size(block_id: int) -> int:
+        nonlocal moved
+        size = fixed_block_size(block_id)
+        moved |= size is None
+        return lanes if size is None else size
+
+    dim = len(store.tensor_shape) - 1
+    if _inband_row(task_families, store, block_size) % lanes and (
+        # A config moves some axis to tiles of whole words, unless the
+        # tensor's last dim is strided or no multiple of a word.
+        not moved
+        or _concrete_integer(store.tensor_strides[dim], description="inband stride")
+        != 1
+        or _concrete_integer(store.tensor_shape[dim], description="inband shape")
+        % lanes
+    ):
+        return "its tiles' rows fill no 8-byte word under any config"
     return None
 
 
@@ -7196,11 +7313,23 @@ def build_tile_dependency_graph(
     symmetric_allocation_ids = {
         access.allocation_id for access in accesses if access.owner_rank is not None
     }
+    # Regions count elements of each view's own dtype, so views of one buffer
+    # with different element sizes cannot be compared region by region.
+    element_sizes: dict[int, set[int | None]] = {}
+    for access in accesses:
+        element_sizes.setdefault(access.allocation_id, set()).add(_element_size(access))
     # Other ranks may run other programs (e.g. a RANK constexpr), so a
-    # symmetric access may touch any element: it always overlaps, never kills.
+    # symmetric access may touch any element; an access of a buffer viewed with
+    # several element sizes may touch any byte of it: both always overlap,
+    # never kill.
+    unknown_region_ids = symmetric_allocation_ids | {
+        allocation_id
+        for allocation_id, sizes in element_sizes.items()
+        if len(sizes) > 1
+    }
     region_by_access_id = {
         access.access_id: AllocationRegion(None, False)
-        if access.allocation_id in symmetric_allocation_ids
+        if access.allocation_id in unknown_region_ids
         else _access_region(access, task_families[access.root])
         for access in accesses
         if 0 <= access.root < root_count and access.allocation_id >= 0
@@ -7401,16 +7530,37 @@ def build_tile_dependency_graph(
             accesses[dependency.consumer_access_id],
         )
     }
+
+    def scatter_rows_fit(store: TileAccess) -> bool:
+        # Without the device IR there is no codegen to key the rows either.
+        return device_ir is None or _scatter_rows_fit(
+            store, *scatter_operands(device_ir, store)
+        )
+
     failures = {
         allocation_id: _inband_failure(
             accesses_by_allocation[allocation_id],
             task_families,
             runs_at_root,
             runs_in_root_branch,
+            scatter_rows_fit,
             world_size,
         )
         for allocation_id in crossing_allocation_ids
     }
+    # A root marks its tasks' scatter rows done after its last scatter store,
+    # so the scatter stores of a root share one block.
+    scatter_stores: dict[int, TileAccess] = {}
+    for allocation_id, failure in failures.items():
+        store = next(
+            a for a in accesses_by_allocation[allocation_id] if a.kind == "store"
+        )
+        if not failure and _scatter_position(store) is not None:
+            scatter_stores[allocation_id] = store
+    for allocation_id, store in scatter_stores.items():
+        blocks = {s.graph_id for s in scatter_stores.values() if s.root == store.root}
+        if len(blocks) > 1:
+            failures[allocation_id] = "R11: a root's scatter stores share one block"
     inband_allocation_ids = {key for key, failure in failures.items() if not failure}
     if inband_allocation_ids and not _polls_every_rank(
         accesses, inband_allocation_ids, task_families, runs_at_root, world_size
@@ -7462,9 +7612,22 @@ def build_tile_dependency_graph(
         for access in accesses_by_allocation[allocation_id]
         if access.kind == "store" and access.root not in keyed_peer_roots
     }
+
+    def fixed_block_size(block_id: int) -> int | None:
+        if device_ir is None:
+            return None
+        from .compile_environment import CompileEnvironment
+        from .device_ir_analysis import _immovable_extent
+
+        env = CompileEnvironment.current()
+        return _immovable_extent(env, env.config_spec, block_id)
+
     lamport_failures = {
         allocation_id: _lamport_failure(
-            accesses_by_allocation[allocation_id], allocation_id in read_in_full_ids
+            accesses_by_allocation[allocation_id],
+            allocation_id in read_in_full_ids,
+            task_families,
+            fixed_block_size,
         )
         for allocation_id in inband_allocation_ids
     }
@@ -7546,6 +7709,12 @@ def _tagged_failure(
     loads = [access for access in accesses if access.kind == "load"]
     if not stores or not loads:
         return "T1: a pushed allocation with consumer loads"
+    # The push takes the axes of the value and of its mask for the tensor's
+    # dims, as the inband one does (R12): the rows of a masked push are the
+    # mask's dim before the last (``_push_presence``), which a new axis
+    # between the rows and the columns makes the unit axis.
+    if any(access.new_axes for access in accesses):
+        return "T8: no access with a new axis in its subscript"
     first = stores[0]
 
     def subscript(access: TileAccess) -> tuple[object, ...]:
@@ -7625,6 +7794,7 @@ def _tagged_failure(
         and all(
             (load.tensor_shape, load.tensor_strides, load.storage_offset) == layout
             and load.dtype == dtype
+            and load.layout_is_symbolically_exact
             for load in [*loads, *stores]
         )
     ):

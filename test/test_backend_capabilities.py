@@ -121,13 +121,15 @@ class TestCapabilityHooks(unittest.TestCase):
                     )
                 # cross_loop_pipelines: cute lowers only the grid barrier;
                 # the Triton family adds the PTX static/dynamic pipelines on
-                # NVIDIA and narrows to the barrier on HIP.  Every other
-                # backend keeps the base default.
+                # NVIDIA, and on HIP keeps barrier plus the portable static
+                # waits.  Every other backend keeps the base default.
                 if name == "cute":
                     expected_pipelines: tuple[str, ...] = ("barrier",)
                 elif name in ("triton", "gluon", "tileir"):
                     expected_pipelines = (
-                        ("barrier",) if _compat.is_hip() else VALID_CROSS_LOOP_PIPELINES
+                        ("barrier", "static")
+                        if _compat.is_hip()
+                        else VALID_CROSS_LOOP_PIPELINES
                     )
                 else:
                     expected_pipelines = VALID_CROSS_LOOP_PIPELINES
@@ -135,7 +137,9 @@ class TestCapabilityHooks(unittest.TestCase):
                 if name in ("triton", "gluon", "tileir"):
                     # the HIP narrowing, pinned platform-independently
                     with patch("helion._compat.is_hip", return_value=True):
-                        self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
+                        self.assertEqual(
+                            backend.cross_loop_pipelines(), ("barrier", "static")
+                        )
                 self.assertEqual(backend.supports_augmented_assign, name != "cute")
                 self.assertEqual(backend.folds_static_program_counts, name == "cute")
                 self.assertEqual(
@@ -242,6 +246,8 @@ class TestCapabilityHooks(unittest.TestCase):
                     self.assertIsNone(
                         backend.finish_device_loop_body(arg, arg, outputs, {})
                     )
+                self.assertEqual(outputs, [arg])
+                self.assertIsNone(backend.finish_while_loop_body(arg, outputs, {}))
                 self.assertEqual(outputs, [arg])
                 if name == "pallas":
                     # pallas reads the kernel's name (it refuses a kernel

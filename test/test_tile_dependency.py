@@ -2096,6 +2096,48 @@ class TestTileDependency(TestCase):
         assert relation is not None
         self.assertTrue(all(len(producers) == 1 for producers in relation))
 
+    def test_whole_axis_consumer_of_scaled_rows_maps_to_every_producer(self) -> None:
+        # Producer (t, s) writes row s * 8 + t of a [4 * 8, 2, 16] view (6 of
+        # 8 rows a split: the padding rows no task writes); every consumer
+        # task reads all 32 rows of one head.
+        plan = build_tile_dependency_graph(
+            (
+                _access(
+                    0,
+                    root=0,
+                    kind="store",
+                    shape=(4, 8, 2, 16),
+                    strides=(256, 32, 16, 1),
+                    block_ids=(11, 10, None, None),
+                    scales=(1, 1, 1, 1),
+                    offsets=(0, 0, 0, 0),
+                    scalar=(True, True, False, False),
+                    full_slice=(False, False, True, True),
+                ),
+                _access(
+                    1,
+                    root=1,
+                    kind="load",
+                    shape=(32, 2, 16),
+                    strides=(32, 16, 1),
+                    block_ids=(None, 20, 21),
+                    scales=(1, 1, 1),
+                    offsets=(0, 0, 0),
+                    scalar=(False, True, False),
+                    full_slice=(True, False, False),
+                ),
+            ),
+            [[10, 11], [20, 21]],
+        )
+        root_domains = (
+            CoordinateDomain((10, 11), ((10, 6), (11, 4)), ((10, 1), (11, 1))),
+            CoordinateDomain((20, 21), ((20, 2), (21, 2)), ((20, 1), (21, 8))),
+        )
+        self.assertEqual(
+            _root_producers_by_consumer(plan, root_domains),
+            tuple(frozenset(range(24)) for _ in range(4)),
+        )
+
     def test_unequal_tiles_map_to_every_overlapping_producer(self) -> None:
         plan = build_tile_dependency_graph(
             (

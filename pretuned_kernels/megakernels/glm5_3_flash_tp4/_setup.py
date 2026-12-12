@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 from itertools import starmap
 import math
+import os
 
 from pretuned_kernels.megakernels._qwen3_5_tp4 import all_reduce
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
@@ -40,8 +41,9 @@ import torch
 import torch.nn.functional as F
 
 HIDDEN = 4096
-# The verify window (EAGLE 5/1/6).
-T = 6
+# The verify window (EAGLE 5/1/6). GLMF_T checks and times the verify kernels at another
+# request width (the SGLang binding serves 4..8 tokens a request).
+T = int(os.environ.get("GLMF_T", "6"))
 NORM_EPS = 1e-5
 SWIGLU_LIMIT = 10.0
 MOE_SHAPE = MoeShape(hidden=HIDDEN, num_experts=288)
@@ -660,7 +662,8 @@ def mtp_moe_weights(seed: int = 0, device="cuda", shape: MoeShape = MOE_SHAPE) -
 
 def mtp_moe_reference(x, w: dict, shape: MoeShape = MOE_SHAPE):
     """This rank's draft MoE partial (BF16 [T, H]) and top-k ids at SGLang's
-    rounding points: the routed SwiGLU (no clamp) and each W2 row in BF16, the
+    rounding points: the routed SwiGLU (FP32 gate|up clamped at the SwiGLU limit, as
+    SGLang's gemm1_clamp_limit) and each W2 row in BF16, the
     rows weighted by BF16 weights; the shared expert's gate|up and activation in
     BF16 with SGLang's clamps; routed + shared in BF16."""
     _, ids, wts = route_reference(x, w, shape)
@@ -671,6 +674,8 @@ def mtp_moe_reference(x, w: dict, shape: MoeShape = MOE_SHAPE):
             e = int(ids[t, k])
             gate = x[t].float() @ c["gate"][e].float().T
             up = x[t].float() @ c["up"][e].float().T
+            gate = gate.clamp(max=SWIGLU_LIMIT)
+            up = up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
             act = (gate * torch.sigmoid(gate) * up).bfloat16().float()
             y = (act @ c["down"][e].float().T).bfloat16().float()
             out[t] += y * wts[t, k].bfloat16().float()

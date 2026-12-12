@@ -117,6 +117,7 @@ def _win3(iconv, row, okt, col, x0, x1, x2, cmask):
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
