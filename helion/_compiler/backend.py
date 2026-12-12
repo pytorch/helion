@@ -464,6 +464,11 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def lowers_histogram(self) -> bool:
+        """Whether ``hl.histogram`` lowers on the device."""
+        return False
+
+    @property
     def takes_stack_tensor_store_calls(self) -> bool:
         """Whether ``hl.store`` on a stack tensor is traced for this backend.
 

@@ -11,6 +11,7 @@ import torch
 from torch.fx.experimental import proxy_tensor
 
 from .. import exc
+from .._compiler.compile_environment import CompileEnvironment
 from . import _decorators
 
 if TYPE_CHECKING:
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
     from .._compiler.helper_function import CombineFunctionBasic
 
 
-__all__ = ["reduce"]
+__all__ = ["histogram", "reduce"]
 
 
 @overload
@@ -429,3 +430,99 @@ def _(
         return tuple(_fake_reduce_tensor(t, dim, keep_dims) for t in input_tensor)
     assert isinstance(input_tensor, torch.Tensor), input_tensor
     return _fake_reduce_tensor(input_tensor, dim, keep_dims)
+
+
+@_decorators.api(is_device_only=True)
+def histogram(
+    values: torch.Tensor,
+    num_bins: int,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Count the values of a 1-D integer tensor in ``num_bins`` bins of width one
+    starting at zero.
+
+    Args:
+        values: A 1-D integer tensor (a tile of values).
+        num_bins: The number of bins, a compile-time power of two.
+        mask: An optional bool tensor of the shape of ``values``: only the
+            elements where it holds are counted.
+
+    Returns:
+        torch.Tensor: An int32 tensor of shape ``[num_bins]``; element ``b``
+        counts the counted elements equal to ``b``.
+
+    The lanes past the end of a tile are never counted.  Counted elements must
+    lie in ``[0, num_bins)``: an element outside it lands in an unspecified bin
+    (mask it off).  The op has no memory effects.
+
+    Lowers to ``tl.histogram`` on the Triton backend and to ``gl.histogram`` on
+    the Gluon backend, whose result takes Triton's default layout for its
+    shape; other backends refuse it.
+
+    Examples:
+        .. code-block:: python
+
+            @helion.kernel
+            def row_histograms(x: torch.Tensor) -> torch.Tensor:
+                rows, cols = x.size()
+                out = torch.empty([rows, 64], dtype=torch.int32, device=x.device)
+                for r in hl.grid(rows):
+                    counts = hl.zeros([64], dtype=torch.int32)
+                    for c in hl.tile(cols):
+                        v = x[r, c]
+                        counts = counts + hl.histogram(v, 64, mask=(v >= 0) & (v < 64))
+                    out[r, :] = counts
+                return out
+    """
+    raise exc.NotInsideKernel
+
+
+@_decorators.register_fake(histogram)
+def _(
+    values: torch.Tensor,
+    num_bins: int,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    env = CompileEnvironment.current()
+    if not env.backend.lowers_histogram:
+        raise env.backend.unsupported(
+            "hl.histogram (it lowers on the triton and gluon backends)"
+        )
+    if not isinstance(values, torch.Tensor) or values.ndim != 1:
+        raise exc.InvalidAPIUsage("hl.histogram takes a 1-D tensor of values")
+    if values.dtype.is_floating_point or values.dtype in (
+        torch.bool,
+        torch.complex64,
+        torch.complex128,
+    ):
+        raise exc.InvalidAPIUsage(
+            f"hl.histogram takes integer values, got {values.dtype}"
+        )
+    if type(num_bins) is not int or num_bins < 1 or num_bins & (num_bins - 1):
+        raise exc.InvalidAPIUsage(
+            f"hl.histogram's num_bins must be a power of two known at compile time, got {num_bins!r}"
+        )
+    if mask is not None and (
+        not isinstance(mask, torch.Tensor)
+        or mask.dtype != torch.bool
+        or mask.ndim != 1
+        or not env.known_equal(mask.size(0), values.size(0))
+    ):
+        raise exc.InvalidAPIUsage(
+            "hl.histogram's mask must be a bool tensor of the values' shape"
+        )
+    env.add_kernel_tensor_size([num_bins])
+    return torch.empty([num_bins], dtype=torch.int32, device=env.device)
+
+
+@_decorators.ref(histogram)
+def _(
+    values: torch.Tensor,
+    num_bins: int,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if mask is not None:
+        values = values[mask]
+    values = values[(values >= 0) & (values < num_bins)]
+    return torch.bincount(values.to(torch.int64), minlength=num_bins).to(torch.int32)

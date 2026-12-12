@@ -865,6 +865,15 @@ class HelionGluonSemantic(GluonSemantic):
         )
         return super().gather(src, index, axis)
 
+    def histogram(self, input: Any, num_bins: int, mask: Any, layout: Any) -> Any:  # noqa: A002
+        # As TritonToTritonGPU (``tl.histogram`` passes no layout): an auto input takes
+        # the default layout (the mask meets it in ``broadcast_impl_value``), the
+        # result the default layout of its shape.
+        input = self.settle(input, default_layout(_shape(input), self._warps()))  # noqa: A001
+        if layout is None:
+            layout = default_layout([num_bins], self._warps())
+        return super().histogram(input, num_bins, mask, layout)
+
     def split(self, a: Any) -> Any:
         # As TritonToTritonGPU: the split dim in-thread (Gluon cannot infer split siblings from auto).
         if _is_auto(a):
