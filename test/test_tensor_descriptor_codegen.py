@@ -11,7 +11,6 @@ import pytest
 import torch
 
 import helion
-from helion._testing import _has_fbtriton
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
@@ -21,6 +20,9 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.row_iota_kernels import half_row_fill
 from helion._testing.row_iota_kernels import onehot_row_update
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion._testing.triton_codegen import (
+    skip_unless_interpreter_stores_through_descriptors,
+)
 from helion._utils import triton_is_available
 import helion.language as hl
 
@@ -36,12 +38,6 @@ pytestmark = [
         not triton_is_available(), reason="Triton is required for source generation"
     ),
 ]
-
-# fbtriton's frontend passes store_reduce to create_descriptor_store, which
-# its interpreter's InterpreterBuilder does not take (a TypeError).
-_FBTRITON_INTERPRETED_DESCRIPTOR_STORE = (
-    "fbtriton's interpreter cannot store through a descriptor"
-)
 
 
 @pytest.fixture
@@ -192,8 +188,7 @@ def test_scalar_and_vector_indices_share_a_broadcast_axis(
     code = cpu_bind(gather, args).to_code(
         helion.Config(block_sizes=[], indexing="tensor_descriptor")
     )
-    if _has_fbtriton():
-        pytest.skip(_FBTRITON_INTERPRETED_DESCRIPTOR_STORE)
+    skip_unless_interpreter_stores_through_descriptors()
     path = tmp_path / "gather.py"
     path.write_text(code)
     load_generated_module(path).gather(*args, _launcher=interpret_triton_kernel)
@@ -226,8 +221,7 @@ def test_correlated_shifted_indices_do_not_form_a_descriptor(
         )
     assert "tl.load(x +" in source
     assert "_helion_tensor_descriptor(out," in source
-    if _has_fbtriton():
-        pytest.skip(_FBTRITON_INTERPRETED_DESCRIPTOR_STORE)
+    skip_unless_interpreter_stores_through_descriptors()
     path = tmp_path / "diagonal.py"
     path.write_text(source)
     load_generated_module(path).diagonal(*args, _launcher=interpret_triton_kernel)
