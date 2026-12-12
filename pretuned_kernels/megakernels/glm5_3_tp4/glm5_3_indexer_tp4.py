@@ -19,20 +19,16 @@ this kernel's logits read. The roots (SGLang's
 - q: wq_b (BF16 [32 * 128, 2048]) as FP32 partials of 4 K chunks.
 - query, per token: RoPE of each head's leading 64 dims, an FP8 scale per head
   (q_scale).
-- logits, per work item (the window's own keys already in the cache, from the
-  front): a page of 64 keys and one 2-row group while the pages' groups fit the tasks (short
-  contexts), else a page and every group; a fixed number of tasks each looping
-  over every logit_tasks-th item up to the last row's key count (the page
-  table may be a CUDA graph's: the max context's pages): the FP8 scores of the
-  page's keys against each group's heads (one MMA a group), then
-  DeepGEMM's FP32 epilogue in its order: relu as (s + |s|), four FMA chains over
-  the heads (h = 4 k + m, k ascending), (c0 + c2) + (c1 + c3), halved, times the
-  key's scale.
+- logits (``_paged_logits``, shared with Mistral-Large-4 and Flash): the
+  request's pages (the last row's key count bounds them; the page table may be a
+  CUDA graph's, the max context's pages) in contiguous runs over the tasks, two
+  pages a step; per page the FP8 scores of its keys against the window's rows 4
+  to an MMA, then DeepGEMM's FP32 epilogue as sums (relu as s + |s|, the head
+  weights' products summed over h = 4 k + m by k, (c0 + c2) + (c1 + c3), halved,
+  times the key's scale).
 
-Fed the kernel's FP8 queries, head weights and cache, DeepGEMM's
-``fp8_paged_mqa_logits`` returns the same logits bit for bit. The split-K
-partials are summed in a fixed order (no atomics): the outputs are run-to-run
-deterministic.
+The split-K partials are summed in a fixed order (no atomics): the outputs are
+run-to-run deterministic.
 
 ``correctness_check()`` compares with the torch reference (``_setup``) at the
 served window, each rank on its own copy; ``main()`` runs it, then times the
@@ -91,28 +87,6 @@ def mk_config(bound) -> helion.Config:
     """``CONFIG`` with the ring's indexing and warp specialization (the roots
     whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
     return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
-
-
-def page_logits(pos, keys, kscale, row_q, row_w, logits, first_group=0):
-    """The logits of a page of 64 keys at positions ``pos`` (``keys`` FP8, scales
-    ``kscale``) into ``logits``: each 2-row group's FP8 scores and DeepGEMM's
-    epilogue (relu as s + |s|, four FMA chains over h = 4 k + m, (c0 + c2) +
-    (c1 + c3), halved, times the key's scale). Flash's pooled indexer
-    (``glm5_3_flash_tp4.mla_frontidx_tp4``) shares it."""
-    page = 64
-    kk = hl.arange(8)
-    for g in hl.static_range(len(row_q)):
-        group_rows = (first_group + g) * 2 + hl.arange(2)
-        s = hl.dot(keys, row_q[g].T, out_dtype=torch.float32)
-        r = (s + torch.abs(s)).reshape(page, 2, 8, 4)
-        c = hl.zeros([page, 2, 4], dtype=torch.float32)
-        for k in hl.static_range(8):
-            rk = torch.sum(torch.where(kk[None, None, :, None] == k, r, 0.0), dim=2)
-            wk = torch.sum(torch.where(kk[None, :, None] == k, row_w[g], 0.0), dim=1)
-            c = c + rk * wk[None, :, :]
-        pair = torch.sum(c.reshape(page, 2, 2, 2), dim=2)
-        out = torch.sum(pair, dim=2) * 0.5 * kscale[:, None]
-        hl.store(logits, [group_rows[:, None], pos[None, :]], out.T)
 
 
 @helion.kernel(

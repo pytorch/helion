@@ -41,6 +41,11 @@ import os
 import sys
 from typing import Any
 
+from pretuned_kernels.megakernels._paged_logits import paged_page
+from pretuned_kernels.megakernels._paged_logits import paged_request
+from pretuned_kernels.megakernels._paged_logits import paged_run
+from pretuned_kernels.megakernels._paged_logits import paged_span
+from pretuned_kernels.megakernels._paged_logits import paged_steps
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
@@ -53,7 +58,6 @@ from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import cache_views
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_reference
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_weights
-from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_indexer_tp4 import page_logits
 import torch
 import torch.distributed as dist
 
@@ -63,12 +67,6 @@ import helion.language as hl
 LANES = 8
 A_CHUNKS = 8  # K chunks of the layer input (512): the a and kw projections
 B_CHUNKS = 2  # K chunks of q_lora (768): wq_b | q_b, 128 tasks (one wave beside the small roots)
-
-
-def _logits_page(start, keys, kscale, row_q, row_w, logits):
-    """One pooled page of 64 pools from pool ``start`` (its keys / scales loaded):
-    their logits as GLM-5.3's keys' (``page_logits``)."""
-    page_logits(start + hl.arange(64), keys, kscale, row_q, row_w, logits)
 
 
 @helion.kernel(
@@ -177,7 +175,6 @@ def glmf_mla_frontidx_tp4(
     page = 64
     kpool = 4
     q_lora_c = q_lora.view(rows, b_chunks, b_k)
-    row_groups = (rows + 1) // 2
     iq8_rows = iq8.view(8 * iheads, head_dim)
     q_parts_heads = q_parts.view(b_chunks, 8, q_rows // head_dim, head_dim)
     qb_parts = q_parts.view(
@@ -187,6 +184,7 @@ def glmf_mla_frontidx_tp4(
     # 152 workers, 4 of them without one). GLM-5.3's choice (measured against
     # 128 tasks, with other changes), not measured against 152.
     logit_tasks = min(pages_w, 148)
+    page_table_rows = page_table.view(1, pages_w)
 
     hl.pdl_wait()
     hl.prefetch_code()
@@ -369,36 +367,51 @@ def glmf_mla_frontidx_tp4(
             )
         q8[ab_t, ab_h.begin, ab_l] = ab_acc.T.to(torch.bfloat16).to(torch.float8_e4m3fn)
 
-    # 9. logits per pooled page
+    # 9. logits per pooled page (``_paged_logits``, ML4's / GLM-5.3's): the pools'
+    # pages in contiguous runs over the tasks, the window's rows 4 to an MMA, the
+    # pooled keys on the TMA ring, two pages a step (two row groups: 4 MMAs a step
+    # fill the tensor memory)
     for lg_w in hl.tile(logit_tasks, block_size=1):
-        lg_phys = page_table[lg_w.begin]
-        lg_keys = cache_keys[lg_phys, :page, :]
-        lg_ks = cache_scales[lg_phys, 32 * page + hl.arange(page)]
-        lg_pages = (pool_lens[rows - 1] + page - 1) // page
-        lg_steps = (lg_pages - lg_w.begin + logit_tasks - 1) // logit_tasks
-        lg_q = [
-            iq8_rows[lg_g * 2 * iheads + hl.arange(2 * iheads), :]
-            for lg_g in hl.static_range(row_groups)
-        ]
-        lg_wts = [
-            weights[lg_g * 2 + hl.arange(2), :].reshape(2, 8, 4)
-            for lg_g in hl.static_range(row_groups)
-        ]
-        _logits_page(lg_w.begin * page, lg_keys, lg_ks, lg_q, lg_wts, logits)
-        for lg_i in hl.tile(1, lg_steps, block_size=1):
-            lg_page = lg_w.begin + lg_i.begin * logit_tasks
-            lg_phys_i = page_table[lg_page]
-            _logits_page(
-                lg_page * page,
-                cache_keys[lg_phys_i, :page, :],
-                cache_scales[lg_phys_i, 32 * page + hl.arange(page)],
-                lg_q,
-                lg_wts,
-                logits,
+        lg_run = paged_run(
+            lg_w, logit_tasks, 1, rows, pool_lens, req_lanes=1, page=page
+        )
+        lg_steps, lg_p0 = paged_span(0, lg_run)
+        if lg_steps > 0:
+            lg_req, lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_request(
+                0,
+                lg_steps,
+                lg_p0,
+                page_table_rows,
+                0,
+                iq8_rows,
+                weights,
+                None,
+                1.0,
+                window=rows,
+                group=4,
+                heads=iheads,
+                page=page,
+                step_pages=2,
             )
+            for lg_i in hl.tile(paged_steps(lg_steps, 2), block_size=1):
+                lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_page(
+                    lg_i.begin,
+                    lg_req,
+                    page_table_rows,
+                    cache_keys,
+                    cache_scales,
+                    logits,
+                    lg_ph1,
+                    lg_ph2,
+                    lg_ph3,
+                    lg_ph4,
+                    group=4,
+                    page=page,
+                    step_pages=2,
+                )
 
 
-RING_LOADS = frozenset(["w_ak", "x_a", "w_q", "q_lora_c", "w_uk"])
+RING_LOADS = frozenset(["w_ak", "x_a", "w_q", "q_lora_c", "w_uk", "cache_keys"])
 
 
 def mk_config(bound) -> helion.Config:

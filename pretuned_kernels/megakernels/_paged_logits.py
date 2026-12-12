@@ -104,7 +104,7 @@ def paged_request(
     table_stride: int,
     q8_rows: torch.Tensor,
     gate: torch.Tensor,
-    q_scale: torch.Tensor,
+    q_scale: torch.Tensor | None,
     weight_scale: float,
     *,
     window: int,
@@ -122,7 +122,8 @@ def paged_request(
     - Head weights: ``gate`` (the indexer's weights_proj output: [rows, heads] FP32
       holding BF16 values, or [chunks, rows, heads] FP32 K-chunk partials, summed
       in order and rounded to BF16) * ``weight_scale`` (softmax_scale *
-      heads^-0.5) * ``q_scale`` [rows, heads] (the FP8 queries' scales).
+      heads^-0.5) * ``q_scale`` [rows, heads] (the FP8 queries' scales); with no
+      ``q_scale``, ``gate`` holds the head weights themselves.
     - ``group``: the rows of one MMA (a power of two; the MMA's N is ``group *
       heads``). It divides ``window`` unless there is one request, whose last
       group may run into padding rows (``q8_rows``, ``gate``, ``q_scale`` and
@@ -147,8 +148,10 @@ def paged_request(
             gw = gw.to(torch.bfloat16).to(torch.float32)
         else:
             gw = hl.load(gate, [rg, slice(None, heads)])
-        qs = hl.load(q_scale, [rg, slice(None)])
-        weights.append((gw * weight_scale * qs).reshape(group, 8, 4)[None, :, :, :])
+        if q_scale is not None:
+            qs = hl.load(q_scale, [rg, slice(None)])
+            gw = gw * weight_scale * qs
+        weights.append(gw.reshape(group, 8, 4)[None, :, :, :])
     # off the pages' chain: the physical pages two steps ahead
     ids = [hl.load(page_table, [row, p0])]
     for k in hl.static_range(1, 2 * step_pages):
