@@ -1004,6 +1004,35 @@ class MmaDagSeedPlanner:
                         )
                     continue
             seeds.append(Config.from_dict(config))
+        if (
+            spec.cute_mma_dag_chain_groups is not None
+            and facts.tcgen05 is not None
+            and facts.tcgen05.vertical_chain is not None
+        ):
+            from .cute_mma_dag import MMA_DAG_CHAIN_GROUPS_KEY
+            from .cute_mma_dag import MMA_DAG_EPILOGUE_CHAIN
+            from .cute_mma_dag_tcgen05_vertical import vertical_chain_seed_tuples
+
+            for vc_sizes, vc_stages, vc_groups in vertical_chain_seed_tuples(facts):
+                vc_block_sizes = list(default_sizes)
+                for block_id in block_ids:
+                    if block_id in vc_sizes:
+                        vc_block_sizes[spec.block_sizes.block_id_to_index(block_id)] = (
+                            vc_sizes[block_id]
+                        )
+                vc_cfg: dict[str, object] = {
+                    "block_sizes": vc_block_sizes,
+                    MMA_DAG_KEY: MMA_DAG_TCGEN05,
+                    MMA_DAG_WARPS_KEY: 4,
+                    MMA_DAG_STAGES_KEY: vc_stages,
+                    MMA_DAG_STORE_KEY: MMA_DAG_STORE_STAGED,
+                    MMA_DAG_EPILOGUE_KEY: MMA_DAG_EPILOGUE_CHAIN,
+                    MMA_DAG_CHAIN_GROUPS_KEY: vc_groups,
+                    "pid_type": "flat",
+                }
+                if spec.supports_config_key("cute_pdl"):
+                    vc_cfg["cute_pdl"] = True
+                seeds.append(Config.from_dict(vc_cfg))
         attention = facts.attention
         if attention is not None and spec.supports_config_key(self.occupancy_key):
             from .paged_attention_config import paged_attention_config_reason

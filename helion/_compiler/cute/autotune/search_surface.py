@@ -74,6 +74,7 @@ from ..cute_mma_dag import MMA_DAG_AUX_KEY
 from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY
 from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
 from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
+from ..cute_mma_dag import MMA_DAG_CHAIN_GROUPS_KEY
 from ..cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from ..cute_mma_dag import MMA_DAG_DERIVED_KEY
 from ..cute_mma_dag import MMA_DAG_EARLY_TMEM_RETIREMENT_KEY
@@ -8265,6 +8266,9 @@ def cute_flat_fields(
         assert epilogue_fragment is not None
         lookahead_fragment = config_spec.cute_mma_dag_lookahead
         assert lookahead_fragment is not None
+        chain_groups_fragment = config_spec.cute_mma_dag_chain_groups
+        if chain_groups_fragment is not None:
+            fields[MMA_DAG_CHAIN_GROUPS_KEY] = chain_groups_fragment
         fields[MMA_DAG_WARPS_KEY] = config_spec.cute_mma_dag_warps
         fields[MMA_DAG_STAGES_KEY] = config_spec.cute_mma_dag_stages
         fields[MMA_DAG_STORE_KEY] = config_spec.cute_mma_dag_store

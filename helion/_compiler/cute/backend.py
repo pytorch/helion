@@ -2051,6 +2051,10 @@ class CuteBackend(Backend):
                 f"{TCGEN05_TILE_FACTOR_CONFIG_KEY} > 1 requires a tcgen05 staged "
                 "or reduction-sink epilogue, which this config did not take",
             )
+        if fn.cute_state.lanes.vertical_chain_grid_ctas is not None:
+            return expr_from_string(
+                f"({fn.cute_state.lanes.vertical_chain_grid_ctas},)"
+            )
         grid_multiplier = fn.cute_state.lanes.launch_grid_multiplier
         item_group = fn.cute_state.lanes.attention_item_group
         if item_group != 1:
@@ -2461,6 +2465,7 @@ class CuteBackend(Backend):
         from .cute_mma_dag import MMA_DAG_ATTENTION_PASS_WARPS
         from .cute_mma_dag import MMA_DAG_AUX_KEY
         from .cute_mma_dag import MMA_DAG_AUX_REGISTER
+        from .cute_mma_dag import MMA_DAG_CHAIN_GROUPS_KEY
         from .cute_mma_dag import MMA_DAG_CLUSTER_KEY
         from .cute_mma_dag import MMA_DAG_DERIVED_EXCHANGE
         from .cute_mma_dag import MMA_DAG_DERIVED_KEY
@@ -2565,6 +2570,9 @@ class CuteBackend(Backend):
                     if config.config.get(MMA_DAG_PASS_WARPS_KEY)
                     in MMA_DAG_ATTENTION_PASS_WARPS
                     else MMA_DAG_PASS_WARPS_OFF
+                ),
+                chain_groups=cast(
+                    "int", config.config.get(MMA_DAG_CHAIN_GROUPS_KEY, 1)
                 ),
             )
             is None

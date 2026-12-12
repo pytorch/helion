@@ -135,6 +135,67 @@ class _Layout:
         ]
 
 
+def lower_fx_scalar_node(
+    cg: GenerateAST,
+    node: Node,
+    input_env: dict[Node, object],
+    bind_tmp: Callable[[str], str],
+) -> tuple[ast.AST, list[ast.AST]]:
+    """Lower one FX pointwise/aten node (including fused GELU) to a scalar CuTe
+    AST expression plus any setup statements via Helion's standard
+    ``PointwiseLowering`` / ``AtenLowering`` (respecting ``fast_math`` and exact
+    division/rounding)."""
+    from torch._inductor.virtualized import V
+
+    from ...language._gelu_tanh_approx import _gelu_erf
+    from ...language._gelu_tanh_approx import _gelu_tanh_approx
+    from ..ast_extension import expr_from_string
+    from ..aten_lowering import AtenLowering
+    from ..inductor_lowering import PointwiseLowering
+    from .gelu_tanh_approx import gelu_erf_cute_template
+    from .gelu_tanh_approx import gelu_tanh_cute_template
+    from .scalar_lowering import scalar_lowering_context
+
+    if node.target in (_gelu_tanh_approx, _gelu_erf):
+        arg0 = cast("Node", node.args[0])
+        arg_expr = ast.unparse(cast("ast.AST", input_env[arg0]))
+        arg_val = arg0.meta.get("val")
+        half_dtype = (
+            arg_val.dtype
+            if isinstance(arg_val, torch.Tensor)
+            and arg_val.dtype in (torch.float16, torch.bfloat16)
+            else None
+        )
+        inner_name = bind_tmp(f"cutlass.Float32({arg_expr})")
+        template = (
+            gelu_tanh_cute_template()
+            if node.target is _gelu_tanh_approx
+            else gelu_erf_cute_template()
+        )
+        out_expr = f"cutlass.Float32({template.format(inner=inner_name)})"
+        if half_dtype is torch.bfloat16:
+            out_expr = f"cutlass.BFloat16({out_expr})"
+        elif half_dtype is torch.float16:
+            out_expr = f"cutlass.Float16({out_expr})"
+        return expr_from_string(out_expr), []
+
+    lowering = node.meta.get("lowering")
+    ctx = scalar_lowering_context(cg, input_env)
+    statements: list[ast.AST] = []
+    with cg.set_statements(statements), V.set_current_node(node):
+        if isinstance(lowering, PointwiseLowering):
+            result = lowering.codegen_from_input_asts(
+                ctx, node, lowering.input_asts(ctx, node)
+            )
+        elif isinstance(lowering, AtenLowering):
+            result = lowering.codegen(ctx, node)
+        else:
+            raise _decline(f"{node.name} is not a pointwise value")
+    if not isinstance(result, ast.AST):
+        raise _decline(f"invalid pointwise result for {node.name}")
+    return result, statements
+
+
 class _Evaluator:
     """Render FX values element by element at positional coordinates.
 
@@ -848,15 +909,10 @@ class _Evaluator:
     ) -> tuple[ast.AST, list[ast.AST]]:
         """Inductor's lowering of *node* at *coords*: the result expression and
         the statements it needs, not yet emitted."""
-        from torch._inductor.virtualized import V
         from torch.fx.node import map_arg
 
         from ..ast_extension import expr_from_string
-        from ..aten_lowering import AtenLowering
-        from ..inductor_lowering import PointwiseLowering
-        from .scalar_lowering import scalar_lowering_context
 
-        lowering = node.meta.get("lowering")
         em = self.emitter
         shape = _shape(node)
         env: dict[Node, object] = {}
@@ -869,20 +925,9 @@ class _Evaluator:
             return value
 
         map_arg((node.args, {**node.kwargs, "_extra_deps": None}), visit)
-        ctx = scalar_lowering_context(em.cg, env)
-        statements: list[ast.AST] = []
-        with em.cg.set_statements(statements), V.set_current_node(node):
-            if isinstance(lowering, PointwiseLowering):
-                result = lowering.codegen_from_input_asts(
-                    ctx, node, lowering.input_asts(ctx, node)
-                )
-            elif isinstance(lowering, AtenLowering):
-                result = lowering.codegen(ctx, node)
-            else:
-                raise _decline(f"{node.name} is not a pointwise value")
-        if not isinstance(result, ast.AST):
-            raise _decline(f"invalid pointwise result for {node.name}")
-        return result, statements
+        return lower_fx_scalar_node(
+            em.cg, node, env, bind_tmp=lambda expr: em.bind("md_gelu", expr)
+        )
 
     def _emit_lowered(self, result: ast.AST, statements: list[ast.AST]) -> str:
         em = self.emitter

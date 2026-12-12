@@ -90,6 +90,7 @@ from .cute_mma_dag import AXIS_ROOT
 from .cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from .cute_mma_dag import MMA_DAG_DERIVED_EXCHANGE
 from .cute_mma_dag import MMA_DAG_DERIVED_PASS
+from .cute_mma_dag import MMA_DAG_EPILOGUE_CHAIN
 from .cute_mma_dag import MMA_DAG_EPILOGUE_KEY
 from .cute_mma_dag import MMA_DAG_EPILOGUE_ROW
 from .cute_mma_dag import MMA_DAG_EPILOGUE_SPLIT
@@ -156,6 +157,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Node
 
     from ..generate_ast import GenerateAST
+    from .cute_mma_dag_tcgen05_vertical import VerticalChainFacts
 
 TCGEN05_WARP_CHOICES: tuple[int, ...] = (4, 8)
 TCGEN05_EPILOGUE_WARPS = 4
@@ -410,6 +412,8 @@ class Tcgen05Facts:
     # (``cute_mma_dag_persistent``; None: it can, given the shared memory
     # of the persistent layout and a program-order schedule).
     persistent_reason: str | None = None
+    # Proved multi-layer vertical GEMM chain facts (``cute_mma_dag_tcgen05_vertical``).
+    vertical_chain: VerticalChainFacts | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -919,6 +923,7 @@ def tcgen05_config_reason(
     lookahead: str = MMA_DAG_LOOKAHEAD_OFF,
     persistent: bool = False,
     pass_warps: str = MMA_DAG_PASS_WARPS_OFF,
+    chain_groups: int = 1,
 ) -> Reason | None:
     """Why the resolved block sizes cannot run the tcgen05 mode (None: they
     can).  The caller checked the warp / stage choices, the power-of-two and
@@ -936,6 +941,23 @@ def tcgen05_config_reason(
     if tc is None:
         return Reason(
             f"the kernel or the target does not admit {MMA_DAG_TCGEN05}", MMA_DAG_KEY
+        )
+    if epilogue == MMA_DAG_EPILOGUE_CHAIN:
+        from .cute_mma_dag_tcgen05_vertical import vertical_chain_config_reason
+
+        if persistent:
+            return Reason(
+                f"{MMA_DAG_EPILOGUE_KEY}={MMA_DAG_EPILOGUE_CHAIN!r} manages its "
+                "own persistent loop",
+                MMA_DAG_EPILOGUE_KEY,
+            )
+        return vertical_chain_config_reason(
+            facts, resolved, warps, stages, n_groups=chain_groups
+        )
+    if chain_groups != 1:
+        return Reason(
+            f"cute_mma_dag_chain_groups={chain_groups} requires "
+            f"{MMA_DAG_EPILOGUE_KEY}={MMA_DAG_EPILOGUE_CHAIN!r}"
         )
     split = epilogue == MMA_DAG_EPILOGUE_SPLIT
     if split:
@@ -2322,6 +2344,11 @@ def codegen_mma_dag_tcgen05(cg: GenerateAST, plan: MmaDagPlan) -> None:
     import ast
     import textwrap
 
+    if plan.vertical_chain is not None:
+        from .cute_mma_dag_tcgen05_vertical import codegen_tcgen05_vertical_chain
+
+        codegen_tcgen05_vertical_chain(cg, plan)
+        return
     tc = plan.tcgen05
     assert tc is not None
     df = cg.device_function

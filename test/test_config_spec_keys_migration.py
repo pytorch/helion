@@ -124,7 +124,7 @@ _BASE_VALID_KEYS = """
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
-    cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
+    cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
     cute_mma_dag_partition cute_mma_dag_partition_skew
@@ -342,7 +342,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
-    cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
+    cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
     cute_mma_dag_partition cute_mma_dag_partition_skew
@@ -636,7 +636,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
-    cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
+    cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
     cute_mma_dag_partition cute_mma_dag_partition_skew

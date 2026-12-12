@@ -267,6 +267,7 @@
  "test/test_cute_mma_dag_strided_pairs_gpu.py": 1.1,
  "test/test_cute_mma_dag_tcgen05.py": 473.1,
  "test/test_cute_mma_dag_uniform_bounds.py": 2.7,
+ "test/test_cute_mma_dag_vertical_chain.py": 28.3,
  "test/test_cute_mma_fallback_lanes.py": 2.1,
  "test/test_cute_mma_indices.py": 4.7,
  "test/test_cute_mma_operand_order.py": 24.1,
