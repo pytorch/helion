@@ -7355,6 +7355,7 @@ def analyze_cute_mma_node(
                             member_chains,
                             member_graphs,
                             output_block_ids=operands.grid_block_ids,
+                            allow_epilogue=True,
                         )
                         and _member_chains_have_tensor_maps(
                             member_chains, member_graphs
@@ -7648,23 +7649,40 @@ def _tcgen05_swap_ab_common_admissible(
     graph_list = list(graphs)
     if not graph_list:
         return False
-    if not _member_chains_store_plainly(chains, graph_list):
-        if not (allow_single_rowvec_bias and len(chains) == 1):
-            return False
-        store_chains = analyze_tcgen05_matmul_store_chains(graph_list, chains[0])
-        m_ext = operands.lhs.matrix_rows
-        n_ext = operands.rhs.matrix_cols
-        k_ext = operands.lhs.matrix_cols
-        if not (
-            store_chains is not None
-            and len(store_chains) == 1
-            and type(m_ext) is int
-            and type(n_ext) is int
-            and type(k_ext) is int
-            and is_swapped_pointwise_or_rowvec_epilogue(
-                store_chains[0][1], (m_ext, n_ext, k_ext)
-            )
-        ):
+    if not _member_chains_store_plainly(chains, graph_list, allow_epilogue=False):
+        if allow_members and len(chains) > 1:
+            if not _member_chains_store_plainly(
+                chains, graph_list, allow_epilogue=True
+            ):
+                return False
+            for chain in chains:
+                member_store_chains = analyze_tcgen05_matmul_store_chains(
+                    graph_list, chain, adopt_aux_only=False
+                )
+                if member_store_chains is None or len(member_store_chains) != 1:
+                    return False
+                if any(
+                    leaf.broadcast_axis is None
+                    for leaf in member_store_chains[0][1].auxiliary_tensor_loads
+                ):
+                    return False
+        elif allow_single_rowvec_bias and len(chains) == 1:
+            store_chains = analyze_tcgen05_matmul_store_chains(graph_list, chains[0])
+            m_ext = operands.lhs.matrix_rows
+            n_ext = operands.rhs.matrix_cols
+            k_ext = operands.lhs.matrix_cols
+            if not (
+                store_chains is not None
+                and len(store_chains) == 1
+                and type(m_ext) is int
+                and type(n_ext) is int
+                and type(k_ext) is int
+                and is_swapped_pointwise_or_rowvec_epilogue(
+                    store_chains[0][1], (m_ext, n_ext, k_ext)
+                )
+            ):
+                return False
+        else:
             return False
     # every destination is row-major and of exactly the GEMM's (M, N): its
     # transposed view is the TensorMap's whole tensor
@@ -16301,16 +16319,27 @@ def _tcgen05_member_group_refusal(
     first = candidate.operands.lhs if varies_a else candidate.operands.rhs
     own_operands: list[torch.Tensor] = []
     out_dtypes: set[torch.dtype] = set()
+    # Also ensure no member's epilogue aux/scalar load can alias any member's
+    # output storage (stacked async TMA stores only wait on SMEM reuse).
+    if not _member_epilogues_disjoint_from_outputs(
+        candidate.member_chains, fn.codegen.codegen_graphs
+    ):
+        return Declined(
+            "a members loop's epilogue auxiliary loads must be disjoint from "
+            "every member's output storage"
+        )
     for chain in candidate.member_chains:
         stores = _trace_mma_to_stores(chain, fn.codegen.codegen_graphs)
         if (
             stores is None
             or len(stores) != 1
-            or not _plain_member_store(chain, stores[0])
+            or not _member_chain_store_ok(
+                chain, stores[0], fn.codegen.codegen_graphs, allow_epilogue=True
+            )
         ):
             return Declined(
-                f"member chain {chain.name} must end in one plain store of "
-                "its accumulator"
+                f"member chain {chain.name} must end in one store of its "
+                "accumulator (plain or spliced unary epilogue)"
             )
         destination = stores[0].args[0]
         assert isinstance(destination, Node)
@@ -16517,6 +16546,78 @@ def _member_grid_walks_mn(
     )
 
 
+def _load_node_tensor(load_node: Node) -> torch.Tensor | None:
+    """Return the fake tensor carried by a load/store FX node's first arg."""
+    target = load_node.args[0] if load_node.args else None
+    val = target.meta.get("val") if isinstance(target, Node) else None
+    return val if isinstance(val, torch.Tensor) else None
+
+
+def _member_epilogue_aux_tensors(
+    chains: Sequence[Node],
+    graphs: Sequence[GraphInfo],
+) -> list[torch.Tensor] | None:
+    """Host tensors read by epilogue aux tensor loads and device scalars across
+    ``chains``, or ``None`` if any such load lacks a tensor value."""
+    tensors: list[torch.Tensor] = []
+    graph_list = list(graphs)
+    for chain in chains:
+        store_chains = analyze_tcgen05_matmul_store_chains(
+            graph_list, chain, adopt_aux_only=False
+        )
+        if store_chains is None:
+            continue
+        for _store, epilogue_chain in store_chains:
+            for aux in epilogue_chain.auxiliary_tensor_loads:
+                aux_tensor = _load_node_tensor(aux.load_node)
+                if aux_tensor is None:
+                    return None
+                tensors.append(aux_tensor)
+            for scalar in epilogue_chain.runtime_scalars:
+                if scalar.is_host_scalar or not isinstance(scalar.source, Node):
+                    continue
+                scalar_tensor = _load_node_tensor(scalar.source)
+                if scalar_tensor is None:
+                    return None
+                tensors.append(scalar_tensor)
+    return tensors
+
+
+def _member_epilogues_disjoint_from_outputs(
+    chains: Sequence[Node], graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether every member's epilogue aux/scalar load is proved disjoint from
+    every member's output storage via ``host_storages_may_alias``.
+
+    Required for both stacked and member-major execution: in stacked mode,
+    member 0's asynchronous TMA stores only wait on SMEM read completion
+    (``read=True``) before member 1 runs, so member 1 reading an output
+    (whether fresh or an aliased argument) with generic global loads would
+    race against uncommitted TMA writes.
+    """
+    env = CompileEnvironment.current()
+    graph_list = list(graphs)
+    aux_tensors = _member_epilogue_aux_tensors(chains, graph_list)
+    if aux_tensors is None:
+        return False
+    if not aux_tensors:
+        return True
+    output_tensors: list[torch.Tensor] = []
+    for chain in chains:
+        stores = _trace_mma_to_stores(chain, graph_list)
+        if stores is None or len(stores) != 1:
+            return False
+        out_tensor = _load_node_tensor(stores[0])
+        if out_tensor is None:
+            return False
+        output_tensors.append(out_tensor)
+    return not any(
+        host_storages_may_alias(env, aux_tensor, out_tensor)
+        for aux_tensor in aux_tensors
+        for out_tensor in output_tensors
+    )
+
+
 def _member_outputs_are_disjoint_and_unread(
     chains: Sequence[Node], graphs: Sequence[GraphInfo]
 ) -> bool:
@@ -16570,7 +16671,9 @@ def _member_outputs_are_disjoint_and_unread(
             if operand_provenance is None:
                 return False
             operand_origins |= {origin for origin, _fresh in operand_provenance}
-    return not operand_origins & claimed
+    if operand_origins & claimed:
+        return False
+    return _member_epilogues_disjoint_from_outputs(chains, graphs)
 
 
 def _member_chains_have_tensor_maps(
@@ -16682,20 +16785,44 @@ def _tcgen05_member_major_tiles(
     )
 
 
+def _member_chain_store_ok(
+    chain: Node,
+    store: Node,
+    graphs: list[GraphInfo],
+    *,
+    allow_epilogue: bool = True,
+) -> bool:
+    """Whether ``store`` writes ``chain``'s accumulator either plainly or
+    through one single-anchor unary/auxiliary epilogue chain supported by
+    ``tcgen05/store_epilogue.py`` (no cross-accumulator combine, no extra mask).
+    """
+    if _plain_member_store(chain, store):
+        return True
+    if not allow_epilogue:
+        return False
+    if len(store.args) >= 4 and store.args[3] is not None:
+        return False
+    analyzed = analyze_tcgen05_matmul_store_chains(graphs, chain, adopt_aux_only=False)
+    return analyzed is not None and len(analyzed) == 1 and analyzed[0][0] is store
+
+
 def _member_chains_store_plainly(
     chains: tuple[Node, ...],
     graphs: list[GraphInfo],
     *,
     output_block_ids: tuple[int, ...] | None = None,
+    allow_epilogue: bool = False,
 ) -> bool:
-    """Whether every chain of a members loop ends in one plain floating-point
-    store of its accumulator at the exact zero-offset output tile axes, all of
-    one dtype, with no other side effect in the root loop: the stores the
-    member-interleaved and member-major epilogues render (one shared C ring,
-    ``_tcgen05_member_group_refusal``). A loop that combines its accumulators
-    (``out = acc0 + acc1``) or carries another side effect (such as an atomic
-    or read-modify-write store, which member-major tiles would repeat once per
-    member) is not a members loop and keeps its lowering."""
+    """Whether every chain of a members loop ends in one floating-point store
+    of its accumulator (plain or, when ``allow_epilogue`` is set, a spliced
+    single-anchor unary/auxiliary epilogue whose loads are proved disjoint from
+    every member's output storage) at the exact zero-offset output tile axes,
+    all of one dtype, with no other side effect in the root loop: the stores
+    the member-interleaved and member-major epilogues render (one shared C
+    ring, ``_tcgen05_member_group_refusal``). A loop that combines its
+    accumulators (``out = acc0 + acc1``) or carries another side effect (such
+    as an atomic or read-modify-write store, which member-major tiles would
+    repeat once per member) is not a members loop and keeps its lowering."""
     dtypes: set[torch.dtype] = set()
     member_stores: list[Node] = []
     env = CompileEnvironment.current() if output_block_ids is not None else None
@@ -16704,7 +16831,9 @@ def _member_chains_store_plainly(
         if stores is None or len(stores) != 1:
             return False
         store = stores[0]
-        if not _plain_member_store(chain, store):
+        if not _member_chain_store_ok(
+            chain, store, graphs, allow_epilogue=allow_epilogue
+        ):
             return False
         target = store.args[0]
         if not isinstance(target, Node) or not isinstance(
@@ -16726,6 +16855,8 @@ def _member_chains_store_plainly(
         dtypes.add(out_fake.dtype)
         member_stores.append(store)
     if len(dtypes) != 1:
+        return False
+    if allow_epilogue and not _member_epilogues_disjoint_from_outputs(chains, graphs):
         return False
     return write_beside_collective_matmul(graphs, member_stores) is None
 
@@ -23526,13 +23657,30 @@ def _emit_mma_pipeline(
                 *(tcgen05_output_stores_value or ()),
                 *(sink.store for sink in scatter_sinks),
             )
-        aux_tensor_descriptors_value = (
-            ()
-            if plan.tcgen05_swapped_colvec_bias
-            else discover_tcgen05_aux_tensor_descriptors(cg, fx_node)
+        if plan.tcgen05_swapped_colvec_bias:
+            aux_tensor_descriptors_value = ()
+        elif plan.tcgen05_member_count > 1:
+            assert isinstance(mma, _CuteMmaNode)
+            seen_load_nodes: set[Node] = set()
+            member_descs = []
+            for chain in mma.member_chains:
+                for desc in discover_tcgen05_aux_tensor_descriptors(cg, chain):
+                    if desc.load_node not in seen_load_nodes:
+                        seen_load_nodes.add(desc.load_node)
+                        member_descs.append(desc)
+            aux_tensor_descriptors_value = tuple(member_descs)
+        else:
+            aux_tensor_descriptors_value = discover_tcgen05_aux_tensor_descriptors(
+                cg, fx_node
+            )
+        allow_c_input_aux = not (
+            plan.tcgen05_member_count > 1
+            or (plan.analysis is not None and plan.analysis.swapped)
         )
-        c_input_aux_tensor_descriptors_value = tuple(
-            d for d in aux_tensor_descriptors_value if d.stages_through_smem_ring
+        c_input_aux_tensor_descriptors_value = (
+            tuple(d for d in aux_tensor_descriptors_value if d.stages_through_smem_ring)
+            if allow_c_input_aux
+            else ()
         )
         epi_tma_aux_tensor_descriptors_value = tuple(
             d for d in aux_tensor_descriptors_value if d.stages_through_epi_tma_ring
@@ -23705,6 +23853,7 @@ def _emit_mma_pipeline(
         # taken with the stage; a configured tile wins.
         tcgen05_promoted_rowvec_subtile = (
             not tcgen05_explicit_epi_tile_configured
+            and plan.tcgen05_member_count <= 1
             and not plan.tcgen05_nm_orientation
             and plan.row_union_plan is None
             and plan.tcgen05_grouped_plan is None
@@ -23756,6 +23905,7 @@ def _emit_mma_pipeline(
         tcgen05_multi_aux_subtile = (
             not tcgen05_explicit_epi_tile_configured
             and not tcgen05_promoted_rowvec_subtile
+            and plan.tcgen05_member_count <= 1
             and not plan.tcgen05_nm_orientation
             and plan.row_union_plan is None
             and plan.tcgen05_grouped_plan is None
@@ -25039,6 +25189,7 @@ def _emit_mma_pipeline(
             n_subtile_count=plan.tcgen05_n_subtile_count,
             swap_ab=bool(plan.analysis is not None and plan.analysis.swapped),
             aux_tensor_descriptors=aux_tensor_descriptors_value,
+            allow_c_input_aux=allow_c_input_aux,
             flat_role_launch_warp_count=8
             if tcgen05_use_flat_role_coordinates
             else None,
@@ -30639,6 +30790,7 @@ def _emit_mma_pipeline(
         # be another root's, whose rows are other operands.
         tcgen05_partial_output_row_lookahead_eligible = (
             tcgen05_partial_output_tma_store
+            and plan.tcgen05_member_count <= 1
             and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
             and plan.tcgen05_use_role_local_epi
             and bool(tma_store_role_tile_counter)
@@ -32414,6 +32566,7 @@ def _member_chain_result(
         result_var,
         replace(owner_value, member_index=candidate.member_chains.index(node)),
     )
+    df.cute_state.tcgen05.matmul_fx_node_result_vars[node] = result_var
     return expr_from_string(result_var)
 
 

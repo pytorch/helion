@@ -611,6 +611,7 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     aux_tensor_descriptors: tuple[Tcgen05AuxTensorDescriptor, ...] = dataclasses.field(
         default=(), compare=False
     )
+    allow_c_input_aux: bool = True
 
     def __post_init__(self) -> None:
         if self.row_union is not None:
@@ -673,9 +674,11 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         (``Tcgen05AuxTensorDescriptor.stages_through_smem_ring``).
 
         The producer scheduler is 2-D only: broadcast row vectors,
-        leading-passthrough rank-3 residuals and boolean masks stay on the
-        direct per-thread load path.
+        leading-passthrough rank-3 residuals, boolean masks, multi-member
+        loops, and swapped plans stay on the direct per-thread load path.
         """
+        if not self.allow_c_input_aux:
+            return ()
         return tuple(
             d for d in self.aux_tensor_descriptors if d.stages_through_smem_ring
         )

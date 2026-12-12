@@ -2179,10 +2179,11 @@ def _attention_softmax_pattern_head_dim(
     # The Q/K head dim comes from K's host tensor: the loop graph's operand
     # metadata carries the contraction as an unbacked symbol, while the host
     # tensor keeps the specialized width. A K load without a host tensor keeps
-    # the historical symmetric reading (the scale check below still pins it).
-    head_dim = _attention_k_load_head_dim(qk_node.args[1])
-    if head_dim is None:
-        head_dim = head_dim_v
+    # the historical symmetric reading only for the standard 1/sqrt(head_dim)
+    # literal or runtime scale (custom literal scales require a proven K head
+    # dim).
+    head_dim_from_k = _attention_k_load_head_dim(qk_node.args[1])
+    head_dim = head_dim_v if head_dim_from_k is None else head_dim_from_k
     if not flash_head_dims_supported(head_dim, head_dim_v):
         return None
     v_indices = _attention_v_load_indices(
@@ -2214,15 +2215,18 @@ def _attention_softmax_pattern_head_dim(
     q_scale: float | sympy.Expr | None = _attention_arg_scaled_q_factor(
         q_arg, q_placeholder
     )
+    pre_dot_scale = q_scale is not None
     if q_scale is None:
-        # The post-dot form: an unscaled Q and ``qk * scale`` as the score
-        # root. The fused body scales the fp32 scores in both forms.
+        # The post-dot or unscaled form: an unscaled Q, with either
+        # ``qk * scale`` or raw ``qk`` (implicit scale ``1.0``) as the score
+        # root. The fused body scales the fp32 scores in every form.
         if not _attention_is_loop_carried_value(q_arg, q_placeholder):
             return None
         peeled = _attention_post_dot_scale(qk_node)
         if peeled is None:
-            return None
-        score_root, q_scale, deferred_max = peeled
+            score_root, q_scale, deferred_max = qk_node, 1.0, None
+        else:
+            score_root, q_scale, deferred_max = peeled
     modifiers_result = _attention_score_modifiers(
         score_root,
         q_placeholder,
@@ -2245,22 +2249,52 @@ def _attention_softmax_pattern_head_dim(
     if exp_base == "exp2":
         expected_scale = math.log2(math.e) / math.sqrt(head_dim)
         scale_multiplier = 1.0
-        qk_scale_log2 = expected_scale
         bias_scale_log2 = 1.0
         lse_scale = 1.0
     elif exp_base == "exp":
         expected_scale = 1.0 / math.sqrt(head_dim)
         scale_multiplier = math.log2(math.e)
-        qk_scale_log2 = math.log2(math.e) / math.sqrt(head_dim)
         bias_scale_log2 = math.log2(math.e)
         lse_scale = math.log(2.0)
     else:
         return None
     runtime_scale: sympy.Expr | None = None
     if isinstance(q_scale, float):
-        if not math.isclose(q_scale, expected_scale, rel_tol=1e-5, abs_tol=1e-7):
+        # Literal softmax scales: admit the standard ``1 / sqrt(head_dim)``
+        # scale (for ``exp`` or ``exp2``, snapping to exact
+        # ``log2(e) / sqrt(head_dim)``), or an ``exp2`` exact power-of-two
+        # scale in ``[2**-10, 16]``. Non-positive/non-finite scales decline.
+        if not (math.isfinite(q_scale) and q_scale > 0.0):
             return None
+        is_custom_literal = False
+        standard_log2 = math.log2(math.e) / math.sqrt(head_dim)
+        if math.isclose(q_scale, expected_scale, rel_tol=1e-5, abs_tol=1e-7):
+            qk_scale_log2 = standard_log2
+        else:
+            # Non-standard custom literal scale: restrict to ``exp2`` with a
+            # proven K head dim and an exact power-of-two ``qk_scale_log2`` in
+            # ``[2**-10, 16]`` (e.g. unscaled ``exp2`` ``1.0``, ``0.5``, muP
+            # ``1 / D`` in ``exp2``). Multiplying by a power of two alters no
+            # mantissa bits, so ``fma(m, s, -round(m * s)) == 0`` holds exactly
+            # on the unshifted centering constant (``cute_flash`` also forces
+            # ``effective_probability_log2_shift = 0`` for custom literal
+            # plans). Decline pre-dot scales below ``expected_scale`` or above
+            # ``1.0`` so moving scaling past ``Q @ K^T`` never widens fp32 dot
+            # overflow beyond the standard-scale path.
+            if exp_base != "exp2" or head_dim_from_k is None:
+                return None
+            qk_scale_log2 = q_scale
+            if not (
+                2.0**-10 <= qk_scale_log2 <= 16.0
+                and math.frexp(qk_scale_log2)[0] == 0.5
+            ):
+                return None
+            if pre_dot_scale and (q_scale < expected_scale or qk_scale_log2 > 1.0):
+                return None
+            is_custom_literal = True
     else:
+        is_custom_literal = False
+        standard_log2 = math.log2(math.e) / math.sqrt(head_dim)
         # A runtime scale: the body multiplies the scores by the kernel
         # scalar; the plan's log2 scale is the factor that puts the product
         # in the exp2 domain.
@@ -2293,6 +2327,16 @@ def _attention_softmax_pattern_head_dim(
         else modifier
         for modifier in modifiers
     )
+    if (
+        is_custom_literal
+        and qk_scale_log2 < standard_log2
+        and any(m.kind in additive_modifier_kinds for m in scaled_modifiers)
+    ):
+        # Converting an additive bias into raw-QK units divides by
+        # ``qk_scale_log2``; requiring at least the standard scale keeps the
+        # bias multiplier at or below the standard-scale factor so finite
+        # biases do not widen fp32 overflow beyond the standard path.
+        return None
     score_plan = AttentionScorePlan(
         head_dim=head_dim,
         qk_scale_log2=qk_scale_log2,
@@ -2302,6 +2346,7 @@ def _attention_softmax_pattern_head_dim(
         head_dim_v=None if head_dim_v == head_dim else head_dim_v,
         v_k_major=v_indices.k_major,
         runtime_scale=runtime_scale,
+        custom_scale=is_custom_literal or runtime_scale is not None,
     )
     if not score_plan.has_lowering():
         return None
@@ -2555,8 +2600,19 @@ def _attention_loop_starts_fused(
         if m_start == -math.inf:
             continue
         # A finite start: a sentinel whose key-less row, ``acc / l``, is 0.
+        # Keep finite sentinel starts restricted to the standard 1/sqrt(D)
+        # literal or runtime scale so custom/unscaled literals do not widen
+        # ``KNOWN_GAPS.md`` (``cute-flash-sentinel-start-taken-for-minus-inf``).
+        plan = pattern.score_plan
+        standard_or_runtime = plan.runtime_scale is not None or math.isclose(
+            plan.qk_scale_log2,
+            math.log2(math.e) / math.sqrt(plan.head_dim),
+            rel_tol=1e-5,
+            abs_tol=1e-7,
+        )
         if (
-            m_start > -_running_max_sentinel_bound(m_dtype)
+            not standard_or_runtime
+            or m_start > -_running_max_sentinel_bound(m_dtype)
             or acc_start != 0
             or l_start == 0
         ):
@@ -2992,11 +3048,12 @@ def _flex_dense_search_surface(
     bodies cannot prove for the flex operands stay off, like the codegen
     detector's: the 4-D TMA family (the flex emitter reads its 4-D operands
     directly), the fused row epilogue and the small biased candidate; the
-    standard output-only lowerings need no LSE and the standard scale
+    standard output-only lowerings need no LSE and a positive peeled scale
+    without a flex runtime ``scale_arg``
     (``_standard_dense_score_plan_supported``), the same test the codegen
-    applies; the flex kernel returns the LSE and applies its scale as a
-    scalar argument, so it is the dense LSE surface (``dense_lse_output``,
-    scale-agnostic) the resident value graph is offered on.
+    applies; the flex kernel normally returns the LSE and applies its scale as
+    a scalar argument, so it uses the dense LSE surface (``dense_lse_output``,
+    scale-agnostic) for the resident value graph.
     """
     from ..cute_flash import _flash_output_requires_tma
     from ..cute_flash import _standard_dense_score_plan_supported
@@ -3018,9 +3075,10 @@ def _flex_dense_search_surface(
         standard_dense_output=(
             match.lse_name is None and _standard_dense_score_plan_supported(plan)
         ),
-        # The flex kernel applies its scale as a scalar argument, so the
-        # output-only fact's standard-scale test fails here by construction;
-        # the LSE fact asks only for the dense plan and the ``O`` + LSE epilogue.
+        # When the flex kernel passes a runtime ``scale_arg`` (no host
+        # positivity assert), ``_standard_dense_score_plan_supported`` is
+        # False; a literal-scale LSE-free ``flex_dense`` plan still qualifies.
+        # The LSE fact asks only for the dense plan and the ``O`` + LSE epilogue.
         dense_lse_output=match.lse_name is not None,
         standard_causal_output=False,
         output_requires_tma=_flash_output_requires_tma(

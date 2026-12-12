@@ -114,3 +114,116 @@ def dot_attention_k_major(
             m_i = m_new
         out[bh.begin, tile_m, :] = (acc / l_i[:, None]).to(q.dtype)
     return out
+
+
+@helion.kernel(static_shapes=True, backend="cute", fast_math=True)
+def flash_unscaled_exp2(
+    q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor
+) -> torch.Tensor:
+    """Dense online-softmax attention using base-2 ``exp2`` with no scale
+    multiply (implicit ``qk_scale_log2 = 1.0``)."""
+    m_dim = q_in.size(-2)
+    n_dim = k_in.size(-2)
+    assert n_dim == v_in.size(-2)
+    head_dim = hl.specialize(q_in.size(-1))
+    assert head_dim == k_in.size(-1) == v_in.size(-1)
+    q_view = q_in.reshape([-1, m_dim, head_dim])
+    k_view = k_in.reshape([-1, n_dim, head_dim])
+    v_view = v_in.reshape([-1, n_dim, head_dim])
+    out = torch.empty_like(q_view)
+    for tile_b, tile_m in hl.tile([q_view.size(0), m_dim]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = torch.full_like(m_i, 1.0)
+        acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
+        q_tile = q_view[tile_b, tile_m, :]
+        for tile_n in hl.tile(v_view.size(1)):
+            k_tile = k_view[tile_b, tile_n, :]
+            qk = torch.bmm(q_tile, k_tile.transpose(1, 2), torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_ij[:, :, None])
+            l_ij = torch.sum(p, -1)
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + l_ij
+            acc = acc * alpha[:, :, None]
+            v_tile = v_view[tile_b, tile_n, :]
+            acc = torch.baddbmm(acc, p.to(v_tile.dtype), v_tile)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out.view(q_in.size())
+
+
+@helion.kernel(static_shapes=True, backend="cute", fast_math=True)
+def flash_runtime_scale_exp2(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    sm_scale: float,
+) -> torch.Tensor:
+    """Dense online-softmax attention taking a runtime scalar ``sm_scale``."""
+    m_dim = q_in.size(-2)
+    n_dim = k_in.size(-2)
+    assert n_dim == v_in.size(-2)
+    head_dim = hl.specialize(q_in.size(-1))
+    assert head_dim == k_in.size(-1) == v_in.size(-1)
+    q_view = q_in.reshape([-1, m_dim, head_dim])
+    k_view = k_in.reshape([-1, n_dim, head_dim])
+    v_view = v_in.reshape([-1, n_dim, head_dim])
+    out = torch.empty_like(q_view)
+    qk_scale = sm_scale * 1.44269504
+    for tile_b, tile_m in hl.tile([q_view.size(0), m_dim]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = torch.full_like(m_i, 1.0)
+        acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
+        q_tile = q_view[tile_b, tile_m, :]
+        for tile_n in hl.tile(v_view.size(1)):
+            k_tile = k_view[tile_b, tile_n, :]
+            qk = torch.bmm(q_tile, k_tile.transpose(1, 2), torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1) * qk_scale)
+            p = torch.exp2(qk * qk_scale - m_ij[:, :, None])
+            l_ij = torch.sum(p, -1)
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + l_ij
+            acc = acc * alpha[:, :, None]
+            v_tile = v_view[tile_b, tile_n, :]
+            acc = torch.baddbmm(acc, p.to(v_tile.dtype), v_tile)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out.view(q_in.size())
+
+
+@helion.kernel(static_shapes=True, backend="cute", fast_math=True)
+def flash_causal_unscaled_exp2(
+    q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor
+) -> torch.Tensor:
+    """Causal online-softmax attention using base-2 ``exp2`` with no scale
+    multiply (implicit ``qk_scale_log2 = 1.0``)."""
+    m_dim = q_in.size(-2)
+    n_dim = k_in.size(-2)
+    assert n_dim == v_in.size(-2)
+    head_dim = hl.specialize(q_in.size(-1))
+    assert head_dim == k_in.size(-1) == v_in.size(-1)
+    q_view = q_in.reshape([-1, m_dim, head_dim])
+    k_view = k_in.reshape([-1, n_dim, head_dim])
+    v_view = v_in.reshape([-1, n_dim, head_dim])
+    out = torch.empty_like(q_view)
+    for tile_b, tile_m in hl.tile([q_view.size(0), m_dim]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = torch.full_like(m_i, 1.0)
+        acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
+        q_tile = q_view[tile_b, tile_m, :]
+        for tile_n in hl.tile(v_view.size(1)):
+            k_tile = k_view[tile_b, tile_n, :]
+            qk = torch.bmm(q_tile, k_tile.transpose(1, 2), torch.float32)
+            mask = tile_m.index[None, :, None] >= tile_n.index[None, None, :]
+            qk = torch.where(mask, qk, float("-inf"))
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_ij[:, :, None])
+            l_ij = torch.sum(p, -1)
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + l_ij
+            acc = acc * alpha[:, :, None]
+            v_tile = v_view[tile_b, tile_n, :]
+            acc = torch.baddbmm(acc, p.to(v_tile.dtype), v_tile)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out.view(q_in.size())

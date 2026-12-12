@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
+    from .cute_epilogue import Tcgen05UnaryEpilogueChain
+    from .cute_epilogue import _AuxiliaryTensorLoadExpr
     from .cute_mma import _CuteMmaNode
 
 
@@ -392,6 +394,14 @@ def analyze_pipeline_smem_facts(
     )
     all_aux_leaves, _ = canonical_store_and_rider_aux_leaves(chain, rider_chains)
     store_chain_leaf_set = frozenset(chain.auxiliary_tensor_loads)
+    member_stores: set[torch.fx.Node] = set()
+    all_chains = [chain]
+    for chain_node in candidate.member_chains[1:]:
+        member_chain_stores = analyze_tcgen05_matmul_store_chains(graphs, chain_node)
+        if member_chain_stores is None or len(member_chain_stores) != 1:
+            return None
+        member_stores.add(member_chain_stores[0][0])
+        all_chains.append(member_chain_stores[0][1])
     rows: list[Tcgen05RowvecAuxRow] = []
     fp8 = operands.lhs.source_fake.dtype == torch.float8_e4m3fn
     if fp8 and (
@@ -443,7 +453,17 @@ def analyze_pipeline_smem_facts(
         else frozenset()
     )
     hoisted_remaining_rows: list[Tcgen05RowvecAuxRow] = []
-    for leaf in all_aux_leaves:
+    is_members = len(candidate.member_chains) > 1
+    chain_leaf_pairs: list[
+        tuple[Tcgen05UnaryEpilogueChain | None, _AuxiliaryTensorLoadExpr]
+    ] = [
+        (chain if lf in store_chain_leaf_set else None, lf) for lf in all_aux_leaves
+    ] + [
+        (cur_chain, lf)
+        for cur_chain in all_chains[1:]
+        for lf in cur_chain.auxiliary_tensor_loads
+    ]
+    for cur_chain, leaf in chain_leaf_pairs:
         if leaf.broadcast_axis is None and not fp8:
             continue
         allowed_dtypes = (
@@ -487,13 +507,14 @@ def analyze_pipeline_smem_facts(
             or tensor.dtype not in allowed_dtypes
         ):
             return None
+        owner_chain = cur_chain if cur_chain is not None else chain
         admitted_axis = leaf.broadcast_axis in axes or (
             not fp8
             and leaf.broadcast_axis == 2
             and tensor.dtype == torch.float32
             and (
                 bool(leaf.colvec_leading_indices)
-                or chain.leaf_is_in_compound_colvec_subtree(leaf)
+                or owner_chain.leaf_is_in_compound_colvec_subtree(leaf)
             )
         )
         stride_ok = (
@@ -509,10 +530,10 @@ def analyze_pipeline_smem_facts(
         )
         if not admitted_axis or not stride_ok:
             return None
-        if leaf.broadcast_axis == 1:
+        if leaf.broadcast_axis == 1 and not candidate.operands.swapped:
             row = (
-                tcgen05_rowvec_aux_row(chain, leaf, tensor.dtype.itemsize)
-                if leaf in store_chain_leaf_set
+                tcgen05_rowvec_aux_row(cur_chain, leaf, tensor.dtype.itemsize)
+                if cur_chain is not None
                 else Tcgen05RowvecAuxRow(itemsize=tensor.dtype.itemsize, promoted=False)
             )
             if is_batched_rowvec and not batched_rowvec_stride_aligned(tensor):
@@ -523,29 +544,24 @@ def analyze_pipeline_smem_facts(
             if leaf not in hoisted_exclusive:
                 hoisted_remaining_rows.append(row)
     if fp8:
-        for scalar in chain.runtime_scalars:
-            if scalar.is_host_scalar:
-                continue
-            assert isinstance(scalar.source, torch.fx.Node)
-            source = scalar.source.args[0]
-            if not isinstance(source, torch.fx.Node):
-                return None
-            tensor = source.meta.get("val")
-            if (
-                not isinstance(tensor, torch.Tensor)
-                or tensor.dtype != torch.float32
-                or tensor.ndim != 0
-            ):
-                return None
+        for cur_chain in all_chains:
+            for scalar in cur_chain.runtime_scalars:
+                if scalar.is_host_scalar:
+                    continue
+                assert isinstance(scalar.source, torch.fx.Node)
+                source = scalar.source.args[0]
+                if not isinstance(source, torch.fx.Node):
+                    return None
+                tensor = source.meta.get("val")
+                if (
+                    not isinstance(tensor, torch.Tensor)
+                    or tensor.dtype != torch.float32
+                    or tensor.ndim != 0
+                ):
+                    return None
     # A second output can introduce another store ring, even when it does not
     # consume this MMA. Do not borrow its memory for the AB pipeline. A
     # members loop's other members store through this store's ring.
-    member_stores: set[torch.fx.Node] = set()
-    for chain_node in candidate.member_chains[1:]:
-        member_chain_stores = analyze_tcgen05_matmul_store_chains(graphs, chain_node)
-        if member_chain_stores is None or len(member_chain_stores) != 1:
-            return None
-        member_stores.add(member_chain_stores[0][0])
     if has_other_store(graphs, store, node, ring_sharing=frozenset(member_stores)):
         return None
     output_node = store.args[0]
@@ -586,7 +602,7 @@ def analyze_pipeline_smem_facts(
     ring_aux_itemsizes: list[int] = []
     rank2_bool_ring_aux_count = 0
     leaf_operands: list[tuple[int | None, torch.Tensor]] = []
-    for leaf in all_aux_leaves:
+    for _, leaf in chain_leaf_pairs:
         source = leaf.load_node.args[0]
         tensor = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
         if isinstance(tensor, torch.Tensor):
@@ -595,10 +611,14 @@ def analyze_pipeline_smem_facts(
     for broadcast_axis, tensor in leaf_operands:
         if broadcast_axis is None and tensor.ndim in (2, 3):
             exact_aux_itemsizes.append(tensor.dtype.itemsize)
-            if not candidate.operands.swapped and stages_through_epi_tma_ring(
-                broadcast_axis,
-                tensor,
-                allow_rank2_bool=allow_r2_bool,
+            if (
+                not is_members
+                and not candidate.operands.swapped
+                and stages_through_epi_tma_ring(
+                    broadcast_axis,
+                    tensor,
+                    allow_rank2_bool=allow_r2_bool,
+                )
             ):
                 ring_aux_itemsizes.append(tensor.dtype.itemsize)
                 if tensor.ndim == 2 and tensor.dtype is torch.bool:
@@ -609,12 +629,14 @@ def analyze_pipeline_smem_facts(
         output.dtype.itemsize,
         capacity_bytes,
         rows=tuple(rows),
-        has_auxiliary_loads=bool(all_aux_leaves),
+        has_auxiliary_loads=bool(chain_leaf_pairs),
         output_column_major=candidate.output_column_major,
         exact_aux_itemsizes=tuple(exact_aux_itemsizes),
         ring_aux_itemsizes=tuple(ring_aux_itemsizes),
         rank2_bool_ring_aux_count=rank2_bool_ring_aux_count,
-        epilogue_transcendental_ops=chain.transcendental_op_count,
+        epilogue_transcendental_ops=max(
+            cur_chain.transcendental_op_count for cur_chain in all_chains
+        ),
         exchange_bytes=row_reduction_exchange_bytes(graphs, node),
         hoisted_rowvec_expr_count=len(hoisted_exprs),
         hoisted_rowvec_remaining_rows=tuple(hoisted_remaining_rows),
