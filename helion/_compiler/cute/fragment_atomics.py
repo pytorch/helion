@@ -110,8 +110,9 @@ class FragmentAtomicEmitter(FragmentContext):
         | None = None,
     ) -> Fragment | None:
         """Each contribution is owned once; barriers are outside lane loops."""
-        target, indices, value, sem = cast(
-            "tuple[object, object, object, object]", _resolve(node.args, values)
+        target, indices, value, sem, _extra_mask = cast(
+            "tuple[object, object, object, object, object]",
+            _resolve(node.args, values),
         )
         assert isinstance(target, (Fragment, HostTensor))
         assert isinstance(indices, (tuple, list))

@@ -845,6 +845,7 @@ def _private_int32_updates(
 ) -> bool:
     """A relaxed Int32 update epoch on a private (non-host) target whose
     results are unused (or, with *dead_zero*, proved dead zero adds)."""
+    from ....language.atomic_ops import plain_relaxed_atomic_add
     from ..local_atomic import atomic_target_origins
 
     updates = atomic_target_origins(region.graphs)
@@ -858,7 +859,7 @@ def _private_int32_updates(
         and isinstance(target.meta.get("val"), torch.Tensor)
         and target.meta["val"].dtype == torch.int32
         and (not node.users or node in dead_results)
-        and node.args[3] == "relaxed"
+        and plain_relaxed_atomic_add(node)
         for node, target in updates.items()
     )
 

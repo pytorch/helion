@@ -222,6 +222,11 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def supports_masked_atomics(self) -> bool:
+        # Triton's atomics take the ``mask`` the pointer strategy builds.
+        return True
+
+    @property
     def native_nested_tile_bounds(self) -> bool:
         # All three front ends use the same native nested range induction.
         return True
