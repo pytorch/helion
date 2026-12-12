@@ -2111,14 +2111,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         bounds: dict[str, sympy.Expr] | None = None,
         spans: bool = True,
         mask_axes: Collection[str] = (),
+        gather: bool = False,
     ) -> tuple[HelionTensorArg, list[str], TileShape]:
         """The parameter and subscript that read `buffer` at `index`, and its shape.
 
         Tries an rdim segment's slice of the whole rdim (segment_subscript()), the
         buffer's own dims (dropping size-1 dims the index skips) or a
-        tiled_view() (tiled_subscript()), for a load a gather_subscript() or a
-        quotient_subscript(), a span_subscript() unless `spans` is off, then a
-        flat_subscript(). `bounds` are the extents a masked load's mask bounds
+        tiled_view() (tiled_subscript()), for a load (or an atomic_add when
+        `gather` is set) a gather_subscript(), for a load a quotient_subscript(),
+        a span_subscript() unless `spans` is off, then a flat_subscript().
+        `bounds` are the extents a masked load's mask bounds
         its tiles to (masked_extents()): the view need only cover those (a
         buffer the kernel writes in place keeps its parameter's view where it
         can), as the pad of x from 30522 to 30528 reads
@@ -2155,8 +2157,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 tiled := self.tiled_subscript(buffer, index, axes, view_extents, output)
             ) is not None:
                 return tiled
-        if not output and (gather := self.gather_subscript(buffer, index, axes)):
-            return gather
+        if (not output or gather) and (
+            gathered := self.gather_subscript(buffer, index, axes, output=output)
+        ):
+            return gathered
         if not output and (quotient := self.quotient_subscript(buffer, index, axes)):
             return quotient
         # No view reads the index: it may divide an axis that tiled as two
@@ -2487,17 +2491,24 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return None
 
     def gather_subscript(
-        self, buffer: IRNode, index: sympy.Expr, axes: Sequence[str]
+        self,
+        buffer: IRNode,
+        index: sympy.Expr,
+        axes: Sequence[str],
+        *,
+        output: bool = False,
     ) -> tuple[HelionTensorArg, list[str], TileShape] | None:
-        """The parameter, subscript and shape that read `buffer` at an index of
-        one value i, as in w[i] of an embedding table w [V, E]: a view of the
-        storage whose first dim i indexes and whose other dims are tiles the
-        value does not have. Read at 1024*tmp1 + r, with tmp1 = i[tile_y,
-        tile_x], the flat subscript
+        """The parameter, subscript and shape that access `buffer` at an index of
+        one value i, as in w[i] of an embedding table w [V, E] or its backward
+        atomic_add into [V, E]: a view of the storage whose first dim i indexes
+        and whose other dims are tiles the value does not have. Read at
+        1024*tmp1 + r, with tmp1 = i[tile_y, tile_x], the flat subscript
             in1[hl.arange(1024) + 1024*tmp1.reshape([tile_y, tile_x, 1])]
         becomes the [V, 1024] view of w subscripted by the value and the rdim:
             in1[tmp1, :]
-        whose loads of an rdim's consecutive elements the backend can vectorize.
+        and an embedding-backward atomic_add at tile_x + 1024*tmp9 becomes:
+            hl.atomic_add(out0, [tmp9, tile_x], tmp21)
+        whose consecutive elements along tile_x the backend can vectorize.
         Helion puts the value's tiles first in the result, then the other
         tiles, so those must come after the value's in the kernel's axis
         order; and an index that also reads one of the value's tiles, as in
@@ -2516,8 +2527,23 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.symbols[axis] in index.free_symbols for axis in value_axes
         ):
             return None
+        if output:
+            # For an atomic_add output, keep the multi-dim gather view only
+            # when there is at least one trailing tile axis and every trailing
+            # tile axis actively indexes the buffer (none of stride 0),
+            # keeping 1-D and stride-0 atomics flat.
+            other = [axis for axis in axes if axis not in value_axes]
+            if not other or any(
+                self.symbols[axis] not in index.free_symbols for axis in other
+            ):
+                return None
         return self.leading_subscript(
-            buffer, index, axes, (symbol, size, str(value)), value_axes
+            buffer,
+            index,
+            axes,
+            (symbol, size, str(value)),
+            value_axes,
+            output=output,
         )
 
     def note_rdim(self, arg: HelionTensorArg, coordinates: list[str]) -> None:
@@ -3188,10 +3214,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             )
         axes = [axis for axis in self.axes if axis in store_axes]
         # A kernel emitted over segments stores each segment's part through
-        # the flat index (span_subscript()), as does an atomic.
-        spans = mode is None and self.axis_segments is None and not self.segments
+        # the flat index (span_subscript()), as does an atomic. An unsegmented
+        # atomic_add with an indirect leading index uses gather_subscript() so
+        # trailing tile axes stay structured (e.g. out0[tmp9, tile_x]).
+        unsegmented = self.axis_segments is None and not self.segments
+        spans = mode is None and unsegmented
+        gather = mode == "atomic_add" and unsegmented
         arg, coordinates, shape = self.subscript(
-            buffer, index, axes, output=True, spans=spans
+            buffer, index, axes, output=True, spans=spans, gather=gather
         )
         dtype = buffer.get_dtype()
         complex_parts = dtype.is_complex

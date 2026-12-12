@@ -3907,6 +3907,18 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             )
         self.assertIn("in1[tmp1 + ", source)
 
+    def test_gather_atomic_add(self):
+        def scatter(idx, grad):
+            out = torch.zeros(32, grad.size(1), device=DEVICE, dtype=torch.float32)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        for n, width in ((128, 64), (129, 65)):
+            idx = torch.randint(0, 32, (n,), device=DEVICE, dtype=torch.int64)
+            grad = torch.randn(n, width, device=DEVICE, dtype=torch.float32)
+            with config.patch(assert_indirect_indexing=False):
+                self.compile(scatter, idx, grad, backend="cute", tol=1e-4)
+            self.assertRegex(self.code, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
+
 
 def repeat_kv_case():
     """repeat_kv, k stored token-major [S, Hk, D] expanded to Hk * 2 heads of
@@ -5738,6 +5750,37 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             torch._dynamo.reset()
             self.compile(lambda x: x.sum(0), x, tol=1e-3)
         self.assertNotIn("helion_in_sequence", self.code)
+
+    def test_consecutive_same_kernel_marked_followed(self):
+        # Back-to-back calls of the same kernel (e.g. unbind + pad over 3
+        # slices) mark the kernel definition ``followed=True`` so its autotune
+        # search considers releasing dependents for the next launch.
+        def unbind_pad(x):
+            a, b, c = x.unbind(1)
+            return (
+                torch.nn.functional.pad(a, (0, 4)),
+                torch.nn.functional.pad(b, (0, 4)),
+                torch.nn.functional.pad(c, (0, 4)),
+            )
+
+        x = torch.randn(8, 3, 16, 12, device=DEVICE, dtype=torch.bfloat16)
+        self.compile(unbind_pad, x)
+        self.assertIn("followed=True)", self.code)
+
+    def test_gather_atomic_add(self):
+        # Indirect atomic_add into a 2-D buffer uses gather_subscript() to
+        # keep the trailing tile axis structured for vectorization (covering
+        # both aligned and partial tile extents).
+        def scatter(idx, grad):
+            out = torch.zeros(32, grad.size(1), device=DEVICE, dtype=torch.float32)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        for n, width in ((128, 64), (129, 65)):
+            idx = torch.randint(0, 32, (n,), device=DEVICE, dtype=torch.int64)
+            grad = torch.randn(n, width, device=DEVICE, dtype=torch.float32)
+            with config.patch(assert_indirect_indexing=False):
+                self.compile(scatter, idx, grad, tol=1e-4)
+            self.assertRegex(self.code, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
 
     @skipIfRefEager("reference mode searches no config")
     def test_tuner_process(self):
