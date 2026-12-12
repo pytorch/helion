@@ -1583,6 +1583,12 @@ class Backend(abc.ABC):
         """
         return []
 
+    def mma_issue_roots(self, device_ir: DeviceIR) -> list[bool]:
+        """Per top-level root, whether it may issue its dots from a separate MMA
+        partition (``cross_loop_mma_issue``: the search varies its entry).
+        Consulted only when the backend supports the key."""
+        return []
+
     def prefetch_box_possible(
         self, tensor: torch.Tensor, index: Sequence[object], has_extra_mask: bool
     ) -> bool:

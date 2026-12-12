@@ -3256,6 +3256,12 @@ class TestGluonRing(TestCase):
                 kernel, args, **config, cross_loop_body_groups=[groups]
             )
             outs.append(out)
+        # The MMA side issuing at one group (``cross_loop_mma_issue``): exactly
+        # the two groups' dots.
+        _, single = code_and_output(
+            kernel, args, **config, cross_loop_mma_issue=["mma"]
+        )
+        self.assertTrue(torch.equal(single, outs[1]))
         bodies = re.findall(r"def _helion_\w+_body\(.*?(?=\n@|\ndef )", code, re.DOTALL)
         self.assertEqual(len(bodies), 1)
         self.assertNotIn("tmem_dot(", bodies[0])

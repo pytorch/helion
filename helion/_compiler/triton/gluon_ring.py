@@ -96,6 +96,7 @@ from ..node_masking import loop_carries
 from ..program_id import BODY_GROUP_VAR
 from ..program_id import BodyGroupFacts
 from ..program_id import body_groups
+from ..program_id import mma_issue
 from ..program_id import refuse_body_groups
 from ..tile_dependency import TILE_ACCESS_META
 from . import gluon_ops
@@ -2144,7 +2145,7 @@ class RingLowering:
             return None
         if gluon_ops.resident(df, node) and gluon_ops.fresh_accumulator(df, node):
             return _RESIDENT
-        if self._groups(node) < 2:
+        if not self._mma_issue(node):
             return None
         if gluon_ops.per_step(df, node):
             # (Else the body issues it, in the tensor memory a ring would lack.)
@@ -2538,13 +2539,14 @@ class RingLowering:
         root = cg.current_root_graph_info
         return None if root is None else root.graph_id
 
-    def _groups(self, dot: torch.fx.Node) -> int:
-        """The body groups of the root ``dot`` sits in (``body_groups``)."""
+    def _mma_issue(self, dot: torch.fx.Node) -> bool:
+        """Whether the MMA partition issues the dots of the root ``dot`` sits in
+        (``mma_issue``)."""
         df = self.device_function
-        if body_groups(df) == 1:
-            return 1
+        if body_groups(df) == 1 and df.config.get("cross_loop_mma_issue") is None:
+            return False
         roots = HostFunction.current().device_ir.root_ids
-        return body_groups(df, roots.index(self._chain(dot)[-1]))
+        return mma_issue(df, roots.index(self._chain(dot)[-1]))
 
     def _chain(self, dot: torch.fx.Node) -> tuple[int, ...]:
         """The graph of ``dot`` and those around it (its loops' and branches'),
@@ -2623,7 +2625,7 @@ class RingLowering:
             for info in df.graph_infos()
             for n in info.graph.nodes
             if gluon_ops.is_dot(n)
-            and self._groups(n) > 1
+            and self._mma_issue(n)
             and _carried_chain(df, n)[:1] == [n]
         }
         return tiles if _tmem_columns([*tiles.values()]) <= self._tmem_share() else {}
@@ -3825,6 +3827,45 @@ def _tail_dot(
         if explain:
             log.info("%s: no candidate loop %s: %s", _TAIL_KEY, info.block_ids, reason)
     return None
+
+
+def mma_issue_roots(device_ir: DeviceIR) -> list[bool]:
+    """Per top-level root, whether ``cross_loop_mma_issue`` decides who issues a
+    dot of it (``RingLowering._issue_class``): one in a loop, not a reduction
+    loop, whose result is fresh each step (no accumulator or a zero fill,
+    ``gluon_ops.per_step``) or that updates a loop carry its accumulator is
+    computed from (``_carried_chain``).  A resident accumulator's dot issues
+    from the MMA side whatever the key."""
+    parents = control_flow_parent_ids(device_ir.graphs)
+    entries = control_flow_parent_entries(device_ir.graphs)
+    found = set()
+    for info in device_ir.graphs:
+        if not isinstance(info, ForLoopGraphInfo) or isinstance(
+            info, ReductionLoopGraphInfo
+        ):
+            continue
+        updates = set()
+        for carry in loop_carries(entries[info.graph_id][0], info.graph):
+            update = carry.update
+            while isinstance(update, torch.fx.Node) and gluon_ops._is_identity(update):
+                update = update.args[0]
+            updates.add(update)
+        for node in info.graph.nodes:
+            acc = gluon_ops._accumulator(node) if gluon_ops.is_dot(node) else False
+            if (
+                acc is None
+                or gluon_ops._zero_fill(acc)
+                or (
+                    acc is not False
+                    and node in updates
+                    and gluon_ops._carried(node) is None
+                )
+            ):
+                graph: int | None = info.graph_id
+                while graph is not None:
+                    found.add(graph)
+                    graph = parents.get(graph)
+    return [root in found for root in device_ir.root_ids]
 
 
 def tmem_prefetch_candidates(device_ir: DeviceIR) -> list[list[int]]:
@@ -5910,6 +5951,11 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
                 "cross_loop_body_groups",
                 "body groups",
                 bool(config.get("cross_loop_body_groups")),
+            ),
+            (
+                "cross_loop_mma_issue",
+                "dot issue",
+                bool(config.get("cross_loop_mma_issue")),
             ),
         ):
             if given:

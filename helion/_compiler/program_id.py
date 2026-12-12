@@ -170,7 +170,27 @@ def body_groups(device_function: DeviceFunction, root: int | None = None) -> int
             "cross_loop_body_groups and num_sm_multiplier > 1 both share a SM "
             "between task streams: set one"
         )
+    # (One entry a root, ``ConfigSpec.normalize``; no key: the MMA side.)
+    issue = cast(
+        "list[str]", device_function.config.get(_MMA_ISSUE) or ["mma"] * len(groups)
+    )
+    for r, (g, i) in enumerate(zip(groups, issue, strict=True)):
+        refuse_body_groups(r, BodyGroupFacts(body_issue=g > 1 and i == "body"))
     return max(groups) if root is None else groups[root]
+
+
+_MMA_ISSUE = "cross_loop_mma_issue"
+
+
+def mma_issue(device_function: DeviceFunction, root: int) -> bool:
+    """``cross_loop_mma_issue``: whether the MMA partition issues top-level
+    root ``root``'s ring dots (the per-step and carried classes,
+    ``RingLowering._issue_class``), not its body; without the key, at two body
+    groups (which refuse ``body``) and not at one."""
+    issue = cast("list[str] | None", device_function.config.get(_MMA_ISSUE))
+    if issue is None:
+        return body_groups(device_function, root) > 1
+    return issue[root] == "mma"
 
 
 def _why(reason: str) -> bool:
@@ -190,6 +210,7 @@ class BodyGroupFacts:
     peers: bool = _why("peer counters, tagged peers or a warp-specialized range")
     replicas: bool = _why("one body a CTA sends (a replicated producer, dsmem)")
     outside_writes: bool = _why("the body writes memory outside its task loop")
+    body_issue: bool = _why("its body issues its dots (cross_loop_mma_issue)")
 
 
 def refuse_body_groups(root: int | None, facts: BodyGroupFacts) -> None:

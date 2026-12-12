@@ -1067,6 +1067,9 @@ def _get_backend_tunable_keys() -> frozenset[str]:
 # none, each lane xor'd with a NaN key, in three launch slots that readers
 # re-arm; "counter": keyed peer counters order plain peer stores.
 TRANSPORTS: tuple[str, ...] = ("tagged", "lamport", "counter")
+# cross_loop_mma_issue's choices: a top-level root's body issues its ring dots,
+# or the MMA partition does (``program_id.mma_issue``).
+MMA_ISSUERS: tuple[str, ...] = ("body", "mma")
 
 BACKEND_TUNABLE_KEYS: frozenset[str] = _get_backend_tunable_keys()
 # Generic keys whose support is gated per backend (``supports_config_key``)
@@ -1082,6 +1085,7 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "worker_registers",
         "cross_loop_claim_groups",
         "cross_loop_body_groups",
+        "cross_loop_mma_issue",
         "load_cache_modifiers",
         "store_cache_modifiers",
         "host_tensor_descriptors",
@@ -1771,6 +1775,12 @@ class ConfigSpec:
         self.cross_loop_transport_entries: tuple[TransportEntry, ...] = ()
         self.cross_loop_transport = ListOfChoices(
             EnumFragment(choices=TRANSPORTS), length=0
+        )
+        # One entry per top-level root when a root has a dot the MMA partition
+        # may issue in the body's place, ("body", "mma") for such a root and
+        # ("body",) for the others (``Backend.mma_issue_roots``).
+        self.cross_loop_mma_issue = ListOfChoices(
+            EnumFragment(choices=MMA_ISSUERS), length=0
         )
         # Set when a later write overlaps a load of a prefetch-only root that
         # it no longer waits for: if that leaves no dependency (no
@@ -3446,6 +3456,7 @@ class ConfigSpec:
             "cross_loop_transport",
             "cross_loop_claim_groups",
             "cross_loop_body_groups",
+            "cross_loop_mma_issue",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",
@@ -3675,6 +3686,44 @@ class ConfigSpec:
             config.pop("cross_loop_body_groups")
         elif bodies is not None:
             config["cross_loop_body_groups"] = list(bodies)
+        # ``cross_loop_mma_issue``: "body" or "mma" per top-level root, of a
+        # kernel with a dot the MMA partition may issue ("mma" only at such a
+        # root); what the roots' body groups imply (the MMA side at two) is no
+        # entry, and so is any entry without a ring (as claim groups).
+        issue = config.get("cross_loop_mma_issue")
+        roots = self.cross_loop_mma_issue.length
+        if issue is not None:
+            if not roots:
+                raise InvalidConfig(
+                    f"cross_loop_mma_issue={issue!r}: this kernel has no dot the "
+                    "MMA partition may issue"
+                )
+            if (
+                not isinstance(issue, (list, tuple))
+                or len(issue) != roots
+                or not all(i in MMA_ISSUERS for i in issue)
+            ):
+                raise InvalidConfig(
+                    f"cross_loop_mma_issue must be a list of 'body' or 'mma' per "
+                    f"top-level root (expected {roots}, got {issue!r})"
+                )
+            groups = cast(
+                "list[int]", config.get("cross_loop_body_groups") or [1] * roots
+            )
+            implied = ["mma" if g == 2 else "body" for g in groups]
+            for i, value in enumerate(issue):
+                if (
+                    value != implied[i]
+                    and value not in self.cross_loop_mma_issue.choices[i]
+                ):
+                    raise InvalidConfig(
+                        f"cross_loop_mma_issue[{i}]={value!r}: root {i} has no dot "
+                        "the MMA partition may issue"
+                    )
+            if list(issue) == implied or not ring_depth(config, self.backend_name):
+                config.pop("cross_loop_mma_issue")
+            else:
+                config["cross_loop_mma_issue"] = list(issue)
         surface.normalize_recurrence_families(self, config, fix_invalid=_fix_invalid)
         surface.normalize_pre_pid_type(self, config, fix_invalid=_fix_invalid)
         indirect_modes = (
@@ -4821,6 +4870,11 @@ class ConfigSpec:
             and self.cross_loop_transport.length > 0
         ):
             fields["cross_loop_transport"] = self.cross_loop_transport
+        if (
+            self.supports_config_key("cross_loop_mma_issue")
+            and self.cross_loop_mma_issue.length > 0
+        ):
+            fields["cross_loop_mma_issue"] = self.cross_loop_mma_issue
         if self.supports_config_key("num_threads"):
             fields["num_threads"] = self.num_threads
         if is_tileir:
@@ -5153,6 +5207,7 @@ class ConfigSpec:
             "load_cache_modifiers",
             "store_cache_modifiers",
             "cross_loop_transport",
+            "cross_loop_mma_issue",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",

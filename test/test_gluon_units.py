@@ -96,6 +96,9 @@ from helion._compiler.triton import gluon_pipeline
 from helion._compiler.triton import gluon_ring
 from helion._compiler.triton.backend import GluonBackend
 from helion._compiler.triton.gluon_ops import tl_namespace
+from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import ListOfChoices
+from helion.autotuner.config_spec import MMA_ISSUERS
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import DsmemSlabFacts
 
@@ -4015,7 +4018,9 @@ class TestMmaLoop(TestCase):
         self, kernel: Any, args: tuple[object, ...], **config: object
     ) -> dict[str, str]:
         """Group 0's partitions (by role) with two body groups; one group's code
-        is that of no key."""
+        is that of no key.  With the MMA side issuing at one group
+        (``cross_loop_mma_issue``) the workers are group 0's, dealt every task
+        of the CTA."""
         with gluon_cpu_codegen():
             bound = kernel.bind(args)
             config = {**self._CONFIG, **config}
@@ -4027,12 +4032,160 @@ class TestMmaLoop(TestCase):
             code = bound.to_triton_code(
                 helion.Config(**config, cross_loop_body_groups=[2])
             )
-        parts = re.split(r"\n@\w[\w.]*(?:\(.*\))?\ndef ", code)
-        return {
-            m.group(1): part
-            for part in parts
-            if (m := re.match(r"_helion_\w+?_(body|producer\d|mma)\(", part))
-        } | {"code": code}
+            single = bound.to_triton_code(
+                helion.Config(**config, cross_loop_mma_issue=["mma"])
+            )
+
+        def split(text: str) -> dict[str, str]:
+            return {
+                m.group(1): part
+                for part in re.split(r"\n@\w[\w.]*(?:\(.*\))?\ndef ", text)
+                if (m := re.match(r"_helion_\w+?_(body|producer\d|mma)\(", part))
+            }
+
+        def dealt(part: str) -> str:
+            part = re.sub(r"\n *# src.*", "", part)
+            part = part.replace("\n    _helion_body_group = 0", "")
+            part = re.sub(r" \+ _helion_body_group(?: \* \w+)?", "", part)
+            return re.sub(r"(, \w+)? \* 2\):|, 2\):", lambda m: f"{m[1] or ''}):", part)
+
+        parts, ones = split(code), split(single)
+        for role in parts.keys() - {"body"}:
+            # (Their statements: a group's functions take only their names.)
+            self.assertEqual(
+                dealt(parts[role]).split("\n", 1)[1],
+                dealt(ones[role]).split("\n", 1)[1],
+            )
+        return parts | {"code": code}
+
+    @skipIfRefEager("checks generated code")
+    def test_mma_issue_key(self) -> None:
+        """``cross_loop_mma_issue``: per top-level root 'body' or 'mma' ('mma'
+        only at a root with a dot the MMA partition may issue), a search
+        dimension; what the root's body groups imply (the MMA side at two), and
+        any entry without a ring, is no entry; refused (InvalidConfig): entries
+        a kernel without such a dot cannot honor, the body at two body groups,
+        other than one entry per root."""
+        spec = ConfigSpec(backend=GluonBackend())
+        # A kernel without a dot the MMA partition may issue has no entries.
+        with self.assertRaisesRegex(helion.exc.InvalidConfig, "no dot the MMA"):
+            spec.normalize({"cross_loop_mma_issue": ["mma"]})
+        spec.cross_loop_mma_issue = ListOfChoices(
+            EnumFragment(choices=MMA_ISSUERS),
+            length=2,
+            choices=(MMA_ISSUERS, ("body",)),
+        )
+        self.assertIn(
+            "cross_loop_mma_issue", {d.name for d in spec.iter_search_dimensions()}
+        )
+        for wrong in (["x", "body"], "mma", [1, 1], ["mma"], ["body", "mma"]):
+            with self.subTest(wrong=wrong), self.assertRaises(helion.exc.InvalidConfig):
+                spec.normalize(
+                    {**_RING, "cross_loop_mma_issue": wrong}, _fix_invalid=False
+                )
+        for config, kept in (
+            ({**_RING, "cross_loop_mma_issue": ["body", "body"]}, None),
+            ({**_RING, "cross_loop_mma_issue": ["mma", "body"]}, ["mma", "body"]),
+            ({"cross_loop_mma_issue": ["mma", "body"]}, None),
+            (
+                {
+                    **_RING,
+                    "cross_loop_mma_issue": ["mma", "body"],
+                    "cross_loop_body_groups": [2, 1],
+                },
+                None,
+            ),
+        ):
+            spec.normalize(config)
+            self.assertEqual(config.get("cross_loop_mma_issue"), kept)
+        args = tuple(
+            torch.empty(shape, dtype=dtype)
+            for shape, dtype in (
+                ([64, 128, 512], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 64], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 512], torch.float32),
+            )
+        )
+        step = (
+            torch.empty([1024, 64], dtype=torch.bfloat16),
+            torch.empty([64, 512], dtype=torch.bfloat16),
+            torch.empty([512], dtype=torch.bfloat16),
+        )
+        cases = [
+            (
+                step_scaled_mm,
+                step,
+                {
+                    **self._CONFIG,
+                    "block_sizes": [128, 64],
+                    "cross_loop_body_groups": [2],
+                    "cross_loop_mma_issue": ["body"],
+                },
+                "root 0 cannot take two body groups: its body issues its dots",
+            ),
+            (
+                _decayed_gated_state,
+                args,
+                {
+                    **_RING,
+                    "block_sizes": [16, 64],
+                    "cross_loop_pipeline": "dynamic",
+                    "cross_loop_mma_issue": ["mma"],
+                },
+                "per top-level root \\(expected 2",
+            ),
+        ]
+        with gluon_cpu_codegen():
+            for kernel, kernel_args, config, message in cases:
+                with (
+                    self.subTest(message=message),
+                    self.assertRaisesRegex(helion.exc.InvalidConfig, message),
+                ):
+                    kernel.bind(kernel_args).to_triton_code(helion.Config(**config))
+
+    @skipIfRefEager("checks generated code")
+    def test_mma_issue_search_surface(self) -> None:
+        """The search varies ``cross_loop_mma_issue`` only where it matters:
+        per top-level root, ("body", "mma") for a root with a loop dot whose
+        result is fresh each step or that its loop carries, ("body",) for
+        the others (a resident K-loop dot issues from the MMA side either
+        way), no dimension without such a root; and a config without a ring
+        drops the key rather than failing codegen."""
+        x = torch.empty([1024, 512], dtype=torch.bfloat16)
+        y = torch.empty([512, 512], dtype=torch.bfloat16)
+        args = tuple(
+            torch.empty(shape, dtype=dtype)
+            for shape, dtype in (
+                ([64, 128, 512], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 64], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 512], torch.float32),
+            )
+        )
+        step = (
+            torch.empty([1024, 64], dtype=torch.bfloat16),
+            torch.empty([64, 512], dtype=torch.bfloat16),
+            torch.empty([512], dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            for kernel, kernel_args, choices in (
+                (dot_mm, (x, y), ()),
+                (_decayed_gated_state, args, (("body",), ("body", "mma"))),
+            ):
+                with self.subTest(kernel=kernel.name):
+                    spec = kernel.bind(kernel_args).config_spec
+                    dimension = spec.cross_loop_mma_issue
+                    self.assertEqual(tuple(getattr(dimension, "choices", ())), choices)
+                    self.assertEqual(dimension.length, len(choices))
+            bound = step_scaled_mm.bind(step)
+            config = {"block_sizes": [128, 64], "cross_loop_mma_issue": ["mma"]}
+            for ring in ({}, {**_RING, "indexing": "pointer"}):
+                with self.subTest(ring=ring):
+                    code = bound.to_triton_code(helion.Config(**config, **ring))
+                    self.assertNotIn("acc_take(", code)
 
     @skipIfRefEager("checks generated code")
     def test_per_step_dot(self) -> None:
