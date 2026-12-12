@@ -6475,11 +6475,15 @@ def _batched_epi_tma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
 
 def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Compiler seeds for dual-accumulator stacked-B tcgen05 matmuls
-    (``tcgen05/dual_b.py``): CtaGroup.TWO ``[256, min(128, n_high), bk]`` pairs
-    (2x1 and 2x2, static and CLC with L2 swizzling for M >= 8192) for prefill,
-    CtaGroup.TWO ``[128, bn, bk]`` pairs for M <= 128 decode/RoPE, and
-    CtaGroup.ONE ``[64/128, bn, 64]`` tiles (including a 4-stage occupancy seed
-    and split-K where searched) for small-M shapes."""
+    (``tcgen05/dual_b.py``): swapped 1-CTA ``[64/128, pow2_ceil(M), bk]`` decode
+    seeds when ``state.swap_ab`` is active, CtaGroup.TWO ``[256, min(128, n_high), bk]``
+    pairs (2x1 and 2x2, static and CLC with L2 swizzling for M >= 8192) plus
+    narrow-N ``[256, 64, 128]`` wave-balance seeds (cn=1 static/CLC and cn=2
+    CLC with ``tcgen05_fallback_cluster``) when the ``bn=128`` grid under-fills
+    two SM-pair waves (or FP8 ``M <= 512``), CtaGroup.TWO ``[128, bn, bk]`` pairs
+    for M <= 128 decode/RoPE, and CtaGroup.ONE ``[64/128, bn, bk]`` tiles
+    (``bk=128`` for FP8, ``bk=64`` for 16-bit, including a 4-stage occupancy
+    seed and split-K where searched) for small-M shapes."""
     fragments = facts._matmul_block_fragments(state)
     extents = state.matmul_compile_time_static_extents
     if fragments is None or extents is None:
@@ -6505,6 +6509,7 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         cta_group: str | None = None,
         persistent_grid_cap: str | None = None,
         l2_swizzle_size: int | None = None,
+        fallback_cluster: bool = False,
     ) -> None:
         if not (
             bm_frag.low <= bm <= bm_frag.high
@@ -6514,13 +6519,33 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             return
         if ab_stages < 1:
             return
+        c_stages = (
+            4
+            if (
+                not state.swap_ab
+                and not state.dual_b_has_preact
+                and bm >= 128
+                and not (cluster_m == 2 and bm == 128)
+                and smem.c_stages_fits(
+                    state,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    cluster_m=cluster_m,
+                    ab_stages=ab_stages,
+                    c_stages=4,
+                    has_source_c=False,
+                )
+            )
+            else 2
+        )
         values: dict[str, Any] = {
             "block_sizes": facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk),
             "pid_type": pid_type,
             "tcgen05_cluster_m": cluster_m,
             "tcgen05_cluster_n": cluster_n,
             "tcgen05_ab_stages": ab_stages,
-            "tcgen05_c_stages": 2,
+            "tcgen05_c_stages": c_stages,
             "tcgen05_acc_stages": 2,
         }
         if cta_group is not None:
@@ -6532,6 +6557,10 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
                 )
                 values[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 1
+        elif pid_type != "flat":
+            values[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+                Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+            )
         if (
             persistent_grid_cap is not None
             and not state.matmul_has_leading_passthrough
@@ -6545,7 +6574,42 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             values["l2_groupings"] = [l2_grouping]
         if split_k is not None:
             values["tcgen05_split_k"] = split_k
+        if fallback_cluster:
+            values[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = True
         seeds.append(Config(**values))
+
+    # Swapped 1-CTA dual-B decode: weights on MMA M (64 or 128), tokens on
+    # MMA N (smallest power of 2 >= M in [min_bn, 64]), two A SMEM rings
+    # sharing one B ring and writing directly via coalesced transposed SIMT.
+    is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
+    if state.swap_ab:
+        min_bn = 16 if is_fp8 else 8
+        bn_pow2 = min_bn
+        while bn_pow2 < n_size and bn_pow2 < 64:
+            bn_pow2 *= 2
+        while bn_pow2 > bn_frag.high and bn_pow2 // 2 >= min_bn:
+            bn_pow2 //= 2
+        bks = (128,) if is_fp8 else (64, 128)
+        for bm in (128, 64):
+            if m_size > 0 and m_size % bm != 0:
+                continue
+            for bk in bks:
+                ab = smem.max_ab_stages_that_fit(
+                    state, bm=bm, bn=bn_pow2, bk=bk, cluster_m=1
+                )
+                if k_size > 0:
+                    ab = min(ab, max(1, (k_size + bk - 1) // bk))
+                _add(
+                    bm=bm,
+                    bn=bn_pow2,
+                    bk=bk,
+                    cluster_m=1,
+                    cluster_n=1,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab,
+                    l2_grouping=1,
+                )
+        return seeds
 
     # Prefill 2-CTA pairs: [256, min(128, n_high), 64|128] -> physical 256x(2*bn) UMMA.
     batched = state.matmul_has_leading_passthrough
@@ -6571,6 +6635,120 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             or (n_size % two_cta_bn == 0 and (n_size // two_cta_bn) % 2 == 0)
         )
         default_l2g = 1 if batched else 8
+        # FP8 1-byte operands fill a 128B swizzle atom at bk=128 (6+ stages);
+        # emit bk=128 static + CLC + L2-grouped seeds first on FP8.
+        if is_fp8 and ab128 >= 2:
+            _add(
+                bm=256,
+                bn=two_cta_bn,
+                bk=128,
+                cluster_m=2,
+                cluster_n=1,
+                pid_type="persistent_interleaved",
+                ab_stages=ab128,
+                l2_grouping=1,
+            )
+            if not batched:
+                for l2g in (4, 8):
+                    _add(
+                        bm=256,
+                        bn=two_cta_bn,
+                        bk=128,
+                        cluster_m=2,
+                        cluster_n=1,
+                        pid_type="persistent_interleaved",
+                        ab_stages=ab128,
+                        l2_grouping=l2g,
+                    )
+            if ab128 >= 3:
+                clc_swizzles = (8, 1) if (not batched and m_size >= 4096) else (1,)
+                for swz in clc_swizzles:
+                    _add(
+                        bm=256,
+                        bn=two_cta_bn,
+                        bk=128,
+                        cluster_m=2,
+                        cluster_n=1,
+                        pid_type="persistent_interleaved",
+                        ab_stages=ab128,
+                        persistence=Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+                        l2_grouping=1,
+                        l2_swizzle_size=swz if swz > 1 else None,
+                    )
+                    if allow_c2:
+                        _add(
+                            bm=256,
+                            bn=two_cta_bn,
+                            bk=128,
+                            cluster_m=2,
+                            cluster_n=2,
+                            pid_type="persistent_interleaved",
+                            ab_stages=ab128,
+                            persistence=Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+                            l2_grouping=1,
+                            l2_swizzle_size=swz if swz > 1 else None,
+                        )
+            if allow_c2:
+                _add(
+                    bm=256,
+                    bn=two_cta_bn,
+                    bk=128,
+                    cluster_m=2,
+                    cluster_n=2,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab128,
+                    l2_grouping=1,
+                    persistent_grid_cap=TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS,
+                )
+        # Wave-balance narrow-N 2-CTA seeds ([256, 64, 128]) when the bn=128
+        # grid under-fills two waves of SM pairs (e.g. M=256/1000 or N=1024/3072),
+        # plus the small-M (M <= 512) FP8 rule: halving bn doubles the tile count
+        # while bk=128 preserves wide TMA bursts and still fits ab_stages>=4.
+        sm_pairs = facts._sm_pairs(state)
+        pairs_128 = -(-m_size // 256) * -(-n_size // 128)
+        underfilled_bn128 = (is_fp8 and m_size <= 512) or pairs_128 < 2 * sm_pairs
+        if not batched and two_cta_bn == 128 and underfilled_bn128:
+            ab64_n = smem.max_ab_stages_that_fit(
+                state, bm=256, bn=64, bk=128, cluster_m=2
+            )
+            if k_size > 0:
+                ab64_n = min(ab64_n, max(1, (k_size + 127) // 128))
+            if ab64_n >= 2:
+                _add(
+                    bm=256,
+                    bn=64,
+                    bk=128,
+                    cluster_m=2,
+                    cluster_n=1,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab64_n,
+                    l2_grouping=1,
+                )
+                if ab64_n >= 3:
+                    _add(
+                        bm=256,
+                        bn=64,
+                        bk=128,
+                        cluster_m=2,
+                        cluster_n=1,
+                        pid_type="persistent_interleaved",
+                        ab_stages=ab64_n,
+                        persistence=Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+                        l2_grouping=1,
+                    )
+                    if n_size >= 128 and surface.fallback_cluster_search_enabled(state):
+                        _add(
+                            bm=256,
+                            bn=64,
+                            bk=128,
+                            cluster_m=2,
+                            cluster_n=2,
+                            pid_type="persistent_interleaved",
+                            ab_stages=ab64_n,
+                            persistence=Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+                            l2_grouping=1,
+                            fallback_cluster=True,
+                        )
         if ab64 >= 2:
             _add(
                 bm=256,
@@ -6763,39 +6941,41 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 )
 
     # 1-CTA tiles for decode (M < 256) and narrow-N / small-grid shapes.
-    # CtaGroup.ONE dual-B keeps bk=64 so each B half fits one 128B swizzle atom.
+    # CtaGroup.ONE dual-B keeps bk * dtype_bytes <= 128 (bk=64 for 16-bit,
+    # bk=128 for FP8) so each B half fits one 128B swizzle atom.
+    one_cta_bk = 128 if is_fp8 else 64
     if m_size < 256:
         if batched:
             # Head-batched small-M shapes (e.g. M=16/128 RoPE) need finer tiles
             # like 64x32 to fill the SM grid.
             one_cta_tiles = (
-                (64, 32, 64),
-                (64, 64, 64),
-                (128, 64, 64),
-                (128, 32, 64),
-                (128, 128, 64),
+                (64, 32, one_cta_bk),
+                (64, 64, one_cta_bk),
+                (128, 64, one_cta_bk),
+                (128, 32, one_cta_bk),
+                (128, 128, one_cta_bk),
             )
         else:
             one_cta_tiles = (
                 (
-                    (64, 128, 64),
-                    (64, 64, 64),
-                    (64, 32, 64),
-                    (128, 64, 64),
+                    (64, 128, one_cta_bk),
+                    (64, 64, one_cta_bk),
+                    (64, 32, one_cta_bk),
+                    (128, 64, one_cta_bk),
                 )
                 if m_size < 16
                 else (
-                    (64, 64, 64),
-                    (64, 128, 64),
-                    (64, 32, 64),
-                    (128, 64, 64),
+                    (64, 64, one_cta_bk),
+                    (64, 128, one_cta_bk),
+                    (64, 32, one_cta_bk),
+                    (128, 64, one_cta_bk),
                 )
             )
     else:
         one_cta_tiles = (
-            ((128, 128, 64), (128, 64, 64), (128, 32, 64))
+            ((128, 128, one_cta_bk), (128, 64, one_cta_bk), (128, 32, one_cta_bk))
             if batched
-            else ((128, 128, 64), (128, 64, 64))
+            else ((128, 128, one_cta_bk), (128, 64, one_cta_bk))
         )
     split_k_choices = surface.split_k_search_choices(state)
     split_k_m_limit = 128 if batched else 64

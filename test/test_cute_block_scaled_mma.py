@@ -304,16 +304,17 @@ def test_generic_scale_layout_and_output_dtype(dtype: torch.dtype) -> None:
 _EPILOGUE = whole_refusal(
     "the stored value is not the contraction's result under an epilogue the "
     "consumer runs: the result r, r * f or f * r for one float f (a finite "
-    "literal or a host value), or (r * row[m].unsqueeze(1)) * scalar[0] as "
-    "written for FP32 tensors row and scalar and the store's row index m; "
-    "then any conversions to FP16, BF16 or FP32"
+    "literal or a host value), (r * row[m].unsqueeze(1)) * scalar[0] as "
+    "written for FP32 tensors row and scalar and the store's row index m "
+    "(then any conversions to FP16, BF16 or FP32), or a pure pointwise "
+    "TensorSSA epilogue over the contraction accumulator(s)"
 )
 _ORDERED = "((acc * row_scale[row].unsqueeze(1)) * final_scale[0])"
-# Stored values that meet part of the epilogue's rule, each declined by its
-# whole text: the two multipliers in the other order, which rounds another
-# product, a factor that is an integer, and a float factor that is not
-# finite, which the plan would hold as a float the generated module writes
-# with ``repr``: a name the module does not bind.
+# Stored values outside the specialized scalar/tensor-scale matcher:
+# - ``swapped`` reads the two auxiliary scale tensors in the wrong order and
+#   still declines with ``_EPILOGUE``;
+# - ``integer_factor`` and ``infinite_factor`` are pure accumulator pointwise
+#   epilogues and lower through ``PointwiseLowering`` (``epilogue_program``).
 _OTHER_EPILOGUES = {
     "swapped": "((acc * final_scale[0]) * row_scale[row].unsqueeze(1))",
     "integer_factor": "(acc * 2)",
@@ -354,6 +355,12 @@ def test_ordered_tensor_scales(case: str, tmp_path: Path) -> None:
             assert plan["row_multiplier_idx"] != plan["post_multiplier_idx"]
             assert plan["prepare"] == "tiled"
             assert plan["round_dtypes"] == ("torch.bfloat16",)
+        elif case in ("integer_factor", "infinite_factor"):
+            # Pure accumulator pointwise epilogues now lower through
+            # PointwiseLowering instead of requiring a finite float host alpha.
+            plan = _wrapper_plan(bound.to_code(config))
+            assert "epilogue_program" in plan
+            assert plan["epilogue_program"][2] == 1
         else:
             with pytest.raises(
                 exc.BackendUnsupported,

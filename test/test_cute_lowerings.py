@@ -8066,7 +8066,7 @@ class TestCuteLowerings(unittest.TestCase):
             bound.set_config(config)
             source = bound.to_code(config)
             actual = cute_matmul_relu_dtype_mismatch(x, y, out)
-        self.assertIn(".to(cutlass.BFloat16).to(cutlass.Float32)", source)
+        self.assertIn("_cute_bf16_roundtrip_f32x2(", source)
         expected = (y.float() * 16).relu().to(torch.bfloat16).to(torch.float16)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         self.assertFalse(torch.equal(expected, (y * 16).relu()))

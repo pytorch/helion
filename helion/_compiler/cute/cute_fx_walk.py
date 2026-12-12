@@ -837,23 +837,25 @@ def _matches_colvec_broadcast(
         return None
     if carrier_tile_index_nodes is None or len(carrier_tile_index_nodes) != 2:
         return None
-    full_slice = slice(None, None, None)
+    stride = aux_tensor_val.stride()
+    if len(stride) != 2:
+        return None
+    # Form 1: ``scale_a[tile_m, :]`` over a ``(M, 1)`` tensor.
     if (
         aux_tensor_shape[1] == 1
         and index_list[0] is carrier_tile_index_nodes[0]
-        and index_list[1] == full_slice
+        and index_list[1] == slice(None)
         and aux_shape[0] == carrier_tile_shape[0]
         and aux_shape[1] == 1
+        and stride[0] != 0
     ):
         if carrier_global_shape is not None and (
             len(carrier_global_shape) != 2
             or aux_tensor_shape[0] != carrier_global_shape[0]
         ):
             return None
-        stride = aux_tensor_val.stride()
-        if len(stride) != 2 or stride[0] == 0:
-            return None
         return ("broadcast", 2)
+    # Form 2: ``scale_a[tile_m, tile_n]`` over an expanded ``(M, N)`` stride-(s0, 0) view.
     for idx, expected in zip(index_list, carrier_tile_index_nodes, strict=True):
         if idx is not expected:
             return None
@@ -865,11 +867,10 @@ def _matches_colvec_broadcast(
             return None
         if tuple(aux_tensor_shape) != tuple(carrier_global_shape):
             return None
-    stride = aux_tensor_val.stride()
     # Uniform over N (trailing stride 0) and varying over M (leading stride
     # non-zero) — the column-vector broadcast. A real (M, N) tensor has
     # trailing stride 1 and is left for the exact-shape matcher.
-    if len(stride) != 2 or stride[1] != 0 or stride[0] == 0:
+    if stride[1] != 0 or stride[0] == 0:
         return None
     return ("broadcast", 2)
 

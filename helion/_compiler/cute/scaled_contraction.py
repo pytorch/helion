@@ -43,10 +43,13 @@ from ...language.quantized_ops import float4_e2m1fn_x2_to_float32
 from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import control_flow_parent_entries
+from .block_scaled_config import extent_hint
 from .block_scaled_gated_columns import match_gated_columns
 from .block_scaled_mma import batch_offered
 from .block_scaled_provenance import BLOCK_SCALED_PROVENANCE
+from .block_scaled_provenance import BlockScaledProvenance
 from .block_scaled_provenance import capture_block_scaled_provenance
+from .block_scaled_provenance import same_packed_operand
 from .fold_noop_stores import _is_read_only
 
 if TYPE_CHECKING:
@@ -277,15 +280,17 @@ def _scaled_pair(node: Node) -> _ScaledPair | None:
     )
 
 
-def _zero_carry(device_ir: DeviceIR, info: ForLoopGraphInfo, node: Node) -> bool:
+def _zero_carry(
+    device_ir: DeviceIR, info: ForLoopGraphInfo, node: Node, carry_idx: int = 0
+) -> bool:
     parent_entry = control_flow_parent_entries(device_ir.graphs).get(info.graph_id)
     if parent_entry is None:
         return False
     parent, slot = parent_entry
     captures = parent.args[slot]
-    if not isinstance(captures, (tuple, list)) or len(captures) != 1:
+    if not isinstance(captures, (tuple, list)) or not 0 <= carry_idx < len(captures):
         return False
-    seed = captures[0]
+    seed = captures[carry_idx]
     if (
         not isinstance(seed, torch.fx.Node)
         or seed.target is not creation_ops.full
@@ -305,219 +310,271 @@ def _zero_carry(device_ir: DeviceIR, info: ForLoopGraphInfo, node: Node) -> bool
 
 def _rewrite_loop(device_ir: DeviceIR, info: ForLoopGraphInfo) -> bool:
     env = CompileEnvironment.current()
-    if len(info.block_ids) != 1 or len(info.node_args) != 1:
+    if len(info.block_ids) != 1 or not info.node_args:
         return False
     graph = info.graph
     placeholders = list(graph.find_nodes(op="placeholder"))
     outputs = list(graph.find_nodes(op="output"))
-    if len(placeholders) != 1 or len(outputs) != 1:
+    num_carries = len(placeholders)
+    if (
+        num_carries not in (1, 2)
+        or len(info.node_args) != num_carries
+        or len(outputs) != 1
+    ):
         return False
     output = outputs[0]
     if (
         len(output.args) != 1
         or not isinstance(output.args[0], (list, tuple))
-        or len(output.args[0]) != 1
+        or len(output.args[0]) != num_carries
     ):
         return False
-    result = output.args[0][0]
-    if (
-        not isinstance(result, torch.fx.Node)
-        or _value(result, 2, torch.float32) is None
+    k_id = env.canonical_block_id(info.block_ids[0])
+    carry_plans: list[tuple[Node, Node, list[_ScaledPair], torch.dtype, set[Node]]] = []
+    all_accumulators: set[Node] = set()
+    for idx, (carry, result) in enumerate(
+        zip(placeholders, output.args[0], strict=True)
     ):
-        return False
-    carry = placeholders[0]
-    if not _zero_carry(device_ir, info, carry):
-        return False
-    current = result
-    pairs: list[_ScaledPair] = []
-    while (args := _binary(current, _ADD)) is not None:
-        previous, reduction = args
-        if tuple(current.users) != (output,) and len(current.users) != 1:
+        if (
+            not isinstance(result, torch.fx.Node)
+            or _value(result, 2, torch.float32) is None
+        ):
             return False
-        pair = _scaled_pair(reduction)
-        if pair is None or tuple(reduction.users) != (current,):
+        if not _zero_carry(device_ir, info, carry, idx):
             return False
-        pairs.append(pair)
-        current = previous
-    if not pairs:
-        return False
-    accumulator = current
-    if (
-        current.target is _tracing_ops._new_var
-        and len(current.args) == 1
-        and not current.kwargs
-    ):
-        current = current.args[0]
-    if current is not carry or len(accumulator.users) != 1:
-        return False
-    if any(
-        user is not accumulator and user.target is not torch.ops.aten.sym_size.int
-        for user in carry.users
-    ):
-        return False
+        current = result
+        pairs: list[_ScaledPair] = []
+        while (args := _binary(current, _ADD)) is not None:
+            previous, reduction = args
+            if tuple(current.users) != (output,) and len(current.users) != 1:
+                return False
+            pair = _scaled_pair(reduction)
+            if pair is None or tuple(reduction.users) != (current,):
+                return False
+            pairs.append(pair)
+            current = previous
+        if not pairs:
+            return False
+        accumulator = current
+        if (
+            current.target is _tracing_ops._new_var
+            and len(current.args) == 1
+            and not current.kwargs
+        ):
+            current = current.args[0]
+        if current is not carry or len(accumulator.users) != 1:
+            return False
+        if any(
+            user is not accumulator and user.target is not torch.ops.aten.sym_size.int
+            for user in carry.users
+        ):
+            return False
+        pairs.reverse()
+        left_value = pairs[0].lhs[0].meta["val"]
+        right_value = pairs[0].rhs[0].meta["val"]
+        k_expr = sympy.sympify(left_value.shape[1])
+        if (
+            k_expr != env.block_sizes[k_id].var
+            or k_expr in map(sympy.sympify, result.meta["val"].shape)
+            or any(
+                not _same_shape(pair.lhs[0].meta["val"], left_value)
+                or not _same_shape(pair.rhs[0].meta["val"], right_value)
+                or pair.lhs_packed != pairs[0].lhs_packed
+                or pair.rhs_packed != pairs[0].rhs_packed
+                for pair in pairs[1:]
+            )
+        ):
+            return False
+        # Every operand of the contraction shares one narrow dtype: that of the
+        # BF16/FP16 side when there is one (both sides narrow must agree), BF16
+        # otherwise.  Decoded E2M1 times E4M3FN fits FP16 as it fits BF16 (six
+        # significant bits, magnitude within 2**-10 .. 2688).
+        narrow_dtypes = {
+            value.dtype
+            for value, packed in (
+                (left_value, pairs[0].lhs_packed),
+                (right_value, pairs[0].rhs_packed),
+            )
+            if not packed
+        }
+        if len(narrow_dtypes) > 1:
+            return False
+        narrow = narrow_dtypes.pop() if narrow_dtypes else torch.bfloat16
+        old_deps: set[Node] = set()
+        pending = [result]
+        while pending:
+            node = pending.pop()
+            if node not in old_deps:
+                old_deps.add(node)
+                pending.extend(node.all_input_nodes)
+        all_accumulators.add(accumulator)
+        carry_plans.append((result, accumulator, pairs, narrow, old_deps))
+
     if any(
         node.op != "output"
-        and node is not accumulator
+        and node not in all_accumulators
         and node.target is not float4_e2m1fn_x2_to_float32
         and not _is_read_only(node)
         for node in graph.nodes
     ):
         return False
-    pairs.reverse()
-    left_value = pairs[0].lhs[0].meta["val"]
-    right_value = pairs[0].rhs[0].meta["val"]
-    k_expr = sympy.sympify(left_value.shape[1])
-    k_id = env.canonical_block_id(info.block_ids[0])
-    if (
-        k_expr != env.block_sizes[k_id].var
-        or k_expr in map(sympy.sympify, result.meta["val"].shape)
-        or any(
-            not _same_shape(pair.lhs[0].meta["val"], left_value)
-            or not _same_shape(pair.rhs[0].meta["val"], right_value)
-            or pair.lhs_packed != pairs[0].lhs_packed
-            or pair.rhs_packed != pairs[0].rhs_packed
-            for pair in pairs[1:]
-        )
-    ):
-        return False
-    # Every operand of the contraction shares one narrow dtype: that of the
-    # BF16/FP16 side when there is one (both sides narrow must agree), BF16
-    # otherwise.  Decoded E2M1 times E4M3FN fits FP16 as it fits BF16 (six
-    # significant bits, magnitude within 2**-10 .. 2688).
-    narrow_dtypes = {
-        value.dtype
-        for value, packed in (
-            (left_value, pairs[0].lhs_packed),
-            (right_value, pairs[0].rhs_packed),
-        )
-        if not packed
-    }
-    if len(narrow_dtypes) > 1:
-        return False
-    narrow = narrow_dtypes.pop() if narrow_dtypes else torch.bfloat16
-    old_dependencies: set[Node] = set()
-    pending = [result]
-    while pending:
-        node = pending.pop()
-        if node not in old_dependencies:
-            old_dependencies.add(node)
-            pending.extend(node.all_input_nodes)
-
-    def call(
-        target: Callable[..., object], args: tuple[Argument, ...], value: object
-    ) -> Node:
-        new = graph.call_function(target, args)
-        new.meta = {**result.meta, "val": value}
-        for key in (
-            "lowering",
-            "masked_value",
-            MATMUL_FACT_ID_META,
-            MATMUL_DIM_BLOCK_IDS_META,
-        ):
-            new.meta.pop(key, None)
-        return new
-
-    with graph.inserting_before(result):
-        lhs_terms, rhs_terms = [], []
-        for pair in pairs:
-            for terms, source, scale, packed in (
-                (lhs_terms, pair.lhs, pair.lhs_scale, pair.lhs_packed),
-                (rhs_terms, pair.rhs, pair.rhs_scale, pair.rhs_packed),
-            ):
-                for term in source:
-                    value = term.meta["val"]
-                    if not packed:
-                        # Already the narrow dtype; the mask keeps a padded K
-                        # lane from meeting the other side's padding.
-                        terms.append(call(_tracing_ops._mask_to, (term, 0), value))
-                        continue
-                    product = term
-                    if scale is not None:
-                        product = call(
-                            _MUL, (term, scale), value.new_empty(value.shape)
-                        )
-                        # The byte load's zero fill does not prove a zero
-                        # product: an independently indexed scale can contain
-                        # a padding NaN.  The scalar masked-value lattice
-                        # otherwise folds 0*x to 0, discarding the mask needed
-                        # before K is interleaved.
-                        product.meta["masked_value"] = None
-                    narrowed_value = value.new_empty(value.shape, dtype=narrow)
-                    narrowed = call(_CONVERT, (product, narrow), narrowed_value)
-                    terms.append(
-                        call(_tracing_ops._mask_to, (narrowed, 0), narrowed_value)
-                    )
-
-        factor = len(lhs_terms)
-
-        def interleave(terms: list[Node], dim: int) -> Node:
-            value = terms[0].meta["val"]
-            shape = list(value.shape)
-            shape.insert(dim, factor)
-            stack = call(
-                torch.ops.aten.stack.default, (terms, dim), value.new_empty(shape)
-            )
-            logical_shape = list(value.shape)
-            logical_shape[dim - 1] *= factor
-            sizes = [
-                call(torch.ops.aten.sym_size.int, (terms[0], axis), size)
-                for axis, size in enumerate(value.shape)
-            ]
-            sizes[dim - 1] = call(
-                operator.mul, (sizes[dim - 1], factor), logical_shape[dim - 1]
-            )
-            return call(
-                torch.ops.aten.reshape.default,
-                (stack, sizes),
-                value.new_empty(logical_shape),
-            )
-
-        lhs, rhs = interleave(lhs_terms, 2), interleave(rhs_terms, 1)
-        contraction = call(
-            dot, (lhs, rhs, accumulator, torch.float32), result.meta["val"]
-        )
-        fact_id = enforce_dot_requirements(lhs.meta["val"], rhs.meta["val"])
-        fact = env.config_spec.matmul_facts[fact_id]
-        # A loop bound that is a device value leaves its block without a size.
-        k_block = env.block_sizes[k_id]
-        problem_k = (
-            k_block.numel if isinstance(k_block.size, (int, torch.SymInt)) else None
-        )
-        env.config_spec.matmul_facts[fact_id] = fact._replace(
-            static_k=(
-                int(problem_k) * factor
-                if problem_k is not None and problem_k.is_Integer
-                else None
-            ),
-        )
-        contraction.meta[MATMUL_FACT_ID_META] = fact_id
-        contraction.meta[MATMUL_DIM_BLOCK_IDS_META] = (fact.m_block_id, fact.n_block_id)
+    if num_carries == 2:
+        # Only rewrite 2-carry K loops that are dual-B block-scaled contractions
+        # sharing one packed (A, scale_a) operand; leave unrelated multi-carry
+        # loops on their original elementwise lowering.
+        pairs0, pairs1 = carry_plans[0][2], carry_plans[1][2]
+        # 8 packed bytes = one 16-element NVFP4 scale group (hl.static_range(8)).
         if (
-            fact.m_block_id is not None
-            and fact.n_block_id is not None
-            and all(
-                pair.lhs_packed
-                and pair.rhs_packed
-                and pair.lhs_scale is not None
-                and pair.rhs_scale is not None
-                for pair in pairs
+            len(pairs0) != 8
+            or len(pairs1) != 8
+            or any(
+                not (
+                    pair.lhs_packed
+                    and pair.rhs_packed
+                    and pair.lhs_scale is not None
+                    and pair.rhs_scale is not None
+                )
+                for pair in (*pairs0, *pairs1)
             )
+            or tuple((p.lhs, p.lhs_scale) for p in pairs0)
+            != tuple((p.lhs, p.lhs_scale) for p in pairs1)
         ):
-            provenance = capture_block_scaled_provenance(
-                pairs,
-                lowered_operands=(lhs, rhs),
-                group_axis=k_id,
-                row_axes=(fact.m_block_id, fact.n_block_id),
-                loop_graph_id=info.graph_id,
-                fact_id=fact_id,
+            return False
+
+    all_old_dependencies: set[Node] = set()
+    replacements: list[tuple[Node, Node]] = []
+    for result, accumulator, pairs, narrow, old_deps in carry_plans:
+        all_old_dependencies.update(old_deps)
+
+        def call(
+            target: Callable[..., object],
+            args: tuple[Argument, ...],
+            value: object,
+            _result: Node = result,
+        ) -> Node:
+            new = graph.call_function(target, args)
+            new.meta = {**_result.meta, "val": value}
+            for key in (
+                "lowering",
+                "masked_value",
+                MATMUL_FACT_ID_META,
+                MATMUL_DIM_BLOCK_IDS_META,
+            ):
+                new.meta.pop(key, None)
+            return new
+
+        with graph.inserting_before(result):
+            lhs_terms, rhs_terms = [], []
+            for pair in pairs:
+                for terms, source, scale, packed in (
+                    (lhs_terms, pair.lhs, pair.lhs_scale, pair.lhs_packed),
+                    (rhs_terms, pair.rhs, pair.rhs_scale, pair.rhs_packed),
+                ):
+                    for term in source:
+                        value = term.meta["val"]
+                        if not packed:
+                            # Already the narrow dtype; the mask keeps a padded K
+                            # lane from meeting the other side's padding.
+                            terms.append(call(_tracing_ops._mask_to, (term, 0), value))
+                            continue
+                        product = term
+                        if scale is not None:
+                            product = call(
+                                _MUL, (term, scale), value.new_empty(value.shape)
+                            )
+                            # The byte load's zero fill does not prove a zero
+                            # product: an independently indexed scale can contain
+                            # a padding NaN.  The scalar masked-value lattice
+                            # otherwise folds 0*x to 0, discarding the mask needed
+                            # before K is interleaved.
+                            product.meta["masked_value"] = None
+                        narrowed_value = value.new_empty(value.shape, dtype=narrow)
+                        narrowed = call(_CONVERT, (product, narrow), narrowed_value)
+                        terms.append(
+                            call(_tracing_ops._mask_to, (narrowed, 0), narrowed_value)
+                        )
+
+            factor = len(lhs_terms)
+
+            def interleave(
+                terms: list[Node],
+                dim: int,
+                _factor: int = factor,
+                _call: Callable[..., Node] = call,
+            ) -> Node:
+                value = terms[0].meta["val"]
+                shape = list(value.shape)
+                shape.insert(dim, _factor)
+                stack = _call(
+                    torch.ops.aten.stack.default, (terms, dim), value.new_empty(shape)
+                )
+                logical_shape = list(value.shape)
+                logical_shape[dim - 1] *= _factor
+                sizes = [
+                    _call(torch.ops.aten.sym_size.int, (terms[0], axis), size)
+                    for axis, size in enumerate(value.shape)
+                ]
+                sizes[dim - 1] = _call(
+                    operator.mul, (sizes[dim - 1], _factor), logical_shape[dim - 1]
+                )
+                return _call(
+                    torch.ops.aten.reshape.default,
+                    (stack, sizes),
+                    value.new_empty(logical_shape),
+                )
+
+            lhs, rhs = interleave(lhs_terms, 2), interleave(rhs_terms, 1)
+            contraction = call(
+                dot, (lhs, rhs, accumulator, torch.float32), result.meta["val"]
             )
-            if provenance is not None:
-                contraction.meta[BLOCK_SCALED_PROVENANCE] = provenance
-                env.config_spec.cute_scaled_mma_available = True
-    result.replace_all_uses_with(contraction)
+            fact_id = enforce_dot_requirements(lhs.meta["val"], rhs.meta["val"])
+            fact = env.config_spec.matmul_facts[fact_id]
+            # A loop bound that is a device value leaves its block without a size.
+            k_block = env.block_sizes[k_id]
+            problem_k = (
+                k_block.numel if isinstance(k_block.size, (int, torch.SymInt)) else None
+            )
+            env.config_spec.matmul_facts[fact_id] = fact._replace(
+                static_k=(
+                    int(problem_k) * factor
+                    if problem_k is not None and problem_k.is_Integer
+                    else None
+                ),
+            )
+            contraction.meta[MATMUL_FACT_ID_META] = fact_id
+            contraction.meta[MATMUL_DIM_BLOCK_IDS_META] = (
+                fact.m_block_id,
+                fact.n_block_id,
+            )
+            if (
+                fact.m_block_id is not None
+                and fact.n_block_id is not None
+                and all(
+                    pair.lhs_packed
+                    and pair.rhs_packed
+                    and pair.lhs_scale is not None
+                    and pair.rhs_scale is not None
+                    for pair in pairs
+                )
+            ):
+                provenance = capture_block_scaled_provenance(
+                    pairs,
+                    lowered_operands=(lhs, rhs),
+                    group_axis=k_id,
+                    row_axes=(fact.m_block_id, fact.n_block_id),
+                    loop_graph_id=info.graph_id,
+                    fact_id=fact_id,
+                )
+                if provenance is not None:
+                    contraction.meta[BLOCK_SCALED_PROVENANCE] = provenance
+                    env.config_spec.cute_scaled_mma_available = True
+        replacements.append((result, contraction))
+
+    for result, contraction in replacements:
+        result.replace_all_uses_with(contraction)
     for node in reversed(list(graph.nodes)):
         if (
-            node in old_dependencies
+            node in all_old_dependencies
             and not node.users
             and node.op == "call_function"
             and (_is_read_only(node) or node.target is float4_e2m1fn_x2_to_float32)
@@ -538,7 +595,45 @@ def expose_scaled_contractions(device_ir: DeviceIR) -> int:
     )
     env = CompileEnvironment.current()
     if count and env.config_spec.cute_scaled_mma_available:
-        env.config_spec.tcgen05.batched_scaled_offered = batch_offered(device_ir, env)
+        offered = batch_offered(device_ir, env)
+        env.config_spec.tcgen05.batched_scaled_offered = offered
+        if (
+            offered
+            and len(device_ir.root_ids) == 1
+            and len(device_ir.grid_block_ids) == 1
+            and len(device_ir.grid_block_ids[0]) == 2
+        ):
+            provs = [
+                prov
+                for info in device_ir.graphs
+                for node in info.graph.nodes
+                if isinstance(
+                    prov := node.meta.get(BLOCK_SCALED_PROVENANCE),
+                    BlockScaledProvenance,
+                )
+            ]
+            axes = tuple(
+                env.canonical_block_id(axis) for axis in device_ir.grid_block_ids[0]
+            )
+            m_ext = extent_hint(env, env.block_sizes[axes[0]].numel, exact=False)
+            n_ext = extent_hint(env, env.block_sizes[axes[1]].numel, exact=False)
+            if (
+                len(provs) == 2
+                and provs[0].loop_graph_id == provs[1].loop_graph_id
+                and provs[0].group_axis == provs[1].group_axis
+                and same_packed_operand(provs[0].lhs, provs[1].lhs)
+                and provs[0].rhs.row_axis == provs[1].rhs.row_axis
+            ):
+                env.config_spec.tcgen05.direct_2d_scaled_offered = True
+                env.config_spec.tcgen05.direct_2d_dual_b = True
+            elif (
+                len(provs) == 1
+                and m_ext is not None
+                and n_ext is not None
+                and m_ext >= 256
+                and n_ext >= 128
+            ):
+                env.config_spec.tcgen05.direct_2d_scaled_offered = True
     if (
         count
         and env.config_spec.cute_scaled_mma_available

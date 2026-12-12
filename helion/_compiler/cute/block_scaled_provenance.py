@@ -54,6 +54,22 @@ class PackedOperand:
     row_axis: int
 
 
+def same_packed_operand(a: PackedOperand, b: PackedOperand) -> bool:
+    """Identity-safe equality for two :class:`PackedOperand` descriptors.
+
+    Compares ``tensor`` and ``scale`` by Python identity rather than ``==``
+    (which invokes ``Tensor.__eq__`` on ``FakeTensor`` instances and raises on
+    multi-element tensors).
+    """
+    return (
+        a.tensor is b.tensor
+        and a.scale is b.scale
+        and a.row_axis == b.row_axis
+        and a.byte_indices == b.byte_indices
+        and a.scale_indices == b.scale_indices
+    )
+
+
 @dataclass(frozen=True)
 class BlockScaledProvenance:
     lhs: PackedOperand

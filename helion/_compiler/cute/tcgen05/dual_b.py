@@ -1,8 +1,9 @@
 """Dual-accumulator stacked-B analysis for Blackwell tcgen05 matmuls.
 
-Matches a K-loop carrying two ``aten.addmm`` contractions over the same A
-operand and identical ``(tile_m, tile_n, tile_k)`` axes with two B operands
-(fed by the shared multi-dot K-loop matcher ``cute_mma._mma_member_chains``):
+Matches a K-loop carrying two ``aten.addmm`` or accumulating ``hl.dot``
+contractions (BF16/FP16 or K-major FP8 ``e4m3``) over the same A operand and
+identical ``(tile_m, tile_n, tile_k)`` axes with two B operands (fed by the
+shared multi-dot K-loop matcher ``cute_mma._mma_member_chains``):
 
 - Two rank-2 weight tensors (e.g. gated-MLP ``gate`` / ``up`` projections
   ``x @ wg.T`` and ``x @ wu.T``, both contiguous ``w[:I], w[I:]`` and strided
@@ -12,15 +13,19 @@ operand and identical ``(tile_m, tile_n, tile_k)`` axes with two B operands
   head-batched rank-4 ``[H, 2, J, K]`` / ``[H, J, 2, K]``, e.g. split-half RoPE
   ``x[tile_m, tile_k] @ w4[tile_h.begin, tile_j, 0|1, tile_k].T``).
 
-Admitted epilogues combine the two accumulators into a 2-D ``[M, I]`` output
-(with optional interleaved ``[M, I, 2]`` or chunk ``[M, 2, I]`` pre-activation
-pair store), or store a cross-accumulator interleaved pair ``[M, I, 2]`` /
-``[M, H, J, 2]`` with optional 2-D ``[M, J]`` auxiliary tensor loads (e.g.
-``cos``, ``sin``).
+Admitted epilogues lower arbitrary cross-accumulator pointwise ops via
+``pointwise_epilogue.py`` into a 2-D ``[M, I]`` output (with optional
+interleaved ``[M, I, 2]`` or chunk ``[M, 2, I]`` pre-activation pair store), or
+store a cross-accumulator interleaved pair ``[M, I, 2]`` / ``[M, H, J, 2]``,
+supporting exact 2-D ``[M, I]``, row-vector ``[I]`` / ``[1, I]``, column-vector
+``[M]`` / ``[M, 1]`` / stride-``(1, 0)`` ``[M, I]``, and rank-0 device-scalar
+auxiliary loads (declining combined-store aux alongside a chunk pre-act store).
 
-Lowering executes both contractions in one ``2 * bn``-wide ``tcgen05`` UMMA
-so ``acc_0`` occupies TMEM columns ``0 .. bn - 1`` and ``acc_1`` occupies
-columns ``bn .. 2 * bn - 1``:
+Non-swapped lowering executes both contractions in one ``2 * bn``-wide
+``tcgen05`` UMMA so ``acc_0`` occupies TMEM columns ``0 .. bn - 1`` and
+``acc_1`` occupies columns ``bn .. 2 * bn - 1``; swapped 1-CTA decode
+(``8 <= M <= 48``) stages two A rings (``Wg``, ``Wu``) against one shared B
+ring (``X^T``) into ``2 * acc_stages`` TMEM slots with direct transposed stores:
 
 - On ``CtaGroup.TWO`` (2-CTA pairs), CTA 0 loads B0 (``bn`` rows) into its
   ``sB`` and CTA 1 loads B1 (``bn`` rows) into its ``sB`` — one B TMA copy
@@ -316,12 +321,13 @@ def _validate_dual_b_aux_loads(
     n_block_id: int,
     expected_mn: tuple[int, int],
 ) -> bool:
-    """Allow only read-only unshifted 2-D row-major ``[M, J]`` auxiliary tensor
-    loads indexed at ``[tile_m, tile_n]`` (e.g. ``cos[tile_m, tile_j]``,
-    ``sin[tile_m, tile_j]`` for RoPE)."""
+    """Validate read-only auxiliary tensor loads for dual-B epilogues:
+    - exact 2-D row-major ``[M, J]`` (``broadcast_axis is None``, e.g. RoPE ``cos``/``sin``);
+    - row-vector broadcast ``[J]`` or ``[1, J]`` (``broadcast_axis in (0, 1)``, e.g. FP8 ``sb`` / bias);
+    - column-vector broadcast ``[M]``, ``[M, 1]``, or stride-``(1, 0)`` ``[M, J]``
+      (``broadcast_axis == 2``, e.g. FP8 ``sa`` / rowwise rstd)."""
+    exp_m, exp_n = expected_mn
     for aux in chain.auxiliary_tensor_loads:
-        if aux.broadcast_axis is not None:
-            return False
         load_node = aux.load_node
         if (
             load_node.op != "call_function"
@@ -336,26 +342,84 @@ def _validate_dual_b_aux_loads(
             return False
         target_node = load_node.args[0]
         subscript = load_node.args[1]
-        if (
-            not isinstance(target_node, torch.fx.Node)
-            or not isinstance(subscript, (list, tuple))
-            or len(subscript) != 2
+        if not isinstance(target_node, torch.fx.Node) or not isinstance(
+            subscript, (list, tuple)
         ):
             return False
         tensor = target_node.meta.get("val")
-        if (
-            not isinstance(tensor, torch.Tensor)
-            or tensor.ndim != 2
-            or tuple(tensor.shape) != expected_mn
-            or tensor.stride(1) != 1
-            or tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        if not isinstance(tensor, torch.Tensor) or tensor.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
         ):
             return False
-        if not (
-            _check_unshifted_tile_axis(env, subscript[0], m_block_id)
-            and _check_unshifted_tile_axis(env, subscript[1], n_block_id)
-        ):
+        if aux.broadcast_axis is None:
+            if (
+                len(subscript) != 2
+                or tensor.ndim != 2
+                or tuple(tensor.shape) != expected_mn
+                or tensor.stride(1) != 1
+                or not _check_unshifted_tile_axis(env, subscript[0], m_block_id)
+                or not _check_unshifted_tile_axis(env, subscript[1], n_block_id)
+            ):
+                return False
+        elif aux.broadcast_axis in (0, 1):
+            if tensor.ndim == 1:
+                if (
+                    len(subscript) != 1
+                    or tuple(tensor.shape) != (exp_n,)
+                    or tensor.stride() != (1,)
+                    or not _check_unshifted_tile_axis(env, subscript[0], n_block_id)
+                ):
+                    return False
+            elif tensor.ndim == 2:
+                if (
+                    len(subscript) != 2
+                    or tuple(tensor.shape) != (1, exp_n)
+                    or tensor.stride(1) != 1
+                    or not _check_unshifted_tile_axis(env, subscript[1], n_block_id)
+                    or not (
+                        subscript[0] == slice(None)
+                        or _check_unshifted_tile_axis(env, subscript[0], m_block_id)
+                    )
+                ):
+                    return False
+            else:
+                return False
+        elif aux.broadcast_axis == 2:
+            if tensor.ndim == 1:
+                if (
+                    len(subscript) != 1
+                    or tuple(tensor.shape) != (exp_m,)
+                    or tensor.stride() != (1,)
+                    or not _check_unshifted_tile_axis(env, subscript[0], m_block_id)
+                ):
+                    return False
+            elif tensor.ndim == 2 and tuple(tensor.shape) == (exp_m, 1):
+                if (
+                    len(subscript) != 2
+                    or tensor.stride(0) != 1
+                    or not _check_unshifted_tile_axis(env, subscript[0], m_block_id)
+                    or subscript[1] != slice(None)
+                ):
+                    return False
+            elif tensor.ndim == 2 and tuple(tensor.shape) == expected_mn:
+                if (
+                    len(subscript) != 2
+                    or tensor.stride(0) != 1
+                    or tensor.stride(1) != 0
+                    or not _check_unshifted_tile_axis(env, subscript[0], m_block_id)
+                    or not _check_unshifted_tile_axis(env, subscript[1], n_block_id)
+                ):
+                    return False
+            else:
+                return False
+        else:
             return False
+    for rs in chain.runtime_scalars:
+        if isinstance(rs.source, torch.fx.Node):
+            if not host_load_is_readonly(rs.source, env, graphs, allow_unbound=True):
+                return False
     return True
 
 
@@ -371,6 +435,8 @@ def match_dual_b_pair(
     every consumer of both accumulators is covered by the dual-B epilogue."""
     from ..cute_mma import _analyze_mma_operands
     from ..cute_mma import _is_zero_init_acc_node
+    from ..cute_mma import _member_dot_operands
+    from ..cute_mma import cute_f32_mma_matches_dot
 
     if graphs is None or len(graphs) < 2:
         return None
@@ -383,15 +449,19 @@ def match_dual_b_pair(
         and out_args[1] is dot1
     ):
         return None
-    if not (
-        isinstance(dot0.args[0], torch.fx.Node)
-        and isinstance(dot1.args[0], torch.fx.Node)
-        and _is_zero_init_acc_node(dot0.args[0], graphs=graphs)
-        and _is_zero_init_acc_node(dot1.args[0], graphs=graphs)
+    ops0 = _member_dot_operands(dot0)
+    ops1 = _member_dot_operands(dot1)
+    if ops0 is None or ops1 is None:
+        return None
+    acc0_node, lhs_node, rhs0_node = ops0
+    acc1_node, lhs1_node, rhs1_node = ops1
+    if lhs_node is not lhs1_node or not (
+        _is_zero_init_acc_node(acc0_node, graphs=graphs)
+        and _is_zero_init_acc_node(acc1_node, graphs=graphs)
     ):
         return None
-    acc0_val = dot0.args[0].meta.get("val")
-    acc1_val = dot1.args[0].meta.get("val")
+    acc0_val = acc0_node.meta.get("val")
+    acc1_val = acc1_node.meta.get("val")
     if not (
         isinstance(acc0_val, torch.Tensor)
         and acc0_val.dtype is torch.float32
@@ -399,24 +469,37 @@ def match_dual_b_pair(
         and acc1_val.dtype is torch.float32
     ):
         return None
-    lhs_node = dot0.args[1]
-    rhs0_node = dot0.args[2]
-    rhs1_node = dot1.args[2]
-    if not (
-        isinstance(lhs_node, torch.fx.Node)
-        and isinstance(rhs0_node, torch.fx.Node)
-        and isinstance(rhs1_node, torch.fx.Node)
-    ):
-        return None
 
     op0 = _analyze_mma_operands(lhs_node, rhs0_node, env, allow_slot_slice_rhs=True)
     op1 = _analyze_mma_operands(lhs_node, rhs1_node, env, allow_slot_slice_rhs=True)
     if op0 is None or op1 is None:
         return None
+    for dot_n, acc_n, op in ((dot0, acc0_node, op0), (dot1, acc1_node, op1)):
+        if dot_n.target is torch.ops.aten.addmm.default:
+            continue
+        acc_val = acc_n.meta.get("val")
+        acc_dtype = acc_val.dtype if isinstance(acc_val, torch.Tensor) else None
+        out_dtype_arg = dot_n.args[3] if len(dot_n.args) == 4 else None
+        out_dtype = out_dtype_arg if isinstance(out_dtype_arg, torch.dtype) else None
+        if acc_dtype != torch.float32 or not cute_f32_mma_matches_dot(
+            op.lhs.source_fake.dtype,
+            op.rhs.source_fake.dtype,
+            acc_dtype,
+            out_dtype,
+        ):
+            return None
     if (
-        op0.lhs.mma_dtype not in (torch.bfloat16, torch.float16)
+        op0.lhs.mma_dtype not in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
         or op0.rhs.mma_dtype != op0.lhs.mma_dtype
         or op1.rhs.mma_dtype != op0.lhs.mma_dtype
+        or (
+            op0.lhs.mma_dtype == torch.float8_e4m3fn
+            and (
+                op0.lhs.matrix_major != "row"
+                or op0.rhs.matrix_major != "col"
+                or op1.rhs.matrix_major != "col"
+            )
+        )
         or op0.rhs.source_to_logical_order != op1.rhs.source_to_logical_order
         or env.canonical_block_id(op0.m_block_id)
         != env.canonical_block_id(op1.m_block_id)
@@ -604,7 +687,14 @@ def match_dual_b_pair(
                 if (
                     chain is None
                     or not chain.uses_second_carrier
-                    or chain.auxiliary_tensor_loads
+                    or not _validate_dual_b_aux_loads(
+                        chain,
+                        env=env,
+                        graphs=graphs,
+                        m_block_id=op0.m_block_id,
+                        n_block_id=op0.n_block_id,
+                        expected_mn=expected_mn,
+                    )
                 ):
                     return None
                 combined_store = st
@@ -654,7 +744,16 @@ def match_dual_b_pair(
                 output_global_shape=expected_mn,
             )
             if chain is None or (
-                bool(chain.auxiliary_tensor_loads)
+                (
+                    bool(chain.auxiliary_tensor_loads)
+                    or any(
+                        isinstance(rs.source, torch.fx.Node)
+                        and not host_load_is_readonly(
+                            rs.source, env, graphs, allow_unbound=True
+                        )
+                        for rs in chain.runtime_scalars
+                    )
+                )
                 if is_chunk
                 else not _validate_dual_b_aux_loads(
                     chain,
@@ -698,6 +797,12 @@ def match_dual_b_pair(
                 interleaved_store.chain0.auxiliary_tensor_loads
                 or interleaved_store.chain1.auxiliary_tensor_loads
             ):
+                return None
+            # The chunk [M, 2, I] pre-activation emitter currently requires
+            # 4-warp m128 mode on two-CTA bm=128, which auxiliary tensor loads
+            # on the combined store disable. Decline chunk pre + combined aux
+            # cleanly before operand loads are suppressed.
+            if interleaved_store.chunk and combined_chain.auxiliary_tensor_loads:
                 return None
             # Combined and pre-activation TMA stores run in one commit group
             # without inter-store completion fences; reject destinations that
@@ -747,13 +852,25 @@ def match_dual_b_pair(
         op1.rhs.load,
         *stores_in_order,
     }
+    if combined_chain is not None:
+        matched_effects.update(
+            aux.load_node for aux in combined_chain.auxiliary_tensor_loads
+        )
+        matched_effects.update(
+            rs.source
+            for rs in combined_chain.runtime_scalars
+            if isinstance(rs.source, torch.fx.Node)
+        )
     if interleaved_store is not None:
-        matched_effects.update(
-            aux.load_node for aux in interleaved_store.chain0.auxiliary_tensor_loads
-        )
-        matched_effects.update(
-            aux.load_node for aux in interleaved_store.chain1.auxiliary_tensor_loads
-        )
+        for inter_chain in (interleaved_store.chain0, interleaved_store.chain1):
+            matched_effects.update(
+                aux.load_node for aux in inter_chain.auxiliary_tensor_loads
+            )
+            matched_effects.update(
+                rs.source
+                for rs in inter_chain.runtime_scalars
+                if isinstance(rs.source, torch.fx.Node)
+            )
     if any(
         effect not in matched_effects
         for effect, _target in _host_memory_effects(reachable_graphs, loads=True)

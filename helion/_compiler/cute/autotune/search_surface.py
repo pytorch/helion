@@ -6784,6 +6784,9 @@ def normalize_after_defaults(
         k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
         gate_window=config_spec.tcgen05.gate_window,
         flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
+        direct_2d=config_spec.tcgen05.direct_2d_scaled_offered,
+        direct_2d_dot=config_spec.tcgen05.direct_2d_dot_format,
+        dual_b=config_spec.tcgen05.direct_2d_dual_b,
     )
     if (
         config_spec.tcgen05.gate_window
@@ -8431,6 +8434,9 @@ def cute_flat_fields(
                 k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
                 gate_window=config_spec.tcgen05.gate_window,
                 flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
+                direct_2d=config_spec.tcgen05.direct_2d_scaled_offered,
+                direct_2d_dot=config_spec.tcgen05.direct_2d_dot_format,
+                dual_b=config_spec.tcgen05.direct_2d_dual_b,
             ).items()
         )
     elif (

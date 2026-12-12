@@ -13,12 +13,14 @@ from ...block_scaled_config import EPILOGUE_TEAMS
 from ...block_scaled_config import EPILOGUE_TEAMS_KEY
 from ...block_scaled_config import GATED_LANE_PAIRS_KEY
 from ...block_scaled_config import IDLE_EXIT_KEY
+from ...block_scaled_config import L2_GROUP_M_KEY
 from ...block_scaled_config import POOLED_MAX_BATCHES
 from ...block_scaled_config import POOLED_SCHEDULE
 from ...block_scaled_config import RETAIN_RHS_KEY
 from ...block_scaled_config import ROUTE_WARP_KEY
 from ...block_scaled_config import ROW_SCALE_PER_TILE
 from ...block_scaled_config import ROW_SCALE_REUSE_KEY
+from ...block_scaled_config import TMA_OUTPUT_KEY
 from ...block_scaled_config import batched_block_scaled_grid
 from ...block_scaled_config import batched_projection_shape
 from ...block_scaled_config import block_scaled_choices
@@ -27,8 +29,11 @@ from ...block_scaled_config import launch_within_reservation
 from ...block_scaled_config import nvfp4_accumulator_schedule_fits
 from ...block_scaled_config import nvfp4_max_stages
 from ...block_scaled_config import paired_direct_geometry
+from ...block_scaled_config import paired_direct_tiles
 from ...block_scaled_config import possible_row_placement
 from ...block_scaled_config import shared_batch_workers
+from ...block_scaled_config import tma_output_stage_count
+from ...block_scaled_dot import direct_2d_shape_and_dtype
 from .cute_batched_dot import batched_dot_seeds
 
 if TYPE_CHECKING:
@@ -124,10 +129,13 @@ class CuteBlockScaledMmaHeuristic(AutotunerHeuristic):
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:
-        """Without a search, the batched whole-K MXFP8 contraction runs its
+        """Without a search, whole-K ``hl.dot_scaled`` contractions run their
         first native start: no generic lowering has an axis for the K groups
-        of its scale gather. Every other form keeps the generic default."""
-        return env.config_spec.tcgen05.batched_mxfp8_available
+        of their scale gather. Every other form keeps the generic default."""
+        return (
+            env.config_spec.tcgen05.batched_mxfp8_available
+            or env.config_spec.tcgen05.direct_2d_dot_format is not None
+        )
 
     @staticmethod
     def gated_accumulator_seed(
@@ -325,6 +333,188 @@ class CuteBlockScaledMmaHeuristic(AutotunerHeuristic):
         seeds = cls.get_seed_configs(env, device_ir)
         return seeds[0] if seeds else None
 
+    @staticmethod
+    def _direct_2d_seeds(
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        base: Mapping[str, object],
+        fmt: str,
+        *,
+        is_dot: bool,
+        dual_b: bool,
+    ) -> list[Config]:
+        """Paired 2-CTA and 1-CTA direct seeds for 2-D block-scaled kernels
+        (single-B or dual-B, ``hl.dot_scaled`` or explicit dual-B loop)."""
+        info = direct_2d_shape_and_dtype(env, device_ir, allow_static=True)
+        if info is None:
+            return []
+        m, n, k, out_dtype, allow_tma_out = info
+        if out_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            return []
+        itemsize = out_dtype.itemsize
+        can_pair_256 = not dual_b and paired_direct_tiles(m, n, k, 256, 256)
+        can_pair_128 = paired_direct_tiles(m, n, k, 128, 256)
+        can_k256 = k % 256 == 0
+        can_n256 = not dual_b and n % 256 == 0
+        candidates: list[tuple[int, int, int, bool, int, int, bool]] = []
+        if dual_b:
+            if can_pair_128:
+                if fmt == "mxfp4":
+                    candidates.extend(
+                        (
+                            (2, 128, 256, True, 16, 16, True),
+                            (2, 128, 256, True, 16, 8, True),
+                            (2, 128, 256, True, 16, 1, True),
+                        )
+                    )
+                candidates.extend(
+                    (
+                        (2, 128, 256, True, 32, 16, True),
+                        (2, 128, 256, True, 32, 8, True),
+                        (2, 128, 256, True, 32, 4, True),
+                        (2, 128, 256, True, 32, 1, True),
+                        (2, 128, 256, True, 16, 16, True),
+                        (2, 128, 256, True, 64, 16, True),
+                        (2, 128, 256, True, 64, 8, True),
+                        (2, 128, 256, False, 64, 16, True),
+                        (2, 128, 256, True, 32, 16, False),
+                        (2, 128, 256, True, 32, 8, False),
+                        (2, 128, 256, True, 32, 1, False),
+                        (2, 128, 256, False, 64, 8, False),
+                    )
+                )
+                if fmt == "mxfp8":
+                    candidates.extend(
+                        (
+                            (2, 128, 128, True, 32, 1, True),
+                            (2, 128, 128, True, 32, 8, True),
+                        )
+                    )
+            if can_k256:
+                candidates.extend(
+                    (
+                        (1, 128, 256, True, 32, 1, False),
+                        (1, 128, 256, False, 32, 1, False),
+                        (1, 64, 256, True, 32, 1, False),
+                        (1, 64, 256, False, 32, 1, False),
+                    )
+                )
+            candidates.extend(
+                (
+                    (1, 128, 128, True, 32, 1, False),
+                    (1, 128, 128, False, 32, 1, False),
+                    (1, 64, 128, True, 32, 1, False),
+                    (1, 64, 128, False, 32, 1, False),
+                )
+            )
+        else:
+            if can_pair_256:
+                candidates.extend(
+                    (
+                        (2, 256, 256, True, 32, 1, False),
+                        (2, 256, 256, True, 32, 8, False),
+                        (2, 256, 256, False, 64, 8, False),
+                        (2, 256, 256, True, 32, 4, True),
+                        (2, 256, 256, True, 32, 8, True),
+                        (2, 256, 256, False, 64, 1, True),
+                    )
+                )
+                if fmt == "mxfp4":
+                    candidates.extend(
+                        (
+                            (2, 256, 256, True, 16, 1, True),
+                            (2, 256, 256, True, 16, 8, True),
+                        )
+                    )
+                if fmt == "mxfp8":
+                    candidates.extend(
+                        (
+                            (2, 256, 128, True, 32, 1, True),
+                            (2, 256, 128, True, 32, 8, True),
+                        )
+                    )
+            if can_pair_128:
+                candidates.extend(
+                    (
+                        (2, 128, 256, True, 32, 1, False),
+                        (2, 128, 256, False, 32, 1, False),
+                    )
+                )
+            if can_k256 and can_n256:
+                candidates.extend(
+                    (
+                        (1, 256, 256, True, 32, 1, False),
+                        (1, 256, 256, False, 32, 1, False),
+                    )
+                )
+            if can_k256:
+                candidates.extend(
+                    (
+                        (1, 128, 256, True, 32, 1, False),
+                        (1, 128, 256, False, 32, 1, False),
+                    )
+                )
+            candidates.extend(
+                (
+                    (1, 128, 128, True, 32, 1, False),
+                    (1, 128, 128, False, 64, 1, False),
+                    (1, 128, 128, False, 32, 1, False),
+                )
+            )
+        seeds: list[Config] = []
+        seen: set[tuple[object, ...]] = set()
+        overhead = 4096 if is_dot else 8192
+        for cluster_m, bn, bk, tma_out, epi_n, l2_g, pdl in candidates:
+            if tma_out and not allow_tma_out:
+                continue
+            if n % 128 != 0 or n % bn != 0 or k % bk != 0:
+                continue
+            if cluster_m == 2 and not paired_direct_tiles(m, n, k, bn, bk):
+                continue
+            stages = nvfp4_max_stages(
+                bn,
+                bk,
+                cluster_m,
+                epi_n,
+                itemsize,
+                1,
+                operand_format=fmt,
+                output_stages=tma_output_stage_count(
+                    bn,
+                    epi_n,
+                    direct_unfolded=is_dot,
+                    operand_format=fmt,
+                    dual_b=dual_b,
+                )
+                if tma_out
+                else 1,
+                smem_overhead=overhead,
+                dual_b=dual_b,
+            )
+            if stages < 2:
+                continue
+            key = (cluster_m, bn, bk, stages, tma_out, epi_n, l2_g, pdl)
+            if key in seen:
+                continue
+            seen.add(key)
+            cfg: dict[str, object] = dict(base) | {
+                "cute_scaled_mma": True,
+                "cute_collective_mma": False,
+                "cute_scaled_cluster_m": cluster_m,
+                "cute_scaled_tile_n": bn,
+                "cute_scaled_tile_k": bk,
+                "cute_scaled_stages": stages,
+                "cute_scaled_persistent": True,
+                "cute_scaled_prepare": "fused",
+                "cute_scaled_epilogue_n": epi_n,
+                ACCUMULATOR_STAGES: 2,
+                TMA_OUTPUT_KEY: tma_out,
+                L2_GROUP_M_KEY: l2_g,
+                "cute_pdl": pdl,
+            }
+            seeds.append(Config.from_dict(cfg))
+        return seeds
+
     @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
@@ -337,6 +527,20 @@ class CuteBlockScaledMmaHeuristic(AutotunerHeuristic):
         if env.config_spec.tcgen05.batched_mxfp8_available:
             # The batched whole-K contraction has starts of its own.
             return batched_dot_seeds(env, device_ir, base)
+        if env.config_spec.tcgen05.direct_2d_dual_b:
+            fmt = env.config_spec.tcgen05.direct_2d_dot_format or "nvfp4"
+            return cls._direct_2d_seeds(
+                env,
+                device_ir,
+                base,
+                fmt,
+                is_dot=env.config_spec.tcgen05.direct_2d_dot_format is not None,
+                dual_b=True,
+            )
+        if (fmt := env.config_spec.tcgen05.direct_2d_dot_format) is not None:
+            return cls._direct_2d_seeds(
+                env, device_ir, base, fmt, is_dot=True, dual_b=False
+            )
         variants = (
             (
                 (1, 128, 128, 2, True),
@@ -407,6 +611,60 @@ class CuteBlockScaledMmaHeuristic(AutotunerHeuristic):
                 )
                 for seed in narrow
             )
+            if (
+                env.config_spec.tcgen05.direct_2d_scaled_offered
+                and not batched_block_scaled_grid(env.config_spec)
+            ):
+                info = direct_2d_shape_and_dtype(env, device_ir, allow_static=True)
+                if info is not None and paired_direct_tiles(
+                    info[0], info[1], info[2], 256, 256
+                ):
+                    allow_tma = info[4]
+                    itemsize = info[3].itemsize
+                    paired_2d = []
+                    for tma_out, epi_n, l2_g, pdl in (
+                        (True, 32, 1, False),
+                        (False, 64, 1, False),
+                        (True, 32, 8, False),
+                        (False, 64, 8, False),
+                        (True, 32, 4, True),
+                        (True, 32, 8, True),
+                    ):
+                        if tma_out and not allow_tma:
+                            continue
+                        st = nvfp4_max_stages(
+                            256,
+                            256,
+                            2,
+                            epi_n,
+                            itemsize,
+                            1,
+                            operand_format="nvfp4",
+                            output_stages=2 if tma_out else 1,
+                        )
+                        if st < 2:
+                            continue
+                        paired_2d.append(
+                            Config.from_dict(
+                                base
+                                | {
+                                    "cute_scaled_mma": True,
+                                    "cute_collective_mma": False,
+                                    "cute_scaled_cluster_m": 2,
+                                    "cute_scaled_tile_n": 256,
+                                    "cute_scaled_tile_k": 256,
+                                    "cute_scaled_stages": st,
+                                    "cute_scaled_persistent": True,
+                                    "cute_scaled_prepare": "fused",
+                                    "cute_scaled_epilogue_n": epi_n,
+                                    ACCUMULATOR_STAGES: 2,
+                                    TMA_OUTPUT_KEY: tma_out,
+                                    L2_GROUP_M_KEY: l2_g,
+                                    "cute_pdl": pdl,
+                                }
+                            )
+                        )
+                    seeds = paired_2d + seeds
         if env.config_spec.cute_mxfp8_fused_scales_available:
             fused_variants = (
                 (2, 32, 256, 4, 64, True),

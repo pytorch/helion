@@ -909,7 +909,7 @@ def test_hoist_s2_where_refusal_u64_sf_and_aliased_cast_skip_codegen() -> None:
         bk_div_bf16 = fm_k._bind_isolated((x, wt, False, True))
         code_div_bf16 = bk_div_bf16.to_code(cfg)
         assert "cutlass.Float32(1.0) /" not in code_div_bf16
-        assert ".to(cutlass.BFloat16)" in code_div_bf16
+        assert "_cute_bf16_roundtrip_f32x2" in code_div_bf16
 
         # 2. Scalar-broadcast ``where`` in Stage 2 declines hoist_s2_vec cleanly.
         bk_wh = _mxfp8_where_stage2_and_f32_sf_kernel._bind_isolated((x, wt, True))
@@ -917,14 +917,14 @@ def test_hoist_s2_where_refusal_u64_sf_and_aliased_cast_skip_codegen() -> None:
         assert "tcgen05_st_s1b_v" not in code_wh
         assert "cute.full(" in code_wh
 
-        # 3. Aliased terminal cast consumed by top-k must NOT be skipped.
+        # 3. Aliased terminal cast consumed by top-k must NOT be skipped
+        #    (bf16 -> f32 roundtrip lowers to packed _cute_bf16_roundtrip_f32x2).
         wt_tk = torch.empty((256, 128), dtype=torch.bfloat16)
         bk_tk = _aliased_terminal_cast_topk_kernel._bind_isolated((x, wt_tk))
         assert _staged_plan(bk_tk) is not None
         code_tk = bk_tk.to_code(cfg)
         assert "tcgen05_st_tkv_" in code_tk
-        assert "tcgen05_st_p1 = tcgen05_st_acc1.to(cutlass.BFloat16)" in code_tk
-        assert "tcgen05_st_p1_1 = tcgen05_st_p1.to(cutlass.Float32)" in code_tk
+        assert "_cute_bf16_roundtrip_f32x2(tcgen05_st_acc1)" in code_tk
 
         # 4. Reduction over a broadcast scalar constant (torch.full_like) must
         #    be declined by analyze_tcgen05_staged_epilogue (falls back cleanly).
