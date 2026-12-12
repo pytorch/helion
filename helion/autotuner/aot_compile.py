@@ -29,7 +29,6 @@ import logging
 from pathlib import Path
 import re
 import symtable
-import sys
 import tempfile
 import textwrap
 from typing import TYPE_CHECKING
@@ -43,6 +42,7 @@ from .._compiler.compile_environment import (
     tensor_descriptor_runtime_alignment_signature,
 )
 from .._compiler.output_code_utils import _check_kernel_name_not_shadowed
+from .._compiler.output_code_utils import class_fallback_reads
 from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.output_code_utils import dependency_free_runtime_source
 from .._compiler.output_code_utils import host_functions_read
@@ -207,55 +207,18 @@ def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
     """
     Rename module-level symbols so multiple configs coexist in one file.
 
-    Appends ``_c<N>`` to: ``_helion_<kernel>``, the host wrapper
-    ``def <kernel>(`` with the statements behind it that set its attributes,
-    and every ``tl.constexpr`` constant. ``_separate_config_names`` covers
-    what else the modules of several configs bind.
+    Rename the module-level host and device entry points, including
+    references such as the wrapper's CuTe kernel attachments.
+    ``_separate_config_names`` separates other bindings only when they differ.
     """
-    sfx = f"_c{config_idx}"
-
-    # An imported device helper may share this prefix with the kernel (a
-    # kernel named tc, for instance). Only names the variant itself defines
-    # move with it. Keep references inside embedded kernel source consistent.
-    prefix = f"_helion_{kernel_name}"
-    symbols = symtable.symtable(body, "<config>", "exec").get_symbols()
-    device_names = {
-        symbol.get_name()
-        for symbol in symbols
-        if symbol.is_assigned() and symbol.get_name().startswith(prefix)
-    }
-    if device_names:
-        pattern = r"\b(?:" + "|".join(map(re.escape, sorted(device_names))) + r")\b"
-        body = re.sub(
-            pattern, lambda match: prefix + sfx + match.group()[len(prefix) :], body
-        )
-
-    body = re.sub(
-        rf"^(def ){kernel_name}\(",
-        rf"\g<1>_{kernel_name}{sfx}(",
-        body,
-        flags=re.MULTILINE,
-    )
-    # A CuTe module of several device kernels declares them on its host
-    # wrapper (``<kernel>._helion_cute_kernels = ...``). The wrapper has the
-    # variant's name now; the public name is the dispatcher's, which is
-    # defined behind every variant.
-    body = re.sub(
-        rf"^{kernel_name}(\.\w+ = )",
-        rf"_{kernel_name}{sfx}\1",
-        body,
-        flags=re.MULTILINE,
-    )
-
-    # Word-boundary rename, longest first so _BLOCK_SIZE_0_1 is renamed
-    # before _BLOCK_SIZE_0.
-    constexpr_names = re.findall(
-        r"^(_[A-Z][A-Z0-9_]*)\s*=\s*tl\.constexpr\(", body, re.MULTILINE
-    )
-    for name in sorted(constexpr_names, key=len, reverse=True):
-        # pyrefly: ignore [bad-specialization]
-        body = re.sub(rf"\b{re.escape(name)}\b", f"{name}{sfx}", body)
-
+    suffix = f"_c{config_idx}"
+    device_name = f"_helion_{kernel_name}"
+    rename = {kernel_name: f"_{kernel_name}{suffix}"}
+    for name in _module_bindings(body):
+        if name == device_name or name.startswith(f"{device_name}_"):
+            rename[name] = device_name + suffix + name[len(device_name) :]
+    for old, new in rename.items():
+        body = _rename_module_name(body, old, new)
     return body
 
 
@@ -337,8 +300,8 @@ class _ModuleNamePlaces:
     the order in which Python's own pass meets them, which visits a
     function's defaults and decorators, and a comprehension's first iterable,
     in the enclosing scope. A keyword argument, an attribute and the text of
-    a string are no identifiers (the label that a ``=`` specifier of an
-    f-string shows is the config's name then). An annotation is text in the
+    a string are no identifiers (including the label of an f-string's
+    ``=`` specifier). An annotation is text in the
     file (``_postponed``) and is renamed for whoever evaluates it
     (``annotation``). The lines are those of ``_postponed``, one more than
     the module's.
@@ -350,7 +313,9 @@ class _ModuleNamePlaces:
         self.lines = [line.encode() for line in self.text.split("\n")]
         self.places: set[tuple[int, int]] = set()
         self.taken: dict[tuple[int, str, int], int] = {}
-        self.in_fstring = False
+        self.fstring: ast.JoinedStr | None = None
+        self.fstring_reads: dict[ast.JoinedStr, list[ast.Name]] = {}
+        self.class_fallbacks: dict[tuple[str, int], set[str]] | None = None
         # The first line of the text that the tables of the scopes count from.
         self.first_line = 1
         module = symtable.symtable(self.text, "<config>", "exec")
@@ -430,9 +395,6 @@ class _ModuleNamePlaces:
         self.first_line, self.taken = outer
 
     def place(self, lineno: int, column: int) -> None:
-        if self.in_fstring and sys.version_info < (3, 12):
-            # Before Python 3.12 the tree does not place an f-string's parts.
-            raise self.refuse("an f-string reads it")
         self.places.add((lineno, column))
 
     def visit_all(
@@ -451,7 +413,12 @@ class _ModuleNamePlaces:
                 # identifier to be in.
                 raise self.refuse(f"the pass cannot place line {node.lineno - 1}")
             if self.is_module_name(table):
-                self.place(node.lineno, node.col_offset)
+                if self.fstring is not None:
+                    # Preserve the literal parts while rewriting expressions.
+                    # Older Python only places the full f-string reliably.
+                    self.fstring_reads.setdefault(self.fstring, []).append(node)
+                else:
+                    self.place(node.lineno, node.col_offset)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             self.definition(node, table)
             arguments = node.args
@@ -479,12 +446,15 @@ class _ModuleNamePlaces:
             if (
                 self.old in inner.get_identifiers()
                 and inner.lookup(self.old).is_local()
+                and inner.lookup(self.old).is_referenced()
             ):
-                # A class body reads a name of its own from the module while
-                # it has not bound it yet.
-                raise self.refuse(
-                    f"the class {node.name!r} has an attribute of that name"
-                )
+                if self.class_fallbacks is None:
+                    self.class_fallbacks = class_fallback_reads(self.text)
+                first = min([node.lineno, *(dec.lineno for dec in node.decorator_list)])
+                if self.old in self.class_fallbacks.get((node.name, first), ()):
+                    raise self.refuse(
+                        f"the class {node.name!r} has an attribute of that name"
+                    )
             self.visit_all(node.body, inner)
         elif isinstance(node, ast.Lambda):
             self.visit_all([*node.args.defaults, *node.args.kw_defaults], table)
@@ -503,7 +473,14 @@ class _ModuleNamePlaces:
                 self.visit(node.elt, inner)
         elif isinstance(node, ast.AnnAssign):
             self.visit(node.target, table)
-            self.annotation(node.annotation)
+            class_local = (
+                table.get_type() == "class"
+                and self.old in table.get_identifiers()
+                and table.lookup(self.old).is_local()
+                and table.lookup(self.old).is_assigned()
+            )
+            if not class_local:
+                self.annotation(node.annotation)
             self.visit_all([node.value], table)
         elif isinstance(node, ast.Global):
             if self.old in node.names:
@@ -522,9 +499,10 @@ class _ModuleNamePlaces:
                             column = start + len(row[: match.start()].encode())
                             self.place(lineno, column)
         elif isinstance(node, ast.JoinedStr):
-            outer, self.in_fstring = self.in_fstring, True
+            outer = self.fstring
+            self.fstring = outer if outer is not None else node
             self.visit_all(ast.iter_child_nodes(node), table)
-            self.in_fstring = outer
+            self.fstring = outer
         else:
             self.visit_all(ast.iter_child_nodes(node), table)
 
@@ -543,14 +521,34 @@ def _rename_module_name(body: str, old: str, new: str) -> str:
     it and where its code reads it (``_ModuleNamePlaces``).
     """
     finder = _ModuleNamePlaces(body, old)
-    lines = finder.lines
     target = old.encode()
-    for lineno, column in sorted(finder.places, reverse=True):
-        line = lines[lineno - 1]
-        if line[column : column + len(target)] != target:
+    source = finder.text.encode()
+    line_offsets = [0]
+    for line in finder.lines:
+        line_offsets.append(line_offsets[-1] + len(line) + 1)
+    edits: list[tuple[int, int, bytes]] = []
+    for lineno, column in finder.places:
+        start = line_offsets[lineno - 1] + column
+        end = start + len(target)
+        if source[start:end] != target:
             raise finder.refuse(f"line {lineno - 1} does not hold it as written")
-        lines[lineno - 1] = line[:column] + new.encode() + line[column + len(target) :]
-    renamed = b"\n".join(lines[1:]).decode()
+        edits.append((start, end, new.encode()))
+    for fstring, names in finder.fstring_reads.items():
+        assert fstring.end_lineno is not None
+        assert fstring.end_col_offset is not None
+        start = line_offsets[fstring.lineno - 1] + fstring.col_offset
+        end = line_offsets[fstring.end_lineno - 1] + fstring.end_col_offset
+        for name in names:
+            name.id = new
+        edits.append((start, end, ast.unparse(fstring).encode()))
+    chunks = []
+    cursor = 0
+    for start, end, replacement in sorted(edits):
+        assert cursor <= start
+        chunks.extend((source[cursor:start], replacement))
+        cursor = end
+    chunks.append(source[cursor:])
+    renamed = b"".join(chunks).partition(b"\n")[2].decode()
     for table in _symbol_tables(_postponed(renamed)[0]):
         if old in table.get_identifiers() and (
             table.get_type() == "module" or table.lookup(old).is_global()
@@ -874,10 +872,11 @@ def generate_standalone_file(
                 if imp == "import helion.language as hl":
                     # The generated module postpones annotations. Retain the
                     # usual refusal if hl is also read by executable code.
-                    table = symtable.symtable(
-                        "from __future__ import annotations\n" + body, "<child>", "exec"
-                    )
-                    if "hl" not in _referenced_globals(table):
+                    source = "from __future__ import annotations\n" + body
+                    table = symtable.symtable(source, "<child>", "exec")
+                    if "hl" not in _referenced_globals(table) and not any(
+                        "hl" in names for names in class_fallback_reads(source).values()
+                    ):
                         continue
                 # A compiler-selected alternate helper alias gains underscores
                 # when a source parameter already owns its preferred name.
