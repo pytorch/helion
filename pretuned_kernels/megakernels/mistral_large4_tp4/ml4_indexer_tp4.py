@@ -55,6 +55,7 @@ from pretuned_kernels.megakernels._paged_logits import paged_page
 from pretuned_kernels.megakernels._paged_logits import paged_request
 from pretuned_kernels.megakernels._paged_logits import paged_run
 from pretuned_kernels.megakernels._paged_logits import paged_span
+from pretuned_kernels.megakernels._paged_logits import paged_steps
 from pretuned_kernels.megakernels._qwen3_5_tp4 import SIGNAL_PAD_BYTES
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
@@ -318,7 +319,17 @@ def ml4_indexer_tp4(
         for lg_bt in hl.tile(requests, block_size=1):
             lg_steps, lg_p0 = paged_span(lg_bt.begin, lg_run)
             if lg_steps > 0:
-                lg_req, lg_ph1, lg_ph2, lg_ph3 = paged_request(
+                (
+                    lg_req,
+                    lg_ph1,
+                    lg_ph2,
+                    lg_ph3,
+                    lg_ph4,
+                    lg_ph5,
+                    lg_ph6,
+                    lg_ph7,
+                    lg_ph8,
+                ) = paged_request(
                     lg_bt.begin,
                     lg_steps,
                     lg_p0,
@@ -333,19 +344,26 @@ def ml4_indexer_tp4(
                     heads=heads,
                     page=page,
                 )
-                for lg_i in hl.tile(lg_steps, block_size=1):
-                    lg_ph1, lg_ph2, lg_ph3 = paged_page(
-                        lg_i.begin,
-                        lg_req,
-                        lg_ph1,
-                        lg_ph2,
-                        lg_ph3,
-                        page_table,
-                        cache_keys,
-                        cache_scales,
-                        logits,
-                        group=window,
-                        page=page,
+                for lg_i in hl.tile(paged_steps(lg_steps), block_size=1):
+                    lg_ph1, lg_ph2, lg_ph3, lg_ph4, lg_ph5, lg_ph6, lg_ph7, lg_ph8 = (
+                        paged_page(
+                            lg_i.begin,
+                            lg_req,
+                            page_table,
+                            cache_keys,
+                            cache_scales,
+                            logits,
+                            lg_ph1,
+                            lg_ph2,
+                            lg_ph3,
+                            lg_ph4,
+                            lg_ph5,
+                            lg_ph6,
+                            lg_ph7,
+                            lg_ph8,
+                            group=window,
+                            page=page,
+                        )
                     )
     return logits, q8, q_scale
 

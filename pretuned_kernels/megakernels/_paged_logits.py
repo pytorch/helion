@@ -14,13 +14,18 @@ queries and head weights, each once, and a contiguous run of each one's pages:
 no per-request prologue repeats over the tasks, and the keys stream at the
 balanced rate whatever the requests' contexts.
 
-Per page: the page's keys (a TMA box when the kernel rides ``cache_keys`` on its
-ring) against each row group's queries in one MMA (keys x group rows * heads),
-then DeepGEMM's epilogue as sums: relu as ``s + |s|``, the head weights' products
+A run's pages go ``STEP_PAGES`` (4) at a step: each page's keys (a TMA box when
+the kernel rides ``cache_keys`` on its ring) against each row group's queries in
+one MMA (keys x group rows * heads), every MMA of the step issued before the
+first epilogue (each page's epilogue overlaps the later pages' MMAs; one page a
+step, or the pages' MMAs and epilogues interleaved, serialize them). Then per page
+DeepGEMM's epilogue as sums: relu as ``s + |s|``, the head weights' products
 summed over ``h = 4 k + m`` by ``k``, then ``(c0 + c2) + (c1 + c3)``, halved,
 times the key's scale, read with the page (a scale chain ahead of the page is
-slower: it holds registers and loads). The page ids run three pages ahead, off
-the page's chain.
+slower: it holds registers and loads). The pages past the run's end in its last
+step are computed and not stored. The physical page ids run two steps ahead,
+off the pages' chain, as ``2 * STEP_PAGES`` scalars (a device loop carries
+tensors, not tuples).
 
 Helion's device loops live in the kernel's own source, so a kernel spells the
 root as (the names are the kernel's; the pieces carry everything else; they read
@@ -32,12 +37,13 @@ subscript is torch's indexing, not a kernel load)::
         for lg_bt in hl.tile(requests, block_size=1):
             lg_steps, lg_p0 = paged_span(lg_bt.begin, lg_run)
             if lg_steps > 0:
-                lg_req, lg_ph1, lg_ph2, lg_ph3 = paged_request(
+                # (2 * STEP_PAGES names: lg_ph1, ..., lg_ph8)
+                lg_req, lg_ph1, ..., lg_ph8 = paged_request(
                     lg_bt.begin, lg_steps, lg_p0, page_table, ...
                 )
-                for lg_i in hl.tile(lg_steps, block_size=1):
-                    lg_ph1, lg_ph2, lg_ph3 = paged_page(
-                        lg_i.begin, lg_req, lg_ph1, lg_ph2, lg_ph3, ...
+                for lg_i in hl.tile(paged_steps(lg_steps), block_size=1):
+                    lg_ph1, ..., lg_ph8 = paged_page(
+                        lg_i.begin, lg_req, page_table, ..., lg_ph1, ..., lg_ph8, ...
                     )
 """
 
@@ -46,6 +52,8 @@ from __future__ import annotations
 import torch
 
 import helion.language as hl
+
+STEP_PAGES = 4
 
 
 def paged_run(
@@ -103,9 +111,10 @@ def paged_request(
     group: int,
     heads: int = 32,
     page: int = 64,
-) -> tuple[tuple, torch.Tensor, torch.Tensor, torch.Tensor]:
+    step_pages: int = STEP_PAGES,
+) -> tuple:
     """Request ``b``'s pieces for its ``steps`` pages from page ``p0``: ``(the
-    request, ids 1-3 pages ahead)``.
+    request, *its first two steps' physical pages)``.
 
     - ``page_table``: request ``b``'s pages in its row ``b * table_stride``.
     - ``q8_rows`` [rows * heads, head_dim]: FP8 queries, row ``r``'s heads at
@@ -140,47 +149,62 @@ def paged_request(
             gw = hl.load(gate, [rg, slice(None, heads)])
         qs = hl.load(q_scale, [rg, slice(None)])
         weights.append((gw * weight_scale * qs).reshape(group, 8, 4)[None, :, :, :])
-    # off the pages' chain: each page's physical page three pages ahead
-    ph1 = hl.load(page_table, [row, p0])
-    a2 = p0 + 1
-    ph2 = hl.load(page_table, [row, a2], extra_mask=a2 < pend)
-    a3 = p0 + 2
-    ph3 = hl.load(page_table, [row, a3], extra_mask=a3 < pend)
-    return (p0, pend, row, rows, queries, weights), ph1, ph2, ph3
+    # off the pages' chain: the physical pages two steps ahead
+    ids = [hl.load(page_table, [row, p0])]
+    for k in hl.static_range(1, 2 * step_pages):
+        ids.append(hl.load(page_table, [row, p0 + k], extra_mask=p0 + k < pend))
+    return ((p0, pend, row, rows, queries, weights), *ids)
+
+
+def paged_steps(steps: torch.Tensor, step_pages: int = STEP_PAGES) -> torch.Tensor:
+    """The steps of a run of ``steps`` pages."""
+    return (steps + step_pages - 1) // step_pages
 
 
 def paged_page(
     i: torch.Tensor,
     request: tuple,
-    ph1: torch.Tensor,
-    ph2: torch.Tensor,
-    ph3: torch.Tensor,
     page_table: torch.Tensor,
     cache_keys: torch.Tensor,
     cache_scales: torch.Tensor,
     logits: torch.Tensor,
-    *,
+    *ids: torch.Tensor,
     group: int,
     page: int = 64,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The request's ``i``-th page: each row group's logits over its keys into
-    ``logits`` [rows, pages * page] (row ``r``'s at the keys' positions); returns
-    the next page's prefetch state."""
+    step_pages: int = STEP_PAGES,
+) -> tuple[torch.Tensor, ...]:
+    """The request's ``i``-th step (``ids``: its pages and the next step's): each
+    row group's logits over its pages' keys into ``logits`` [rows, pages * page]
+    (row ``r``'s at the keys' positions); returns the next step's ``ids``."""
     p0, pend, row, rows, queries, weights = request
-    pg = p0 + i
-    phys = ph1
-    ph1 = ph2
-    ph2 = ph3
-    at3 = pg + 3
-    ph3 = hl.load(page_table, [row, at3], extra_mask=at3 < pend)
-    sc = hl.load(cache_scales, [phys, slice(32 * page, 33 * page)])
-    pos = pg * page + hl.arange(page)
-    keys = hl.load(cache_keys, [phys, slice(None, page), slice(None)])
+    pg = p0 + step_pages * i
+    nxt = list(ids[step_pages:])
+    for k in hl.static_range(step_pages):
+        at = pg + 2 * step_pages + k
+        nxt.append(hl.load(page_table, [row, at], extra_mask=at < pend))
+    scales = []
+    keys = []
+    for j in hl.static_range(step_pages):
+        scales.append(hl.load(cache_scales, [ids[j], slice(32 * page, 33 * page)]))
+        keys.append(hl.load(cache_keys, [ids[j], slice(None, page), slice(None)]))
     for g in hl.static_range(len(rows)):
-        s = hl.dot(keys, queries[g].T, out_dtype=torch.float32)
-        r = (s + torch.abs(s)).reshape(page, group, 8, 4)
-        c = torch.sum(r * weights[g], dim=2)
-        pair = torch.sum(c.reshape(page, group, 2, 2), dim=2)
-        out = torch.sum(pair, dim=2) * 0.5 * sc[:, None]
-        hl.store(logits, [rows[g][:, None], pos[None, :]], out.T)
-    return ph1, ph2, ph3
+        s = [
+            hl.dot(keys[j], queries[g].T, out_dtype=torch.float32)
+            for j in hl.static_range(step_pages)
+        ]
+        for j in hl.static_range(step_pages):
+            pos = (pg + j) * page + hl.arange(page)
+            r = (s[j] + torch.abs(s[j])).reshape(page, group, 8, 4)
+            c = torch.sum(r * weights[g], dim=2)
+            pair = torch.sum(c.reshape(page, group, 2, 2), dim=2)
+            out = torch.sum(pair, dim=2) * 0.5 * scales[j][:, None]
+            if j == 0:
+                hl.store(logits, [rows[g][:, None], pos[None, :]], out.T)
+            else:
+                hl.store(
+                    logits,
+                    [rows[g][:, None], pos[None, :]],
+                    out.T,
+                    extra_mask=(pos[None, :] + rows[g][:, None] * 0) < pend * page,
+                )
+    return (*nxt,)
