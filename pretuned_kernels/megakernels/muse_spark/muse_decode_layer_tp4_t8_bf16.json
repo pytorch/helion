@@ -235,5 +235,15 @@
   false,
   false,
   true
+ ],
+ "cross_loop_transport": [
+  "tagged",
+  "tagged",
+  "tagged",
+  "counter",
+  "tagged",
+  "tagged",
+  "tagged",
+  "tagged"
  ]
 }
