@@ -58,7 +58,11 @@ issued), and selects between them inside the vector loop::
 
 The hoisted loads stay plain ``.load()`` / ``_cute_scalar_policy_load(...)``
 expressions so ``predicate_element_loads`` and ``hint_element_loads`` still
-apply their configured cache policies.
+apply their configured cache policies.  After hoisting unmasked/always-true
+broadcast loads, step 5b also hoists pure, non-trapping scalar broadcast
+computation chains (e.g. dtype casts, ``var + eps``, ``cute.math.rsqrt``) whose
+loop-defined inputs come exclusively from hoisted values of one base divisor,
+and drops hoisted selects whose values are no longer read in the vector loop.
 """
 
 from __future__ import annotations
@@ -79,6 +83,7 @@ from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import parse_expr
+from ._ast_pass_utils import rename_names
 from ._ast_pass_utils import tensor_roots_may_alias
 from .address_maps import _LOOP_CALLS
 from .dtypes import CUTLASS_DTYPE_NAME
@@ -89,6 +94,7 @@ from .hoist_lane_invariant_reductions import _is_atomic_call
 from .hoist_lane_invariant_reductions import _is_private_store_staging_append
 from .hoist_lane_invariant_reductions import _rmem_declaration
 from .packet_access import call_write_roots
+from .scalar_recipe import is_rounded_multiply
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -113,6 +119,130 @@ _POLICY_LOAD_CALLS = frozenset(
         "_cute_element_policy_load_if",
     )
 )
+
+
+_SAFE_HOIST_OPERATOR_CALLS = frozenset(
+    (
+        "operator.add",
+        "operator.sub",
+        "operator.mul",
+        "operator.neg",
+        "operator.pos",
+        "operator.lt",
+        "operator.le",
+        "operator.gt",
+        "operator.ge",
+        "operator.eq",
+        "operator.ne",
+        "operator.and_",
+        "operator.or_",
+        "operator.xor",
+    )
+)
+
+
+def _is_safe_hoist_broadcast_expr(expr: ast.expr) -> bool:
+    """Whether ``expr`` is a pure, non-trapping scalar expression that may be
+    evaluated ahead of a straddling vector loop for both the primary (``_0``)
+    and straddling (``_1``, possibly zero-filled when not crossing) sides.
+
+    Rejects all memory accesses, integer division/modulo (which can trap on the
+    zero fill of side ``_1``), bit shifts, subscripts, and unproven calls.
+    """
+
+    def visit(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (int, float, bool))
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load)
+        if isinstance(node, ast.UnaryOp):
+            return isinstance(
+                node.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)
+            ) and visit(node.operand)
+        if isinstance(node, ast.BinOp):
+            return (
+                isinstance(
+                    node.op,
+                    (
+                        ast.Add,
+                        ast.Sub,
+                        ast.Mult,
+                        ast.Div,
+                        ast.BitAnd,
+                        ast.BitOr,
+                        ast.BitXor,
+                    ),
+                )
+                and visit(node.left)
+                and visit(node.right)
+            )
+        if isinstance(node, ast.Compare):
+            return (
+                all(
+                    isinstance(
+                        op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+                    )
+                    for op in node.ops
+                )
+                and visit(node.left)
+                and all(visit(c) for c in node.comparators)
+            )
+        if isinstance(node, ast.BoolOp):
+            return isinstance(node.op, (ast.And, ast.Or)) and all(
+                visit(v) for v in node.values
+            )
+        if isinstance(node, ast.IfExp):
+            return visit(node.test) and visit(node.body) and visit(node.orelse)
+        if isinstance(node, ast.Call):
+            if is_rounded_multiply(node):
+                operands = node.args[0]
+                return isinstance(operands, ast.Tuple) and all(
+                    visit(elt) for elt in operands.elts
+                )
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "bitcast"
+                and len(node.args) == 1
+                and not node.keywords
+                and call_path_str(node.args[0]) in _SCALAR_TYPE_CALLS
+            ):
+                return visit(node.func.value)
+            if not all(visit(a) for a in node.args) or not all(
+                visit(kw.value) for kw in node.keywords
+            ):
+                return False
+            path = call_path_str(node.func)
+            if path is None:
+                return False
+            if path in _SCALAR_TYPE_CALLS:
+                return True
+            if path.startswith(("cute.math.", "math.")):
+                return True
+            if path in ("cute.arch.fmax", "cute.arch.fmin"):
+                return True
+            return path in _SAFE_HOIST_OPERATOR_CALLS
+        return False
+
+    return visit(expr)
+
+
+def _make_use1_select(use1_var: str, v1: str, v0: str) -> ast.IfExp:
+    return ast.IfExp(
+        test=ast.Name(id=use1_var, ctx=ast.Load()),
+        body=ast.Name(id=v1, ctx=ast.Load()),
+        orelse=ast.Name(id=v0, ctx=ast.Load()),
+    )
+
+
+@dataclass(frozen=True)
+class _HoistExpr:
+    """A pure broadcast expression inside the vector loop derived solely from
+    hoisted broadcast values of one base divisor."""
+
+    stmt_index: int
+    target: str
+    rhs: ast.expr
+    divisor: int
 
 
 @dataclass(frozen=True)
@@ -1121,6 +1251,10 @@ def _try_hoist_loop(
 
     # Hoist each broadcast load's two values.
     load_replacements: dict[int, ast.stmt] = {}
+    hoist_load_by_idx: dict[int, str] = {}
+    hoisted_val_div: dict[str, int] = {}
+    hoisted_h0: dict[str, str] = {}
+    hoisted_h1: dict[str, str] = {}
     for item in hoist_loads:
         base_d = resolve_div(item.divisor)
         q0_var, q1_var, _, cross_var, use1_var = div_vars[base_d]
@@ -1192,11 +1326,7 @@ def _try_hoist_loop(
             )
             sel: ast.expr = ast.IfExp(
                 test=ast.Name(id=item.mask_name, ctx=ast.Load()),
-                body=ast.IfExp(
-                    test=ast.Name(id=use1_var, ctx=ast.Load()),
-                    body=ast.Name(id=h1, ctx=ast.Load()),
-                    orelse=ast.Name(id=h0, ctx=ast.Load()),
-                ),
+                body=_make_use1_select(use1_var, h1, h0),
                 orelse=deep_clone(item.zero_expr),
             )
         else:
@@ -1206,11 +1336,11 @@ def _try_hoist_loop(
                 body=make_load(off1),
                 orelse=deep_clone(item.zero_expr),
             )
-            sel = ast.IfExp(
-                test=ast.Name(id=use1_var, ctx=ast.Load()),
-                body=ast.Name(id=h1, ctx=ast.Load()),
-                orelse=ast.Name(id=h0, ctx=ast.Load()),
-            )
+            sel = _make_use1_select(use1_var, h1, h0)
+            hoist_load_by_idx[item.stmt_index] = item.target
+            hoisted_val_div[item.target] = base_d
+            hoisted_h0[item.target] = h0
+            hoisted_h1[item.target] = h1
         prefix.extend(
             [
                 ast.Assign(targets=[ast.Name(id=h0, ctx=ast.Store())], value=rhs0),
@@ -1222,9 +1352,105 @@ def _try_hoist_loop(
             value=sel,
         )
 
+    # 5b. Hoist pure, non-trapping broadcast computation chains (e.g. dtype
+    #     casts, `+ eps`, `cute.math.rsqrt`) whose loop-defined inputs come
+    #     exclusively from hoisted unmasked/always-true broadcast values of one
+    #     base divisor.  Only expressions that transitively feed a remaining
+    #     non-hoisted statement are emitted, avoiding dead hoisted work.
+    sdef_indices = {sd.stmt_index for sd in straddle_defs.values()}
+    cand_exprs: list[_HoistExpr] = []
+    cand_div = dict(hoisted_val_div)
+    expr_seen_reads: set[str] = set()
+    for idx, stmt in enumerate(v_loop.body):
+        stmt_reads = names_read(stmt)
+        assigned = name_assignment(stmt)
+        if (
+            assigned is None
+            or idx <= offsets_stmt_idx
+            or idx in load_replacements
+            or idx in sdef_indices
+        ):
+            expr_seen_reads |= stmt_reads
+            continue
+        target, rhs = assigned
+        if (
+            target in masks
+            or target in rmem_names
+            or target in trace_lists
+            or target in outside_v_reads
+            or write_counts.get(target, 0) != 1
+            or target in expr_seen_reads
+        ):
+            expr_seen_reads |= stmt_reads
+            continue
+        if _is_safe_hoist_broadcast_expr(rhs):
+            rhs_reads = names_read(rhs)
+            loop_deps = [nm for nm in rhs_reads if nm in hoist_written]
+            if loop_deps and all(nm in cand_div for nm in loop_deps):
+                dep_divs = {cand_div[nm] for nm in loop_deps}
+                if len(dep_divs) == 1:
+                    (d_expr,) = dep_divs
+                    cand_exprs.append(_HoistExpr(idx, target, rhs, d_expr))
+                    cand_div[target] = d_expr
+        expr_seen_reads |= stmt_reads
+
+    cand_expr_by_idx = {e.stmt_index: e for e in cand_exprs}
+    cand_expr_by_name = {e.target: e for e in cand_exprs}
+    # Keep only candidate broadcast expressions reachable from a non-hoisted
+    # statement in `v_loop.body`.
+    live_from_body: set[str] = set()
+    for idx, stmt in enumerate(v_loop.body):
+        if (
+            idx not in load_replacements
+            and idx not in sdef_indices
+            and idx not in cand_expr_by_idx
+        ):
+            live_from_body |= names_read(stmt)
+    needed_exprs: set[str] = set()
+    expr_work = [nm for nm in live_from_body if nm in cand_expr_by_name]
+    while expr_work:
+        nm = expr_work.pop()
+        if nm in needed_exprs:
+            continue
+        needed_exprs.add(nm)
+        for dep in names_read(cand_expr_by_name[nm].rhs):
+            if dep in cand_expr_by_name:
+                expr_work.append(dep)
+
+    expr_replacements: dict[int, ast.stmt] = {}
+    hoist_expr_by_idx: dict[int, str] = {}
+    for item in cand_exprs:
+        if item.target not in needed_exprs:
+            continue
+        _, _, _, _, use1_var = div_vars[item.divisor]
+        e0 = new_var(f"_hoist_{item.target}_0")
+        e1 = new_var(f"_hoist_{item.target}_1")
+        rhs0_expr = rename_names(deep_clone(item.rhs), hoisted_h0, loads_only=True)
+        rhs1_expr = rename_names(deep_clone(item.rhs), hoisted_h1, loads_only=True)
+        assert isinstance(rhs0_expr, ast.expr) and isinstance(rhs1_expr, ast.expr)
+        prefix.extend(
+            [
+                ast.Assign(
+                    targets=[ast.Name(id=e0, ctx=ast.Store())],
+                    value=rhs0_expr,
+                ),
+                ast.Assign(
+                    targets=[ast.Name(id=e1, ctx=ast.Store())],
+                    value=rhs1_expr,
+                ),
+            ]
+        )
+        hoisted_h0[item.target] = e0
+        hoisted_h1[item.target] = e1
+        hoist_expr_by_idx[item.stmt_index] = item.target
+        expr_replacements[item.stmt_index] = ast.Assign(
+            targets=[ast.Name(id=item.target, ctx=ast.Store())],
+            value=_make_use1_select(use1_var, e1, e0),
+        )
+
     # 6. Rewrite `v_loop.body`: insert `_straddle_use1` per active divisor,
-    #    replace hoisted loads with selects, and rewrite any remaining hoisted
-    #    `straddle_def` (or drop it if dead after replacing its loads).
+    #    replace hoisted loads and pure broadcast expressions with selects, and
+    #    drop any hoisted select whose target is no longer read in the loop.
     use1_stmts: list[ast.stmt] = []
     for d in active_divisors:
         _, _, r0_var, _, use1_var = div_vars[d]
@@ -1246,38 +1472,38 @@ def _try_hoist_loop(
             )
         )
 
-    # Build provisional body with loads replaced so we can see which hoisted
-    # `straddle_defs` still have live readers.
+    # Build provisional body with loads and pure broadcast expressions replaced
+    # so we can drop selects that only fed hoisted expressions.
     sdef_by_idx = {straddle_defs[nm].stmt_index: nm for nm in needed_sdefs}
+    droppable_by_idx = {**sdef_by_idx, **hoist_load_by_idx, **hoist_expr_by_idx}
     provisional: list[ast.stmt] = []
     for idx, stmt in enumerate(v_loop.body):
         if idx in load_replacements:
             provisional.append(load_replacements[idx])
+        elif idx in expr_replacements:
+            provisional.append(expr_replacements[idx])
         elif idx in sdef_by_idx:
             nm = sdef_by_idx[idx]
             _, _, _, _, use1_var = div_vars[resolve_div(straddle_defs[nm].divisor)]
             provisional.append(
                 ast.Assign(
                     targets=[ast.Name(id=nm, ctx=ast.Store())],
-                    value=ast.IfExp(
-                        test=ast.Name(id=use1_var, ctx=ast.Load()),
-                        body=ast.Name(id=sdef_1[nm], ctx=ast.Load()),
-                        orelse=ast.Name(id=sdef_0[nm], ctx=ast.Load()),
-                    ),
+                    value=_make_use1_select(use1_var, sdef_1[nm], sdef_0[nm]),
                 )
             )
         else:
             provisional.append(stmt)
 
-    # Drop any rewritten straddle_def whose name is no longer read anywhere.
+    # Drop any hoisted select whose name is no longer read by any non-hoisted
+    # statement in `v_loop.body` (or outside `v_loop`).
     still_read = set(outside_v_reads)
     for idx, stmt in enumerate(provisional):
-        if idx not in sdef_by_idx:
+        if idx not in droppable_by_idx:
             still_read |= names_read(stmt)
     final_body: list[ast.stmt] = []
     inserted_use1 = False
     for idx, stmt in enumerate(provisional):
-        if idx in sdef_by_idx and sdef_by_idx[idx] not in still_read:
+        if idx in droppable_by_idx and droppable_by_idx[idx] not in still_read:
             continue
         if not inserted_use1 and idx > offsets_stmt_idx:
             final_body.extend(use1_stmts)
