@@ -16,6 +16,8 @@ Device side (straight-line helpers on loaded tiles; they issue no memory ops, so
 memory-op list and positional ``indexing`` do not change when it adopts them):
   active_splits    the active split count of a request (at most one per pages_per_step pages)
   split_pages      a split's balanced, contiguous page range
+  request_steps / proportional_plan / proportional_split / proportional_count
+                   several requests: each request's contiguous run of the workers, in proportion to its steps
   interior_step    True when a step's pages need no mask (only the last step of a split can)
   interior_end     the end of a split's mask-free steps (peel: an unmasked loop, then a masked one)
   step_scores      a step's raw QK tiles (attend_step's QKs)
@@ -67,6 +69,15 @@ cannot branch on a tensor value: such an ``if`` stays in the kernel body.)
         m_max = w_lse, then merge_max over the active groups' lse
         m_den, m_num = merge_add_one(zeros, zeros, m_max, w_lse, w_part), then merge_add per group
         out = merge_finish(m_den, m_num)
+
+Several requests (the one split planner): W workers per lane (plan_splits) are dealt to the requests by
+proportional_plan(request_steps(seq_lens, R, window, page), W): request r gets the contiguous workers from
+r + (W - R) x (steps before r) // (steps of the batch), one at least, the rest in proportion to its steps. A worker
+takes (req, split, splits) = proportional_split(worker, first, count), then its pages with split_pages(split, splits,
+n_pages, 2) as for one request; partials at slot req x slots + split (slots >= W - R + 1); the merge of request req
+runs over active_splits(proportional_count(req, count), n_pages, 2). No worker crosses a request (merged splits
+cannot), and a uniform batch reduces to the even per-request split. Qwen3.5 attention served (q35b gmix 3174754, 128K,
+paired step p50): uniform C=4 / 8 +0.16% / +0.14% (noise), mixed 128K + 3 x 2K -1.77% / -3.06%.
 
 KV pools over 2^31 elements: Helion compiles the whole kernel with int64 index math once any tensor
 argument passes 2^31 elements (+60% at B=1 128K in Qwen3.5). Until the compiler fix (COORD 65q-17),
@@ -231,6 +242,94 @@ def split_pages(
         split < active, lo + base + (split < extra).to(torch.int32), n_pages
     )
     return lo, hi, active
+
+
+def request_steps(
+    seq_lens: torch.Tensor,
+    n_req: int,
+    window: int,
+    tile: int,
+    pages_per_step: int = 2,
+) -> list[torch.Tensor]:
+    """Each request's steps (``pages_per_step`` boxes of ``tile`` keys) over its committed keys
+    (seq_len - window, at least 0): one int32 scalar per request, proportional_plan's input
+    (scalar loads: R is a build constant; tile and pages_per_step powers of two)."""
+    keys = tile * pages_per_step
+    shift = keys.bit_length() - 1
+    return [
+        ((torch.clamp_min(hl.load(seq_lens, [r]) - window, 0) + keys - 1) >> shift)
+        for r in range(n_req)
+    ]
+
+
+def proportional_plan(
+    steps: list[torch.Tensor], workers: int
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """(first, count) per request: request r takes the contiguous workers [first_r, first_r + count_r) of the lane,
+    first_r = r + (W - R) x (steps before r) // (steps of the batch), the last ending at W: one worker each, the other
+    W - R in proportion to the requests' steps (cumulative rounding). No worker crosses a request: a worker runs one
+    split of one request (proportional_split), and a request's splits are numbered 0 .. count_r - 1, so the caller
+    lays its partials out as it did per request (slot req x slots + split, slots >= W - R + 1, the most one request
+    can hold) and its merge runs per request over proportional_count's splits. Uniform batches reduce to the per-request
+    even split. Against the balanced split (whose spans cross requests, a second segment on the critical path): the
+    slowest worker's steps +6% at W = 36 and +1.7% at W = 152 on random batches of 2..8 requests (attnroot host
+    simulation; the min-max contiguous allocation is +3.4% / +1.0%).
+
+    ``steps``: request_steps. Scalar math only (R is a build constant): one float32 reciprocal of the batch's steps,
+    then per request a multiply and a +-1 integer fix-up, so first_r is the exact quotient (W x steps < 2^24). The
+    FP64 references mirror it with integer division."""
+    n_req = len(steps)
+    batch = steps[0]
+    for s in steps[1:]:
+        batch = batch + s
+    batch = torch.clamp_min(batch, 1)
+    inv = 1.0 / batch.to(torch.float32)
+    first = []
+    before = batch * 0
+    for r, s in enumerate(steps):
+        x = before * (workers - n_req)
+        q = (x.to(torch.float32) * inv).to(torch.int32)
+        q = (
+            q
+            + (x - q * batch >= batch).to(torch.int32)
+            - (x - q * batch < 0).to(torch.int32)
+        )
+        first.append(q + r)
+        before = before + s
+    count = [first[r + 1] - first[r] for r in range(n_req - 1)] + [
+        workers - first[n_req - 1]
+    ]
+    return first, count
+
+
+def proportional_split(
+    worker: int | torch.Tensor, first: list[torch.Tensor], count: list[torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(req, split, splits): ``worker``'s request (the number of requests whose run starts at or before it, minus
+    one), its split index there (worker - first_req) and the request's split count (count_req). The caller takes its
+    range with split_pages(split, splits, n_pages, pages_per_step) as with a fixed split count."""
+    zero = first[0] * 0
+    req = zero
+    for r in range(1, len(first)):
+        req = req + (worker >= first[r]).to(torch.int32)
+    base, n = first[0], count[0]
+    for r in range(1, len(first)):
+        base = torch.where(req == r, first[r], base)
+        n = torch.where(req == r, count[r], n)
+    return req, worker - base, n
+
+
+def proportional_count(
+    req: int | torch.Tensor, count: list[torch.Tensor]
+) -> torch.Tensor:
+    """Request ``req``'s split count (count_req): the merge's split count for the request, as a fixed split count
+    was (active_splits(count, n_pages, pages_per_step) of them wrote partials). ``req`` may be an int, a SymInt (a
+    tile index) or an int32 tensor."""
+    req = count[0] * 0 + req
+    n = count[0]
+    for r in range(1, len(count)):
+        n = torch.where(req == r, count[r], n)
+    return n
 
 
 def interior_step(
