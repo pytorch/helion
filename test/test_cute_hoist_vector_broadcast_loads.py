@@ -545,3 +545,292 @@ def test_cuda_hoisted_straddling_broadcast_loads_bit_exact() -> None:
         bound.compile_config(cfg)(a0, p1, p2, out)
 
         assert torch.equal(out.view(torch.uint16), expected.view(torch.uint16))
+
+
+def test_hoists_pure_broadcast_expr_chain_and_drops_dead_selects() -> None:
+    src = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 16
+    eps = 0.001
+    for lane in cutlass.range_constexpr(2):
+        lane_base = offsets_base + cutlass.Int32(lane) * 8
+        _tile_store_vals = []
+        for vec_lane in cutlass.range_constexpr(8):
+            offsets = lane_base + cutlass.Int32(vec_lane)
+            indices_1 = cutlass.Int32(cutlass.Uint32(cutlass.Int32(cutlass.Uint32(offsets) // cutlass.Uint32(49))) % cutlass.Uint32(2048))
+            mask = True
+            load_x = (in0.iterator + cutlass.Int32(offsets)).load()
+            v_x = cutlass.Float32(load_x)
+            load_1 = (in1.iterator + cutlass.Int32(indices_1) * cutlass.Int32(in1.layout.stride[0])).load() if mask else cutlass.BFloat16(0)
+            v_1 = cutlass.Float32(load_1)
+            load_2 = (in2.iterator + cutlass.Int32(indices_1) * cutlass.Int32(in2.layout.stride[0])).load() if mask else cutlass.BFloat16(0)
+            v_2 = cutlass.Float32(load_2)
+            v_var = v_2 + eps
+            v_inv = cute.math.rsqrt(v_var)
+            v_out = (v_x - v_1) * v_inv
+            _tile_store_vals.append(cutlass.BFloat16(v_out).bitcast(cutlass.Uint16))
+        _cute_store_u16_vec(out0.iterator + cutlass.Int32(lane_base), _tile_store_vals)
+    """
+    tensors = {
+        "in0": torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+        "in1": torch.empty((2048,), dtype=torch.bfloat16, device=_META),
+        "in2": torch.empty((2048,), dtype=torch.bfloat16, device=_META),
+        "out0": torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+    }
+    disjoint = {
+        frozenset(("in0", "out0")),
+        frozenset(("in1", "out0")),
+        frozenset(("in2", "out0")),
+    }
+    out = _run_pass(src, tensors=tensors, disjoint=disjoint)
+    loop_pos = out.index("for lane in cutlass.range_constexpr(2):")
+    # Both rsqrt evaluations sit ahead of the outer lane loop, never inside it.
+    assert out.count("cute.math.rsqrt") == 2
+    assert out.rindex("cute.math.rsqrt") < loop_pos
+    loop_body = out[loop_pos:]
+    # Intermediate values that only fed hoisted expressions drop their selects.
+    assert "load_1 =" not in loop_body
+    assert "load_2 =" not in loop_body
+    assert "v_2 =" not in loop_body
+    assert "v_var =" not in loop_body
+    # Boundary values consumed by non-hoisted arithmetic keep their selects.
+    assert "v_1 = _hoist_v_1_1" in loop_body
+    assert "v_inv = _hoist_v_inv_1" in loop_body
+
+    # Rounded multiply (`fp_contraction=False`), float `/`, and `.bitcast(...)`
+    # also hoist cleanly out of the vector loop.
+    src_special = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        indices_1 = offsets // 49 % 2048
+        mask = True
+        load_x = (in0.iterator + cutlass.Int32(offsets)).load()
+        a = (in1.iterator + cutlass.Int32(indices_1)).load() if mask else cutlass.BFloat16(0)
+        b = (in2.iterator + cutlass.Int32(indices_1)).load() if mask else cutlass.BFloat16(0)
+        af = cutlass.Float32(a)
+        bf = cutlass.Float32(b)
+        prod = _cute_inline_asm_elementwise((af, bf), asm='mul.rn.f32 $0, $1, $2;', constraints='=f,f,f', dtype=cutlass.Float32, is_pure=True)
+        inv = 1.0 / prod
+        bits = inv.bitcast(cutlass.Uint32)
+        out_v = cutlass.Float32(load_x) + bits.bitcast(cutlass.Float32)
+        (out0.iterator + cutlass.Int32(offsets)).store(cutlass.BFloat16(out_v))
+    """
+    out_sp = _run_pass(src_special, tensors=tensors, disjoint=disjoint)
+    sp_loop_pos = out_sp.index("for vec_lane in cutlass.range_constexpr(8):")
+    assert out_sp.count("_cute_inline_asm_elementwise") == 2
+    assert out_sp.rindex("_cute_inline_asm_elementwise") < sp_loop_pos
+    assert out_sp.count("1.0 /") == 2
+    assert out_sp.rindex("1.0 /") < sp_loop_pos
+    assert "_hoist_bits_0" in out_sp[:sp_loop_pos]
+    assert "prod =" not in out_sp[sp_loop_pos:]
+    assert "inv =" not in out_sp[sp_loop_pos:]
+    assert "bits = _hoist_bits_1" in out_sp[sp_loop_pos:]
+
+
+def test_broadcast_expr_hoist_refusals() -> None:
+    tensors = {
+        "in0": torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+        "in1": torch.empty((2048,), dtype=torch.float32, device=_META),
+        "in2": torch.empty((2048,), dtype=torch.float32, device=_META),
+        "in_i": torch.empty((2048,), dtype=torch.int32, device=_META),
+        "out0": torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+    }
+    disjoint = {
+        frozenset(("in0", "out0")),
+        frozenset(("in1", "out0")),
+        frozenset(("in2", "out0")),
+        frozenset(("in_i", "out0")),
+    }
+    # 1. Integer division by a hoisted value must not hoist (zero fill traps).
+    src_div = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        indices_1 = offsets // 49 % 2048
+        mask = True
+        d_val = (in_i.iterator + cutlass.Int32(indices_1)).load() if mask else cutlass.Int32(0)
+        q = cutlass.Int32(100) // d_val
+        (out0.iterator + offsets).store(cutlass.BFloat16(q))
+    """
+    out_div = _run_pass(src_div, tensors=tensors, disjoint=disjoint)
+    assert "_hoist_q_" not in out_div
+    assert "q = cutlass.Int32(100) // d_val" in out_div
+
+    # 2. Tail-masked ("lt") broadcast loads must not propagate into hoisted math.
+    src_lt = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        indices_1 = offsets // 49 % 2048
+        mask = offsets < 100000
+        tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load() if mask else cutlass.Float32(0)
+        v_1 = tmp1 + 1.0
+        if mask:
+            (out0.iterator + offsets).store(cutlass.BFloat16(v_1))
+    """
+    out_lt = _run_pass(src_lt, tensors=tensors, disjoint=disjoint)
+    assert "_hoist_tmp1_0" in out_lt
+    assert "_hoist_v_1_" not in out_lt
+    assert "v_1 = tmp1 + 1.0" in out_lt
+
+    # 3. Mixed base divisors (49 and 97) must not combine into one hoisted expr.
+    src_mixed = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        i1 = offsets // 49 % 2048
+        i2 = offsets // 97 % 2048
+        mask = True
+        a = (in1.iterator + cutlass.Int32(i1)).load() if mask else cutlass.Float32(0)
+        b = (in2.iterator + cutlass.Int32(i2)).load() if mask else cutlass.Float32(0)
+        s = a + b
+        (out0.iterator + offsets).store(cutlass.BFloat16(s))
+    """
+    out_mixed = _run_pass(src_mixed, tensors=tensors, disjoint=disjoint)
+    assert "_hoist_a_0" in out_mixed
+    assert "_hoist_b_0" in out_mixed
+    assert "_hoist_s_" not in out_mixed
+
+    # 4. Dead broadcast expression with no live consumer is not hoisted.
+    src_dead = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        i1 = offsets // 49 % 2048
+        mask = True
+        a = (in1.iterator + cutlass.Int32(i1)).load() if mask else cutlass.Float32(0)
+        dead = cute.math.rsqrt(a)
+        (out0.iterator + offsets).store(cutlass.BFloat16(a))
+    """
+    out_dead = _run_pass(src_dead, tensors=tensors, disjoint=disjoint)
+    assert "_hoist_dead_" not in out_dead
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    fp_contraction=False,
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def _bn_infer_3d_kernel(
+    a0: torch.Tensor,
+    mean: torch.Tensor,
+    var: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    out0: torch.Tensor,
+) -> None:
+    for tz, ty, tx in hl.tile(a0.shape):
+        x = a0[tz, ty, tx].to(torch.float32)
+        m = mean[ty].to(torch.float32)
+        v = var[ty].to(torch.float32)
+        w = weight[ty].to(torch.float32)
+        b = bias[ty].to(torch.float32)
+        inv = torch.rsqrt(v + 0.001)
+        y = (x - m) * inv * w + b
+        out0[tz, ty, tx] = torch.relu(y).to(torch.bfloat16)
+
+
+def test_codegen_e2e_bn_infer_hoists_rsqrt_out_of_vector_loop() -> None:
+    # Distinct CPU tensors give real disjoint storage so Form B hoists above
+    # the outer `lane_0_1_2` loop even when all parameters share bfloat16;
+    # 4 * 256 * 196 = 49 * 4096 keeps `cute_proven_bounds=True` unmasked.
+    a0 = torch.empty((4, 256, 196), dtype=torch.bfloat16)
+    mean = torch.empty((256,), dtype=torch.bfloat16)
+    var = torch.empty((256,), dtype=torch.bfloat16)
+    weight = torch.empty((256,), dtype=torch.bfloat16)
+    bias = torch.empty((256,), dtype=torch.bfloat16)
+    out0 = torch.empty_like(a0)
+    bk = cpu_bind(_bn_infer_3d_kernel, (a0, mean, var, weight, bias, out0))
+    cfg = helion.Config(
+        block_sizes=[1, 32, 128],
+        num_threads=[1, 1, 256],
+        cute_vector_widths=[1, 1, 8],
+        cute_lane_layouts=["blocked", "blocked", "blocked"],
+        flatten_loops=[True],
+        cute_proven_bounds=True,
+    )
+    code = bk.to_triton_code(cfg)
+    assert "_straddle_q0" in code
+    loop_pos = code.rindex("for lane_0_1_2 in cutlass.range_constexpr(2):")
+    assert code.count("cute.math.rsqrt") == 2
+    assert code.rindex("cute.math.rsqrt") < loop_pos
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_hoisted_broadcast_expr_chain_bit_exact() -> None:
+    torch.manual_seed(0)
+    cases = [
+        (
+            (32, 128, 49),
+            helion.Config(
+                block_sizes=[4, 16, 64],
+                num_threads=[1, 4, 64],
+                cute_vector_widths=[1, 1, 8],
+                cute_lane_layouts=["blocked", "blocked", "blocked"],
+                flatten_loops=[True],
+                cute_proven_bounds=True,
+            ),
+            True,
+        ),
+        (
+            (13, 37, 49),
+            helion.Config(
+                block_sizes=[4, 16, 64],
+                num_threads=[1, 4, 64],
+                cute_vector_widths=[1, 1, 8],
+                cute_lane_layouts=["blocked", "blocked", "blocked"],
+                flatten_loops=[True],
+                cute_proven_bounds=False,
+            ),
+            False,
+        ),
+    ]
+    for shape, cfg, expect_hoisted_rsqrt in cases:
+        a0 = torch.randn(shape, dtype=torch.bfloat16, device=DEVICE)
+        mean = torch.randn(shape[1], dtype=torch.bfloat16, device=DEVICE)
+        var = torch.rand(shape[1], dtype=torch.bfloat16, device=DEVICE) + 0.1
+        weight = torch.randn(shape[1], dtype=torch.bfloat16, device=DEVICE)
+        bias = torch.randn(shape[1], dtype=torch.bfloat16, device=DEVICE)
+        out = torch.empty_like(a0)
+        expected = torch.relu(
+            (a0.float() - mean.float()[None, :, None])
+            * torch.rsqrt(var.float() + 0.001)[None, :, None]
+            * weight.float()[None, :, None]
+            + bias.float()[None, :, None]
+        ).to(torch.bfloat16)
+
+        bound = _bn_infer_3d_kernel._bind_isolated((a0, mean, var, weight, bias, out))
+        code = bound.to_code(cfg)
+        assert "_straddle_q0" in code
+        if expect_hoisted_rsqrt:
+            assert code.count("cute.math.rsqrt") == 2
+        else:
+            # Tail-masked ("lt") loads keep downstream rsqrt inside the loop.
+            assert "_hoist_" in code
+            assert code.count("cute.math.rsqrt") == 1
+        bound.compile_config(cfg)(a0, mean, var, weight, bias, out)
+        # Compare bitwise against the same CuTe kernel without loop flattening
+        # (same CuTe rsqrt/fma rounding, no broadcast hoisting) as well as close
+        # against eager PyTorch.
+        ref_cfg = helion.Config(
+            block_sizes=[1, 16, 64],
+            num_threads=[1, 4, 64],
+            cute_vector_widths=[1, 1, 1],
+            cute_lane_layouts=["blocked", "blocked", "blocked"],
+            flatten_loops=[False],
+        )
+        ref_code = bound.to_code(ref_cfg)
+        assert "_straddle_q0" not in ref_code
+        ref_out = torch.empty_like(a0)
+        bound.compile_config(ref_cfg)(a0, mean, var, weight, bias, ref_out)
+        assert torch.equal(out.view(torch.uint16), ref_out.view(torch.uint16))
+        torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
