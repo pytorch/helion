@@ -560,6 +560,14 @@ class RemoteReadWithoutProducer(BaseWarning):
     )
 
 
+class HostCallDropsTensorDescriptors(BaseWarning):
+    message = (
+        "The host code calls Python at {0} that Helion cannot see into: the call "
+        "may change any tensor, so {1} cannot use a tensor descriptor (TMA). Move "
+        "the call to the caller, or pass its result as an argument."
+    )
+
+
 class TensorOperationInWrapper(BaseWarning):
     message = (
         "A tensor operation outside of the `hl.tile` or `hl.grid` loop will not be fused "

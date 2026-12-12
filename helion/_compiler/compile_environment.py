@@ -874,6 +874,16 @@ class CompileEnvironment:
         # A storage replacement makes both old and new storage ambiguous even
         # before a join is registered, including for ordinary tensor pairs.
         self._invalidated_storage_provenance: set[torch.UntypedStorage] = set()
+        # The opaque host call that invalidated each storage's provenance
+        # (``track_runtime_layout_mutations``) with the facts it voided, and
+        # the tensors whose descriptor that refused, per call
+        # (``note_descriptor_refusal``).
+        self._opaque_call_sites: dict[
+            torch.UntypedStorage,
+            tuple[SourceLocation, tuple[set[torch.UntypedStorage], ...]],
+        ] = {}
+        self._descriptor_refusals: dict[SourceLocation, dict[str, None]] = {}
+        self._reported_descriptor_refusals: set[tuple[SourceLocation, str]] = set()
         # Every tensor that the host code holds: an input, and each tensor
         # that it makes (``TensorType`` of a host origin). A call of the host
         # code reaches tensors beyond its arguments: one that an earlier call
@@ -1769,6 +1779,57 @@ class CompileEnvironment:
             return None
         return all(bound[key] for key in keys)
 
+    def _storage_provenance_facts(self) -> tuple[set[torch.UntypedStorage], ...]:
+        """The positive layout facts of storages that
+        ``_invalidate_tensor_storage_provenance`` discards."""
+        return (
+            self._fresh_allocation_storages,
+            self._zero_filled_allocation_storages,
+            self._symbolically_exact_layout_storages,
+        )
+
+    def note_descriptor_refusal(self, fake_tensor: torch.Tensor) -> None:
+        """A tensor descriptor of ``fake_tensor`` refused for an unproven base
+        alignment (``tensor_descriptor_base_is_aligned``): when the facts an
+        opaque host call voided of its storage restore a proof (a guard of an
+        input's alignment, ``tensor_descriptor_alignment_keys``, or the check
+        itself), that call caused the refusal, and its warning
+        (``report_descriptor_refusals``) names the tensor."""
+        storage = fake_tensor.untyped_storage()
+        if storage not in self._opaque_call_sites:
+            return
+        site, held = self._opaque_call_sites[storage]
+        self._invalidated_storage_provenance.discard(storage)
+        for fact in held:
+            fact.add(storage)
+        try:
+            caused = bool(
+                self.tensor_descriptor_alignment_keys(fake_tensor)
+            ) or self.tensor_descriptor_base_is_aligned(fake_tensor)
+        finally:
+            self._invalidated_storage_provenance.add(storage)
+            for fact in held:
+                fact.discard(storage)
+        from .host_function import HostFunction
+
+        origin = HostFunction.current().tensor_to_origin.get(fake_tensor)
+        if caused and origin is not None:
+            self._descriptor_refusals.setdefault(site, {})[origin.host_str()] = None
+
+    def report_descriptor_refusals(self) -> None:
+        """Warn (``exc.HostCallDropsTensorDescriptors``) of each opaque host
+        call whose voided layout facts refused tensor descriptors, naming each
+        tensor once whatever the configs."""
+        for site, names in self._descriptor_refusals.items():
+            new = [
+                name
+                for name in names
+                if (site, name) not in self._reported_descriptor_refusals
+            ]
+            if new:
+                self._reported_descriptor_refusals.update((site, name) for name in new)
+                warning(exc.HostCallDropsTensorDescriptors(str(site), ", ".join(new)))
+
     def tensor_descriptor_base_is_aligned(self, fake_tensor: torch.Tensor) -> bool:
         """Whether a tensor descriptor can prove its runtime base is 16B aligned."""
         keys = self.tensor_descriptor_alignment_keys(fake_tensor)
@@ -2571,7 +2632,15 @@ class CompileEnvironment:
             for owners in self._joined_tensor_storage_owners.values():
                 for owner, original in owners:
                     known.update((original, owner.untyped_storage()))
+            facts = self._storage_provenance_facts()
+            before = {
+                storage: tuple(fact for fact in facts if storage in fact)
+                for storage in known - self._invalidated_storage_provenance
+            }
             self._invalidate_tensor_storage_provenance(known)
+            site = current_location()
+            for storage, held in before.items():
+                self._opaque_call_sites[storage] = (site, held)
             if self._host_selected_tensor:
                 # The call can point an owner of a selection at another
                 # storage, take a view of the selection and put the storage
