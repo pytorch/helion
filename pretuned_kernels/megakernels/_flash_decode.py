@@ -73,6 +73,13 @@ argument passes 2^31 elements (+60% at B=1 128K in Qwen3.5). Until the compiler 
 pass the pool as int64 words ([2, slots, head_dim * elt_bytes // 8]) and view it back to the KV dtype
 in host code for the TMA page boxes (q35b's dv3w); the window's cache write copies words.
 
+PDL: an MK on this block triggers its dependent launch (hl.pdl_launch_dependents) as soon as its own last access to
+anything the dependent writes BEFORE its hl.pdl_wait is done (with read-only pre-wait code, weight prefetch, that is
+right after the MK's own pdl_wait). Code after the dependent's pdl_wait sees this launch complete wherever the trigger
+sits; only the dependent's pre-wait section overlaps this launch, from the trigger on. A trigger at exit forfeits that
+overlap: Muse R=1 global attention alone (attnroot s640, back-to-back graph): trigger after pdl_wait -0.54 / -0.68 /
+-0.74 / -0.65 us at 640 / 8K / 32K / 128K vs none.
+
 At short context the build's splits exceed the pages: split_pages makes only one split per
 ``pages_per_step`` pages active (at least one), the inactive ones write nothing the merge reads
 (their slots are selected away), and the merge walks only the active groups. (Measured, attnroot
