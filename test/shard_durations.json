@@ -479,6 +479,7 @@
  "test/test_cute_traced_slice_bounds.py": 2.1,
  "test/test_cute_transposed_column_seed_cuda.py": 1.5,
  "test/test_cute_transposed_store_seeds.py": 9.5,
+ "test/test_cute_typed_packet_stores.py": 6.5,
  "test/test_cute_uniform_comparison.py": 14.9,
  "test/test_cute_unpadded_rows.py": 10.5,
  "test/test_cute_unrolled_masked_rows.py": 15.1,

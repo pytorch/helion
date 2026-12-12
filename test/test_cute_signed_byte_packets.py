@@ -337,9 +337,12 @@ def test_missing_bound_proof_declines(missing: str) -> None:
         # base-alignment fact (``literal_offset_loads``).
         (torch.uint8, True),
         (torch.float4_e2m1fn_x2, True),
-        # Bool rows load as byte packets (``_CUTE_VECTOR_UNROLL_BYTE_DTYPES``).
+        # Bool rows load as byte packets (``_CUTE_VECTOR_UNROLL_BYTE_DTYPES``)
+        # and int64/float64 stores flush 16/32-byte packets (``_cute_store_u64_vec``).
         (torch.bool, True),
-        (torch.int64, False),
+        (torch.int64, True),
+        (torch.float64, True),
+        (torch.complex64, False),
     ),
 )
 def test_alignment_cache_registration_dtype_boundary(

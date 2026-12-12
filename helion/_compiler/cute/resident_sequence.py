@@ -366,6 +366,7 @@ def _memory_roots(
                     raise _Decline
                 reads.add(_pointer_root(node.args[0]))
             elif path in {
+                "_cute_store_u8_vec",
                 "_cute_store_u16_vec",
                 "_cute_store_u32_vec",
                 "_cute_store_u64_vec",
