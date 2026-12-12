@@ -58,6 +58,7 @@ from ...language._tracing_ops import _new_var
 from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.matmul_ops import dot_scaled
+from ...language.view_ops import subscript
 from ..ast_extension import ExtendedAST
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
@@ -73,6 +74,7 @@ from ..device_ir import control_flow_parent_entries
 from ..device_ir_analysis import matmul_operand_positions
 from ..indexing_strategy import concrete_extents
 from ..matmul_utils import _pad_tensor
+from ..matmul_utils import dot_operand
 from . import gluon_layout
 
 if TYPE_CHECKING:
@@ -1858,6 +1860,28 @@ def _is_view(node: torch.fx.Node) -> bool:
     )
 
 
+def computed_operand(node: torch.fx.Node, value: ast.AST) -> ast.AST:
+    """``value``, the registers of dot operand ``node``, in the operand's FX
+    dtype (``dot_operand``) when an element-wise op computed it (through
+    views): such a result may hold a 16-bit value in fp32, the consumer
+    casting it.  Any other value (a load, a conversion) holds its dtype and is
+    staged as it is."""
+    from ..inductor_lowering import PointwiseLowering
+
+    source = node
+    while (
+        source.target in (*_TRANSPOSES, *_RESHAPES, aten.expand.default, subscript)
+        or source.target in _COPIES
+    ):
+        source = cast("torch.fx.Node", source.args[0])
+    if (
+        not isinstance(source.meta.get("lowering"), PointwiseLowering)
+        or source.target in _CONVERTS
+    ):
+        return value
+    return dot_operand(value, cast("torch.Tensor", node.meta["val"]).dtype)
+
+
 def dot_operands(node: torch.fx.Node) -> list[tuple[torch.fx.Node, int]] | None:
     """The dots and operand positions a value feeds through memory views: all of
     its uses, [] if it feeds no dot, None if it feeds one and something else."""
@@ -2409,10 +2433,12 @@ def _staged(
     """A register operand staged K-major, as Triton stages tcgen05 operands:
     before its transposes, or (``squeeze``, ``k_pad``) as its value (``stage``
     squeezes the unit batch), K zero-padded to ``k_pad`` as
-    ``emit_tl_dot_with_padding`` does."""
+    ``emit_tl_dot_with_padding`` does; a computed one in its FX dtype
+    (``computed_operand``)."""
     shape = cast("torch.Tensor", node.meta["val"]).shape
+    operand = node
     if squeeze or k_pad:
-        value = cast("ast.AST", interp.env[node])
+        value = computed_operand(operand, cast("ast.AST", interp.env[node]))
         if k_pad:
             dims = concrete_extents(shape)[squeeze:]
             if squeeze:
@@ -2438,7 +2464,7 @@ def _staged(
         broadcast = _tuple(device_function.tile_strategy.shape_dims(list(shape)))
         source = cast("torch.fx.Node", node.args[0])
     value = _stage_call(
-        cast("ast.AST", interp.env[source]),
+        computed_operand(operand, cast("ast.AST", interp.env[source])),
         _transposed(lhs, view),
         broadcast,
         completion,

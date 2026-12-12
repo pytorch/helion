@@ -1457,7 +1457,7 @@ class RingLowering:
             statement_from_string(
                 f"{ALIAS}.ring_fill({name}, {links}, {{value}}, {name}_box, "
                 f"{name}_arrivals)",
-                value=cast("ast.AST", env[source]),
+                value=gluon_ops.computed_operand(source, cast("ast.AST", env[source])),
             )
         )
         # The MMA side's acquire (no producer puts it: no bytes link).
