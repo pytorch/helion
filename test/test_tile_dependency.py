@@ -22,6 +22,7 @@ from helion._compiler.tile_dependency import DenseTaskOrder
 from helion._compiler.tile_dependency import ExecutionSite
 from helion._compiler.tile_dependency import Incidence
 from helion._compiler.tile_dependency import KeyPartition
+from helion._compiler.tile_dependency import Span
 from helion._compiler.tile_dependency import TaskAxis
 from helion._compiler.tile_dependency import TaskFamily
 from helion._compiler.tile_dependency import TileAccess
@@ -30,8 +31,10 @@ from helion._compiler.tile_dependency import TileDependencyKind
 from helion._compiler.tile_dependency import _access_region
 from helion._compiler.tile_dependency import _CoordinateRelationPiece
 from helion._compiler.tile_dependency import _interval_hull
+from helion._compiler.tile_dependency import _monotonicity
 from helion._compiler.tile_dependency import _simplify_logical_expression
 from helion._compiler.tile_dependency import allocation_regions_may_overlap
+from helion._compiler.tile_dependency import block_symbol
 from helion._compiler.tile_dependency import build_tile_dependency_graph
 from helion._compiler.tile_dependency import coarser_incidence
 from helion._compiler.tile_dependency import coordinate_axis_symbol
@@ -86,6 +89,19 @@ def scalar_and_nonaffine_subscripts(x: torch.Tensor) -> torch.Tensor:
     hl.barrier()
     for tile in hl.tile(n, block_size=1):
         out[tile] = y[tile.begin + 1]
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def new_axis_store(x: torch.Tensor) -> torch.Tensor:
+    _m, n = x.size()
+    y = torch.zeros_like(x)
+    out = x.new_empty([32, 32])
+    for tile_m, tile_n in hl.tile([32, n], block_size=[16, 16]):
+        y[None, tile_m, tile_n] = x[tile_m, tile_n][None, :, :]
+    hl.barrier()
+    for tile in hl.tile(32, block_size=16):
+        out[tile, :] = y[tile, hl.arange(32) + 32]
     return out
 
 
@@ -237,19 +253,19 @@ def _access(
     shape: tuple[int, ...] = (128,),
     strides: tuple[int, ...] = (1,),
     block_ids: tuple[int | None, ...] = (0,),
-    scales: tuple[int, ...] = (1,),
-    offsets: tuple[int | None, ...] = (0,),
-    scalar: tuple[bool, ...] | None = None,
-    full_slice: tuple[bool, ...] | None = None,
-    static_extents: tuple[int | None, ...] | None = None,
-    dense_spans: tuple[tuple[int, int, int] | None, ...] | None = None,
+    extents: tuple[int, ...] | None = None,
     masked: bool = False,
     tensor_name: str = "tmp",
     storage_offset: int = 0,
     layout_is_static: bool = True,
     owner_rank: int | None = None,
     atomic: bool = False,
+    injective: bool = True,
 ) -> TileAccess:
+    """An access whose task indexes one tile of ``block_ids[d]`` (None: an
+    unknown index) at dimension d, the tiles clipped at ``extents[d]`` (the
+    dimension's size by default)."""
+    ends = extents or shape
     return TileAccess(
         access_id=access_id,
         memory_op_index=access_id,
@@ -261,18 +277,19 @@ def _access(
         tensor_shape=shape,
         tensor_strides=strides,
         storage_offset=storage_offset,
-        subscript_dims=tuple(range(len(block_ids))),
-        subscript_affine_block_ids=block_ids,
-        subscript_index_scales=scales,
-        subscript_offsets=offsets,
-        subscript_is_scalar=scalar or tuple(False for _ in block_ids),
         has_explicit_mask=masked,
-        subscript_is_full_slice=full_slice or tuple(False for _ in block_ids),
-        subscript_static_extents=static_extents or (),
-        subscript_dense_spans=dense_spans or (),
         layout_is_symbolically_exact=layout_is_static,
         owner_rank=owner_rank,
         is_atomic=atomic,
+        layout_is_injective=injective,
+        spans=tuple(
+            None
+            if block is None
+            else Span(
+                block, block_symbol(block), sympy.Integer(0), end, block_symbol(block)
+            )
+            for block, end in zip(block_ids, ends, strict=True)
+        ),
     )
 
 
@@ -1005,7 +1022,7 @@ class TestTileDependency(TestCase):
 
     @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
-    def test_subscript_facts_are_exact_or_whole_dimension(self) -> None:
+    def test_subscript_spans_are_exact_or_none(self) -> None:
         x = torch.empty(256, device=DEVICE, dtype=torch.float32)
         bound = scalar_and_nonaffine_subscripts.bind((x,))
         assert bound.host_function is not None
@@ -1017,45 +1034,62 @@ class TestTileDependency(TestCase):
                 bound.env,
                 bound.host_function,
             )
-        block_ids = {
-            access.root: access.subscript_affine_block_ids[0]
-            for access in accesses
-            if access.kind == "store"
+        axes = {
+            access.root: access.spans[0].axis for access in accesses if access.spans[0]
         }
-        # (root, kind, block, scale, offset, scalar); no block and no offset is
-        # the whole dimension.
-        whole, whole_slice = (None, 1, None, True), (None, 1, None, False)
+
+        def span(root: int, size: int, offset: int, block: int | None) -> Span:
+            axis = None if block is None else axes[root]
+            return Span(axis, sympy.Integer(size), sympy.Integer(offset), None, block)
+
+        # One task's indices are a run that moves with one tile coordinate
+        # (or none), else no span: the dimension is the footprint's.
         self.assertEqual(
             [
-                (
-                    access.root,
-                    access.kind,
-                    access.subscript_affine_block_ids[0],
-                    access.subscript_index_scales[0],
-                    access.subscript_offsets[0],
-                    access.subscript_is_scalar[0],
-                )
+                (access.root, access.kind, access.spans)
                 for access in accesses
                 if access.root > 0
             ],
             [
-                (1, "load", block_ids[1], 1, 1, True),  # tile.id + 1
-                (1, "load", *whole),  # tile.begin + 2: one point per block
-                (1, "load", *whole),  # tile.end
-                (1, "load", *whole),  # tile.id * 2
-                (1, "load", *whole_slice),  # tile.index // 2
-                (1, "load", block_ids[1], 2, 1, False),  # tile.index * 2 + 1
-                (1, "load", *whole_slice),  # int8 cast may wrap
-                (1, "load", None, 1, 3, False),  # arange(16) + 3
-                (1, "store", block_ids[1], 1, 0, False),
-                (2, "load", block_ids[2], 1, 1, False),  # unit-step grid i + 1
-                (2, "load", *whole),  # 2 * i
-                (2, "store", block_ids[2], 1, 0, False),
-                (3, "load", *whole),  # stepped grid i + 1
-                (3, "store", *whole),
-                (4, "load", block_ids[4], 1, 1, False),  # unit-block tile.begin + 1
-                (4, "store", block_ids[4], 1, 0, False),
+                (1, "load", (span(1, 1, 1, 16),)),  # tile.id + 1
+                (1, "load", (None,)),  # tile.begin + 2: one point per block
+                (1, "load", (None,)),  # tile.end
+                (1, "load", (None,)),  # tile.id * 2
+                (1, "load", (span(1, 8, 0, 16),)),  # tile.index // 2
+                (1, "load", (None,)),  # tile.index * 2 + 1
+                (1, "load", (None,)),  # int8 cast may wrap
+                (1, "load", (span(1, 16, 3, None),)),  # arange(16) + 3
+                (1, "store", (span(1, 16, 0, 16),)),
+                (2, "load", (span(2, 1, 1, 1),)),  # unit-step grid i + 1
+                (2, "load", (None,)),  # 2 * i
+                (2, "store", (span(2, 1, 0, 1),)),
+                (3, "load", (None,)),  # stepped grid i + 1
+                (3, "store", (None,)),
+                (4, "load", (span(4, 1, 1, 1),)),  # unit-block tile.begin + 1
+                (4, "store", (span(4, 1, 0, 1),)),
             ],
+        )
+
+    @onlyOn(["cuda", "xpu"])
+    @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
+    def test_a_new_axis_indexes_no_dimension(self) -> None:
+        x = torch.empty(128, 64, device=DEVICE)
+        bound = new_axis_store.bind((x,))
+        host = bound.host_function
+        assert host is not None
+        with bound.env, host:
+            accesses = DeviceIRAnalysis.build(host.device_ir, bound.env).tile_accesses(
+                host.device_ir, bound.env, host
+            )
+            graph = build_tile_dependency_graph(
+                accesses, device_ir=host.device_ir, root_phases=(0, 0)
+            )
+        # y[None, tile_m, tile_n] writes rows [0, 32) by columns [0, 64): the
+        # entries after the new axis name dimensions 0 and 1, so root 1's read
+        # of columns [32, 64) reads it.
+        self.assertIn(
+            (0, 1, "y"),
+            [(e.producer_root, e.consumer_root, *e.tensor_names) for e in graph.edges],
         )
 
     @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
@@ -1116,27 +1150,19 @@ class TestTileDependency(TestCase):
             read_through_loop_carried_alias.bind((x,))
 
     def test_noninjective_regions_are_not_coordinate_disjoint(self) -> None:
-        for layout, left_interval, right_interval, second_dimension in (
-            (((2, 1), (0, 1), 0), (0, 1), (0, 1), (0, 1)),
-            (((2, 2), (1, 1), 0), (0, 2), (1, 3), (0, 2)),
-        ):
-            with self.subTest(layout=layout):
+        # Coordinate boxes apart are addresses apart only in an injective layout.
+        for injective in (False, True):
+            with self.subTest(injective=injective):
+                layout = ((2, 2), (2, 1), 0)
                 left = AllocationRegion(
-                    left_interval,
-                    False,
-                    layout,
-                    ((0, 1), second_dimension),
-                    True,
+                    (0, 2), False, layout, ((0, 1), (0, 2)), True, injective
                 )
                 right = AllocationRegion(
-                    right_interval,
-                    False,
-                    layout,
-                    ((1, 2), second_dimension),
-                    True,
+                    (1, 4), False, layout, ((1, 2), (0, 2)), True, injective
                 )
-
-                self.assertTrue(allocation_regions_may_overlap(left, right))
+                self.assertEqual(
+                    allocation_regions_may_overlap(left, right), not injective
+                )
 
     def test_diagonal_region_is_inexact(self) -> None:
         # x[tile, tile] reads only the diagonal blocks of the box its bounds span.
@@ -1150,11 +1176,32 @@ class TestTileDependency(TestCase):
                 shape=(16, 16),
                 strides=(16, 1),
                 block_ids=block_ids,
-                scales=(1, 1),
-                offsets=(0, 0),
             )
             region = _access_region(access, family)
             self.assertEqual(region.coordinates_are_exact, exact)
+
+    def test_a_clipped_run_of_whole_tiles_is_exact(self) -> None:
+        # One tile of 8 rows of a 16-row tensor: each task's run is clipped at
+        # the dimension (its loop's tile count is free), the union at the tiles.
+        access = dataclasses.replace(
+            _access(
+                0,
+                root=0,
+                kind="store",
+                shape=(16, 4),
+                strides=(4, 1),
+                block_ids=(10, None),
+            ),
+            spans=(
+                Span(10, sympy.Integer(8), sympy.Integer(0), sympy.Integer(16), 8),
+                Span(None, sympy.Integer(4), sympy.Integer(0)),
+            ),
+        )
+        region = _access_region(access, TaskFamily((TaskAxis(10, 8),)))
+        self.assertEqual(
+            (region.coordinate_bounds, region.coordinates_are_exact),
+            (((0, 8), (0, 4)), True),
+        )
 
     def test_source_phase_boundary_satisfies_allocation_dependency(self) -> None:
         plan = build_tile_dependency_graph(
@@ -1262,6 +1309,7 @@ class TestTileDependency(TestCase):
                     kind="load",
                     shape=(96,),
                     block_ids=(20,),
+                    extents=(64,),
                 ),
                 _access(
                     2,
@@ -1269,6 +1317,7 @@ class TestTileDependency(TestCase):
                     kind="store",
                     shape=(96,),
                     block_ids=(20,),
+                    extents=(64,),
                 ),
                 _access(
                     3,
@@ -1935,6 +1984,103 @@ class TestTileDependency(TestCase):
             partition.rekey_fine(Incidence.from_fibers(identity, keys_by_item=identity))
         )
 
+    def test_a_monotone_direction_holds_between_consecutive_integers(self) -> None:
+        """``_monotonicity``, the one monotonicity prover (scalar task orders,
+        hulls, clips): on random expressions of x and a held s (sums,
+        products, floor / ceiling, FloorDiv and Mod by numbers, Min / Max,
+        negations), as built and simplified, each direction it claims holds
+        between consecutive integers of x, at every s tried."""
+        import random
+
+        from torch.utils._sympy.functions import Identity
+        from torch.utils._sympy.functions import Max as SymbolicMax
+        from torch.utils._sympy.functions import Min as SymbolicMin
+
+        x, s = sympy.symbols("x s", integer=True)
+        rng = random.Random(0)
+        # Integer-valued, as indices are: a fraction only inside a floor.
+        fractions = [sympy.Rational(1, 2), sympy.Rational(-3, 2), sympy.Rational(2, 3)]
+
+        def expression(depth: int) -> sympy.Expr:
+            if depth == 0 or rng.random() < 0.2:
+                return rng.choice([x, x, s, sympy.Integer(rng.randint(-4, 4))])
+            a = expression(depth - 1)
+            c = rng.choice([-3, -2, -1, 1, 2, 3, 4])
+            return rng.choice(
+                [
+                    lambda: a + expression(depth - 1),
+                    lambda: c * a,
+                    lambda: -a,
+                    lambda: a * expression(depth - 1),
+                    lambda: sympy.floor(a * rng.choice(fractions)),
+                    lambda: sympy.ceiling(a / 2),
+                    lambda: FloorDiv(a, rng.choice([2, 3, -2])),
+                    lambda: sympy.Mod(a, 3),
+                    lambda: sympy.Min(a, expression(depth - 1)),
+                    lambda: sympy.Max(a, expression(depth - 1)),
+                    lambda: SymbolicMin(a, expression(depth - 1)),
+                    lambda: SymbolicMax(a, expression(depth - 1)),
+                ]
+            )()
+
+        claims = 0
+        for _ in range(400):
+            built = expression(4)
+            for e in (built, sympy.simplify(built)):
+                direction = _monotonicity(e, x)
+                if direction is None:
+                    continue
+                claims += 1
+                for held in (-2, 0, 3):
+                    values = [e.xreplace({x: v, s: held}) for v in range(-9, 10)]
+                    steps = [b - a for a, b in itertools.pairwise(values)]
+                    self.assertTrue(
+                        all(
+                            (step * direction >= 0) if direction else step == 0
+                            for step in steps
+                        ),
+                        (e, direction, held, values),
+                    )
+        self.assertGreater(claims, 200)
+        # A factor of unknown sign (torch's Identity of the held s) or none
+        # (I) proves no direction: 5 - x times it is not nondecreasing.
+        for unknown in (Identity(s), sympy.I):
+            self.assertIsNone(_monotonicity(unknown * (5 - x), x))
+
+    def test_only_an_emptying_clip_bounds_the_source_box(self) -> None:
+        """A one-element range clipped empty where its clip wins
+        (``[Max(c, b), b + 1)``, ``[b, Min(c, b + 1))``) keeps the source
+        points where it does not; a Min begin, ``[Min(c, b), b + 1)``, is
+        never empty and keeps every pair, as enumeration finds them."""
+        x = coordinate_axis_symbol(0)
+        source = CoordinateDomain.scalar(8, axis=0, kind="site")
+        target = CoordinateDomain.scalar(16, axis=1, kind="site")
+        for begin, end in (
+            (sympy.Max(3, x), x + 1),
+            (x, sympy.Min(3, x + 1)),
+            (sympy.Min(3, x), x + 1),
+            (sympy.Min(5, 2 * x), 2 * x + 1),
+        ):
+            relation = CoordinateRelation(
+                source,
+                target,
+                (_CoordinateRelationPiece(((0, 0, 8, 1),), ((1, begin, end, 1),)),),
+            )
+            pairs = {
+                (v, t)
+                for piece in relation.pieces
+                for ((_s, low, high, step),) in [piece.source_bounds_items]
+                for ((_t, first, stop, _),) in [piece.target_ranges]
+                for v in range(int(low), int(high), step)
+                for t in range(int(first.xreplace({x: v})), int(stop.xreplace({x: v})))
+            }
+            truth = {
+                (v, t)
+                for v in range(8)
+                for t in range(int(begin.xreplace({x: v})), int(end.xreplace({x: v})))
+            }
+            self.assertEqual(pairs, truth, (begin, end))
+
     def test_interval_hull_needs_provable_overlap(self) -> None:
         n = sympy.Symbol("n", integer=True, positive=True)
         m = sympy.Symbol("m", integer=True, positive=True)
@@ -2324,11 +2470,6 @@ class TestTileDependency(TestCase):
             (extent,),
             (1,),
             0,
-            (0,),
-            (10,),
-            (1,),
-            (0,),
-            (False,),
             False,
             True,
         )

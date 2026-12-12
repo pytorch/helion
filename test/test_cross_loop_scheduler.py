@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import itertools
 import re
@@ -21,7 +22,7 @@ import helion
 from helion import exc
 from helion._compiler import cross_loop_codegen
 from helion._compiler import cross_loop_scheduler
-from helion._compiler import footprint
+from helion._compiler import tile_dependency
 from helion._compiler.cross_loop_scheduler import ReadinessConsumer
 from helion._compiler.cross_loop_scheduler import ReadinessCounterPlan
 from helion._compiler.cross_loop_scheduler import ReadinessEvent
@@ -43,9 +44,11 @@ from helion._compiler.tile_dependency import DenseTaskOrder
 from helion._compiler.tile_dependency import DependencyObligation
 from helion._compiler.tile_dependency import Incidence
 from helion._compiler.tile_dependency import KeyPartition
+from helion._compiler.tile_dependency import Span
 from helion._compiler.tile_dependency import TileAccess
 from helion._compiler.tile_dependency import TileDependencyGraph
 from helion._compiler.tile_dependency import _CoordinateRelationPiece
+from helion._compiler.tile_dependency import block_symbol
 from helion._compiler.tile_dependency import build_tile_dependency_graph
 from helion._compiler.tile_dependency import coordinate_axis_symbol
 from helion._compiler.tile_dependency import instantiate_coordinate_domains
@@ -393,17 +396,24 @@ def _chunked_down(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 def test_a_rebuilt_counter_keeps_its_root_entry_wait() -> None:
     """Finalization rebuilds the counters it keeps once it drops a producer or
     a wait: a new producer tuple (a subset, here all of them; the counter then
-    carries order) and new consumers (their obligations may grow).  The K
-    loop's exact counter still reduces to the root-entry wait before the loop,
-    keyed by no K step, and still carries order."""
+    carries order) and new consumers (their obligations may grow), here with
+    equal copies of their relations.  The K loop's exact counter still reduces
+    to the root-entry wait before the loop, keyed by no K step, and still
+    carries order."""
     finalize = cross_loop_scheduler._without_counter_ordered_waits
 
     def rebuilt(counters: Any, *args: Any) -> Any:
         return tuple(
             dataclasses.replace(
                 plan,
-                producers=(*plan.producers,),  # a new tuple
-                consumers=tuple(dataclasses.replace(c) for c in plan.consumers),
+                producers=tuple(
+                    dataclasses.replace(p, incidence=copy.copy(p.incidence))
+                    for p in plan.producers
+                ),
+                consumers=tuple(
+                    dataclasses.replace(c, incidence=copy.copy(c.incidence))
+                    for c in plan.consumers
+                ),
                 carries_ordered_roots=True,
             )
             for plan in finalize(counters, *args)
@@ -591,10 +601,11 @@ def test_a_transitive_barrier_elides_only_a_later_read() -> None:
 def _writes_the_two_halves(x: torch.Tensor) -> torch.Tensor:
     (n,) = x.size()
     out = torch.empty_like(x)
-    for tile in hl.tile(n // 2, block_size=16):
-        out[tile] = x[tile] + 1
-    for tile in hl.tile(n // 2, block_size=16):
-        upper = n // 2 + tile.begin + hl.arange(16)
+    for tile in hl.tile(n // 32, block_size=1):
+        lower = tile.begin * 32 + hl.arange(16)
+        out[lower] = hl.load(x, [lower]) + 1
+    for tile in hl.tile(n // 32, block_size=1):
+        upper = tile.begin * 32 + 16 + hl.arange(16)
         out[upper] = hl.load(x, [upper]) * 2
     return out
 
@@ -603,8 +614,9 @@ def _writes_the_two_halves(x: torch.Tensor) -> torch.Tensor:
 @skipIfTileIR("TileIR does not support barrier operations")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_a_dependency_with_an_empty_relation_orders_nothing() -> None:
-    """The loops write the two halves of ``out``: their write-after-write
-    dependency's relation is empty, so neither waits on the other."""
+    """The loops write the two halves of each 32-element block of ``out``:
+    the roots' regions overlap, but their write-after-write dependency's
+    relation is empty, so neither waits on the other."""
     config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
     with cuda_metadata_trace():
         kernel = helion.kernel(_writes_the_two_halves, static_shapes=True)
@@ -1070,8 +1082,8 @@ def test_a_mixed_radix_needs_a_chain_of_divisors() -> None:
     x = coordinate_axis_symbol(0)
 
     def unknowns(*indices: sympy.Expr) -> Any:
-        return footprint._Unknowns.of(
-            domain, tuple(footprint.Range(i, i + 1) for i in indices)
+        return tile_dependency._Unknowns.of(
+            domain, tuple(tile_dependency.Range(i, i + 1) for i in indices)
         )
 
     chain = unknowns(FloorDiv(x, 24), PythonMod(x, 8), PythonMod(x, 4))
@@ -1583,19 +1595,22 @@ def _access(
         tensor_shape=(128,),
         tensor_strides=(1,),
         storage_offset=0,
-        subscript_dims=(0,),
-        subscript_affine_block_ids=(block_id,),
-        subscript_index_scales=(1,),
-        subscript_offsets=(0,),
-        subscript_is_scalar=(False,),
         has_explicit_mask=False,
         layout_is_symbolically_exact=exact,
-        subscript_is_full_slice=(False,),
-        subscript_static_extents=(),
+        layout_is_injective=True,
+        spans=(
+            Span(
+                block_id,
+                block_symbol(block_id),
+                sympy.Integer(0),
+                sympy.Integer(128),
+                block_symbol(block_id),
+            ),
+        ),
     )
 
 
-_engine_incidence = footprint.incidence
+_engine_incidence = tile_dependency.incidence
 
 
 def _tile_incidence(
@@ -1686,7 +1701,7 @@ def _configured_readiness_graph(
 class TestCrossLoopScheduler(TestCase):
     def setUp(self) -> None:
         super().setUp()
-        patcher = mock.patch.object(footprint, "incidence", _tile_incidence)
+        patcher = mock.patch.object(tile_dependency, "incidence", _tile_incidence)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -2629,7 +2644,7 @@ class TestCrossLoopScheduler(TestCase):
         self.assertEqual(plan.root_barrier_edges, frozenset(((0, 1),)))
         self.assertEqual(
             set(plan.barrier_reasons.values()),
-            {"the producer's tensor has a data-dependent shape, stride or offset"},
+            {"the producer's place in its allocation is unknown"},
         )
 
         dynamic = build_static_pipeline_plan(
@@ -2824,7 +2839,7 @@ class TestCrossLoopScheduler(TestCase):
             }
             self.assertEqual(
                 reasons[1],
-                "the producer's tensor has a data-dependent shape, stride or offset",
+                "the producer's place in its allocation is unknown",
             )
 
     def test_relation_budget_degrades_monotonically_to_root_barrier(self) -> None:

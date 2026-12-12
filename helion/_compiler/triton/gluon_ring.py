@@ -63,10 +63,9 @@ from ..cross_loop_codegen import _argument_allocations
 from ..cross_loop_codegen import _effect_kind
 from ..cross_loop_codegen import _is_load
 from ..cross_loop_codegen import _is_tl_call
+from ..cross_loop_codegen import _launch_writes
 from ..cross_loop_codegen import _may_write
-from ..cross_loop_codegen import _named_allocations
 from ..cross_loop_codegen import _stored_names
-from ..cross_loop_codegen import _written_allocations
 from ..cross_loop_codegen import peer_state
 from ..cross_loop_dsmem import CLUSTER_FLAG
 from ..cross_loop_dsmem import cluster_entry
@@ -1240,14 +1239,14 @@ class RingLowering:
         assert peer is not None
         mirror = peer.mirrors[access.allocation_id]
         lanes = mirror.lanes
-        strides = tagged_tile(state, tensor, access, lanes)
+        box = concrete_extents(indexing.block_shape)
+        strides = tagged_tile(state, tensor, access, lanes, box)
         descriptor = self._descriptor(tensor, indexing, swizzle)
         if descriptor.permutation is not None or not swizzle:
             raise TaggedPeerFallback(
                 f"T6: {access.tensor_name}: a ring operand not in an unpermuted, "
                 "swizzled slot"
             )
-        box = concrete_extents(indexing.block_shape)
         last = tensor.ndim - 1
         rows = [dim for dim in range(last) if box[dim] != 1]
         presence, chunk, chunks = -1, 1, 1
@@ -1965,18 +1964,18 @@ class RingLowering:
         return replaced
 
     def _group(self, node: torch.fx.Node, tensor: torch.Tensor) -> int | None:
-        """Ungated if nothing writes the load's allocation, gated if only other
-        roots do and waits a producer can keep order the roots
-        (``_waits_order_roots``), else None (a plain load)."""
+        """Ungated if nothing writes the load's allocation (``_launch_writes``),
+        gated if only other roots do and waits a producer can keep order the
+        roots (``_waits_order_roots``), else None (a plain load)."""
         allocation = _allocation(tensor)
-        if (roots := _roots()) is None:
-            return None if allocation in _written_allocations() else _UNGATED
+        if (written := _launch_writes()) is not None and allocation not in written:
+            return _UNGATED
+        if written is None or (roots := _roots()) is None:
+            return None
         writers = roots.get(allocation, (set(), set()))[0]
         graph = HostFunction.current().device_ir.tile_dependency_graph
         own = {graph.accesses[i].root for i in node.meta[TILE_ACCESS_META]}  # pyrefly: ignore [missing-attribute]
-        if not writers:
-            return _UNGATED
-        if writers & own or not _waits_order_roots(self.device_function):
+        if not writers or writers & own or not _waits_order_roots(self.device_function):
             return None
         return _GATED
 
@@ -4189,19 +4188,13 @@ def _with_skips(
     return kept
 
 
-def _written_tensors(body: list[ast.stmt], device_function: DeviceFunction) -> set[str]:
-    """Tensor arguments the kernel writes (device IR) or hands to impure asm."""
+def _written_tensors(device_function: DeviceFunction) -> set[str]:
+    """Tensor arguments the kernel writes (``_launch_writes``: all of them for a
+    write that may reach any), whose reads a partition may race with.  (The
+    compiler's own sync state, a grid barrier's semaphore, carries no data.)"""
     storage = _argument_allocations(device_function)
-    written = _written_allocations()
-    for call in (n for s in body for n in ast.walk(s) if isinstance(n, ast.Call)):
-        # Outlined helpers' stores are in the device IR.
-        if not isinstance(call.func, ast.Attribute):
-            continue
-        if call.func.attr.startswith("gdc_") or _is_tl_call(call, None, _MODULES):
-            continue
-        if _may_write(call):
-            written |= _named_allocations(call, storage)
-    return {name for name, key in storage.items() if key in written}
+    written = _launch_writes()
+    return {name for name, key in storage.items() if written is None or key in written}
 
 
 def _scalar_form(statement: ast.stmt, roles: dict[str, SyncRole]) -> ast.stmt:
@@ -4242,7 +4235,7 @@ def _partition(
             ast.Load(),
         )
     )
-    written = _written_tensors(body, body_slice.device_function)
+    written = _written_tensors(body_slice.device_function)
     if body_slice.gated:
         written -= _ordered_tensors(body_slice.device_function)
     return partition, (_names(module) - sources) & written

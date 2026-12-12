@@ -896,20 +896,20 @@ def _compact_nested_loop_counters_for_schedule(
             result.append(plan)
             continue
         event = readiness_graph.events[event_id]
-        # The event's endpoints by their relations: dropping barrier- or
-        # counter-ordered producers and waits rebuilds a kept counter's
-        # producers (a subset of the event's) and consumers (new objects, the
-        # same incidences); the quotients below are built from the plan's.
+        # The event's endpoints by their relations (equal, not the same
+        # objects): dropping barrier- or counter-ordered producers and waits
+        # rebuilds a kept counter's producers (a subset of the event's) and
+        # consumers; the quotients below are built from the plan's.
         incidences = {
             (producer.producer_root, producer.producer_site_id): producer.incidence
             for producer in event.producers
         }
         if (
             not 0 <= consumer.consumer_id < len(event.consumers)
-            or event.consumers[consumer.consumer_id].incidence is not consumer.incidence
+            or event.consumers[consumer.consumer_id].incidence != consumer.incidence
             or any(
                 incidences.get((producer.producer_root, producer.producer_site_id))
-                is not producer.incidence
+                != producer.incidence
                 for producer in plan.producers
             )
             or consumer.consumer_site_id is None
@@ -1764,11 +1764,11 @@ def _whole_axis_lowerings(
     # every producer: the groups keep their own keys instead.
     if whole is not None and not (
         len(groups) > 1
-        and lowering_relations[0] is event.producers
+        and lowering_relations[0] == event.producers
         and whole[0][0].incidence.items_by_key.source_domain.size == 1
     ):
         return [whole]
-    if lowering_relations[0] is not event.producers:
+    if lowering_relations[0] != event.producers:
         return [lowering_relations]
     result = [lowering_relations]
     if len(groups) < 2:
@@ -1800,6 +1800,21 @@ def _whole_axis_lowerings(
     return result
 
 
+def _kept_axes(
+    domain: CoordinateDomain, kept: tuple[int, ...], identity: int | None
+) -> tuple[CoordinateDomain, KeyPartition]:
+    """The event domain of ``domain``'s ``kept`` axes under ``identity``, and
+    the projection onto it (a subdomain of the same counts always has one)."""
+    counts = domain.axis_count_expressions
+    coarse = CoordinateDomain(
+        kept,
+        tuple((axis, counts[axis]) for axis in kept),
+        kind="event",
+        identity=identity,
+    )
+    return coarse, cast("KeyPartition", KeyPartition.projection(domain, coarse))
+
+
 def _coarsen_for_whole_axis_consumers(
     event: ReadinessEvent,
     lowering_relations: tuple[
@@ -1822,16 +1837,7 @@ def _coarsen_for_whole_axis_consumers(
     kept = tuple(axis for axis in domain.axis_order if axis not in spanned)
     if not spanned or not kept:
         return None
-    counts = dict(domain.axis_counts_items)
-    coarse_domain = CoordinateDomain(
-        axis_order=kept,
-        axis_counts_items=tuple((axis, counts[axis]) for axis in kept),
-        kind="event",
-        identity=event.event_id,
-    )
-    partition = KeyPartition.projection(domain, coarse_domain)
-    if partition is None:
-        return None
+    coarse_domain, partition = _kept_axes(domain, kept, event.event_id)
     # A consumer needs only its key per task, not a per-key consumer count, so a
     # consumer whose incidence does not coarsen uniformly takes its projected keys.
     known_consumers: dict[int, Incidence] = {}
@@ -1868,17 +1874,7 @@ def _keyed_canonically(
         endpoint.incidence for endpoint in (*plan.producers, *plan.consumers)
     ]
     if kept != domain.axis_order:
-        partition = KeyPartition.projection(
-            domain,
-            CoordinateDomain(
-                kept,
-                tuple((axis, counts[axis]) for axis in kept),
-                kind="event",
-                identity=domain.identity,
-            ),
-        )
-        if partition is None:
-            return None
+        _coarse, partition = _kept_axes(domain, kept, domain.identity)
         incidences = [
             None if incidence is None else incidence.coarsen(partition)
             for incidence in incidences
@@ -3916,19 +3912,8 @@ def build_static_pipeline_plan(
     trailing_roots = frozenset(
         range(max(synchronized_roots, default=-1) + 1, len(root_task_orders))
     )
-    dependency_graph = dataclasses.replace(
-        dependency_graph,
-        edges=tuple(
-            dataclasses.replace(edge, access_dependencies=local)
-            for edge in dependency_graph.edges
-            if (
-                local := tuple(
-                    dependency
-                    for dependency in edge.access_dependencies
-                    if dependency_graph.transport(dependency) == "counter"
-                )
-            )
-        ),
+    dependency_graph = dependency_graph.with_dependencies(
+        lambda d: dependency_graph.transport(d) == "counter"
     )
     symbolic_dependencies = instantiate_symbolic_dependencies(
         dependency_graph,
@@ -3951,19 +3936,8 @@ def build_static_pipeline_plan(
         symbolic_dependencies = tuple(
             d for d in symbolic_dependencies if d.dependency_id not in vacuous
         )
-        dependency_graph = dataclasses.replace(
-            dependency_graph,
-            edges=tuple(
-                dataclasses.replace(edge, access_dependencies=kept)
-                for edge in dependency_graph.edges
-                if (
-                    kept := tuple(
-                        dependency
-                        for dependency in edge.access_dependencies
-                        if dependency.dependency_id not in vacuous
-                    )
-                )
-            ),
+        dependency_graph = dependency_graph.with_dependencies(
+            lambda d: d.dependency_id not in vacuous
         )
 
     def plan_for(
