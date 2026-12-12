@@ -228,6 +228,8 @@ class _Loop:
     taken: collections.Counter[object] = dataclasses.field(
         default_factory=collections.Counter
     )
+    # An unrolled loop's remainder: the main loop's loop buffers (``loop_buffer``).
+    lent: list[Any] | None = None
 
 
 _STATE: dict[int, _Meta] = {}
@@ -457,6 +459,10 @@ class HelionGluonSemantic(GluonSemantic):
             keys = {y.handle.id(), *itertools.islice(self.meta, new, None)}
             made.append((y, {k: dataclasses.replace(self.meta[k]) for k in keys}))
             return y
+        return self._take(loop, key, made, shared)
+
+    def _take(self, loop: _Loop, key: object, made: list[Any], shared: bool) -> Any:
+        """The next of ``made`` the trace of ``loop``'s body takes (``_ahead``)."""
         loop.taken[key] += not shared
         if (index := loop.taken[key] - 1 if not shared else 0) >= len(made):
             return None
@@ -523,12 +529,16 @@ class HelionGluonSemantic(GluonSemantic):
 
     def loop_buffer(self, element_ty: Any, shape: Any, layout: Any) -> Any:
         """Shared memory allocated ahead of the innermost loop being traced: the
-        dry run allocates, the body takes them in the same order."""
+        dry run allocates, the body takes them in the same order.  An unrolled
+        loop's remainder takes its main loop's (from its first unrolled step's),
+        which the main loop's last MMAs may still read: one set per loop."""
         shape = [gl._unwrap_if_constexpr(s) for s in shape]
         allocate = functools.partial(
             super().allocate_shared, element_ty, shape, layout, None
         )
         loops = self.generator._hl_loops
+        if loops and loops[-1].lent is not None:
+            return self._take(loops[-1], "buffer", loops[-1].lent, False)
         return self._ahead(loops[-1], "buffer", allocate) if loops else allocate()
 
     def _copy(self, value: Any, layout: Any) -> Any:
@@ -1409,6 +1419,8 @@ def install(enabled: Any) -> None:
             self.semantic = HelionGluonSemantic(self.builder, self)
         # Loops being traced, the ``if`` and the loop carries being traced.
         self._hl_loops, self._hl_if, self._hl_carry = [], None, None
+        # The loop last traced, and the next one's ``_Loop.lent``.
+        self._hl_last, self._hl_lent = None, None
 
     def _verify_loop_carried_variable(
         self: Any, name: str, loop_val: Any, live_val: Any
@@ -1457,15 +1469,19 @@ def install(enabled: Any) -> None:
             if not isinstance(self.semantic, HelionGluonSemantic):
                 return visit(self, node)
             if isinstance(node, ast.For) and (loops := _unrolled(self, node)):
-                for loop in loops:
-                    self.visit(loop)
+                main, remainder = loops
+                self.visit(main)
+                self._hl_lent = self._hl_last.ahead.setdefault("buffer", [])
+                self.visit(remainder)
                 return None
             invariant = {v.handle.id() for v in self.lscope.values() if _is_block(v)}
-            self._hl_loops.append(_Loop(self._get_insertion_point_and_loc(), invariant))
+            loop = _Loop(self._get_insertion_point_and_loc(), invariant)
+            loop.lent, self._hl_lent = self._hl_lent, None
+            self._hl_loops.append(loop)
             try:
                 return visit(self, node)
             finally:
-                self._hl_loops.pop()
+                self._hl_last = self._hl_loops.pop()
 
         return visit_node
 
@@ -1488,8 +1504,10 @@ def install(enabled: Any) -> None:
         try:
             names, handles, tys = find_carries(self, node, liveins, ignore)
         finally:
-            # The loop op goes at the insertion point next: no hoisting there after.
+            # The loop op goes at the insertion point next: no hoisting there after
+            # (the body's trace takes what the dry run took again).
             self._hl_loops[-1].open = False
+            self._hl_loops[-1].taken.clear()
             # The dry run's ops are erased: forget their values (their addresses get reused) and uses.
             for k in set(_STATE) - keys:
                 del _STATE[k]
