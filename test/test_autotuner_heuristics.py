@@ -4595,6 +4595,7 @@ class TestHeuristicRegistry(TestCase):
                 "metal_slice_epilogue",
                 "metal_threaded_partial_reduction",
                 "metal_row_carry",
+                "metal_merge_rows",
             ),
         }
         for backend, names in expected.items():

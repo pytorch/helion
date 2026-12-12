@@ -821,6 +821,7 @@ class MetalBackend(Backend):
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic
+        from .merge_rows_heuristic import MetalMergeRowsHeuristic
         from .mpp_chain_heuristic import MetalMppChainHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
@@ -866,6 +867,7 @@ class MetalBackend(Backend):
             MetalSliceEpilogueHeuristic,
             MetalThreadedPartialReductionHeuristic,
             MetalRowCarryHeuristic,
+            MetalMergeRowsHeuristic,
         )
 
     _ACC_TYPE: ClassVar[dict[torch.dtype, str]] = {
