@@ -243,12 +243,13 @@ def enforce_dot_requirements(
     from ..autotuner.config_spec import SMALL_DIM_BLOCK_SIZE_OVERSHOOT
 
     env = CompileEnvironment.current()
-    a, b, c = min_dot_size(lhs.device, *(mma_dtypes or (lhs.dtype, rhs.dtype)))
+    floor = min_dot_size(lhs.device, *(mma_dtypes or (lhs.dtype, rhs.dtype)))
+    # The default config keeps min_dot_size; the search may go below it where
+    # the backend's lowerings take smaller tiles.
+    search = env.backend.min_dot_search_size(floor)
     # M and N are the output tile dims; K is the contraction loop.
-    for shape, min_size, is_output_dim in (
-        (m, a, True),
-        (n, b, True),
-        (k, c, False),
+    for shape, min_size, search_min, is_output_dim in zip(
+        (m, n, k), floor, search, (True, True, False), strict=True
     ):
         block_idx = env.get_block_id(shape)
         if block_idx is not None:
@@ -263,7 +264,11 @@ def enforce_dot_requirements(
                     min_size = min(min_size, bspec.size_hint)
                 except KeyError:
                     pass
-            env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)
+            block = env.block_sizes[block_idx]
+            block.update_min_block(min(search_min, min_size), allow_flattened=True)
+            if search_min < min_size:
+                # The search goes below min_dot_size: the default keeps it.
+                block.update_default_floor(min_size)
             # Let the autotuner try output block sizes larger than a small matmul
             # dimension: masked rows/cols can map to a more efficient MMA tile
             # (on the backends whose lowerings pad such tiles).

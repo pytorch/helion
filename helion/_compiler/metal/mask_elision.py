@@ -92,8 +92,10 @@ class MetalRetry(RetryPolicy):
     (``mpp_lines.publish_lines``), and one whose roots, fitted alone, launch
     more threads together than the budget, or whose roots, planned apart,
     are refused, with every root's tiles counted together
-    (``RootsOverLaunch``, ``joint_roots``); ``MatmulFallback`` handles the
-    rest."""
+    (``RootsOverLaunch``, ``joint_roots``).  A refused config with a block
+    under its default's floor is generated again, once, with the floor's
+    blocks (``search_surface.floored``), the tiles it had before the search
+    went below the floor; ``MatmulFallback`` handles the rest."""
 
     signals = (
         MaskElisionRefuted,
@@ -109,6 +111,7 @@ class MetalRetry(RetryPolicy):
         from .search_surface import MatmulFallback
 
         self._matmul = MatmulFallback()
+        self._floored = False
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
@@ -181,6 +184,22 @@ class MetalRetry(RetryPolicy):
                 return None
             backend.invariant_views = True
             return config
+        if isinstance(signal, BackendUnsupported) and not (
+            caller_graphs or self._floored
+        ):
+            # A refused config with a block under its default's floor is
+            # generated again with the floor's blocks first, its other
+            # values as normalized: the tiles the floor of 16 gave it, which
+            # compiled, before the search reached 8.  Then the matmul
+            # fallback goes on from there.
+            self._floored = True
+            from ..compile_environment import CompileEnvironment
+            from .search_surface import floored
+
+            raised = floored(CompileEnvironment.current().config_spec, config.config)
+            if raised is not None:
+                backend.joint_roots = False
+                return raised
         fallback = self._matmul.repair(signal, config, caller_graphs=caller_graphs)
         if fallback is not None:
             backend.joint_roots = False
