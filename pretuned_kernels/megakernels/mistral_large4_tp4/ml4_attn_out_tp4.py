@@ -68,6 +68,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.inkling2_small._common import _scale_tile
 from pretuned_kernels.megakernels.mistral_large4_tp4 import _setup
@@ -106,7 +107,6 @@ CONFIG = {
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
     "num_stages": 3,
-    "cross_loop_inband_protocol": ["lamport"],
 }
 
 
@@ -124,9 +124,7 @@ def mk_config(bound) -> helion.Config:
         config["num_stages"] = 2
     # Lamport for every in-band transport of the binding (the all-reduce, and with
     # ``route`` the ranks' router terms).
-    config["cross_loop_inband_protocol"] = ["lamport"] * len(
-        default["cross_loop_inband_protocol"]
-    )
+    config["cross_loop_transport"] = lamport_transports(bound)
     # the router fold's residual-term tasks take every row (one pow2 box of them);
     # its attention-term tasks too at 64 rows (past 32: fewer, longer tasks)
     rows_box = max(16, 1 << (int(bound.fake_args[0].size(0)) - 1).bit_length())

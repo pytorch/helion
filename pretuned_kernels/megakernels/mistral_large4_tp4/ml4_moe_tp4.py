@@ -78,6 +78,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_tile
@@ -873,9 +874,6 @@ def mk_config(bound) -> helion.Config:
     tokens = int(bound.fake_args[0].size(0))
     # (Lamport for every in-band transport the binding has: a 256-row binding has
     # no Lamport candidate)
-    inband = bound.config_spec.default_config().config.get(
-        "cross_loop_inband_protocol", []
-    )
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
@@ -884,7 +882,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_inband_protocol=["lamport"] * len(inband),
+        cross_loop_transport=lamport_transports(bound),
     )
 
 
