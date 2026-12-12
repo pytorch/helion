@@ -189,6 +189,16 @@ METAL_BLOCKED_SLICES = "metal_blocked_slices"
 #: overflow where adding lane by lane to the target would not.
 METAL_ATOMIC_COMBINE = "metal_atomic_combine"
 
+#: Whether a later tile loop over the same tiles as an earlier one reads the
+#: earlier loop's loads from registers rather than from memory
+#: (``tile_stash``): the earlier loop keeps each value in a per-thread array,
+#: and both loops are unrolled whole so its indices are constants.  Off, the
+#: default and the meaning of a config without the key, the later loop loads
+#: again, as before the key.  On an M5 Max, softmax over 4096 rows of 2176
+#: fp16 values, a row of 128-element tiles per threadgroup on a SIMD group,
+#: ran in 35.5 us stashed against 45.5 us reloading (MLX: 36.1 us).
+METAL_TILE_STASH = "metal_tile_stash"
+
 #: The most lanes per thread ``metal_lane_walk`` keeps a row in, at the
 #: config's threadgroup budget: past it the row rolls, as a vocabulary-wide
 #: one (202048 elements, 198 lanes on 1024 threads) does.  Each lane holds
@@ -330,6 +340,11 @@ class MetalKernelFacts:
     #: whose target's layout does not rule out that two indices name one
     #: element (``atomic_ops.lane_distinct``).
     atomic_collisions: bool = False
+    #: Whether the kernel's row grid walks one extent in two or more sibling
+    #: tile loops (``sibling_row_loop_blocks``), whose later loops may read
+    #: an earlier one's loads from registers: ``metal_tile_stash``.  Static
+    #: shapes only, where the loops' bounds are literals.
+    tile_stash: bool = False
 
 
 def op_dim(size: int, extent: int | None, edge: int = 8) -> int:
@@ -458,6 +473,11 @@ def metal_blocked_slices(config: Mapping[str, object]) -> bool:
 def metal_atomic_combine(config: Mapping[str, object]) -> bool:
     """The config's ``metal_atomic_combine``, False when it has none."""
     return config.get(METAL_ATOMIC_COMBINE, False) is True
+
+
+def metal_tile_stash(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_tile_stash``, False when it has none."""
+    return config.get(METAL_TILE_STASH, False) is True
 
 
 def metal_lane_walk(config: Mapping[str, object]) -> bool:
@@ -964,6 +984,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FLAT_THREADGROUP,
             METAL_BLOCKED_SLICES,
             METAL_ATOMIC_COMBINE,
+            METAL_TILE_STASH,
         }
     )
 
@@ -981,9 +1002,11 @@ class MetalSearchSurface(BackendSearchSurface):
         a reduction's row is wider than its threads and narrow enough to
         walk in lanes (:func:`lane_walk_blocks`); ``metal_blocked_slices``
         where a reduction dim may be walked in lanes; ``metal_atomic_combine``
-        where the kernel has atomic adds; and ``metal_mpp_stage_nibbles`` and
-        ``metal_flat_threadgroup`` where an MPP matmul's operand is the 4-bit
-        view of signed codes beside an int8 operand."""
+        where the kernel has atomic adds; ``metal_tile_stash`` where a row
+        grid of static shapes walks one extent in sibling tile loops; and
+        ``metal_mpp_stage_nibbles`` and ``metal_flat_threadgroup`` where an
+        MPP matmul's operand is the 4-bit view of signed codes beside an int8
+        operand."""
         fields: dict[str, ConfigSpecFragment] = {}
         if kernel_facts(config_spec).tile_barrier:
             fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
@@ -995,6 +1018,8 @@ class MetalSearchSurface(BackendSearchSurface):
             # The first choice is the default.
             on = kernel_facts(config_spec).atomic_collisions
             fields[METAL_ATOMIC_COMBINE] = EnumFragment((on, not on))
+        if kernel_facts(config_spec).tile_stash:
+            fields[METAL_TILE_STASH] = EnumFragment((False, True))
         if kernel_facts(config_spec).nibble_matmuls:
             fields[METAL_MPP_STAGE_NIBBLES] = EnumFragment(
                 METAL_MPP_STAGE_NIBBLES_CHOICES
@@ -1044,11 +1069,12 @@ class MetalSearchSurface(BackendSearchSurface):
         """The default config leaves ``metal_matmul``, ``metal_barrier``,
         ``metal_tabulate_max_entries``, ``metal_lane_walk``,
         ``metal_mpp_stage_nibbles``, ``metal_flat_threadgroup``,
-        ``metal_blocked_slices``, an off ``metal_atomic_combine`` and
-        unstaged ``range_num_stages`` out, as before they were searched: a
-        config without them means MPP, a per-tile barrier where one applies,
-        no tables, rolled wide rows, 4-bit views read in place, the layout's
-        own threadgroup, strided slice lanes, a lane's own atomic adds and no
+        ``metal_blocked_slices``, an off ``metal_atomic_combine``,
+        ``metal_tile_stash`` and unstaged ``range_num_stages`` out, as before
+        they were searched: a config without them means MPP, a per-tile
+        barrier where one applies, no tables, rolled wide rows, 4-bit views
+        read in place, the layout's own threadgroup, strided slice lanes, a
+        lane's own atomic adds, tile loops that load again and no
         prefetch."""
         if not metal_lane_walk(config.config):
             config.config.pop(METAL_LANE_WALK, None)
@@ -1056,6 +1082,8 @@ class MetalSearchSurface(BackendSearchSurface):
             config.config.pop(METAL_BLOCKED_SLICES, None)
         if not metal_atomic_combine(config.config):
             config.config.pop(METAL_ATOMIC_COMBINE, None)
+        if not metal_tile_stash(config.config):
+            config.config.pop(METAL_TILE_STASH, None)
         if metal_mpp_stage_nibbles(config.config) == 0:
             config.config.pop(METAL_MPP_STAGE_NIBBLES, None)
         if metal_mpp_stage_buffers(config.config) == 1:
@@ -1280,6 +1308,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FLAT_THREADGROUP,
             METAL_BLOCKED_SLICES,
             METAL_ATOMIC_COMBINE,
+            METAL_TILE_STASH,
         ):
             value = config.get(key)
             if value is not None and not isinstance(value, bool):
