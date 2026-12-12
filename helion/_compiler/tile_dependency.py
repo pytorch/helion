@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import enum
+import functools
 import hashlib
 import itertools
 import logging
@@ -10,6 +12,7 @@ import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
+from typing import TypeVar
 from typing import cast
 
 import sympy
@@ -17,14 +20,32 @@ import torch
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Max as SymbolicMax
 from torch.utils._sympy.functions import Min as SymbolicMin
+from torch.utils._sympy.functions import PythonMod
+from torch.utils._sympy.numbers import int_oo
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import exc
+from .compile_environment import CompileEnvironment
+from .compile_environment import shape_env_var_hints
+from .host_function import HostFunction
+from .variable_origin import BlockSizeOrigin
+from .variable_origin import GridOrigin
+from .variable_origin import TensorSizeOrigin
+from .variable_origin import TensorStrideOrigin
+from .variable_origin import TileCountOrigin
+from .variable_origin import TileEndOrigin
+from .variable_origin import TileExtentOrigin
+from .variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .device_ir import DeviceIR
+    from .device_ir import GraphInfo
 
 log = logging.getLogger(__name__)
 
@@ -32,7 +53,6 @@ TILE_DEPENDENCY_SITE_IDS_META = "_tile_dependency_site_ids"
 TILE_DEPENDENCY_SITE_ID_ATTR = "_tile_dependency_site_id"
 # FX node meta key: the TileAccess ids a memory op contributes.
 TILE_ACCESS_META = "tile_access_ids"
-_ALLOCATION_ADDRESS_AXIS = -1
 _MAX_RELATION_PIECES = 4_096
 _MAX_RELATION_PRODUCT_STATES = 65_536
 # Caps the tagged words each rank pushes per buffer, which bounds its mailbox (two
@@ -43,30 +63,12 @@ DependencyObligation = tuple[int, int | None, int | None]
 # tagged words a producer pushes into every rank's mirror of its tile.
 Transport = Literal["cluster", "counter", "inband", "peer_counter", "tagged"]
 IntegerExpression = Any
+_F = TypeVar("_F", bound="Callable[..., object]")
 RelationBounds = tuple[tuple[int, IntegerExpression, IntegerExpression, int], ...]
 ConcreteRelationBounds = tuple[tuple[int, int, int, int], ...]
 TargetRanges = tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...]
 RectangularAxis = tuple[int, int, Literal["block", "quotient"], int]
 RectangularFiberSpec = tuple[tuple[RectangularAxis, ...], tuple[int, ...]]
-AffineSubscriptRange = tuple[
-    tuple[tuple[int, IntegerExpression, int], ...],
-    IntegerExpression,
-    IntegerExpression,
-    int,
-]
-# Per allocation axis, the view dimensions it linearizes: (dimension, size,
-# stride in axis units), outermost first.
-_AxisRuns = tuple[tuple[tuple[int, IntegerExpression, int], ...], ...]
-_AccessLayout = tuple[
-    tuple[sympy.Expr, ...],
-    tuple[sympy.Expr, ...],
-    sympy.Expr,
-    sympy.Expr | None,
-    tuple[int, ...] | None,
-    dict[int, int] | None,
-]
-_DenseAccessCodec = tuple[int, int, sympy.Expr, tuple[tuple[int, sympy.Expr], ...]]
-_AccessMap = tuple["CoordinateRelation", _DenseAccessCodec | None]
 
 
 def _relation_product_is_within_budget(*factor_sizes: int) -> bool:
@@ -84,7 +86,9 @@ def _relation_product_is_within_budget(*factor_sizes: int) -> bool:
 
 
 def _positive_integer_shift_is_nonnegative(expression: sympy.Expr) -> bool:
-    """Prove a small polynomial nonnegative over positive integer symbols."""
+    """Prove a small polynomial nonnegative over positive integer symbols and
+    nonnegative others: shifted to nonnegative variables, its coefficients
+    are."""
     positive_symbols = tuple(
         sorted(
             (
@@ -100,6 +104,12 @@ def _positive_integer_shift_is_nonnegative(expression: sympy.Expr) -> bool:
     if not positive_symbols:
         return False
     positive = frozenset(positive_symbols)
+    # Nonnegative coefficients bound it only over nonnegative variables.
+    if not all(
+        symbol in positive or symbol.is_nonnegative  # pyrefly: ignore [missing-attribute]
+        for symbol in expression.free_symbols
+    ):
+        return False
 
     def expansion_bound(node: sympy.Basic) -> int | None:
         if not node.free_symbols:
@@ -157,6 +167,36 @@ def _positive_integer_shift_is_nonnegative(expression: sympy.Expr) -> bool:
     )
 
 
+_MEMOIZED: list[functools._lru_cache_wrapper[object]] = []
+
+
+def _memoized(function: _F) -> _F:
+    """``function`` (pure, of hashable relation terms: expressions, domains,
+    pieces) with its answers kept: the scheduler asks each relation the same
+    questions many times.  An unhashable argument is answered uncached;
+    forget_memoized() drops the answers.  A plan starts afresh, so an earlier
+    compile's answers never reach it; the last compile's (and its environment,
+    through known_nonnegative) stay until the next plan."""
+    cached = functools.lru_cache(maxsize=1 << 16)(function)
+    _MEMOIZED.append(cached)
+
+    @functools.wraps(function)
+    def call(*args: object, **kwargs: object) -> object:
+        try:
+            hash((args, tuple(kwargs.items())))
+        except TypeError:
+            return function(*args, **kwargs)
+        return cached(*args, **kwargs)
+
+    return cast("_F", call)
+
+
+def forget_memoized() -> None:
+    for cached in _MEMOIZED:
+        cached.cache_clear()
+
+
+@_memoized
 def _is_provably_nonnegative(
     expression: sympy.Expr,
     prove_nonnegative: Callable[[sympy.Expr], bool] | None,
@@ -315,6 +355,7 @@ def _projected_floor_range(
     )
 
 
+@_memoized
 def _analyze_integer_expression(
     expression: sympy.Expr,
     domain: CoordinateDomain | None = None,
@@ -369,7 +410,7 @@ def _analyze_integer_expression(
             return sympy.sympify(begin), sympy.sympify(
                 begin + (end - begin - 1) // step * step
             )
-        if isinstance(value, sympy.Mod) and len(value.args) == 2:
+        if isinstance(value, (sympy.Mod, PythonMod)) and len(value.args) == 2:
             dividend, modulus = value.args
             if not isinstance(modulus, sympy.Integer) or modulus <= 0:
                 return None
@@ -497,7 +538,7 @@ def _analyze_integer_expression(
         interval = bounds(rebuilt)
         if interval is not None and sympy.simplify(interval[1] - interval[0]) == 0:  # pyrefly: ignore[unsupported-operation]
             return sympy.simplify(interval[0])
-        if rebuilt.func is sympy.Mod and len(children) == 2:
+        if rebuilt.func in (sympy.Mod, PythonMod) and len(children) == 2:
             child = bounds(cast("sympy.Expr", children[0]))
             in_range = (
                 child is not None
@@ -509,7 +550,7 @@ def _analyze_integer_expression(
                 )
             )
             return cast("sympy.Expr", children[0]) if in_range else rebuilt
-        if rebuilt.has(sympy.Mod):
+        if rebuilt.has(sympy.Mod, PythonMod):
             return rebuilt
         if rebuilt.func not in (sympy.Min, sympy.Max):
             return sympy.simplify(rebuilt)
@@ -517,13 +558,18 @@ def _analyze_integer_expression(
         if None in intervals:
             return rebuilt
         concrete = cast("tuple[tuple[sympy.Expr, sympy.Expr], ...]", intervals)
-        side, operation = (
-            (1, operator.le) if rebuilt.func == sympy.Min else (0, operator.ge)
-        )
+        smaller = rebuilt.func == sympy.Min
         for index, child in enumerate(children):
+            # A symbolic comparison has no truth value: prove it instead.
             if all(
-                # pyrefly: ignore [bad-argument-type]
-                operation(concrete[index][side], other[1 - side])
+                _is_provably_nonnegative(
+                    # pyrefly: ignore [unsupported-operation]
+                    other[0] - concrete[index][1]
+                    if smaller
+                    # pyrefly: ignore [unsupported-operation]
+                    else concrete[index][0] - other[1],
+                    None,
+                )
                 for other_index, other in enumerate(concrete)
                 if other_index != index
             ):
@@ -801,6 +847,175 @@ class _CoordinateRelationPiece:
         )
 
 
+def _recombined(expression: sympy.Expr) -> sympy.Expr:
+    """Euclid at one sum: d * (x // d) + x % d is x."""
+    while (collapsed := _exact_quotient_remainder_replacement(expression)) is not None:
+        expression = collapsed
+    return expression
+
+
+@_memoized
+def _canonical_piece(
+    piece: _CoordinateRelationPiece, source_domain: CoordinateDomain
+) -> _CoordinateRelationPiece:
+    """Equal pieces spelled alike: a strided range of one element has step 1,
+    a Min/Max, whole bound or inside one, drops the arguments the source box
+    proves never win, and a quotient or remainder whose value the source box
+    fixes (or, for a remainder, keeps below its modulus) folds."""
+
+    def one_element(
+        ranges: tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...],
+    ) -> tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...]:
+        return tuple(
+            (axis, begin, begin + 1, 1)  # pyrefly: ignore [unsupported-operation]
+            if step != 1
+            and (width := end - begin).is_Integer  # pyrefly: ignore [unsupported-operation]
+            and 0 < width <= step
+            else (axis, begin, end, step)
+            for axis, begin, end, step in ranges
+        )
+
+    clips = (sympy.Min, sympy.Max, SymbolicMin, SymbolicMax)
+
+    def unclipped(expression: sympy.Expr) -> sympy.Expr:
+        smaller = expression.func in (sympy.Min, SymbolicMin)
+        arguments = cast("tuple[sympy.Expr, ...]", expression.args)
+        intervals = [
+            _logical_expression_bounds(argument, source_domain, source_bounds)
+            for argument in arguments
+        ]
+        kept = [
+            argument
+            for index, (argument, interval) in enumerate(
+                zip(arguments, intervals, strict=True)
+            )
+            if interval is None
+            or not any(
+                other is not None
+                and other_index != index
+                and _is_provably_nonnegative(
+                    # pyrefly: ignore [unsupported-operation]
+                    interval[0] - other[1] if smaller else other[0] - interval[1],
+                    None,
+                )
+                and (other_index < index or other != interval)
+                for other_index, other in enumerate(intervals)
+            )
+        ]
+        return kept[0] if len(kept) == 1 else cast("sympy.Expr", expression.func(*kept))
+
+    source_bounds = one_element(piece.source_bounds_items)
+    if source_bounds != piece.source_bounds_items or any(
+        step != 1 for *_bounds, step in piece.target_ranges
+    ):
+        piece = _CoordinateRelationPiece(
+            source_bounds, one_element(piece.target_ranges)
+        )
+    if not any(
+        bound.has(*clips, FloorDiv, sympy.Mod, PythonMod)
+        for _axis, begin, end, _step in piece.target_ranges
+        for bound in (begin, end)
+    ):
+        return piece
+
+    def bounded(bound: sympy.Expr) -> sympy.Expr:
+        # A quotient or remainder the source box fixes folds (the interval
+        # analysis of the scheduler's proofs); a clip inside a sum folds as a
+        # whole bound does: else one point's begin and end spell differently
+        # (4 and Min(4, 64 - 4 t) + 1).
+        if bound.has(FloorDiv, sympy.Mod, PythonMod):
+            bound = _simplify_logical_expression(
+                bound, source_domain, cast("ConcreteRelationBounds", source_bounds)
+            )
+        bound = cast("sympy.Expr", bound.replace(lambda e: e.func in clips, unclipped))
+        # One spelling for one bound, at every sum in it.
+        return cast(
+            "sympy.Expr", bound.replace(lambda e: e.func is sympy.Add, _recombined)
+        )
+
+    folded = _CoordinateRelationPiece(
+        source_bounds,
+        tuple(
+            (axis, bounded(begin), bounded(end), step)
+            for axis, begin, end, step in piece.target_ranges
+        ),
+    )
+    tightened = _without_emptying_clips(folded, source_domain)
+    return folded if tightened is None else _canonical_piece(tightened, source_domain)
+
+
+def _without_emptying_clips(
+    piece: _CoordinateRelationPiece, source_domain: CoordinateDomain
+) -> _CoordinateRelationPiece | None:
+    """A one-element range ``[b, Min(c, b + 1))`` or ``[Max(c, b), b + 1)`` is
+    empty exactly where its clip wins: where ``b`` moves monotonically with
+    one source coordinate of constant bounds, that coordinate keeps the values
+    where it does not (the piece pairs nothing at the others), and the range
+    drops its clip (None: no such range)."""
+    coordinates = {
+        coordinate_axis_symbol(axis): axis for axis in source_domain.axis_order
+    }
+    for index, (axis, begin, end, step) in enumerate(piece.target_ranges):
+        below = end.func is sympy.Min  # (else the clip keeps b at least c)
+        clip = end if below else begin
+        # A Min begin, [Min(c, b), b + 1), is never empty: no such range.
+        if step != 1 or clip.func is not (sympy.Min if below else sympy.Max):
+            continue
+        if len(clip.args) != 2:
+            continue
+        for unclipped, edge in (clip.args, tuple(reversed(clip.args))):
+            point = begin if below else unclipped
+            if (
+                not edge.free_symbols
+                # pyrefly: ignore [unsupported-operation]
+                and sympy.simplify((unclipped if below else end) - point - 1) == 0
+            ):
+                break
+        else:
+            continue
+        point = cast("sympy.Expr", point)
+        if len(point.free_symbols) != 1 or not point.free_symbols <= coordinates.keys():
+            continue
+        symbol = cast("sympy.Symbol", next(iter(point.free_symbols)))
+        source_axis = coordinates[symbol]
+        ((low, high, source_step),) = (
+            tuple(map(sympy.sympify, (b, e, st)))
+            for a, b, e, st in piece.source_bounds_items
+            if a == source_axis
+        )
+        direction = _monotonicity(point, symbol)
+        if not (low.is_Integer and high.is_Integer and source_step == 1 and direction):
+            continue
+        # b stays below the edge (at least at it) on a prefix of the
+        # coordinate's values or on a suffix: their boundary, by bisection.
+        prefix = (direction > 0) == below
+        lo, hi = int(low), int(high)
+        while lo < hi:
+            middle = (lo + hi) // 2
+            at = point.xreplace({symbol: middle})
+            # pyrefly: ignore [unsupported-operation]
+            if bool(at < edge if below else at >= edge) == prefix:
+                lo = middle + 1
+            else:
+                hi = middle
+        first, stop = (int(low), lo) if prefix else (lo, int(high))
+        if first >= stop:
+            continue
+        return _CoordinateRelationPiece(
+            tuple(
+                (a, sympy.Integer(first), sympy.Integer(stop), 1)
+                if a == source_axis
+                else (a, b, e, st)
+                for a, b, e, st in piece.source_bounds_items
+            ),
+            tuple(
+                (axis, point, point + 1, 1) if i == index else target_range  # pyrefly: ignore [unsupported-operation]
+                for i, target_range in enumerate(piece.target_ranges)
+            ),
+        )
+    return None
+
+
 @dataclasses.dataclass(frozen=True)
 class CoordinateRelation:
     """A bounded symbolic relation between typed Cartesian domains."""
@@ -810,10 +1025,19 @@ class CoordinateRelation:
     pieces: tuple[_CoordinateRelationPiece, ...]
 
     def __post_init__(self) -> None:
-        # A relation denotes a set, so repeated pieces carry no information.
-        # Canonicalize them here instead of requiring every producer and every
-        # proof to account for duplicate union paths independently.
-        object.__setattr__(self, "pieces", tuple(dict.fromkeys(self.pieces)))
+        # A relation denotes a set, so repeated pieces carry no information,
+        # and one set has one form (_canonical_piece).  Canonicalize here
+        # instead of requiring every producer and every proof to account for
+        # duplicate union paths and spellings independently.
+        object.__setattr__(
+            self,
+            "pieces",
+            tuple(
+                dict.fromkeys(
+                    _canonical_piece(piece, self.source_domain) for piece in self.pieces
+                )
+            ),
+        )
         for piece in self.pieces:
             if (
                 tuple(axis for axis, _begin, _end, _step in piece.source_bounds_items)
@@ -935,9 +1159,9 @@ class CoordinateRelation:
         projection = KeyPartition.projection(self.target_domain, source)
         if projection is not None and projection.fine_keys_by_coarse_key == self:
             return projection.coarse_key_by_fine_key
-        dense_inverse = _dense_point_fiber_inverse(self)
-        if dense_inverse is not None:
-            return dense_inverse
+        separable = _separable_converse(self)
+        if separable is not None:
+            return separable
         parameters = source.parameter_symbols | self.target_domain.parameter_symbols
         pieces = []
         for piece in self.pieces:
@@ -1705,37 +1929,81 @@ class CoordinateRelation:
         mapped = self if values.is_positional_bijection() else self.then(values)
         if mapped is None or len(mapped.target_domain.axis_order) != 1:
             return None
-        cells = _relation_source_cells(mapped)
-        if cells is None:
+
+        def maximum(piece: _CoordinateRelationPiece, _bounds: object) -> object:
+            if len(piece.target_ranges) != 1 or piece.target_ranges[0][3] != 1:
+                return None
+            # pyrefly: ignore [unsupported-operation]
+            return sympy.simplify(piece.target_ranges[0][2] - 1)
+
+        return _max_by_source_cell(mapped, values.target_domain, maximum)
+
+    def last_ordinal_by_source(
+        self, ordinal_by_target: CoordinateRelation
+    ) -> CoordinateRelation | None:
+        """Per source point, the largest ordinal of its targets (a
+        ``max_target_value_by_source`` into a task order's ordinals).
+
+        Derived where the ordinal is one affine form with non-negative integer
+        coefficients over the whole target domain (a PID order without L2
+        grouping): a piece's targets then peak at its upper corner (each target
+        range's last element, clipped to the domain), and a source cell takes
+        the largest corner of the pieces covering it.  A corner the cell's
+        bounds do not prove inside the domain, or another order, gives None."""
+        if (
+            self.target_domain.axis_counts_items
+            != ordinal_by_target.source_domain.axis_counts_items
+            or len(ordinal_by_target.pieces) != 1
+            or len(ordinal_by_target.target_domain.axis_order) != 1
+        ):
             return None
-        value_axis = values.target_domain.axis_order[0]
-        result = []
-        for bounds in cells:
-            maxima = []
-            for piece in mapped.pieces:
-                if not _source_box_covers(piece.source_bounds_items, bounds):
-                    continue
-                if len(piece.target_ranges) != 1:
+        (order,) = ordinal_by_target.pieces
+        ((_axis, ordinal, ordinal_end, ordinal_step),) = order.target_ranges
+        if (
+            order.source_bounds_items != _full_bounds(ordinal_by_target.source_domain)
+            or ordinal_step != 1
+            or sympy.simplify(ordinal_end - ordinal) != 1  # pyrefly: ignore[unsupported-operation]
+        ):
+            return None
+        affine = _static_affine_coefficients(ordinal, domain=self.target_domain)
+        if affine is None:
+            return None
+        coefficients, constant = affine
+        counts = self.target_domain.axis_count_expressions
+
+        def corner(
+            piece: _CoordinateRelationPiece, bounds: ConcreteRelationBounds
+        ) -> sympy.Expr | None:
+            """The ordinal at the piece's upper corner over the cell ``bounds``."""
+            total: sympy.Expr = sympy.Integer(constant)
+            for axis, begin, end, step in piece.target_ranges:
+                width = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                if step == 1:
+                    last = end - 1  # pyrefly: ignore[unsupported-operation]
+                elif isinstance(width, sympy.Integer):
+                    last = begin + step * ((int(width) - 1) // step)  # pyrefly: ignore[unsupported-operation]
+                else:
                     return None
-                _axis, _begin, end, step = piece.target_ranges[0]
-                if step != 1:
+                domain = self.source_domain
+                first_extrema = _box_extrema(begin, domain, bounds)
+                last_extrema = _box_extrema(last, domain, bounds)
+                span = _box_extrema(last - begin, domain, bounds)  # pyrefly: ignore[unsupported-operation]
+                count = counts[axis]
+                if (
+                    first_extrema is None
+                    or last_extrema is None
+                    or span is None
+                    or not isinstance(count, (int, sympy.Integer))
+                    or first_extrema[0] < 0
+                    or first_extrema[1] >= count
+                    or span[0] < 0
+                ):
                     return None
-                # pyrefly: ignore [unsupported-operation]
-                maxima.append(sympy.simplify(end - 1))
-            if not maxima:
-                continue
-            maximum = sympy.Max(*maxima)
-            result.append(
-                _CoordinateRelationPiece(
-                    # pyrefly: ignore [unsupported-operation]
-                    bounds,
-                    # pyrefly: ignore [unsupported-operation]
-                    ((value_axis, maximum, maximum + 1, 1),),
-                )
-            )
-        return CoordinateRelation(
-            self.source_domain, values.target_domain, tuple(result)
-        )
+                value = last if last_extrema[1] < count else sympy.Min(last, count - 1)
+                total += coefficients[axis] * value  # pyrefly: ignore[unsupported-operation]
+            return sympy.expand(total)
+
+        return _max_by_source_cell(self, ordinal_by_target.target_domain, corner)
 
     def value_bounds(
         self,
@@ -1902,62 +2170,6 @@ class CoordinateRelation:
         return upper
 
 
-def _expression_is_nondecreasing_in(
-    expression: sympy.Expr,
-    source_symbol: sympy.Symbol,
-) -> bool:
-    """Recognize the intentionally small monotone scalar expression grammar."""
-    expression = sympy.simplify(expression)
-    if source_symbol not in expression.free_symbols:
-        return not expression.free_symbols
-    if expression.free_symbols != {source_symbol}:
-        return False
-    if expression == source_symbol:
-        return True
-    if isinstance(expression, sympy.Add) or expression.func in (
-        sympy.Min,
-        sympy.Max,
-        SymbolicMin,
-        SymbolicMax,
-    ):
-        return all(
-            _expression_is_nondecreasing_in(term, source_symbol)
-            for term in expression.args
-        )
-    if isinstance(expression, sympy.Mul):
-        varying = tuple(
-            cast("sympy.Expr", factor)
-            for factor in expression.args
-            if source_symbol in factor.free_symbols
-        )
-        constant = sympy.prod(
-            factor
-            for factor in expression.args
-            if source_symbol not in factor.free_symbols
-        )
-        return (
-            not constant.free_symbols
-            and len(varying) == 1
-            and constant.is_nonnegative is True
-            and _expression_is_nondecreasing_in(varying[0], source_symbol)
-        )
-    if expression.func in (sympy.floor, sympy.ceiling):
-        return _expression_is_nondecreasing_in(
-            cast("sympy.Expr", expression.args[0]), source_symbol
-        )
-    if expression.func is FloorDiv:
-        numerator, denominator = expression.args
-        return (
-            not denominator.free_symbols
-            and denominator.is_integer is True
-            and denominator.is_positive is True
-            and _expression_is_nondecreasing_in(
-                cast("sympy.Expr", numerator), source_symbol
-            )
-        )
-    return False
-
-
 def _scalar_relation_is_nondecreasing(relation: CoordinateRelation) -> bool:
     """Prove monotonicity on every piece and across all piece boundaries."""
     if (
@@ -2005,7 +2217,7 @@ def _scalar_relation_is_nondecreasing(relation: CoordinateRelation) -> bool:
             or (previous_last is not None and first < previous_last)
             or (
                 end - begin > 1
-                and not _expression_is_nondecreasing_in(value, source_symbol)
+                and _monotonicity(sympy.simplify(value), source_symbol) not in (0, 1)
             )
         ):
             return False
@@ -2764,6 +2976,265 @@ class Incidence:
         return Incidence._from_constructed(items_by_key, keys_by_item=keys_by_item)
 
 
+def _monotonicity(expression: sympy.Expr, symbol: sympy.Symbol) -> int | None:
+    """1 if ``expression`` never decreases as ``symbol`` grows (every other
+    symbol held), -1 if it never increases, 0 if it does not use it, else None."""
+    if symbol not in expression.free_symbols:
+        return 0
+    if expression == symbol:
+        return 1
+    arguments = cast("tuple[sympy.Expr, ...]", expression.args)
+    if isinstance(expression, sympy.Add) or expression.func in (
+        sympy.Min,
+        sympy.Max,
+        SymbolicMin,
+        SymbolicMax,
+    ):
+        directions = {_monotonicity(term, symbol) for term in arguments} - {0}
+        return directions.pop() if len(directions) == 1 else None
+    if isinstance(expression, sympy.Mul):
+        varying = [f for f in arguments if symbol in f.free_symbols]
+        constant = cast(
+            "sympy.Expr",
+            sympy.Mul(*(f for f in arguments if symbol not in f.free_symbols)),
+        )
+        direction = _monotonicity(varying[0], symbol) if len(varying) == 1 else None
+        # A number of unknown sign (or 0) gives no direction.
+        # pyrefly: ignore [missing-attribute]
+        sign = 1 if constant.is_positive else -1 if constant.is_negative else None
+        if direction is None or not constant.is_number or sign is None:
+            return None
+        return direction * sign
+    if expression.func in (sympy.floor, sympy.ceiling):
+        return _monotonicity(arguments[0], symbol)
+    # pyrefly: ignore [missing-attribute]
+    if expression.func is FloorDiv and arguments[1].is_positive is True:
+        divisor = arguments[1]
+        return _monotonicity(arguments[0], symbol) if divisor.is_number else None
+    return None
+
+
+def _hull_over(
+    expression: sympy.Expr,
+    extremes: dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]],
+    *,
+    upper: bool,
+) -> sympy.Expr | None:
+    """The least (``upper``: greatest) value of a monotone ``expression`` as
+    each symbol of ``extremes`` runs from its first to its last value."""
+    for symbol, (first, last) in extremes.items():
+        direction = _monotonicity(expression, symbol)
+        if direction is None:
+            return None
+        if direction:
+            pick = last if (direction > 0) == upper else first
+            expression = expression.xreplace({symbol: pick})
+    return expression
+
+
+def _source_extremes(
+    piece: _CoordinateRelationPiece, domain: CoordinateDomain, axes: frozenset[int]
+) -> dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]] | None:
+    """The first and last coordinate of each axis of ``axes`` in ``piece``."""
+    counts = domain.axis_count_expressions
+    result: dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]] = {}
+    for axis, begin, end, step in piece.source_bounds_items:
+        if axis not in axes:
+            continue
+        if step == 1:
+            stop = (
+                end
+                if sympy.simplify(end - counts[axis]) == 0
+                else sympy.Min(end, counts[axis])
+            )
+            # pyrefly: ignore [unsupported-operation]
+            result[coordinate_axis_symbol(axis)] = (begin, stop - 1)
+            continue
+        span = _projected_source_span((begin, end, step), counts[axis])
+        if span is None:
+            return None
+        result[coordinate_axis_symbol(axis)] = (
+            sympy.Integer(span[0]),
+            sympy.Integer(span[1]),
+        )
+    return result
+
+
+def coarser_incidence(
+    incidence: Incidence,
+    rung: int,
+    *,
+    consumer_root: CoordinateDomain,
+    producer_root: CoordinateDomain,
+) -> Incidence | None:
+    """A dependency's incidence on a coarser rung of the scheduler's ladder,
+    or None if that rung has no form or adds no pairs.
+
+    Rung 1 waits for one box of producer tasks per consumer task: whole nested
+    producer loops (every coordinate of a producer axis outside
+    ``producer_root``), the hull of what the task's nested iterations read
+    (the targets no longer move with a consumer axis outside
+    ``consumer_root``), the hull of a remainder of consumer coordinates over
+    its period, and the hull of a source box's pieces and steps, when that
+    box still has keys.  Rung 2 waits for one box of producer tasks, the
+    hull over every consumer task: a single readiness key.  A bound with no
+    monotone hull widens to the whole axis.  Each rung contains the previous
+    one, so a wait on it is still sufficient.
+    """
+    items = incidence.items_by_key
+    consumer_domain, producer_domain = items.source_domain, items.target_domain
+    dropped = frozenset(
+        axis
+        for axis in consumer_domain.axis_order
+        if rung == 2 or axis not in consumer_root.axis_order
+    )
+    whole = frozenset(producer_domain.axis_order) - frozenset(producer_root.axis_order)
+    producer_counts = producer_domain.axis_count_expressions
+    coordinates = {coordinate_axis_symbol(axis) for axis in consumer_domain.axis_order}
+    pieces = []
+    for piece in items.pieces:
+        extremes = _source_extremes(piece, consumer_domain, dropped)
+        if extremes is None:
+            return None
+        # A remainder of consumer coordinates, which no converse inverts,
+        # runs over its whole period: [0, m) for ``x mod m``.
+        remainders = {
+            remainder: sympy.Dummy("remainder", integer=True)
+            for _axis, begin, end, _step in piece.target_ranges
+            for remainder in (
+                begin.atoms(sympy.Mod, PythonMod) | end.atoms(sympy.Mod, PythonMod)
+            )
+            if remainder.args[0].free_symbols & coordinates
+            and remainder.args[1].is_Integer
+            and remainder.args[1] > 0
+        }
+        for remainder, symbol in remainders.items():
+            extremes[symbol] = (
+                sympy.Integer(0),
+                sympy.Integer(int(remainder.args[1]) - 1),
+            )
+        ranges: list[tuple[int, sympy.Expr, sympy.Expr, int]] = []
+        for axis, begin, end, _step in piece.target_ranges:
+            if axis in whole:
+                ranges.append((axis, sympy.Integer(0), producer_counts[axis], 1))
+                continue
+            begin, end = begin.xreplace(remainders), end.xreplace(remainders)
+            if not (begin.free_symbols | end.free_symbols) & extremes.keys():
+                ranges.append((axis, begin, end, 1))
+                continue
+            # A bound with no monotone hull widens to the whole axis.
+            low = _hull_over(begin, extremes, upper=False)
+            high = _hull_over(end, extremes, upper=True)
+            if high is not None and (end.free_symbols & set(remainders.values())):
+                # A remainder's whole period may reach past the axis.
+                high = sympy.Min(producer_counts[axis], high)
+            ranges.append(
+                (
+                    axis,
+                    sympy.Integer(0) if low is None else low,
+                    producer_counts[axis] if high is None else high,
+                    1,
+                )
+            )
+        pieces.append(
+            _CoordinateRelationPiece(piece.source_bounds_items, tuple(ranges))
+        )
+    # One box per source box: its pieces merge into their hull.
+    boxes: dict[RelationBounds, _CoordinateRelationPiece] = {}
+    for piece in pieces:
+        prior = boxes.get(piece.source_bounds_items)
+        boxes[piece.source_bounds_items] = (
+            piece
+            if prior is None
+            else _CoordinateRelationPiece(
+                piece.source_bounds_items,
+                tuple(
+                    (axis, sympy.Min(begin, other_begin), sympy.Max(end, other_end), 1)
+                    for (axis, begin, end, _step), (
+                        _axis,
+                        other_begin,
+                        other_end,
+                        _s,
+                    ) in zip(prior.target_ranges, piece.target_ranges, strict=True)
+                ),
+            )
+        )
+    pieces = list(boxes.values())
+    if rung == 2:
+        if not pieces:
+            return None
+        box = []
+        for i, axis in enumerate(producer_domain.axis_order):
+            low = sympy.Min(*(p.target_ranges[i][1] for p in pieces))
+            high = sympy.Max(*(p.target_ranges[i][2] for p in pieces))
+            if not _is_provably_nonnegative(low, None):
+                low = sympy.Max(0, low)
+            if not _is_provably_nonnegative(producer_counts[axis] - high, None):
+                high = sympy.Min(producer_counts[axis], high)
+            box.append((axis, low, high, 1))
+        box = tuple(box)
+        coarse = CoordinateRelation(
+            consumer_domain,
+            producer_domain,
+            (_CoordinateRelationPiece(_full_bounds(consumer_domain), box),),
+        )
+        keys = CoordinateRelation(
+            producer_domain,
+            consumer_domain,
+            (_CoordinateRelationPiece(box, _full_bounds(consumer_domain)),),
+        )
+    else:
+        coarse = CoordinateRelation(consumer_domain, producer_domain, tuple(pieces))
+        keys = None
+        if Incidence.from_fibers(coarse).keys_by_item is None:
+            # The hull may cover part of a block a consumer coordinate steps
+            # by: the whole block keeps keys (one per consumer task).
+            coarse = CoordinateRelation(
+                consumer_domain,
+                producer_domain,
+                tuple(
+                    dataclasses.replace(
+                        piece,
+                        target_ranges=tuple(
+                            _aligned_block(target_range, consumer_domain)
+                            for target_range in piece.target_ranges
+                        ),
+                    )
+                    for piece in pieces
+                ),
+            )
+    if coarse == items and (keys is None or incidence.keys_by_item is not None):
+        # No coarser relation, and no keys the relation lacks: no rung.  (A
+        # constant box the relation is already, e.g. every consumer task
+        # reading producers 0..9, has none of its own: its rung is its keys.)
+        return None
+    result = Incidence.from_fibers(coarse, keys_by_item=keys)
+    return None if result.keys_by_item is None else result
+
+
+def _aligned_block(
+    target_range: tuple[int, sympy.Expr, sympy.Expr, int], domain: CoordinateDomain
+) -> tuple[int, sympy.Expr, sympy.Expr, int]:
+    """``[a x + b, a x + b + a)`` for a range ``[a x + b, a x + b + w)``,
+    ``w <= a``, that one coordinate ``x`` of ``domain`` moves (else as is)."""
+    axis, begin, end, step = target_range
+    symbols = {coordinate_axis_symbol(a) for a in domain.axis_order}
+    moving = begin.free_symbols & symbols
+    if step != 1 or len(moving) != 1:
+        return target_range
+    (symbol,) = moving
+    stride = sympy.expand(begin).coeff(symbol)
+    width = sympy.simplify(end - begin)  # pyrefly: ignore [unsupported-operation]
+    if (
+        not stride.is_Integer
+        or symbol in sympy.expand(begin - stride * symbol).free_symbols
+        or not width.is_Integer
+        or not 0 < width <= stride
+    ):
+        return target_range
+    return axis, begin, begin + stride, 1
+
+
 def _interval_hull(
     first: tuple[sympy.Expr, sympy.Expr],
     second: tuple[sympy.Expr, sympy.Expr],
@@ -2784,6 +3255,7 @@ def _interval_hull(
     return None if low is None or high is None else (low, high)
 
 
+@_memoized
 def _rectangular_fiber_spec(
     relation: CoordinateRelation,
     *,
@@ -3345,84 +3817,133 @@ def _in_domain_point_support(
     return tuple((axis, *bounds[axis]) for axis in source_domain.axis_order)
 
 
-def _dense_point_fiber_inverse(
-    relation: CoordinateRelation,
-) -> CoordinateRelation | None:
-    """Invert one dense mixed-radix point embedding on its exact support."""
-    source, target_domain = relation.source_domain, relation.target_domain
-    piece = relation.pieces[0] if len(relation.pieces) == 1 else None
-    if piece is None or piece.source_bounds_items != _full_bounds(source):
+def _separable_converse(relation: CoordinateRelation) -> CoordinateRelation | None:
+    """The converse of pieces whose every target bound is a box no source
+    coordinate moves or a function of source coordinates of its own that
+    inverts (_factor_inverse): such a piece pairs its source box with its
+    target box and each function's arguments with its image, so the converse
+    piece swaps them (else None)."""
+    source = relation.source_domain
+    coordinates = {coordinate_axis_symbol(axis): axis for axis in source.axis_order}
+    pieces = []
+    for piece in relation.pieces:
+        preimage: dict[int, tuple[sympy.Expr, sympy.Expr, int]] = {
+            axis: (sympy.sympify(begin), sympy.sympify(end), step)
+            for axis, begin, end, step in piece.source_bounds_items
+        }
+        used: set[int] = set()
+        image: list[tuple[int, sympy.Expr, sympy.Expr, int]] = []
+        for axis, begin, end, step in piece.target_ranges:
+            begin, end = sympy.sympify(begin), sympy.sympify(end)
+            moving = (begin.free_symbols | end.free_symbols) & coordinates.keys()
+            if not moving:
+                image.append((axis, begin, end, step))
+                continue
+            arguments = {coordinates[symbol] for symbol in moving}
+            inverse = (
+                None
+                if arguments & used or step != 1
+                else _factor_inverse(
+                    begin,
+                    sympy.simplify(end - begin),  # pyrefly: ignore [unsupported-operation]
+                    {argument: preimage[argument] for argument in arguments},
+                    coordinate_axis_symbol(axis),
+                    source,
+                )
+            )
+            if inverse is None:
+                return None
+            used |= arguments
+            (low, high), points = inverse
+            image.append((axis, low, high, 1))
+            preimage.update(points)
+        pieces.append(
+            _CoordinateRelationPiece(
+                tuple(image), tuple((axis, *preimage[axis]) for axis in preimage)
+            )
+        )
+    return CoordinateRelation(relation.target_domain, source, tuple(pieces))
+
+
+def _factor_inverse(
+    begin: sympy.Expr,
+    width: sympy.Expr,
+    bounds: dict[int, tuple[sympy.Expr, sympy.Expr, int]],
+    target: sympy.Symbol,
+    domain: CoordinateDomain,
+) -> (
+    tuple[tuple[sympy.Expr, sympy.Expr], dict[int, tuple[sympy.Expr, sympy.Expr, int]]]
+    | None
+):
+    """The image of a target range ``[begin, begin + width)`` over the unit-step
+    ``bounds`` of its arguments, and each argument's range for target
+    coordinate ``target``, when the range inverts: a dense mixed radix
+    ``x_1 + n_1 x_2 + ... + c`` (every argument but the outermost over
+    ``[0, n_i)``; a shift is one argument) or a quotient ``x // d + c``, both
+    of width 1 (else None)."""
+    if width != 1 or any(step != 1 for _low, _high, step in bounds.values()):
         return None
-    bounds = piece.source_bounds_items
-    expressions = tuple(
-        (axis, _simplify_logical_expression(begin, source, bounds))
-        for axis, begin, end, step in piece.target_ranges
+    affine = _static_affine_coefficients(begin, domain=domain)
+    if affine is not None:
+        # A dense mixed radix: the arguments are the digits of target - c.
+        coefficients, offset = affine
+        order = sorted((coefficients[axis], axis) for axis in bounds)
+        strides: list[sympy.Expr] = [sympy.Integer(1)]
+        for _c, axis in order[:-1]:
+            # pyrefly: ignore [unsupported-operation]
+            strides.append(strides[-1] * bounds[axis][1])
+        if any(
+            coefficient != stride or (axis != order[-1][1] and bounds[axis][0] != 0)
+            for (coefficient, axis), stride in zip(order, strides, strict=True)
+        ):
+            return None
+        outer_coefficient, outer = order[-1]
+        low, high, _step = bounds[outer]
         # pyrefly: ignore [unsupported-operation]
-        if step == 1 and sympy.simplify(end - begin) == 1
-    )
-    varying = tuple(pair for pair in expressions if pair[1].free_symbols)
-    if (
-        len(expressions) != len(piece.target_ranges)
-        or len(varying) != 1
-        or not _target_ranges_are_valid(
-            tuple((axis, value, value + 1, 1) for axis, value in expressions),  # pyrefly: ignore [unsupported-operation]
-            source_domain=source,
-            source_bounds=bounds,
-            target_domain=target_domain,
-            clipped=False,
-        )
-    ):
-        return None
-    varying_axis, expression = varying[0]
-    affine = _static_affine_coefficients(expression, domain=source)
-    if affine is None:
-        return None
-    coefficients, offset = affine
-    active = tuple(
-        axis
-        for _value, axis in sorted(
-            (value, axis) for axis, value in coefficients.items() if value
-        )
-    )
-    order = DenseTaskOrder.from_pid(
-        source, active + tuple(axis for axis in source.axis_order if axis not in active)
-    )
-    ordinal = (
-        None
-        if order is None or not order.ordinal_by_task.pieces
-        else _simplify_logical_expression(
-            order.ordinal_by_task.pieces[0].target_ranges[0][1], source, bounds
-        )
-    )
-    if (
-        not active
-        or order is None
-        or ordinal is None
-        or sympy.simplify(expression - offset - ordinal)  # pyrefly: ignore [unsupported-operation]
-        or any(
-            axis != varying_axis and not isinstance(value, sympy.Integer)
-            for axis, value in expressions
-        )
-    ):
-        return None
-    target = coordinate_axis_symbol(varying_axis)
-    ordinal_by_target = CoordinateRelation.point_map(
-        target_domain,
-        order.tasks_by_ordinal.source_domain,
-        (
-            (
-                tuple(
-                    (axis, offset, offset + order.task_count, 1)
-                    if axis == varying_axis
-                    else (axis, value, value + 1, 1)  # pyrefly: ignore [unsupported-operation]
-                    for axis, value in expressions
+        digits = target - offset
+        points = {
+            axis: (
+                digit := cast(
+                    "sympy.Expr",
+                    sympy.Mod(FloorDiv(digits, coefficient), bounds[axis][1]),
                 ),
                 # pyrefly: ignore [unsupported-operation]
-                (target - offset,),
-            ),
-        ),
-    )
-    return ordinal_by_target.then(order.tasks_by_ordinal)
+                digit + 1,
+                1,
+            )
+            for coefficient, axis in order[:-1]
+        }
+        outer_digit = cast("sympy.Expr", FloorDiv(digits, outer_coefficient))
+        # pyrefly: ignore [unsupported-operation]
+        points[outer] = (outer_digit, outer_digit + 1, 1)
+        return (
+            # pyrefly: ignore [unsupported-operation]
+            offset + outer_coefficient * low,
+            # pyrefly: ignore [unsupported-operation]
+            offset + outer_coefficient * high,
+        ), points
+    offset, quotient = begin.as_independent(*begin.free_symbols, as_Add=True)
+    if (
+        quotient.func is not FloorDiv
+        or len(bounds) != 1
+        or quotient.args[0] != coordinate_axis_symbol(next(iter(bounds)))
+        or not quotient.args[1].is_Integer
+        # pyrefly: ignore [unsupported-operation]
+        or quotient.args[1] <= 0
+        or offset.free_symbols
+    ):
+        return None
+    # A quotient: the arguments of one target form a block of d.
+    ((axis, (low, high, _step)),) = bounds.items()
+    divisor = quotient.args[1]
+    # pyrefly: ignore [unsupported-operation]
+    first = divisor * (target - offset)
+    return (
+        # pyrefly: ignore [unsupported-operation]
+        cast("sympy.Expr", FloorDiv(low, divisor)) + offset,
+        # pyrefly: ignore [unsupported-operation]
+        FloorDiv(high - 1, divisor) + offset + 1,
+    ), {axis: (sympy.Max(low, first), sympy.Min(high, first + divisor), 1)}
 
 
 def _source_bounds_are_disjoint(
@@ -3476,6 +3997,7 @@ def _source_boxes_partition_domain(
     )
 
 
+@_memoized
 def _key_major_order(
     items: CoordinateRelation,
     keys: CoordinateRelation | None,
@@ -3687,6 +4209,61 @@ def _source_box_covers(
     )
 
 
+def _box_extrema(
+    expression: sympy.Expr, domain: CoordinateDomain, bounds: ConcreteRelationBounds
+) -> tuple[int, int] | None:
+    """Integer bounds on an expression over a unit-stride box of ``domain``
+    (``_logical_expression_bounds``); a Min (Max) plus a term first takes the
+    term inside, so its least (greatest) value stays exact."""
+    expression = sympy.expand(expression)
+    lattice = (sympy.Min, SymbolicMin, sympy.Max, SymbolicMax)
+    terms = [term for term in sympy.Add.make_args(expression) if term.func in lattice]
+    if isinstance(expression, sympy.Add) and len(terms) == 1:
+        rest = expression - terms[0]  # pyrefly: ignore[unsupported-operation]
+        expression = cast(
+            "sympy.Expr",
+            terms[0].func(*(argument + rest for argument in terms[0].args)),
+        )
+    result = _logical_expression_bounds(expression, domain, bounds)
+    if result is None or not all(isinstance(value, sympy.Integer) for value in result):
+        return None
+    return int(result[0]), int(result[1])
+
+
+def _max_by_source_cell(
+    relation: CoordinateRelation,
+    value_domain: CoordinateDomain,
+    maximum: Callable[[_CoordinateRelationPiece, ConcreteRelationBounds], object],
+) -> CoordinateRelation | None:
+    """Per source cell (``_relation_source_cells``), the largest of the values
+    ``maximum`` gives the pieces covering it, as a point relation into the
+    one-axis ``value_domain`` (None: a cell or a piece with no value)."""
+    cells = _relation_source_cells(relation)
+    if cells is None:
+        return None
+    (value_axis,) = value_domain.axis_order
+    result = []
+    for bounds in cells:
+        maxima = [
+            maximum(piece, bounds)
+            for piece in relation.pieces
+            if _source_box_covers(piece.source_bounds_items, bounds)
+        ]
+        if any(value is None for value in maxima):
+            return None
+        # Every cell has a covering piece (``_relation_source_cells``).
+        value = sympy.Max(*maxima)
+        result.append(
+            _CoordinateRelationPiece(
+                # pyrefly: ignore [unsupported-operation]
+                bounds,
+                # pyrefly: ignore [unsupported-operation]
+                ((value_axis, value, value + 1, 1),),
+            )
+        )
+    return CoordinateRelation(relation.source_domain, value_domain, tuple(result))
+
+
 def _relation_source_cells(
     relation: CoordinateRelation,
     *,
@@ -3793,6 +4370,7 @@ def _target_ranges_are_valid(
     return True
 
 
+@_memoized
 def _relation_piece_covers(
     available: _CoordinateRelationPiece,
     required: _CoordinateRelationPiece,
@@ -4121,6 +4699,7 @@ def _substitute_composed_expression(
     return bounds[0] if bounds is not None and bounds[0] == bounds[1] else rewritten
 
 
+@_memoized
 def _compose_point_relations(
     first: CoordinateRelation,
     following: CoordinateRelation,
@@ -4657,25 +5236,22 @@ class TileAccess:
     tensor_shape: tuple[IntegerExpression, ...]
     tensor_strides: tuple[IntegerExpression, ...]
     storage_offset: IntegerExpression
-    subscript_dims: tuple[int, ...]
-    subscript_affine_block_ids: tuple[int | None, ...]
-    subscript_index_scales: tuple[int, ...]
-    subscript_offsets: tuple[int | None, ...]
-    subscript_is_scalar: tuple[bool, ...]
     has_explicit_mask: bool
     layout_is_symbolically_exact: bool
-    subscript_is_full_slice: tuple[bool, ...] = ()
-    subscript_static_extents: tuple[int | None, ...] = ()
     is_atomic: bool = False
+    # Distinct coordinates of the view are distinct elements in every call
+    # (``CompileEnvironment.layout_is_non_overlapping``).
+    layout_is_injective: bool = False
     graph_node_index: int = -1
-    affine_subscript_ranges: tuple[AffineSubscriptRange, ...] | None = None
-    # A later analysis may prove that a non-affine-looking subscript is still
-    # one exact dense span.  Keep that distinct from a genuinely unknown
-    # indirect index, which this module must conservatively widen.
-    subscript_dense_spans: tuple[tuple[int, int, int] | None, ...] = ()
+    # Position in codegen's lowering order of memory ops (program order).
+    program_index: int = -1
     # The rank whose copy of a symmetric allocation a peer view reads or
     # writes; None is this rank's own copy.
     owner_rank: int | None = None
+    # An endpoint of the peer graph (``peer_counter_graph``): every rank
+    # compiles its own constants into the index, so its footprint keeps only
+    # what no rank constant can move (``_rank_free``).
+    rank_invariant: bool = False
     dtype: torch.dtype | None = None
     # A prefetch-only root's load (its values only steer prefetches): it waits
     # for earlier writes, but no later write waits for it.
@@ -4685,6 +5261,16 @@ class TileAccess:
     # conjunct does: such a mask gates the access as a whole.
     mask_uniform_terms: frozenset[object] = frozenset()
     mask_is_uniform: bool = False
+    # Per dimension of the view, the indices a task takes (``Span``; None:
+    # no such run), and the dimensions whose index is data
+    # (``memory_op_spans``).
+    spans: tuple[Span | None, ...] = ()
+    data_dims: frozenset[int] = frozenset()
+    # Per dimension, the axis of the op's value along which lane after lane
+    # takes its next index, or None, and the dimensions a scalar indexes
+    # (``memory_op_lanes``): words pack lanes only along a dimension's own axis.
+    lane_axes: tuple[int | None, ...] = ()
+    point_dims: frozenset[int] = frozenset()
 
     def __post_init__(self) -> None:
         """Canonicalize layout values once at the dependency-analysis boundary."""
@@ -4712,36 +5298,6 @@ class TileAccess:
                 description="access storage offset",
             ),
         )
-        if self.affine_subscript_ranges is not None:
-            object.__setattr__(
-                self,
-                "affine_subscript_ranges",
-                tuple(
-                    (
-                        tuple(
-                            (
-                                axis,
-                                _integer_expression(
-                                    coefficient,
-                                    description="affine subscript coefficient",
-                                ),
-                                divisor,
-                            )
-                            for axis, coefficient, divisor in coordinate_terms
-                        ),
-                        _integer_expression(
-                            begin,
-                            description="affine subscript offset",
-                        ),
-                        _integer_expression(
-                            end,
-                            description="affine subscript offset",
-                        ),
-                        step,
-                    )
-                    for coordinate_terms, begin, end, step in self.affine_subscript_ranges
-                ),
-            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4753,6 +5309,9 @@ class AllocationRegion:
     layout: tuple[tuple[int, ...], tuple[int, ...], int] | None = None
     coordinate_bounds: tuple[tuple[int, int], ...] = ()
     coordinates_are_exact: bool = False
+    # Distinct coordinates of ``layout`` are distinct addresses in every call
+    # (``TileAccess.layout_is_injective``).
+    injective: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4822,6 +5381,13 @@ class TileDependencyGraph:
     # (root, allocation id) of each hint load (``TileAccess.hint``) that a
     # later write in its phase overlaps: without hints that write would wait.
     unordered_hint_reads: frozenset[tuple[int, int]] = frozenset()
+    # The roots an explicit hl.barrier() precedes in a megakernel: a same-rank
+    # dependency crossing one is ordered by a root barrier (``barrier_ordered``).
+    barrier_starts: frozenset[int] = frozenset()
+
+    def barrier_ordered(self, producer_root: int, consumer_root: int) -> bool:
+        """Whether an hl.barrier() lies between the two roots in source order."""
+        return any(producer_root < s <= consumer_root for s in self.barrier_starts)
 
     def __post_init__(self) -> None:
         if tuple(site.site_id for site in self.execution_sites) != tuple(
@@ -4927,11 +5493,12 @@ class TileDependencyGraph:
     ) -> int | None:
         """Elements a store tile writes along ``dim`` from a multiple of their
         count, or None if unknown."""
-        return _inband_extent(self.task_families, store, dim, block_size)
+        return _inband_extent(store, dim, block_size)
 
     def inband_row(self, store: TileAccess, block_size: Callable[[int], int]) -> int:
-        """Consecutive elements each store tile writes, aligned to their count."""
-        return _inband_row(self.task_families, store, block_size)
+        """Consecutive elements each store tile writes along its value's last
+        axis, lane after lane, aligned to their count."""
+        return _inband_row(store, block_size)
 
     def scatter_position(self, allocation_id: int) -> int | None:
         """The data-dependent row subscript of an inband scatter store, else None."""
@@ -4966,6 +5533,8 @@ class TileDependencyGraph:
                 and not load.hint
                 and load.owner_rank is None
                 and load.root > stores[0].root
+                # The author's barrier orders the pair (``barrier_ordered``).
+                and not self.barrier_ordered(stores[0].root, load.root)
             )
         return tuple(candidates)
 
@@ -4977,22 +5546,26 @@ class TileDependencyGraph:
             for dependency in edge.access_dependencies
         )
 
+    def with_dependencies(
+        self, keep: Callable[[AccessDependency], bool]
+    ) -> TileDependencyGraph:
+        """This graph with only the access dependencies ``keep`` selects (an
+        edge left with none goes)."""
+        return dataclasses.replace(
+            self,
+            edges=tuple(
+                dataclasses.replace(edge, access_dependencies=kept)
+                for edge in self.edges
+                if (kept := tuple(d for d in edge.access_dependencies if keep(d)))
+            ),
+        )
+
     def peer_counter_graph(self) -> TileDependencyGraph:
         """The peer_counter dependencies over rank-invariant endpoint accesses."""
-        edges = tuple(
-            dataclasses.replace(edge, access_dependencies=peer)
-            for edge in self.edges
-            if (
-                peer := tuple(
-                    dependency
-                    for dependency in edge.access_dependencies
-                    if self.transport(dependency) == "peer_counter"
-                )
-            )
-        )
+        graph = self.with_dependencies(lambda d: self.transport(d) == "peer_counter")
         endpoints = {
             access_id
-            for edge in edges
+            for edge in graph.edges
             for dependency in edge.access_dependencies
             for access_id in (
                 dependency.producer_access_id,
@@ -5000,20 +5573,25 @@ class TileDependencyGraph:
             )
         }
         return dataclasses.replace(
-            self,
+            graph,
             accesses=tuple(
-                _rank_invariant(access, self.task_families[access.root])
+                dataclasses.replace(access, rank_invariant=True)
                 if access.access_id in endpoints
                 else access
                 for access in self.accesses
             ),
-            edges=edges,
+            # An hl.barrier() orders same-rank dependencies only.
+            barrier_starts=frozenset(),
         )
 
-    def rank_digest(self, lamport: tuple[object, ...]) -> str:
+    def rank_digest(
+        self, lamport: tuple[object, ...], peer_counters: tuple[object, ...]
+    ) -> str:
         """Hash the facts every rank must agree on; owners and regions may differ,
-        so codegen adds the Lamport mailboxes those regions chose."""
-        peer = self.peer_counter_graph()
+        so codegen adds the Lamport mailboxes those regions chose, and the peer
+        synchronization of its schedule (``peer_counters``: peer edges, done
+        roots and the keyed peer counters' relations), which each rank derives
+        from its own build."""
         facts = (
             tuple(
                 (a.root, a.allocation_id, a.kind, a.is_atomic, a.owner_rank is None)
@@ -5037,19 +5615,10 @@ class TileDependencyGraph:
             # Each rank's own peer-load subscripts decide which roots end, and
             # the done barrier counts their arrivals on every rank.
             tuple(sorted(self.inband_read_roots)),
-            # Keyed peer counters read only these rank-invariant subscripts.
-            tuple(
-                (
-                    peer.accesses[access_id].subscript_is_full_slice,
-                    peer.accesses[access_id].subscript_dense_spans,
-                )
-                for edge in peer.edges
-                for dependency in edge.access_dependencies
-                for access_id in (
-                    dependency.producer_access_id,
-                    dependency.consumer_access_id,
-                )
-            ),
+            # A rank's keyed peer waits count every rank's arrivals on their
+            # keys: the relations, from the endpoints' footprints and views
+            # (a view's offset may be a rank's), must agree.
+            peer_counters,
             tuple(
                 sorted(
                     {
@@ -5076,7 +5645,9 @@ def _access_region(
     access: TileAccess,
     task_family: TaskFamily,
 ) -> AllocationRegion:
-    """Conservatively summarize one root's union of an access."""
+    """Conservatively summarize one root's union of an access: per dimension
+    its span's union (``Span.union``), exact unless masked or its axis also
+    moves another dimension (a diagonal of a box)."""
     if not access.layout_is_symbolically_exact:
         return AllocationRegion(None, False)
     try:
@@ -5098,99 +5669,35 @@ def _access_region(
         return AllocationRegion(None, False)
     if len(shape) != len(strides) or any(size < 0 for size in shape):
         return AllocationRegion(None, False)
-
-    position_by_dim = {
-        dimension: position for position, dimension in enumerate(access.subscript_dims)
-    }
-    if len(position_by_dim) != len(access.subscript_dims) or any(
-        not 0 <= dimension < len(shape) for dimension in position_by_dim
-    ):
-        return AllocationRegion(None, False)
-    # Bounds are per dimension: a tile axis that indexes two dimensions (a
-    # diagonal) covers only part of the box its bounds span.
-    shared_axes = {
-        block_id
-        for block_id in access.subscript_affine_block_ids
-        if block_id is not None
-        and access.subscript_affine_block_ids.count(block_id) > 1
-    }
-
+    spans = access.spans or (None,) * len(shape)
+    axes = [span.axis for span in spans if span is not None]
     bounds: list[tuple[int, int]] = []
     exact_dimensions: list[bool] = []
-    for tensor_dim, size in enumerate(shape):
-        position = position_by_dim.get(tensor_dim)
-        if position is None:
-            bounds.append((0, size))
-            exact_dimensions.append(not access.has_explicit_mask)
-            continue
-        if position >= len(access.subscript_is_full_slice):
-            return AllocationRegion(None, False)
-        if access.subscript_is_full_slice[position]:
-            bounds.append((0, size))
-            exact_dimensions.append(not access.has_explicit_mask)
-            continue
-        if (
-            position >= len(access.subscript_affine_block_ids)
-            or position >= len(access.subscript_index_scales)
-            or position >= len(access.subscript_offsets)
-            or position >= len(access.subscript_is_scalar)
+    for size, span in zip(shape, spans, strict=True):
+        union = None
+        if span is not None and (
+            span.axis is None
+            or (
+                (axis := task_family.axis(span.axis)) is not None
+                and axis.canonical_origin
+            )
         ):
-            return AllocationRegion(None, False)
-        block_id = access.subscript_affine_block_ids[position]
-        offset = access.subscript_offsets[position]
-        axis = task_family.axis(block_id) if block_id is not None else None
-        symbolic_extent = axis.extent if axis is not None else None
-        static_extent = (
-            access.subscript_static_extents[position]
-            if position < len(access.subscript_static_extents)
-            else None
-        )
-        if (
-            axis is None
-            and access.subscript_is_scalar[position]
-            and offset is not None
-            and static_extent == 1
-        ):
-            begin = offset if offset >= 0 else size + offset
-            end = begin + 1
-            if 0 <= begin < end <= size:
-                bounds.append((begin, end))
-                exact_dimensions.append(not access.has_explicit_mask)
-                continue
-        if (
-            axis is None
-            and not access.subscript_is_scalar[position]
-            and offset is not None
-            and static_extent is not None
-        ):
-            begin = offset if offset >= 0 else size + offset
-            end = begin + static_extent
-            if 0 <= begin <= end <= size:
-                bounds.append((begin, end))
-                exact_dimensions.append(not access.has_explicit_mask)
-                continue
-        if (
-            axis is None
-            or not axis.canonical_origin
-            or not isinstance(symbolic_extent, int | sympy.Integer)
-            or symbolic_extent < 0
-            or access.subscript_index_scales[position] != 1
-            or offset is None
-            or access.subscript_is_scalar[position]
-        ):
+            # pyrefly: ignore [missing-attribute]
+            union = span.union(None if span.axis is None else axis.extent)
+        if union is None or not all(sympy.sympify(e).is_Integer for e in union):
             bounds.append((0, size))
             exact_dimensions.append(False)
             continue
-        extent = int(symbolic_extent)
-        begin = offset
-        end = offset + extent
-        if begin < 0 or end > size:
+        begin, end = map(int, union)
+        if not 0 <= begin <= end <= size:
             bounds.append((0, size))
             exact_dimensions.append(False)
             continue
         bounds.append((begin, end))
         exact_dimensions.append(
-            not access.has_explicit_mask and block_id not in shared_axes
+            not access.has_explicit_mask
+            # pyrefly: ignore[bad-argument-type, missing-attribute]
+            and (span.axis is None or axes.count(span.axis) == 1)
         )
 
     return _allocation_region_from_bounds(
@@ -5205,783 +5712,32 @@ def _access_region(
     )
 
 
-def _access_interval_expression(
-    access: TileAccess,
-    *,
-    position: int,
-    domain: CoordinateDomain,
-    prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
+def task_interval(
+    access: TileAccess, dim: int, domain: CoordinateDomain
 ) -> tuple[sympy.Expr, sympy.Expr] | None:
-    if position >= len(access.subscript_is_full_slice):
+    """The indices one task of ``domain`` takes along dimension ``dim``
+    (``Span``, at the domain's block sizes; unclipped, as codegen's tiles are
+    with their masks), or None.  A domain axis of one tile is coordinate 0,
+    and its tile overshooting the whole dimension from 0 is the dimension."""
+    span = access.spans[dim] if dim < len(access.spans) else None
+    if span is None:
         return None
-    tensor_dimension = access.subscript_dims[position]
-    size = _integer_expression(
-        access.tensor_shape[tensor_dimension],
-        description="access shape",
+    size = sympy.sympify(span.size).xreplace(
+        {block_symbol(b): sympy.sympify(n) for b, n in domain.block_sizes.items()}
     )
-    if access.subscript_is_full_slice[position]:
-        return sympy.Integer(0), size
-    dense_span = (
-        access.subscript_dense_spans[position]
-        if position < len(access.subscript_dense_spans)
-        else None
-    )
-    if dense_span is not None:
-        axis, scale, offset = dense_span
+    lo = span.offset
+    if span.axis is not None:
         counts = domain.axis_count_expressions
-        block_size = domain.block_sizes.get(axis)
-        if scale <= 0 or axis not in counts or block_size is None:
+        if span.axis not in counts:
             return None
-        coordinate: sympy.Expr = (
-            sympy.Integer(0)
-            if sympy.simplify(counts[axis] - 1) == 0
-            else coordinate_axis_symbol(axis)
-        )
-        begin = cast("Any", coordinate) * block_size * scale + offset
-        end = begin + block_size * scale
-        final_end = (
-            (counts[axis] - 1) * block_size * scale + offset + block_size * scale
-        )
-        if offset < 0 or not _is_provably_nonnegative(
-            sympy.simplify(size - final_end), prove_nonnegative
-        ):
-            return None
-        return begin, end
-    if (
-        position >= len(access.subscript_affine_block_ids)
-        or position >= len(access.subscript_index_scales)
-        or position >= len(access.subscript_offsets)
-        or position >= len(access.subscript_is_scalar)
-    ):
-        return None
-    axis = access.subscript_affine_block_ids[position]
-    offset = access.subscript_offsets[position]
-    if axis is None:
-        extent = (
-            1
-            if access.subscript_is_scalar[position]
-            else (
-                access.subscript_static_extents[position]
-                if position < len(access.subscript_static_extents)
-                else None
-            )
-        )
-        if offset is None or extent is None or (offset < 0 and size.free_symbols):
-            return None
-        # pyrefly: ignore [unsupported-operation]
-        normalized_offset = sympy.sympify(offset if offset >= 0 else size + offset)
-        if (
-            normalized_offset.is_nonnegative is not True
-            or (size - normalized_offset - extent).is_nonnegative is not True
-        ):
-            return None
-        return normalized_offset, normalized_offset + extent
-    counts = domain.axis_count_expressions
-    if offset is None or axis not in counts:
-        return None
-    scale = access.subscript_index_scales[position]
-    if scale != 1:
-        return None
-    coordinate: sympy.Expr = (
-        sympy.Integer(0)
-        if sympy.simplify(counts[axis] - 1) == 0
-        else coordinate_axis_symbol(axis)
-    )
-    if access.subscript_is_scalar[position]:
-        begin = coordinate + offset  # pyrefly: ignore[unsupported-operation]
-        return begin, begin + 1
-    block_size = domain.block_sizes.get(axis)
-    if block_size is None:
-        return None
-    if (
-        coordinate == 0
-        and offset == 0
-        # pyrefly: ignore [unsupported-operation]
-        and _is_provably_nonnegative(block_size - size, prove_nonnegative)
-    ):
-        # One tile overshooting the whole dimension: its mask keeps it inside.
-        return sympy.Integer(0), size
-    begin = coordinate * block_size + offset  # pyrefly: ignore[unsupported-operation]
-    return begin, begin + block_size
-
-
-def _access_layout(
-    access: TileAccess,
-    prove_nonnegative: Callable[[sympy.Expr], bool] | None,
-) -> _AccessLayout:
-    shape = tuple(
-        _integer_expression(value, description="access shape")
-        for value in access.tensor_shape
-    )
-    strides = tuple(
-        _integer_expression(value, description="access stride")
-        for value in access.tensor_strides
-    )
-    offset = _integer_expression(
-        access.storage_offset, description="access storage offset"
-    )
-    linear_span = None
-    if len(shape) == len(strides) and all(
-        _is_provably_nonnegative(value, prove_nonnegative)
-        for value in (*shape, *strides)
-    ):
-        linear_span = sympy.simplify(
-            1
-            + sum(
-                (size - 1) * stride  # pyrefly: ignore [unsupported-operation]
-                for size, stride in zip(shape, strides, strict=True)  # pyrefly: ignore [unsupported-operation]
-            )
-        )
-    dimensions = None
-    if len(shape) == len(strides) and _layout_is_injective((shape, strides, offset)):
-        dimensions = tuple(
+        if sympy.simplify(counts[span.axis] - 1) != 0:
             # pyrefly: ignore [unsupported-operation]
-            index
-            for index, size in enumerate(shape)
-            # pyrefly: ignore [unsupported-operation]
-            if sympy.simplify(size - 1) != 0
-        )
-    positions = {
-        dimension: index for index, dimension in enumerate(access.subscript_dims)
-    }
-    if len(positions) != len(access.subscript_dims) or any(
-        not 0 <= dimension < len(shape) for dimension in positions
-    ):
-        positions = None
-    return shape, strides, offset, linear_span, dimensions, positions
-
-
-def _shared_view_axes(
-    views: tuple[tuple[tuple[int, sympy.Expr, sympy.Expr], ...], ...],
-) -> tuple[tuple[int, ...], tuple[_AxisRuns, ...]] | None:
-    """The coarsest axes two views of one buffer both cut its storage at.
-
-    ``views`` holds each view's ``(dimension, size, stride)``.  Between two
-    consecutive common cuts every view's dimensions must form one dense run,
-    one coordinate of that axis.  Returns the axis counts (outermost first)
-    and, per view, each axis' run as ``(dimension, size, stride in axis
-    units)``, outermost first.
-    """
-    try:
-        concrete = [
-            sorted(
-                (
-                    (
-                        dimension,
-                        _concrete_integer(size, description="view shape"),
-                        _concrete_integer(stride, description="view stride"),
-                    )
-                    for dimension, size, stride in view
-                ),
-                key=lambda item: -item[2],
-            )
-            for view in views
-        ]
-    except ValueError:
-        return None
-    cuts = set.intersection(
-        *(
-            {stride for *_, stride in view} | {n * s for _, n, s in view}
-            for view in concrete
-        )
-    )
-    axes = list(itertools.pairwise(sorted(cuts, reverse=True)))
-    runs_by_view: list[_AxisRuns] = []
-    for view in concrete:
-        runs = []
-        for extent, base in axes:
-            run = [item for item in view if base <= item[2] < extent]
-            if (
-                not run
-                or run[-1][2] != base
-                or run[0][1] * run[0][2] != extent
-                or any(o[2] != i[1] * i[2] for o, i in itertools.pairwise(run))
-            ):
-                return None
-            runs.append(tuple((d, n, stride // base) for d, n, stride in run))
-        if sum(map(len, runs)) != len(view):
-            return None
-        runs_by_view.append(tuple(runs))
-    return tuple(extent // base for extent, base in axes), tuple(runs_by_view)
-
-
-def _is_indirect_subscript(access: TileAccess, position: int) -> bool:
-    """Whether subscript ``position`` is neither affine in a block nor a dense
-    span (a loaded or otherwise computed index)."""
-    span = (
-        access.subscript_dense_spans[position]
-        if position < len(access.subscript_dense_spans)
-        else None
-    )
-    return (
-        access.subscript_affine_block_ids[position] is None
-        and access.subscript_offsets[position] is None
-        and span is None
-    )
-
-
-def _symbolic_access_map(
-    access: TileAccess,
-    *,
-    layout: _AccessLayout,
-    source_domain: CoordinateDomain,
-    allocation_domain: CoordinateDomain,
-    storage_offset: sympy.Expr | None = None,
-    axis_runs: _AxisRuns | None = None,
-    prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
-) -> _AccessMap | None:
-    positions = layout[5]
-    if positions is None:
-        return None
-    shape, strides = layout[:2]
-    source_bounds = _full_bounds(source_domain)
-    if axis_runs is not None:
-        ranges = []
-        for allocation_axis, run in zip(
-            allocation_domain.axis_order, axis_runs, strict=True
-        ):
-            # Dimensions down to the first one the access spans are single
-            # coordinates; every dimension inside it is read whole.
-            begin: sympy.Expr = sympy.Integer(0)
-            end: sympy.Expr | None = None
-            for dimension, size, stride in run:
-                position = positions.get(dimension)
-                if position is None:
-                    interval = (sympy.Integer(0), shape[dimension])
-                else:
-                    interval = _access_interval_expression(
-                        access,
-                        position=position,
-                        domain=source_domain,
-                        prove_nonnegative=prove_nonnegative,
-                    )
-                    # An indirect subscript can still contribute a useful
-                    # conservative relation: it may touch any coordinate of
-                    # this tensor dimension, while the remaining affine
-                    # dimensions stay precise.
-                    if interval is None:
-                        if not _is_indirect_subscript(access, position):
-                            return None
-                        interval = (sympy.Integer(0), shape[dimension])
-                low, high = interval
-                if end is None:
-                    # pyrefly: ignore [unsupported-operation]
-                    if sympy.simplify(high - low) != 1:
-                        end = begin + high * stride  # pyrefly: ignore [unsupported-operation]
-                    begin = begin + low * stride  # pyrefly: ignore [unsupported-operation]
-                # pyrefly: ignore [unsupported-operation]
-                elif sympy.simplify(low) != 0 or sympy.simplify(high - size) != 0:
-                    return None
-            if end is None:
-                end = begin + 1  # pyrefly: ignore [unsupported-operation]
-            ranges.append((allocation_axis, begin, end, 1))
-        relation = CoordinateRelation(
-            source_domain,
-            allocation_domain,
-            # pyrefly: ignore [bad-argument-type]
-            (_CoordinateRelationPiece(source_bounds, tuple(ranges)),),
-        )
-        return relation, None
-    if storage_offset is None:
-        storage_offset = layout[2]
-
-    if (
-        len(shape) == 1
-        and access.subscript_dims == (0,)
-        and access.affine_subscript_ranges is not None
-    ):
-        (stride,) = strides
-        if not isinstance(stride, sympy.Integer) or int(stride) <= 0:
-            return None
-        pieces: list[_CoordinateRelationPiece] = []
-        counts = source_domain.axis_count_expressions
-        for terms, raw_begin, raw_end, offset_step in access.affine_subscript_ranges:
-            offset_begin = _integer_expression(
-                raw_begin, description="affine subscript offset"
-            )
-            offset_width = sympy.simplify(
-                # pyrefly: ignore [unsupported-operation]
-                _integer_expression(raw_end, description="affine subscript offset")
-                - offset_begin
-            )
-            if (
-                offset_step <= 0
-                or not isinstance(offset_width, sympy.Integer)
-                or int(offset_width) <= 0
-                or int(offset_width) % offset_step != 0
-                or len({(axis, divisor) for axis, _value, divisor in terms})
-                != len(terms)
-                or any(
-                    axis not in counts
-                    or divisor <= 0
-                    or not _is_provably_nonnegative(
-                        _integer_expression(value, description="affine coefficient"),
-                        prove_nonnegative,
-                    )
-                    for axis, value, divisor in terms
-                )
-            ):
-                return None
-            index = offset_begin
-            for axis, coefficient, divisor in terms:
-                coordinate = coordinate_axis_symbol(axis)
-                index += coefficient * (
-                    coordinate if divisor == 1 else sympy.floor(coordinate / divisor)  # pyrefly: ignore [unsupported-operation]
-                )
-            first = _logical_expression_bounds(
-                index, domain=source_domain, source_bounds=source_bounds
-            )
-            last = _logical_expression_bounds(
-                # pyrefly: ignore [unsupported-operation]
-                index + offset_width - offset_step,
-                domain=source_domain,
-                source_bounds=source_bounds,
-            )
-            if (
-                first is None
-                or last is None
-                or not _is_provably_nonnegative(first[0], prove_nonnegative)
-                or not _is_provably_nonnegative(
-                    sympy.simplify(shape[0] - 1 - last[1]),  # pyrefly: ignore [unsupported-operation]
-                    prove_nonnegative,  # pyrefly: ignore [unsupported-operation]
-                )
-            ):
-                return None
-            # pyrefly: ignore [unsupported-operation]
-            address = storage_offset + index * stride
-            pieces.append(
-                _CoordinateRelationPiece(
-                    source_bounds,
-                    (
-                        (
-                            _ALLOCATION_ADDRESS_AXIS,
-                            address,
-                            address + offset_width * stride,
-                            offset_step * int(stride),
-                        ),
-                    ),
-                )
-            )
-        return CoordinateRelation(source_domain, allocation_domain, tuple(pieces)), None
-
-    intervals: list[tuple[sympy.Expr, sympy.Expr]] = []
-    widths: list[sympy.Expr] = []
-    for dimension, size in enumerate(shape):
-        position = positions.get(dimension)
-        interval = (
-            (sympy.Integer(0), size)
-            if position is None
-            else _access_interval_expression(
-                access,
-                position=position,
-                domain=source_domain,
-                prove_nonnegative=prove_nonnegative,
-            )
-        )
-        if interval is None:
-            # As above: an indirect subscript may touch any coordinate of its
-            # dimension, the other dimensions staying precise.
-            if position is None or not _is_indirect_subscript(access, position):
-                return None
-            interval = (sympy.Integer(0), size)
-            position = None
-        begin, end = interval
-        # pyrefly: ignore [unsupported-operation]
-        width = sympy.simplify(end - begin)
-        if not _is_provably_nonnegative(width - 1, prove_nonnegative):
-            return None
-        if position is not None and not access.subscript_is_full_slice[position]:
-            dense_subscript_span = (
-                access.subscript_dense_spans[position]
-                if position < len(access.subscript_dense_spans)
-                else None
-            )
-            axis = (
-                dense_subscript_span[0]
-                if dense_subscript_span is not None
-                else access.subscript_affine_block_ids[position]
-            )
-            offset = (
-                dense_subscript_span[2]
-                if dense_subscript_span is not None
-                else access.subscript_offsets[position]
-            )
-            if axis is not None:
-                if offset is None:
-                    return None
-                final_end = (
-                    (source_domain.axis_count_expressions[axis] - 1)
-                    * (1 if access.subscript_is_scalar[position] else width)
-                    + offset
-                    + width
-                )
-                if offset < 0 or not _is_provably_nonnegative(
-                    sympy.simplify(size - final_end), prove_nonnegative
-                ):
-                    return None
-        intervals.append(interval)
-        widths.append(width)
-
-    span: sympy.Expr = sympy.Integer(1)
-    remaining = {index for index, width in enumerate(widths) if width != 1}
-    while remaining:
-        matches = tuple(
-            # pyrefly: ignore [unsupported-operation]
-            index
-            for index in remaining
-            # pyrefly: ignore [unsupported-operation]
-            if sympy.simplify(strides[index] - span) == 0
-        )
-        if len(matches) != 1:
-            return None
-        dimension = matches[0]
-        # pyrefly: ignore [unsupported-operation]
-        span *= widths[dimension]
-        remaining.remove(dimension)
+            lo = lo + coordinate_axis_symbol(span.axis) * size
+        elif lo == 0 and _nonnegative(size - access.tensor_shape[dim]):
+            # One tile overshooting the whole dimension: its mask keeps it in.
+            return sympy.Integer(0), access.tensor_shape[dim]
     # pyrefly: ignore [unsupported-operation]
-    begin = storage_offset + sum(
-        interval[0] * stride  # pyrefly: ignore [unsupported-operation]
-        for interval, stride in zip(intervals, strides, strict=True)
-    )
-    relation = CoordinateRelation(
-        source_domain,
-        allocation_domain,
-        (
-            _CoordinateRelationPiece(
-                source_bounds,
-                ((_ALLOCATION_ADDRESS_AXIS, begin, begin + span, 1),),
-            ),
-        ),
-    )
-    codec = None
-    affine = _static_affine_coefficients(begin, domain=source_domain)
-    if isinstance(span, sympy.Integer) and int(span) > 0 and affine is not None:
-        coefficients, offset = affine
-        counts = source_domain.axis_count_expressions
-        remaining = {
-            axis
-            for axis in source_domain.axis_order
-            if sympy.simplify(counts[axis] - 1) != 0
-        }
-        dense_span: sympy.Expr = span
-        strides_by_axis: list[tuple[int, sympy.Expr]] = []
-        while remaining:
-            matches = tuple(
-                axis
-                for axis in remaining
-                # pyrefly: ignore [unsupported-operation]
-                if sympy.simplify(coefficients[axis] - dense_span) == 0
-            )
-            if len(matches) != 1:
-                break
-            axis = matches[0]
-            # pyrefly: ignore [unsupported-operation]
-            strides_by_axis.append((axis, sympy.simplify(dense_span / int(span))))
-            dense_span = sympy.simplify(dense_span * counts[axis])
-            remaining.remove(axis)
-        else:
-            singleton_axes = set(source_domain.axis_order) - {
-                axis for axis, _stride in strides_by_axis
-            }
-            allocation_count = allocation_domain.axis_count_expressions[
-                _ALLOCATION_ADDRESS_AXIS
-            ]
-            if (
-                all(coefficients[axis] == 0 for axis in singleton_axes)
-                and _is_provably_nonnegative(sympy.Integer(offset), prove_nonnegative)
-                and _is_provably_nonnegative(
-                    sympy.simplify(allocation_count - offset - dense_span),
-                    prove_nonnegative,
-                )
-            ):
-                codec = offset, int(span), dense_span, tuple(strides_by_axis)
-    return relation, codec
-
-
-def _rectangular_overlap_sources(
-    owner: CoordinateRelation,
-    query: CoordinateRelation,
-    over_approximate: bool = False,
-    whole_query_axes: bool = False,
-) -> CoordinateRelation | None:
-    if (
-        owner.target_domain != query.target_domain
-        or not _relation_product_is_within_budget(len(owner.pieces), len(query.pieces))
-        or any(
-            piece.source_bounds_items != _full_bounds(owner.source_domain)
-            for piece in owner.pieces
-        )
-    ):
-        return None
-    owner_counts = owner.source_domain.axis_count_expressions
-    allocation_counts = owner.target_domain.axis_count_expressions
-    pieces: list[_CoordinateRelationPiece] = []
-    for owner_piece, query_piece in itertools.product(owner.pieces, query.pieces):
-        owner_ranges = {axis: values for axis, *values in owner_piece.target_ranges}
-        query_ranges = {axis: values for axis, *values in query_piece.target_ranges}
-        lower = {axis: [] for axis in owner.source_domain.axis_order}
-        upper = {axis: [] for axis in owner.source_domain.axis_order}
-        disjoint = False
-        for allocation_axis in owner.target_domain.axis_order:
-            owner_begin, owner_end, owner_step = owner_ranges[allocation_axis]
-            query_begin, query_end, query_step = query_ranges[allocation_axis]
-            if owner_step != 1 or query_step != 1:
-                return None
-            if (
-                sympy.simplify(owner_begin) == 0
-                and sympy.simplify(owner_end - allocation_counts[allocation_axis]) == 0
-            ) or (
-                # A query reading the whole axis meets every owner range on it,
-                # whatever owner coordinates move that range (e.g. a row s * 8 + t).
-                whole_query_axes
-                and sympy.simplify(query_begin) == 0
-                and sympy.simplify(query_end - allocation_counts[allocation_axis]) == 0
-            ):
-                continue
-            fixed = _constant_range(owner_begin, owner_end)
-            if fixed is not None:
-                # A range no owner coordinate moves (a fixed index on a view
-                # dimension, a tile narrower than the dim) constrains no owner
-                # item: it only decides whether a fixed query range on that
-                # axis meets it at all; with ``over_approximate``, a moving
-                # one may meet it.
-                query_fixed = _constant_range(query_begin, query_end)
-                if query_fixed is None:
-                    if not over_approximate:
-                        return None
-                    continue
-                if query_fixed[0] < fixed[1] and fixed[0] < query_fixed[1]:
-                    continue
-                disjoint = True
-                break
-            interval = _single_axis_interval(
-                # pyrefly: ignore [bad-argument-type]
-                owner_begin,
-                # pyrefly: ignore [bad-argument-type]
-                owner_end,
-                domain=owner.source_domain,
-            )
-            if interval is None:
-                return None
-            owner_axis, stride, offset, width = interval
-            query_interval = _single_axis_interval(
-                # pyrefly: ignore [bad-argument-type]
-                query_begin,
-                # pyrefly: ignore [bad-argument-type]
-                query_end,
-                domain=query.source_domain,
-            )
-            if query_interval is not None:
-                _, query_stride, query_offset, query_width = query_interval
-                if (
-                    width == stride
-                    and query_width == query_stride
-                    and stride % query_width == 0
-                    and (query_offset - offset) % query_width == 0
-                ):
-                    # pyrefly: ignore [unsupported-operation]
-                    value = sympy.floor((query_begin - offset) / stride)
-                    lower[owner_axis].append(value)
-                    upper[owner_axis].append(value + 1)  # pyrefly: ignore [unsupported-operation]
-                    continue
-            lower[owner_axis].append(
-                # pyrefly: ignore [unsupported-operation]
-                sympy.floor((query_begin - offset - width) / stride) + 1
-            )
-            # pyrefly: ignore [unsupported-operation]
-            upper[owner_axis].append(sympy.ceiling((query_end - offset) / stride))
-        if disjoint:
-            continue
-        pieces.append(
-            _CoordinateRelationPiece(
-                query_piece.source_bounds_items,
-                tuple(
-                    (
-                        axis,
-                        sympy.Max(*lower[axis]) if lower[axis] else sympy.Integer(0),
-                        (
-                            sympy.Min(*upper[axis])
-                            if upper[axis]
-                            else sympy.sympify(owner_counts[axis])
-                        ),
-                        1,
-                    )
-                    for axis in owner.source_domain.axis_order
-                ),
-            )
-        )
-    if not pieces:
-        # Every piece pair is disjoint (fixed indices that never meet). An empty
-        # relation would claim no source; None leaves the edge to the dense path.
-        return None
-    return CoordinateRelation(query.source_domain, owner.source_domain, tuple(pieces))
-
-
-def _constant_range(
-    begin: sympy.Expr | int, end: sympy.Expr | int
-) -> tuple[int, int] | None:
-    """``(begin, end)`` of an integer range that depends on no coordinate."""
-    begin, end = (
-        sympy.simplify(sympy.sympify(begin)),
-        sympy.simplify(sympy.sympify(end)),
-    )
-    if (
-        begin.free_symbols
-        or end.free_symbols
-        or begin.is_integer is not True
-        or end.is_integer is not True
-    ):
-        return None
-    return int(begin), int(end)
-
-
-def _dense_overlap_sources(
-    owner: _AccessMap,
-    query: CoordinateRelation,
-    prove_nonnegative: Callable[[sympy.Expr], bool] | None,
-) -> CoordinateRelation | None:
-    relation, codec = owner
-    if codec is None or relation.target_domain != query.target_domain:
-        return None
-    offset, tile_width, dense_span, stride_items = codec
-    tile_strides = dict(stride_items)
-    counts = relation.source_domain.axis_count_expressions
-    pieces: list[_CoordinateRelationPiece] = []
-    for piece in query.pieces:
-        if len(piece.target_ranges) != 1:
-            return None
-        _axis, begin, end, step = piece.target_ranges[0]
-        begin_delta, end_delta = (
-            # pyrefly: ignore [unsupported-operation]
-            sympy.simplify(begin - offset),
-            # pyrefly: ignore [unsupported-operation]
-            sympy.simplify(end - offset),
-        )
-        first_bounds = _logical_expression_bounds(
-            begin_delta,
-            domain=query.source_domain,
-            source_bounds=piece.source_bounds_items,
-        )
-        last_bounds = _logical_expression_bounds(
-            sympy.simplify(end_delta - step),
-            domain=query.source_domain,
-            source_bounds=piece.source_bounds_items,
-        )
-        width_expression = sympy.simplify(end_delta - begin_delta)
-        if (
-            first_bounds is None
-            or last_bounds is None
-            or not isinstance(width_expression, sympy.Integer)
-            or not _is_provably_nonnegative(first_bounds[0], prove_nonnegative)
-            or not _is_provably_nonnegative(
-                sympy.simplify(dense_span - 1 - last_bounds[1]),  # pyrefly: ignore [unsupported-operation]
-                prove_nonnegative,  # pyrefly: ignore [unsupported-operation]
-            )
-        ):
-            return None
-        width = int(width_expression)
-        first_ordinal = sympy.floor(begin_delta / tile_width)
-        if (
-            0 < width <= tile_width
-            and step == 1
-            and tile_width % width == 0
-            and sympy.simplify(sympy.Mod(begin_delta, width)) == 0
-        ):
-            ordinal_count, ordinal_step = 1, 1
-        elif (
-            step == 1
-            and width > tile_width
-            and width % tile_width == 0
-            and sympy.simplify(sympy.Mod(begin_delta, tile_width)) == 0
-        ):
-            ordinal_count, ordinal_step = width // tile_width, 1
-        elif (
-            step >= tile_width
-            and step % tile_width == 0
-            and width > 0
-            and width % step == 0
-        ):
-            ordinal_count, ordinal_step = width // step, step // tile_width
-        else:
-            return None
-        varying_axis = None
-        if ordinal_count > 1:
-            varying_axis = next(
-                (axis for axis, stride in stride_items if stride == ordinal_step), None
-            )
-            if varying_axis is None:
-                return None
-        ranges = []
-        for axis in relation.source_domain.axis_order:
-            count = counts[axis]
-            coordinate: sympy.Expr = sympy.Integer(0)
-            if sympy.simplify(count - 1) != 0:
-                # pyrefly: ignore [bad-assignment]
-                coordinate = sympy.Mod(
-                    sympy.floor(first_ordinal / tile_strides[axis]),  # pyrefly: ignore [unsupported-operation]
-                    count,
-                )
-                for _ in range(2):
-                    coordinate = _simplify_logical_expression(
-                        coordinate,
-                        domain=query.source_domain,
-                        source_bounds=piece.source_bounds_items,
-                    )
-            extent = ordinal_count if axis == varying_axis else 1
-            bounds = _logical_expression_bounds(
-                coordinate,
-                domain=query.source_domain,
-                source_bounds=piece.source_bounds_items,
-            )
-            if (
-                bounds is None
-                or not _is_provably_nonnegative(bounds[0], prove_nonnegative)
-                or not _is_provably_nonnegative(
-                    sympy.simplify(count - extent - bounds[1]), prove_nonnegative
-                )
-            ):
-                return None
-            # pyrefly: ignore [unsupported-operation]
-            ranges.append((axis, coordinate, coordinate + extent, 1))
-        pieces.append(
-            _CoordinateRelationPiece(piece.source_bounds_items, tuple(ranges))
-        )
-    return CoordinateRelation(
-        query.source_domain,
-        relation.source_domain,
-        tuple(pieces),
-    )
-
-
-def _access_incidence(
-    owner: _AccessMap,
-    query: _AccessMap,
-    prove_nonnegative: Callable[[sympy.Expr], bool] | None,
-    over_approximate: bool = False,
-) -> Incidence | None:
-    owner_relation, _ = owner
-    query_relation, _ = query
-    if over_approximate:
-        # The rectangular over-approximation (which a wait may take), whose
-        # keys must be its converse to agree with it; a query reading a whole
-        # axis meets every owner range on it.
-        items = _rectangular_overlap_sources(
-            owner_relation, query_relation, True, whole_query_axes=True
-        )
-    else:
-        items = _rectangular_overlap_sources(
-            owner_relation, query_relation
-        ) or _dense_overlap_sources(owner, query_relation, prove_nonnegative)
-    if items is None:
-        return None
-    keys = items.converse()
-    if keys is None and not over_approximate:
-        keys = _rectangular_overlap_sources(
-            query_relation, owner_relation
-        ) or _dense_overlap_sources(query, owner_relation, prove_nonnegative)
-    return Incidence.from_fibers(
-        items, keys_by_item=keys, prove_nonnegative=prove_nonnegative
-    )
+    return lo, lo + size
 
 
 def _element_size(access: TileAccess) -> int | None:
@@ -5989,192 +5745,2523 @@ def _element_size(access: TileAccess) -> int | None:
     return None if access.dtype is None else access.dtype.itemsize
 
 
-def _symbolic_dependency_incidence(
-    *,
-    producer_access: TileAccess,
+# ---------------------------------------------------------------------------
+# Symbolic footprints of memory accesses.
+#
+# A footprint gives, per dimension of the tensor view an access indexes, the
+# indices one task may touch: a ``Range`` whose bounds are expressions in the
+# task's coordinates (``coordinate_axis_symbol``) and the kernel's sizes.  It is
+# evaluated once per access and domain from the memory op's own FX index graph,
+# the graph codegen lowers, so every reader of an access's place agrees with the
+# code.  A range is ``exact`` (the values ``lo + step * k < hi``), ``bounded`` (a
+# superset of the values in ``[lo, hi)``) or ``data`` (a loaded index: the whole
+# dimension).  ``Footprint.must`` holds when the touched set equals the box of
+# the ranges for every task: no explicit mask, every range exact, no two
+# dimensions varying along one lane axis (a diagonal).
+#
+# Integer division is ``FloorDiv`` / ``PythonMod`` only, built structurally; no
+# decision depends on SymPy simplifying a quotient.
+# ---------------------------------------------------------------------------
+
+
+Kind = Literal["exact", "bounded", "data"]
+_ATEN = torch.ops.aten
+_ARITHMETIC = {
+    _ATEN.add.Tensor: "add",
+    _ATEN.add.Scalar: "add",
+    _ATEN.sub.Tensor: "sub",
+    _ATEN.sub.Scalar: "sub",
+    _ATEN.mul.Tensor: "mul",
+    _ATEN.mul.Scalar: "mul",
+    _ATEN.floor_divide.default: "floordiv",
+    _ATEN.floor_divide.Scalar: "floordiv",
+    _ATEN.remainder.Scalar: "mod",
+    _ATEN.remainder.Tensor: "mod",
+    _ATEN.minimum.default: "min",
+    _ATEN.maximum.default: "max",
+    operator.add: "add",
+    operator.sub: "sub",
+    operator.mul: "mul",
+    operator.floordiv: "floordiv",
+    operator.mod: "mod",
+}
+_VIEWS = (
+    _ATEN.view.default,
+    _ATEN.reshape.default,
+    _ATEN._unsafe_view.default,
+    _ATEN.squeeze.dim,
+    _ATEN.squeeze.default,
+    _ATEN.permute.default,
+)
+_PASS_THROUGH = ("clone", "alias", "detach", "_new_var", "lift_fresh_copy")
+_CASTS = ("convert_element_type", "_to_copy")
+# Values computed from tensor data: an index they feed is data-dependent.
+_DATA = ("_reduce", "reduce", "amin", "amax", "sum", "getitem", "argmax", "argmin")
+
+
+@functools.cache
+def _tile_functions() -> tuple[frozenset[object], frozenset[object]]:
+    """The tile functions, and those whose values are residues (a loop's
+    begin plus a multiple of its block)."""
+    from ..language import tile_ops
+
+    residues = frozenset((tile_ops.tile_begin, tile_ops.tile_index))
+    return residues | {
+        tile_ops.tile_end,
+        tile_ops.tile_id,
+        tile_ops.tile_count,
+    }, residues
+
+
+class Unsupported(Exception):
+    """An index the footprint rules do not model (the reason is the message)."""
+
+
+class Unbounded(Unsupported):
+    """An index that may leave its dimension: no dimension bounds the access."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Range:
+    """Index values along one dimension: every lane's, the lanes past a
+    loop's end included.  ``tile``, in a value: the block whose lanes past
+    its loop's end the values come from (lanes the program has not: no
+    in-bounds contract bounds the indices they take); ``cap``, with it, the
+    values' clip where they are those lanes plus or times a constant
+    (``tile_index``): a memory op whose tile mask cuts the lanes keeps the
+    values below it (``_Evaluator.masked``).  In a memory op's range
+    (``index_ranges``), ``cap`` bounds every index it touches.  ``axes``: the
+    axes of the index tensor (counted from the right, -1 last) the values
+    vary along; ranges varying along disjoint axes add as an outer sum.
+    ``wraps``: the integer dtype the device computes the values in, where
+    they may leave it (a sum, difference or product): the device's are
+    these modulo its ``2**bits``."""
+
+    lo: sympy.Expr
+    hi: sympy.Expr
+    step: int = 1
+    kind: Kind = "exact"
+    axes: frozenset[int] = frozenset()
+    cap: sympy.Expr | None = None
+    wraps: torch.dtype | None = None
+    tile: int | None = None
+
+    @property
+    def point(self) -> bool:
+        """One value per task."""
+        return self.kind == "exact" and not self.axes
+
+    @property
+    def end(self) -> sympy.Expr:
+        """The values' exclusive bound, clip included."""
+        return self.hi if self.cap is None else sympy.Min(self.hi, self.cap)
+
+    def folded(self) -> Range:
+        """The same values with the clip in ``hi``."""
+        return dataclasses.replace(self, hi=self.end, cap=None, tile=None)
+
+    def unclipped(self) -> Range:
+        """The same values, every lane's: no clip."""
+        return dataclasses.replace(self, cap=None)
+
+    @staticmethod
+    def at(value: sympy.Expr | int) -> Range:
+        value = sympy.sympify(value)
+        return Range(value, value + 1)
+
+    def xreplace(self, values: Mapping[sympy.Basic, sympy.Expr]) -> Range:
+        """The same values with the symbols of ``values`` taking theirs."""
+        if not values:
+            return self
+        return dataclasses.replace(
+            self,
+            lo=self.lo.xreplace(values),
+            hi=self.hi.xreplace(values),
+            cap=None if self.cap is None else self.cap.xreplace(values),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class Footprint:
+    """Per dimension of the access's view, the indices a task may touch;
+    ``must``: the box of the ranges is exactly what every task touches."""
+
+    dims: tuple[Range, ...]
+    must: bool
+
+
+def _join(*kinds: Kind) -> Kind:
+    if "data" in kinds:
+        return "data"
+    return "bounded" if "bounded" in kinds else "exact"
+
+
+def _hull(first: Range, second: Range) -> Range:
+    return Range(
+        sympy.Min(first.lo, second.lo),
+        sympy.Max(first.hi, second.hi),
+        1,
+        _join("bounded", first.kind, second.kind),
+        first.axes | second.axes,
+        wraps=_narrowest(first.wraps, second.wraps),
+    )
+
+
+def _narrowest(*widths: torch.dtype | None) -> torch.dtype | None:
+    """The narrowest of the dtypes values wrap in (None: none wraps): their
+    residues modulo its ``2**bits`` are the ones every operand keeps."""
+    return min(
+        (width for width in widths if width is not None),
+        key=lambda width: width.itemsize,
+        default=None,
+    )
+
+
+def _nonnegative(expression: sympy.Expr | int) -> bool:
+    return _is_provably_nonnegative(sympy.sympify(expression), None)
+
+
+def _holds(expression: sympy.Expr | int, domain: CoordinateDomain | None) -> bool:
+    """``expression >= 0`` for every task of ``domain`` (its coordinates
+    bounded by their counts)."""
+
+    expression = sympy.sympify(expression)
+    if _nonnegative(expression):
+        return True
+    if domain is None or expression.has(PythonMod):
+        return False
+    bounds = _logical_expression_bounds(expression, domain, _full_bounds(domain))
+    return bounds is not None and _nonnegative(bounds[0])
+
+
+def _terms(expression: sympy.Expr) -> tuple[sympy.Expr, ...]:
+    """The summands of ``expression`` expanded."""
+    return cast("tuple[sympy.Expr, ...]", sympy.Add.make_args(sympy.expand(expression)))
+
+
+def _split_multiples(
+    expression: sympy.Expr, unit: int
+) -> tuple[sympy.Expr, sympy.Expr, int, int] | None:
+    """``expression = unit * outer + g * rest + remainder``: ``g`` the largest
+    divisor of ``unit`` dividing every coefficient of ``rest``, ``0 <= rest's
+    constant < unit / g`` and ``0 <= remainder < g`` (``rest`` is 0 for a
+    constant); None for a non-integer coefficient."""
+    outer: list[sympy.Expr] = []
+    rest: list[tuple[int, sympy.Expr]] = []
+    constant = 0
+    for term in _terms(expression):
+        coefficient, factor = term.as_coeff_Mul()
+        if not coefficient.is_Integer:
+            return None
+        c = int(coefficient)
+        if factor == 1:
+            constant += c
+        elif c % unit == 0:
+            # pyrefly: ignore [unsupported-operation]
+            outer.append((c // unit) * factor)
+        else:
+            rest.append((c, factor))
+    quotient, constant = divmod(constant, unit)
+    outer.append(sympy.Integer(quotient))
+    if not rest:
+        return sympy.Add(*outer), sympy.Integer(0), unit, constant
+    g = math.gcd(unit, *(c for c, _factor in rest))
+    shift, remainder = divmod(constant, g)
+    return (
+        sympy.Add(*outer),
+        # pyrefly: ignore [unsupported-operation]
+        sympy.Add(*((c // g) * factor for c, factor in rest)) + shift,
+        g,
+        remainder,
+    )
+
+
+def _floordiv(expression: sympy.Expr, unit: int) -> sympy.Expr:
+    """``expression // unit`` in a normal form, built from integer identities
+    only: terms that are multiples of ``unit`` leave the quotient, and a
+    common factor ``g`` of the rest that divides ``unit`` cancels
+    (``(g c + r) // (g m) = c // m`` for ``0 <= r < g``)."""
+    split = _split_multiples(expression, unit) if unit > 1 else None
+    if split is None:
+        return (
+            sympy.expand(expression)
+            if unit == 1
+            else cast("sympy.Expr", FloorDiv(expression, unit))
+        )
+    outer, rest, g, _remainder = split
+    if rest == 0:
+        return outer
+    quotient, shift = sympy.Integer(0), sympy.Integer(0)
+    if g == 1:
+        for term in sympy.Add.make_args(rest):
+            if term.is_Integer:
+                shift = term
+            elif term.func is FloorDiv and term.args[1].is_Integer and quotient == 0:
+                quotient = term
+            else:
+                quotient = None
+                break
+    if quotient:
+        # (y // a + c) // m = (y + a c) // (a m)
+        numerator, divisor = cast("tuple[sympy.Expr, sympy.Integer]", quotient.args)
+        # pyrefly: ignore [unsupported-operation]
+        return outer + _floordiv(numerator + divisor * shift, int(divisor) * unit)
+    # pyrefly: ignore [unsupported-operation]
+    return outer + FloorDiv(rest, unit // g)
+
+
+def _mod(expression: sympy.Expr, unit: int) -> sympy.Expr:
+    """``expression % unit`` in the normal form of ``_floordiv``:
+    ``(g c + r) % (g m) = g (c % m) + r``; a remainder by a multiple of ``m``
+    that is a factor of a term of ``c`` is its dividend
+    (``(k (x % (j m))) % m = (k x) % m``; not inside a quotient, say)."""
+    split = _split_multiples(expression, unit) if unit > 1 else None
+    if split is None:
+        return (
+            sympy.Integer(0)
+            if unit == 1
+            else cast("sympy.Expr", PythonMod(expression, unit))
+        )
+    _outer, rest, g, remainder = split
+    if rest == 0:
+        return sympy.Integer(remainder)
+    m = unit // g
+
+    def dividend(factor: sympy.Expr) -> sympy.Expr:
+        divisor = factor.args[1] if factor.func is PythonMod else None
+        # pyrefly: ignore [bad-argument-type]
+        if divisor is not None and divisor.is_Integer and int(divisor) % m == 0:
+            # pyrefly: ignore [bad-return]
+            return factor.args[0]
+        return factor
+
+    rest = sympy.expand(
+        sympy.Add(
+            *(
+                # pyrefly: ignore [bad-argument-type]
+                sympy.Mul(*map(dividend, sympy.Mul.make_args(term)))
+                for term in sympy.Add.make_args(sympy.expand(rest))
+            )
+        )
+    )
+    # pyrefly: ignore [unsupported-operation]
+    return g * cast("sympy.Expr", PythonMod(rest, m)) + remainder
+
+
+def _coefficient_multiple(expression: sympy.Expr, unit: int) -> bool:
+    """Every term of ``expression`` (expanded) is an integer multiple of
+    ``unit``: a structural proof that ``expression % unit == 0``."""
+    for term in _terms(expression):
+        coefficient, _rest = term.as_coeff_Mul()
+        if not coefficient.is_Integer or int(coefficient) % unit:
+            return False
+    return True
+
+
+def _width(item: Range) -> sympy.Expr | None:
+    """``hi - lo`` (the clip aside) when it is a number."""
+    # pyrefly: ignore [unsupported-operation]
+    width = sympy.expand(item.hi - item.lo)
+    return width if width.is_Integer else None
+
+
+def _arithmetic(operation: str, first: Range, second: Range) -> Range:
+    """The values of ``first <operation> second`` element-wise (a sum,
+    difference or product of values the device wraps keeps them modulo
+    ``2**bits``; any other operation needs the device's)."""
+    if operation not in ("add", "sub", "mul") and (first.wraps or second.wraps):
+        raise Unsupported("an operand the device's integers may wrap")
+    # A tile's clip stays where the values stay its lanes moved by one value.
+    if not (second.point and operation in ("add", "sub", "mul", "floordiv")):
+        first = first.unclipped()
+    if not (first.point and operation in ("add", "mul")):
+        second = second.unclipped()
+    kind = _join(first.kind, second.kind)
+    axes = first.axes | second.axes
+    if kind == "data":
+        return Range(sympy.Integer(0), sympy.Integer(0), 1, "data", axes)
+    if operation in ("min", "max"):
+        if first.point and second.point:
+            function = sympy.Min if operation == "min" else sympy.Max
+            return Range.at(function(first.lo, second.lo))
+        return _hull(first, second)
+    if operation == "sub":
+        if not second.point:
+            return Range(
+                # pyrefly: ignore [unsupported-operation]
+                first.lo - second.hi + 1,
+                # pyrefly: ignore [unsupported-operation]
+                first.hi - second.lo,
+                1,
+                "bounded",
+                axes,
+            )
+        second = Range.at(-second.lo)
+        operation = "add"
+    if operation == "add":
+        if first.point or second.point:
+            point, other = (first, second) if first.point else (second, first)
+            return Range(
+                # pyrefly: ignore [unsupported-operation]
+                other.lo + point.lo,
+                # pyrefly: ignore [unsupported-operation]
+                other.hi + point.lo,
+                other.step,
+                other.kind,
+                other.axes,
+                # pyrefly: ignore [unsupported-operation]
+                None if other.cap is None else other.cap + point.lo,
+                tile=other.tile,
+            )
+        exact = False
+        if kind == "exact" and not first.axes & second.axes:
+            # An outer sum: dense when one run is dense and at least as wide
+            # as the other's step.
+            for dense, other in ((first, second), (second, first)):
+                width = _width(dense)
+                if dense.step == 1 and (
+                    # pyrefly: ignore [unsupported-operation]
+                    other.step == 1 or (width is not None and width >= other.step)
+                ):
+                    exact = True
+        return Range(
+            # pyrefly: ignore [unsupported-operation]
+            first.lo + second.lo,
+            # pyrefly: ignore [unsupported-operation]
+            first.hi + second.hi - 1,
+            1,
+            "exact" if exact else "bounded",
+            axes,
+        )
+    if operation == "mul":
+        if first.point and second.point:
+            # pyrefly: ignore [unsupported-operation]
+            return Range.at(first.lo * second.lo)
+        if first.point:
+            first, second = second, first
+        if not second.point:
+            raise Unsupported("a product of two varying indices")
+        factor = second.lo
+        if factor.is_Integer and int(factor) >= 1:
+            k = int(factor)
+            return Range(
+                # pyrefly: ignore [unsupported-operation]
+                first.lo * k,
+                # pyrefly: ignore [unsupported-operation]
+                (first.hi - 1) * k + 1,
+                first.step * k,
+                first.kind,
+                axes,
+                # pyrefly: ignore [unsupported-operation]
+                None if first.cap is None else (first.cap - 1) * k + 1,
+                tile=first.tile,
+            )
+        first = first.unclipped()
+        if _nonnegative(factor) and _nonnegative(first.lo):
+            return Range(
+                # pyrefly: ignore [unsupported-operation]
+                first.lo * factor,
+                # pyrefly: ignore [unsupported-operation]
+                (first.hi - 1) * factor + 1,
+                1,
+                _join("bounded", first.kind),
+                axes,
+            )
+        raise Unsupported("a product by a factor of unknown sign")
+    assert operation in ("floordiv", "mod")
+    if not (second.point and second.lo.is_Integer and int(second.lo) >= 1):
+        raise Unsupported(f"{operation} by a non-constant")
+    k = int(second.lo)
+    if first.point:
+        function = _floordiv if operation == "floordiv" else _mod
+        return Range.at(function(first.lo, k))
+    if operation == "floordiv":
+        if first.kind == "exact" and first.step % k == 0:
+            step, kind = first.step // k, first.kind
+        else:
+            step, kind = 1, first.kind if first.step == 1 else "bounded"
+        return Range(
+            _floordiv(first.lo, k),
+            # pyrefly: ignore [unsupported-operation]
+            _floordiv(first.hi - 1, k) + 1,
+            step,
+            kind,
+            axes,
+            # pyrefly: ignore [unsupported-operation]
+            None if first.cap is None else _floordiv(first.cap - 1, k) + 1,
+            tile=first.tile,
+        )
+    first = first.unclipped()
+    width = _width(first)
+    if first.step == 1 and width is not None and int(width) >= k:
+        return Range(sympy.Integer(0), sympy.Integer(k), 1, first.kind, axes)
+    if (
+        first.step == 1
+        and width is not None
+        and k % int(width) == 0
+        and _coefficient_multiple(first.lo, int(width))
+    ):
+        # A run of w values starting at a multiple of w (w dividing k) does not
+        # wrap: its remainders are one run.
+        base = _mod(first.lo, k)
+        # pyrefly: ignore [unsupported-operation]
+        return Range(base, base + width, 1, first.kind, axes)
+    return Range(sympy.Integer(0), sympy.Integer(k), 1, "bounded", axes)
+
+
+class _Evaluator:
+    """The ranges of one index graph's values over the tasks of a domain,
+    with ``blocks`` the block sizes it knows (the domain's by default; a
+    symbol stands for a size no config has picked)."""
+
+    def __init__(
+        self,
+        domain: CoordinateDomain,
+        blocks: Mapping[int, sympy.Expr | int] | None = None,
+        graphs: Sequence[GraphInfo] | None = None,
+        begins: Mapping[int, object] | None = None,
+        renames: Mapping[sympy.Basic, sympy.Expr] | None = None,
+    ) -> None:
+        self.domain = domain
+        self.host = HostFunction.current()
+        self.env = CompileEnvironment.current()
+        self.counts = domain.axis_count_expressions
+        self.blocks = domain.block_sizes if blocks is None else blocks
+        self.cache: dict[torch.fx.Node, Range] = {}
+        self.graphs = self.host.device_ir.graphs if graphs is None else graphs
+        self.graph_info = {info.graph: info for info in self.graphs}
+        self._parents: dict[int, int] | None = None
+        self.begins = {} if begins is None else begins
+        self._carried: dict[int, set[torch.fx.Node]] | None = None
+        self._extent_cache: dict[int, sympy.Expr] | None = None
+        self._uppers: dict[sympy.Basic, sympy.Expr] | None = None
+        # The runtime's values as the device reads them (``_device_symbols``).
+        self.renames = dict(renames or {})
+        self.originals = {new: old for old, new in self.renames.items()}
+        hints = shape_env_var_hints(self.env.shape_env)
+        # Block sizes a config picks: the compiler's integers, not the device's.
+        self.constants: set[sympy.Basic] = {
+            symbol
+            for block in self.blocks.values()
+            for symbol in sympy.sympify(block).free_symbols
+            if self.originals.get(symbol, symbol) not in hints
+        }
+
+    def block(self, block_id: int) -> sympy.Expr:
+        if block_id in self.blocks:
+            return sympy.sympify(self.blocks[block_id])
+        raise Unsupported(f"block {block_id} has no size in the task domain")
+
+    def extent(self, block_id: int) -> sympy.Expr:
+        if (extent := _size(self.env.block_sizes[block_id].size)) is None:
+            raise Unsupported(f"block {block_id} has no extent")
+        return extent.xreplace(self.renames)
+
+    def origin(self, block_id: int) -> sympy.Expr:
+        """Where the loop over ``block_id`` begins its tiles: 0 for a loop from
+        0 in unit steps, else its begin (``begins``; an opaque symbol for one
+        the rules do not model)."""
+        if block_id not in self.host.device_ir.noncanonical_task_origin_block_ids:
+            return sympy.Integer(0)
+        if block_id not in self.begins:
+            raise Unsupported("a loop that does not start at 0 or steps")
+        with contextlib.suppress(Unsupported):
+            if (begin := self.exact(self.begins[block_id])).point:
+                return begin.lo
+        return sympy.Symbol(f"origin_{block_id}", integer=True)
+
+    def coordinate(self, block_id: int) -> sympy.Expr | None:
+        """The task coordinate of a domain axis (None: no domain axis)."""
+        self.origin(block_id)
+        if block_id not in self.counts:
+            return None
+        if sympy.sympify(self.counts[block_id]) == 1:
+            return sympy.Integer(0)
+        return coordinate_axis_symbol(block_id)
+
+    def tile_begin(self, block_id: int) -> Range:
+        coordinate = self.coordinate(block_id)
+        origin = self.origin(block_id)
+        if coordinate is None:
+            # Every tile of a loop the task runs whole.
+            return Range(
+                origin,
+                # pyrefly: ignore [unsupported-operation]
+                origin + self.extent(block_id),
+                1,
+                "bounded",
+                frozenset({-1}),
+            )
+        # pyrefly: ignore [unsupported-operation]
+        return Range.at(origin + coordinate * self.block(block_id))
+
+    def tile_index(self, block_id: int) -> Range:
+        """A tile's lanes (the union of a whole loop's tiles' for a loop the
+        task runs whole), clipped at the loop's end where it has a partial
+        tile."""
+        extent = self.extent(block_id)
+        coordinate = self.coordinate(block_id)
+        origin = self.origin(block_id)
+        block = (
+            self.blocks.get(block_id) if coordinate is None else self.block(block_id)
+        )
+        if block is None:
+            name = self.env.block_sizes[block_id].symbol().name
+            block = sympy.Symbol(f"block_{name}", integer=True, positive=True)
+        block = sympy.sympify(block)
+        whole = block.is_Integer and extent.is_Integer and int(extent) % int(block) == 0
+        # pyrefly: ignore [unsupported-operation]
+        end = None if whole else origin + extent
+        tile = None if whole else block_id
+        if coordinate is None:
+            # pyrefly: ignore [unsupported-operation]
+            lanes = FloorDiv(extent + block - 1, block) * block
+            # pyrefly: ignore [unsupported-operation]
+            return Range(
+                origin, origin + lanes, 1, "exact", frozenset({-1}), end, tile=tile
+            )
+        # pyrefly: ignore [unsupported-operation]
+        begin = origin + coordinate * block
+        return Range(begin, begin + block, 1, "exact", frozenset({-1}), end, tile=tile)
+
+    def masked(
+        self, item: Range, sizes: tuple[object, ...] | None, node: torch.fx.Node
+    ) -> Range:
+        """``item``, the values of an index tensor of the memory op ``node``
+        whose dims take output positions of ``sizes``
+        (``index_position_sizes``), under the tile masks codegen gives them: a
+        position a block sizes is masked inside a loop over that block (none
+        where its tiles are whole).  Its tile's clip holds where that tile's
+        mask alone cuts the values' lanes; other values a mask cuts only bound
+        the lanes it keeps; along positions no mask cuts every lane runs."""
+        if item.kind == "data":
+            return item
+        sizes = sizes or ()
+        env = self.env
+        if self._parents is None:
+            from .device_ir import control_flow_parent_ids
+
+            self._parents = control_flow_parent_ids(self.graphs)
+        # A rolled loop's copy shares its graph: a graph's first info owns it.
+        graph_id = next(
+            (info.graph_id for info in self.graphs if info.graph is node.graph), None
+        )
+        blocks = (
+            None
+            if graph_id is None
+            else loop_blocks(self.graphs, graph_id, self._parents)
+        )
+        cut: list[int] = []
+        for axis in item.axes:
+            size = sizes[axis] if -axis <= len(sizes) else 1
+            block_id = _tile_of(env, size) if isinstance(size, torch.SymInt) else None
+            if block_id is None:
+                continue
+            block_id = env.canonical_block_id(block_id)
+            if blocks is not None and block_id not in blocks:
+                continue
+            with contextlib.suppress(Unsupported):
+                block, extent = self.block(block_id), self.extent(block_id)
+                if block.is_Integer and extent.is_Integer:
+                    if int(extent) % int(block) == 0:
+                        continue  # whole tiles: no mask
+            cut.append(block_id)
+        if (
+            blocks is not None
+            and item.cap is not None
+            and item.tile is not None
+            and cut == [env.canonical_block_id(item.tile)]
+            and not self._boxed_below(item)
+        ):
+            if self.coordinate(item.tile) is None:
+                # A whole loop's tiles: every value below the clip.
+                return dataclasses.replace(item, hi=item.cap, cap=None, tile=None)
+            return dataclasses.replace(item, tile=None)
+        unclipped = item.unclipped()
+        if cut:
+            return dataclasses.replace(unclipped, kind=_join("bounded", item.kind))
+        return unclipped
+
+    def tile_id(self, block_id: int) -> sympy.Expr:
+        """The tile index code generation computes: the begin over the block
+        size, the coordinate for a loop from 0."""
+        coordinate = self.coordinate(block_id)
+        if coordinate is None:
+            raise Unsupported("a tile id outside the task domain")
+        origin = self.origin(block_id)
+        if origin == 0:
+            return coordinate
+        # pyrefly: ignore [unsupported-operation]
+        begin = origin + coordinate * self.block(block_id)
+        if not _holds(begin, self.domain):
+            raise Unsupported("a tile id of a negative begin")
+        # pyrefly: ignore [bad-return]
+        return FloorDiv(begin, self.block(block_id))
+
+    def scalar(self, value: object) -> Range:
+        """A SymInt with no FX producer: its expression over origins."""
+        if isinstance(value, int):
+            return Range.at(value)
+        if not isinstance(value, torch.SymInt):
+            raise Unsupported(f"a constant {type(value).__name__}")
+        expression = sympy.sympify(value._sympy_())
+        replacements: dict[sympy.Symbol, sympy.Expr] = {}
+        varying: list[Range] = []
+        for symbol in expression.free_symbols:
+            info = self.host.expr_to_origin.get(symbol)
+            origin = None if info is None else info.origin
+            if isinstance(origin, (TileEndOrigin, TileCountOrigin, TileExtentOrigin)):
+                raise Unsupported(f"a scalar of {type(origin).__name__}")
+            if isinstance(origin, TileIdOrigin):
+                replacements[symbol] = self.tile_id(origin.block_id)
+            elif isinstance(origin, GridOrigin):  # (a grid index, a tile begin)
+                begin = self.tile_begin(origin.block_id)
+                if not begin.point:
+                    varying.append(begin)
+                    continue
+                replacements[symbol] = begin.lo
+            elif isinstance(origin, BlockSizeOrigin):
+                replacements[symbol] = self.block(origin.block_id)
+            elif isinstance(origin, TensorStrideOrigin):
+                # A dynamic binding serves every stride, 0 too: no sign.
+                replacements[symbol] = sympy.Symbol(symbol.name, integer=True)
+            elif (block_id := self.env.get_block_id(symbol)) is not None:
+                replacements[symbol] = self.block(block_id)
+        if varying:
+            if expression.is_Symbol:
+                return varying[0]
+            raise Unsupported("an expression of a loop the task runs whole")
+        # pyrefly: ignore [no-matching-overload]
+        replacements.update(self.renames)
+        result = expression.xreplace(replacements)
+        if not (result.free_symbols and result.free_symbols <= self.constants):
+            # The device computes it in int32 (an argument below 2**31 is
+            # one): a residue through sums, products and powers, but a
+            # minimum, a quotient or an absolute value reads its operands'
+            # values, before the coordinates it folds become numbers.
+            for piece in sympy.preorder_traversal(expression):
+                if piece.is_Atom or isinstance(piece, (sympy.Add, sympy.Mul)):
+                    continue
+                if isinstance(piece, sympy.Pow) and piece.exp.is_Integer:
+                    # pyrefly: ignore [unsupported-operation]
+                    if piece.exp >= 0:
+                        continue
+                if not all(
+                    self.fits(Range.at(item.xreplace(replacements)), torch.int32)
+                    for item in (piece, *piece.args)
+                ):
+                    raise Unsupported(f"a scalar whose {piece.func} may wrap")
+        return Range.at(result)
+
+    def value(self, item: object) -> Range:
+        if isinstance(item, torch.fx.Node):
+            if item not in self.cache:
+                self.cache[item] = self.node(item)
+            return self.cache[item]
+        if isinstance(item, (int, torch.SymInt)) and not isinstance(item, bool):
+            return self.scalar(item)
+        raise Unsupported(f"a constant {type(item).__name__}")
+
+    def node(self, node: torch.fx.Node) -> Range:
+        """``_node``, in the device's integers.  Every integer value is
+        computed in its dtype (a tensor's; a scalar's: the index dtype; an
+        expression of block sizes alone is the compiler's).  One that may
+        leave it ``wraps`` where the operation keeps residues (a sum,
+        difference, product or negation, an iota, a loop's tile values, a
+        scalar the device computes as a polynomial); from any other
+        operation it is no value the rules model.  A dtype narrower than 32
+        bits must hold its values."""
+        result = self._lanes(node, self._node(node))
+        val = node.meta.get("val")
+        if isinstance(val, torch.Tensor):
+            dtype = val.dtype
+        elif isinstance(val, (int, torch.SymInt)) and not isinstance(val, bool):
+            # Triton computes a scalar of int32 arguments in int32.
+            dtype = torch.int32
+            free = result.lo.free_symbols | result.hi.free_symbols
+            if free and free <= self.constants:
+                return result
+        else:
+            return result
+        if dtype.is_floating_point or dtype.is_complex or dtype is torch.bool:
+            return result
+        # pyrefly: ignore [bad-argument-type]
+        ring = _ARITHMETIC.get(node.target) in ("add", "sub", "mul") or (
+            node.target in (_ATEN.neg.default, operator.neg)
+        )
+        if ring:
+            # Its values stay those modulo the narrowest dtype an operand wraps in.
+            narrowest = _narrowest(
+                *(
+                    self.value(arg).wraps
+                    for arg in node.args
+                    if isinstance(arg, torch.fx.Node)
+                )
+            )
+            if narrowest is not None and narrowest.itemsize < dtype.itemsize:
+                return dataclasses.replace(result, wraps=narrowest)
+        elif result.wraps:
+            return result  # an operand's (a view, a where, a fill)
+        tiles, residues = _tile_functions()
+        # A tile function's value is computed through its loop's begins.
+        if (
+            self._loop_fits(node, dtype)
+            if node.target in tiles
+            else self.fits(result, dtype)
+        ):
+            return result
+        if dtype.itemsize < 4:
+            raise Unsupported(f"a {dtype} value that may wrap")
+        if not (
+            ring
+            or node.target in residues
+            or node.target is torch.ops.prims.iota.default
+            # A scalar ``scalar`` reads: a polynomial past its other pieces.
+            or (
+                not isinstance(val, torch.Tensor)
+                and node.target not in _ARITHMETIC
+                and node.target not in tiles
+                and getattr(node.target, "__name__", "")
+                not in ("sym_min", "sym_max", "_new_var")
+            )
+        ):
+            raise Unsupported(f"a {node.name} that may leave {dtype}")
+        return dataclasses.replace(result, wraps=dtype)
+
+    def _shift(self, item: Range) -> sympy.Expr | None:
+        """The one value ``item`` (a value with a clip) adds to its tile's
+        indices, None for any other map of them."""
+        with contextlib.suppress(Unsupported):
+            tile = self.tile_index(cast("int", item.tile))
+            # pyrefly: ignore [unsupported-operation]
+            if item.step == 1 and _same(item.hi - item.lo, tile.hi - tile.lo):
+                # pyrefly: ignore [unsupported-operation]
+                return sympy.expand(item.lo - tile.lo)
+        return None
+
+    def _boxed_below(self, item: Range) -> bool:
+        """Whether a descriptor (TMA, block_ptr) may store or load ``item``'s
+        tile shifted below its clip: its box takes the shifted tile whole and
+        is cut at the tensor's end only, so lanes past the loop's end land
+        below the clip unless the shift is provably nonnegative."""
+        shift = self._shift(item)
+        return shift is not None and not _holds(shift, self.domain)
+
+    def _lanes(self, node: torch.fx.Node, result: Range) -> Range:
+        """``result`` taking the lanes past a loop's end of the operands it
+        is computed from (``Range.tile``).  Codegen lays out a block-sized
+        operand by its block (``t.index + hl.zeros([B, 1])`` runs the tile's
+        lanes along either dim of B): a value whose shape names its tile's
+        block in other than one dim keeps no clip."""
+        val = node.meta.get("val")
+        if result.cap is not None and result.tile is not None:
+            block = self.env.canonical_block_id(result.tile)
+            dims = [
+                size
+                for size in (val.shape if isinstance(val, torch.Tensor) else ())
+                if isinstance(size, torch.SymInt)
+                and (found := _tile_of(self.env, size)) is not None
+                and self.env.canonical_block_id(found) == block
+            ]
+            if len(dims) != 1:
+                result = result.unclipped()
+        if result.tile is None and result.kind != "data":
+            for arg in node.all_input_nodes:
+                found = self.cache.get(arg)
+                if found is not None and found.tile is not None:
+                    return dataclasses.replace(result, tile=found.tile)
+        return result
+
+    def _loop_fits(self, node: torch.fx.Node, dtype: torch.dtype) -> bool:
+        """Whether every integer the device computes for a tile function fits
+        ``dtype``: its loop's begin, its end and every tile value between
+        them (inclusive spans)."""
+        from ..language import tile_ops
+
+        block_id = self.env.resolve_block_id(
+            cast("torch.fx.Node", node.args[0]).meta.get("val")
+        )
+        if block_id is None:
+            return False
+        try:
+            origin = self.origin(block_id)
+            extent = self.extent(block_id)
+            # pyrefly: ignore [unsupported-operation]
+            spans = [(origin, origin + extent)]
+            # A tile's end passes through a begin plus the block; the count,
+            # cdiv(end - begin, block), through end - begin plus the block.
+            if node.target is tile_ops.tile_end:
+                # pyrefly: ignore [unsupported-operation]
+                spans = [(origin, origin + extent + self.block(block_id) - 1)]
+            elif node.target is tile_ops.tile_count:
+                # pyrefly: ignore [unsupported-operation]
+                spans.append((extent, extent + self.block(block_id) - 1))
+        except Unsupported:
+            return False
+        # pyrefly: ignore [unsupported-operation]
+        return all(self.fits(Range(lo, hi + 1), dtype) for lo, hi in spans)
+
+    def exact(self, item: object) -> Range:
+        """``value``, which must be the device's (no ``wraps``)."""
+        result = self.value(item)
+        if result.wraps:
+            raise Unsupported("an operand the device's integers may wrap")
+        return result
+
+    def fits(self, item: Range, dtype: torch.dtype) -> bool:
+        """Whether ``item``'s values (every lane's) are ``dtype``'s for every
+        task (data are any value of it).  A tile's lanes past its loop's end
+        moved down by one value (or not at all) a dtype as wide as the index
+        dtype holds as codegen's own indices do (it computes them there): their
+        clip bounds them."""
+        info = torch.iinfo(dtype)
+        wide = dtype.itemsize >= self.env.index_dtype.itemsize
+        shift = self._shift(item) if item.cap is not None else None
+        own = shift is not None and self.holds(-shift)
+        # pyrefly: ignore [unsupported-operation]
+        top = item.end if wide and own else item.hi
+        return item.kind == "data" or (
+            # pyrefly: ignore [unsupported-operation]
+            self.holds(item.lo - info.min) and self.holds(info.max + 1 - top)
+        )
+
+    def holds(self, expression: sympy.Expr) -> bool:
+        """``expression >= 0`` for every task (``_holds``), or for every value
+        the language allows its symbols: a loop's coordinate below its count
+        (and its tiles, a fixed block apart, below its extent), a tensor's
+        size or a block size within the index dtype (the runtime picks the
+        index dtype from the tensors' sizes), and any other integer any
+        value its sign allows (an integer argument may exceed the index
+        dtype)."""
+        if _holds(expression, self.domain):
+            return True
+        axes = {coordinate_axis_symbol(a): a for a in self.counts}
+        ranges = {
+            symbol: ValueRanges(
+                1 if symbol.is_positive else 0 if symbol.is_nonnegative else -int_oo,
+                self._upper(symbol),
+            )
+            for item in [expression, *self.counts.values(), *self._extents().values()]
+            for symbol in sympy.sympify(item).free_symbols
+            if symbol not in axes
+        }
+        try:
+            for symbol, axis in axes.items():
+                last = bound_sympy(sympy.sympify(self.counts[axis]), ranges).upper - 1
+                block = sympy.sympify(self.blocks.get(axis, 0))
+                if block.is_Integer and block > 0 and axis in self._extents():
+                    extent = bound_sympy(self._extents()[axis], ranges).upper
+                    last = min(last, (extent - 1) // int(block))
+                if last < 0:
+                    # A loop no value lets run a task (an empty extent) has
+                    # no coordinate to range over: the claim is refused.
+                    return False
+                ranges[symbol] = ValueRanges(0, last)
+            return bool(bound_sympy(expression, ranges).lower >= 0)
+        except (AssertionError, KeyError, NotImplementedError, TypeError, ValueError):
+            return False
+
+    def _upper(self, symbol: sympy.Symbol) -> sympy.Expr:
+        """The largest value the language allows ``symbol``: the index
+        dtype's for a block size or a tensor's size, less for a size whose
+        tensor's other sizes are fixed (the runtime picks the index dtype
+        from the inputs' element counts); none for any other, nor for a
+        size when an empty input may be wider than the index dtype."""
+        info = torch.iinfo(self.env.index_dtype)
+        if self._uppers is None:
+            self._uppers = dict.fromkeys(self.constants, sympy.Integer(info.max))
+            for tensor in () if self.env.wide_empty_grid else self.env.input_sources:
+                sizes = [
+                    sympy.sympify(
+                        size._sympy_() if isinstance(size, torch.SymInt) else size
+                    )
+                    for size in tensor.size()
+                ]
+                for size in sizes:
+                    if not size.is_Symbol:
+                        continue
+                    others = [other for other in sizes if other is not size]
+                    # Its tensor's element count fits: with fixed other sizes,
+                    # so does their product times it.
+                    fixed = math.prod(int(o) for o in others if o.is_Integer)
+                    spread = fixed > 0 and all(o.is_Integer for o in others)
+                    bound = info.max // fixed if spread else info.max
+                    key = self.renames.get(size, size)
+                    # pyrefly: ignore [bad-specialization]
+                    self._uppers[key] = min(
+                        self._uppers.get(key, sympy.Integer(info.max)),
+                        sympy.Integer(bound),
+                    )
+        if symbol in self._uppers:
+            return self._uppers[symbol]
+        origin = self.host.expr_to_origin.get(self.originals.get(symbol, symbol))
+        if not self.env.wide_empty_grid and isinstance(
+            None if origin is None else origin.origin, TensorSizeOrigin
+        ):
+            return sympy.Integer(info.max)
+        return int_oo
+
+    def _extents(self) -> dict[int, sympy.Expr]:
+        """Each loop's extent its tiles begin below (the loops that have one)."""
+        if self._extent_cache is None:
+            self._extent_cache = {}
+            for axis in self.counts:
+                if axis < 0:
+                    continue  # the walk's copy of a coordinate
+                with contextlib.suppress(Unsupported):
+                    self._extent_cache[axis] = self.extent(axis)
+        return self._extent_cache
+
+    def _node(self, node: torch.fx.Node) -> Range:
+        from ..language import memory_ops
+        from ..language import tile_ops
+        from ..language._tracing_ops import _host_tensor
+        from .device_ir import HelperFunctionGraphInfo
+        from .device_ir import NodeArgsGraphInfo
+
+        target = node.target
+        name = getattr(target, "__name__", str(target))
+        base_name = name.split(".")[0]
+        val = node.meta.get("val")
+        if node.op == "placeholder":
+            info = self.graph_info.get(node.graph)
+            # A combine function's parameters capture nothing.
+            if not isinstance(info, NodeArgsGraphInfo) or isinstance(
+                info, HelperFunctionGraphInfo
+            ):
+                if isinstance(val, (int, torch.SymInt)):
+                    return self.scalar(val)
+                raise Unsupported("a placeholder without an outer argument")
+            outer = info.placeholder_to_outer_arg(node)
+            if self._carried is None:
+                self._carried = loop_carried(self.graphs)
+            if outer in self._carried.get(info.graph_id, ()):
+                return Range(sympy.Integer(0), sympy.Integer(0), 1, "data")
+            return self.value(outer)
+        if target is memory_ops.load:
+            source = node.args[0]
+            if isinstance(source, torch.fx.Node) and not (
+                source.op == "call_function" and source.target is _host_tensor
+            ):
+                # A device value's subscript (``tile.index[:, None]``) is a view.
+                return self.subscript(source, cast("list[object]", node.args[1]))
+            return Range(sympy.Integer(0), sympy.Integer(0), 1, "data")
+        if base_name in _DATA:
+            return Range(sympy.Integer(0), sympy.Integer(0), 1, "data")
+        if name == "_get_symnode":
+            return self.scalar(val)
+        if target in _tile_functions()[0] or target is tile_ops.tile_block_size:
+            block_id = self.env.resolve_block_id(
+                cast("torch.fx.Node", node.args[0]).meta.get("val")
+            )
+            if block_id is None:
+                raise Unsupported(f"no block for {node.name}")
+            if target is tile_ops.tile_index:
+                return self.tile_index(block_id)
+            if target is tile_ops.tile_block_size:
+                return Range.at(self.block(block_id))
+            if target is tile_ops.tile_count:
+                block = self.block(block_id)
+                # pyrefly: ignore[bad-argument-type, unsupported-operation]
+                return Range.at(FloorDiv(self.extent(block_id) + block - 1, block))
+            begin = self.tile_begin(block_id)
+            if target is tile_ops.tile_begin:
+                return begin
+            if not begin.point:
+                raise Unsupported("a tile id or end of a loop the task runs whole")
+            if target is tile_ops.tile_id:
+                return Range.at(self.tile_id(block_id))
+            return Range.at(
+                sympy.Min(
+                    # pyrefly: ignore [unsupported-operation]
+                    begin.lo + self.block(block_id),
+                    # pyrefly: ignore [unsupported-operation]
+                    self.origin(block_id) + self.extent(block_id),
+                )
+            )
+        if isinstance(val, (int, torch.SymInt)) and not isinstance(val, bool):
+            if target in _ARITHMETIC and len(node.args) == 2:
+                return _arithmetic(_ARITHMETIC[target], *map(self.value, node.args))
+            if name in ("sym_min", "sym_max"):
+                return _arithmetic(name[4:], *map(self.value, node.args))
+            if name == "_new_var":
+                return self.value(node.args[0])
+            return self.scalar(val)
+        if not isinstance(val, torch.Tensor):
+            raise Unsupported(f"a non-tensor node {name}")
+        if val.dtype.is_floating_point or val.dtype.is_complex:
+            raise Unsupported(f"an index of dtype {val.dtype}")
+        if target in _ARITHMETIC:
+            if node.kwargs.get("alpha", 1) != 1:
+                raise Unsupported("alpha")
+            return _arithmetic(_ARITHMETIC[target], *map(self.value, node.args[:2]))
+        if (
+            target is _ATEN.div.Tensor_mode
+            and node.kwargs.get("rounding_mode") == "floor"
+        ):
+            return _arithmetic("floordiv", *map(self.value, node.args[:2]))
+        if base_name in ("bitwise_and", "bitwise_right_shift", "__rshift__"):
+            # Two's complement: x & (2^k - 1) = x mod 2^k, x >> k = x // 2^k.
+            operand, constant = map(self.value, node.args[:2])
+            value = (
+                int(constant.lo) if constant.point and constant.lo.is_Integer else -1
+            )
+            if base_name == "bitwise_and" and value >= 0 and value & (value + 1) == 0:
+                return _arithmetic("mod", operand, Range.at(value + 1))
+            if base_name != "bitwise_and" and 0 <= value < 63:
+                return _arithmetic("floordiv", operand, Range.at(1 << value))
+            raise Unsupported(f"op {name} by a non-mask")
+        if target is _ATEN.neg.default:
+            operand = self.value(node.args[0]).unclipped()
+            return Range(
+                # pyrefly: ignore [unsupported-operation]
+                -(operand.hi - 1),
+                # pyrefly: ignore [unsupported-operation]
+                -operand.lo + 1,
+                operand.step,
+                operand.kind,
+                operand.axes,
+            )
+        if target is torch.ops.prims.iota.default:
+            length = self.exact(node.args[0])
+            if not length.point:
+                raise Unsupported("an iota of varying length")
+            count = length.lo
+            start = node.kwargs.get("start", 0)
+            step = node.kwargs.get("step", 1)
+            if not (isinstance(start, int) and isinstance(step, int) and step):
+                raise Unsupported("an iota of symbolic start or step")
+            # pyrefly: ignore [unsupported-operation]
+            last = start + (count - 1) * step
+            lo, hi = (last, start + 1) if step < 0 else (start, last + 1)
+            return Range(
+                sympy.sympify(lo),
+                sympy.sympify(hi),
+                abs(step),
+                "exact",
+                frozenset({-1}),
+            )
+        if target is _ATEN.unsqueeze.default:
+            operand = self.value(node.args[0])
+            rank = val.ndim - 1
+            dim = cast("int", node.args[1])
+            dim += rank + 1 if dim < 0 else 0
+            return _moved(operand, rank, rank + 1, lambda axis: axis + (axis >= dim))
+        if target is _ATEN.expand.default:
+            return self.value(node.args[0])
+        if target in _VIEWS:
+            operand = self.value(node.args[0])
+            source = cast("torch.fx.Node", node.args[0]).meta.get("val")
+            if target is _ATEN.permute.default and isinstance(source, torch.Tensor):
+                order = [dim % source.ndim for dim in cast("list[int]", node.args[1])]
+                return _moved(operand, source.ndim, source.ndim, order.index)
+            if base_name == "squeeze" and isinstance(source, torch.Tensor):
+                # The dims of one element go; the others keep their lanes (a
+                # 0-d tensor's dim 0 or -1 names its one element).
+                given = node.args[1] if len(node.args) > 1 else range(source.ndim)
+                candidates = {
+                    cast("int", dim) % max(source.ndim, 1)
+                    for dim in (
+                        given if isinstance(given, (list, tuple, range)) else [given]
+                    )
+                }
+                kept = [
+                    dim
+                    for dim in range(source.ndim)
+                    if not (
+                        dim in candidates and self.env.known_equal(source.size(dim), 1)
+                    )
+                ]
+                if len(kept) == val.ndim:
+                    return dataclasses.replace(
+                        operand,
+                        axes=frozenset(
+                            kept.index(axis + source.ndim) - val.ndim
+                            for axis in operand.axes
+                            if axis + source.ndim in kept
+                        ),
+                    )
+            # A reshape moves a tile's lanes off the position its mask cuts,
+            # and its values' lanes off their axes: every axis may vary.
+            operand = operand.unclipped()
+            if not operand.axes:
+                return operand
+            return dataclasses.replace(operand, axes=frozenset(range(-val.ndim, 0)))
+        if base_name in _CASTS:
+            dtype = node.kwargs.get(
+                "dtype", node.args[1] if len(node.args) > 1 else None
+            )
+            operand = self.exact(node.args[0])
+            if dtype is torch.bool:
+                kind = _join("bounded", operand.kind)
+                return Range(sympy.Integer(0), sympy.Integer(2), 1, kind, operand.axes)
+            if dtype is not None and not self.fits(operand, cast("torch.dtype", dtype)):
+                raise Unsupported(f"a cast that may wrap to {dtype}")
+            return operand
+        if base_name in _PASS_THROUGH or base_name == "scalar_tensor":
+            return self.value(node.args[0])
+        if target in (
+            _ATEN.where.self,
+            _ATEN.where.ScalarSelf,
+            _ATEN.where.ScalarOther,
+        ):
+            return _hull(self.value(node.args[1]), self.value(node.args[2]))
+        if target in (
+            _ATEN.clamp.default,
+            _ATEN.clamp_min.default,
+            _ATEN.clamp_max.default,
+        ):
+            operand = self.exact(node.args[0])
+            low = node.args[1] if len(node.args) > 1 else node.kwargs.get("min")
+            high = node.args[2] if len(node.args) > 2 else node.kwargs.get("max")
+            if target is _ATEN.clamp_max.default:
+                low, high = None, node.args[1]
+            lo, hi = operand.lo, operand.hi
+            if low is not None:
+                bound = self.exact(low)
+                if not bound.point:
+                    raise Unsupported("a clamp to a varying bound")
+                # pyrefly: ignore [unsupported-operation]
+                lo, hi = sympy.Max(lo, bound.lo), sympy.Max(hi, bound.lo + 1)
+            if high is not None:
+                bound = self.exact(high)
+                if not bound.point:
+                    raise Unsupported("a clamp to a varying bound")
+                # pyrefly: ignore [unsupported-operation]
+                lo, hi = sympy.Min(lo, bound.lo), sympy.Min(hi, bound.lo + 1)
+            return Range(lo, hi, 1, _join("bounded", operand.kind), operand.axes)
+        if name == "subscript":
+            base, entries = node.args[:2]
+            return self.subscript(base, cast("list[object]", entries))
+        if base_name == "full":
+            return self.value(node.args[1])
+        raise Unsupported(f"op {name}")
+
+    def subscript(self, base: object, entries: list[object]) -> Range:
+        if not all(e is None or e == slice(None) for e in entries):
+            raise Unsupported("a subscript of a device value with indices")
+        operand = self.value(base)
+        if not operand.axes:
+            return operand
+        source = base.meta.get("val") if isinstance(base, torch.fx.Node) else None
+        if not isinstance(source, torch.Tensor):
+            raise Unsupported("a subscript without a shape")
+        # New axes (None) shift the axes after them.
+        slices = [i for i, e in enumerate(entries) if e is not None]
+        positions = slices + list(
+            range(len(entries), len(entries) + source.ndim - len(slices))
+        )
+        return _moved(
+            operand,
+            source.ndim,
+            len(entries) + source.ndim - len(slices),
+            positions.__getitem__,
+        )
+
+
+def loop_carried(graphs: Sequence[GraphInfo]) -> dict[int, set[torch.fx.Node]]:
+    """Per graph a loop runs (its body or condition), the outer values the
+    loop carries: those a phi after it merges with its outputs.  A body's
+    placeholder of one holds what the earlier iterations computed (data),
+    not the outer value."""
+    from ..language._tracing_ops import _phi
+    from ..language._tracing_ops import _while_loop
+    from ..language._tracing_ops import is_for_loop_target
+    from .device_ir import control_flow_child_graph_ids
+
+    carried: dict[int, set[torch.fx.Node]] = {}
+    for info in graphs:
+        for loop in info.graph.nodes:
+            if is_for_loop_target(loop.target) or loop.target is _while_loop:
+                merged = {
+                    phi.args[0]
+                    for output in loop.users
+                    for phi in output.users
+                    if phi.target is _phi and phi.args[1] is output
+                }
+                for child in control_flow_child_graph_ids(loop):
+                    carried[child] = merged
+    return carried
+
+
+def kernel_evaluator(
+    graphs: Sequence[GraphInfo] = (),
+    copies: Callable[[int], tuple[int, ...]] = lambda axis: (axis,),
+    sizes: Mapping[int, int] | None = None,
+    fold: bool = True,
+) -> _Evaluator:
+    """The evaluator of a kernel's index values in one iteration of every
+    loop over ``graphs`` (the device IR's by default): a coordinate per tile
+    of each loop (root grids and device loops), on each axis of
+    ``copies(block_id)``.  A block size no config fixes is its size in
+    ``sizes`` (a config's), else ``block_symbol``, so the values hold for
+    every config; one fixed to a value not provably positive (a step), or a
+    reduction's (its chunks, or the whole dim), has none.  A reduction is no
+    loop here: its tile is its whole dim.  Without ``fold``, a loop of one
+    tile keeps its coordinate too, over a count it does not know."""
+    from ..language._tracing_ops import is_for_loop_target
+    from .compile_environment import FixedBlockSizeSource
+    from .device_ir import ForLoopGraphInfo
+
+    env = CompileEnvironment.current()
+    device_ir = HostFunction.current().device_ir
+    graphs = graphs or device_ir.graphs
+    renames = _device_symbols(env)
+    blocks: dict[int, sympy.Expr] = {}
+    for info in env.block_sizes:
+        source = info.block_size_source
+        if info.reduction:
+            continue
+        if isinstance(source, FixedBlockSizeSource):
+            fixed = _size(source.value)
+            fixed = (
+                None
+                if fixed is None
+                else env.definition_constants(fixed).xreplace(renames)
+            )
+            # pyrefly: ignore [unsupported-operation]
+            if fixed is not None and _nonnegative(fixed - 1):
+                blocks[info.block_id] = fixed
+        elif sizes and info.block_id in sizes:
+            blocks[info.block_id] = sympy.Integer(sizes[info.block_id])
+        else:
+            blocks[info.block_id] = block_symbol(info.block_id)
+    loops = {block_id for ids in device_ir.grid_block_ids for block_id in ids}
+    # A loop that does not begin at 0 begins at its begin, when every loop
+    # over its block begins at that one (None: not known, as a root's).
+    begins: dict[int, list[object]] = {block_id: [None] for block_id in loops}
+    for info in graphs:
+        if isinstance(info, ForLoopGraphInfo):
+            loops.update(info.block_ids)
+        for call in info.graph.nodes:
+            if call.op == "call_function" and is_for_loop_target(call.target):
+                block_ids = graphs[call.args[0]].block_ids
+                for block_id, begin in zip(block_ids, call.args[1], strict=True):
+                    begins.setdefault(block_id, []).append(begin)
+    loops -= {info.block_id for info in env.block_sizes if info.reduction}
+    origins: dict[int, object] = {}
+    for block_id in loops & device_ir.noncanonical_task_origin_block_ids:
+        first, *rest = begins.get(block_id, [None])
+        same = all(b is first or (type(b) is int and b == first) for b in rest)
+        origins[block_id] = first if same else None
+    counts: list[tuple[int, sympy.Expr]] = []
+    for block_id in sorted(loops):
+        block = blocks.get(block_id)
+        count = _size(env.block_sizes[block_id].size)
+        count = None if count is None else count.xreplace(renames)
+        if count is None or block is None:
+            count = sympy.Symbol(f"count_{block_id}", integer=True, positive=True)
+        elif count.is_Integer and block.is_Integer:
+            count = sympy.Integer(-(-int(count) // int(block)))
+        # The tiles never outnumber the extent; an empty loop issues nothing.
+        # pyrefly: ignore [unsupported-operation]
+        count = count if _nonnegative(count - 1) else sympy.Max(count, 1)
+        if count == 1 and not fold:
+            # A loop of one tile keeps its coordinate (an upper bound).
+            count = sympy.Symbol(f"count_{block_id}", integer=True, positive=True)
+        counts += [(axis, count) for axis in copies(block_id)]
+    domain = CoordinateDomain(
+        tuple(axis for axis, _count in counts), tuple(counts), kind="value"
+    )
+    return _Evaluator(domain, blocks, graphs, origins, renames)
+
+
+def _device_symbols(env: CompileEnvironment) -> dict[sympy.Basic, sympy.Expr]:
+    """The shape environment's symbols as a kernel reads them: a dynamic
+    kernel serves sizes 0 and 1 too, so one the shape environment declares
+    positive is only nonnegative."""
+    return {
+        symbol: sympy.Symbol(symbol.name, integer=True, nonnegative=True)
+        for symbol in shape_env_var_hints(env.shape_env)
+        # pyrefly: ignore [missing-attribute]
+        if symbol.is_positive
+    }
+
+
+def _size(value: object) -> sympy.Expr | None:
+    """A block's size or extent as an expression (None: no integer)."""
+    if isinstance(value, int):
+        return sympy.Integer(value)
+    if isinstance(value, torch.SymInt):
+        return sympy.sympify(value._sympy_())
+    return None
+
+
+def _moved(
+    operand: Range, rank: int, new_rank: int, where: Callable[[int], int]
+) -> Range:
+    """``operand`` (of a rank-``rank`` value) as a rank-``new_rank`` value
+    whose axis ``where(i)`` (from the left) is its axis ``i``."""
+    if not operand.axes:
+        return operand
+    return dataclasses.replace(
+        operand,
+        axes=frozenset(where(axis + rank) - new_rank for axis in operand.axes),
+    )
+
+
+def _access_node(access: TileAccess) -> torch.fx.Node:
+    graph = HostFunction.current().device_ir.graphs[access.graph_id].graph
+    return list(graph.nodes)[access.graph_node_index]
+
+
+def _dimension(evaluator: _Evaluator, entry: object, size: sympy.Expr) -> Range:
+    """The indices one subscript entry takes along a dimension of ``size``."""
+    if isinstance(entry, slice):
+        if entry.step not in (None, 1):
+            raise Unsupported("a strided slice")
+
+        def bound(item: object, default: sympy.Expr) -> sympy.Expr:
+            if item is None:
+                return default
+            value = evaluator.exact(item)
+            if not value.point:
+                raise Unsupported("a slice of varying bounds")
+            if value.lo.is_Integer and int(value.lo) < 0:
+                # pyrefly: ignore [unsupported-operation]
+                return sympy.Max(size + value.lo, 0)
+            if not _holds(value.lo, evaluator.domain):
+                raise Unsupported("a slice bound of unknown sign")
+            return sympy.Min(value.lo, size)
+
+        lo = bound(entry.start, sympy.Integer(0))
+        return Range(
+            lo, sympy.Max(bound(entry.stop, size), lo), 1, "exact", frozenset({-1})
+        )
+    value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
+    if isinstance(value, int) and value < 0:
+        # pyrefly: ignore [unsupported-operation]
+        return Range.at(size + value)
+    if (
+        isinstance(value, torch.SymInt)
+        and (block_id := _tile_of(evaluator.env, value)) is not None
+    ):
+        # A tile used as an index is its lanes, not its begin.
+        return evaluator.tile_index(block_id)
+    result = evaluator.value(entry)
+    if result.kind == "data":
+        return Range(sympy.Integer(0), size, 1, "data", result.axes)
+    return result
+
+
+def loop_blocks(
+    graphs: Sequence[GraphInfo], graph_id: int, parents: Mapping[int, int]
+) -> frozenset[int] | None:
+    """The canonical blocks whose loops run around graph ``graph_id`` of
+    ``graphs`` (``parents``: ``control_flow_parent_ids``): its root's grid
+    and the device loops it is in, its own included (None: no root reaches
+    it).  Inside them codegen masks an index position such a block sizes."""
+    from .device_ir import ForLoopGraphInfo
+
+    device_ir = HostFunction.current().device_ir
+    env = CompileEnvironment.current()
+    roots = dict(zip(device_ir.root_ids, device_ir.grid_block_ids, strict=True))
+    blocks: set[int] = set()
+    seen: set[int] = set()
+    while graph_id not in roots:
+        if graph_id in seen or graph_id not in parents:
+            return None
+        seen.add(graph_id)
+        if isinstance(info := graphs[graph_id], ForLoopGraphInfo):
+            blocks.update(info.block_ids)
+        graph_id = parents[graph_id]
+    blocks.update(roots[graph_id])
+    return frozenset(env.canonical_block_id(block) for block in blocks)
+
+
+def _tile_of(env: CompileEnvironment, value: torch.SymInt) -> int | None:
+    """The block whose tile ``value`` is (its block size's variable), else None."""
+    block_id = env.get_block_id(value)
+    if block_id is None or env.block_sizes[block_id].var._sympy_() != value._sympy_():
+        return None
+    return block_id
+
+
+def index_position_sizes(index: Sequence[object]) -> list[tuple[object, ...] | None]:
+    """Per entry of a memory op's index, the sizes of the output positions
+    its dims take, as codegen sizes them: a tile's, its block size; a
+    tensor's, its own, but the tensors of a broadcast group share positions,
+    each sized by the first tensor that runs along it
+    (``tensor_indexer_broadcast_shape``); None for any other entry."""
+    env = CompileEnvironment.current()
+    fakes = [e.meta.get("val") if isinstance(e, torch.fx.Node) else e for e in index]
+    sizes: list[tuple[object, ...] | None] = [
+        tuple(fake.size())
+        if isinstance(fake, torch.Tensor)
+        else (fake,)
+        if isinstance(fake, torch.SymInt) and _tile_of(env, fake) is not None
+        else None
+        for fake in fakes
+    ]
+    group = env.tensor_indexer_broadcast_group(fakes)
+    if group is not None:
+        start, tensors = group
+        shape = env.tensor_indexer_broadcast_shape(tensors)
+
+        def one(size: object) -> bool:
+            # pyrefly: ignore [bad-argument-type]
+            return env.size_hint(size) == 1
+
+        # Codegen's Cartesian group (tensors of at most one dim of more than
+        # one element) runs a one-dimensional tensor along its own position;
+        # any other tensor lies right-aligned.
+        cartesian = (
+            len(shape) >= 2
+            and len(tensors) == len(shape)
+            and all(
+                tensor.ndim == 1
+                or (
+                    tensor.ndim > 1
+                    and sum(not one(size) for size in tensor.size()) <= 1
+                )
+                for tensor in tensors
+            )
+        )
+        for i, tensor in enumerate(tensors):
+            sizes[start + i] = (
+                (shape[i],)
+                if cartesian and tensor.ndim == 1
+                else tuple(shape[len(shape) - tensor.ndim :])
+            )
+    return sizes
+
+
+def index_ranges(
+    evaluator: _Evaluator,
+    node: torch.fx.Node,
+    shape: list[sympy.Expr],
+    rank_invariant: bool = False,
+) -> tuple[list[object], list[Range]]:
+    """The index entries of the memory op ``node`` (``_index_entries``) and,
+    per dimension of its tensor of ``shape``, the indices one task may touch
+    (``_index_range``; raises ``Unsupported``).  A packed load reads
+    anywhere in its tensor (its offsets count 16-value groups of all of it)."""
+    from .loop_dependency_checker import flat_offset_loads
+
+    if node.target in flat_offset_loads():
+        return [], [
+            Range(
+                sympy.Integer(0),
+                sympy.sympify(size).xreplace(evaluator.renames),
+                1,
+                "bounded",
+            )
+            for size in shape
+        ]
+    index, positions = _index_entries(node, len(shape))
+    return index, [
+        _index_range(evaluator, node, entry, size, sizes, rank_invariant)
+        for entry, size, sizes in itertools.zip_longest(index, shape, positions)
+    ]
+
+
+def _index_entries(
+    node: torch.fx.Node, rank: int
+) -> tuple[list[object], list[tuple[object, ...] | None]]:
+    """The index entries of the memory op ``node`` into its tensor of
+    ``rank`` dimensions, new axes dropped (a missing trailing one is a
+    whole slice), and the sizes of the output positions each takes
+    (``index_position_sizes``).  Only loads, stores and atomics index their
+    tensor."""
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+
+    if node.target not in (memory_ops.load, memory_ops.store, *ATOMIC_OPS):
+        raise Unsupported(f"{node.target} indexes no dimension")
+    index = node.args[1] if len(node.args) > 1 else None
+    if isinstance(index, torch.fx.Node):
+        index = [index]
+    if not isinstance(index, (list, tuple)):
+        raise Unsupported("an index that is no list")
+    if any(entry is Ellipsis for entry in index):
+        raise Unsupported("an ellipsis in an index")
+    # A new axis (None) adds a result dim and indexes none of the tensor's.
+    kept = [
+        (entry, sizes)
+        for entry, sizes in zip(index, index_position_sizes(index), strict=True)
+        if entry is not None
+    ]
+    if len(kept) > rank:
+        raise Unsupported("more indices than dimensions")
+    return [entry for entry, _ in kept], [sizes for _, sizes in kept]
+
+
+def _index_range(
+    evaluator: _Evaluator,
+    node: torch.fx.Node,
+    entry: object,
+    size: sympy.Expr,
+    sizes: tuple[object, ...] | None,
+    rank_invariant: bool,
+) -> Range:
+    """The indices one task's index ``entry`` (None: a whole slice) of the
+    memory op ``node`` touches along a dimension of ``size``, under the tile
+    masks codegen gives the output positions of ``sizes``
+    (``_Evaluator.masked``).  Indexing in bounds is the language's
+    contract, so the range is clipped to the dimension; one of lanes past a
+    loop's end no mask cuts (lanes the program has not), or one that
+    ``wraps``, must lie within it (the language keeps every dimension in the
+    index dtype, so its values there are the device's)."""
+    domain = evaluator.domain
+    size = sympy.sympify(size).xreplace(evaluator.renames)
+    entry = slice(None) if entry is None else entry
+    item = evaluator.masked(_dimension(evaluator, entry, size), sizes, node)
+    if item.tile is not None:
+        # Lanes past a loop's end no mask cuts: no contract keeps their
+        # indices in the dimension.
+        if not (evaluator.holds(item.lo) and evaluator.holds(size - item.end)):
+            raise Unbounded("lanes past a loop's end may leave the dimension")
+        item = dataclasses.replace(item, tile=None)
+    if item.wraps and not (
+        item.wraps.itemsize >= evaluator.env.index_dtype.itemsize
+        and evaluator.holds(item.lo)
+        # pyrefly: ignore [unsupported-operation]
+        and evaluator.holds(size - item.end)
+    ):
+        raise Unsupported("an index the device's integers may wrap")
+    if not _holds(item.lo, domain):
+        item = dataclasses.replace(item.folded(), lo=sympy.Max(item.lo, 0))
+    # pyrefly: ignore [unsupported-operation]
+    if item.cap is not None and _holds(item.cap - item.hi, domain):
+        item = dataclasses.replace(item, cap=None)
+    if not _holds(size - item.end, domain):
+        item = dataclasses.replace(
+            item, cap=size if item.cap is None else sympy.Min(item.cap, size)
+        )
+    if item.lo == 0 and item.step == 1 and _holds(item.end - size, domain):
+        # One tile overshooting the whole dimension: its mask keeps it in.
+        item = Range(sympy.Integer(0), size, 1, item.kind, item.axes)
+    if rank_invariant and not _rank_free(evaluator, item, size):
+        item = Range(sympy.Integer(0), size, 1, "bounded")
+    return item
+
+
+def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
+    """Per dimension of ``access``'s view, the indices one task of ``domain``
+    may touch (``index_ranges``)."""
+    evaluator = _Evaluator(domain)
+    index, dims = index_ranges(
+        evaluator,
+        _access_node(access),
+        [sympy.sympify(size) for size in access.tensor_shape],
+        access.rank_invariant,
+    )
+    must = (
+        not access.has_explicit_mask
+        and not _coupled(index, dims)
+        and all(item.kind == "exact" for item in dims)
+    )
+    return Footprint(tuple(dims), must)
+
+
+def _coupled(index: list[object], dims: Sequence[Range | None]) -> set[int]:
+    """The dims whose ranges are coupled (a diagonal): tensor indices of more
+    than one dim broadcast as a group, and dims of it whose indices vary
+    along one of its axes take their values together, not as a box."""
+    fakes = [e.meta.get("val") if isinstance(e, torch.fx.Node) else e for e in index]
+    group = CompileEnvironment.current().tensor_indexer_broadcast_group(fakes)
+    if group is None or all(t.ndim == 1 for t in group[1]):
+        return set()
+    positions = range(group[0], group[0] + len(group[1]))
+    if any(dims[p] is None for p in positions):
+        return set(positions)
+    return {
+        p
+        for p in positions
+        for q in positions
+        # pyrefly: ignore [missing-attribute]
+        if p != q and dims[p].axes & dims[q].axes
+    }
+
+
+def _rank_free(evaluator: _Evaluator, item: Range, size: sympy.Expr) -> bool:
+    """Whether no rank constant can move ``item`` within its dimension: the
+    whole dimension, or one tile of an axis whose tiles span it (a rank's
+    offset would take it out of bounds)."""
+    domain = evaluator.domain
+    # pyrefly: ignore [unsupported-operation]
+    if _holds(-item.lo, domain) and _holds(item.end - size, domain):
+        return True
+    if item.step != 1:
+        return False
+    return any(
+        (coordinate := evaluator.coordinate(block_id)) is not None
+        # pyrefly: ignore [unsupported-operation]
+        and _same(item.lo, coordinate * evaluator.block(block_id))
+        # pyrefly: ignore [unsupported-operation]
+        and _same(item.hi - item.lo, evaluator.block(block_id))
+        and _same(evaluator.extent(block_id), size)
+        for block_id in evaluator.counts
+    )
+
+
+def block_symbol(block_id: int) -> sympy.Symbol:
+    """The size of block ``block_id`` before a config picks it."""
+    symbol = sympy.Symbol(f"block_{block_id}", integer=True, positive=True)
+    _BLOCKS[symbol] = block_id
+    return symbol
+
+
+_BLOCKS: dict[sympy.Basic, int] = {}
+
+
+@dataclasses.dataclass(frozen=True)
+class Span:
+    """The indices a memory op takes along one dimension of its view in one
+    task, from its footprint (``TileAccess.spans``): for the task's
+    coordinate ``c`` of the loop over block ``axis``, exactly ``[offset + c
+    * size, offset + (c + 1) * size)`` (a mask may still drop some), clipped
+    below ``end`` when set; with no axis the same in every task.  ``offset``
+    and ``size`` are free of coordinates; ``block`` is the axis's block size
+    (a number, or ``block_symbol``), in which ``size`` may count."""
+
+    axis: int | None
+    size: sympy.Expr
+    offset: sympy.Expr
+    end: sympy.Expr | None = None
+    block: sympy.Expr | None = None
+
+    def whole(self, size: IntegerExpression) -> bool:
+        """Every index of a dimension of ``size``, in every task."""
+        return (
+            self.axis is None
+            and self.offset == 0
+            and _same(self.size, size)
+            and (self.end is None or _nonnegative(self.end - self.size))
+        )
+
+    def scale(self) -> int | None:
+        """``size`` in blocks of its axis (a positive integer), or None."""
+        if self.axis is None or self.block is None:
+            return None
+        scale = sympy.sympify(self.size) / sympy.sympify(self.block)
+        return int(scale) if scale.is_Integer and scale >= 1 else None
+
+    def is_tile(self, axis: int) -> bool:
+        """Exactly the tile of ``axis``: task ``c`` indexes ``[c, c + 1) *
+        block``."""
+        return self.axis == axis and self.offset == 0 and self.scale() == 1
+
+    def elements(self, block_size: Callable[[int], int]) -> int | None:
+        """``size`` at the block sizes of ``block_size`` (None: no number)."""
+        size = sympy.sympify(self.size)
+        size = size.xreplace(
+            {
+                s: sympy.Integer(block_size(_BLOCKS[s]))
+                for s in size.free_symbols & _BLOCKS.keys()
+            }
+        )
+        return int(size) if size.is_Integer else None
+
+    def union(self, extent: object) -> tuple[sympy.Expr, sympy.Expr] | None:
+        """The indices every tile of its axis takes together, one exact
+        interval (one tile without an axis), for an axis over ``extent``
+        from 0: up to its clip when its tiles reach it (their count times
+        the block reaches the extent), or a whole count of tiles of a fixed
+        block, clipped; None otherwise."""
+        # pyrefly: ignore [unsupported-operation]
+        hi = self.offset + self.size
+        if self.axis is not None:
+            if self.block is None or not isinstance(extent, int | sympy.Integer):
+                return None
+            scale = self.scale()
+            if (
+                self.end is not None
+                and scale is not None
+                # pyrefly: ignore [unsupported-operation]
+                and _nonnegative(self.offset + scale * extent - self.end)
+            ):
+                return self.offset, self.end
+            if not sympy.sympify(self.block).is_Integer:
+                return None
+            # pyrefly: ignore [unsupported-operation]
+            hi = self.offset + -(-int(extent) // int(self.block)) * self.size
+        return self.offset, hi if self.end is None else sympy.Min(hi, self.end)
+
+
+def memory_op_ranges(
+    evaluator: _Evaluator, node: torch.fx.Node, shape: Sequence[sympy.Expr]
+) -> tuple[list[object], list[Range | None]]:
+    """The index entries of the memory op ``node`` (``_index_entries``; none
+    for an op that indexes no dimension) and, per dimension of its tensor of
+    ``shape``, the indices one task takes along it (``_index_range``; None
+    where the evaluator has none, everywhere for an index that may leave its
+    dimension), each dimension on its own (``_coupled`` names the dimensions
+    a broadcast index tensor moves together)."""
+    try:
+        index, positions = _index_entries(node, len(shape))
+    except Unsupported:
+        return [], [None] * len(shape)
+    ranges: list[Range | None] = []
+    for entry, size, sizes in itertools.zip_longest(index, shape, positions):
+        try:
+            ranges.append(_index_range(evaluator, node, entry, size, sizes, False))
+        except Unbounded:
+            return index, [None] * len(shape)
+        except Unsupported:
+            ranges.append(None)
+    return index, ranges
+
+
+def memory_op_lanes(
+    node: torch.fx.Node, rank: int
+) -> tuple[tuple[int | None, ...], frozenset[int]]:
+    """Per dimension of the tensor (of ``rank`` dimensions) of the memory op
+    ``node``, the axis of the op's value (from the right, -1 last) along
+    which lane after lane takes the dimension's next index (``_in_order``),
+    else None; and the dimensions a scalar indexes (one index each time the
+    op runs, whatever its value).  An index tensor of more than one
+    dimension broadcasts with its neighbors: no axis is known."""
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+
+    index = node.args[1] if len(node.args) > 1 else None
+    if isinstance(index, torch.fx.Node):
+        index = [index]
+    if node.target not in (memory_ops.load, memory_ops.store, *ATOMIC_OPS) or (
+        not isinstance(index, (list, tuple))
+    ):
+        return (None,) * rank, frozenset()
+    entries = [*index]
+    entries += [slice(None)] * (rank - sum(entry is not None for entry in entries))
+    env = CompileEnvironment.current()
+    places: dict[int, int] = {}
+    points: set[int] = set()
+    dim = axes = 0
+    broadcast = False
+    for entry in entries:
+        if entry is None:
+            axes += 1  # a new axis
+            continue
+        value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
+        if isinstance(value, torch.Tensor) and value.ndim > 1:
+            broadcast = True
+        elif (
+            isinstance(entry, slice)
+            or (isinstance(value, torch.Tensor) and value.ndim == 1)
+            or (isinstance(value, torch.SymInt) and _tile_of(env, value) is not None)
+        ):
+            # An axis of the value: in order, or not.
+            if _in_order(env, entry):
+                places[dim] = axes
+            axes += 1
+        elif isinstance(value, (int, torch.SymInt, torch.Tensor)):
+            points.add(dim)
+        dim += 1
+    if broadcast:
+        places = {}
+    lanes = tuple(places[d] - axes if d in places else None for d in range(rank))
+    return lanes, frozenset(points)
+
+
+def _in_order(env: CompileEnvironment, entry: object) -> bool:
+    """Whether lane after lane of the subscript entry ``entry`` takes the next
+    index: a slice of step 1, a tile, or a one-dimensional tensor that is an
+    iota of step 1 or a tile's indices, plus or minus one value for every
+    lane (through casts)."""
+    if isinstance(entry, slice):
+        return entry.step in (None, 1)
+    if not isinstance(entry, torch.fx.Node):
+        return False
+    from ..language import tile_ops
+
+    value = entry.meta.get("val")
+    if isinstance(value, torch.SymInt):
+        return _tile_of(env, value) is not None
+
+    def uniform(item: object) -> bool:
+        value = item.meta.get("val") if isinstance(item, torch.fx.Node) else item
+        if isinstance(value, torch.Tensor):
+            return all(type(size) is int and size == 1 for size in value.shape)
+        return isinstance(value, (int, torch.SymInt)) and not isinstance(value, bool)
+
+    node: object = entry
+    while isinstance(node, torch.fx.Node):
+        value = node.meta.get("val")
+        if not isinstance(value, torch.Tensor) or value.ndim != 1:
+            return False
+        if node.target is tile_ops.tile_index:
+            return True
+        if node.target is torch.ops.prims.iota.default:
+            # pyrefly: ignore [bad-return]
+            return node.kwargs.get("step", 1) == 1
+        # pyrefly: ignore [bad-argument-type]
+        operation = _ARITHMETIC.get(node.target)
+        name = getattr(node.target, "__name__", "").split(".")[0]
+        if operation in ("add", "sub") and len(node.args) == 2:
+            if node.kwargs.get("alpha", 1) != 1:
+                return False
+            first, second = node.args
+            if uniform(second):
+                node = first
+            elif operation == "add" and uniform(first):
+                node = second
+            else:
+                return False
+        elif name in _CASTS or name in _PASS_THROUGH:
+            node = node.args[0]
+        else:
+            return False
+    return False
+
+
+def memory_op_spans(
+    evaluator: _Evaluator, node: torch.fx.Node, shape: Sequence[sympy.Expr]
+) -> tuple[tuple[Span | None, ...], frozenset[int]]:
+    """Per dimension of the memory op ``node``'s tensor of ``shape``, its
+    ``Span`` (None where its index is no such run, each dimension on its
+    own), and the dimensions whose index is data.  ``evaluator`` is
+    ``kernel_evaluator(fold=False)``: a loop of one tile keeps its axis."""
+    index, ranges = memory_op_ranges(evaluator, node, shape)
+    data = frozenset(
+        dim for dim, item in enumerate(ranges) if item and item.kind == "data"
+    )
+    coupled = _coupled(index, ranges)
+    # The shape environment's sizes as the kernel's own (not the device's).
+    names = evaluator.originals
+    coordinates = {coordinate_axis_symbol(axis): axis for axis in evaluator.counts}
+    spans: list[Span | None] = []
+    for dim, item in enumerate(ranges):
+        if item is None or dim in coupled or item.kind != "exact" or item.step != 1:
+            spans.append(None)
+            continue
+        offset = sympy.expand(item.lo)
+        # pyrefly: ignore [unsupported-operation]
+        size = sympy.expand(item.hi - item.lo)
+        moving = sorted(offset.free_symbols & coordinates.keys(), key=str)
+        if moving:
+            # pyrefly: ignore [unsupported-operation]
+            offset = sympy.expand(offset - size * moving[0])
+        end = sympy.sympify(item.cap) if item.cap is not None else sympy.Integer(0)
+        if len(moving) > 1 or (
+            offset.free_symbols | size.free_symbols | end.free_symbols
+        ) & {*coordinates}:
+            # A clip that moves with the task is no run of one form.
+            spans.append(None)
+            continue
+        axis = coordinates[moving[0]] if moving else None
+        spans.append(
+            Span(
+                axis,
+                size.xreplace(names),
+                offset.xreplace(names),
+                None if item.cap is None else item.cap.xreplace(names),
+                # pyrefly: ignore [bad-argument-type]
+                None if axis is None else evaluator.blocks.get(axis),
+            )
+        )
+    return tuple(spans), data
+
+
+# ---------------------------------------------------------------------------
+# Incidence: which producer tasks each consumer task depends on.
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _View:
+    """An access's view of its allocation in bytes (dims of one element
+    dropped) with its footprint's ranges on those dims."""
+
+    sizes: tuple[sympy.Expr, ...]
+    strides: tuple[sympy.Expr, ...]
+    offset: sympy.Expr
+    itemsize: int
+    ranges: tuple[Range, ...]
+    must: bool
+    domain: CoordinateDomain
+
+
+def _view(access: TileAccess, domain: CoordinateDomain) -> _View:
+    if not access.layout_is_injective:
+        raise Unsupported("a tensor's strides are not provably injective")
+    itemsize = _element_size(access)
+    if itemsize is None:
+        raise Unsupported("an access of unknown element size")
+    found = footprint(access, domain)
+    kept = [
+        (sympy.sympify(size), sympy.expand(sympy.sympify(stride) * itemsize), item)
+        for size, stride, item in zip(
+            access.tensor_shape, access.tensor_strides, found.dims, strict=True
+        )
+        if sympy.sympify(size) != 1
+    ]
+    return _View(
+        tuple(size for size, _stride, _item in kept),
+        tuple(stride for _size, stride, _item in kept),
+        sympy.expand(sympy.sympify(access.storage_offset) * itemsize),
+        itemsize,
+        tuple(item for _size, _stride, item in kept),
+        found.must,
+        domain,
+    )
+
+
+def _same(first: sympy.Expr, second: sympy.Expr | int) -> bool:
+    # pyrefly: ignore [unsupported-operation]
+    return sympy.expand(first - second) == 0
+
+
+def _uncapped(
+    item: Range, size: sympy.Expr, harmless: bool, domain: CoordinateDomain
+) -> Range:
+    """``item`` without its clip: exact when the clip is the dimension's own
+    end and the values past it name no coordinate another task touches
+    (``harmless``), else a superset."""
+    if item.cap is None:
+        return item
+    kind: Kind = (
+        # pyrefly: ignore [unsupported-operation]
+        item.kind if harmless and _holds(item.cap - size, domain) else "bounded"
+    )
+    return dataclasses.replace(item, cap=None, kind=_join(kind, item.kind))
+
+
+def _common_coordinates(
+    producer: _View, consumer: _View
+) -> tuple[tuple[sympy.Expr, ...], tuple[Range, ...], tuple[Range, ...]]:
+    """Both views on common allocation coordinates: per axis its count and
+    each view's range (unclipped).  One view of the allocation (equal sizes,
+    strides, offset and element size) keeps its dims; other views meet on
+    their byte lattice."""
+    if (
+        producer.itemsize == consumer.itemsize
+        and len(producer.sizes) == len(consumer.sizes)
+        and all(
+            map(
+                _same,
+                (*producer.sizes, *producer.strides, producer.offset),
+                (*consumer.sizes, *consumer.strides, consumer.offset),
+            )
+        )
+    ):
+        producer_ranges, consumer_ranges = (
+            tuple(
+                _uncapped(item, size, True, view.domain)
+                for item, size in zip(view.ranges, view.sizes, strict=True)
+            )
+            for view in (producer, consumer)
+        )
+        return producer.sizes, producer_ranges, consumer_ranges
+    return _lattice(producer, consumer)
+
+
+def _lattice(
+    *views: _View,
+) -> tuple[tuple[sympy.Expr, ...], tuple[Range, ...], tuple[Range, ...]]:
+    """Views of one storage on their common byte lattice: the cuts are every
+    byte stride and element size of either view (a divisibility chain); a
+    view's dim ranges refine onto the cuts they span (``_refine``) and its
+    offset adds digits, exact unless a range carries past its axis's radix."""
+    # Offsets may share a symbolic part (views of one arena slice): the lattice
+    # needs their differences only.
+    # pyrefly: ignore [unsupported-operation]
+    offsets = [sympy.expand(view.offset - views[0].offset) for view in views]
+    if not all(
+        value.is_Integer
+        for view, offset in zip(views, offsets, strict=True)
+        for value in (*view.sizes, *view.strides, offset)
+    ):
+        raise Unsupported("views of different symbolic layouts")
+    cuts = sorted(
+        {int(s) for view in views for s in view.strides}
+        | {view.itemsize for view in views},
+        reverse=True,
+    )
+    if any(outer % inner for outer, inner in itertools.pairwise(cuts)):
+        raise Unsupported("the views' byte lattice is no divisibility chain")
+    base = min(int(offset) for offset in offsets)
+    top = max(
+        int(offset)
+        - base
+        + view.itemsize
+        + sum(
+            (int(n) - 1) * int(s) for n, s in zip(view.sizes, view.strides, strict=True)
+        )
+        for view, offset in zip(views, offsets, strict=True)
+    )
+    radix = [-(-top // cuts[0])] + [o // i for o, i in itertools.pairwise(cuts)]
+    result = []
+    for view, offset in zip(views, offsets, strict=True):
+        owned: dict[int, Range] = {}
+        for size, stride, item in zip(
+            view.sizes, view.strides, view.ranges, strict=True
+        ):
+            # Values past the dim land past its digits when the dim ends at a
+            # cut: no coordinate another task touches.
+            # pyrefly: ignore [unsupported-operation]
+            item = _uncapped(item, size, int(stride * size) in cuts, view.domain)
+            # pyrefly: ignore [unsupported-operation]
+            mine = [i for i, cut in enumerate(cuts) if stride <= cut < stride * size]
+            digits = _refine(item, [cuts[i] // int(stride) for i in mine], view.domain)
+            owned.update(zip(mine, digits, strict=True))
+        relative = int(offset) - base
+        coordinates = []
+        for i, cut in enumerate(cuts):
+            digit = (relative // cut) % radix[i] if i else relative // cut
+            item = owned.get(i)
+            if cut < view.itemsize:
+                # The bytes inside each element.
+                item = Range(
+                    sympy.Integer(0),
+                    sympy.Integer(radix[i]),
+                    1,
+                    "exact",
+                    frozenset({-1}),
+                )
+            elif item is None:
+                item = Range.at(digit)
+            elif digit:
+                # pyrefly: ignore [unsupported-operation]
+                if i and not _holds(radix[i] - digit - item.hi, view.domain):
+                    raise Unsupported(
+                        "an offset view's range carries past its byte lattice axis"
+                    )
+                # pyrefly: ignore [unsupported-operation]
+                item = dataclasses.replace(item, lo=item.lo + digit, hi=item.hi + digit)
+            coordinates.append(item)
+        result.append(tuple(coordinates))
+    return tuple(sympy.Integer(r) for r in radix), result[0], result[1]
+
+
+def _refine(item: Range, units: list[int], domain: CoordinateDomain) -> list[Range]:
+    """``item`` (indices of a dim) as digits of the mixed radix ``units``
+    (descending, the last 1): per unit, the range of ``index // unit`` within
+    the next coarser unit.  A digit is one value when the range stays inside
+    one block of its unit (by its terms, or aligned to its width), a run of
+    whole blocks when both bounds are multiples, else a hull with the finer
+    digits whole."""
+    result: list[Range] = []
+    lo, hi, step, kind = item.lo, item.hi, item.step, item.kind
+    for unit in units:
+        if unit == 1:
+            result.append(Range(lo, hi, step, kind, item.axes))
+            break
+        # pyrefly: ignore [unsupported-operation]
+        width = sympy.expand(hi - lo)
+        split = _split_radix(lo, width, unit, domain) if width.is_Integer else None
+        if (
+            split is None
+            and width.is_Integer
+            and unit % int(width) == 0
+            and _coefficient_multiple(lo, int(width))
+        ):
+            split = _floordiv(lo, unit), _mod(lo, unit)
+        if split is not None:
+            outer, inner = split
+            result.append(Range.at(outer))
+            lo, hi = inner, inner + width
+            continue
+        whole = step == 1 and all(_coefficient_multiple(b, unit) for b in (lo, hi))
+        result.append(
+            Range(
+                _floordiv(lo, unit),
+                # pyrefly: ignore [unsupported-operation]
+                _floordiv(hi - 1, unit) + 1,
+                1,
+                kind if whole else "bounded",
+                item.axes,
+            )
+        )
+        lo, hi, step = sympy.Integer(0), sympy.Integer(unit), 1
+        kind = kind if whole else "bounded"
+    return result
+
+
+def _split_radix(
+    lo: sympy.Expr, width: sympy.Expr, unit: int, domain: CoordinateDomain
+) -> tuple[sympy.Expr, sympy.Expr] | None:
+    """``lo = unit * outer + inner`` with ``0 <= inner`` and ``inner + width
+    <= unit`` for every task, from the terms of ``lo``: coefficients that are
+    multiples of ``unit`` go outer, the others stay inside one block."""
+    outer, inner = sympy.Integer(0), sympy.Integer(0)
+    for term in _terms(lo):
+        coefficient, rest = term.as_coeff_Mul()
+        if not coefficient.is_Integer:
+            return None
+        c = int(coefficient)
+        if c % unit == 0:
+            # pyrefly: ignore [unsupported-operation]
+            outer += (c // unit) * rest
+        elif rest == 1:
+            # pyrefly: ignore [unsupported-operation]
+            outer += c // unit
+            # pyrefly: ignore [unsupported-operation]
+            inner += c % unit
+        else:
+            # pyrefly: ignore [unsupported-operation]
+            inner += term
+    # pyrefly: ignore [unsupported-operation]
+    if not (_holds(inner, domain) and _holds(unit - width - inner, domain)):
+        return None
+    return outer, inner
+
+
+def _digits(
+    places: tuple[int, ...], digits: tuple[sympy.Symbol, ...], low: int, high: int
+) -> sympy.Expr:
+    """The digits from place ``places[low]`` below ``places[high]``, in units of
+    ``places[low]``."""
+    # pyrefly: ignore [bad-return, unsupported-operation]
+    return sympy.Add(*(places[i] // places[low] * digits[i] for i in range(low, high)))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Unknowns:
+    """A domain's coordinates as the unknowns of a solve: one indexed through
+    ``// d`` and ``% d`` of divisors ``d_1 | d_2 | ... | d_k`` is a mixed radix
+    of digits (``x = d_k q + ... + d_1 r_1 + r_0``, ``r_i = x % d_(i+1) // d_i``).
+    ``ranges``: the footprint's ranges in the unknowns."""
+
+    domain: CoordinateDomain
+    counts: dict[sympy.Symbol, sympy.Expr]
+    # x -> (place values, digits), least significant first: x = sum(v * u).
+    splits: dict[sympy.Symbol, tuple[tuple[int, ...], tuple[sympy.Symbol, ...]]]
+    ranges: tuple[Range, ...]
+
+    @staticmethod
+    def of(domain: CoordinateDomain, ranges: tuple[Range, ...]) -> _Unknowns:
+        coordinates = {
+            coordinate_axis_symbol(axis): sympy.sympify(count)
+            for axis, count in domain.axis_counts_items
+        }
+        divisors: dict[sympy.Symbol, set[int]] = {}
+        for item in ranges:
+            for bound in (item.lo, item.hi):
+                for node in sympy.preorder_traversal(bound):
+                    if (
+                        node.func in (FloorDiv, PythonMod)
+                        and node.args[0] in coordinates
+                        and node.args[1].is_Integer
+                        and node.args[1] > 1
+                    ):
+                        divisors.setdefault(node.args[0], set()).add(int(node.args[1]))
+        counts: dict[sympy.Symbol, sympy.Expr] = {}
+        splits: dict[
+            sympy.Symbol, tuple[tuple[int, ...], tuple[sympy.Symbol, ...]]
+        ] = {}
+        replacements: dict[sympy.Expr, sympy.Expr] = {}
+        for x, count in coordinates.items():
+            chain = sorted(divisors.get(x, ()))
+            if not chain or any(b % a for a, b in itertools.pairwise(chain)):
+                counts[x] = count
+                continue
+            places = (1, *chain)
+            digits = tuple(
+                sympy.Symbol(f"{x.name}_{i}", integer=True, nonnegative=True)
+                for i in range(len(places))
+            )
+            for i, digit in enumerate(digits):
+                counts[digit] = (
+                    _floordiv(count + chain[-1] - 1, chain[-1])
+                    if i == len(chain)
+                    else sympy.Integer(places[i + 1] // places[i])
+                )
+            splits[x] = (places, digits)
+
+            for j, d in enumerate(chain, start=1):
+                # pyrefly: ignore [unsupported-operation]
+                replacements[FloorDiv(x, d)] = _digits(places, digits, j, len(places))
+                # pyrefly: ignore [unsupported-operation]
+                replacements[PythonMod(x, d)] = _digits(places, digits, 0, j)
+                for i, e in enumerate(chain[: j - 1], start=1):
+                    # pyrefly: ignore [unsupported-operation]
+                    replacements[FloorDiv(PythonMod(x, d), e)] = _digits(
+                        places, digits, i, j
+                    )
+                    # pyrefly: ignore [unsupported-operation]
+                    replacements[PythonMod(PythonMod(x, d), e)] = _digits(
+                        places, digits, 0, i
+                    )
+
+        def rewrite(bound: sympy.Expr) -> sympy.Expr:
+            bound = bound.xreplace(replacements).xreplace(
+                {
+                    # pyrefly: ignore [unsupported-operation]
+                    x: sympy.Add(*(v * u for v, u in zip(places, digits, strict=True)))
+                    for x, (places, digits) in splits.items()
+                }
+            )
+            return _renormalized(bound) if splits else bound
+
+        return _Unknowns(
+            domain,
+            counts,
+            splits,
+            tuple(
+                dataclasses.replace(item, lo=rewrite(item.lo), hi=rewrite(item.hi))
+                for item in ranges
+            ),
+        )
+
+    def moving(self, item: Range) -> list[sympy.Symbol]:
+        symbols = item.lo.free_symbols | item.hi.free_symbols
+        return [u for u in self.counts if u in symbols]
+
+    def boxes(
+        self, bounds: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]]
+    ) -> tuple[tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...], bool]:
+        """Per domain axis, the box of the coordinates whose unknowns meet
+        every bound, and whether the box is exactly that set: exact when the
+        digits above the lowest bounded one are fixed and those below it whole."""
+        exact = True
+        result = []
+        for axis, count in self.domain.axis_counts_items:
+            x = coordinate_axis_symbol(axis)
+            count = sympy.sympify(count)
+            if x not in self.splits:
+                found = bounds.get(x, [])
+                result.append(
+                    (
+                        axis,
+                        sympy.Max(0, *(lo for lo, _hi in found)),
+                        sympy.Min(count, *(hi for _lo, hi in found)),
+                        1,
+                    )
+                )
+                continue
+            places, digits = self.splits[x]
+            spans = [
+                (
+                    sympy.Max(0, *(lo for lo, _hi in bounds.get(u, []))),
+                    sympy.Min(self.counts[u], *(hi for _lo, hi in bounds.get(u, []))),
+                )
+                for u in digits
+            ]
+            bounded = [i for i, u in enumerate(digits) if bounds.get(u)]
+            lowest = bounded[0] if bounded else len(digits) - 1
+            if not all(
+                # pyrefly: ignore [unsupported-operation]
+                _same(spans[i][1] - spans[i][0], 1)
+                for i in range(lowest + 1, len(digits))
+            ):
+                exact = False
+            lo = sympy.Add(
+                # pyrefly: ignore [unsupported-operation]
+                *(v * span[0] for v, span in zip(places, spans, strict=True))
+            )
+            hi = (
+                # pyrefly: ignore [unsupported-operation]
+                sympy.Add(
+                    # pyrefly: ignore [unsupported-operation]
+                    *(v * (span[1] - 1) for v, span in zip(places, spans, strict=True))
+                )
+                + 1
+            )
+            result.append((axis, sympy.Max(0, lo), sympy.Min(count, hi), 1))
+        return tuple(result), exact
+
+
+def _renormalized(expression: sympy.Expr) -> sympy.Expr:
+    """Quotients and remainders by constants in ``_floordiv`` normal form."""
+    return expression.replace(  # pyrefly: ignore [bad-return]
+        lambda node: node.func in (FloorDiv, PythonMod) and node.args[1].is_Integer,
+        lambda node: (_floordiv if node.func is FloorDiv else _mod)(
+            node.args[0], int(node.args[1])
+        ),
+    )
+
+
+def _solve(
+    target: Range, source: Range, unknowns: _Unknowns
+) -> tuple[list[tuple[sympy.Symbol, sympy.Expr, sympy.Expr]], bool] | None:
+    """The unknowns' bounds under which ``target`` (affine in them) meets
+    ``source``, and whether exactly; None: no supported form.  Several
+    unknowns must form a mixed radix (``a_(i+1) = a_i n_i``): one virtual
+    unknown ``y = sum a_i x_i / a_1``, solved as one, then decomposed (each
+    digit of a single ``y``; else the outermost's hull, the others whole)."""
+    lo = sympy.expand(target.lo)
+    # pyrefly: ignore [unsupported-operation]
+    width = sympy.expand(target.hi - target.lo)
+    if not (width.is_Integer and int(width) > 0):
+        return None
+    moving = unknowns.moving(target)
+    coefficients: dict[sympy.Symbol, int] = {}
+    base = lo
+    for u in moving:
+        a = lo.coeff(u)
+        if not (a.is_Integer and int(a) > 0):
+            return None
+        coefficients[u] = int(a)
+        base -= a * u
+    base = sympy.expand(base)
+    if base.free_symbols & set(moving):
+        return None
+    order = sorted(moving, key=coefficients.__getitem__)
+    first = coefficients[order[0]]
+    # pyrefly: ignore [unsupported-operation]
+    lower = _floordiv(source.lo - base - width, first) + 1
+    # pyrefly: ignore [unsupported-operation]
+    upper = _floordiv(source.hi - base - 1, first) + 1
+    if len(order) == 1:
+        return [(order[0], lower, upper)], True
+    for inner, outer in itertools.pairwise(order):
+        count = unknowns.counts[inner]
+        if not (
+            count.is_Integer and coefficients[outer] == coefficients[inner] * int(count)
+        ):
+            return None
+    radix = {u: coefficients[u] // first for u in order}
+    if _same(upper - lower, 1):
+        constraints = []
+        for u in order:
+            value = _floordiv(lower, radix[u])
+            if u is not order[-1]:
+                value = _mod(value, int(unknowns.counts[u]))
+            # pyrefly: ignore [unsupported-operation]
+            constraints.append((u, value, value + 1))
+        return constraints, True
+    outer = order[-1]
+    exact = all(_coefficient_multiple(b, radix[outer]) for b in (lower, upper))
+    return [
+        # pyrefly: ignore [unsupported-operation]
+        (outer, _floordiv(lower, radix[outer]), _floordiv(upper - 1, radix[outer]) + 1)
+    ], exact
+
+
+def _whole(item: Range, count: sympy.Expr) -> bool:
+    return (
+        item.kind == "exact"
+        and item.step == 1
+        and item.lo == 0
+        and _same(item.hi, count)
+    )
+
+
+def _relation(
+    counts: tuple[sympy.Expr, ...],
+    target_ranges: tuple[Range, ...],
+    target_domain: CoordinateDomain,
+    source_ranges: tuple[Range, ...],
+    source_domain: CoordinateDomain,
+) -> tuple[CoordinateRelation, bool] | str:
+    """For each source task, the box of target tasks whose ranges meet its own
+    on every common coordinate, and whether the box is exactly those tasks
+    (given ranges that are exactly what each task touches).  A coordinate
+    the target does not move restricts the source tasks instead."""
+
+    if set(target_domain.axis_order) & set(source_domain.axis_order):
+        return "the two task domains share an axis"
+    target = _Unknowns.of(target_domain, target_ranges)
+    source = _Unknowns.of(source_domain, source_ranges)
+    target_bounds: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]] = {}
+    source_bounds: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]] = {}
+    exact = True
+    for count, t, s, t_own, s_own in zip(
+        counts, target.ranges, source.ranges, target_ranges, source_ranges, strict=True
+    ):
+        if not (t.kind == s.kind == "exact" and t.step == s.step == 1):
+            exact = False
+        if "data" in (t.kind, s.kind) or _whole(t_own, count) or _whole(s_own, count):
+            # A whole axis meets every range on it.
+            continue
+        if target.moving(t):
+            solved, bounds = _solve(t, s_own, target), target_bounds
+        elif source.moving(s):
+            solved, bounds = _solve(s, t_own, source), source_bounds
+        else:
+            # pyrefly: ignore [unsupported-operation]
+            if _holds(t.lo - s.hi, None) or _holds(s.lo - t.hi, None):
+                return CoordinateRelation(source_domain, target_domain, ()), exact
+            # pyrefly: ignore [unsupported-operation]
+            if not (_holds(s.hi - t.lo - 1, None) and _holds(t.hi - s.lo - 1, None)):
+                exact = False
+            continue
+        if solved is None:
+            exact = False
+            continue
+        constraints, solved_exact = solved
+        exact = exact and solved_exact
+        for u, lower, upper in constraints:
+            if _nested_remainder(lower) or _nested_remainder(upper):
+                # No spelling the relation algebra keeps exact: no bound.
+                exact = False
+                continue
+            bounds.setdefault(u, []).append((lower, upper))
+    target_box, target_exact = target.boxes(target_bounds)
+    source_box, source_exact = source.boxes(source_bounds)
+    if any(
+        # pyrefly: ignore [unsupported-operation]
+        _holds(begin - end, None)
+        for _axis, begin, end, _step in (*source_box, *target_box)
+    ):
+        return CoordinateRelation(source_domain, target_domain, ()), exact
+    piece = _CoordinateRelationPiece(
+        tuple(
+            (axis, _relation_expression(begin), _relation_expression(end), step)
+            for axis, begin, end, step in source_box
+        ),
+        tuple(
+            (axis, _relation_expression(begin), _relation_expression(end), step)
+            for axis, begin, end, step in target_box
+        ),
+    )
+    return (
+        CoordinateRelation(source_domain, target_domain, (piece,)),
+        exact and target_exact and source_exact,
+    )
+
+
+def _nested_remainder(expression: sympy.Expr) -> bool:
+    """A remainder of an expression with a remainder: ``sympy.Mod`` would
+    rewrite it, not always soundly."""
+    return any(
+        node.func is PythonMod and node.args[0].has(PythonMod)
+        for node in sympy.preorder_traversal(expression)
+    )
+
+
+def _relation_expression(expression: sympy.Expr) -> sympy.Expr:
+    """A bound in the relation algebra's spelling (``sympy.Mod`` for a
+    remainder)."""
+    expression = sympy.sympify(expression)
+    if not expression.has(PythonMod):
+        return expression
+    return expression.replace(PythonMod, lambda a, b: sympy.Mod(a, b))
+
+
+def incidence(
+    producer: TileAccess,
     producer_domain: CoordinateDomain,
-    consumer_access: TileAccess,
+    consumer: TileAccess,
     consumer_domain: CoordinateDomain,
     prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
 ) -> Incidence | str:
-    """Which producer tasks each consumer task depends on, or why that has no
-    form. The exact form on the tensors' axes or on element addresses comes
-    first; a rectangular over-approximation is the last resort."""
-    # A masked access touches a subset of its tile: the tile over-approximates
-    # what it may write or read, so a wait on it is still sufficient.
-    for side, access in (("producer", producer_access), ("consumer", consumer_access)):
+    """Which producer tasks each consumer task depends on (their footprints
+    meet on common allocation coordinates), or why that has no form.  The
+    keys are the items' converse, or solved the other way round when both
+    are exact (two supersets solved apart need not pair)."""
+
+    for side, access in (("producer", producer), ("consumer", consumer)):
         if not access.layout_is_symbolically_exact:
-            return f"the {side}'s tensor has a data-dependent shape, stride or offset"
-    if producer_access.allocation_id != consumer_access.allocation_id:
+            return f"the {side}'s place in its allocation is unknown"
+    if producer.allocation_id != consumer.allocation_id:
         return "the accesses are of different allocations"
-    if _element_size(producer_access) != _element_size(consumer_access):
-        # Shapes, strides and offsets count elements of each view's own dtype:
-        # views of one buffer with different element sizes share no units.
-        return "the accesses view the allocation with different element sizes"
-    producer_layout = _access_layout(producer_access, prove_nonnegative)
-    consumer_layout = _access_layout(consumer_access, prove_nonnegative)
-    producer_dimensions, consumer_dimensions = producer_layout[4], consumer_layout[4]
-    # Why the tensors' own axes give no incidence (the address form then may).
-    axes_failure = "a tensor's strides are not provably injective"
-    # The maps with no exact incidence, axes first: over-approximated only once
-    # neither form is exact.
-    inexact_maps: list[tuple[_AccessMap, _AccessMap]] = []
-
-    def over_approximation(failure: str) -> Incidence | str:
-        for producer_map, consumer_map in inexact_maps:
-            incidence = _access_incidence(
-                producer_map, consumer_map, prove_nonnegative, over_approximate=True
-            )
-            if incidence is not None:
-                return incidence
-        return failure
-
-    if producer_dimensions is not None and consumer_dimensions is not None:
-        producer_geometry = tuple(
-            (producer_layout[0][axis], producer_layout[1][axis])
-            for axis in producer_dimensions
+    try:
+        producer_view = _view(producer, producer_domain)
+        consumer_view = _view(consumer, consumer_domain)
+        counts, producer_ranges, consumer_ranges = _common_coordinates(
+            producer_view, consumer_view
         )
-        consumer_geometry = tuple(
-            (consumer_layout[0][axis], consumer_layout[1][axis])
-            for axis in consumer_dimensions
+    except Unsupported as error:
+        return str(error)
+    items = _relation(
+        counts, producer_ranges, producer_domain, consumer_ranges, consumer_domain
+    )
+    if isinstance(items, str):
+        return items
+    relation, exact = items
+    exact = exact and producer_view.must and consumer_view.must
+    keys = relation.converse()
+    if keys is None and exact:
+        reverse = _relation(
+            counts, consumer_ranges, consumer_domain, producer_ranges, producer_domain
         )
-        if producer_geometry == consumer_geometry:
-            shared = (
-                tuple(size for size, _stride in producer_geometry),
-                tuple(
-                    tuple(
-                        ((dimension, size, 1),)
-                        for dimension, (size, _stride) in zip(
-                            dimensions, producer_geometry, strict=True
-                        )
-                    )
-                    for dimensions in (producer_dimensions, consumer_dimensions)
-                ),
-            )
-        else:
-            # Views of different shapes (e.g. [s, r*c] and [s, r, c]): both on
-            # the coarsest axes they share.
-            shared = _shared_view_axes(
-                tuple(
-                    tuple(
-                        (dimension, layout[0][dimension], layout[1][dimension])
-                        for dimension in dimensions
-                    )
-                    for layout, dimensions in (
-                        (producer_layout, producer_dimensions),
-                        (consumer_layout, consumer_dimensions),
-                    )
-                )
-            )
-        axes_failure = (
-            "the two views share no axes"
-            if shared is None
-            else "the views start at different offsets"
-        )
-        if (
-            shared is not None
-            and producer_access.storage_offset == consumer_access.storage_offset
-        ):
-            counts, (producer_runs, consumer_runs) = shared
-            coordinate_domain = CoordinateDomain(
-                tuple(range(len(counts))),
-                tuple(enumerate(counts)),
-                kind="allocation",
-                identity=producer_access.allocation_id,
-            )
-            producer_map = _symbolic_access_map(
-                producer_access,
-                layout=producer_layout,
-                source_domain=producer_domain,
-                allocation_domain=coordinate_domain,
-                axis_runs=producer_runs,
-            )
-            consumer_map = _symbolic_access_map(
-                consumer_access,
-                layout=consumer_layout,
-                source_domain=consumer_domain,
-                allocation_domain=coordinate_domain,
-                axis_runs=consumer_runs,
-            )
-            axes_failure = _map_failure(producer_map, consumer_map)
-            if producer_map is not None and consumer_map is not None:
-                incidence = _access_incidence(
-                    producer_map, consumer_map, prove_nonnegative
-                )
-                if incidence is not None:
-                    return incidence
-                inexact_maps.append((producer_map, consumer_map))
-
-    common_offset = _integer_partition_expressions_equal(
-        producer_access.storage_offset, consumer_access.storage_offset
+        if not isinstance(reverse, str) and reverse[1]:
+            keys = reverse[0]
+    return Incidence.from_fibers(
+        relation, keys_by_item=keys, prove_nonnegative=prove_nonnegative
     )
-    producer_offset = sympy.Integer(0) if common_offset else producer_layout[2]
-    consumer_offset = sympy.Integer(0) if common_offset else consumer_layout[2]
-    storage_sizes = []
-    for side, layout, offset in (
-        ("producer", producer_layout, producer_offset),
-        ("consumer", consumer_layout, consumer_offset),
-    ):
-        span = layout[3]
-        if span is None or not _is_provably_nonnegative(offset, prove_nonnegative):
-            return over_approximation(
-                f"{axes_failure}; the {side}'s storage span or offset is not provable"
-            )
-        # pyrefly: ignore [unsupported-operation]
-        end = sympy.simplify(offset + span)
-        if end.is_zero is True:
-            end = sympy.Integer(1)
-        elif not _is_provably_nonnegative(end, prove_nonnegative):
-            end = sympy.simplify(sympy.Max(1, end))
-        storage_sizes.append(end)
-    producer_size, consumer_size = storage_sizes
-    delta = sympy.simplify(producer_size - consumer_size)
-    if delta == 0 or _is_provably_nonnegative(delta, prove_nonnegative):
-        allocation_size = producer_size
-    elif _is_provably_nonnegative(-delta, prove_nonnegative):
-        allocation_size = consumer_size
-    else:
-        allocation_size = sympy.simplify(sympy.Max(producer_size, consumer_size))
-    allocation_domain = CoordinateDomain(
-        (_ALLOCATION_ADDRESS_AXIS,),
-        ((_ALLOCATION_ADDRESS_AXIS, allocation_size),),
-        kind="allocation",
-        identity=producer_access.allocation_id,
-    )
-    producer_map = _symbolic_access_map(
-        producer_access,
-        layout=producer_layout,
-        storage_offset=producer_offset,
-        source_domain=producer_domain,
-        allocation_domain=allocation_domain,
-        prove_nonnegative=prove_nonnegative,
-    )
-    consumer_map = _symbolic_access_map(
-        consumer_access,
-        layout=consumer_layout,
-        storage_offset=consumer_offset,
-        source_domain=consumer_domain,
-        allocation_domain=allocation_domain,
-        prove_nonnegative=prove_nonnegative,
-    )
-    if producer_map is not None and consumer_map is not None:
-        incidence = _access_incidence(producer_map, consumer_map, prove_nonnegative)
-        if incidence is not None:
-            return incidence
-        inexact_maps.append((producer_map, consumer_map))
-    return over_approximation(
-        f"{axes_failure}; as addresses, {_map_failure(producer_map, consumer_map)}"
-    )
-
-
-def _map_failure(producer: _AccessMap | None, consumer: _AccessMap | None) -> str:
-    if producer is None or consumer is None:
-        side = "producer" if producer is None else "consumer"
-        return (
-            f"the {side}'s tile is no affine address range of its task (rows of "
-            "a wider tensor, a scale other than 1, or an unprovable bound)"
-        )
-    return "the two tiles' overlap has no exact form"
 
 
 def _coordinate_domain_for_axes(
@@ -6268,6 +8355,7 @@ def instantiate_symbolic_dependencies(
         raise ValueError("root domain count disagrees with the dependency graph")
     if len(site_domains) != len(dependency_graph.execution_sites):
         raise ValueError("site domain count disagrees with the dependency graph")
+
     access_by_id = {access.access_id: access for access in dependency_graph.accesses}
 
     def endpoints(
@@ -6318,20 +8406,18 @@ def instantiate_symbolic_dependencies(
                 continue
             for producer_site_id, producer_domain in producer_endpoints:
                 for consumer_site_id, consumer_domain in consumer_endpoints:
-                    incidence: Incidence | str = (
-                        "a loop does not start at 0 or has a step"
-                    )
+                    found: Incidence | str = "a loop does not start at 0 or has a step"
                     if axes_have_canonical_origins and (
                         dependency_graph.noncanonical_axes.isdisjoint(
                             (*producer_domain.axis_order, *consumer_domain.axis_order)
                         )
                     ):
-                        incidence = _symbolic_dependency_incidence(
-                            producer_access=producer_access,
-                            producer_domain=producer_domain,
-                            consumer_access=consumer_access,
-                            consumer_domain=consumer_domain,
-                            prove_nonnegative=prove_nonnegative,
+                        found = incidence(
+                            producer_access,
+                            producer_domain,
+                            consumer_access,
+                            consumer_domain,
+                            prove_nonnegative,
                         )
                     result.append(
                         TileDependencyRelation(
@@ -6341,8 +8427,8 @@ def instantiate_symbolic_dependencies(
                             consumer_root=edge.consumer_root,
                             producer_site_id=producer_site_id,
                             consumer_site_id=consumer_site_id,
-                            incidence=None if isinstance(incidence, str) else incidence,
-                            failure=incidence if isinstance(incidence, str) else None,
+                            incidence=None if isinstance(found, str) else found,
+                            failure=found if isinstance(found, str) else None,
                         )
                     )
     return tuple(result)
@@ -6466,6 +8552,7 @@ def _allocation_region_from_bounds(
             (shape, strides, access.storage_offset),
             bounds,
             all(exact_dimensions),
+            access.layout_is_injective,
         )
 
     address_begin = access.storage_offset
@@ -6497,6 +8584,7 @@ def _allocation_region_from_bounds(
         (shape, strides, access.storage_offset),
         bounds,
         coordinates_are_exact,
+        access.layout_is_injective,
     )
 
 
@@ -6515,7 +8603,8 @@ def allocation_regions_may_overlap(
     return not (
         left.layout is not None
         and left.layout == right.layout
-        and _layout_is_injective(left.layout)
+        and left.injective
+        and right.injective
         and left.coordinate_bounds
         and len(left.coordinate_bounds) == len(right.coordinate_bounds)
         and any(
@@ -6527,43 +8616,6 @@ def allocation_regions_may_overlap(
             )
         )
     )
-
-
-def _layout_is_injective(
-    layout: tuple[
-        tuple[IntegerExpression, ...],
-        tuple[IntegerExpression, ...],
-        IntegerExpression,
-    ],
-) -> bool:
-    """Conservatively prove that distinct coordinates have distinct addresses."""
-    raw_shape, raw_strides, _storage_offset = layout
-    shape = tuple(
-        _integer_expression(size, description="layout shape") for size in raw_shape
-    )
-    try:
-        strides = tuple(
-            abs(_concrete_integer(stride, description="layout stride"))
-            for stride in raw_strides
-        )
-    except ValueError:
-        return False
-    span: sympy.Expr = sympy.Integer(1)
-    active_dimensions = sorted(
-        (
-            (stride, size)
-            for size, stride in zip(shape, strides, strict=True)
-            # pyrefly: ignore [unsupported-operation]
-            if sympy.simplify(size - 1) != 0
-        ),
-        key=operator.itemgetter(0),
-    )
-    for stride, size in active_dimensions:
-        if not _is_provably_nonnegative(sympy.Integer(stride) - span, None):
-            return False
-        # pyrefly: ignore [unsupported-operation]
-        span += stride * (size - 1)
-    return True
 
 
 def _region_must_cover(cover: AllocationRegion, target: AllocationRegion) -> bool:
@@ -6653,56 +8705,6 @@ def _crosses_ranks(first: TileAccess, second: TileAccess) -> bool:
     return first.owner_rank is not None or second.owner_rank is not None
 
 
-def _rank_invariant(access: TileAccess, family: TaskFamily) -> TileAccess:
-    """Widen every subscript but a full slice or a tile axis spanning its dimension.
-
-    Ranks compile their own rank constants into offsets and constant indices; a
-    spanning axis has offset 0 on every rank or its access is out of bounds.
-    """
-
-    def spans_dimension(position: int, block_id: int | None) -> bool:
-        axis = None if block_id is None else family.axis(block_id)
-        return (
-            axis is not None
-            and axis.canonical_origin
-            and isinstance(axis.extent, sympy.Expr)
-            and sympy.simplify(
-                axis.extent - access.tensor_shape[access.subscript_dims[position]]
-            )
-            == 0
-        )
-
-    spans = access.subscript_dense_spans or (None,) * len(access.subscript_dims)
-    kept = tuple(
-        full
-        or (
-            (span[1:] == (1, 0) if span is not None else (scale, offset) == (1, 0))
-            and spans_dimension(position, block if span is None else span[0])
-        )
-        for position, (full, block, scale, offset, span) in enumerate(
-            zip(
-                access.subscript_is_full_slice,
-                access.subscript_affine_block_ids,
-                access.subscript_index_scales,
-                access.subscript_offsets,
-                spans,
-                strict=True,
-            )
-        )
-    )
-    return dataclasses.replace(
-        access,
-        subscript_is_full_slice=tuple(
-            full or not keep
-            for full, keep in zip(access.subscript_is_full_slice, kept, strict=True)
-        ),
-        subscript_dense_spans=tuple(
-            span if keep else None for keep, span in zip(kept, spans, strict=True)
-        ),
-        affine_subscript_ranges=None,
-    )
-
-
 def _subtract_reaching_accesses(
     reaching: list[_ReachingAccess],
     writes: tuple[_ReachingAccess, ...],
@@ -6769,22 +8771,15 @@ def _warn_remote_reads_without_producer(
 
 
 def _scatter_position(store: TileAccess) -> int | None:
-    """The one data-dependent subscript of a row scatter store, else None."""
-    spans = store.subscript_dense_spans or (None,) * len(store.subscript_dims)
-    indirect = [
-        position
-        for position, (block_id, offset, full, span) in enumerate(
-            zip(
-                store.subscript_affine_block_ids,
-                store.subscript_offsets,
-                store.subscript_is_full_slice,
-                spans,
-                strict=False,
-            )
-        )
-        if block_id is None and offset is None and not full and span is None
-    ]
-    return indirect[0] if len(indirect) == 1 else None
+    """The one dimension a row scatter store indexes with data, else None."""
+    data = sorted(store.data_dims)
+    return data[0] if len(data) == 1 else None
+
+
+def _entry_position(index: Sequence[object], dim: int) -> int:
+    """The position in a subscript ``index`` of tensor dimension ``dim``'s
+    entry (a new axis takes none)."""
+    return [p for p, entry in enumerate(index) if entry is not None][dim]
 
 
 def scatter_operands(
@@ -6808,6 +8803,7 @@ def _scatter_rows_fit(store: TileAccess, index: list[object], mask: object) -> b
 
     position = _scatter_position(store)
     assert position is not None
+    position = _entry_position(index, position)
     rows = index[position]
     assert isinstance(rows, torch.fx.Node)
     if rows.meta["val"].ndim > 1:
@@ -6850,16 +8846,16 @@ def _inband_failure(
     if gated:
         store = dataclasses.replace(store, has_explicit_mask=False)
     root_axes = task_families[store.root].logical_axis_order
+    # Every index but a whole dimension or one constant element (None: a
+    # constant run of more, an unknown index).
     tile_axes = [
-        block_id
-        for block_id, full, scalar, offset in zip(
-            store.subscript_affine_block_ids,
-            store.subscript_is_full_slice,
-            store.subscript_is_scalar,
-            store.subscript_offsets,
-            strict=False,
+        None if span is None else span.axis
+        for span, size in zip(store.spans, store.tensor_shape, strict=True)
+        if not (
+            span is not None
+            and span.axis is None
+            and (span.whole(size) or span.size == 1)
         )
-        if not full and not (block_id is None and scalar and offset is not None)
     ]
     # One task writes each tile once: full slices, static indices and distinct
     # root axes. R2 checks that the tiles still fill the whole buffer.
@@ -7024,10 +9020,10 @@ def _scatter_tile(
     """Whether each task of a row scatter writes whole aligned blocks of its rows.
 
     The store runs once per task, at root or in a root-level branch, and every
-    other subscript is a full slice, a root tile, a dense span or a constant.
+    other dimension is whole, one constant element, or runs of a root axis
+    from 0 (whole tiles, or dense spans of them).
     """
     position = _scatter_position(store)
-    spans = store.subscript_dense_spans or (None,) * len(store.subscript_dims)
     return (
         position is not None
         and runs_in_root_branch(store)
@@ -7036,28 +9032,20 @@ def _scatter_tile(
             for axis in family.axes
         )
         and all(
-            full
-            or (span is not None and span[2] == 0)
-            or (
-                block_id is not None
-                and block_id in family.logical_axis_order
-                and scale == 1
-                and offset == 0
-                and not scalar
-            )
-            or (block_id is None and scalar and offset is not None)
-            for index, (block_id, scale, offset, scalar, full, span) in enumerate(
-                zip(
-                    store.subscript_affine_block_ids,
-                    store.subscript_index_scales,
-                    store.subscript_offsets,
-                    store.subscript_is_scalar,
-                    store.subscript_is_full_slice,
-                    spans,
-                    strict=False,
+            span is not None
+            and (
+                span.whole(size)
+                or (span.axis is None and span.size == 1)
+                or (
+                    span.axis in family.logical_axis_order
+                    and span.offset == 0
+                    and span.scale() is not None
                 )
             )
-            if index != position
+            for dim, (span, size) in enumerate(
+                zip(store.spans, store.tensor_shape, strict=True)
+            )
+            if dim != position
         )
     )
 
@@ -7079,60 +9067,38 @@ LAMPORT_KEYS: dict[torch.dtype, int] = {
 
 
 def _inband_extent(
-    task_families: tuple[TaskFamily, ...],
     store: TileAccess,
     dim: int,
     block_size: Callable[[int], int],
 ) -> int | None:
-    """``TileDependencyGraph.inband_extent``."""
+    """``TileDependencyGraph.inband_extent``: the span's elements under
+    ``block_size``, if every task's starts at a multiple of them."""
     extent = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-    if dim not in store.subscript_dims:
+    span = store.spans[dim]
+    if span is None:
+        return None
+    if span.whole(extent):
         return extent
-    position = store.subscript_dims.index(dim)
-    block_id = store.subscript_affine_block_ids[position]
-    family = task_families[store.root]
-    axis = None if block_id is None else family.axis(block_id)
-    span = (
-        store.subscript_dense_spans[position]
-        if position < len(store.subscript_dense_spans)
-        else None
-    )
-    if store.subscript_is_full_slice[position]:
-        return extent
-    if span is not None:
-        extent = block_size(span[0]) * span[1]
-        return None if span[2] % extent else extent
-    if (
-        axis is not None
-        and axis.canonical_origin
-        and store.subscript_index_scales[position] == 1
-        and store.subscript_offsets[position] == 0
-        and not store.subscript_is_scalar[position]
-    ):
-        return block_size(axis.block_id)
-    offset = store.subscript_offsets[position]
-    if block_id is None and store.subscript_is_scalar[position]:
-        return None if offset is None else 1
-    static = (
-        store.subscript_static_extents[position]
-        if position < len(store.subscript_static_extents)
-        else None
-    )
-    # A proved contiguous static vector, like hl.arange(n), from its offset.
-    if block_id is None and offset is not None and static:
-        return None if offset % static else static
-    return None
+    elements = span.elements(block_size)
+    offset = sympy.sympify(span.offset)
+    if elements == 1:
+        return 1
+    if not elements or not offset.is_Integer:
+        return None
+    return None if int(offset) % elements else elements
 
 
 def _inband_row(
-    task_families: tuple[TaskFamily, ...],
     store: TileAccess,
     block_size: Callable[[int], int],
 ) -> int:
-    """``TileDependencyGraph.inband_row``."""
+    """``TileDependencyGraph.inband_row``: one element unless the value's last
+    axis takes the last dimension's indices lane after lane."""
     dim = len(store.tensor_shape) - 1
+    if store.lane_axes[dim:] != (-1,):
+        return 1
     row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-    extent = _inband_extent(task_families, store, dim, block_size) or 1
+    extent = _inband_extent(store, dim, block_size) or 1
     stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
     return extent if stride == 1 and row % extent == 0 else 1
 
@@ -7140,7 +9106,6 @@ def _inband_row(
 def _lamport_failure(
     accesses: list[TileAccess],
     read_in_full: bool,
-    task_families: tuple[TaskFamily, ...],
     fixed_block_size: Callable[[int], int | None],
 ) -> str | None:
     """Why an inband allocation's words cannot travel as Lamport words, else None.
@@ -7174,7 +9139,7 @@ def _lamport_failure(
         return lanes if size is None else size
 
     dim = len(store.tensor_shape) - 1
-    if _inband_row(task_families, store, block_size) % lanes and (
+    if _inband_row(store, block_size) % lanes and (
         # A config moves some axis to tiles of whole words, unless the
         # tensor's last dim is strided or no multiple of a word.
         not moved
@@ -7615,7 +9580,6 @@ def build_tile_dependency_graph(
         allocation_id: _lamport_failure(
             accesses_by_allocation[allocation_id],
             allocation_id in read_in_full_ids,
-            task_families,
             fixed_block_size,
         )
         for allocation_id in inband_allocation_ids
@@ -7701,16 +9665,7 @@ def _tagged_failure(
     first = stores[0]
 
     def subscript(access: TileAccess) -> tuple[object, ...]:
-        return (
-            access.subscript_dims,
-            access.subscript_affine_block_ids,
-            access.subscript_index_scales,
-            access.subscript_offsets,
-            access.subscript_is_scalar,
-            access.subscript_is_full_slice,
-            access.subscript_static_extents,
-            access.subscript_dense_spans,
-        )
+        return access.spans, access.data_dims, access.lane_axes
 
     # T1: one producer root pushes the same tile to every rank's copy, once per
     # task, through the peer views, directly in the root or in one branch under
@@ -7736,17 +9691,7 @@ def _tagged_failure(
     # task: its row presence words say which rows the task wrote (a skipped task
     # marks none, T4), so no two tasks may share them. Each root axis places one
     # subscript.
-    spans = first.subscript_dense_spans or (None,) * len(first.subscript_dims)
-    axes = sorted(
-        cast("int", block_id) if span is None else span[0]
-        for full, block_id, span in zip(
-            first.subscript_is_full_slice,
-            first.subscript_affine_block_ids,
-            spans,
-            strict=True,
-        )
-        if not full and (block_id is not None or span is not None)
-    )
+    axes = sorted(span.axis for span in first.spans if span and span.axis is not None)
     if (not runs_at_root(first) or first.has_explicit_mask) and axes != sorted(
         task_families[first.root].logical_axis_order
     ):

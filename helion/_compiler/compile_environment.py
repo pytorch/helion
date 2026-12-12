@@ -2434,6 +2434,54 @@ class CompileEnvironment:
             )
         )
 
+    def layout_is_non_overlapping(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` maps distinct elements to distinct addresses in
+        every call: a fresh allocation torch lays out itself
+        (``allocation_is_non_overlapping``), or each dimension's stride,
+        smallest first, passes the offsets the dimensions with smaller strides
+        reach.  Symbolic strides count when the generated wrapper lays the
+        tensor out from its sizes; the order is taken only where it is
+        provable, never guarded."""
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        if self.allocation_is_non_overlapping(tensor):
+            return True
+        if not self.traced_strides_hold(tensor):
+            return False
+        exact = self.tensor_layout_is_symbolically_exact(tensor)
+        dims: list[tuple[int | torch.SymInt, int | torch.SymInt]] = []
+        for dim, size in enumerate(tensor.size()):
+            if statically_known_true(size == 1):
+                continue
+            # A stride the cache key leaves open, as under dynamic shapes, may
+            # be any in a later call, an expanded view's 0 included; one the
+            # wrapper computes from the sizes (an allocation) is that
+            # expression in every call.
+            stride = self.known_stride(tensor, dim)
+            if stride is None and exact:
+                stride = tensor.stride(dim)
+            if stride is None:
+                return False
+            dims.append((size, stride))
+        reach: int | torch.SymInt = 0
+        while dims:
+            # The provably smallest stride (sorting symbolic strides would guard).
+            smallest = next(
+                (
+                    i
+                    for i, (_, stride) in enumerate(dims)
+                    if all(statically_known_true(stride <= other) for _, other in dims)
+                ),
+                None,
+            )
+            if smallest is None:
+                return False
+            size, stride = dims.pop(smallest)
+            if not statically_known_true(stride > reach):
+                return False
+            reach = reach + (size - 1) * stride
+        return True
+
     def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
         return tensor.untyped_storage() in self._runtime_layout_storages
 
@@ -3621,6 +3669,26 @@ class CompileEnvironment:
 
     def should_broadcast_tensor_indexers(self, index: typing.Sequence[object]) -> bool:
         return self.tensor_indexer_broadcast_group(index) is not None
+
+    def definition_constants(self, expr: sympy.Expr) -> sympy.Expr:
+        """``expr`` with its sourced unbacked symbols no tensor input names at
+        their values: module-global ints and closure captures, constants of
+        the kernel's definition (the bound kernel does not rebind when one
+        changes, and codegen emits their values)."""
+        sources = self.shape_env.var_to_sources
+        hints = shape_env_var_hints(self.shape_env)
+        return expr.xreplace(
+            {
+                symbol: hints[symbol]
+                for symbol in free_unbacked_symbols(expr)
+                if sources.get(symbol)
+                and symbol in hints
+                and not any(
+                    _is_supported_tensor_input_source(source)
+                    for source in sources[symbol]
+                )
+            }
+        )
 
     def tensor_indexer_broadcast_group(
         self, index: typing.Sequence[object]
@@ -5271,12 +5339,7 @@ class BlockSizeInfo:
                 f"block {self.block_id}'s size {expr} reads a scalar argument, "
                 "whose value the bound kernel does not key; hl.specialize it"
             )
-        # The other sourced unbacked symbols are module-global ints and
-        # closure captures, constants of the kernel's definition.
-        hints = shape_env_var_hints(env.shape_env)
-        expr = expr.xreplace(
-            {symbol: hints[symbol] for symbol in unbacked if sources.get(symbol)}
-        )
+        expr = env.definition_constants(expr)
         value = env.config_value(expr, config)
         if value is not None:
             return value

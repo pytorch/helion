@@ -4945,12 +4945,6 @@ def _install_dependency_phases(
     dependency_graph: TileDependencyGraph,
     source_phase_starts: frozenset[int],
 ) -> None:
-    if dependency_graph.edges and source_phase_starts:
-        raise exc.CrossLoopSchedulingError(
-            "mixing explicit hl.barrier() phases with implicit "
-            "tile-dependency stages is not supported yet"
-        )
-
     predecessors_by_consumer: list[list[int]] = [[] for _ in device_ir.task_families]
     for edge in dependency_graph.edges:
         predecessors_by_consumer[edge.consumer_root].append(edge.producer_root)
@@ -5208,14 +5202,37 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 if group_name is not None
                 else None
             )
-            device_ir.tile_dependency_graph = build_tile_dependency_graph(
+            world_size = (
+                torch.distributed.get_world_size(group) if group is not None else 1
+            )
+            graph = build_tile_dependency_graph(
                 tile_accesses,
                 device_ir=device_ir,
                 root_phases=source_root_phases,
-                world_size=(
-                    torch.distributed.get_world_size(group) if group is not None else 1
-                ),
+                world_size=world_size,
             )
+            if source_phase_starts and graph.edges:
+                if all(
+                    source_root_phases[edge.producer_root]
+                    != source_root_phases[edge.consumer_root]
+                    for edge in graph.edges
+                ):
+                    # Cross-rank dependencies across a barrier, and no
+                    # tile-dependency stage to schedule them in.
+                    raise exc.CrossLoopSchedulingError(
+                        "a cross-rank tile dependency across an hl.barrier() in "
+                        "a kernel without tile-dependency stages is not "
+                        "supported yet"
+                    )
+                # A megakernel: one schedule, whose root barriers order the
+                # same-rank dependencies an hl.barrier() crosses.
+                graph = dataclasses.replace(
+                    build_tile_dependency_graph(
+                        tile_accesses, device_ir=device_ir, world_size=world_size
+                    ),
+                    barrier_starts=source_phase_starts,
+                )
+            device_ir.tile_dependency_graph = graph
             cross_rank = device_ir.tile_dependency_graph.crosses_ranks()
             if config_spec.supports_config_key("cross_loop_inband_protocol"):
                 config_spec.cross_loop_inband_protocol.length = len(

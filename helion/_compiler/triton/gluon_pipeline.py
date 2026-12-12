@@ -34,6 +34,7 @@ from .gluon_ring import _MODULES
 from .gluon_ring import ALIAS
 from .gluon_ring import _arg
 from .gluon_ring import _arg_index
+from .gluon_ring import _blocks
 from .gluon_ring import _call
 from .gluon_ring import _name
 from .gluon_ring import _names
@@ -132,19 +133,7 @@ def _deferred_waits(body: list[ast.stmt], allocations: dict[str, int]) -> None:
     the statements between hide their latency.  (Lowerings share statements
     between blocks, barrier mode's phase loops: each block defers a copy of
     its own.)"""
-    blocks: dict[int, list[ast.stmt]] = {}
-    todo = [body]
-    while todo:
-        blocks.setdefault(id(block := todo.pop()), block)
-        for st in block:
-            todo += [
-                inner
-                for field in ("body", "orelse")
-                if isinstance(inner := getattr(st, field, None), list)
-                and inner
-                and isinstance(inner[0], ast.stmt)
-                and id(inner) not in blocks
-            ]
+    blocks = {id(b): b for b in _blocks(ast.Module(body=body, type_ignores=[]))}
     for block in blocks.values():
         for st in [*block]:
             if not (

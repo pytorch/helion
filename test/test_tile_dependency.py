@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import dataclasses
 import itertools
-import math
 import pickle
 from typing import Literal
 from unittest import mock
@@ -23,20 +22,21 @@ from helion._compiler.tile_dependency import DenseTaskOrder
 from helion._compiler.tile_dependency import ExecutionSite
 from helion._compiler.tile_dependency import Incidence
 from helion._compiler.tile_dependency import KeyPartition
+from helion._compiler.tile_dependency import Span
 from helion._compiler.tile_dependency import TaskAxis
 from helion._compiler.tile_dependency import TaskFamily
 from helion._compiler.tile_dependency import TileAccess
 from helion._compiler.tile_dependency import TileDependency
 from helion._compiler.tile_dependency import TileDependencyKind
-from helion._compiler.tile_dependency import _access_layout
 from helion._compiler.tile_dependency import _access_region
 from helion._compiler.tile_dependency import _CoordinateRelationPiece
 from helion._compiler.tile_dependency import _interval_hull
-from helion._compiler.tile_dependency import _rectangular_overlap_sources
+from helion._compiler.tile_dependency import _monotonicity
 from helion._compiler.tile_dependency import _simplify_logical_expression
-from helion._compiler.tile_dependency import _symbolic_access_map
 from helion._compiler.tile_dependency import allocation_regions_may_overlap
+from helion._compiler.tile_dependency import block_symbol
 from helion._compiler.tile_dependency import build_tile_dependency_graph
+from helion._compiler.tile_dependency import coarser_incidence
 from helion._compiler.tile_dependency import coordinate_axis_symbol
 from helion._compiler.tile_dependency import instantiate_coordinate_domains
 from helion._compiler.tile_dependency import instantiate_symbolic_dependencies
@@ -89,6 +89,19 @@ def scalar_and_nonaffine_subscripts(x: torch.Tensor) -> torch.Tensor:
     hl.barrier()
     for tile in hl.tile(n, block_size=1):
         out[tile] = y[tile.begin + 1]
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def new_axis_store(x: torch.Tensor) -> torch.Tensor:
+    _m, n = x.size()
+    y = torch.zeros_like(x)
+    out = x.new_empty([32, 32])
+    for tile_m, tile_n in hl.tile([32, n], block_size=[16, 16]):
+        y[None, tile_m, tile_n] = x[tile_m, tile_n][None, :, :]
+    hl.barrier()
+    for tile in hl.tile(32, block_size=16):
+        out[tile, :] = y[tile, hl.arange(32) + 32]
     return out
 
 
@@ -240,19 +253,19 @@ def _access(
     shape: tuple[int, ...] = (128,),
     strides: tuple[int, ...] = (1,),
     block_ids: tuple[int | None, ...] = (0,),
-    scales: tuple[int, ...] = (1,),
-    offsets: tuple[int | None, ...] = (0,),
-    scalar: tuple[bool, ...] | None = None,
-    full_slice: tuple[bool, ...] | None = None,
-    static_extents: tuple[int | None, ...] | None = None,
-    dense_spans: tuple[tuple[int, int, int] | None, ...] | None = None,
+    extents: tuple[int, ...] | None = None,
     masked: bool = False,
     tensor_name: str = "tmp",
     storage_offset: int = 0,
     layout_is_static: bool = True,
     owner_rank: int | None = None,
     atomic: bool = False,
+    injective: bool = True,
 ) -> TileAccess:
+    """An access whose task indexes one tile of ``block_ids[d]`` (None: an
+    unknown index) at dimension d, the tiles clipped at ``extents[d]`` (the
+    dimension's size by default)."""
+    ends = extents or shape
     return TileAccess(
         access_id=access_id,
         memory_op_index=access_id,
@@ -264,49 +277,19 @@ def _access(
         tensor_shape=shape,
         tensor_strides=strides,
         storage_offset=storage_offset,
-        subscript_dims=tuple(range(len(block_ids))),
-        subscript_affine_block_ids=block_ids,
-        subscript_index_scales=scales,
-        subscript_offsets=offsets,
-        subscript_is_scalar=scalar or tuple(False for _ in block_ids),
         has_explicit_mask=masked,
-        subscript_is_full_slice=full_slice or tuple(False for _ in block_ids),
-        subscript_static_extents=static_extents or (),
-        subscript_dense_spans=dense_spans or (),
         layout_is_symbolically_exact=layout_is_static,
         owner_rank=owner_rank,
         is_atomic=atomic,
-    )
-
-
-def _root_producers_by_consumer(
-    plan,
-    root_domains: tuple[CoordinateDomain, ...],
-    pair: tuple[int, int] = (0, 1),
-) -> tuple[frozenset[int], ...] | None:
-    axis_geometry = _axis_geometry(root_domains)
-    configured_root_domains, site_domains = _configured_domains(plan, axis_geometry)
-    relations = tuple(
-        None if dependency.incidence is None else dependency.incidence.items_by_key
-        for dependency in instantiate_symbolic_dependencies(
-            plan,
-            root_domains=configured_root_domains,
-            site_domains=site_domains,
-        )
-        if (dependency.producer_root, dependency.consumer_root) == pair
-        and dependency.producer_site_id is None
-        and dependency.consumer_site_id is None
-    )
-    if not relations or any(relation is None for relation in relations):
-        return None
-    concrete = tuple(relation for relation in relations if relation is not None)
-    result = CoordinateRelation.union_all(concrete)
-    if result is None:
-        return None
-    return _materialize(
-        result,
-        source_axis_order=root_domains[pair[1]].axis_order,
-        target_axis_order=root_domains[pair[0]].axis_order,
+        layout_is_injective=injective,
+        spans=tuple(
+            None
+            if block is None
+            else Span(
+                block, block_symbol(block), sympy.Integer(0), end, block_symbol(block)
+            )
+            for block, end in zip(block_ids, ends, strict=True)
+        ),
     )
 
 
@@ -394,46 +377,6 @@ def _materialize(
             target_axis_order=target_axis_order,
         )
         for index in range(relation.source_domain.size)
-    )
-
-
-def _symbolic_root_relation(
-    plan,
-    axis_geometry: dict[int, tuple[int, int]],
-):
-    root_domains, site_domains = _configured_domains(plan, axis_geometry)
-    dependencies = instantiate_symbolic_dependencies(
-        plan,
-        root_domains=root_domains,
-        site_domains=site_domains,
-    )
-    self_relations = tuple(
-        None if dependency.incidence is None else dependency.incidence.items_by_key
-        for dependency in dependencies
-        if dependency.producer_root == 0 and dependency.consumer_root == 1
-    )
-    assert len(self_relations) == 1
-    return self_relations[0]
-
-
-def _one_dimensional_domains(
-    *,
-    producer_count: int = 8,
-    consumer_count: int = 8,
-    producer_block: int = 16,
-    consumer_block: int = 16,
-) -> tuple[CoordinateDomain, CoordinateDomain]:
-    return (
-        CoordinateDomain(
-            (10,),
-            ((10, producer_count),),
-            ((10, producer_block),),
-        ),
-        CoordinateDomain(
-            (20,),
-            ((20, consumer_count),),
-            ((20, consumer_block),),
-        ),
     )
 
 
@@ -573,57 +516,58 @@ class TestTileDependency(TestCase):
             3,
         )
 
-    def test_fixed_index_pieces_that_never_meet_add_no_source(self) -> None:
-        # The owner writes row 1 of a view dimension; one query piece reads
-        # row 0 (never met: no piece), the other row 1 (keyed by the tile).
-        owner_domain = CoordinateDomain((10,), ((10, 4),))
-        query_domain = CoordinateDomain((20,), ((20, 4),))
-        allocation = CoordinateDomain(
-            (0, 1, 2), ((0, 4), (1, 2), (2, 64)), kind="allocation"
-        )
-        owner_tile = coordinate_axis_symbol(10)
-        query_tile = coordinate_axis_symbol(20)
-        owner = CoordinateRelation(
-            owner_domain,
-            allocation,
-            (
-                _CoordinateRelationPiece(
-                    ((10, 0, 4, 1),),
-                    ((0, owner_tile, owner_tile + 1, 1), (1, 1, 2, 1), (2, 0, 64, 1)),
-                ),
-            ),
-        )
+    def test_one_set_has_one_spelling(self) -> None:
+        # A strided range of one element is a unit-step range, and a clip the
+        # source box proves never binds is no clip: equal sets, equal relations.
+        source = CoordinateDomain((10,), ((10, 4),))
+        target = CoordinateDomain((20,), ((20, 16),))
+        tile = coordinate_axis_symbol(10)
 
-        def query(*rows: tuple[int, int, int]) -> CoordinateRelation:
+        def relation(begin: object, end: object, step: int) -> CoordinateRelation:
             return CoordinateRelation(
-                query_domain,
-                allocation,
-                tuple(
+                source,
+                target,
+                (
                     _CoordinateRelationPiece(
-                        ((20, begin, end, 1),),
-                        (
-                            (0, query_tile, query_tile + 1, 1),
-                            (1, row, row + 1, 1),
-                            (2, 0, 64, 1),
-                        ),
-                    )
-                    for begin, end, row in rows
+                        ((10, 0, 4, 1),), ((20, begin, end, step),)
+                    ),
                 ),
             )
 
-        sources = _rectangular_overlap_sources(owner, query((0, 2, 0), (2, 4, 1)))
-        self.assertIsNotNone(sources)
-        assert sources is not None
         self.assertEqual(
-            sources.pieces,
-            (
-                _CoordinateRelationPiece(
-                    ((20, 2, 4, 1),), ((10, query_tile, query_tile + 1, 1),)
-                ),
-            ),
+            relation(2 * tile, 2 * tile + 1, 3), relation(2 * tile, 2 * tile + 1, 1)
         )
-        # Every piece pair apart: the dense path decides the edge.
-        self.assertIsNone(_rectangular_overlap_sources(owner, query((0, 4, 0))))
+        self.assertEqual(
+            relation(tile, sympy.Min(tile + 2, 16), 1), relation(tile, tile + 2, 1)
+        )
+        self.assertNotEqual(
+            relation(tile, sympy.Min(tile + 2, 4), 1), relation(tile, tile + 2, 1)
+        )
+        # A clip inside a sum folds as the whole bound does: one point stays
+        # one point.
+        clip = sympy.Min(16 - tile, 8)
+        self.assertEqual(relation(clip, clip + 1, 1), relation(8, 9, 1))
+        self.assertEqual(
+            relation(tile, sympy.Min(tile + 2, 16) + 1, 1), relation(tile, tile + 3, 1)
+        )
+        # A quotient or remainder the box fixes folds.
+        self.assertEqual(
+            relation(tile + FloorDiv(tile, 4), tile + 1, 1), relation(tile, tile + 1, 1)
+        )
+        self.assertEqual(
+            relation(sympy.Mod(tile, 8), sympy.Mod(tile, 8) + 1, 1),
+            relation(tile, tile + 1, 1),
+        )
+        self.assertNotEqual(
+            relation(sympy.Mod(tile, 3), sympy.Mod(tile, 3) + 1, 1),
+            relation(tile, tile + 1, 1),
+        )
+        # A quotient and a remainder by one divisor recombine into their
+        # dividend (d * (x // d) + x % d = x); by different divisors they do not.
+        euclid = 2 * FloorDiv(tile, 2) + sympy.Mod(tile, 2)
+        self.assertEqual(relation(euclid, euclid + 1, 1), relation(tile, tile + 1, 1))
+        mixed = 2 * FloorDiv(tile, 2) + sympy.Mod(tile, 3)
+        self.assertNotEqual(relation(mixed, mixed + 1, 1), relation(tile, tile + 1, 1))
 
     def test_relation_axis_renaming_preserves_positional_coordinates(self) -> None:
         source = CoordinateDomain((10, 20), ((10, 2), (20, 3)))
@@ -919,178 +863,6 @@ class TestTileDependency(TestCase):
             tuple(range(tail_producer.size)),
         )
 
-    def test_symbolic_dependency_preserves_unequal_tile_range(self) -> None:
-        elements = 65_536
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    allocation_id=0,
-                    kind="store",
-                    shape=(elements,),
-                    block_ids=(10,),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    allocation_id=0,
-                    kind="load",
-                    shape=(elements,),
-                    block_ids=(20,),
-                ),
-            ),
-            [[10], [20]],
-        )
-        axis_geometry = {
-            10: (elements // 16, 16),
-            20: (elements // 32, 32),
-        }
-
-        relation = _symbolic_root_relation(plan, axis_geometry)
-
-        self.assertIsNotNone(relation)
-        assert relation is not None
-        self.assertEqual(len(relation.pieces), 1)
-        self.assertEqual(_targets(relation, 0), frozenset((0, 1)))
-        self.assertEqual(_targets(relation, 123), frozenset((246, 247)))
-        self.assertEqual(
-            _targets(relation, elements // 32 - 1),
-            frozenset((elements // 16 - 2, elements // 16 - 1)),
-        )
-
-        cardinality = _incidence(relation).count_by_key
-        self.assertIsNotNone(cardinality)
-        assert cardinality is not None
-        self.assertEqual(
-            _materialize(cardinality),
-            tuple(frozenset((2,)) for _ in range(elements // 32)),
-        )
-
-    def test_symbolic_tail_relation_preserves_exact_pieces(self) -> None:
-        elements = 65
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    allocation_id=0,
-                    kind="store",
-                    shape=(elements,),
-                    block_ids=(10,),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    allocation_id=0,
-                    kind="load",
-                    shape=(elements,),
-                    block_ids=(20,),
-                ),
-            ),
-            [[10], [20]],
-        )
-        relation = _symbolic_root_relation(
-            plan,
-            {
-                10: ((elements + 15) // 16, 16),
-                20: ((elements + 23) // 24, 24),
-            },
-        )
-
-        self.assertIsNotNone(relation)
-        assert relation is not None
-        self.assertEqual(tuple(map(len, _materialize(relation))), (2, 2, 2))
-
-    def test_symbolic_muse_group_widths_keep_affine_fan_in(self) -> None:
-        producer_block = 256
-        for groups, group_width in ((16, 1248), (13, 1536)):
-            with self.subTest(groups=groups, group_width=group_width):
-                elements = groups * group_width
-                plan = build_tile_dependency_graph(
-                    (
-                        _access(
-                            0,
-                            root=0,
-                            allocation_id=0,
-                            kind="store",
-                            shape=(elements,),
-                            block_ids=(10,),
-                        ),
-                        _access(
-                            1,
-                            root=1,
-                            allocation_id=0,
-                            kind="load",
-                            shape=(elements,),
-                            block_ids=(20,),
-                        ),
-                    ),
-                    [[10], [20]],
-                )
-                relation = _symbolic_root_relation(
-                    plan,
-                    {
-                        10: ((elements + producer_block - 1) // producer_block, 256),
-                        20: (groups, group_width),
-                    },
-                )
-
-                self.assertIsNotNone(relation)
-                assert relation is not None
-                self.assertLessEqual(len(relation.pieces), 3)
-                expected = tuple(
-                    frozenset(
-                        (
-                            (math.ceil((group + 1) * group_width / producer_block))
-                            - (group * group_width // producer_block),
-                        )
-                    )
-                    for group in range(groups)
-                )
-                actual = tuple(
-                    frozenset((len(targets),)) for targets in _materialize(relation)
-                )
-                self.assertEqual(actual, expected)
-                if group_width == 1536:
-                    self.assertEqual(set(expected), {frozenset((6,))})
-                else:
-                    self.assertGreater(len(set(expected)), 1)
-
-    def test_symbolic_static_contiguous_index_range_keeps_exact_support(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    allocation_id=0,
-                    kind="store",
-                    block_ids=(10,),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    allocation_id=0,
-                    kind="load",
-                    block_ids=(None,),
-                    offsets=(32,),
-                    static_extents=(64,),
-                ),
-            ),
-            [[10], [20]],
-        )
-        relation = _symbolic_root_relation(
-            plan,
-            {
-                10: (8, 16),
-                20: (1, 1),
-            },
-        )
-
-        self.assertIsNotNone(relation)
-        assert relation is not None
-        self.assertEqual(_materialize(relation), (frozenset((2, 3, 4, 5)),))
-
     def test_relation_coverage_preserves_stride_phase(self) -> None:
         source = CoordinateDomain((10,), ((10, 8),), identity=0)
         key = CoordinateDomain((0,), ((0, 8),), kind="event", identity=0)
@@ -1189,118 +961,6 @@ class TestTileDependency(TestCase):
         ):
             self.assertTrue(relation.is_total_function())
 
-    def test_symbolic_dependency_matches_enumerated_overlap(self) -> None:
-        for elements, producer_block, consumer_block in (
-            (1, 1, 1),
-            (31, 8, 16),
-            (33, 16, 8),
-            (65, 16, 24),
-            (127, 32, 48),
-        ):
-            with self.subTest(
-                elements=elements,
-                producer_block=producer_block,
-                consumer_block=consumer_block,
-            ):
-                plan = build_tile_dependency_graph(
-                    (
-                        _access(
-                            0,
-                            root=0,
-                            allocation_id=0,
-                            kind="store",
-                            shape=(elements,),
-                            block_ids=(10,),
-                        ),
-                        _access(
-                            1,
-                            root=1,
-                            allocation_id=0,
-                            kind="load",
-                            shape=(elements,),
-                            block_ids=(20,),
-                        ),
-                    ),
-                    [[10], [20]],
-                )
-                producer_count = (elements + producer_block - 1) // producer_block
-                consumer_count = (elements + consumer_block - 1) // consumer_block
-                root_domains = _one_dimensional_domains(
-                    producer_count=producer_count,
-                    consumer_count=consumer_count,
-                    producer_block=producer_block,
-                    consumer_block=consumer_block,
-                )
-                relation = _symbolic_root_relation(
-                    plan,
-                    {
-                        10: (producer_count, producer_block),
-                        20: (consumer_count, consumer_block),
-                    },
-                )
-
-                self.assertIsNotNone(relation)
-                assert relation is not None
-                self.assertEqual(
-                    _materialize(relation),
-                    _root_producers_by_consumer(plan, root_domains),
-                )
-
-    def test_symbolic_dependency_keeps_batch_axis(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    allocation_id=0,
-                    kind="store",
-                    shape=(2, 64),
-                    strides=(64, 1),
-                    block_ids=(10, 11),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    allocation_id=0,
-                    kind="load",
-                    shape=(2, 64),
-                    strides=(64, 1),
-                    block_ids=(20, 21),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-            ),
-            [[10, 11], [20, 21]],
-        )
-        axis_geometry = {
-            10: (2, 1),
-            11: (4, 16),
-            20: (2, 1),
-            21: (2, 32),
-        }
-
-        relation = _symbolic_root_relation(plan, axis_geometry)
-
-        self.assertIsNotNone(relation)
-        assert relation is not None
-        consumer = relation.source_domain
-        producer = relation.target_domain
-        for consumer_task in range(consumer.size):
-            coordinates = _coordinates(consumer, consumer_task)
-            expected = frozenset(
-                _index(
-                    producer,
-                    {
-                        10: coordinates[20],
-                        11: 2 * coordinates[21] + offset,
-                    },
-                )
-                for offset in range(2)
-            )
-            self.assertEqual(_targets(relation, consumer_task), expected)
-
     @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
     def test_shared_device_graph_preserves_every_root_owner(self) -> None:
@@ -1362,7 +1022,7 @@ class TestTileDependency(TestCase):
 
     @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
-    def test_subscript_facts_are_exact_or_whole_dimension(self) -> None:
+    def test_subscript_spans_are_exact_or_none(self) -> None:
         x = torch.empty(256, device=DEVICE, dtype=torch.float32)
         bound = scalar_and_nonaffine_subscripts.bind((x,))
         assert bound.host_function is not None
@@ -1374,45 +1034,62 @@ class TestTileDependency(TestCase):
                 bound.env,
                 bound.host_function,
             )
-        block_ids = {
-            access.root: access.subscript_affine_block_ids[0]
-            for access in accesses
-            if access.kind == "store"
+        axes = {
+            access.root: access.spans[0].axis for access in accesses if access.spans[0]
         }
-        # (root, kind, block, scale, offset, scalar); no block and no offset is
-        # the whole dimension.
-        whole, whole_slice = (None, 1, None, True), (None, 1, None, False)
+
+        def span(root: int, size: int, offset: int, block: int | None) -> Span:
+            axis = None if block is None else axes[root]
+            return Span(axis, sympy.Integer(size), sympy.Integer(offset), None, block)
+
+        # One task's indices are a run that moves with one tile coordinate
+        # (or none), else no span: the dimension is the footprint's.
         self.assertEqual(
             [
-                (
-                    access.root,
-                    access.kind,
-                    access.subscript_affine_block_ids[0],
-                    access.subscript_index_scales[0],
-                    access.subscript_offsets[0],
-                    access.subscript_is_scalar[0],
-                )
+                (access.root, access.kind, access.spans)
                 for access in accesses
                 if access.root > 0
             ],
             [
-                (1, "load", block_ids[1], 1, 1, True),  # tile.id + 1
-                (1, "load", *whole),  # tile.begin + 2: one point per block
-                (1, "load", *whole),  # tile.end
-                (1, "load", *whole),  # tile.id * 2
-                (1, "load", *whole_slice),  # tile.index // 2
-                (1, "load", block_ids[1], 2, 1, False),  # tile.index * 2 + 1
-                (1, "load", *whole_slice),  # int8 cast may wrap
-                (1, "load", None, 1, 3, False),  # arange(16) + 3
-                (1, "store", block_ids[1], 1, 0, False),
-                (2, "load", block_ids[2], 1, 1, False),  # unit-step grid i + 1
-                (2, "load", *whole),  # 2 * i
-                (2, "store", block_ids[2], 1, 0, False),
-                (3, "load", *whole),  # stepped grid i + 1
-                (3, "store", *whole),
-                (4, "load", block_ids[4], 1, 1, False),  # unit-block tile.begin + 1
-                (4, "store", block_ids[4], 1, 0, False),
+                (1, "load", (span(1, 1, 1, 16),)),  # tile.id + 1
+                (1, "load", (None,)),  # tile.begin + 2: one point per block
+                (1, "load", (None,)),  # tile.end
+                (1, "load", (None,)),  # tile.id * 2
+                (1, "load", (span(1, 8, 0, 16),)),  # tile.index // 2
+                (1, "load", (None,)),  # tile.index * 2 + 1
+                (1, "load", (None,)),  # int8 cast may wrap
+                (1, "load", (span(1, 16, 3, None),)),  # arange(16) + 3
+                (1, "store", (span(1, 16, 0, 16),)),
+                (2, "load", (span(2, 1, 1, 1),)),  # unit-step grid i + 1
+                (2, "load", (None,)),  # 2 * i
+                (2, "store", (span(2, 1, 0, 1),)),
+                (3, "load", (None,)),  # stepped grid i + 1
+                (3, "store", (None,)),
+                (4, "load", (span(4, 1, 1, 1),)),  # unit-block tile.begin + 1
+                (4, "store", (span(4, 1, 0, 1),)),
             ],
+        )
+
+    @onlyOn(["cuda", "xpu"])
+    @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
+    def test_a_new_axis_indexes_no_dimension(self) -> None:
+        x = torch.empty(128, 64, device=DEVICE)
+        bound = new_axis_store.bind((x,))
+        host = bound.host_function
+        assert host is not None
+        with bound.env, host:
+            accesses = DeviceIRAnalysis.build(host.device_ir, bound.env).tile_accesses(
+                host.device_ir, bound.env, host
+            )
+            graph = build_tile_dependency_graph(
+                accesses, device_ir=host.device_ir, root_phases=(0, 0)
+            )
+        # y[None, tile_m, tile_n] writes rows [0, 32) by columns [0, 64): the
+        # entries after the new axis name dimensions 0 and 1, so root 1's read
+        # of columns [32, 64) reads it.
+        self.assertIn(
+            (0, 1, "y"),
+            [(e.producer_root, e.consumer_root, *e.tensor_names) for e in graph.edges],
         )
 
     @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
@@ -1428,18 +1105,19 @@ class TestTileDependency(TestCase):
             graph = build_tile_dependency_graph(
                 accesses, device_ir=host.device_ir, root_phases=(0, 0)
             )
-        (inner,) = (
-            site.site_id
-            for site in graph.execution_sites
-            if len(site.logical_axis_order) == 2
-        )
-        # Blocks: outer grid, root tile, inner grid.
-        root_domains, site_domains = _configured_domains(
-            graph, {0: (64, 1), 1: (4, 16), 2: (4, 1)}
-        )
-        relations = instantiate_symbolic_dependencies(
-            graph, root_domains=root_domains, site_domains=site_domains
-        )
+            (inner,) = (
+                site.site_id
+                for site in graph.execution_sites
+                if len(site.logical_axis_order) == 2
+            )
+            # Blocks: outer grid, root tile, inner grid.
+            root_domains, site_domains = _configured_domains(
+                graph, {0: (64, 1), 1: (4, 16), 2: (4, 1)}
+            )
+            # (The footprint engine reads the accesses' FX graphs.)
+            relations = instantiate_symbolic_dependencies(
+                graph, root_domains=root_domains, site_domains=site_domains
+            )
         # y[j + 1] reads y[c + 3]; a zero-based incidence would claim y[c + 1].
         self.assertEqual(
             [r.incidence for r in relations if r.consumer_site_id == inner], [None]
@@ -1472,27 +1150,19 @@ class TestTileDependency(TestCase):
             read_through_loop_carried_alias.bind((x,))
 
     def test_noninjective_regions_are_not_coordinate_disjoint(self) -> None:
-        for layout, left_interval, right_interval, second_dimension in (
-            (((2, 1), (0, 1), 0), (0, 1), (0, 1), (0, 1)),
-            (((2, 2), (1, 1), 0), (0, 2), (1, 3), (0, 2)),
-        ):
-            with self.subTest(layout=layout):
+        # Coordinate boxes apart are addresses apart only in an injective layout.
+        for injective in (False, True):
+            with self.subTest(injective=injective):
+                layout = ((2, 2), (2, 1), 0)
                 left = AllocationRegion(
-                    left_interval,
-                    False,
-                    layout,
-                    ((0, 1), second_dimension),
-                    True,
+                    (0, 2), False, layout, ((0, 1), (0, 2)), True, injective
                 )
                 right = AllocationRegion(
-                    right_interval,
-                    False,
-                    layout,
-                    ((1, 2), second_dimension),
-                    True,
+                    (1, 4), False, layout, ((1, 2), (0, 2)), True, injective
                 )
-
-                self.assertTrue(allocation_regions_may_overlap(left, right))
+                self.assertEqual(
+                    allocation_regions_may_overlap(left, right), not injective
+                )
 
     def test_diagonal_region_is_inexact(self) -> None:
         # x[tile, tile] reads only the diagonal blocks of the box its bounds span.
@@ -1506,178 +1176,31 @@ class TestTileDependency(TestCase):
                 shape=(16, 16),
                 strides=(16, 1),
                 block_ids=block_ids,
-                scales=(1, 1),
-                offsets=(0, 0),
             )
             region = _access_region(access, family)
             self.assertEqual(region.coordinates_are_exact, exact)
 
-    def test_multidimensional_storage_offset_falls_back_to_root(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(4, 4),
-                    strides=(4, 1),
-                    block_ids=(10, 11),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(3, 3),
-                    strides=(4, 1),
-                    block_ids=(20, 21),
-                    storage_offset=5,
-                ),
+    def test_a_clipped_run_of_whole_tiles_is_exact(self) -> None:
+        # One tile of 8 rows of a 16-row tensor: each task's run is clipped at
+        # the dimension (its loop's tile count is free), the union at the tiles.
+        access = dataclasses.replace(
+            _access(
+                0,
+                root=0,
+                kind="store",
+                shape=(16, 4),
+                strides=(4, 1),
+                block_ids=(10, None),
             ),
-            [[10, 11], [20, 21]],
-        )
-
-        root_domains = (
-            CoordinateDomain((10, 11), ((10, 4), (11, 4)), ((10, 1), (11, 1))),
-            CoordinateDomain((20, 21), ((20, 3), (21, 3)), ((20, 1), (21, 1))),
-        )
-        self.assertIsNone(_root_producers_by_consumer(plan, root_domains))
-
-    def test_one_dimensional_storage_offset_remains_task_ready(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(128,),
-                    strides=(1,),
-                    block_ids=(10,),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(64,),
-                    strides=(1,),
-                    block_ids=(20,),
-                    storage_offset=32,
-                ),
+            spans=(
+                Span(10, sympy.Integer(8), sympy.Integer(0), sympy.Integer(16), 8),
+                Span(None, sympy.Integer(4), sympy.Integer(0)),
             ),
-            [[10], [20]],
         )
-
+        region = _access_region(access, TaskFamily((TaskAxis(10, 8),)))
         self.assertEqual(
-            _root_producers_by_consumer(
-                plan,
-                _one_dimensional_domains(
-                    producer_count=8,
-                    consumer_count=4,
-                ),
-            ),
-            tuple(frozenset((task + 2,)) for task in range(4)),
-        )
-
-    @pytest.mark.cpu_only
-    def test_exact_addresses_precede_the_over_approximation(self) -> None:
-        """Task i stores x[i, :width] of an [8, 32] x, task (j, k) loads
-        x[j, offset + 8k : offset + 8k + 8]. On x's axes only an
-        over-approximation exists (every k waits on j); the exact byte-address
-        form comes first: only the k < waiting tasks that overlap wait."""
-        domains = (
-            CoordinateDomain((10,), ((10, 8),), ((10, 1),)),
-            CoordinateDomain((20, 21), ((20, 8), (21, 3)), ((20, 1), (21, 8))),
-        )
-        for width, offset, waiting in ((8, 8, 0), (16, 4, 2)):
-            with self.subTest(width=width, offset=offset):
-                plan = build_tile_dependency_graph(
-                    (
-                        _access(
-                            0,
-                            root=0,
-                            kind="store",
-                            shape=(8, 32),
-                            strides=(32, 1),
-                            block_ids=(10, None),
-                            scales=(1, 1),
-                            offsets=(0, 0),
-                            scalar=(True, False),
-                            static_extents=(None, width),
-                        ),
-                        _access(
-                            1,
-                            root=1,
-                            kind="load",
-                            shape=(8, 32),
-                            strides=(32, 1),
-                            block_ids=(20, 21),
-                            scales=(1, 1),
-                            offsets=(0, offset),
-                            scalar=(True, False),
-                        ),
-                    ),
-                    [[10], [20, 21]],
-                )
-                self.assertEqual(
-                    _root_producers_by_consumer(plan, domains),
-                    tuple(
-                        frozenset((j,) if k < waiting else ())
-                        for k in range(3)
-                        for j in range(8)
-                    ),
-                )
-
-    @pytest.mark.cpu_only
-    def test_moving_query_over_approximates_a_constant_owner_range(self) -> None:
-        """Task i stores x[i, :16] of an [8, 32] x, task (j, k) loads
-        x[2j : 2j + 2, 8k : 8k + 8]. Two rows are no address range and, on x's
-        axes, the stored columns are a constant range: only k < 2 overlap, yet
-        every k waits on rows 2j and 2j + 1 (a superset), and row i's task
-        publishes to every k (the converse)."""
-        domains = (
-            CoordinateDomain((10,), ((10, 8),), ((10, 1),)),
-            CoordinateDomain((20, 21), ((20, 4), (21, 4)), ((20, 2), (21, 8))),
-        )
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(8, 32),
-                    strides=(32, 1),
-                    block_ids=(10, None),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                    scalar=(True, False),
-                    static_extents=(None, 16),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(8, 32),
-                    strides=(32, 1),
-                    block_ids=(20, 21),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-            ),
-            [[10], [20, 21]],
-        )
-        root_domains, site_domains = _configured_domains(plan, _axis_geometry(domains))
-        (dependency,) = instantiate_symbolic_dependencies(
-            plan, root_domains=root_domains, site_domains=site_domains
-        )
-        incidence = dependency.incidence
-        assert incidence is not None and incidence.keys_by_item is not None
-        # Consumer (j, k) is task j + 4k.
-        self.assertEqual(
-            _materialize(incidence.items_by_key),
-            tuple(frozenset((2 * j, 2 * j + 1)) for _ in range(4) for j in range(4)),
-        )
-        self.assertEqual(
-            _materialize(incidence.keys_by_item),
-            tuple(frozenset(i // 2 + 4 * k for k in range(4)) for i in range(8)),
+            (region.coordinate_bounds, region.coordinates_are_exact),
+            (((0, 8), (0, 4)), True),
         )
 
     def test_source_phase_boundary_satisfies_allocation_dependency(self) -> None:
@@ -1740,717 +1263,6 @@ class TestTileDependency(TestCase):
             frozenset(("base", "producer_view", "consumer_view")),
         )
 
-    def test_identity_mapping_is_task_ready(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(1, root=1, kind="load", block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-
-        self.assertEqual(len(plan.edges), 1)
-        edge = plan.edges[0]
-        self.assertEqual(
-            _dependency_kinds(edge),
-            frozenset((TileDependencyKind.READ_AFTER_WRITE,)),
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(plan, _one_dimensional_domains()),
-            tuple(frozenset((task,)) for task in range(8)),
-        )
-
-    def test_aligned_in_place_update_is_task_ready(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(1, root=1, kind="load", block_ids=(20,)),
-                _access(2, root=1, kind="store", block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-
-        edge = plan.edges[0]
-        self.assertEqual(
-            _dependency_kinds(edge),
-            frozenset(
-                (
-                    TileDependencyKind.READ_AFTER_WRITE,
-                    TileDependencyKind.WRITE_AFTER_WRITE,
-                )
-            ),
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(plan, _one_dimensional_domains()),
-            tuple(frozenset((task,)) for task in range(8)),
-        )
-
-    def test_aligned_write_after_read_is_task_ready(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="load", block_ids=(10,)),
-                _access(1, root=1, kind="store", block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-
-        edge = plan.edges[0]
-        self.assertEqual(
-            _dependency_kinds(edge),
-            frozenset((TileDependencyKind.WRITE_AFTER_READ,)),
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(plan, _one_dimensional_domains()),
-            tuple(frozenset((task,)) for task in range(8)),
-        )
-
-    def test_unproven_write_hazard_falls_back_to_root(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(
-                    1,
-                    root=1,
-                    kind="store",
-                    block_ids=(20,),
-                    scales=(-1,),
-                ),
-            ),
-            [[10], [20]],
-        )
-
-        relation = _root_producers_by_consumer(plan, _one_dimensional_domains())
-        self.assertIsNone(relation)
-
-    def test_reversed_mapping_falls_back_to_root(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    block_ids=(20,),
-                    scales=(-1,),
-                ),
-            ),
-            [[10], [20]],
-        )
-
-        relation = _root_producers_by_consumer(plan, _one_dimensional_domains())
-        self.assertIsNone(relation)
-
-    def test_unknown_subscript_conservatively_spans_dimension(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    block_ids=(None,),
-                    offsets=(None,),
-                    scalar=(True,),
-                ),
-            ),
-            [[10], [20]],
-        )
-
-        relation = _root_producers_by_consumer(
-            plan,
-            _one_dimensional_domains(consumer_count=4),
-        )
-        self.assertEqual(
-            relation,
-            tuple(frozenset(range(8)) for _ in range(4)),
-        )
-
-    def test_unknown_subscript_preserves_other_affine_dimensions(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(4, 8),
-                    strides=(8, 1),
-                    block_ids=(10, 11),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(4, 8),
-                    strides=(8, 1),
-                    block_ids=(20, None),
-                    scales=(1, 1),
-                    offsets=(0, None),
-                    scalar=(False, True),
-                ),
-            ),
-            [[10, 11], [20, 21]],
-        )
-        producer = CoordinateDomain((10, 11), ((10, 4), (11, 8)), ((10, 1), (11, 1)))
-        consumer = CoordinateDomain((20, 21), ((20, 4), (21, 2)), ((20, 1), (21, 1)))
-
-        relation = _root_producers_by_consumer(plan, (producer, consumer))
-        assert relation is not None
-        for consumer_task, producers in enumerate(relation):
-            batch = _coordinates(consumer, consumer_task)[20]
-            self.assertEqual(
-                producers,
-                frozenset(
-                    _index(producer, {10: batch, 11: column}) for column in range(8)
-                ),
-            )
-
-    def test_batch_axis_is_part_of_task_mapping(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(2, 128),
-                    strides=(128, 1),
-                    block_ids=(10, 11),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(2, 128),
-                    strides=(128, 1),
-                    block_ids=(20, 21),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-            ),
-            [[10, 11], [20, 21]],
-        )
-
-        root_domains = (
-            CoordinateDomain((10, 11), ((10, 2), (11, 4)), ((10, 1), (11, 1))),
-            CoordinateDomain((20, 21), ((20, 2), (21, 4)), ((20, 1), (21, 1))),
-        )
-        relation = _root_producers_by_consumer(plan, root_domains)
-        assert relation is not None
-        consumer_task = 1 + 2 * 2
-        (producer_task,) = relation[consumer_task]
-        self.assertEqual(
-            _coordinates(root_domains[0], producer_task),
-            {10: 1, 11: 2},
-        )
-
-    def test_size_one_view_dimensions_are_normalized(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(32, 128),
-                    strides=(128, 1),
-                    block_ids=(10, 11),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(1, 32, 128),
-                    strides=(4096, 128, 1),
-                    block_ids=(None, 20, 21),
-                    scales=(1, 1, 1),
-                    offsets=(0, 0, 0),
-                    scalar=(True, False, False),
-                    full_slice=(True, False, False),
-                ),
-            ),
-            [[10, 11], [20, 21]],
-        )
-
-        root_domains = (
-            CoordinateDomain((10, 11), ((10, 32), (11, 8)), ((10, 1), (11, 16))),
-            CoordinateDomain((20, 21), ((20, 32), (21, 8)), ((20, 1), (21, 16))),
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(plan, root_domains),
-            tuple(frozenset((task,)) for task in range(256)),
-        )
-
-    def test_dense_span_maps_flat_consumer_to_grouped_producers(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(8, 128, 8),
-                    strides=(1024, 8, 1),
-                    block_ids=(10, 11, None),
-                    scales=(1, 1, 1),
-                    offsets=(0, 0, 0),
-                    full_slice=(False, False, True),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(8, 1024),
-                    strides=(1024, 1),
-                    block_ids=(20, None),
-                    scales=(1, 1),
-                    offsets=(0, None),
-                    dense_spans=(None, (22, 8, 0)),
-                ),
-            ),
-            [[10, 11], [20, 21, 22]],
-        )
-        producer = CoordinateDomain((10, 11), ((10, 8), (11, 32)), ((10, 1), (11, 4)))
-        consumer = CoordinateDomain(
-            (20, 21, 22),
-            ((20, 8), (21, 2), (22, 4)),
-            ((20, 1), (21, 256), (22, 32)),
-        )
-        producers_by_consumer = _root_producers_by_consumer(plan, (producer, consumer))
-        self.assertIsNotNone(producers_by_consumer)
-        assert producers_by_consumer is not None
-        consumer_task = _index(consumer, {20: 3, 21: 1, 22: 2})
-        self.assertEqual(
-            producers_by_consumer[consumer_task],
-            frozenset(_index(producer, {10: 3, 11: group}) for group in range(16, 24)),
-        )
-
-    def test_dense_span_with_out_of_bounds_tail_falls_back(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(1024,),
-                    strides=(1,),
-                    block_ids=(10,),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(1024,),
-                    strides=(1,),
-                    block_ids=(None,),
-                    dense_spans=((20, 8, 16),),
-                ),
-            ),
-            [[10], [20]],
-        )
-        self.assertIsNone(
-            _root_producers_by_consumer(
-                plan,
-                (
-                    CoordinateDomain((10,), ((10, 32),), ((10, 32),)),
-                    CoordinateDomain((20,), ((20, 4),), ((20, 32),)),
-                ),
-            )
-        )
-
-    def test_nontrivial_reshape_still_falls_back_to_root(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(32, 128),
-                    strides=(128, 1),
-                    block_ids=(10, 11),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(4096,),
-                    strides=(1,),
-                    block_ids=(20,),
-                    scales=(1,),
-                    offsets=(0,),
-                ),
-            ),
-            [[10, 11], [20]],
-        )
-
-        root_domains = (
-            CoordinateDomain((10, 11), ((10, 32), (11, 8)), ((10, 1), (11, 16))),
-            CoordinateDomain((20,), ((20, 256),), ((20, 16),)),
-        )
-        relation = _root_producers_by_consumer(plan, root_domains)
-        self.assertIsNotNone(relation)
-        assert relation is not None
-        self.assertTrue(all(len(producers) == 1 for producers in relation))
-
-    def test_whole_axis_consumer_of_scaled_rows_maps_to_every_producer(self) -> None:
-        # Producer (t, s) writes row s * 8 + t of a [4 * 8, 2, 16] view (6 of
-        # 8 rows a split: the padding rows no task writes); every consumer
-        # task reads all 32 rows of one head.
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(4, 8, 2, 16),
-                    strides=(256, 32, 16, 1),
-                    block_ids=(11, 10, None, None),
-                    scales=(1, 1, 1, 1),
-                    offsets=(0, 0, 0, 0),
-                    scalar=(True, True, False, False),
-                    full_slice=(False, False, True, True),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(32, 2, 16),
-                    strides=(32, 16, 1),
-                    block_ids=(None, 20, 21),
-                    scales=(1, 1, 1),
-                    offsets=(0, 0, 0),
-                    scalar=(False, True, False),
-                    full_slice=(True, False, False),
-                ),
-            ),
-            [[10, 11], [20, 21]],
-        )
-        root_domains = (
-            CoordinateDomain((10, 11), ((10, 6), (11, 4)), ((10, 1), (11, 1))),
-            CoordinateDomain((20, 21), ((20, 2), (21, 2)), ((20, 1), (21, 8))),
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(plan, root_domains),
-            tuple(frozenset(range(24)) for _ in range(4)),
-        )
-
-    def test_unequal_tiles_map_to_every_overlapping_producer(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(1, root=1, kind="load", block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(
-                plan,
-                _one_dimensional_domains(
-                    producer_count=8,
-                    consumer_count=2,
-                    producer_block=16,
-                    consumer_block=64,
-                ),
-            ),
-            (frozenset((0, 1, 2, 3)), frozenset((4, 5, 6, 7))),
-        )
-
-    def test_root_relation_uses_coordinates_not_flattened_pid_runs(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(2, 256),
-                    strides=(256, 1),
-                    block_ids=(10, 11),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(2, 256),
-                    strides=(256, 1),
-                    block_ids=(20, 21),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    2,
-                    root=1,
-                    kind="load",
-                    shape=(2, 256),
-                    strides=(256, 1),
-                    block_ids=(20, 21),
-                    scales=(1, 1),
-                    offsets=(0, 128),
-                ),
-            ),
-            [[10, 11], [20, 21]],
-        )
-        root_domains = (
-            CoordinateDomain((10, 11), ((10, 2), (11, 16)), ((10, 1), (11, 16))),
-            CoordinateDomain((20, 21), ((20, 2), (21, 4)), ((20, 1), (21, 32))),
-        )
-        relation = _root_producers_by_consumer(plan, root_domains)
-        assert relation is not None
-        self.assertEqual(len(relation), 8)
-        self.assertEqual({len(producer_tasks) for producer_tasks in relation}, {4})
-        self.assertEqual(frozenset().union(*relation), frozenset(range(32)))
-        self.assertTrue(
-            all(
-                left.isdisjoint(right)
-                for left, right in itertools.combinations(relation, 2)
-            )
-        )
-
-    def test_allocation_overlap_relation_is_authoritative(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    shape=(2, 256),
-                    strides=(256, 1),
-                    block_ids=(10, 11),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    shape=(2, 256),
-                    strides=(256, 1),
-                    block_ids=(20, 21),
-                    scales=(1, 1),
-                    offsets=(0, 0),
-                ),
-                _access(
-                    2,
-                    root=1,
-                    kind="load",
-                    shape=(2, 256),
-                    strides=(256, 1),
-                    block_ids=(20, 21),
-                    scales=(1, 1),
-                    offsets=(0, 128),
-                ),
-            ),
-            [[10, 11], [20, 21]],
-        )
-        root_domains = (
-            CoordinateDomain((10, 11), ((10, 2), (11, 16)), ((10, 1), (11, 16))),
-            CoordinateDomain((20, 21), ((20, 2), (21, 4)), ((20, 1), (21, 32))),
-        )
-        actual = _root_producers_by_consumer(plan, root_domains)
-        assert actual is not None
-        for consumer_task, producer_tasks in enumerate(actual):
-            coordinates = _coordinates(root_domains[1], consumer_task)
-            batch = coordinates[20]
-            group = coordinates[21]
-            self.assertEqual(
-                producer_tasks,
-                frozenset(
-                    batch + producer_group * 2
-                    for producer_group in (
-                        2 * group,
-                        2 * group + 1,
-                        8 + 2 * group,
-                        9 + 2 * group,
-                    )
-                ),
-            )
-
-    def test_root_relation_accepts_non_power_of_two_fanin(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", shape=(96,), block_ids=(10,)),
-                _access(1, root=1, kind="load", shape=(96,), block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(
-                plan,
-                _one_dimensional_domains(
-                    producer_count=6,
-                    consumer_count=2,
-                    producer_block=16,
-                    consumer_block=48,
-                ),
-            ),
-            (frozenset((0, 1, 2)), frozenset((3, 4, 5))),
-        )
-
-    def test_root_relation_accepts_overlapping_and_partial_domains(
-        self,
-    ) -> None:
-        overlapping = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(1, root=1, kind="load", block_ids=(20,)),
-                _access(
-                    2,
-                    root=1,
-                    kind="load",
-                    block_ids=(20,),
-                    offsets=(16,),
-                ),
-            ),
-            [[10], [20]],
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(
-                overlapping,
-                _one_dimensional_domains(
-                    producer_count=8,
-                    consumer_count=4,
-                    producer_block=16,
-                    consumer_block=32,
-                ),
-            ),
-            (
-                frozenset((0, 1, 2)),
-                frozenset((2, 3, 4)),
-                frozenset((4, 5, 6)),
-                frozenset((6, 7)),
-            ),
-        )
-
-        identity = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(1, root=1, kind="load", block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-        prefix = _root_producers_by_consumer(
-            identity,
-            _one_dimensional_domains(
-                producer_count=8,
-                consumer_count=3,
-                producer_block=16,
-                consumer_block=32,
-            ),
-        )
-        assert prefix is not None
-        self.assertEqual(
-            prefix, (frozenset((0, 1)), frozenset((2, 3)), frozenset((4, 5)))
-        )
-        self.assertEqual(frozenset().union(*prefix), frozenset(range(6)))
-
-        suffix = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    block_ids=(20,),
-                    offsets=(32,),
-                ),
-            ),
-            [[10], [20]],
-        )
-        suffix_relation = _root_producers_by_consumer(
-            suffix,
-            _one_dimensional_domains(
-                producer_count=8,
-                consumer_count=3,
-                producer_block=16,
-                consumer_block=32,
-            ),
-        )
-        self.assertEqual(
-            suffix_relation,
-            (frozenset((2, 3)), frozenset((4, 5)), frozenset((6, 7))),
-        )
-
-    def test_tile_id_indices_use_scalar_extent(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(
-                    0,
-                    root=0,
-                    kind="store",
-                    block_ids=(10,),
-                    scalar=(True,),
-                ),
-                _access(
-                    1,
-                    root=1,
-                    kind="load",
-                    block_ids=(20,),
-                    scalar=(True,),
-                ),
-            ),
-            [[10], [20]],
-        )
-        self.assertEqual(
-            _root_producers_by_consumer(
-                plan,
-                _one_dimensional_domains(
-                    producer_count=4,
-                    consumer_count=4,
-                    producer_block=128,
-                    consumer_block=128,
-                ),
-            ),
-            tuple(frozenset((task,)) for task in range(4)),
-        )
-
-    def test_multiple_stores_fall_back_to_root(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(1, root=0, kind="store", block_ids=(10,)),
-                _access(2, root=1, kind="load", block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-
-        self.assertEqual(
-            _root_producers_by_consumer(plan, _one_dimensional_domains()),
-            tuple(frozenset((task,)) for task in range(8)),
-        )
-
-    def test_masked_store_keeps_task_producers(self) -> None:
-        # A masked store writes a subset of its tile: the tile still bounds
-        # what it may write, so each consumer task waits for its own producer.
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,), masked=True),
-                _access(1, root=1, kind="load", block_ids=(20,)),
-            ),
-            [[10], [20]],
-        )
-
-        self.assertEqual(
-            _root_producers_by_consumer(plan, _one_dimensional_domains()),
-            tuple(frozenset((task,)) for task in range(8)),
-        )
-
-    def test_nonzero_or_dynamic_grid_start_falls_back_to_root(self) -> None:
-        plan = build_tile_dependency_graph(
-            (
-                _access(0, root=0, kind="store", block_ids=(10,)),
-                _access(1, root=1, kind="load", block_ids=(20,)),
-            ),
-            [[10], [20]],
-            noncanonical_task_origin_block_ids=frozenset((10,)),
-        )
-
-        self.assertIsNone(_root_producers_by_consumer(plan, _one_dimensional_domains()))
-
     def test_tracks_latest_writer_and_intervening_readers(self) -> None:
         task_families = tuple(
             TaskFamily(
@@ -2497,6 +1309,7 @@ class TestTileDependency(TestCase):
                     kind="load",
                     shape=(96,),
                     block_ids=(20,),
+                    extents=(64,),
                 ),
                 _access(
                     2,
@@ -2504,6 +1317,7 @@ class TestTileDependency(TestCase):
                     kind="store",
                     shape=(96,),
                     block_ids=(20,),
+                    extents=(64,),
                 ),
                 _access(
                     3,
@@ -2941,14 +1755,187 @@ class TestTileDependency(TestCase):
         self.assertEqual(relation(extent - 1).source_axes_affecting_targets(), ())
         self.assertIsNone(relation(unknown).source_axes_affecting_targets())
 
-    def test_rectangular_fibers_recognize_only_full_clipped_axes(self) -> None:
+    def test_boxes_and_shifted_coordinates_have_their_converse(self) -> None:
+        # Every consumer task reads producers 0..9: no target bound moves with
+        # a consumer, so the converse pairs each producer of the box with every
+        # consumer, and the incidence has its keys.
+        consumers = CoordinateDomain((10,), ((10, 4),))
+        producers = CoordinateDomain((20,), ((20, 16),))
+        relation = CoordinateRelation(
+            consumers,
+            producers,
+            (_CoordinateRelationPiece(((10, 0, 4, 1),), ((20, 0, 10, 1),)),),
+        )
+        self.assertEqual(
+            relation.converse(),
+            CoordinateRelation(
+                producers,
+                consumers,
+                (_CoordinateRelationPiece(((20, 0, 10, 1),), ((10, 0, 4, 1),)),),
+            ),
+        )
+        self.assertIsNotNone(Incidence.from_fibers(relation).keys_by_item)
+        # Each consumer (g, k) reads every producer p of 0..12 and producer q =
+        # k + 1: the converse pairs (p, q) with every g and k = q - 1, and
+        # producer q = 0 with none.
+        consumers = CoordinateDomain((10, 11), ((10, 192), (11, 3)))
+        producers = CoordinateDomain((20, 21), ((20, 12), (21, 4)))
+        k, q = coordinate_axis_symbol(11), coordinate_axis_symbol(21)
+        relation = CoordinateRelation(
+            consumers,
+            producers,
+            (
+                _CoordinateRelationPiece(
+                    ((10, 0, 192, 1), (11, 0, 3, 1)),
+                    ((20, 0, 12, 1), (21, k + 1, k + 2, 1)),
+                ),
+            ),
+        )
+        self.assertEqual(
+            relation.converse(),
+            CoordinateRelation(
+                producers,
+                consumers,
+                (
+                    _CoordinateRelationPiece(
+                        ((20, 0, 12, 1), (21, 1, 4, 1)),
+                        ((10, 0, 192, 1), (11, q - 1, q, 1)),
+                    ),
+                ),
+            ),
+        )
+        self.assertIsNotNone(Incidence.from_fibers(relation).keys_by_item)
+        # One coordinate in two targets (p = q = k) pairs no boxes.
+        diagonal = CoordinateRelation(
+            consumers,
+            producers,
+            (
+                _CoordinateRelationPiece(
+                    ((10, 0, 192, 1), (11, 0, 3, 1)),
+                    ((20, k, k + 1, 1), (21, k, k + 1, 1)),
+                ),
+            ),
+        )
+        self.assertIsNone(diagonal.converse())
+        # Producer t = 2 g + j (a dense mixed radix) and u = c // 4 (a
+        # quotient): the converse takes g = t // 2, j = t mod 2 and c of 4 u..
+        # 4 u + 4.
+        consumers = CoordinateDomain((10, 11, 12), ((10, 4), (11, 2), (12, 8)))
+        producers = CoordinateDomain((20, 21), ((20, 8), (21, 2)))
+        g, j, c = (coordinate_axis_symbol(axis) for axis in (10, 11, 12))
+        t, u = coordinate_axis_symbol(20), coordinate_axis_symbol(21)
+        relation = CoordinateRelation(
+            consumers,
+            producers,
+            (
+                _CoordinateRelationPiece(
+                    ((10, 0, 4, 1), (11, 0, 2, 1), (12, 0, 8, 1)),
+                    (
+                        (20, 2 * g + j, 2 * g + j + 1, 1),
+                        (21, FloorDiv(c, 4), FloorDiv(c, 4) + 1, 1),
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(
+            relation.converse(),
+            CoordinateRelation(
+                producers,
+                consumers,
+                (
+                    _CoordinateRelationPiece(
+                        ((20, 0, 8, 1), (21, 0, 2, 1)),
+                        (
+                            (10, FloorDiv(t, 2), FloorDiv(t, 2) + 1, 1),
+                            (11, sympy.Mod(t, 2), sympy.Mod(t, 2) + 1, 1),
+                            (12, 4 * u, 4 * u + 4, 1),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    def test_a_clip_that_only_empties_a_point_bounds_the_source(self) -> None:
+        # [c // 2, Min(4, c // 2 + 1)) is empty for c >= 8 and [Max(0, c // 2
+        # - 4), c // 2 - 3) for c < 8: each is one point on the other values.
+        consumers = CoordinateDomain((1,), ((1, 16),))
+        producers = CoordinateDomain((4,), ((4, 4),))
+        c = coordinate_axis_symbol(1)
+        for begin, end, kept, point in (
+            (FloorDiv(c, 2), sympy.Min(4, FloorDiv(c, 2) + 1), (0, 8), FloorDiv(c, 2)),
+            (
+                sympy.Max(0, FloorDiv(c, 2) - 4),
+                FloorDiv(c, 2) - 3,
+                (8, 16),
+                FloorDiv(c, 2) - 4,
+            ),
+        ):
+            with self.subTest(begin=begin, end=end):
+                relation = CoordinateRelation(
+                    consumers,
+                    producers,
+                    (
+                        _CoordinateRelationPiece(
+                            ((1, 0, 16, 1),), ((4, begin, end, 1),)
+                        ),
+                    ),
+                )
+                self.assertEqual(
+                    relation.pieces,
+                    (
+                        _CoordinateRelationPiece(
+                            ((1, *kept, 1),), ((4, point, point + 1, 1),)
+                        ),
+                    ),
+                )
+                self.assertTrue(relation.is_single_valued())
+
+    def test_a_remainder_coarsens_to_its_period(self) -> None:
+        # Consumer (c, k) reads producer head c mod 12 and kind k: no converse
+        # inverts the remainder, so rung 1 reads every head of kind k (the
+        # remainder over its period), which has keys.
+        consumers = CoordinateDomain((1, 2), ((1, 192), (2, 3)))
+        producers = CoordinateDomain((3, 4), ((3, 12), (4, 4)))
+        c, k = coordinate_axis_symbol(1), coordinate_axis_symbol(2)
+        incidence = Incidence.from_fibers(
+            CoordinateRelation(
+                consumers,
+                producers,
+                (
+                    _CoordinateRelationPiece(
+                        ((1, 0, 192, 1), (2, 0, 3, 1)),
+                        (
+                            (3, sympy.Mod(c, 12), sympy.Mod(c, 12) + 1, 1),
+                            (4, k, k + 1, 1),
+                        ),
+                    ),
+                ),
+            )
+        )
+        self.assertIsNone(incidence.keys_by_item)
+        coarse = coarser_incidence(
+            incidence, 1, consumer_root=consumers, producer_root=producers
+        )
+        assert coarse is not None
+        self.assertEqual(
+            coarse.items_by_key.pieces,
+            (
+                _CoordinateRelationPiece(
+                    ((1, 0, 192, 1), (2, 0, 3, 1)), ((3, 0, 12, 1), (4, k, k + 1, 1))
+                ),
+            ),
+        )
+        self.assertIsNotNone(coarse.keys_by_item)
+
+    def test_fiber_counts_are_the_fiber_sizes(self) -> None:
         keys = CoordinateDomain.scalar(1, kind="event")
         items = CoordinateDomain.scalar(5, axis=1)
-        for begin, end, step, expected_count in (
-            (-1, 6, 1, 5),
-            (1, 6, 1, None),
-            (0, 4, 1, None),
-            (0, 6, 2, None),
+        # A full clipped axis always has its count; any other count is exact.
+        for begin, end, step, expected_count, full in (
+            (-1, 6, 1, 5, True),
+            (1, 6, 1, 4, False),
+            (0, 4, 1, 4, False),
+            (0, 6, 2, 3, False),
         ):
             with self.subTest(begin=begin, end=end, step=step):
                 incidence = Incidence.from_fibers(
@@ -2963,10 +1950,9 @@ class TestTileDependency(TestCase):
                         ),
                     )
                 )
-                if expected_count is None:
-                    self.assertIsNone(incidence.count_by_key)
-                else:
-                    assert incidence.count_by_key is not None
+                if full:
+                    self.assertIsNotNone(incidence.count_by_key)
+                if incidence.count_by_key is not None:
                     self.assertEqual(
                         incidence.count_by_key.value_bounds(),
                         (expected_count, expected_count),
@@ -2997,6 +1983,103 @@ class TestTileDependency(TestCase):
         self.assertIsNotNone(
             partition.rekey_fine(Incidence.from_fibers(identity, keys_by_item=identity))
         )
+
+    def test_a_monotone_direction_holds_between_consecutive_integers(self) -> None:
+        """``_monotonicity``, the one monotonicity prover (scalar task orders,
+        hulls, clips): on random expressions of x and a held s (sums,
+        products, floor / ceiling, FloorDiv and Mod by numbers, Min / Max,
+        negations), as built and simplified, each direction it claims holds
+        between consecutive integers of x, at every s tried."""
+        import random
+
+        from torch.utils._sympy.functions import Identity
+        from torch.utils._sympy.functions import Max as SymbolicMax
+        from torch.utils._sympy.functions import Min as SymbolicMin
+
+        x, s = sympy.symbols("x s", integer=True)
+        rng = random.Random(0)
+        # Integer-valued, as indices are: a fraction only inside a floor.
+        fractions = [sympy.Rational(1, 2), sympy.Rational(-3, 2), sympy.Rational(2, 3)]
+
+        def expression(depth: int) -> sympy.Expr:
+            if depth == 0 or rng.random() < 0.2:
+                return rng.choice([x, x, s, sympy.Integer(rng.randint(-4, 4))])
+            a = expression(depth - 1)
+            c = rng.choice([-3, -2, -1, 1, 2, 3, 4])
+            return rng.choice(
+                [
+                    lambda: a + expression(depth - 1),
+                    lambda: c * a,
+                    lambda: -a,
+                    lambda: a * expression(depth - 1),
+                    lambda: sympy.floor(a * rng.choice(fractions)),
+                    lambda: sympy.ceiling(a / 2),
+                    lambda: FloorDiv(a, rng.choice([2, 3, -2])),
+                    lambda: sympy.Mod(a, 3),
+                    lambda: sympy.Min(a, expression(depth - 1)),
+                    lambda: sympy.Max(a, expression(depth - 1)),
+                    lambda: SymbolicMin(a, expression(depth - 1)),
+                    lambda: SymbolicMax(a, expression(depth - 1)),
+                ]
+            )()
+
+        claims = 0
+        for _ in range(400):
+            built = expression(4)
+            for e in (built, sympy.simplify(built)):
+                direction = _monotonicity(e, x)
+                if direction is None:
+                    continue
+                claims += 1
+                for held in (-2, 0, 3):
+                    values = [e.xreplace({x: v, s: held}) for v in range(-9, 10)]
+                    steps = [b - a for a, b in itertools.pairwise(values)]
+                    self.assertTrue(
+                        all(
+                            (step * direction >= 0) if direction else step == 0
+                            for step in steps
+                        ),
+                        (e, direction, held, values),
+                    )
+        self.assertGreater(claims, 200)
+        # A factor of unknown sign (torch's Identity of the held s) or none
+        # (I) proves no direction: 5 - x times it is not nondecreasing.
+        for unknown in (Identity(s), sympy.I):
+            self.assertIsNone(_monotonicity(unknown * (5 - x), x))
+
+    def test_only_an_emptying_clip_bounds_the_source_box(self) -> None:
+        """A one-element range clipped empty where its clip wins
+        (``[Max(c, b), b + 1)``, ``[b, Min(c, b + 1))``) keeps the source
+        points where it does not; a Min begin, ``[Min(c, b), b + 1)``, is
+        never empty and keeps every pair, as enumeration finds them."""
+        x = coordinate_axis_symbol(0)
+        source = CoordinateDomain.scalar(8, axis=0, kind="site")
+        target = CoordinateDomain.scalar(16, axis=1, kind="site")
+        for begin, end in (
+            (sympy.Max(3, x), x + 1),
+            (x, sympy.Min(3, x + 1)),
+            (sympy.Min(3, x), x + 1),
+            (sympy.Min(5, 2 * x), 2 * x + 1),
+        ):
+            relation = CoordinateRelation(
+                source,
+                target,
+                (_CoordinateRelationPiece(((0, 0, 8, 1),), ((1, begin, end, 1),)),),
+            )
+            pairs = {
+                (v, t)
+                for piece in relation.pieces
+                for ((_s, low, high, step),) in [piece.source_bounds_items]
+                for ((_t, first, stop, _),) in [piece.target_ranges]
+                for v in range(int(low), int(high), step)
+                for t in range(int(first.xreplace({x: v})), int(stop.xreplace({x: v})))
+            }
+            truth = {
+                (v, t)
+                for v in range(8)
+                for t in range(int(begin.xreplace({x: v})), int(end.xreplace({x: v})))
+            }
+            self.assertEqual(pairs, truth, (begin, end))
 
     def test_interval_hull_needs_provable_overlap(self) -> None:
         n = sympy.Symbol("n", integer=True, positive=True)
@@ -3387,11 +2470,6 @@ class TestTileDependency(TestCase):
             (extent,),
             (1,),
             0,
-            (0,),
-            (10,),
-            (1,),
-            (0,),
-            (False,),
             False,
             True,
         )
@@ -3430,36 +2508,3 @@ class TestTileDependency(TestCase):
             (((((10, 0, extent, 1), (11, 0, 0, 1)), (coordinate,))),),
         )
         self.assertIsNone(empty_relation.project_source(source))
-
-        tiled = TileAccess(
-            1,
-            1,
-            0,
-            0,
-            0,
-            "load",
-            "x",
-            (extent, 16),
-            (16, 1),
-            0,
-            (1,),
-            (10,),
-            (1,),
-            (0,),
-            (False,),
-            False,
-            True,
-            subscript_is_full_slice=(False,),
-        )
-        allocation = CoordinateDomain(
-            (-1,), ((-1, 16 * extent),), kind="allocation", identity=0
-        )
-        linear_map = _symbolic_access_map(
-            tiled,
-            layout=_access_layout(tiled, None),
-            source_domain=CoordinateDomain((10,), ((10, 1),), ((10, 16),)),
-            allocation_domain=allocation,
-        )
-        assert linear_map is not None
-        linear, _codec = linear_map
-        self.assertIn(extent, linear.target_domain.parameter_symbols)

@@ -8,6 +8,7 @@ from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import cast
 
+import sympy
 import torch
 from torch.fx.experimental.symbolic_shapes import guard_int
 
@@ -35,15 +36,16 @@ from ..fx_side_effects import is_effectful_void_op
 from ..host_function import HostFunction
 from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _in_warp_specialized_loop
-from ..indexing_strategy import proves_multiple
 from ..tile_dependency import LAMPORT_KEYS
 from ..tile_dependency import TILE_ACCESS_META
+from ..tile_dependency import _coefficient_multiple
 from ..tile_dependency import _concrete_integer
 from ..tile_strategy import DeviceLoopState
 from .spin_loops import pin_num_stages_one
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ..cross_loop_codegen import PeerState
     from ..cross_loop_codegen import Scatter
@@ -1217,46 +1219,24 @@ def _and_terms(mask: ast.AST | None) -> list[ast.AST]:
     return terms
 
 
-def _op_name(node: object) -> str:
-    """An FX call's operator name without overload, e.g. ``add`` for
-    ``aten.add.Tensor``; empty for anything else."""
-    if not isinstance(node, torch.fx.Node):
-        return ""
-    target = node.target
-    packet = getattr(target, "overloadpacket", None)
-    return str(getattr(packet if packet is not None else target, "__name__", ""))
-
-
-def _is_arange(node: object) -> bool:
-    """``hl.arange(n)``: an iota or arange from 0 with step 1."""
-    if _op_name(node) not in ("arange", "iota"):
-        return False
-    assert isinstance(node, torch.fx.Node)
-    return bool(node.kwargs.get("start", 0) == 0 and node.kwargs.get("step", 1) == 1)
-
-
 def tagged_tile(
     state: CodegenState,
     fake_tensor: torch.Tensor,
     access: TileAccess,
     lanes: int,
+    box: Sequence[int],
 ) -> list[int]:
     """Check a consumer load's tile of a tagged allocation (rule T6): at most one
     non-unit dimension besides a contiguous last one, at least two (an even
     count of) mirror words wide, every dimension tiling the tensor exactly from
-    whole words (the ring producer polls the whole box, unmasked: a box past the
-    tensor would poll words nobody pushes). Returns the tensor's strides; raises
-    TaggedPeerFallback otherwise."""
+    whole words (the ring producer polls the whole ``box``, unmasked: a box past
+    the tensor would poll words nobody pushes). Returns the tensor's strides;
+    raises TaggedPeerFallback otherwise."""
     fallback = TaggedPeerFallback
     assert state.fx_node is not None
-    env = CompileEnvironment.current()
-    index = state.fx_node.args[1]
-    if (
-        access.has_explicit_mask
-        or not isinstance(index, (list, tuple))
-        or len(index) != fake_tensor.ndim
-        or access.subscript_dims != tuple(range(fake_tensor.ndim))
-    ):
+    # Each task's run along each dimension, at the config's block sizes.
+    ranges = state.device_function.memory_op_ranges(state.fx_node)
+    if access.has_explicit_mask or len(ranges) != fake_tensor.ndim:
         raise fallback(f"{access.tensor_name}: an unmasked load indexing every dim")
     # T2 made the shape and strides concrete.
     shape = [
@@ -1269,43 +1249,32 @@ def tagged_tile(
     ]
     extents: list[int] = []
     aligned: list[bool] = []
-    for dim, item in enumerate(index):
-        stride = strides[dim]
-        block_id = access.subscript_affine_block_ids[dim]
-        if isinstance(item, slice):
-            # The whole dimension, as a (power-of-two) ring box.
-            if item != slice(None) or shape[dim] & (shape[dim] - 1):
-                raise fallback(f"{access.tensor_name}: a partial or padded slice")
-            extent, multiple = shape[dim], True
-        elif isinstance(item, int):
-            extent, multiple = 1, item % lanes == 0
-        elif block_id is not None and access.subscript_offsets[dim] is not None:
-            scale = access.subscript_index_scales[dim]
-            offset = cast("int", access.subscript_offsets[dim])
-            scalar = access.subscript_is_scalar[dim]
-            block = env.block_sizes[block_id].from_config_int(state.config)
-            # A tile steps through the dimension from 0 and tiles it exactly.
-            if not scalar and (scale != 1 or offset or shape[dim] % block):
-                raise fallback(f"{access.tensor_name}: a tile not tiling its dim")
-            extent = 1 if scalar else block
-            multiple = (scale * block) % lanes == 0 and offset % lanes == 0
-        elif (
-            isinstance(item, torch.fx.Node)
-            and _op_name(item) in ("add", "add_")
-            and len(item.args) == 2
-            and any(_is_arange(arg) for arg in item.args)
-            and access.subscript_static_extents[dim]
+    for item, size, stride in zip(ranges, shape, strides, strict=True):
+        # pyrefly: ignore [unsupported-operation]
+        width = None if item is None else sympy.expand(item.hi - item.lo)
+        if (
+            item is None
+            or item.kind != "exact"
+            or item.step != 1
+            or width is None
+            or not width.is_Integer
         ):
-            # start + hl.arange(n): starts at multiples of n tile the dim exactly.
-            other = next(arg for arg in item.args if not _is_arange(arg))
-            extent = cast("int", access.subscript_static_extents[dim])
-            if shape[dim] % extent or not proves_multiple(state, other, extent):
-                raise fallback(f"{access.tensor_name}: a vector not tiling its dim")
-            multiple = proves_multiple(state, other, lanes)
-        else:
             raise fallback(f"{access.tensor_name}: an index whose start is unknown")
+        extent = int(width)
+        if item.lo == 0 and extent == size:
+            # The whole dimension, as a (power-of-two) ring box.
+            if size & (size - 1):
+                raise fallback(f"{access.tensor_name}: a partial or padded slice")
+        elif extent != 1 and (
+            size % extent or not _coefficient_multiple(item.lo, extent)
+        ):
+            raise fallback(f"{access.tensor_name}: a run not tiling its dim")
         extents.append(extent)
-        aligned.append(multiple or stride % lanes == 0)
+        # Each task's run starts at a multiple of ``lanes``.
+        aligned.append(_coefficient_multiple(item.lo, lanes) or stride % lanes == 0)
+    if extents != list(box):
+        # A tile past a dimension (its mask keeps it in) polls past the tensor.
+        raise fallback(f"{access.tensor_name}: a box of the tile's runs")
     big = [dim for dim, extent in enumerate(extents) if extent != 1]
     last = fake_tensor.ndim - 1
     words = extents[last] // lanes
@@ -1819,14 +1788,8 @@ def _stale(peer_epoch: str, polls: list[InbandPoll]) -> str:
         "tl.sum((" + " | ".join(stale(poll) for poll in group) + ").to(tl.int32))"
         for group in _by_group(polls).values()
     )
-    asm = (
-        "{ .reg .pred p, q; setp.ne.s32 p, $1, 0; "
-        f"bar.red.or.pred q, 0, {polls[0].threads}, p; selp.s32 $0, 1, 0, q; }}"
-    )
-    return (
-        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', args=[{flags}], "
-        "dtype=tl.int32, is_pure=False, pack=1)"
-    )
+    # pyrefly: ignore [bad-argument-type]
+    return _vote_or(flags, polls[0].threads)
 
 
 def _wait_clock(dummy: str) -> str:

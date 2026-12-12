@@ -241,6 +241,8 @@ _KNOWN_HOST_CONSTRUCTORS = (
     ConstExpr,
     *_BUILTIN_TUNABLE_FRAGMENTS,
 )
+# torch's assertion helpers only raise or record a runtime assert on sizes.
+_KNOWN_HOST_ASSERTIONS = (torch._check, torch._check_is_size)
 _KNOWN_HOST_SPLITS = (torch.split, torch.Tensor.split)
 _KNOWN_HOST_INT_METHODS = (int.bit_length, int.bit_count)
 try:
@@ -282,7 +284,12 @@ def _is_known_host_call(
         return False
     if any(fn is builtin for builtin in _KNOWN_HOST_CONSTRUCTORS):
         return True
-    if any(fn is helper for helper in _KNOWN_HOST_SIZE_HELPERS):
+    from .. import runtime
+
+    if fn is runtime.get_num_sm or any(
+        fn is helper for helper in (*_KNOWN_HOST_SIZE_HELPERS, *_KNOWN_HOST_ASSERTIONS)
+    ):
+        # Size arithmetic, assertions and the device's SM count reach no tensor.
         return True
     if any(fn is split for split in _KNOWN_HOST_SPLITS):
         return bool(args) and type(args[0]) is FakeTensor

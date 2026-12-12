@@ -43,12 +43,12 @@ from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import dead_lane_loop_elimination
 from .backend_registry import all_reserved_launch_param_names
 from .compile_environment import CompileEnvironment
+from .compile_environment import _to_sympy
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .host_function import float_rounding
 from .host_function import named_symbol
 from .lane_loop_context import LaneLoopContext
-from .loop_dependency_checker import reaches_through_pointers
 from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from .source_location import SyntheticLocation
@@ -74,7 +74,9 @@ if TYPE_CHECKING:
     from .generate_ast import GenerateAST
     from .indexing_strategy import IndexingStrategy
     from .program_id import ProgramIDs
+    from .tile_dependency import Range
     from .tile_dependency import TileDependencyGraph
+    from .tile_dependency import _Evaluator
     from .tile_dispatch import TileStrategyDispatch
     from .triton.distributed_ops import InbandPoll
     from .triton.gluon_ring import RingLowering
@@ -451,7 +453,12 @@ class DeviceFunction:
         self.name = name
         self.config = config
         self.codegen = codegen
-        self.has_barrier = CompileEnvironment.current().has_barrier
+        # A megakernel lowers its hl.barrier() calls to root barriers (its
+        # 'barrier' pipeline sets this again for its grid barriers).
+        graph = HostFunction.current().device_ir.tile_dependency_graph
+        self.has_barrier = CompileEnvironment.current().has_barrier and not (
+            graph is not None and graph.barrier_starts
+        )
         self.uses_async_proxy_global = _selects_tma_access(config)
         # Set when the kernel's packed MXFP8 dot loads every operand and scale
         # word through a descriptor (``triton/packed_mxfp8.py``), with the
@@ -460,6 +467,9 @@ class DeviceFunction:
         self.packed_mxfp8_stage_bytes = 0
         self._async_store_drained = False
         self._tma_store_warp_specialized = False
+        # ``index_range``'s evaluator and the config's values of its symbols.
+        self._index_evaluator: _Evaluator | None = None
+        self._index_values: dict[sympy.Basic, sympy.Expr] = {}
         self.arguments: list[Argument] = []
         self.preamble: list[ast.AST] = []
         self.body: list[ast.AST] = []
@@ -597,6 +607,9 @@ class DeviceFunction:
         # awaiting their first use, the inband accesses emitted so far, and the
         # done-word asm of each root with inband scatter stores.
         self.peer_state: PeerState | None = None
+        # The peer edges, done roots and keyed peer counters' relations of the
+        # schedule (TileDependencyGraph.rank_digest).
+        self.peer_counter_facts: tuple[object, ...] = ()
         self.inband_polls: list[InbandPoll] = []
         self.inband_access_ids: set[int] = set()
         self.inband_scatter_done: dict[int, str] = {}
@@ -1481,28 +1494,26 @@ class DeviceFunction:
     def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
         """Drop ``fence.proxy.async.global`` from each drain or wait whose
         covers (``SyncRole.covers``) miss every allocation the async proxy
-        orders: those this kernel both writes and reaches through a TMA
-        descriptor.  Every other access is generic, or never conflicts with
-        a write, so such a sync orders no cross-proxy pair.  Unknown keeps
-        every fence: a store through a stack tensor's device pointers, or a
-        written or TMA-accessed tensor behind an ambiguous SSA join.  (Tensor
-        arguments that overlap at run time are one allocation,
-        ``_allocation``.)  Descriptors exist only once every root is emitted,
-        hence this late pass."""
+        orders: those this kernel both writes (``_launch_writes``) and reaches
+        through a TMA descriptor.  Every other access is generic, or never
+        conflicts with a write, so such a sync orders no cross-proxy pair.
+        Unknown keeps every fence: a write that may reach any allocation, or a
+        TMA-accessed tensor behind an ambiguous SSA join.  (Tensor arguments
+        that overlap at run time are one allocation, ``_allocation``.)
+        Descriptors exist only once every root is emitted, hence this late
+        pass."""
         if not self.uses_async_proxy_global:
             return
         from .cross_loop_codegen import _allocation
-        from .cross_loop_codegen import _written_targets
+        from .cross_loop_codegen import _launch_writes
 
-        targets = _written_targets()
-        if any(reaches_through_pointers(t) for t in targets):
-            return  # device pointers may name any allocation
+        written_ids = _launch_writes()
+        if written_ids is None:
+            return  # a write may name any allocation
         state = HostFunction.current().compiler_state
-        written = [t.meta["val"] for t in targets]
-        described = [key[0] for key in self._tensor_descriptor_args]
-        if any(state.ssa_source(t) is None for t in (*written, *described)):
+        described = self.described_tensors()
+        if any(state.ssa_source(t) is None for t in described):
             return  # an ambiguous SSA join: unknown allocation
-        written_ids = {_allocation(t) for t in written}
         described_ids = {_allocation(t) for t in described}
         proxied = described_ids & written_ids
         scoped: set[str] = set()
@@ -1650,6 +1661,12 @@ class DeviceFunction:
                 node.name = final[node.name]
             elif isinstance(node, ast.Name) and isinstance(node.id, _ModuleHelperName):
                 node.id = final[node.id]
+
+    def described_tensors(self) -> list[torch.Tensor]:
+        """The tensors a tensor descriptor reaches: host descriptor arguments'
+        and those the preamble makes (``tl.make_tensor_descriptor``, no kernel
+        argument)."""
+        return [key[0] for key in self._tensor_descriptor_args]
 
     def tensor_descriptor_arg(
         self,
@@ -2244,6 +2261,66 @@ class DeviceFunction:
                     continue
                 result[tensor_arg.name, dim] = (property_arg.name, value)
         return result
+
+    def index_range(self, value: object) -> Range | None:
+        """The values the integer ``value`` (a node of the codegen graphs, or
+        a constant) takes in one iteration of the kernel's loops under this
+        config: the kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        with each tunable block size and config value at the config's; None
+        for a value the rules do not model (a loaded one, say)."""
+        from .tile_dependency import Unsupported
+
+        try:
+            item = self._config_evaluator().value(value)
+        except Unsupported:
+            return None
+        if item.kind == "data" or item.wraps:
+            return None
+        return item.xreplace(self._index_values)
+
+    def memory_op_ranges(self, node: torch.fx.Node) -> tuple[Range | None, ...]:
+        """Per dimension of the tensor of the memory op ``node`` (of the
+        codegen graphs), the indices one task takes along it under this
+        config (``tile_dependency.memory_op_ranges``); None where the
+        evaluator has none, or a broadcast index tensor moves the dimension
+        with another."""
+        from .tile_dependency import _coupled
+        from .tile_dependency import memory_op_ranges
+
+        # pyrefly: ignore [missing-attribute]
+        fake = node.args[0].meta["val"]
+        assert isinstance(fake, torch.Tensor)
+        index, ranges = memory_op_ranges(
+            self._config_evaluator(), node, [_to_sympy(size) for size in fake.size()]
+        )
+        coupled = _coupled(index, ranges)
+        return tuple(
+            None
+            if item is None or dim in coupled
+            else item.xreplace(self._index_values)
+            for dim, item in enumerate(ranges)
+        )
+
+    def _config_evaluator(self) -> _Evaluator:
+        """The kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        over the codegen graphs with each tunable block size at the config's,
+        and the config's values of its config value symbols."""
+        from .tile_dependency import kernel_evaluator
+
+        env = CompileEnvironment.current()
+        if self._index_evaluator is None:
+            sizes = {
+                info.block_id: size
+                for info in env.block_sizes
+                if type(size := info.from_config(self.config)) is int
+            }
+            self._index_evaluator = kernel_evaluator(
+                self.codegen.codegen_graphs, sizes=sizes
+            )
+            for symbol in env.config_value_expressions:
+                if (size := env.config_value(symbol, self.config)) is not None:
+                    self._index_values[symbol] = sympy.Integer(size)
+        return self._index_evaluator
 
     def _check_marshaled_grid_bounds(self) -> None:
         """Check the grid values the native ABI actually receives, after DCE."""

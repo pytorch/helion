@@ -69,6 +69,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_tile
@@ -629,7 +630,7 @@ SCRATCH_ORDER = (
 
 def compile_kernel(args: tuple):
     """``glmf_moe_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_moe_tp4, mk_config, args)
+    return compiled(glmf_moe_tp4, mk_config, args)
 
 
 def prepared_weights(w: dict) -> dict:
