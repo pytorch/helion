@@ -22,6 +22,10 @@ Both use the same operators, inputs, references, tolerances and providers
   Helion, MLX (its hand-written kernels where it has one, composed ops
   otherwise, RoPE included; llama.cpp's kernels for Q6_K), mx.compile, torch
   eager and torch.compile.
+- **Track 2**, mlx-lm's model patterns: 24 cells of attention (gpt-oss and
+  Gemma 3 sliding windows, Gemma 2 softcapping), Qwen3-Next's short conv +
+  SiLU, two gated RMSNorms and RoPE, each a Helion kernel run in MLX's runtime
+  against the code mlx-lm runs (`campaign/track2.py`).
 - The DRAM copy roofline the report quotes (`campaign/roofline.py`).
 
 Every timed call yields three times, all in the report and the CSVs:
@@ -133,7 +137,8 @@ In the output directory:
   (the columns), `report/t1_operators_<mapping>_<metric>.csv`,
   `report/reduced.json`, `report/pins.json` (pins plus the machine, the
   commit and the versions that ran);
-- `t1/` with one JSON record per cell and phase (`tune/`, `time/`, earlier
+- `report/t2_cells.csv`, the same columns for Track 2's cells;
+- `t1/` (and `t2/`) with one JSON record per cell and phase (`tune/`, `time/`, earlier
   attempts in `time/attempts/`), worker logs, the compiled Metal source of
   every Helion kernel (`time/msl/`), the autotune cache and `events.jsonl`;
 - `roof.jsonl`, `environment.json` and `campaign.log`.
@@ -160,3 +165,27 @@ python -m benchmarks.metal.campaign.supervisor --track t1 --phase tune \
 python -m benchmarks.metal.campaign.supervisor --track t1 --phase time \
   --out OUT/t1 --cells softmax:0 --aa helion,mlx
 ```
+
+### Track 2: mlx-lm model patterns and RoPE
+
+Each of the 24 cells (`supervisor.py`'s `t2` entry; about 50 minutes of the
+run on an M5 Max) pits a Helion kernel against the code mlx-lm runs for the
+same pattern, at the mlx-lm commit `pins.json` names:
+
+- sliding-window attention (gpt-oss, Gemma 3) against
+  `mx.fast.scaled_dot_product_attention` with mlx-lm's window mask, and
+  softcapped attention (Gemma 2) against mlx-lm's op-by-op body;
+- Qwen3-Next's short depthwise conv + SiLU, and the gated RMSNorms of
+  Qwen3-Next and Nemotron-H, against mlx-lm's layers;
+- RoPE (`examples/rope.py`'s table `rope_fwd`) against `mx.fast.rope` on q and k.
+
+The Helion kernels (`campaign/t2src/`) stay byte for byte as they were
+measured: Helion's autotune cache keys a kernel by its source text. Each
+kernel's launches are exported into MLX's runtime through
+`mx.fast.metal_kernel`, so both arms run in MLX and complete through
+`mx.eval`, and the synchronized wall time charges both arms the same
+wake-up. Records and metrics are Track 1's; A/A arms run on
+`gptoss:2048x2048`, `conv:512`, `gnq:2048` and `rope_fast:8192x4096`. The
+campaign's environment also pinned mlx-lm's own dependencies (transformers
+5.27.0, tokenizers 0.23.3, safetensors 0.8.0, sentencepiece 0.2.3, protobuf
+7.37.0); none of them is on a measured path.
