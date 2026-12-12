@@ -629,6 +629,16 @@ class NestedTileUnderGridCollapse(BaseWarning):
     )
 
 
+class OversizedThreadTensor(BaseWarning):
+    message = (
+        "A tensor of shape {0} holds {1} elements in each of {2} threads, more "
+        "than {3}: its registers spill, and LLVM and ptxas can take minutes to "
+        "compile the kernel's unrolled code. Loop over a smaller block of the "
+        "axis, or raise num_warps. Silence with "
+        "ignore_warnings=[helion.exc.OversizedThreadTensor]."
+    )
+
+
 class LaunchShapeMismatch(BaseWarning):
     message = (
         "The structural launch shape {0} disagrees with the launch block {1} "
