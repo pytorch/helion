@@ -5343,6 +5343,11 @@ class BlockSizeInfo:
         with contextlib.suppress(KeyError):
             spec.block_sizes.block_id_lookup(self.block_id).update_max(value)
 
+    def update_default_floor(self, value: int) -> None:
+        spec = CompileEnvironment.current().config_spec
+        with contextlib.suppress(KeyError):
+            spec.block_sizes.block_id_lookup(self.block_id).update_default_floor(value)
+
 
 class BlockSizeSource:
     def from_config(

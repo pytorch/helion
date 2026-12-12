@@ -32,8 +32,16 @@ the M5 Max (GPU time of the kernel):
   the fragment tiles a search picked and 0.57 and 8.8 ms for MLX;
 - the decode partial at 64 rows over 8192 and 32768 keys: 64 x 64 at 8
   SIMD groups 0.080 and 0.35 ms, 32 x 128 at 4 0.094 and 0.36 ms;
-- at 4 and 16 rows over the same keys: 16 x 64 at 2 SIMD groups, the
-  fastest MPP tile of 12 within 2%.
+- at 16 rows over the same keys: 16 x 64 at 2 SIMD groups, the fastest
+  MPP tile of 12 within 2%.
+
+A chain of at most 8 rows takes 8-row tiles instead (:data:`FEW_ROW_TILES`).
+The decode partial at 4 rows ran, on 8-row tiles, over 1024 keys in four
+chunks (32 threadgroups) fastest as 8 x 256 at 16 SIMD groups, 12.5 us
+against 13.3 us on the best 16-row tile, and over 8192 and 32768 keys
+(256 and 512 threadgroups) as 8 x 64 at 2 and 8 x 128 at 4, which tie the
+16-row tiles.  Scaling a 16-row tile's SIMD groups down with its rows
+would give 8-row tiles one SIMD group, 3x slower over 1024 keys.
 
 Over 1024 keys in four chunks of 256 (32 threadgroups) the fastest tiles,
 16 x 128 and 16 x 256 at 8 SIMD groups, are ones the search reaches from
@@ -67,6 +75,9 @@ if TYPE_CHECKING:
 
 #: ``(rows, keys, num_warps)`` of each seed, the most robust first.
 TILES = ((32, 128, 4), (64, 64, 8), (16, 64, 2))
+#: The seeds of a chain of at most 8 rows (a decode step's few query rows),
+#: whose 8-row tile ``MetalBackend.min_dot_search_size`` admits.
+FEW_ROW_TILES = ((8, 256, 16), (8, 128, 4), (8, 64, 2))
 
 
 class Chain(NamedTuple):
@@ -150,8 +161,15 @@ class MetalMppChainHeuristic(AutotunerHeuristic):
             found = spec.block_sizes.block_id_lookup(block)._fragment(spec)
             return max(found.low, min(tile, found.high))
 
+        # At most 8 rows, in an 8-row tile the rows' block takes.
+        rows_extent = env.block_sizes[chain.rows].size
+        few_rows = (
+            isinstance(rows_extent, int)
+            and next_power_of_2(rows_extent) <= FEW_ROW_TILES[0][0]
+            and cap(chain.rows, FEW_ROW_TILES[0][0]) == FEW_ROW_TILES[0][0]
+        )
         tiles = []
-        for tile_rows, tile_keys, num_warps in TILES:
+        for tile_rows, tile_keys, num_warps in FEW_ROW_TILES if few_rows else TILES:
             rows, keys = cap(chain.rows, tile_rows), cap(chain.keys, tile_keys)
             num_warps = max(1, num_warps * rows // tile_rows)
             if keys > MAX_OP_TILE[1] or head > MAX_OP_TILE[1]:

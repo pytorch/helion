@@ -750,6 +750,14 @@ class Backend(abc.ABC):
 
         return TRITON_MAX_TENSOR_NUMEL
 
+    def min_dot_search_size(self, floor: tuple[int, int, int]) -> tuple[int, int, int]:
+        """The least blocks the autotuner searches for a matmul's M, N and K,
+        whose ``min_dot_size`` is *floor*: a backend whose lowerings take
+        smaller tiles widens the search below it.  *floor* stays the least
+        block of the default config (``BlockSizeSpec.update_default_floor``),
+        so a default keeps its meaning."""
+        return floor
+
     @property
     def pads_small_matmul_dims(self) -> bool:
         """Whether a matmul output tile may be larger than a small M / N
