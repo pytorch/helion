@@ -38,11 +38,15 @@ MROPE_SECTION = [11, 11, 10]
 ROPE_THETA = 10_000_000
 MAX_POSITION = 262_144  # max_position_embeddings (cos_sin_cache rows)
 PAGE = 64
-CONTEXT_LEN = 32_768  # --context-length
+# --context-length (Q35_ATTN_CONTEXT: long-context checks, e.g. 147456 with Q35_ATTN_PREFIXES=131072)
+CONTEXT_LEN = int(os.environ.get("Q35_ATTN_CONTEXT", "32768"))
 MAX_PAGES = CONTEXT_LEN // PAGE  # trtllm_mha max_num_pages (page-table width)
-POOL_PAGES = (
-    600 if B == 1 else 140 * B
-)  # KV pool pages per layer (+ the padding page 0)
+# KV pool pages per layer (+ the padding page 0): room for every request's longest case
+POOL_PAGES = max(
+    600 if B == 1 else 140 * B, B * (MAX_PAGES + 2) if CONTEXT_LEN > 32_768 else 0
+)
+# (Q35_ATTN_POOL_PAGES: a served-sized pool: past 2^31 FP8 elements, as SGLang's)
+POOL_PAGES = max(POOL_PAGES, int(os.environ.get("Q35_ATTN_POOL_PAGES", "0")))
 # Checkpoint layer 3 (model.language_model.layers.3.self_attn.*).
 QKV_INPUT_SCALE = 0.113839291036129
 O_INPUT_SCALE = 0.0035226005129516125
