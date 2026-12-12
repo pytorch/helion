@@ -109,6 +109,7 @@ from ...matmul_utils import cute_matmul_root_placements
 from ...memory_ops import cute_vector_strides_aligned
 from ...mma_support import cute_fp32_dot_uses_tf32
 from ...packed_matmul import contraction_axis_for_fact
+from ...pair_lane_math import has_pairable_exps_or_divisions
 from ...pdl_release import CUTE_PDL_SPREAD_KEY
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fit_reduction_threads
@@ -13641,6 +13642,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     priority = 52
 
     NT = 256  # threads per CTA
+    MASKED_FLAT_THREADS = 128  # full-CTA thread target for masked flattened seeds
     UNROLL = 2  # vectors per thread (outer lane iters)
 
     @classmethod
@@ -14250,6 +14252,88 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                                 seeds.append(Config(**flat_seed2_wide))
                                 base_variants.append(flat_seed2_wide)
                         break
+            # When the primary N-D tile's narrow non-power-of-two inner axis
+            # left an under-filled CTA (nt < cls.NT) or a multi-dim masked load
+            # aligns only to a narrower power-of-two width (e.g. stride/extent
+            # 36 -> width 4 inside an output width 40 -> 8), plant full-CTA
+            # flattened guarded seeds across ``flatten_group`` so both the
+            # predicated vector loads and vector stores coalesce at full warp
+            # occupancy.
+            if has_masked_load:
+                mask_vec = vec
+                for op in spec.memory_op_facts:
+                    if (
+                        op.kind != "load"
+                        or op.ndim < 2
+                        or vec_block not in op.subscript_block_ids
+                    ):
+                        continue
+                    pos = op.subscript_block_ids.index(vec_block)
+                    if (
+                        pos >= len(op.subscript_strides)
+                        or op.subscript_strides[pos] != 1
+                    ):
+                        continue
+                    if pos < len(op.subscript_extents):
+                        axis_extent = op.subscript_extents[pos]
+                        if isinstance(axis_extent, int) and axis_extent > 0:
+                            mask_vec = math.gcd(mask_vec, axis_extent)
+                    for dim_i, stride in enumerate(op.subscript_strides):
+                        if dim_i != pos and isinstance(stride, int) and stride > 0:
+                            mask_vec = math.gcd(mask_vec, stride)
+                flat_vec = (
+                    mask_vec if 1 < mask_vec < vec and mask_vec in choices else vec
+                )
+                target_nt = cls.MASKED_FLAT_THREADS
+                if nt < target_nt or flat_vec != vec:
+                    flat_ids = list(flatten_group.block_ids)
+                    flat_bs_low = math.prod(fragments[bid].low for bid in flat_ids)
+                    flat_bs_high = math.prod(fragments[bid].high for bid in flat_ids)
+                    flat_nt = target_nt
+                    while flat_nt * flat_vec > flat_bs_high and flat_nt > WARP_THREADS:
+                        flat_nt //= 2
+                    if flat_nt >= WARP_THREADS and flat_nt * flat_vec <= flat_bs_high:
+                        for packets_per_thread in (2, 4):
+                            target_block = flat_nt * flat_vec * packets_per_thread
+                            if not flat_bs_low <= target_block <= flat_bs_high:
+                                continue
+                            fblocks = dict.fromkeys(candidates, 1)
+                            fthreads: dict[int, int] = {}
+                            rem_b = target_block
+                            rem_t = flat_nt
+                            outer_min = flat_bs_low
+                            for bid in reversed(flat_ids):
+                                frag = fragments[bid]
+                                outer_min //= frag.low
+                                size = min(rem_b // outer_min, frag.high)
+                                fblocks[bid] = size
+                                fthreads[bid] = min(rem_t, size)
+                                rem_b //= size
+                                rem_t //= fthreads[bid]
+                            if rem_b != 1 or rem_t != 1:
+                                continue
+                            fseed: dict[str, Any] = deepcopy(flat_seed)
+                            fseed["block_sizes"] = _seq_config_list(
+                                spec.block_sizes, fblocks
+                            )
+                            fseed["num_threads"] = _seq_config_list(
+                                spec.num_threads, fthreads
+                            )
+                            fseed["cute_vector_widths"] = _seq_config_list(
+                                spec.cute_vector_widths, {vec_block: flat_vec}
+                            )
+                            if vec_block in spec.cute_lane_layouts.valid_block_ids():
+                                fseed["cute_lane_layouts"] = _seq_config_list(
+                                    spec.cute_lane_layouts, {vec_block: "strided"}
+                                )
+                            if spec.supports_config_key("loop_orders"):
+                                fseed["loop_orders"] = [
+                                    list(range(len(item.block_ids)))
+                                    for item in spec.loop_orders
+                                ]
+                            cfg = Config(**fseed)
+                            if all(cfg.config != prev.config for prev in seeds):
+                                seeds.append(cfg)
         # Plain-eviction alternate of the primary (which seeds l2_last on
         # every load): keeps a no-hint starting point in the population for
         # regimes where the L2 policy is a wash.
@@ -14325,7 +14409,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                         seeds.append(Config.from_dict(plain_packet))
                     plain_packets.append(plain_packet)
         seeds.extend(cls._wide_row_packet_seeds(env, fact, candidates, vec_block))
-        seeds.extend(cls._broadcast_hoist_seeds(env, fact, candidates, vec_block))
+        seeds.extend(
+            cls._broadcast_hoist_seeds(env, device_ir, fact, candidates, vec_block)
+        )
         packet_tiles = cls._packet_tile_seeds(
             env, device_ir, fact, candidates, vec_block
         )
@@ -15196,6 +15282,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     def _broadcast_hoist_seeds(
         cls,
         env: CompileEnvironment,
+        device_ir: DeviceIR,
         fact: PointwiseElementwiseFact,
         candidates: list[int],
         vec_block: int,
@@ -15230,7 +15317,13 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         instead holds 1024 elements (16 query rows of gpt-oss's sink softmax
         under 8 heads), and that softmax's normalize ran 5.7x slower than its
         autotuned config.  The seed is the layout and CTAs-per-SM hint that
-        cold full autotunes of repvgg's BatchNorm epilogue converged on.
+        cold full autotunes of repvgg's BatchNorm epilogue converged on.  When
+        the kernel also has pairable fp32 exp/division math on SM100+
+        (``spec.cute_pair_lane_math_sites`` and
+        ``has_pairable_exps_or_divisions``), a second sibling seed is appended
+        with ``cute_pair_lane_math=True``, half the per-thread row unroll, and
+        uncapped ``cute_min_blocks_per_mp`` so live fp32 intermediates do not
+        spill.
         """
         spec = env.config_spec
         # One axis leaves no outer axis to hold the rows: no layout to search.
@@ -15266,6 +15359,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             outer,
             key=lambda bid: (sum(bid in ids for ids in loads), -outer.index(bid)),
         )
+        row_bound_low = 1
         for row in order:
             # A load along the vector axis that does not vary over the rows
             # and indexes no gathered position (``weight[idx[tile_b], tile_e]``
@@ -15287,6 +15381,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 and fragments[row].low <= rows <= fragments[row].high
                 and threaded <= 3
             ):
+                row_bound_low = fragments[row].low
                 break
         else:
             # On a 3-D tile where the search floor ``fragments[other].low``
@@ -15315,6 +15410,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             rows = row_threads * cls.HOIST_ROWS_PER_THREAD
             if row_threads < 1 or not row_min <= rows <= fragments[row].high:
                 return []
+            row_bound_low = row_min
         layouts = {
             bid: kind
             for bid, kind in ((row, "blocked"), (vec_block, "strided"))
@@ -15342,7 +15438,36 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         loop_orders = _reversed_root_loop_orders(env)
         if loop_orders is not None:
             values["loop_orders"] = loop_orders
-        return [Config(**values)]
+        seeds = [Config(**values)]
+        if spec.cute_pair_lane_math_sites and has_pairable_exps_or_divisions(
+            device_ir, exact_division=env.settings.cute_exact_division
+        ):
+            # Paired fp32 exp/division math (e.g. BN + SiLU/GELU) holds more
+            # live fp32 intermediates in the unrolled inner loop; halving the
+            # per-thread row unroll from 8 to 4 and dropping the forced
+            # min_blocks_per_mp cap avoids register spills while keeping all
+            # broadcast operands and rsqrt hoisted in fragments.
+            half_rows_per_thread = max(1, cls.HOIST_ROWS_PER_THREAD // 2)
+            half_rows = row_threads * half_rows_per_thread
+            if half_rows >= row_bound_low:
+                paired_rows, paired_row_threads = half_rows, row_threads
+            else:
+                paired_rows, paired_row_threads = rows, row_threads * 2
+            paired_unroll = paired_rows // paired_row_threads
+            paired = deepcopy(values)
+            paired["block_sizes"] = _seq_config_list(
+                spec.block_sizes,
+                {**others, row: paired_rows, vec_block: lanes * vec},
+            )
+            paired["num_threads"] = _seq_config_list(
+                spec.num_threads,
+                {**others, row: paired_row_threads, vec_block: lanes},
+            )
+            paired["cute_lane_unroll"] = paired_unroll
+            paired["cute_pair_lane_math"] = True
+            paired.pop("cute_min_blocks_per_mp", None)
+            seeds.append(Config(**paired))
+        return seeds
 
     # Per-CTA thread budgets and thread counts on the widest other full-slice
     # axis the persistent family seeds (``_persistent_seed_configs``), and the

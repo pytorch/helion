@@ -3164,6 +3164,69 @@ def test_pointwise_heuristic_falls_back_to_min_size_batch_for_3d_broadcast_hoist
     assert "_vsink_vec" in grn72_code
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bn_silu_2d(
+    x: torch.Tensor,
+    mean: torch.Tensor,
+    var: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m, tile_c in hl.tile(x.size()):
+        xv = x[tile_m, tile_c].to(torch.float32)
+        mv = mean[tile_c].to(torch.float32)
+        vv = var[tile_c].to(torch.float32)
+        wv = weight[tile_c].to(torch.float32)
+        bv = bias[tile_c].to(torch.float32)
+        y = (xv - mv) * torch.rsqrt(vv + 1e-5) * wv + bv
+        out[tile_m, tile_c] = (y / (1.0 + torch.exp(-y))).to(x.dtype)
+    return out
+
+
+def test_pointwise_heuristic_paired_broadcast_hoist_seed(cpu_only: None) -> None:
+    """When a broadcast-hoist kernel has pairable exp/division math on SM100+,
+    ``_broadcast_hoist_seeds`` appends a ``cute_pair_lane_math=True`` sibling
+    at half the per-thread unroll and uncapped ``cute_min_blocks_per_mp``."""
+    with cpu_render_target(capability=(10, 3)):
+        for rows, cols, expected_bs, expected_nt in (
+            (2097152, 64, [64, 64], [16, 8]),
+            (524288, 160, [32, 128], [8, 16]),
+        ):
+            args = (
+                torch.empty(rows, cols, dtype=torch.bfloat16),
+                torch.empty(cols, dtype=torch.bfloat16),
+                torch.empty(cols, dtype=torch.bfloat16),
+                torch.empty(cols, dtype=torch.bfloat16),
+                torch.empty(cols, dtype=torch.bfloat16),
+            )
+            bound = cpu_bind(_bn_silu_2d, args, capability=(10, 3), num_sm=160)
+            seeds = _hoist_seeds(bound)
+            assert len(seeds) == 2
+            orig, paired = seeds
+            assert orig.get("cute_lane_unroll") == 8
+            assert orig.get("cute_min_blocks_per_mp") == 3
+            assert not orig.get("cute_pair_lane_math")
+            assert paired["block_sizes"] == expected_bs
+            assert paired["num_threads"] == expected_nt
+            assert paired["cute_lane_unroll"] == 4
+            assert paired["cute_pair_lane_math"] is True
+            assert "cute_min_blocks_per_mp" not in paired
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**paired))
+            )
+            assert "_cute_exp_f32x2_parts" in code
+            assert "_vsink_vec" in code
+        # Non-exp/div kernel keeps only the single original hoist seed.
+        plain_bound = cpu_bind(
+            _channel_affine_relu,
+            _channel_affine_args("cpu", rows=4096),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        assert len(_hoist_seeds(plain_bound)) == 1
+
+
 def test_pointwise_heuristic_skips_the_hoist_when_every_operand_varies_by_row(
     cpu_only: None,
 ) -> None:
