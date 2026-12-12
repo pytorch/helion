@@ -108,8 +108,10 @@ def launch_threads(
     run one thread per element.  Each loop's tiles shrink to the budget
     (:func:`shrink_tile_threads`); a nested loop's auto tiles then shrink to
     what the other loops' requests leave (:func:`serialize_auto_threads`).
-    A nested explicit count stays as given, and nothing fills a threadgroup
-    short of the budget.  Last, the tiles fit the three thread axes
+    A nested explicit count stays as given in this budget pass (when an active
+    stack still exceeds Metal's 1024-thread limit,
+    ``MetalBackend._fit_nested_explicit_threads`` shrinks it after planning
+    effective extents), and nothing fills a threadgroup short of the budget.  Last, the tiles fit the three thread axes
     (:func:`demote_auto_tiles`), a fit that leaves out the literal-size
     tiles, which the planner counts as auto tiles; a config whose explicit
     counts still take a fourth fails in codegen (``MetalBackend.thread_index``).
