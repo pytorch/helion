@@ -1245,6 +1245,7 @@ def measure_batched(
 
     import torch
 
+    from helion.autotuner.benchmarking import _warm_up_on_a_side_stream
     from helion.runtime import cute_cuda_graph
 
     result: dict[str, Any] = {
@@ -1265,10 +1266,7 @@ def measure_batched(
     def capture(count: int) -> tuple[Any, int]:
         torch.autograd.graph.set_override_stale_capture_stream(True)
         try:
-            stream = torch.cuda.Stream()
-            with torch.cuda.stream(stream):
-                fn()
-            torch.cuda.current_stream().wait_stream(stream)
+            _warm_up_on_a_side_stream(fn)
             torch.cuda.synchronize()
             outputs: list[Any] = []
             with cute_cuda_graph() as graph:
