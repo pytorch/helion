@@ -305,6 +305,12 @@ class MetalKernelFacts:
     #: in threadgroup tiles, whose memory a large tile would overflow
     #: (``mpp_matmul_heuristic``).
     mpp_unstaged: bool = False
+    #: Whether, where SIMD groups can split an MPP config's K loops
+    #: (``register_splits``), every MPP matmul's op takes a register run
+    #: (``mpp_registers.takes_register_runs``), which an MPP config
+    #: launching one SIMD group splits (``fragment_matmul_heuristic``'s MPP
+    #: twins).
+    register_runs: bool = False
     #: The K-loop matmuls the fragment lowering takes: ``(m, n, k)`` blocks
     #: of each (``fragment_matmul_heuristic``).
     fragment_blocks: tuple[tuple[int, int, int], ...] = ()

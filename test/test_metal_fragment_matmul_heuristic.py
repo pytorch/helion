@@ -14,8 +14,11 @@ from helion._compiler.metal.fragment_matmul_heuristic import (
     MetalFragmentMatmulHeuristic,
 )
 from helion._compiler.metal.search_surface import kernel_facts
+from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import heuristic_seeds
+from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm
 from helion._testing.metal_staged import dequant_args
@@ -51,12 +54,40 @@ def two_loops(
     return out, out2
 
 
-def _seeds(bound: helion.runtime.kernel.BoundKernel) -> list[tuple[list[int], int]]:
-    """The heuristic's seeds' ``(block_sizes, num_warps)``, each a fragment
-    config."""
+@helion.kernel(backend="metal", static_shapes=True)
+def computed_beside_views(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two products of x in one K loop: one of a computed rhs, which MPP's
+    register runs take, one of two device views, which they don't."""
+    m, k = x.size()
+    n = y.size(1)
+    out_y = torch.empty([m, n], dtype=F32, device=x.device)
+    out_z = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc_y = hl.zeros([tile_m, tile_n], dtype=F32)
+        acc_z = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc_y = torch.addmm(acc_y, x[tile_m, tile_k], y[tile_k, tile_n] * 2)
+            acc_z = torch.addmm(acc_z, x[tile_m, tile_k], z[tile_k, tile_n])
+        out_y[tile_m, tile_n] = acc_y
+        out_z[tile_m, tile_n] = acc_z
+    return out_y, out_z
+
+
+def _seeds(
+    bound: helion.runtime.kernel.BoundKernel, matmul: str = "fragment"
+) -> list[tuple[list[int], int]]:
+    """The heuristic's ``matmul`` seeds' ``(block_sizes, num_warps)``: its
+    fragment configs, or their MPP twins (``"mpp"``), which follow them."""
     seeds = heuristic_seeds(MetalFragmentMatmulHeuristic, bound)
-    assert all(c.config["metal_matmul"] == "fragment" for c in seeds)
-    return [(c.config["block_sizes"], c.config["num_warps"]) for c in seeds]
+    kinds = [c.config["metal_matmul"] for c in seeds]
+    assert kinds == sorted(kinds, key=("fragment", "mpp").index), kinds
+    return [
+        (c.config["block_sizes"], c.config["num_warps"])
+        for c in seeds
+        if c.config["metal_matmul"] == matmul
+    ]
 
 
 #: At K 1024: 8 K tiles of 128, so 8 SIMD groups split the loop (16 capped
@@ -97,6 +128,75 @@ class TestFragmentMatmulSeeds(unittest.TestCase):
             ],
         )
 
+    def test_mpp_twins(self) -> None:
+        """Up to 8 rows each fragment seed has an MPP twin, the same tile,
+        threads and split on MPP's register runs, after every fragment
+        seed: at one row the twin builds the dequantized rhs in the op's
+        cooperative tensors and splits K's tiles over its 8 SIMD groups.
+        At 16 and 32 rows none; nor beside two device views, which take no
+        register run; nor over a K held as parts (int4_gemm's two codes to
+        a byte, which MPP's register runs refuse)."""
+        for m in (1, 4, 8):
+            with self.subTest(m=m):
+                bound = dequant_mm.bind(dequant_args(m, 4096, 1024))
+                self.assertEqual(_seeds(bound, "mpp"), FEW_ROWS)
+                twins = [
+                    c
+                    for c in heuristic_seeds(MetalFragmentMatmulHeuristic, bound)
+                    if c.config["metal_matmul"] == "mpp"
+                ]
+                self.assertTrue(
+                    all(c.config["num_threads"] == [1, 1, 32] for c in twins)
+                )
+        args = dequant_args(1, 4096, 1024)
+        bound = dequant_mm.bind(args)
+        (twin, *_) = (
+            c
+            for c in heuristic_seeds(MetalFragmentMatmulHeuristic, bound)
+            if c.config["metal_matmul"] == "mpp"
+        )
+        msl = render_msl(dequant_mm, args, twin)
+        self.assertIn("get_right_input_cooperative_tensor", msl)
+        self.assertRegex(
+            msl,
+            r"for \(int (offset_\d+) = _frag_sg \* _BLOCK_SIZE_\d+; \1 < 1024; "
+            r"\1 \+= 8 \* _BLOCK_SIZE_\d+\)",
+        )
+        h = torch.float16
+        views = addmm_k_loop.bind(
+            (torch.randn(8, 2048, dtype=h), torch.randn(2048, 256, dtype=h))
+        )
+        self.assertNotEqual(_seeds(views), [])
+        self.assertEqual(_seeds(views, "mpp"), [])
+        # A twin's register runs split K only where every op takes one.
+        mixed = computed_beside_views.bind(
+            (
+                torch.randn(8, 2048, dtype=h),
+                torch.randn(2048, 256, dtype=h),
+                torch.randn(2048, 256, dtype=h),
+            )
+        )
+        self.assertNotEqual(_seeds(mixed), [])
+        self.assertEqual(_seeds(mixed, "mpp"), [])
+        for m in (16, 32):
+            with self.subTest(m=m):
+                bound = dequant_mm.bind(dequant_args(m, 4096, 1024))
+                self.assertEqual(_seeds(bound), FEW_ROWS)
+                self.assertEqual(_seeds(bound, "mpp"), [])
+        matmul_bf16_int4 = helion.kernel(
+            import_example("int4_gemm").matmul_bf16_int4.fn,
+            backend="metal",
+            static_shapes=True,
+        )
+        packed = torch.randint(-128, 127, (256, 256), dtype=torch.int8)
+        for m in (2, 8):
+            with self.subTest(parts=m):
+                bound = matmul_bf16_int4.bind(
+                    (torch.randn(m, 512, dtype=torch.bfloat16), packed)
+                )
+                self.assertNotEqual(_seeds(bound), [])
+                self.assertEqual(_seeds(bound, "mpp"), [])
+
     def test_straddling_codes(self) -> None:
         """5-bit codes that straddle 16-bit words, the case the seeds are
         for (a 16-position run per lane holds whole words), at 4, 8 and 32
@@ -123,12 +223,13 @@ class TestFragmentMatmulSeeds(unittest.TestCase):
     def test_no_seed(self) -> None:
         """No seed past 32 rows (the staged-matmul seeds and MPP's default
         serve those), nor for matmuls over different K loops."""
-        self.assertEqual(_seeds(dequant_mm.bind(dequant_args(64, 4096, 1024))), [])
+        bound = dequant_mm.bind(dequant_args(64, 4096, 1024))
+        self.assertEqual(heuristic_seeds(MetalFragmentMatmulHeuristic, bound), [])
         bound = two_loops.bind(
             (torch.randn(8, 256), torch.randn(256, 64), torch.randn(128, 64))
         )
         self.assertEqual(len(set(kernel_facts(bound.config_spec).fragment_blocks)), 2)
-        self.assertEqual(_seeds(bound), [])
+        self.assertEqual(heuristic_seeds(MetalFragmentMatmulHeuristic, bound), [])
 
 
 if __name__ == "__main__":

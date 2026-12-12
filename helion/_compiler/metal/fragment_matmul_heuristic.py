@@ -26,6 +26,20 @@ fill the GPU. Six of that model's eight few-row matmul shapes tuned to a
 128-wide K block at 16 or 32 columns and 8 or 16 SIMD groups at 8 rows.  A K
 held as parts gets no seed at one row (``search_surface.parts_unseeded``),
 which the scalar lowering's seeds serve better.
+
+Up to 8 rows, each seed also has an MPP twin where MPP's register runs take
+the matmul: the same tile, threads and K split on MPP, which builds the
+computed operand in the op's own cooperative tensors and splits the K loop
+over the twin's SIMD groups (``mpp_registers``).  That needs an operand a
+lane can recompute, a K loop SIMD groups can split under MPP's plan, the
+seeds' one-SIMD-group thread counts, and MPP on the device; at a K tile
+under 32 an op over two computed operands has no register run's K step and
+its twin stages them.  On an M5 Max
+the Q6_K output head at one row (1 x 128256 x 4096) ran 836 us there against
+952 us at the fragment seed's tile, which a quick search stayed at; at 8
+rows Q6_K's tunes kept their fragment picks with the twins seeded, and no
+twin was measured past 8.  A K held as parts gets none (MPP's register runs
+refuse it).
 """
 
 from __future__ import annotations
@@ -38,6 +52,7 @@ from ..._utils import prev_power_of_2
 from ..autotuner_heuristics.registry import AutotunerHeuristic
 from ._constants import SIMD_WIDTH
 from .block_seeds import block_seeds
+from .mpp_support import mpp_available
 from .search_surface import METAL_MATMUL
 from .search_surface import kernel_facts
 from .search_surface import parts_unseeded
@@ -56,6 +71,9 @@ ROW_BLOCK = 16
 COLUMN_BLOCKS = (16, 32)
 #: The SIMD groups a seed splits a K loop over, where it can split.
 SPLITS = (8, 16)
+#: Most rows of x the seeds' MPP twins are for: the rows they were measured
+#: at.
+MPP_TWIN_ROWS = 8
 
 
 class MetalFragmentMatmulHeuristic(AutotunerHeuristic):
@@ -136,15 +154,25 @@ class MetalFragmentMatmulHeuristic(AutotunerHeuristic):
             keys["num_threads"] = [
                 SIMD_WIDTH if item.block_id == k else 1 for item in spec.num_threads
             ]
-        return block_seeds(
-            spec,
-            (
-                ({m: ROW_BLOCK, n: columns, k: tile}, {"num_warps": s, **keys})
-                for tile in k_tiles
-                for columns in COLUMN_BLOCKS
-                for s in _splits(facts.fragment_splits, specs[k].size_hint, tile)
-            ),
-        )
+        tiles = [
+            ({m: ROW_BLOCK, n: columns, k: tile}, {"num_warps": s, **keys})
+            for tile in k_tiles
+            for columns in COLUMN_BLOCKS
+            for s in _splits(facts.fragment_splits, specs[k].size_hint, tile)
+        ]
+        if (
+            rows_extent <= MPP_TWIN_ROWS
+            and factor == 1
+            and threaded
+            and facts.register_runs
+            and facts.register_splits
+            and mpp_available(env.device)
+        ):
+            tiles += [
+                (sizes, {**seed_keys, METAL_MATMUL: "mpp"})
+                for sizes, seed_keys in tiles
+            ]
+        return block_seeds(spec, tiles)
 
 
 def _splits(splits: bool, extent: int, tile: int) -> tuple[int, ...]:

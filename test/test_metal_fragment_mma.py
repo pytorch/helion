@@ -28,6 +28,7 @@ from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.fragment_matmul_heuristic import (
     MetalFragmentMatmulHeuristic,
 )
+from helion._compiler.metal.mpp_support import mpp_available
 from helion._testing import import_example
 from helion._testing import pairwise
 from helion._testing import skipUnlessBackends
@@ -1348,13 +1349,18 @@ class TestFragmentMma(unittest.TestCase):
         of the fragment matmul heuristic's seeds (a 128-wide K block: a
         lane's run of 16 codes is five whole words, its word offsets and
         shifts constants) and at a 32-wide K block loading a tile ahead
-        (each element shifts by a computed amount and reads two words)."""
+        (each element shifts by a computed amount and reads two words).
+        At 8 rows each seed's MPP twin runs the same tile on MPP's
+        register runs."""
         args = affine_args(5, 128, 8, 256, 1024, DEVICE)
         ref = affine_reference(args)
         seeds = heuristic_seeds(MetalFragmentMatmulHeuristic, affine_mm.bind(args))
-        self.assertEqual(len(seeds), 2)
+        fragments = [c for c in seeds if c.config["metal_matmul"] == "fragment"]
+        twins = [c for c in seeds if c.config["metal_matmul"] == "mpp"]
+        self.assertEqual(len(fragments), 2)
+        self.assertEqual(len(twins), 2 if mpp_available(torch.device(DEVICE)) else 0)
         k32 = fragment_config([16, 32, 32], num_warps=8, range_num_stages=[2])
-        for config in [*seeds, k32]:
+        for config in [*fragments, k32]:
             with self.subTest(config=config):
                 out, msl = _run(affine_mm, args, config)
                 self._close(out, ref)
@@ -1362,6 +1368,15 @@ class TestFragmentMma(unittest.TestCase):
                 # threadgroup combine, which _assert_fragments refuses).
                 self.assertIn("simdgroup_multiply_accumulate(", msl)
                 self.assertNotIn("matmul2d", msl)
+        for config in twins:
+            with self.subTest(config=config):
+                out, msl = _run(affine_mm, args, config)
+                self._close(out, ref)
+                # The codes decode into the op's right cooperative tensor,
+                # its K loop split over the twin's 8 SIMD groups.
+                self.assertIn("get_right_input_cooperative_tensor", msl)
+                self.assertRegex(msl, r"\+= 8 \* _BLOCK_SIZE_\d+\)")
+                self.assertNotIn("simdgroup_multiply_accumulate(", msl)
 
     def test_few_row_affine(self) -> None:
         """Affine weights of 4 to 8 bits at groups of 32 to 128 and 1 to 16

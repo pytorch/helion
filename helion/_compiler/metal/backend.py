@@ -1435,9 +1435,11 @@ class MetalBackend(Backend):
         from .fragment_mma import row_split_refusal
         from .fragment_mma import whole_k
         from .free_arange import free_arange_blocks
+        from .mpp_matmul import Graphs
         from .mpp_matmul import has_matmuls
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
+        from .mpp_registers import takes_register_runs
         from .operand_elements import split_refusal
         from .search_surface import FragmentNumStagesSpec
         from .search_surface import MetalKernelFacts
@@ -1500,6 +1502,15 @@ class MetalBackend(Backend):
                 and bool(mpp.by_matmul)
                 and split_refusal(mpp, mpp_graphs) is None
             )
+            # Every group's op takes a register run, which an MPP config
+            # launching one SIMD group splits (``mpp_registers``).
+            register_runs = False
+            if register_splits:
+                assert mpp is not None
+                known = Graphs(mpp_graphs)
+                register_runs = all(
+                    takes_register_runs(g, mpp, known) for g in mpp.by_matmul.values()
+                )
             row_splits = (
                 plan is not None and row_split_refusal(plan, fragment_graphs) is None
             )
@@ -1514,6 +1525,7 @@ class MetalBackend(Backend):
             and not any(
                 op.staged for g in mpp.by_matmul.values() for op in (g.lhs, g.rhs)
             ),
+            register_runs=register_runs,
             nibble_matmuls=()
             if mpp is None
             else tuple(
