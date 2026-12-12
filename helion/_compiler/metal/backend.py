@@ -17,6 +17,10 @@ from typing import cast
 import sympy
 import torch
 from torch.utils._pytree import tree_leaves
+from torch.utils._sympy.functions import Max as TorchMax
+from torch.utils._sympy.functions import Min as TorchMin
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy
 
 from ... import exc
 from ..ast_extension import convert
@@ -98,7 +102,7 @@ if TYPE_CHECKING:
 
 #: Metal's scalar and vector type names, which generated code declares with.
 _MSL_TYPE_NAMES = frozenset(
-    scalar + width
+    prefix + scalar + width
     for scalar in (
         "bool",
         "char",
@@ -113,7 +117,11 @@ _MSL_TYPE_NAMES = frozenset(
         "float",
         "bfloat",
     )
-    for width in ("", "2", "3", "4")
+    for prefix, width in (
+        *(("", w) for w in ("", "2", "3", "4")),
+        # The packed vectors that unaligned vector loads spell.
+        *(("packed_", w) for w in ("2", "3", "4")),
+    )
 )
 
 #: Words the generated MSL spells unqualified, which a parameter or local of
@@ -366,6 +374,82 @@ def _share_rows(plan: MppPlan) -> tuple[int, int | None] | None:
     (block,) = blocks
     size = env.block_sizes[block].size
     return block, size if isinstance(size, int) else None
+
+
+#: The most Add-into-Min distributions one :func:`_upper_bound` makes: a sum
+#: of k independent minima would distribute into 2**k terms.
+_MAX_DISTRIBUTIONS = 8
+#: sympy's and torch's (``torch.sym_min``, ``torch.sym_max``) minimum and
+#: maximum.
+_MINS = (sympy.Min, TorchMin)
+_MAXES = (sympy.Max, TorchMax)
+
+
+def _upper_bound(expr: sympy.Expr, budget: list[int] | None = None) -> int | None:
+    """An upper bound of the integer *expr* that codegen can prove, or None:
+    a literal; a minimum's least provable argument bound; a maximum's
+    greatest, when each argument has one; an Add over a minimum distributed
+    into its arguments (``min(begin + span, n) - begin`` is at most
+    ``span``), up to :data:`_MAX_DISTRIBUTIONS` times; else the value ranges
+    of its symbols."""
+    from ..compile_environment import CompileEnvironment
+
+    if budget is None:
+        budget = [_MAX_DISTRIBUTIONS]
+    if expr.is_Integer:
+        return int(expr)
+    args = [cast("sympy.Expr", a) for a in expr.args]
+    if isinstance(expr, _MINS):
+        bounds = [b for a in args if (b := _upper_bound(a, budget)) is not None]
+        return min(bounds, default=None)
+    if isinstance(expr, _MAXES):
+        bounds = [_upper_bound(a, budget) for a in args]
+        return None if None in bounds else max(b for b in bounds if b is not None)
+    if isinstance(expr, sympy.Add) and budget[0] > 0:
+        for term in args:
+            if isinstance(term, _MINS):
+                budget[0] -= 1
+                rest = [a for a in args if a is not term]
+                return _upper_bound(
+                    sympy.Min(
+                        *(sympy.Add(a, *rest) for a in term.args), evaluate=False
+                    ),
+                    budget,
+                )
+    ranges = CompileEnvironment.current().shape_env.var_to_range
+    symbols = [cast("sympy.Symbol", s) for s in expr.free_symbols]
+    try:
+        upper = bound_sympy(
+            expr, {s: ranges.get(s, ValueRanges.unknown_int()) for s in symbols}
+        ).upper
+    except (KeyError, AttributeError, NotImplementedError):
+        # A function bound_sympy has no rule for proves nothing.
+        return None
+    return int(upper) if upper.is_Integer else None
+
+
+def extent_bound(size: object) -> int | None:
+    """An upper bound of a loop's extent *size* that codegen can prove
+    (:func:`_upper_bound`): a ``hl.tile(begin, end)`` whose end is
+    ``min(begin + span, n)`` has at most ``span``; None where none is."""
+    if isinstance(size, int):
+        return size
+    if not isinstance(size, torch.SymInt) or not isinstance(size.node.expr, sympy.Expr):
+        return None
+    return _upper_bound(size.node.expr)
+
+
+def _once_k(config: Config, block: int) -> bool:
+    """Whether the config's tile of the loop over ``block`` covers the
+    loop's whole extent (:func:`extent_bound`), so the loop runs at most one
+    trip each time it is entered."""
+    from ..compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
+    size = env.block_sizes[block].from_config(config)
+    bound = extent_bound(env.block_sizes[block].size)
+    # A positive tile: a descending ``hl.grid``'s step is negative.
+    return isinstance(size, int) and size > 0 and bound is not None and bound <= size
 
 
 def _nibble_k(config: Config, block: int) -> bool:
@@ -972,6 +1056,7 @@ class MetalBackend(Backend):
         # an argument or local of such a name reaches the kernel renamed, so
         # it can't hide them.
         from .fragment_mma import LANE
+        from .fragment_mma import PACKED_READ
         from .lane_vectors import RUN_LOADS
         from .lane_vectors import RUN_STORE
         from .lane_vectors import VECTOR_ALIGNED
@@ -995,6 +1080,7 @@ class MetalBackend(Backend):
                 FLAT_TID,
                 BF16_CAST,
                 BF16_TRUNC,
+                PACKED_READ,
                 MASKED_LOAD,
                 PHILOX_UNIFORM,
                 ROUND,
@@ -1631,6 +1717,10 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     if g.levels
                 ),
+                fragment_k_factor=max(
+                    (g.k_factor for g in plan.by_matmul.values() if g.levels),
+                    default=1,
+                ),
                 fragment_column_loops=column_loops(plan),
                 fragment_row_block=rows,
                 fragment_row_extent=row_extent if isinstance(row_extent, int) else None,
@@ -1642,7 +1732,7 @@ class MetalBackend(Backend):
                 fragment_sharing=any(can_share(g) for g in plan.by_matmul.values()),
                 fragment_share_rows=_share_rows(plan),
                 fragment_share_tiles=tuple(
-                    (g.n_block, None if whole_k(g) else g.k_block)
+                    (g.n_block, None if whole_k(g) else g.k_block, g.k_factor)
                     for g in plan.by_matmul.values()
                 ),
                 tile_pipelined_loops=frozenset(tile_pipes),
@@ -1961,6 +2051,7 @@ class MetalBackend(Backend):
                 and not self.mpp_lines_off
                 and has_row_reductions(graphs)
                 else None,
+                functools.partial(_once_k, config),
             )
             self.mpp_plan_refused = False
             if (
