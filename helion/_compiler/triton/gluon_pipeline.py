@@ -108,6 +108,7 @@ def software_pipeline(
     }
     _synchronous(body, copies)
     _deferred_waits(body, allocations)
+    _implied_waits(body)
     return body
 
 
@@ -130,9 +131,11 @@ def _deferred_waits(body: list[ast.stmt], allocations: dict[str, int]) -> None:
     """A TMA copy (``DESCRIPTOR_LOADS``) issues where it stands and waits before
     the first statement of its block that reads its value or may write what it
     copies (``gluon_ops.copy_wait``): copies issued together land together, and
-    the statements between hide their latency.  (Lowerings share statements
-    between blocks, barrier mode's phase loops: each block defers a copy of
-    its own.)"""
+    the statements between hide their latency.  So does an asynchronous MMA:
+    its result is read (``acc_get`` with its barrier) before the first statement
+    of the block that issued it that reads the result or names the read's
+    tensor memory, barrier or count.  (Lowerings share statements between
+    blocks, barrier mode's phase loops: each block defers a copy of its own.)"""
     blocks = {id(b): b for b in _blocks(ast.Module(body=body, type_ignores=[]))}
     for block in blocks.values():
         for st in [*block]:
@@ -140,11 +143,35 @@ def _deferred_waits(body: list[ast.stmt], allocations: dict[str, int]) -> None:
                 isinstance(st, ast.Assign)
                 and len(st.targets) == 1
                 and isinstance(target := st.targets[0], ast.Name)
-                and _is_tl_call(st.value, DESCRIPTOR_LOADS)
-                and not any(k.arg == "DEFER" for k in st.value.keywords)
             ):
                 continue
             at = block.index(st)
+            read = next(
+                (
+                    c
+                    for c in ast.walk(st.value)
+                    if _is_tl_call(c, frozenset(["acc_get"]), _MODULES)
+                    and len(c.args) > 1
+                ),
+                None,
+            )
+            if read is not None:
+                names = {target.id}.union(*map(_names, read.args))
+                if any(_is_mma(s) and names & _names(s) for s in block[:at]):
+                    use = next(
+                        (
+                            i
+                            for i in range(at + 1, len(block))
+                            if names & _names(block[i])
+                        ),
+                        len(block),
+                    )
+                    block.insert(use - 1, block.pop(at))
+                continue
+            if not _is_tl_call(st.value, DESCRIPTOR_LOADS) or any(
+                k.arg == "DEFER" for k in st.value.keywords
+            ):
+                continue
             source = _named_allocations(st.value.args[0], allocations)
             use = next(
                 (
@@ -192,6 +219,48 @@ def _synchronous(
             call.args[sync] = ast.Constant(True)
 
 
+def _implied_waits(body: list[ast.stmt]) -> None:
+    """A wait for an MMA (a restage's, a read's) that an earlier wait in its block
+    implies is dropped: tcgen05 commits complete in issue order, so once a step
+    has waited for an MMA it issued, every MMA issued before that one (earlier
+    in the step, or in an earlier step) has completed.  A read keeping its MMA's
+    operands live keeps its wait (``gluon_ops.acc_get``)."""
+    for block in _blocks(ast.Module(body=body, type_ignores=[])):
+        # Each MMA barrier's latest MMA (by statement); every MMA issued before
+        # statement ``complete`` (and before the block) has completed.
+        issued: dict[str, int] = {}
+        complete = -1
+        for at, st in enumerate(block):
+            calls = [c for c in ast.walk(st) if isinstance(c, ast.Call)]
+            for wait in calls if isinstance(st, ast.Expr | ast.Assign) else ():
+                stage = _is_tl_call(wait, frozenset(["stage"]), _MODULES)
+                if not stage and not _is_tl_call(
+                    wait, frozenset(["acc_get"]), _MODULES
+                ):
+                    continue
+                count = _arg_index(wait, "count")
+                if len(wait.args) <= count:
+                    continue
+                latest = issued.get(ast.unparse(wait.args[count - 1]), -1)
+                if latest < complete and stage:
+                    wait.args[count] = ast.Constant(0)  # (no MMA before number 0)
+                elif latest < complete and len(wait.args) == 3:
+                    del wait.args[1:]
+                elif latest >= 0:
+                    complete = max(complete, latest + 1)
+            for mma in (
+                c for c in calls if _is_tl_call(c, frozenset(["tmem_dot"]), _MODULES)
+            ):
+                for name in ("done", "own"):
+                    if len(mma.args) > _arg_index(mma, name):
+                        issued[ast.unparse(_arg(mma, name))] = at
+                if (
+                    isinstance(st, ast.Expr | ast.Assign)
+                    and ast.unparse(_arg(mma, "SYNC")) == "True"
+                ):
+                    complete = at + 1
+
+
 def _carried_in_tmem(
     loop: ast.For, stores: collections.Counter[str]
 ) -> tuple[list[ast.stmt], list[ast.stmt]]:
@@ -208,6 +277,8 @@ def _carried_in_tmem(
             and isinstance(target, ast.Name)
             and stores[target.id] > 1  # carried: also assigned ahead of the loop
             and isinstance(tm := cast("ast.Call", value).args[0], ast.Name)
+            # (A read keeping its MMA's operands live stays in their step.)
+            and len(cast("ast.Call", value).args) < 4
         ):
             continue
         body = loop.body
@@ -229,9 +300,12 @@ def _carried_in_tmem(
             if isinstance(st, ast.Expr)
             and _is_tl_call(st.value, frozenset(["acc_put"]), _MODULES)
         ]
+        mmas = [st for st in touches if _is_mma(st)]
         if (
             len(puts) != 1
-            or len(touches) != 3  # its put, MMA and read only
+            # Its put, MMAs (a chain's, ``gluon_ops.chained``), read only.
+            or not mmas
+            or touches != [puts[0], *mmas, get]
             or not uses
             or uses[-1] is not get
             or any(body.index(u) > body.index(puts[0]) for u in uses[:-1])
@@ -242,7 +316,10 @@ def _carried_in_tmem(
         body.remove(get)
         (name,) = read
         body.insert(
-            body.index(uses[0]), statement_from_string(f"{name} = {{x}}", x=value)
+            body.index(uses[0]),
+            statement_from_string(
+                f"{name} = {{x}}", x=cast("ast.expr", clone_ast(value))
+            ),
         )
         ahead.append(
             statement_from_string(f"{gluon_ops.ALIAS}.acc_put({tm.id}, {target.id})")
@@ -255,7 +332,7 @@ def _hoisted(loop: ast.For, stores: collections.Counter[str], n: int) -> list[as
     """Triton's LICM of a local_alloc (Gluon runs none; LLVM hoists register math
     itself): an MMA operand ``loop`` does not vary is staged once ahead of it, with
     the pure assignments it is computed from (each name assigned once in the
-    kernel, not read before)."""
+    kernel, not read before), into one allocation for the MMAs staging it alike."""
     varying, read = _stored_names([loop]), set()
     for st in loop.body:
         target = st.targets[0] if isinstance(st, ast.Assign) else None
@@ -284,9 +361,11 @@ def _hoisted(loop: ast.For, stores: collections.Counter[str], n: int) -> list[as
     ]
     hoisted = _slice(loop.body, set().union(*(_names(op) for _, op in staged)))
     loop.body = [st for st in loop.body if st not in hoisted]
-    for k, (c, operand) in enumerate(staged):
-        name = f"_helion_staged{n}_{k}"
-        hoisted.append(statement_from_string(f"{name} = {{x}}", x=operand))
+    names: dict[str, str] = {}
+    for c, operand in staged:
+        if (name := names.get(key := ast.dump(operand))) is None:
+            name = names[key] = f"_helion_staged{n}_{len(names)}"
+            hoisted.append(statement_from_string(f"{name} = {{x}}", x=operand))
         loop.body = [_replaced(s, c, _name(name)) for s in loop.body]
     return hoisted
 
@@ -437,7 +516,10 @@ def _pipelined(
         take.keywords = [k for k in load.keywords if k.arg in _CACHE_KEYS]
         st.value = cast("ast.expr", _replaced(st.value, load, take))
     for d in dots:
-        # Asynchronous, the slots freed on ``freed`` per step.
+        # Asynchronous, the slots freed on ``freed`` per step, beside the dot's
+        # own completion (its result's read waits for that).
+        if len(d.args) <= _arg_index(d, "own"):
+            d.args.append(d.args[_arg_index(d, "done")])
         for name, value in (
             ("done", _name(freed)),
             ("count", _name(index)),
@@ -495,9 +577,9 @@ def _plan(load: ast.AST) -> tuple[bool | None] | None:
 
 
 def _slot_dots(body: list[ast.stmt], names: Collection[str]) -> list[ast.Call]:
-    """The asynchronous tcgen05 dots (``SYNC`` false: into an accumulator
-    resident through the loop) whose two operands are pipelined loads read in
-    place (``names``) only such dots read."""
+    """The asynchronous tcgen05 dots (``SYNC`` false: a loop's,
+    ``gluon_ops.codegen_tmem_dot``) whose two operands are pipelined loads read
+    in place (``names``) only such dots read."""
     calls = [n for s in body for n in ast.walk(s) if isinstance(n, ast.Call)]
     # The calls each name is an argument of.
     uses = {
@@ -528,6 +610,14 @@ def _slot_dots(body: list[ast.stmt], names: Collection[str]) -> list[ast.Call]:
         if len(kept) == len(dots):
             return dots
         dots = kept
+
+
+def _is_mma(statement: ast.stmt) -> bool:
+    """Whether ``statement`` issues a tcgen05 MMA (its operands named for the
+    read that frees them, ``gluon_ops.acc_get``, or not)."""
+    return isinstance(statement, ast.Expr | ast.Assign) and _is_tl_call(
+        statement.value, frozenset(["tmem_dot", "tmem_dot_scaled"]), _MODULES
+    )
 
 
 def _pure(statement: ast.stmt) -> bool:
