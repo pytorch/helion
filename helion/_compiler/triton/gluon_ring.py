@@ -4099,8 +4099,35 @@ def _paced_fill(
         if _ring_calls(st, "ring_put"):
             kept += [cast("ast.stmt", clone_ast(f)) for f in flushes]
         issued |= steps
-    if not any(_ring_calls(st, "ring_put_paced") for st in kept):
+    paced_fulls = {
+        ast.unparse(_arg(put, "full"))
+        for st in kept
+        for put in _ring_calls(st, "ring_put_paced")
+    }
+    if not paced_fulls:
         return body
+    # A channel none of whose puts is paced owes no arrivals: its flushes would
+    # forward nothing, and Triton, folding them, would find its pace barrier dead
+    # after its init and give those bytes, an mbarrier still, to a ring buffer.
+    channels = [c for c in channels if _channel("full", c) in paced_fulls]
+
+    def unowed(st: ast.stmt) -> bool:
+        return any(
+            ast.unparse(_arg(flushed, "full")) not in paced_fulls
+            for flushed in _ring_calls(st, "ring_pace_flush")
+        )
+
+    def owed(block: list[ast.stmt]) -> list[ast.stmt]:
+        """``block`` without those flushes (a statement holding none unchanged)."""
+        out: list[ast.stmt] = []
+        for st in block:
+            if not unowed(st):
+                out.append(st)
+            elif (nested := _rebuilt(st, owed)) is not None:
+                out.append(nested)
+        return out
+
+    kept = owed(kept)
     # A flush right after the same flush has nothing left to forward.
     kept = [
         st
