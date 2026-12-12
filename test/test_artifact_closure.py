@@ -148,6 +148,11 @@ def test_inlined_helpers_have_separate_globals() -> None:
     closed = close_artifact_source(source)
     assert "def integer_full(" in closed
     assert close_artifact_source(closed) == closed
+    shadowed = source.replace(
+        "import types", "import types\nfrom original_kernel import vars", 1
+    )
+    with pytest.raises(ValueError, match="external module 'original_kernel'"):
+        close_artifact_source(shadowed)
     with pytest.raises(ValueError, match="unbound global names: _promote_to_32_bits"):
         close_artifact_source(
             source + "def kernel(x):\n    return _promote_to_32_bits(x)"

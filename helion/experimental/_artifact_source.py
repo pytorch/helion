@@ -28,10 +28,10 @@ def _artifact_scope(tree: ast.Module) -> ast.Module:
         end = index + len(canonical)
         block = tree.body[index:end]
         if [ast.dump(stmt) for stmt in block] == [ast.dump(stmt) for stmt in canonical]:
-            # Only the module assignment survives the initializer and its del.
-            bindings = [stmt for stmt in block if isinstance(stmt, ast.Assign)]
+            # The invocation itself still reads outer names such as vars.
+            stub = ast.parse(f"def {node.name}(): pass").body[0]
             return ast.Module(
-                body=[*tree.body[:index], *bindings, *tree.body[end:]],
+                body=[*tree.body[:index], stub, *tree.body[index + 1 :]],
                 type_ignores=[],
             )
     return tree
