@@ -243,6 +243,13 @@ class EmitState:
     #: code windows (``mpp_registers``), and fragment runs' tile copies
     #: (``fragment_mma._TileCopy``).
     device_views: set[str] = dataclasses.field(default_factory=set)
+    #: Whether a fragment run reads a masked view's elements four at a time
+    #: (``fragment_mma.PACKED_READ``), whose helper the kernel then declares.
+    packed_reads: bool = False
+    #: The buffers that ``hl.barrier()`` phases hand on, which the body reads
+    #: through their ``coherent(device)`` aliases
+    #: (``msl_phases.coherent_param_prologue``).
+    coherent: frozenset[str] = frozenset()
     lane_facts: dict[str, Fact] = dataclasses.field(default_factory=dict)
     lanes: dict[tuple[Atom, str, bool], CoopLanes] = dataclasses.field(
         default_factory=dict

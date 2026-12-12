@@ -1640,7 +1640,8 @@ class TestFragmentNax(unittest.TestCase):
         # two-step K tiles, and a bfloat x (``MMA_FENCE``'s workarounds):
         # against float64, and equal to the same shared tiles built at their
         # own K tile.  x loads early where it is read four elements at a
-        # time: a half x, over whole K tiles.
+        # time: a half x, over whole K tiles (a bfloat x's elements load
+        # early on their own).
         pipelined = [
             (4, 32, 128, 256, 512, [64, 64, 32], torch.float16),
             (6, 128, 100, 128, 512, [64, 64, 64], torch.float16),
@@ -1769,21 +1770,30 @@ class TestFragmentNax(unittest.TestCase):
         )
 
     def test_jagged_rows(self) -> None:
-        """A jagged grouped GEMM (``jagged_rows``) on the 16x16 atom, bfloat:
-        groups of 37, 0, 64 and 29 rows, N and K tails, rows split over 4
-        SIMD groups; the masked loads read inside each dim
-        (``INSIDE_LOAD``)."""
-        args, ref = jagged_args((37, 0, 64, 29), 72, 40, torch.bfloat16, DEVICE)
-        for blocks, split in (([64, 32, 32], 4), ([32, 32, 32], 2)):
-            with self.subTest(blocks=blocks, row_split=split):
-                config = fragment_config(
-                    blocks, metal_fragment_row_split=split, loop_orders=[[2, 0, 1]]
-                )
-                out, msl = _run(jagged_rows, args, config)
-                self._close(out, ref)
-                self._assert_nax(msl)
-                self.assertRegex(msl, _MOVED_ROW)
-                self.assertNotRegex(msl, _WHOLE_OFFSET)
+        """A jagged grouped GEMM (``jagged_rows``) on the 16x16 atom, bfloat
+        and half: groups of 37, 0, 64 and 29 rows, N and K tails, rows split
+        over 4 and 2 SIMD groups.  Each four of a lane's elements loads as
+        one vector where all four are live (``fragment_mma.vector_view``'s
+        guard: a's rows inside their group, b's columns inside N), and else
+        on its own, masked, reading inside each dim (``INSIDE_LOAD``): tiles
+        that straddle a group's end, N's last tile and the K tail take
+        both."""
+        for dtype, storage in ((torch.bfloat16, "ushort"), (torch.float16, "half")):
+            args, ref = jagged_args((37, 0, 64, 29), 72, 40, dtype, DEVICE)
+            for blocks, split in (([64, 32, 32], 4), ([32, 32, 32], 2)):
+                with self.subTest(dtype=dtype, blocks=blocks, row_split=split):
+                    config = fragment_config(
+                        blocks, metal_fragment_row_split=split, loop_orders=[[2, 0, 1]]
+                    )
+                    out, msl = _run(jagged_rows, args, config)
+                    self._close(out, ref)
+                    self._assert_nax(msl)
+                    self.assertRegex(msl, _MOVED_ROW)
+                    self.assertNotRegex(msl, _WHOLE_OFFSET)
+                    for tensor in ("a_packed", "b"):
+                        self.assertIn(
+                            f"_helion_packed4<packed_{storage}4>({tensor} + ", msl
+                        )
 
     def test_held(self) -> None:
         """A bfloat value two stores read, held per element of the atom's

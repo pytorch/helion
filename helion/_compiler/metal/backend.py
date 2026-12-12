@@ -97,7 +97,7 @@ if TYPE_CHECKING:
 
 #: Metal's scalar and vector type names, which generated code declares with.
 _MSL_TYPE_NAMES = frozenset(
-    scalar + width
+    prefix + scalar + width
     for scalar in (
         "bool",
         "char",
@@ -112,7 +112,11 @@ _MSL_TYPE_NAMES = frozenset(
         "float",
         "bfloat",
     )
-    for width in ("", "2", "3", "4")
+    for prefix, width in (
+        *(("", w) for w in ("", "2", "3", "4")),
+        # The packed vectors that unaligned vector loads spell.
+        *(("packed_", w) for w in ("2", "3", "4")),
+    )
 )
 
 #: Words the generated MSL spells unqualified, which a parameter or local of
@@ -971,6 +975,7 @@ class MetalBackend(Backend):
         # an argument or local of such a name reaches the kernel renamed, so
         # it can't hide them.
         from .fragment_mma import LANE
+        from .fragment_mma import PACKED_READ
         from .lane_vectors import RUN_LOADS
         from .lane_vectors import RUN_STORE
         from .lane_vectors import VECTOR_ALIGNED
@@ -994,6 +999,7 @@ class MetalBackend(Backend):
                 FLAT_TID,
                 BF16_CAST,
                 BF16_TRUNC,
+                PACKED_READ,
                 MASKED_LOAD,
                 PHILOX_UNIFORM,
                 ROUND,

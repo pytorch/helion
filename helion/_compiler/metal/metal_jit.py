@@ -75,6 +75,7 @@ from .fma_fusion import fuse_multiply_adds
 from .fragment_mma import FRAGMENT_LOWERING
 from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
+from .fragment_mma import PACKED_READ_PREAMBLE
 from .fragment_mma import SHARE_PHASE
 from .fragment_mma import SHARE_PREFIX
 from .fragment_mma import TILE_COPY
@@ -1625,6 +1626,7 @@ def _generate_msl_kernel(
         _raise_if_mpp_unsupported_device()
         msl_parts.extend(mpp_preamble())
     phase_aliases: list[str] = []
+    coherent: set[str] = set()
     if REPEATED_READS_GLOBAL in fn_globals:
         _reject_aliased_updates(
             fn_globals[REPEATED_READS_GLOBAL],  # type: ignore[arg-type]
@@ -1826,6 +1828,7 @@ def _generate_msl_kernel(
             isinstance(arg, torch.Tensor) and arg.device.type == "mps" for arg in args
         ),
         tensor_types=tensor_types,
+        coherent=frozenset(coherent),
         threads=(
             None
             if required_threads_per_threadgroup is None
@@ -1885,6 +1888,10 @@ def _generate_msl_kernel(
     # A vector store's alignment comes from its tile's declaration.
     assert state.vector_tiles <= {n for _, n, _ in scratch}, state.vector_tiles
     slots = (c10_at, reduction_at, preamble_at)
+    if state.packed_reads:
+        # Before the blank line that ends the preamble.
+        assert preamble[-1] == "", preamble[-1]
+        preamble.insert(len(preamble) - 1, PACKED_READ_PREAMBLE)
     kernel = MSLKernel(
         name=kernel_name,
         preamble=tuple(p for i, p in enumerate(preamble) if i not in slots),

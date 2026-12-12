@@ -32,6 +32,7 @@ from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 from helion._testing.metal_export import add_one
+from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_phases import bounded_by_tensor
 from helion._testing.metal_phases import copy_through_one
 from helion._testing.metal_phases import matmul_then_read
@@ -486,6 +487,39 @@ class TestMetalPhaseCodegen(unittest.TestCase):
                     exc.BackendUnsupported, "a matmul's view in place of"
                 ):
                     render_msl(kernel, args, config, run_args=run_args)
+
+    def test_coherent_fragment_view_reads_through_its_alias(self) -> None:
+        """On the 16x16 atom a fragment run reads a view four elements at a
+        time, but not a buffer that phases hand on, which the body reads
+        through its coherent alias: bound apart, ``a``'s elements load as
+        vectors; called with ``y`` as ``a``, one at a time through the
+        alias.  Half and bfloat, with K whole and with a K tail (65), whose
+        masked reads are guarded."""
+        config = helion.Config(
+            block_sizes=[16, 16, 16, 16, 32],
+            metal_matmul="fragment",
+            metal_fragment_stage=False,
+            pid_type="flat",
+        )
+        vector = (
+            r"(reinterpret_cast<device const packed_\w+\*>|_helion_packed4<\w+>)\(a \+ "
+        )
+        for dtype in (torch.float16, torch.bfloat16):
+            for k in (64, 65):
+                x = torch.randn(32, k, dtype=dtype)
+                w = torch.randn(k, 32, dtype=dtype)
+                args = (x, torch.empty_like(x), x.clone(), w)
+                with self.subTest(dtype=dtype, k=k), fragment_atom(True):
+                    apart = render_msl(write_then_matmul, args, config)
+                    self.assertRegex(apart, vector)
+                    shared = render_msl(
+                        write_then_matmul,
+                        args,
+                        config,
+                        run_args=(x, args[1], args[1], w),
+                    )
+                    self.assertNotRegex(shared, vector)
+                    self.assertRegex(shared, r"\ba__coherent\[")
 
     def test_capture_marks_the_counters(self) -> None:
         """A captured phased launch records its ticket counters as written,
