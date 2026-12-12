@@ -44,9 +44,11 @@ class AutotunerHeuristic:
     # the bound-kernel cache key without narrowing ``should_promote``.
     CACHE_NAMED_TARGETS: ClassVar[frozenset[NamedHardwareTarget] | None] = None
     # Runtime facts that can change this heuristic's emitted seed configs.  The
-    # bound-kernel cache adds these facts only after the heuristic actually
-    # fires, so a shape- or SM-sensitive heuristic does not force unrelated
-    # kernels on the same backend to specialize on those facts.
+    # bound-kernel cache adds these facts once the heuristic actually fires,
+    # or, where the binding ranks its seeds only when they are asked for
+    # (``deferred_seed_facts``), once it is eligible, so a shape- or
+    # SM-sensitive heuristic does not force unrelated kernels on the same
+    # backend to specialize on those facts.
     #
     # ``device_num_sm`` is the physical count returned by get_num_sm(device).
     # ``config_num_sm`` is ConfigSpec.num_sm, which also applies the kernel's

@@ -1532,6 +1532,13 @@ class Backend(abc.ABC):
         """
         return ()
 
+    @property
+    def defers_compiler_seeds(self) -> bool:
+        """Whether ranking this backend's compiler seeds writes nothing but the
+        config spec's seed fields, so that a binding may rank them only when a
+        default config or a search asks (``deferred_seed_facts``)."""
+        return False
+
     def seed_fact_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         """Heuristics outside :meth:`autotuner_heuristics` that own cache facts.
 

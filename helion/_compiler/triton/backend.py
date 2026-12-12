@@ -370,6 +370,12 @@ class TritonBackend(Backend):
             return ("barrier", "static")
         return super().cross_loop_pipelines()
 
+    @property
+    def defers_compiler_seeds(self) -> bool:
+        # The Triton family's heuristics and its (default) postprocessing set
+        # only the seed fields.
+        return True
+
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
         from ..._compat import get_mtia_tunable_fragments
         from ..._compat import is_hip
