@@ -32,6 +32,7 @@ from ...language import matmul_ops
 from ...language import memory_ops
 from ...language import tile_ops
 from ...language import view_ops
+from ...language.barrier import barrier
 from ...language.constexpr import ConstExpr
 from ...language.constexpr import specialize
 from ...language.tunable_ops import register_block_size
@@ -319,7 +320,10 @@ def _pure_scalar_call(call: ast.Call, callee: CallableType) -> bool:
 
 
 def _fresh_tensors(
-    host: HostFunction, *, integer_metadata_calls: bool = False
+    host: HostFunction,
+    *,
+    integer_metadata_calls: bool = False,
+    allow_barrier: bool = False,
 ) -> set[torch.Tensor]:
     """Prove that factory storage survives all host-side operations.
 
@@ -378,6 +382,10 @@ def _fresh_tensors(
                     or _pure_scalar_call(call, callee)
                     or integer_metadata_calls
                     and _integer_metadata_call(call, callee)
+                    or allow_barrier
+                    and callee.value is barrier
+                    and not call.args
+                    and not call.keywords
                 )
                 or isinstance(callee, TensorAttributeType)
                 and callee.attr() in _READ_ONLY_TENSOR_METHODS

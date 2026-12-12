@@ -819,7 +819,9 @@ def region_merge_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         # (``_merged_split``).
         split = (
             None
-            if aux_regions or not surface.region_split_k_choices(state)
+            if aux_regions
+            or state.region_phase_deps
+            or not surface.region_split_k_choices(state)
             else _merged_split(state, bm, bn, bk, pairs_per_wave, greedy=False)
         )
         if split is not None:
@@ -829,7 +831,11 @@ def region_merge_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     {**twin.config, TCGEN05_REGION_SPLIT_K_CONFIG_KEY: split}
                 )
             )
-        if aux_regions or not surface.region_clc_plain(state):
+        if (
+            aux_regions
+            or state.region_phase_deps
+            or not surface.region_clc_plain(state)
+        ):
             continue
         # The CLC twin (``persistent_clc``) takes the tile on which greedy
         # dealing gains most over the static sweep (``_merged_dealing_gain``,

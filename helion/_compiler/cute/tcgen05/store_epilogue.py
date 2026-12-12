@@ -63,6 +63,7 @@ from ..split_k_exchange import render_split_k_cluster_exchange
 from ..split_k_exchange import render_split_k_cluster_thread_exchange
 from ..split_k_exchange import split_k_cluster_runtime
 from ..state import cute_codegen_state
+from ..state import cute_env_state
 from ..strategies import tcgen05_explicit_d_store_tile_expr
 from ..strategies import tcgen05_is_two_cta_m128
 from ..strategies import tcgen05_resolve_epilogue_tile
@@ -101,6 +102,7 @@ from ..tcgen05_epilogue_rounds import Tcgen05EpilogueRoundNames
 from ..tcgen05_epilogue_rounds import Tcgen05LastTileStagingNames
 from ..tcgen05_epilogue_rounds import render_last_tile_staging
 from ..tcgen05_epilogue_rounds import render_round_subtile_loop
+from .merged_phase_sync import emit_epi_sync_lines
 from .row_reduction import canonical_store_and_rider_aux_leaves
 from .row_reduction_epilogue import Tcgen05RowReductionRiders
 from .row_reduction_epilogue import tcgen05_rides_embeddable
@@ -9148,6 +9150,30 @@ def _codegen_cute_store_tcgen05_tile(
             # Store 0's single shared C pipeline now owns every output's TMA
             # stores and drains them in its producer_tail().
             post_loop_stmts = []
+    merged_sync_plan = cute_env_state(env).active_merged_phase_sync
+    if merged_sync_plan is not None and not is_secondary_store:
+        epi_sync_lines = emit_epi_sync_lines(
+            merged_sync_plan,
+            epi_warp_count=tcgen05_value.epi_warp_count,
+            has_tma_store=tcgen05_value.use_tma_store_epilogue,
+            has_simt_store=(
+                not tcgen05_value.use_tma_store_epilogue
+                or tcgen05_value.tma_store_full_tiles_only
+                or tcgen05_value.partial_output_tma_store
+            ),
+            grouped_epilogue=grouped_epilogue,
+            has_store_warp=has_store_warp,
+            has_aux_producer_warp=aux_producer_warp_present,
+            has_cp_async_aux=any(
+                stage is not None for stage in rowvec_aux_stage_records
+            ),
+            has_store_fanout=has_store_fanout,
+        )
+        if epi_sync_lines:
+            sync_stmts = ast.parse("\n".join(epi_sync_lines)).body
+            df.cute_state.register_tcgen05_per_tile_stmts(sync_stmts)
+            df.cute_state.register_tcgen05_epi_role_stmts(sync_stmts)
+            main_stmts.extend(sync_stmts)
     if tcgen05_value.split_k_last and not tcgen05_value.split_k_exchange:
         # ``tcgen05_split_k``: the pipeline's exchange reduced the other
         # splits' partials into this CTA's TMEM accumulator when it arrived

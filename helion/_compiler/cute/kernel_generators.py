@@ -40,6 +40,7 @@ from .ring_mma_dot import ring_mma_off_config
 from .sink_vector_loops import VloopSinkNotApplied
 from .sink_vector_loops import vloop_sink_off_config
 from .state import cute_env_state
+from .tcgen05.merged_phase_sync import build_stage_sync_plans
 from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from .tcgen05_flat_grouped_config import CONFIG_KEYS as GROUPED_CONFIG_KEYS
@@ -206,6 +207,16 @@ def _independent_gemm_roots(func: HostFunction) -> bool:
     )
 
 
+def _mergeable_gemm_roots(func: HostFunction) -> bool:
+    """Roots whose GEMMs were planned per launch (``enable_phase_mma_search``)
+    and proved mergeable (independent roots or all-GEMM ``hl.barrier()``
+    phases with proved ``region_phase_deps``)."""
+    state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+    return state.region_merge_search_enabled and bool(
+        state.materialized_matmul_region_indices
+    )
+
+
 def _generate_ordered_phases(
     func: HostFunction,
     config: Config,
@@ -215,6 +226,16 @@ def _generate_ordered_phases(
     from .merged_roots import merge_stage_launches
     from .ordered_phases import generate_ordered_phases
 
+    state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+    merging = config.get(
+        TCGEN05_MERGE_ROOTS_CONFIG_KEY
+    ) is True and _mergeable_gemm_roots(func)
+    phase_deps = state.region_phase_deps if merging else ()
+    sync_plans = (
+        build_stage_sync_plans(len(func.device_ir.root_ids), phase_deps)
+        if phase_deps
+        else None
+    )
     module = generate_ordered_phases(
         func,
         config,
@@ -222,10 +243,9 @@ def _generate_ordered_phases(
         store_transform=transforms.store_transform,
         load_transform=transforms.load_transform,
         extra_params=transforms.extra_params,
+        merged_phase_sync_plans=sync_plans,
     )
-    if config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True and _independent_gemm_roots(
-        func
-    ):
+    if merging:
         # One persistent launch over the tiles of every root instead of one
         # launch per root (``merged_roots``).
         splits = config.get(TCGEN05_REGION_SPLIT_K_CONFIG_KEY)
@@ -233,6 +253,7 @@ def _generate_ordered_phases(
             module,
             func,
             splits=cast("list[int]", splits) if isinstance(splits, list) else None,
+            phase_deps=phase_deps,
         )
         cute_env_state(CompileEnvironment.current()).resolved_wrapper_plans = plans
     return module

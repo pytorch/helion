@@ -572,6 +572,7 @@ class CuteLaunchDescriptor:
     plans: tuple[dict[str, object], ...]
     grouped_static_plans: tuple[dict[str, object], ...]
     split_k_plan: dict[str, object] | None
+    merged_sync_plan: dict[str, object] | None
     fixup_plan: dict[str, object] | None
     chunk_prepare_plan: dict[str, object] | None
     chunk_recurrence_plan: dict[str, object] | None
@@ -640,6 +641,11 @@ class CuteLaunchDescriptor:
                 plans,
                 "helion_tcgen05_split_k",
                 "multiple tcgen05 split-K wrapper plans",
+            ),
+            merged_sync_plan=_singleton(
+                plans,
+                "helion_tcgen05_merged_sync",
+                "multiple tcgen05 merged-sync wrapper plans",
             ),
             fixup_plan=_singleton(
                 plans, "helion_mma_dag_fixup", "multiple mma_dag fixup wrapper plans"
