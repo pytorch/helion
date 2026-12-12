@@ -49,6 +49,11 @@ import os
 import sys
 from typing import Any
 
+from pretuned_kernels.megakernels._paged_logits import paged_page
+from pretuned_kernels.megakernels._paged_logits import paged_request
+from pretuned_kernels.megakernels._paged_logits import paged_run
+from pretuned_kernels.megakernels._paged_logits import paged_span
+from pretuned_kernels.megakernels._paged_logits import paged_steps
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
@@ -68,7 +73,7 @@ import helion.language as hl
 
 # The GEMMs' operands ride the TMA ring; every other memory op is a pointer
 # access (``mk_config``).
-RING_LOADS = ("kg_w", "x_chunked", "qb_w", "q_lora_chunked")
+RING_LOADS = ("kg_w", "x_chunked", "qb_w", "q_lora_chunked", "cache_keys")
 
 CONFIG = {
     # The loops without a block size, in loop order: the gate's rows (kg_t)
@@ -169,11 +174,9 @@ def glm5_3_indexer_tp4(
         (b_chunks, rows, heads * head_dim), dtype=torch.float32, device=dev
     )
     q_parts_heads = q_parts.view(b_chunks, rows, heads, head_dim)
-    # The queries, head weights and logits in 8 rows, the logits in groups of 2
-    # rows (a [keys, 2 * heads] MMA and its epilogue each: power-of-two shapes
-    # whatever the row count); rows past ``rows`` are never written nor read
-    # back (callers take the first rows). (Arithmetic on the specialized rows.)
-    row_groups = (rows + 1) // 2
+    # The queries, head weights and logits in 8 rows (two 4-row MMA groups whatever
+    # the row count); rows past ``rows`` are never written nor read back (callers
+    # take the first rows).
     rows_pad = 8
     q8 = torch.empty((rows_pad, heads, head_dim), dtype=torch.float8_e4m3fn, device=dev)
     q8_rows = q8.view(rows_pad * heads, head_dim)
@@ -185,6 +188,7 @@ def glm5_3_indexer_tp4(
     # 4 of them without one). Measured against 128 tasks (an earlier variant,
     # with other changes), not against 152.
     logit_tasks = min(pages_w, 148)
+    page_table_rows = page_table.view(1, pages_w)
 
     # wq_b (and weights_proj) toward L2 before the grid wait (pre-wait loops:
     # they stream under the front's tail, as sgl-nvidia-mega's IndexerQProj
@@ -252,50 +256,48 @@ def glm5_3_indexer_tp4(
         q_scale[qp_token, qp_h] = qp_scale
 
     hl.pdl_launch_dependents()
-    # Logits per page: the page's keys (the window's stored by the front)
-    # against every row's heads, DeepGEMM's epilogue. Rows see increasing key
-    # counts: the last row's bounds the pages. A task takes the pages w, w +
-    # logit_tasks, ...
-    # Work items: (page, row group) while the pages' groups fit the tasks
-    # (short contexts: more tasks, a shorter chain each), else whole pages; a
-    # task takes the items w, w + logit_tasks, ...
+    # logits (``_paged_logits``, ML4's): the request's pages in contiguous runs over
+    # the tasks, the window's rows 4 to an MMA (keys x 4 rows * heads; the last
+    # group's padding rows are never read back), the keys on the TMA ring, the
+    # head weights the gate's K chunks in order (BF16) * softmax_scale *
+    # heads^-0.5 * q_scale, DeepGEMM's epilogue as sums
     for lg_w in hl.tile(logit_tasks, block_size=1):
-        lg_len = lengths[rows - 1]
-        lg_pages = (lg_len + page - 1) // page
-        lg_ipp = torch.where(lg_pages * row_groups <= logit_tasks, row_groups, 1)
-        lg_gpi = row_groups // lg_ipp
-        lg_items = lg_pages * lg_ipp
-        lg_steps = (lg_items - lg_w.begin + logit_tasks - 1) // logit_tasks
-        for lg_i in hl.tile(lg_steps, block_size=1):
-            lg_item = lg_w.begin + lg_i.begin * logit_tasks
-            lg_page = lg_item // lg_ipp
-            lg_g0 = lg_item % lg_ipp * lg_gpi
-            lg_phys = page_table[lg_page]
-            lg_pos = lg_page * page + hl.arange(page)
-            lg_keys = cache_keys[lg_phys, :page, :]
-            lg_kscale = cache_scales[lg_phys, 32 * page + hl.arange(page)]
-            for lg_gt in hl.tile(lg_g0, lg_g0 + lg_gpi, block_size=1):
-                lg_g = lg_gt.begin
-                lg_rows = lg_g * 2 + hl.arange(2)
-                # The group's head weights: gate (the gate root's K chunks in
-                # chunk order, BF16) * softmax_scale * heads^-0.5 * q_scale
-                # (here, not in the query root: its tasks wait for q alone).
-                lg_gate = g_parts[0, lg_rows, :heads]
-                for lg_c in hl.static_range(1, g_chunks):
-                    lg_gate = lg_gate + g_parts[lg_c, lg_rows, :heads]
-                lg_wts = (
-                    lg_gate.to(torch.bfloat16).to(torch.float32)
-                    * weight_scale
-                    * q_scale[lg_rows, :]
-                )
-                page_logits(
-                    lg_pos,
-                    lg_keys,
-                    lg_kscale,
-                    [q8_rows[lg_g * 2 * heads + hl.arange(2 * heads), :]],
-                    [lg_wts.reshape(2, 8, 4)],
+        lg_run = paged_run(lg_w, logit_tasks, 1, rows, lengths, req_lanes=1, page=page)
+        lg_steps, lg_p0 = paged_span(0, lg_run)
+        if lg_steps > 0:
+            # (2 pages a step: with the window's 2 row groups, 4 MMAs a step fill
+            # the tensor memory, as 4 pages of 1 group do)
+            lg_req, lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_request(
+                0,
+                lg_steps,
+                lg_p0,
+                page_table_rows,
+                0,
+                q8_rows,
+                g_parts,
+                q_scale,
+                weight_scale,
+                window=rows,
+                group=4,
+                heads=heads,
+                page=page,
+                step_pages=2,
+            )
+            for lg_i in hl.tile(paged_steps(lg_steps, 2), block_size=1):
+                lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_page(
+                    lg_i.begin,
+                    lg_req,
+                    page_table_rows,
+                    cache_keys,
+                    cache_scales,
                     logits,
-                    lg_g,
+                    lg_ph1,
+                    lg_ph2,
+                    lg_ph3,
+                    lg_ph4,
+                    group=4,
+                    page=page,
+                    step_pages=2,
                 )
     return logits, q8, q_scale
 
