@@ -2996,10 +2996,12 @@ class TestLoopDots(TestCase):
         """Flash attention's loop dots (``paired_attention``) issue
         asynchronously: each score is read (waiting on its MMA's barrier, its
         restaged operands live until then) at its first use; the rescaled
-        accumulator is read at the next step's rescale and after the loop, so
-        the P V products' restages wait on their own dot's barrier; the second
-        P V product accumulates onto the first's tensor memory (no read or put
-        between them); and both score MMAs read one staged Q."""
+        accumulator is read at the next step's rescale and after the loop (only
+        that read waits: in the loop the score reads already did, as the step's
+        score MMAs issue after the previous step's P V products, and so did the
+        P restages' waits); the second P V product accumulates onto the first's
+        tensor memory (no read or put between them); and both score MMAs read
+        one staged Q."""
         args = (
             torch.empty([128, 128], dtype=torch.bfloat16),
             torch.empty([5, 2, 64, 128], dtype=torch.bfloat16),
@@ -3013,7 +3015,7 @@ class TestLoopDots(TestCase):
         self.assertEqual(code.count("acc_alloc(64, 128)"), 1)
         self.assertRegex(code, r"acc_put\(tmem_acc\w*, acc\)\n(\s*#.*\n)*\s*for ")
         reads = re.findall(
-            r"(\w+) = _helion_gluon\.acc_get\((\w+), (\w+), (\w+)(?:, (\w+))?\)",
+            r"(\w+) = _helion_gluon\.acc_get\((\w+)(?:, (\w+), (\w+))?(?:, (\w+))?\)",
             code,
         )
         self.assertEqual([r[0] for r in reads], ["s_a", "s_b", "acc_copy_0", "acc"])
@@ -3025,9 +3027,10 @@ class TestLoopDots(TestCase):
             self.assertIn(f", {tm}, 1, {done}, {count}, 1", call)
             self.assertIn(f"{ops} = _helion_gluon.tmem_dot({call}", code)
             self.assertNotIn(done, call.split(tm)[0])
-        self.assertEqual([r[4] for r in reads[2:]], ["", ""])
-        self.assertIn(f", {reads[2][2]}, {reads[2][3]}, 1", mmas[3][0])
-        self.assertEqual(mmas[3][0].count(f"{reads[2][2]}, {reads[2][3]}, 1"), 3)
+        self.assertEqual(reads[2][2:], ("", "", ""))
+        self.assertEqual(reads[3][4], "")
+        self.assertIn(f", {reads[3][2]}, {reads[3][3]}, 1", mmas[3][0])
+        self.assertEqual([m.count(", 0, 1)") for m, _ in mmas[2:]], [2, 2])
         self.assertEqual(code.count("stage(q_tile"), 1)
         self.assertLess(code.index(mmas[1][0]), code.index("s_a = _helion_gluon"))
         pv = code[code.index(mmas[2][0]) : code.index(mmas[3][0])]

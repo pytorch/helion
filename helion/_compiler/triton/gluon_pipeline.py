@@ -108,6 +108,7 @@ def software_pipeline(
     }
     _synchronous(body, copies)
     _deferred_waits(body, allocations)
+    _implied_waits(body)
     return body
 
 
@@ -218,6 +219,48 @@ def _synchronous(
             call.args[sync] = ast.Constant(True)
 
 
+def _implied_waits(body: list[ast.stmt]) -> None:
+    """A wait for an MMA (a restage's, a read's) that an earlier wait in its block
+    implies is dropped: tcgen05 commits complete in issue order, so once a step
+    has waited for an MMA it issued, every MMA issued before that one (earlier
+    in the step, or in an earlier step) has completed.  A read keeping its MMA's
+    operands live keeps its wait (``gluon_ops.acc_get``)."""
+    for block in _blocks(ast.Module(body=body, type_ignores=[])):
+        # Each MMA barrier's latest MMA (by statement); every MMA issued before
+        # statement ``complete`` (and before the block) has completed.
+        issued: dict[str, int] = {}
+        complete = -1
+        for at, st in enumerate(block):
+            calls = [c for c in ast.walk(st) if isinstance(c, ast.Call)]
+            for wait in calls if isinstance(st, ast.Expr | ast.Assign) else ():
+                stage = _is_tl_call(wait, frozenset(["stage"]), _MODULES)
+                if not stage and not _is_tl_call(
+                    wait, frozenset(["acc_get"]), _MODULES
+                ):
+                    continue
+                count = _arg_index(wait, "count")
+                if len(wait.args) <= count:
+                    continue
+                latest = issued.get(ast.unparse(wait.args[count - 1]), -1)
+                if latest < complete and stage:
+                    wait.args[count] = ast.Constant(0)  # (no MMA before number 0)
+                elif latest < complete and len(wait.args) == 3:
+                    del wait.args[1:]
+                elif latest >= 0:
+                    complete = max(complete, latest + 1)
+            for mma in (
+                c for c in calls if _is_tl_call(c, frozenset(["tmem_dot"]), _MODULES)
+            ):
+                for name in ("done", "own"):
+                    if len(mma.args) > _arg_index(mma, name):
+                        issued[ast.unparse(_arg(mma, name))] = at
+                if (
+                    isinstance(st, ast.Expr | ast.Assign)
+                    and ast.unparse(_arg(mma, "SYNC")) == "True"
+                ):
+                    complete = at + 1
+
+
 def _carried_in_tmem(
     loop: ast.For, stores: collections.Counter[str]
 ) -> tuple[list[ast.stmt], list[ast.stmt]]:
@@ -273,7 +316,10 @@ def _carried_in_tmem(
         body.remove(get)
         (name,) = read
         body.insert(
-            body.index(uses[0]), statement_from_string(f"{name} = {{x}}", x=value)
+            body.index(uses[0]),
+            statement_from_string(
+                f"{name} = {{x}}", x=cast("ast.expr", clone_ast(value))
+            ),
         )
         ahead.append(
             statement_from_string(f"{gluon_ops.ALIAS}.acc_put({tm.id}, {target.id})")
