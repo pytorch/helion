@@ -95,7 +95,7 @@ KERNELS = [
     # External grouped references compile substantial CuTe/DeepGEMM code.
     "grouped_gemm",
     "grouped_gemm_deepgemm",
-    # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels, at the
+    # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels, at the
     # bindings its benchmark cells ran; eager PyTorch baselines.
     "dist_moe",
 ]

@@ -110,6 +110,7 @@
  "test/test_cute_device_loop_lane_carries.py": 9.3,
  "test/test_cute_device_loop_lane_unroll.py": 6.7,
  "test/test_cute_direct_affine_lowering.py": 19.2,
+ "test/test_cute_dist_moe_pretuned.py": 3.0,
  "test/test_cute_division_cuda.py": 35.8,
  "test/test_cute_dot_fragment_mma.py": 9.8,
  "test/test_cute_dot_lane_fold.py": 6.2,

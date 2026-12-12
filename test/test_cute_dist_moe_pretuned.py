@@ -1,7 +1,7 @@
 """pretuned_kernels/dist_moe: a call finds its stored binding, and every stored
 binding binds on the CPU with its settings and config.
 
-The tables hold 362 bindings of the 59 kernels (``_dist_moe_bindings.py``).  A
+The tables hold 362 bindings of the 59 kernels (``helion.dist_moe._bindings``).  A
 bind is rendered for the device its heuristic file is for: the GB300 for the
 sm103 file, the entry's only one.
 """
@@ -9,8 +9,11 @@ sm103 file, the entry's only one.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import threading
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -18,9 +21,17 @@ import torch
 
 import helion
 from helion._compiler.cute import target_facts
+from helion._hardware import HardwareInfo
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_path
+from helion.dist_moe import _bindings as presets
+from helion.dist_moe import _grouped_default
+from helion.dist_moe import grouped_bf16_gemm
+from helion.dist_moe.kernels import helion_grouped
+from helion.dist_moe.kernels import run_kernel
+from helion.language.constexpr import ConstExpr
+from helion.runtime.ref_mode import RefMode
 
 pytestmark = pytest.mark.cpu_only
 
@@ -28,7 +39,7 @@ ROOT = Path(__file__).parents[1]
 ENTRY = ROOT / "pretuned_kernels" / "dist_moe"
 bindings = import_path(ENTRY / "_dist_moe_bindings.py")
 entry = import_path(ENTRY / "dist_moe.py")
-ROWS = tuple(bindings.bindings())
+ROWS = tuple(presets.bindings())
 # The device model of each heuristic file's bindings.
 FILES = {"sm103": "GB300"}
 TABLES = {
@@ -103,10 +114,58 @@ def test_a_layout_the_tables_do_not_hold_finds_nothing() -> None:
     assert table.find("helion_grouped._project_mma_decode", *arguments.values) is None
 
 
+def test_separate_storage_wrappers_do_not_hide_overlapping_bytes() -> None:
+    row = next(row for row in ROWS if row.binding == "071fbfec265e07f574b183ca")
+    a, weight, offsets, out = bindings.Arguments(row, "cpu").values
+    backing = torch.empty(a.nbytes + out.nbytes + 512, dtype=torch.uint8)
+    start = -backing.data_ptr() % 256
+
+    def window(offset: int, like: torch.Tensor, extra_bytes: int = 0) -> torch.Tensor:
+        data = backing[offset : offset + like.nbytes + extra_bytes].numpy()
+        return torch.from_numpy(data).view(like.dtype)[: like.numel()].view_as(like)
+
+    lhs = window(start, a)
+    separate = window(start + a.nbytes, out)
+    table = TABLES["sm103"]
+    assert table.find(row.name, lhs, weight, offsets, separate) is row
+    overlap = window(start + 256, out)
+    assert table.find(row.name, lhs, weight, offsets, overlap) is None
+    # The elements are disjoint, but the first backing allocation extends
+    # into the output storage. CuTe cannot use the disjoint-storage preset.
+    assert (
+        table.find(row.name, window(start, a, 256), weight, offsets, separate) is None
+    )
+
+
+def test_unsupported_preset_arguments_are_misses() -> None:
+    row = next(row for row in ROWS if row.name == "helion_grouped._project_mma")
+    a, weight, offsets, out = bindings.Arguments(row, "cpu").values
+    table = TABLES["sm103"]
+    assert table.find(row.name, a, ConstExpr(weight), offsets, out) is None
+    assert table.find(row.name, a, weight, offsets.to("meta"), out) is None
+    assert table.find(row.name, torch._neg_view(a), weight, offsets, out) is None
+    assert table.find("unknown.kernel", a, ()) is None
+    cow = a.clone()._lazy_clone()
+    assert torch._C._is_cow_tensor(cow)
+    assert table.find(row.name, cow, weight, offsets, out) is None
+    assert torch._C._is_cow_tensor(cow)
+
+    def check_wrapped(counts: torch.Tensor) -> torch.Tensor:
+        assert table.find("helion_transport.expert_offsets", counts, None) is None
+        return counts
+
+    counts = torch.arange(8, dtype=torch.int32).view(2, 4)
+    torch.testing.assert_close(torch.vmap(check_wrapped)(counts), counts)
+
+
 def test_a_call_on_a_cpu_has_no_stored_binding() -> None:
     row = next(row for row in ROWS if row.name == "helion_grouped._project_mma")
     arguments = bindings.Arguments(row, "cpu")
     assert entry.heuristic(torch.device("cpu")) is None
+    assert (
+        presets.find_pretuned_kernel(row.name, arguments.values, presets.TABLES.parent)
+        is None
+    )
     with pytest.raises(LookupError, match="no stored binding"):
         entry.pretuned(row.name)(*arguments.values)
 
@@ -139,7 +198,7 @@ def test_the_check_compares_bits_and_the_bytes_outside_the_fields() -> None:
 @pytest.mark.parametrize(("compute", "row"), _cases())
 def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> None:
     arguments = bindings.Arguments(row, "cpu")
-    kernel = bindings.kernel_of(row)
+    kernel = presets.kernel_of(row)
     config = helion.Config(**row.config)
     facts = getattr(target_facts, FILES[compute])
     with (
@@ -159,6 +218,122 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
         source = kernel._bind_isolated(arguments.values).to_code(config)
     ast.parse(source)
     assert "@cute.kernel" in source
+
+
+def test_run_kernel_uses_the_matching_function_and_falls_back() -> None:
+    """Keyword arguments are normalized, and only the same function can replace the caller's kernel."""
+    # This test exercises compiled selection even in an interpreter test lane.
+    kernel = helion.kernel(
+        helion_grouped._project_mma.fn,
+        backend="cute",
+        static_shapes=True,
+        config=helion_grouped._project_mma.configs[0],
+        ref_mode=RefMode.OFF,
+    )
+    configured = presets.kernel_of(_smallest("helion_grouped._project_mma"))
+    other = helion_grouped._project_gated_mma
+    operands = (object(), object(), object(), object())
+    result = object()
+    for found, expected in ((configured, configured), (None, kernel), (other, kernel)):
+        with (
+            patch.object(presets, "find_pretuned_kernel", return_value=found) as find,
+            patch.object(
+                type(kernel), "__call__", autospec=True, return_value=result
+            ) as launch,
+        ):
+            assert run_kernel(kernel, *operands[:3], out=operands[3]) is result
+        find.assert_called_once_with(
+            "helion_grouped._project_mma", operands, presets.TABLES.parent
+        )
+        launch.assert_called_once_with(expected, *operands)
+
+
+def test_grouped_schedule_is_probed_once_per_live_binding() -> None:
+    """Revisiting a live shape keeps its decision, including after other shapes or a simultaneous first call."""
+    kernel = Mock()
+    kernel.settings.ref_mode = RefMode.OFF
+    bound = Mock(kernel=kernel, _first_compile_lock=threading.Lock())
+    probe_started = threading.Event()
+    second_started = threading.Event()
+
+    def render(config: object) -> str:
+        if bound._first_compile_lock.acquire(blocking=False):
+            bound._first_compile_lock.release()
+            pytest.fail("render did not hold the first-compile lock")
+        probe_started.set()
+        assert second_started.wait(timeout=10)
+        return ""
+
+    def concurrent_call() -> object:
+        assert probe_started.wait(timeout=10)
+        second_started.set()
+        return _grouped_default(bound)
+
+    bound.to_code.side_effect = render
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_grouped_default, bound)
+        second = pool.submit(concurrent_call)
+        assert first.result(timeout=20) is second.result(timeout=20)
+    # Keep 65 distinct bindings alive, past the old cache's 64-decision limit.
+    others = [
+        Mock(kernel=kernel, _first_compile_lock=threading.Lock()) for _ in range(65)
+    ]
+    for other in others:
+        _grouped_default(other)
+    _grouped_default(bound)
+    bound.to_code.assert_called_once()
+    kernel.settings.ref_mode = RefMode.EAGER
+    eager_bound = Mock(kernel=kernel)
+    assert _grouped_default(eager_bound) is kernel
+    eager_bound.to_code.assert_not_called()
+
+
+def test_grouped_bf16_gemm_checks_worklist_codegen_at_int64_index_width() -> None:
+    """An int32 offset array can refuse the worklist only once its int64-index body is lowered."""
+    kernel = helion.kernel(
+        helion_grouped._project_mma.fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int64,
+        ref_mode=RefMode.OFF,
+        config=helion.Config(block_sizes=[16, 16, 16]),
+    )
+    operands = (
+        torch.empty((256, 128), dtype=torch.bfloat16),
+        torch.empty((4, 128, 128), dtype=torch.bfloat16),
+        torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32),
+        torch.empty((256, 128), dtype=torch.bfloat16),
+    )
+    facts = target_facts.GB300
+    with cpu_render_target(
+        facts,
+        mma_support=default_cute_mma_support(tcgen05_tf32=True),
+        fake_device_sm_count=facts.num_sm,
+    ):
+        bound = kernel.bind(operands)
+        assert _grouped_default(bound) is kernel
+        assert bound.to_code(kernel.configs[0])
+
+
+@pytest.mark.cuda
+def test_grouped_bf16_gemm_writes_only_live_rows() -> None:
+    """Both forward and transposed weights respect expert boundaries and output ownership."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the grouped CuTe kernel requires a Blackwell data-center GPU")
+    device = torch.device("cuda")
+    rows = ((torch.arange(16 * 256, device=device).view(16, 256) % 7) - 3).to(
+        torch.bfloat16
+    )
+    permutation = torch.eye(256, dtype=rows.dtype, device=device).roll(1, dims=0)
+    weights = torch.stack((permutation, permutation * 2, permutation * 3))
+    offsets = torch.tensor([0, 4, 4, 12], dtype=torch.int32, device=device)
+    for operand in (weights, weights.transpose(1, 2)):
+        expected = torch.full_like(rows, -55)
+        expected[:4] = rows[:4] @ operand[0].T
+        expected[4:12] = rows[4:12] @ operand[2].T
+        out = torch.full_like(rows, -55)
+        assert grouped_bf16_gemm(rows, operand, offsets, out=out) is out
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def _smallest(name: str) -> object:
@@ -215,6 +390,15 @@ def test_the_pointer_slots_of_built_arguments_are_zero() -> None:
     name = next(n for n in arguments.names if arguments.holds_pointers(n))
     # The stored addresses are not kept: a slot is zero until a fill writes it.
     assert not arguments[name].count_nonzero()
+
+
+def test_checkout_heuristics_are_discovered_by_architecture(tmp_path: Path) -> None:
+    path = tmp_path / "_helion_aot_dist_moe_cuda_sm100.py"
+    path.write_text("MARKER = 123\n")
+    hardware = HardwareInfo("cuda", "NVIDIA B200", "13.0", "sm100")
+    with patch.object(presets, "get_hardware_info", return_value=hardware):
+        module = presets.heuristic(torch.device("cuda:0"), tmp_path)
+        assert module is not None and module.MARKER == 123
 
 
 def test_run_py_reads_the_entry_and_its_hardware() -> None:
