@@ -71,7 +71,10 @@ def paged_run(
     hi)``. ``lengths`` [rows] holds each row's key count; a request's last row
     bounds its pages, and a request whose last row has at most ``min_keys`` keys
     gets none (SGLang's top-k then takes every key, whatever its logits).
-    ``req_lanes`` is ``requests`` rounded up to a power of two."""
+    ``req_lanes`` is ``requests`` rounded up to a power of two. The indexer's
+    tasks write per-key logits with no merge, so a task may span two requests;
+    merged split-KV attention uses ``_flash_decode.proportional_plan``, which
+    never crosses a request."""
     lanes = hl.arange(req_lanes)
     last_lens = hl.load(
         lengths, [lanes * window + window - 1], extra_mask=lanes < requests
