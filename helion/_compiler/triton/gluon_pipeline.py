@@ -130,9 +130,11 @@ def _deferred_waits(body: list[ast.stmt], allocations: dict[str, int]) -> None:
     """A TMA copy (``DESCRIPTOR_LOADS``) issues where it stands and waits before
     the first statement of its block that reads its value or may write what it
     copies (``gluon_ops.copy_wait``): copies issued together land together, and
-    the statements between hide their latency.  (Lowerings share statements
-    between blocks, barrier mode's phase loops: each block defers a copy of
-    its own.)"""
+    the statements between hide their latency.  So does an asynchronous MMA:
+    its result is read (``acc_get`` with its barrier) before the first statement
+    of the block that issued it that reads the result or names the read's
+    tensor memory, barrier or count.  (Lowerings share statements between
+    blocks, barrier mode's phase loops: each block defers a copy of its own.)"""
     blocks = {id(b): b for b in _blocks(ast.Module(body=body, type_ignores=[]))}
     for block in blocks.values():
         for st in [*block]:
@@ -140,11 +142,35 @@ def _deferred_waits(body: list[ast.stmt], allocations: dict[str, int]) -> None:
                 isinstance(st, ast.Assign)
                 and len(st.targets) == 1
                 and isinstance(target := st.targets[0], ast.Name)
-                and _is_tl_call(st.value, DESCRIPTOR_LOADS)
-                and not any(k.arg == "DEFER" for k in st.value.keywords)
             ):
                 continue
             at = block.index(st)
+            read = next(
+                (
+                    c
+                    for c in ast.walk(st.value)
+                    if _is_tl_call(c, frozenset(["acc_get"]), _MODULES)
+                    and len(c.args) > 1
+                ),
+                None,
+            )
+            if read is not None:
+                names = {target.id}.union(*map(_names, read.args))
+                if any(_is_mma(s) and names & _names(s) for s in block[:at]):
+                    use = next(
+                        (
+                            i
+                            for i in range(at + 1, len(block))
+                            if names & _names(block[i])
+                        ),
+                        len(block),
+                    )
+                    block.insert(use - 1, block.pop(at))
+                continue
+            if not _is_tl_call(st.value, DESCRIPTOR_LOADS) or any(
+                k.arg == "DEFER" for k in st.value.keywords
+            ):
+                continue
             source = _named_allocations(st.value.args[0], allocations)
             use = next(
                 (
@@ -229,9 +255,12 @@ def _carried_in_tmem(
             if isinstance(st, ast.Expr)
             and _is_tl_call(st.value, frozenset(["acc_put"]), _MODULES)
         ]
+        mmas = [st for st in touches if _is_mma(st)]
         if (
             len(puts) != 1
-            or len(touches) != 3  # its put, MMA and read only
+            # Its put, MMAs (a chain's, ``gluon_ops.chained``), read only.
+            or not mmas
+            or touches != [puts[0], *mmas, get]
             or not uses
             or uses[-1] is not get
             or any(body.index(u) > body.index(puts[0]) for u in uses[:-1])
@@ -437,7 +466,10 @@ def _pipelined(
         take.keywords = [k for k in load.keywords if k.arg in _CACHE_KEYS]
         st.value = cast("ast.expr", _replaced(st.value, load, take))
     for d in dots:
-        # Asynchronous, the slots freed on ``freed`` per step.
+        # Asynchronous, the slots freed on ``freed`` per step, beside the dot's
+        # own completion (its result's read waits for that).
+        if len(d.args) <= _arg_index(d, "own"):
+            d.args.append(d.args[_arg_index(d, "done")])
         for name, value in (
             ("done", _name(freed)),
             ("count", _name(index)),
@@ -495,9 +527,9 @@ def _plan(load: ast.AST) -> tuple[bool | None] | None:
 
 
 def _slot_dots(body: list[ast.stmt], names: Collection[str]) -> list[ast.Call]:
-    """The asynchronous tcgen05 dots (``SYNC`` false: into an accumulator
-    resident through the loop) whose two operands are pipelined loads read in
-    place (``names``) only such dots read."""
+    """The asynchronous tcgen05 dots (``SYNC`` false: a loop's,
+    ``gluon_ops.codegen_tmem_dot``) whose two operands are pipelined loads read
+    in place (``names``) only such dots read."""
     calls = [n for s in body for n in ast.walk(s) if isinstance(n, ast.Call)]
     # The calls each name is an argument of.
     uses = {
@@ -528,6 +560,13 @@ def _slot_dots(body: list[ast.stmt], names: Collection[str]) -> list[ast.Call]:
         if len(kept) == len(dots):
             return dots
         dots = kept
+
+
+def _is_mma(statement: ast.stmt) -> bool:
+    """Whether ``statement`` issues a tcgen05 MMA."""
+    return isinstance(statement, ast.Expr) and _is_tl_call(
+        statement.value, frozenset(["tmem_dot", "tmem_dot_scaled"]), _MODULES
+    )
 
 
 def _pure(statement: ast.stmt) -> bool:

@@ -1375,7 +1375,11 @@ def acc_put(tm, value, _semantic: Any = None):
 
 
 @gluon.jit
-def acc_get(tm):
+def acc_get(tm, done=None, count=0):
+    """Tensor memory ``tm`` into registers; with ``done`` (an asynchronous
+    MMA's barrier, its MMA number ``count`` next), once that MMA completes."""
+    if done is not None:
+        mma_wait(done, count, 1)
     if (
         tm.dtype == gl.float32
         and tm.shape[0] == 128
@@ -1763,6 +1767,14 @@ class SharedValue:
     a tensor-memory dot's operand, read by nothing else."""
 
     expr: ast.AST
+
+
+@dataclasses.dataclass(frozen=True)
+class TensorMemoryValue:
+    """A tcgen05 dot's result left in its tensor memory ``tm`` for the dot that
+    accumulates onto it (``chained``), read by nothing else."""
+
+    tm: str
 
 
 def is_dot(node: torch.fx.Node) -> bool:
@@ -2158,6 +2170,20 @@ def resident(device_function: DeviceFunction, node: torch.fx.Node) -> bool:
     )
 
 
+def chained(device_function: DeviceFunction, node: torch.fx.Node) -> bool:
+    """Whether a tcgen05 dot accumulates onto the dot's result in place: its one
+    reader, as its accumulator only (the result stays in the dot's tensor
+    memory, ``TensorMemoryValue``)."""
+    users = [u for u in node.users if u.target not in _SHAPE_QUERIES]
+    return (
+        len(users) == 1
+        and is_dot(user := users[0])
+        and _accumulator(user) is node
+        and sum(a is node for a in (*user.args, *user.kwargs.values())) == 1
+        and tmem_dot_supported(device_function, user)
+    )
+
+
 def codegen_node(interp: GraphInterpreter, node: torch.fx.Node) -> object:
     """The gluon lowering of a ring slot's consumers (``gluon_ring``) and of every
     tcgen05 dot; NotImplemented for other nodes (Triton's lowering)."""
@@ -2212,12 +2238,14 @@ def codegen_tmem_dot(
     completion: tuple[str, str, str] | None = None,
     ring: tuple[str, ...] | None = None,
     scale_slots: tuple[str, str] | None = None,
-) -> ast.AST:
+) -> ast.AST | TensorMemoryValue:
     """The dot as a tcgen05 MMA, its accumulator in tensor memory through its loop
-    (``resident``, or ``ring``'s), else per statement.  It completes on
-    ``completion`` (a ring channel's ``done``, ``count``, ``S``), else on its own;
-    a scaled one on a channel takes its block scales in ``scale_slots`` (the
-    ring's ``slot_scales`` of each)."""
+    (``resident``, or ``ring``'s), else per statement: onto the tensor memory a
+    dot it accumulates onto left its result in (``chained``), its own result
+    read only if no dot accumulates onto it.  It completes on ``completion`` (a
+    ring channel's ``done``, ``count``, ``S``), else on its own; a scaled one on
+    a channel takes its block scales in ``scale_slots`` (the ring's
+    ``slot_scales`` of each)."""
     cg = cast("GenerateAST", interp.cg)
     device_function = cg.device_function
     a_pos, b_pos = matmul_operand_positions()[node.target]
@@ -2232,32 +2260,42 @@ def codegen_tmem_dot(
     k_pad = padded_k(node)
     loops = cg._active_loop_stack()
     in_place = ring is not None or resident(device_function, node)
+    acc_node = _accumulator(node)
+    onto = interp.env[acc_node] if isinstance(acc_node, torch.fx.Node) else None
+    onto = onto if isinstance(onto, TensorMemoryValue) else None
+    read = not in_place and not chained(device_function, node)
     barrier = device_function.new_var("tmem_done")
     prefix: list[str] = []
-    # A loop-resident accumulator's MMA reading a restaged operand completes by
-    # the operand's next restage (Triton's): ``stage`` waits for it then, on the
-    # MMAs' own barrier ``own`` (the accumulator's commits once after the loop).
-    # Beside a ring channel's barrier the MMA arrives on both: a step of the
-    # channel may be a register read, which orders no MMA.
-    lazy = in_place and node.target is not dot_scaled
+    # A dot in a loop issues asynchronously: on its own barrier ``own``, a
+    # restaged operand's next restage waits for its MMA (Triton's), and so does
+    # a statement reading its result (a loop-resident accumulator's commits
+    # once after the loop); memory it reads in place frees by its arrival (a
+    # ring or pipe slot) or is drained (``gluon_pipeline._synchronous``,
+    # ``_copy_buffer``).  Beside a ring channel's barrier the MMA arrives on
+    # both: a step of the channel may be a register read, which orders no MMA.
+    # (A scaled dot's block scales are tensor memory it allocates at the dot.)
+    lazy = bool(loops) and node.target is not dot_scaled
     beside = (
         completion is not None
         and ring is None
         and lazy
-        and not all(
-            isinstance(interp.env[cast("torch.fx.Node", node.args[p])], SharedValue)
-            for p in (a_pos, b_pos)
+        and (
+            read
+            or not all(
+                isinstance(interp.env[cast("torch.fx.Node", node.args[p])], SharedValue)
+                for p in (a_pos, b_pos)
+            )
         )
     )
     own: tuple[str, ...] = ()
     if (completion is None and ring is None) or beside:
         own = (
-            device_function.new_var("tmem_mma") if lazy else barrier,
+            device_function.new_var("tmem_mma") if lazy and in_place else barrier,
             device_function.new_var("tmem_count"),
             "1",
         )
         prefix.append(f"{own[1]} = 0")
-        if lazy:
+        if lazy and in_place:
             prefix.append(f"{own[0]} = {ALIAS}.mma_barrier()")
     done, count, depth = completion or own
     operand_asts: dict[int, ast.AST] = {}
@@ -2293,7 +2331,6 @@ def codegen_tmem_dot(
                 device_function.ring.nested_tmem(node, tile, False)
     # Else an operand staged from registers waits for its MMA right away.
     sync = not lazy and not (in_smem[a_pos] and in_smem[b_pos])
-    acc_node = _accumulator(node)
     # A statement's zero fill the MMA overwrites instead (Triton's
     # OptimizeAccumulatorInit).
     accumulator = (
@@ -2302,7 +2339,7 @@ def codegen_tmem_dot(
         and (in_place or not _zero_fill(acc_node))
         else None
     )
-    tm = device_function.new_var("tmem_acc")
+    tm = onto.tm if onto else device_function.new_var("tmem_acc")
     name = device_function.new_var(node.name)
     if ring is not None:
         buffers, full_barriers, empty, tile = ring
@@ -2333,16 +2370,20 @@ def codegen_tmem_dot(
             suffix.append(f"{ALIAS}.acc_free({own[0]})")
     else:
         fresh = "0" if accumulator is not None else "1"
-        prefix += [f"{tm}, {barrier} = {ALIAS}.acc_alloc({M}, {N})"]
+        prefix.append(
+            f"{barrier} = {ALIAS}.mma_barrier()"
+            if onto
+            else f"{tm}, {barrier} = {ALIAS}.acc_alloc({M}, {N})"
+        )
         suffix = [f"{ALIAS}.acc_free({barrier})"]
-        sync = True
+        sync = not lazy
     if loops:
         loops[-1].outer_prefix.extend(map(statement_from_string, prefix))
         loops[-1].outer_suffix.extend(map(statement_from_string, suffix))
     else:
         for statement in prefix:
             cg.add_statement(statement_from_string(statement))
-    if not in_place and accumulator is not None:
+    if not in_place and accumulator is not None and not onto:
         cg.add_statement(
             statement_from_string(
                 f"{ALIAS}.acc_put({tm}, {view('{acc}')})",
@@ -2382,14 +2423,17 @@ def codegen_tmem_dot(
             statement_from_string(f"{name} = {{acc}}", acc=cast("ast.AST", accumulator))
         )
         return create(ast.Name, id=name, ctx=ast.Load())
-    result = view(f"{ALIAS}.acc_get({tm})", 1)
+    # (An asynchronous MMA's result: once it completes.)
+    wait = f", {own[0]}, {own[1]}" if lazy and read else ""
+    result = view(f"{ALIAS}.acc_get({tm}{wait})", 1)
     if (dtype := node.meta["val"].dtype) != torch.float32:
         result = f"{result}.to({CompileEnvironment.current().backend.dtype_str(dtype)})"
-    cg.add_statement(statement_from_string(f"{name} = {result}"))
+    if read:
+        cg.add_statement(statement_from_string(f"{name} = {result}"))
     if not loops:
         for statement in suffix:
             cg.add_statement(statement_from_string(statement))
-    return create(ast.Name, id=name, ctx=ast.Load())
+    return create(ast.Name, id=name, ctx=ast.Load()) if read else TensorMemoryValue(tm)
 
 
 def _stage_call(

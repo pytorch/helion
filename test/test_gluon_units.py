@@ -46,6 +46,7 @@ from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
 from helion._testing.gluon_kernels import nvfp4_mm
+from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import scale_then_chunked_wx
 from helion._testing.gluon_kernels import scale_then_nested_wx
 from helion._testing.gluon_kernels import scale_then_two_wx
@@ -2987,6 +2988,42 @@ def _gather_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     for tile_b in hl.tile(rows.size(0), block_size=1):
         out[tile_b.begin, :, :] = cache[:64, rows[tile_b.begin, :]]
     return out
+
+
+class TestLoopDots(TestCase):
+    @skipIfRefEager("generates code")
+    def test_flash_loop_dots(self) -> None:
+        """Flash attention's loop dots (``paired_attention``) issue
+        asynchronously: each restaged operand waits on its own dot's barrier,
+        each result is read (waiting on that barrier) at its first use, the
+        rescaled accumulator is read at the next step's rescale and after the
+        loop, and the second P V product accumulates onto the first's tensor
+        memory (no read or put between them)."""
+        args = (
+            torch.empty([128, 128], dtype=torch.bfloat16),
+            torch.empty([5, 2, 64, 128], dtype=torch.bfloat16),
+            torch.empty([5, 2, 64, 128], dtype=torch.bfloat16),
+        )
+        config = helion.Config(block_sizes=[], num_warps=4, indexing="pointer")
+        with gluon_cpu_codegen():
+            code = paired_attention.bind(args).to_triton_code(config)
+        mmas = re.findall(r"tmem_dot\((.*), (\w+)\)\n", code)
+        self.assertEqual([sync for _, sync in mmas], ["False"] * 4)
+        self.assertEqual(code.count("acc_alloc(64, 128)"), 1)
+        self.assertRegex(code, r"acc_put\(tmem_acc\w*, acc\)\n(\s*#.*\n)*\s*for ")
+        reads = re.findall(
+            r"(\w+) = _helion_gluon\.acc_get\((\w+), (\w+), (\w+)\)", code
+        )
+        self.assertEqual([r[0] for r in reads], ["s_a", "s_b", "acc_copy_0", "acc"])
+        # Each read waits on the barrier and count its MMA arrives on (the last
+        # two: the second P V product's), after the second score MMA issues.
+        for (call, _), (_, tm, done, count) in zip(mmas[:2], reads[:2], strict=True):
+            self.assertIn(f", {tm}, 1, {done}, {count}, 1", call)
+        self.assertIn(f", {reads[2][2]}, {reads[2][3]}, 1", mmas[3][0])
+        self.assertLess(code.index(mmas[1][0]), code.index("s_a = _helion_gluon"))
+        pv = code[code.index(mmas[2][0]) : code.index(mmas[3][0])]
+        self.assertNotIn("acc_get(", pv)
+        self.assertNotIn("acc_put(", pv)
 
 
 class TestRowGathers(TestCase):
