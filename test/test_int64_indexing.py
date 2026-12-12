@@ -14,9 +14,11 @@ The key cases to test:
 
 from __future__ import annotations
 
+import re
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 
 import helion
@@ -29,8 +31,10 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessBlockPtr
 from helion._testing import skipUnlessTensorDescriptor
+from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -39,6 +43,55 @@ def _int64_codegen_type() -> str:
     if _get_backend() == "cute":
         return "cutlass.Int64"
     return "tl.int64"
+
+
+def _gather_slots(pool: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """The rows of ``pool`` that ``slots`` (a table of slots) names."""
+    out = torch.empty(
+        [slots.size(0), pool.size(1)], dtype=pool.dtype, device=pool.device
+    )
+    for tile in hl.tile(slots.size(0)):
+        out[tile, :] = pool[slots[tile], :]
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("checks generated code")
+@pytest.mark.parametrize(
+    ("index_dtype", "slot_dtype", "cast"),
+    [
+        (torch.int64, torch.int32, True),
+        (torch.int64, torch.int16, True),
+        (torch.int64, torch.int64, False),
+        (torch.int32, torch.int32, False),
+    ],
+)
+def test_loaded_slots_scale_in_the_index_dtype(
+    cpu_codegen: None,
+    index_dtype: torch.dtype,
+    slot_dtype: torch.dtype,
+    cast: bool,
+) -> None:
+    """A slot loaded from a narrower table enters the pool's address in the
+    kernel's index dtype, as a tile's indices do: in an int64-indexed kernel
+    an int32 slot times the row stride (512) wraps past slot 2**22."""
+    kernel = helion.kernel(
+        _gather_slots,
+        backend="triton",
+        static_shapes=True,
+        autotune_effort="none",
+        index_dtype=index_dtype,
+    )
+    pool = torch.zeros(1024, 512, dtype=torch.uint8)
+    bound = kernel._bind_isolated((pool, torch.zeros(64, dtype=slot_dtype)))
+    code = bound.to_code(bound.config_spec.default_config())
+    match = re.search(r"tl\.load\(pool \+ \((\w+)\[:, None\] \* 512 ", code)
+    assert match is not None, code
+    slot = match.group(1)
+    assert (f"{slot} = tl.cast(" in code) == cast, code
+    if cast:
+        assert re.search(rf"{slot} = tl\.cast\(\w+, tl\.int64\)", code), code
 
 
 @onlyBackends(["triton", "cute"])
@@ -449,6 +502,27 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
         for coordinate in range(start, start + 6):
             expected[coordinate % 8] = coordinate
         torch.testing.assert_close(result, expected)
+
+    def test_int32_slots_into_a_pool_past_int32(self):
+        """Slots loaded from an int32 table index a pool of more than 2**31
+        elements, which makes the kernel int64-indexed: each slot scales by
+        the row stride in int64 (a slot from 2**22 on wrapped in int32)."""
+        rows = 2**22 + 128
+        pool = torch.zeros(rows, 512, dtype=torch.uint8, device=DEVICE)
+        slots = torch.tensor(
+            [0, 7, 2**22 - 1, 2**22, 2**22 + 5, rows - 1] * 4,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        rows_read = slots.long()
+        pool[rows_read] = torch.randint(
+            1, 255, (slots.numel(), 512), dtype=torch.uint8, device=DEVICE
+        )
+        code, result = code_and_output(
+            helion.kernel(_gather_slots), (pool, slots), block_size=8
+        )
+        torch.testing.assert_close(result, pool[rows_read])
+        self.assertIn(_int64_codegen_type(), code)
 
     def test_int16_tile_index_in_reference_mode(self):
         """With a narrow index_dtype a tile's index still gathers and stores

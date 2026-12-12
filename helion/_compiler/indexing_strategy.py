@@ -1590,6 +1590,26 @@ def _scalar_tensor_index_expr(
     ).id
 
 
+def _indexer_in_index_dtype(
+    state: CodegenState, index: torch.Tensor, index_var: str, dtype: str
+) -> str:
+    """``index_var``, the value of the tensor indexer ``index``, in the
+    subscript's index type ``dtype``, as a tile's indices are created: an
+    integer indexer narrower than the kernel's index dtype (a slot loaded
+    from an int32 table into an int64-indexed kernel) would otherwise be
+    scaled by its stride in its own width and wrap."""
+    env = CompileEnvironment.current()
+    if (
+        index.dtype == torch.bool
+        or not is_integer_dtype(index.dtype)
+        or torch.iinfo(index.dtype).bits >= torch.iinfo(env.index_dtype).bits
+    ):
+        return index_var
+    return state.codegen.lift(
+        expr_from_string(env.backend.cast_expr(index_var, dtype)), prefix="index"
+    ).id
+
+
 def _in_warp_specialized_loop(state: CodegenState) -> bool:
     return in_warp_specialized_loop(
         state.device_function, state.codegen, requested=False
@@ -3811,11 +3831,18 @@ class SubscriptIndexing(NamedTuple):
                     output_idx += tensor_indexer_broadcast_dims
                 if k.ndim == 0:
                     # A scalar broadcasts in the pointer sum without being sliced.
-                    index_var = _scalar_tensor_index_expr(state, k, ast_index[n])
+                    index_var = _indexer_in_index_dtype(
+                        state,
+                        k,
+                        _scalar_tensor_index_expr(state, k, ast_index[n]),
+                        dtype,
+                    )
                     block_dims.append(False)
                     index_values.append(f"({index_var})")
                     continue
-                index_var = state.codegen.lift(ast_index[n], prefix="index").id
+                index_var = _indexer_in_index_dtype(
+                    state, k, state.codegen.lift(ast_index[n], prefix="index").id, dtype
+                )
                 # Use broadcast handling for: multiple tensors, or single tensor with ndim > 1
                 if group is not None:
                     idx_val, new_masks = handle_broadcast_tensor(
