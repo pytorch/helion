@@ -99,6 +99,313 @@ def test_iota_over_a_block_size_product_divmod_uses_plain_integer_instructions()
     assert "signbit" not in ast.unparse(device)
 
 
+@skipUnlessBackends(["triton"])
+def test_a_tile_id_below_zero_divides_with_its_sign():
+    @helion.kernel(backend="triton", static_shapes=True)
+    def ids(out):
+        for g in hl.grid(out.size(0)):
+            lanes = hl.arange(16)
+            for t in hl.tile(-64, 0, block_size=16):
+                # The tiles' ids count from -4: Python's floor division.
+                out[g, t.index + 64] = (lanes * 0 + t.id) // 3
+
+    with cpu_render_target():
+        bound = cpu_bind(ids, (torch.empty((4, 64), dtype=torch.int32),))
+        code = bound.to_code(helion.Config(), output_origin_lines=False)
+    device = next(
+        fn
+        for fn in ast.parse(code).body
+        if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_helion_")
+    )
+    assert any(isinstance(n, ast.Invert) for n in ast.walk(device))
+
+
+def _halving_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a + b // 2
+
+
+@skipUnlessBackends(["triton"])
+def test_a_division_in_a_combine_function_compiles():
+    @helion.kernel(backend="triton", static_shapes=True)
+    def scan(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile, :] = hl.associative_scan(_halving_sum, x[tile, :], dim=1)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(scan, (torch.zeros((4, 16), dtype=torch.int32),))
+        code = bound.to_code(helion.Config(block_sizes=[1]), output_origin_lines=False)
+    assert "_halving_sum" in code
+
+
+def _wraps_an_iota(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # int32 lanes 2**31 and up are negative.
+        lanes = hl.arange(0, 2**33, 2**30)
+        out[g, hl.arange(8)] = lanes % 3
+
+
+def _divides_an_int_argument(out: torch.Tensor, k: int) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        # The index dtype bounds tensor sizes, not k: int32 makes 2**31 negative.
+        out[g, lanes] = (lanes * 0 + max(k, 0)) // 7
+
+
+def _narrows_a_wide_tile_index(out: torch.Tensor, n: int) -> None:
+    for t in hl.tile(n, block_size=1024):
+        # Past 2**31 the int32 copy of the 64-bit index is negative.
+        narrow = t.index.to(torch.int64).to(torch.int32)
+        hl.atomic_add(out, [narrow % 64], torch.ones_like(t.index, dtype=torch.float32))
+
+
+def _selects_between_two_wraps(out: torch.Tensor) -> None:
+    for t in hl.tile(out.size(0)):
+        i = t.index
+        narrow = (i * 0 + 65536) * 65536 * 65536 * 32768  # 0 in int32
+        wide = (i.to(torch.int64) * 0 + 2**62) * 2  # -2**63 in int64
+        # The device's values are those modulo 2**32: -2**62 here.
+        out[t] = (torch.where(i < 0, wide, narrow) - 2**62) // 3
+
+
+def _shifts_a_grid_index(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # g << 20 is computed in int32: negative from g = 2048 on.
+        out[g, hl.arange(16)] = hl.full([16], g << 20, torch.int32) // 7
+
+
+def _takes_the_absolute_value_of_a_product(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # abs reads the int32 product, which wraps from g = 2148 on.
+        out[g, hl.arange(16)] = hl.full([16], abs(g * 1000003), torch.int32) // 7
+
+
+def _doubles_a_one_iteration_grid_index(out: torch.Tensor) -> None:
+    for r in hl.grid(out.size(0)):
+        for g in hl.grid(2**30, 2**30 + 1):
+            # The device computes 2 g + 1 = 2**31 + 1 in int32.
+            out[r, hl.arange(16)] = hl.full([16], g * 2 + 1, torch.int32) // 7
+
+
+def _multiplies_two_sizes(out: torch.Tensor, y: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # Each size fits int32; their product need not.
+        out[g, hl.arange(16)] = hl.full([16], out.size(0) * y.size(0), torch.int32) // 7
+
+
+def _divides_a_size_less_one(x: torch.Tensor, out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # A dynamic kernel serves x.size(0) == 0 too: -1.
+        out[g, hl.arange(16)] = (hl.arange(16) * 0 + (x.size(0) - 1)) // 7
+
+
+def _divides_an_inner_tile_count(x: torch.Tensor, out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(x.size(0), block_size=1024):
+            # cdiv(end - begin + 1023) passes 2**31 for an end near it.
+            out[g, lanes] = (lanes * 0 + t.count) // 7
+
+
+def _divides_an_inner_tile_end(x: torch.Tensor, out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(x.size(0), block_size=1024):
+            # min(begin + 1024, end) passes 2**31 for an end near it.
+            out[g, lanes] = (lanes * 0 + t.end) // 7
+
+
+def _divides_a_count_from_a_negative_begin(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    hl.specialize(y.size(1))
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(-x.size(0), y.size(0), block_size=8):
+            # cdiv(end - begin, 8): end - begin passes 2**31 though both fit.
+            out[g, lanes] = (lanes * 0 + t.count) // 7
+
+
+def _divides_a_begin_beside_an_empty_size(x: torch.Tensor, out: torch.Tensor) -> None:
+    hl.specialize(x.size(2))
+    for t in hl.tile(x.size(0), block_size=2**20):
+        # x.size(1) == 0 leaves x.size(0) up to 2**31 - 1: 16 begin wraps.
+        out[t.id, hl.arange(16)] = (hl.arange(16) * 0 + t.begin * 16) // 7
+
+
+def _divides_an_int32_argument_product(x: torch.Tensor, out: torch.Tensor) -> None:
+    hl.specialize(x.size(1))
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16).to(torch.int64)
+        # The size argument is an i32 below 2**31 even with 64-bit indices.
+        out[g, lanes] = (lanes * 0 + x.size(0) * 8) // 7
+
+
+def _divides_a_wide_empty_grid_begin(x: torch.Tensor, out: torch.Tensor) -> None:
+    for t in hl.tile(x.size(1), block_size=2**20):
+        lanes = hl.arange(16)
+        # An empty x may be wider than int32: the begin wraps in the add.
+        out[t.id % 16, lanes] = (lanes * 0 + t.begin) // 7
+
+
+def _divides_a_cube_of_a_runtime_block(x: torch.Tensor, out: torch.Tensor) -> None:
+    for t in hl.tile(out.size(0), block_size=x.size(1)):
+        lanes = hl.arange(16)
+        s = x.size(1)
+        # A block size from a tensor's size is the device's int32 argument.
+        out[t.begin, lanes] = (lanes * 0 + min(s * s * s, 2**30)) // 7
+
+
+def _divides_a_minimum_of_a_one_iteration_index(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for h in hl.grid(4096, 4097):
+            # The device's int32 h * 2**19 is -2**31: so is the minimum.
+            out[g, lanes] = (lanes * 0 + min(h * 2**19, 2**30)) // 7
+
+
+def _divides_a_tile_of_a_loop_that_runs_no_task(out: torch.Tensor, n: int) -> None:
+    for g in hl.grid(out.size(0)):
+        for t in hl.tile(n, n, block_size=16):
+            # No task runs: the evaluator has no coordinate to prove on.
+            out[g, :] = t.index // 2
+
+
+def _divides_a_tile_of_a_loop_over_no_columns(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    for g in hl.grid(out.size(0)):
+        for t in hl.tile(x.size(1), x.size(1), block_size=16):
+            out[g, :] = t.index // 2
+
+
+def _divides_lanes_past_their_loop(x: torch.Tensor, out: torch.Tensor) -> None:
+    block = hl.register_block_size(16, 16)
+    for g in hl.grid(out.size(0)):
+        acc = hl.zeros([block], dtype=torch.int32)
+        for t in hl.tile(12, block_size=block):
+            acc = acc + x[t]
+        lanes = hl.arange(block)
+        # Past the loop no tile mask is in scope: lanes 12 and up run too.
+        out[g, lanes] = (11 - lanes) // 4 + acc
+
+
+def _divides_lanes_beside_their_loop(x: torch.Tensor, out: torch.Tensor) -> None:
+    block = hl.register_block_size(16, 16)
+    for t in hl.tile(12, block_size=block):
+        x[t] = t.index
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(block)
+        # A root without a loop over the block runs every lane.
+        out[g, lanes] = (11 - lanes) // 4
+
+
+def _ints(*shape: int) -> torch.Tensor:
+    return torch.zeros(shape, dtype=torch.int32)
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.parametrize(
+    ("kernel", "args", "settings"),
+    [
+        (_wraps_an_iota, (_ints(4, 8),), {}),
+        (_divides_an_int_argument, (_ints(4, 16), 2**31), {}),
+        (_narrows_a_wide_tile_index, (torch.zeros(64), 2**32), {}),
+        (_selects_between_two_wraps, (torch.zeros(64, dtype=torch.int64),), {}),
+        (_shifts_a_grid_index, (_ints(4096, 16),), {}),
+        (_takes_the_absolute_value_of_a_product, (_ints(4096, 16),), {}),
+        (_doubles_a_one_iteration_grid_index, (_ints(4, 16),), {}),
+        (_divides_a_minimum_of_a_one_iteration_index, (_ints(4, 16),), {}),
+        (_divides_lanes_past_their_loop, (_ints(12), _ints(4, 16)), {}),
+        (_divides_lanes_beside_their_loop, (_ints(12), _ints(4, 16)), {}),
+        (
+            _multiplies_two_sizes,
+            (_ints(4, 16), torch.zeros(8)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_a_size_less_one,
+            (torch.zeros(5), _ints(4, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_an_inner_tile_count,
+            (torch.zeros(4096), _ints(16, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_an_inner_tile_end,
+            (torch.zeros(4096), _ints(16, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_a_count_from_a_negative_begin,
+            (torch.zeros(64), torch.zeros(8, 16), _ints(4, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_a_begin_beside_an_empty_size,
+            (torch.zeros(64, 4, 16), _ints(2048, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_an_int32_argument_product,
+            (torch.zeros(64, 16), torch.zeros(4, 16, dtype=torch.int64)),
+            {"static_shapes": False, "index_dtype": torch.int64},
+        ),
+        (
+            _divides_a_wide_empty_grid_begin,
+            (torch.empty(0, 2**32), _ints(16, 16)),
+            {"static_shapes": False, "index_dtype": torch.int32},
+        ),
+        (
+            _divides_a_cube_of_a_runtime_block,
+            (torch.zeros(4, 8), _ints(16, 16)),
+            {"static_shapes": False},
+        ),
+        (_divides_a_tile_of_a_loop_that_runs_no_task, (_ints(4, 16), 5), {}),
+        (
+            _divides_a_tile_of_a_loop_over_no_columns,
+            (torch.zeros(4, 8), _ints(4, 16)),
+            {"static_shapes": False},
+        ),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_a_division_of_a_value_the_device_may_wrap_keeps_its_sign(
+    kernel, args, settings
+):
+    from helion._compiler.triton.overrides import HelionTritonOverrides
+
+    proofs = []
+    prove = HelionTritonOverrides._can_simplify_div
+
+    def recorded():
+        proofs.append(prove())
+        return proofs[-1]
+
+    with (
+        patch.object(
+            HelionTritonOverrides, "_can_simplify_div", staticmethod(recorded)
+        ),
+        cpu_render_target(),
+    ):
+        bound = cpu_bind(
+            helion.kernel(
+                kernel, backend="triton", **{"static_shapes": True, **settings}
+            ),
+            args,
+        )
+        default = bound.config_spec.default_config()
+        bound.to_code(
+            helion.Config(
+                **{**default.config, "block_sizes": [16] * len(default.block_sizes)}
+            )
+        )
+    assert proofs and not any(proofs)
+
+
 def _persistent_count(source: str) -> CodeType:
     (count,) = [
         n.value

@@ -95,15 +95,8 @@ def _tile_dims(access: TileAccess, block_id: int) -> set[int]:
     """The dimensions ``access`` indexes with exactly ``block_id``'s tile."""
     return {
         dim
-        for dim, block, scale, offset, scalar in zip(
-            access.subscript_dims,
-            access.subscript_affine_block_ids,
-            access.subscript_index_scales,
-            access.subscript_offsets,
-            access.subscript_is_scalar,
-            strict=True,
-        )
-        if block == block_id and scale == 1 and offset == 0 and not scalar
+        for dim, span in enumerate(access.spans)
+        if span is not None and span.is_tile(block_id)
     }
 
 

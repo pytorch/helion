@@ -5,6 +5,7 @@ import copy
 import functools
 from itertools import starmap
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import NamedTuple
 from typing import cast
 
@@ -13,11 +14,13 @@ import torch
 from torch.fx import Node
 from torch.fx import map_arg
 from torch.fx.experimental.symbolic_shapes import statically_known_true
-from torch.utils._sympy.numbers import int_oo
-from torch.utils._sympy.value_ranges import ValueRanges
-from torch.utils._sympy.value_ranges import bound_sympy
 
 from .fx_side_effects import is_impure_node
+from .tile_dependency import Unsupported
+from .tile_dependency import _holds
+from .tile_dependency import coordinate_axis_symbol
+from .tile_dependency import index_ranges
+from .tile_dependency import kernel_evaluator
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
     from .device_ir import GraphInfo
     from .host_function import HostFunction
     from .inductor_lowering import CodegenState
+    from .tile_dependency import CoordinateDomain
+    from .tile_dependency import Range
+    from .tile_dependency import _Evaluator
 
 
 # fx node meta key marking an access (a load, a store, an atomic, or an
@@ -49,8 +55,6 @@ RESTORES_ITSELF_META = "_restores_its_earlier_store"
 # The storage of an access through device pointers (a stack tensor): no
 # storage id, as ``id`` is never 0.
 _THROUGH_POINTERS = 0
-# The first and last index an index entry takes (``_index_range``).
-_Range = tuple[int | torch.SymInt, int | torch.SymInt]
 
 
 def emit_intra_loop_raw_barrier(
@@ -367,6 +371,72 @@ def opaque_access_target(node: Node) -> list[Node] | None:
     return inputs or None
 
 
+class MemoryEffect(NamedTuple):
+    """One access of an op (``memory_effects``): the argument it reaches memory
+    through (``target``: a tensor's node, else device pointers, which may name
+    any storage: a stack tensor's ``(tensor_like, dev_ptrs)`` or an opaque op's
+    input of no tensor, ``target_tensor`` None); whether it reads, writes, or
+    is an atomic, which reads and then writes; and how it reaches its elements
+    (``reach``): those the op's own subscript indexes (``"indexed"``; a packed
+    load's flat offsets), the one element of a rank-zero tensor the subscript
+    loads as a coordinate (``"coordinate"``), or any, through the pointer an
+    opaque op is given (``"opaque"``)."""
+
+    target: Argument
+    kind: Literal["read", "write", "atomic"]
+    reach: Literal["indexed", "coordinate", "opaque"] = "indexed"
+
+
+def memory_effects(node: Node) -> list[MemoryEffect]:
+    """What ``node`` does to memory, the one classification every analysis of
+    the device IR takes its accesses from: a load or packed load
+    (``flat_offset_loads``) reads its tensor, a store writes it, an atomic
+    updates it, each first, then reads every rank-zero host tensor its
+    subscript takes as a coordinate (which the generated code loads); an
+    opaque op (``opaque_access_target``) reads, then writes, every input it is
+    given; nothing for any other node."""
+    from ..language import memory_ops
+    from .host_function import HostFunction
+
+    if node.op != "call_function":
+        return []
+    if node.target in flat_offset_loads():
+        return [MemoryEffect(node.args[0], "read")]
+    if node.target is memory_ops.load:
+        effects = [MemoryEffect(node.args[0], "read")]
+    elif (target := memory_write_target(node)) is not None:
+        kind = "write" if node.target is memory_ops.store else "atomic"
+        effects = [MemoryEffect(target, kind)]
+    else:
+        inputs = opaque_access_target(node) or []
+        return [
+            MemoryEffect(arg, kind, "opaque")
+            for kind in ("read", "write")
+            for arg in inputs
+        ]
+    index = node.args[1]
+    for entry in index if isinstance(index, (list, tuple)) else ():
+        value = entry.meta.get("val") if isinstance(entry, Node) else None
+        if (
+            isinstance(value, torch.Tensor)
+            and value.ndim == 0
+            # Outside a compile (a seed heuristic's walk), any may be one.
+            and (
+                not HostFunction.has_current()
+                or value in HostFunction.current().tensor_to_origin
+            )
+        ):
+            effects.append(MemoryEffect(entry, "read", "coordinate"))
+    return effects
+
+
+def target_tensor(target: object) -> torch.Tensor | None:
+    """The (fake) tensor a ``MemoryEffect``'s target names, None for device
+    pointers."""
+    value = target.meta.get("val") if isinstance(target, Node) else None
+    return value if isinstance(value, torch.Tensor) else None
+
+
 def graph_memory_access_storage_ids(
     graphs: list[GraphInfo], graph_id: int
 ) -> tuple[set[int], set[int]]:
@@ -379,19 +449,12 @@ def graph_memory_access_storage_ids(
 
 
 def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
-    """Rank-zero host tensors an indexed memory operation loads as coordinates."""
-    from ..language import _MEMORY_OPS
-
-    if node.target in _MEMORY_OPS:
-        indices = node.args[1]
-        for index in indices if isinstance(indices, (tuple, list)) else ():
-            value = index.meta.get("val") if isinstance(index, Node) else None
-            if (
-                isinstance(value, torch.Tensor)
-                and value.ndim == 0
-                and value in host.tensor_to_origin
-            ):
-                yield value
+    """Rank-zero host tensors an indexed memory operation loads as coordinates
+    (``memory_effects``' coordinate reads; ``host`` is the current one)."""
+    for effect in memory_effects(node):
+        if effect.reach == "coordinate":
+            # pyrefly: ignore [missing-attribute]
+            yield effect.target.meta["val"]
 
 
 def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
@@ -439,8 +502,6 @@ def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
                 reads.update(ids)
             if access.kind != "read":
                 writes.update(ids)
-            for value in implicit_index_reads(access.node, host):
-                reads.update(input_roots(value))
         # Distinct storage wrappers can overlap external bytes without
         # participating in the eager specialization's storage partition.
         # Apply that conservative pin only to a loop containing a rewritten
@@ -480,13 +541,6 @@ def _child_graph_ids(graphs: Sequence[GraphInfo], node: Node) -> list[int] | Non
         assert isinstance(body_info, WhileLoopGraphInfo)
         return [body_info.cond_graph_id, node.args[1]]
     return None
-
-
-def _pointer_storages(target: object) -> set[int]:
-    """What an access of a memory op's ``target`` reaches beyond the storages
-    it names: ``_THROUGH_POINTERS`` (any storage) through device pointers
-    (``reaches_through_pointers``), else nothing."""
-    return {_THROUGH_POINTERS} if reaches_through_pointers(target) else set()
 
 
 def _non_overlapping(target: object) -> bool:
@@ -710,6 +764,9 @@ class _Access(NamedTuple):
     loop: tuple[int, ...] = ()
     stale: bool = False
     finished: bool = False
+    # How it reaches its elements (``MemoryEffect.reach``): only the op's own
+    # subscript (``"indexed"``) places them for ``_apart``.
+    reach: str = "indexed"
 
 
 class _Pending:
@@ -733,9 +790,13 @@ class _Pending:
     def clear(self) -> None:
         self.accesses.clear()
 
-    def add(self, node: Node, kind: str, storages: Iterable[int]) -> None:
+    def add(
+        self, node: Node, kind: str, storages: Iterable[int], reach: str = "indexed"
+    ) -> None:
         self.accesses.update(
-            dict.fromkeys(_Access(node, kind, storage) for storage in storages)
+            dict.fromkeys(
+                _Access(node, kind, storage, reach=reach) for storage in storages
+            )
         )
 
     def without(self, other: _Pending) -> _Pending:
@@ -789,7 +850,9 @@ class _Proofs:
                 self._within.setdefault(tuple(info.block_ids), set()).update(
                     _loops_within(graphs, info.graph_id)
                 )
-        self._ranges: dict[Node, _Range | None] = {}
+        self.graphs = graphs
+        self._evaluator: _Evaluator | None = None
+        self._dims: dict[Node, tuple[Range, ...] | None] = {}
         self._apart: dict[tuple[_Access, _Access], bool] = {}
 
     def varying(self, loop: tuple[int, ...]) -> set[int] | None:
@@ -798,19 +861,38 @@ class _Proofs:
         that run within it, its own included (None, any, for no loop)."""
         return self._within.get(loop) if loop else None
 
-    def index_range(self, index: object) -> _Range | None:
-        """``_index_range``."""
-        if not isinstance(index, Node):
-            return _index_range(index)
-        if index not in self._ranges:
-            self._ranges[index] = _index_range(index)
-        return self._ranges[index]
-
     def apart(self, earlier: _Access, later: _Access) -> bool:
         """``_apart``."""
         if (earlier, later) not in self._apart:
             self._apart[earlier, later] = _apart(earlier, later, self)
         return self._apart[earlier, later]
+
+    def evaluator(self) -> _Evaluator:
+        """The kernel's index evaluator (``kernel_evaluator``), each
+        loop's coordinate also copied for an earlier iteration (``_primed``)
+        and the distance to it (``_distance``)."""
+        if self._evaluator is None:
+            self._evaluator = kernel_evaluator(
+                self.graphs, lambda axis: (axis, _primed(axis), _distance(axis))
+            )
+        return self._evaluator
+
+    def dims(self, node: Node) -> tuple[Range, ...] | None:
+        """Per dimension of the tensor the memory op ``node`` indexes, the
+        indices one iteration touches (``index_ranges``; None for
+        an index the rules do not model)."""
+        from .compile_environment import _to_sympy
+
+        if node not in self._dims:
+            sizes = [
+                _to_sympy(size)
+                for size in cast("Node", node.args[0]).meta["val"].size()
+            ]
+            try:
+                self._dims[node] = tuple(index_ranges(self.evaluator(), node, sizes)[1])
+            except Unsupported:
+                self._dims[node] = None
+        return self._dims[node]
 
 
 def _reaches(storage: int, storages: set[int]) -> bool:
@@ -829,8 +911,11 @@ def _meets(earlier: _Access, later: _Access, *, reads: bool, proofs: _Proofs) ->
         return False
     if later.kind == "write" and not reads:
         return False
-    if earlier.node is later.node and _keeps_threads(
-        later.node, proofs.moving, proofs.varying(earlier.loop)
+    indexed = earlier.reach == later.reach == "indexed"
+    if (
+        indexed
+        and earlier.node is later.node
+        and _keeps_threads(later.node, proofs.moving, proofs.varying(earlier.loop))
     ):
         # The same store in an earlier iteration: each element from the same
         # thread, after its earlier copy (``RESTORES_ITSELF_META``).
@@ -846,7 +931,8 @@ def _meets(earlier: _Access, later: _Access, *, reads: bool, proofs: _Proofs) ->
     ):
         return False
     if (
-        earlier.kind == "read"
+        indexed
+        and earlier.kind == "read"
         and not earlier.stale
         and later.kind == "write"
         and _writes_back(earlier.node, later.node)
@@ -880,6 +966,7 @@ def _keeps_threads(
     ):
         return False
     sizes = iter(target.meta["val"].size())
+    tiles = {info.var._sympy_() for info in CompileEnvironment.current().block_sizes}
     for entry in index:
         if entry is None:
             continue  # a new axis
@@ -898,7 +985,8 @@ def _keeps_threads(
             ):
                 return False
         elif not isinstance(value, torch.SymInt) or (
-            _index_range(entry) is None
+            # A tile: its lanes.
+            value._sympy_().free_symbols & tiles
             and (
                 not statically_known_true(size != 1)
                 or CompileEnvironment.current().get_block_id(value) in moving
@@ -1016,23 +1104,18 @@ def _writes_back(load: Node, store: Node) -> bool:
 def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
     """Whether two accesses of one tensor touch no element in common: pieces
     of one store epilogue subtiling split, or, in a tensor that maps distinct
-    indices to distinct addresses (``_non_overlapping``), indices that on
-    some dimension of more than one element take values that never meet
-    (``_index_range``; for a ``stale`` access, ones ``_fixed`` through the
-    loop that issued it), or that tell apart the iterations of that loop
-    (``_loop_block``; not of a loop that has finished), on every block of
-    the loop."""
-    from ..language import memory_ops
-    from ..language.atomic_ops import ATOMIC_OPS
-
+    indices to distinct addresses (``_non_overlapping``), footprints
+    (``_Proofs.dims``) that never meet (``_disjoint``) on some dimension of
+    more than one element, the symbols of a ``stale`` access holding any
+    value they held where it was issued (``_earlier``), or, for one an
+    earlier iteration of a loop issued (not a loop that has finished), that
+    tell its iterations apart: with any of its block's coordinates moved on
+    in either access, some dimension never meets."""
     first, second = earlier.node, later.node
     varying = proofs.varying(earlier.loop)
-    # The loop an earlier iteration of which issued ``earlier``.
-    iterations = () if earlier.finished else earlier.loop
-    indexed = (memory_ops.load, memory_ops.store, *ATOMIC_OPS)
-    if first.target not in indexed or second.target not in indexed:
-        return False
     target = first.args[0]
+    if earlier.reach != "indexed" or later.reach != "indexed":
+        return False  # only the op's own subscript places its elements
     if not isinstance(target, Node) or not isinstance(second.args[0], Node):
         return False
     group = first.meta.get("epilogue_subtile_group_id")
@@ -1044,47 +1127,46 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
         and (not earlier.stale or _keeps_threads(second, proofs.moving, varying))
     ):
         return True
-    if target.meta.get("val") is not second.args[0].meta.get("val") or (
-        not _non_overlapping(target)
-    ):
-        return False
-    one, other = first.args[1], second.args[1]
-    if (
-        not isinstance(one, (list, tuple))
-        or not isinstance(other, (list, tuple))
-        or len(one) != len(other)
-        or any(index is None or index is Ellipsis for index in (*one, *other))
-    ):
-        return False
     fake = target.meta.get("val")
-    if not isinstance(fake, torch.Tensor) or fake.dim() != len(one):
+    if (
+        not isinstance(fake, torch.Tensor)
+        or fake is not second.args[0].meta.get("val")
+        or not _non_overlapping(target)
+        or (one := proofs.dims(first)) is None
+        or (other := proofs.dims(second)) is None
+    ):
         return False
-    tiles: set[int] = set()
-    for a, b, size in zip(one, other, fake.size(), strict=True):
+    pairs = [
+        (a, b)
+        for a, b, size in zip(one, other, fake.size(), strict=True)
         # A dimension of one element takes every index to it.
-        if not statically_known_true(size != 1):
-            continue
-        range_a, range_b = proofs.index_range(a), proofs.index_range(b)
-        if (
-            range_a is not None
-            and range_b is not None
-            # In another iteration, a loop index held another value.
-            and (
-                not earlier.stale
-                or all(_fixed(bound, varying) for bound in (*range_a, *range_b))
+        if statically_known_true(size != 1)
+    ]
+    evaluator = proofs.evaluator()
+    domain = evaluator.domain
+    held = _earlier(one, varying, (), evaluator) if earlier.stale else {}
+    if any(_disjoint(a.xreplace(held), b, domain) for a, b in pairs):
+        return True
+    if earlier.finished or not earlier.loop:
+        return False
+    for block_id in earlier.loop:
+        if sympy.sympify(domain.axis_count_expressions.get(block_id)) == 1:
+            continue  # one tile: no two iterations differ on it
+        held = _earlier(one, varying, (block_id,), evaluator)
+        coordinate = coordinate_axis_symbol(block_id)
+        # pyrefly: ignore [unsupported-operation]
+        on = {coordinate: coordinate + 1 + coordinate_axis_symbol(_distance(block_id))}
+        if not (
+            # pyrefly: ignore [bad-argument-type]
+            any(_disjoint(a.xreplace(held).xreplace(on), b, domain) for a, b in pairs)
+            and any(
+                # pyrefly: ignore [bad-argument-type]
+                _disjoint(a.xreplace(held), b.xreplace(on), domain)
+                for a, b in pairs
             )
         ):
-            # Exact integers, which 32-bit index arithmetic may wrap.
-            for (low, high), (other_low, other_high) in (
-                (range_a, range_b),
-                (range_b, range_a),
-            ):
-                if _below(high, other_low) and _below(other_high - low, 2**31):
-                    return True
-        if (block_id := _loop_block(a, b, iterations)) is not None:
-            tiles.add(block_id)
-    # Two iterations differ on one of the loop's blocks at least.
-    return bool(iterations) and tiles == set(iterations)
+            return False
+    return True
 
 
 def accesses_apart(first: Node, second: Node) -> bool:
@@ -1093,176 +1175,65 @@ def accesses_apart(first: Node, second: Node) -> bool:
     return _apart(_Access(first, "write", 0), _Access(second, "write", 0), _Proofs([]))
 
 
-def _below(lower: int | torch.SymInt, upper: int | torch.SymInt) -> bool:
-    """Whether ``lower < upper`` for every value their symbols take: by the
-    shape environment's ranges, a tile's begin or a grid index of a loop from 0
-    in unit steps (a canonical task origin) lying from 0 to the loop's extent
-    less one."""
+def _primed(block_id: int) -> int:
+    """The walk's axis of an earlier iteration's coordinate of a loop."""
+    return -2 * block_id - 1
+
+
+def _distance(block_id: int) -> int:
+    """The walk's axis of the distance less one from a loop's coordinate to
+    another iteration's."""
+    return -2 * block_id - 2
+
+
+def _earlier(
+    dims: Sequence[Range],
+    varying: set[int] | None,
+    keep: tuple[int, ...],
+    evaluator: _Evaluator,
+) -> dict[sympy.Basic, sympy.Expr]:
+    """What the symbols of a ``stale`` access's footprint ``dims`` held where
+    it was issued, for those that may hold other values here: the coordinate
+    of a loop in ``varying`` (any loop, for None) but ``keep``, as its
+    earlier copy (``_primed``), and any value but a host value, a block size
+    or a config value, as any value."""
     from .compile_environment import CompileEnvironment
-    from .host_function import HostFunction
-    from .variable_origin import GridOrigin
-    from .variable_origin import TileBeginOrigin
-
-    difference = sympy.sympify(upper) - sympy.sympify(lower)
-    if difference.is_number:
-        return bool(difference > 0)
-    if statically_known_true(lower < upper):
-        return True
-    env = CompileEnvironment.current()
-    host = HostFunction.current()
-    ranges: dict[sympy.Symbol, ValueRanges] = {}
-    for symbol in difference.free_symbols:
-        assert isinstance(symbol, sympy.Symbol)
-        known = env.shape_env.var_to_range.get(symbol, ValueRanges.unknown_int())
-        info = host.expr_to_origin.get(symbol)
-        origin = None if info is None else info.origin
-        if (
-            type(origin) in (GridOrigin, TileBeginOrigin)
-            and (block_id := cast("GridOrigin", origin).block_id)
-            not in host.device_ir.noncanonical_task_origin_block_ids
-        ):
-            extent = env.block_sizes[block_id].size
-            # A loop of no iterations gives its index no value to bound.
-            known &= ValueRanges(
-                0, max(extent, 1) - 1 if type(extent) is int else int_oo
-            )
-        ranges[symbol] = known
-    try:
-        bound = bound_sympy(cast("sympy.Expr", difference), ranges)
-    except (KeyError, NotImplementedError):
-        # A function bound_sympy has no rule for proves nothing.
-        return False
-    return bool(bound.lower > 0)
-
-
-def _index_range(index: object) -> _Range | None:
-    """The first and last index an index entry takes: a non-negative
-    integer, a slice with such bounds, a scalar (such as a tile's
-    ``begin``), a unit-step ``hl.arange`` of 32 or 64 bits, a sum or
-    difference of those (or of one and an integer), one of those times a
-    non-negative integer, any integer index times zero, or a broadcast of
-    one; None for anything else (a tile, a loaded index)."""
-    from ..language.view_ops import subscript
-    from .compile_environment import CompileEnvironment
-
-    if type(index) is int:
-        return (index, index) if index >= 0 else None
-    if isinstance(index, slice):
-        start = 0 if index.start is None else index.start
-        if index.step in (None, 1) and type(start) is int and type(index.stop) is int:
-            if 0 <= start < index.stop:
-                return start, index.stop - 1
-        return None
-    if not isinstance(index, Node):
-        return None
-    value = index.meta.get("val")
-    if isinstance(value, torch.SymInt):
-        tiles = {
-            info.var._sympy_() for info in CompileEnvironment.current().block_sizes
-        }
-        return None if value._sympy_().free_symbols & tiles else (value, value)
-    if not isinstance(value, torch.Tensor) or value.dtype not in (
-        torch.int32,
-        torch.int64,
-    ):
-        # A narrower index wraps.
-        return None
-    if index.target is subscript:
-        # New axes and whole slices only: the same values, broadcast.
-        base, entries = index.args[:2]
-        if isinstance(entries, (list, tuple)) and all(
-            entry is None or entry == slice(None) for entry in entries
-        ):
-            return _index_range(base)
-        return None
-    if index.target in (
-        torch.ops.aten.unsqueeze.default,
-        torch.ops.aten.expand.default,
-    ):
-        # The same values, broadcast.
-        return _index_range(index.args[0])
-    if index.target is torch.ops.prims.iota.default:
-        (length,) = index.args
-        start = index.kwargs.get("start", 0)
-        if (
-            index.kwargs.get("step") != 1
-            or type(start) is not int
-            or not isinstance(length, (int, torch.SymInt))
-        ):
-            return None
-        return start, start + length - 1
-    shifts = {
-        torch.ops.aten.add.Tensor: 1,
-        torch.ops.aten.add.Scalar: 1,
-        torch.ops.aten.sub.Tensor: -1,
-        torch.ops.aten.sub.Scalar: -1,
-    }
-    if index.target in shifts and len(index.args) == 2 and not index.kwargs:
-        # Interval sum or difference: an integer term may be negative.
-        first, second = (
-            (term, term) if type(term) is int else _index_range(term)
-            for term in index.args
-        )
-        if first is not None and second is not None:
-            if shifts[index.target] == 1:
-                return first[0] + second[0], first[1] + second[1]
-            return first[0] - second[1], first[1] - second[0]
-    if (
-        index.target in (torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar)
-        and len(index.args) == 2
-        and not index.kwargs
-    ):
-        inner, scale = index.args
-        if type(inner) is int:
-            inner, scale = scale, inner
-        if type(scale) is int and scale >= 0:
-            # Any index times zero is zero (a zero-stride broadcast).
-            if scale == 0:
-                return 0, 0
-            if (scaled := _index_range(inner)) is not None:
-                return scaled[0] * scale, scaled[1] * scale
-    return None
-
-
-def _loop_block(index: object, other: object, block_ids: tuple[int, ...]) -> int | None:
-    """The one of ``block_ids`` whose iterations the indices ``index`` and
-    ``other`` both tell apart, or None: the same tile or grid index of its
-    loop, or tile's begin, end or id, or the same span
-    ``tile.begin * scale + offset + hl.arange(block_size * scale)``
-    (``_subscript_dense_span``; a grid index is a tile's begin), which the
-    next tile shifts past itself."""
-    from .compile_environment import CompileEnvironment
-    from .device_ir_analysis import _subscript_dense_span
     from .host_function import HostFunction
     from .variable_origin import BlockSizeOrigin
-    from .variable_origin import GridOrigin
-    from .variable_origin import TileCountOrigin
-    from .variable_origin import TileExtentOrigin
 
-    if not block_ids or not isinstance(index, Node) or not isinstance(other, Node):
-        return None
-    value = index.meta.get("val")
-    host = HostFunction.current()
-    if isinstance(value, torch.SymInt):
-        info = host.expr_to_origin.get(value._sympy_())
-        origin = None if info is None else info.origin
-        if (
-            isinstance(origin, (BlockSizeOrigin, GridOrigin))
-            and not isinstance(origin, (TileExtentOrigin, TileCountOrigin))
-            and origin.block_id in block_ids
-            and str(other.meta.get("val")) == str(value)
-        ):
-            return origin.block_id
-        return None
-    env = CompileEnvironment.current()
-    span = _subscript_dense_span(env, host, index)
-    if (
-        span is not None
-        and span[0] in block_ids
-        and span == _subscript_dense_span(env, host, other)
-    ):
-        return span[0]
-    return None
+    origins = HostFunction.current().expr_to_origin
+    fixed = {
+        *evaluator.blocks.values(),
+        *CompileEnvironment.current().config_value_expressions,
+    }
+    axes = {coordinate_axis_symbol(axis): axis for axis in evaluator.domain.axis_order}
+    result: dict[sympy.Basic, sympy.Expr] = {}
+    for item in dims:
+        for bound in (item.lo, item.hi, *(() if item.cap is None else (item.cap,))):
+            for symbol in bound.free_symbols - result.keys():
+                # pyrefly: ignore [bad-argument-type]
+                axis = axes.get(symbol)
+                origin = getattr(origins.get(symbol), "origin", None)
+                if axis is not None:
+                    if axis not in keep and (varying is None or axis in varying):
+                        result[symbol] = coordinate_axis_symbol(_primed(axis))
+                elif not (
+                    symbol in fixed
+                    or (origin is not None and origin.is_host())
+                    or isinstance(origin, BlockSizeOrigin)
+                ):
+                    result[symbol] = sympy.Dummy(integer=True)
+    return result
+
+
+def _disjoint(first: Range, second: Range, domain: CoordinateDomain) -> bool:
+    """Whether two footprint ranges never meet at any point of ``domain``:
+    one ends before the other begins."""
+    return any(
+        # pyrefly: ignore [unsupported-operation]
+        _holds(high.lo - low.end, domain)
+        for low, high in ((first, second), (second, first))
+    )
 
 
 def graph_accesses(
@@ -1296,44 +1267,25 @@ def _op_accesses(
     atomics: bool,
     tensors: dict[int, torch.Tensor],
 ) -> tuple[_Pending, bool] | None:
-    """The accesses of an op that is no control flow (None for one that
-    accesses no memory, or an atomic without ``atomics``), and whether it is
-    an opaque op (``opaque_access_target``): a load reads its tensor (a packed
-    load anywhere in it), a store writes it, and a snippet reads and writes
-    every tensor it is given; one given device pointers reaches any storage."""
-    from ..language import memory_ops
-
-    def storages(target: object) -> dict[int, None]:
-        found = _storage_tensors(graphs, graph_id, target)
-        tensors.update(found)
-        return dict.fromkeys([*found, *_pointer_storages(target)])
-
-    if node.op != "call_function":
+    """The accesses of an op (``memory_effects``, but an atomic update without
+    ``atomics``; None for none), and whether it is an opaque op: each reaches
+    the storages its target names (a stack tensor its tensors'), and through
+    device pointers any (``_THROUGH_POINTERS``)."""
+    effects = [e for e in memory_effects(node) if atomics or e.kind != "atomic"]
+    if not effects:
         return None
     accesses = _Pending()
-    if node.target is memory_ops.load or node.target in flat_offset_loads():
-        accesses.add(node, "read", storages(node.args[0]))
-    elif (target := memory_write_target(node)) is not None:
-        if node.target is not memory_ops.store and not atomics:
-            return None
-        kind = "write" if node.target is memory_ops.store else "atomic"
-        accesses.add(node, kind, storages(target))
-    elif (inputs := opaque_access_target(node)) is not None:
-        accessed = dict.fromkeys(
-            storage
-            for arg in inputs
-            for storage in (
-                storages(arg)
-                if isinstance(arg.meta.get("val"), torch.Tensor)
-                else (_THROUGH_POINTERS,)
-            )
+    for target, kind, reach in effects:
+        pointers = target_tensor(target) is None
+        found = (
+            _storage_tensors(graphs, graph_id, target)
+            if not pointers or reaches_through_pointers(target)
+            else {}
         )
-        accesses.add(node, "read", accessed)
-        accesses.add(node, "write", accessed)
-        return accesses, True
-    else:
-        return None
-    return accesses, False
+        tensors.update(found)
+        storages = [*found, *([_THROUGH_POINTERS] if pointers else [])]
+        accesses.add(node, kind, storages, reach)
+    return accesses, effects[0].reach == "opaque"
 
 
 class _IntraLoopRawBarrierMarker:
@@ -1408,6 +1360,7 @@ class _IntraLoopRawBarrierMarker:
             and any(
                 earlier.node is node
                 and earlier.stale
+                and earlier.reach == later.reach == "indexed"
                 and not self.proofs.apart(earlier, later)
                 for earlier in pending.accesses
                 for later in accesses.accesses
@@ -1419,6 +1372,7 @@ class _IntraLoopRawBarrierMarker:
     def run_graph(
         self, graph_id: int, start: _Pending, *, divergent: bool = False
     ) -> _Pending:
+        from ..language import memory_ops
         from ..language._tracing_ops import _for_loop
         from ..language._tracing_ops import _for_loop_step
         from ..language._tracing_ops import _if
@@ -1438,12 +1392,18 @@ class _IntraLoopRawBarrierMarker:
             )
             if found is not None:
                 accesses, opaque = found
-                # Only a snippet's codegen can place a barrier before it, and
-                # with ``flat_loads`` a packed load's.
+                # Where the op's codegen places the barrier: a load's, and a
+                # snippet's; with ``flat_loads`` a packed load's, with
+                # ``reads`` a store's and with ``atomics`` an atomic's (else
+                # only a coordinate it loads meets, and waits for the next).
                 markable = (
                     node.target in (inline_triton, triton_kernel)
                     if opaque
-                    else self.flat_loads or node.target not in flat_offset_loads()
+                    else self.flat_loads
+                    if node.target in flat_offset_loads()
+                    else self.reads
+                    if node.target is memory_ops.store
+                    else self.atomics or node.target is memory_ops.load
                 )
                 self._access(
                     node, accesses, pending, divergent=divergent, markable=markable
