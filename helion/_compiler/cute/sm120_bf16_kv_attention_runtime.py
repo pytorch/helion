@@ -52,9 +52,9 @@ time. The grid is one-dimensional with the kv heads innermost, so every kv head'
 
 q4_gs32_zpf16 storage (``Q4``, a global layer's flat history): the pool holds packed rows of 80 bytes per token-head
 (``q4_gs32_zpf16``: 64 code bytes, then the 4 groups' (scale, offset) pairs), at ``(slot * columns + col) * hkv + kvh``
-from ``k`` and ``v``, the source's codes views; the launch also takes its scales and offsets views (``ks``, ``ko``,
-``vs``, ``vo``), and aborts (``trap``) unless they start 64 and 66 bytes past the codes and the codes are 16-byte
-aligned, which the binding, keying sizes and strides but not storage offsets, cannot tell.  The CTA copies a block's packed K and V rows into a double-buffered shared stage (``cp.async``, five 16-byte packets a
+from ``k`` and ``v``, the source's codes views (the rows' first bytes), whose pairs it reads 64 bytes past each row's
+codes; it aborts (``trap``) unless they are 16-byte aligned.  The source's scales and offsets views are not launch
+operands: Helion's generated host code checks them in every call (``helion.runtime.cute.q4_kv_views``).  The CTA copies a block's packed K and V rows into a double-buffered shared stage (``cp.async``, five 16-byte packets a
 row, keys outside the union zero-filled: zero codes, scales and offsets, which decode to zeros), and its threads then
 decode the block into the BF16 tiles the compute reads, one 16-byte chunk (8 dims) at a time with
 ``q4_gs32_zpf16.decode_chunk``, to the chunk's swizzled address: the values ``triton::kv_scratch`` decodes, bit for bit,
@@ -96,7 +96,6 @@ from helion._compiler.cute.device.ptx import stg_lo_b16
 from helion._compiler.cute.device.ptx import sts_v4_b32
 from helion._compiler.cute.device.ptx import sts_v4_f32
 from helion._compiler.cute.q4_gs32_zpf16 import decode_chunk
-from helion._compiler.cute.q4_gs32_zpf16 import pairs_offset
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import and_b32
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import ex2
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import ex2_ftz
@@ -168,8 +167,7 @@ def make_kernel(
     ``SEGS`` rows of the int32 ``seq_info`` table as a segment (else its first row, from query row 0), read at run
     time, so one compiled kernel serves every chunk of a prefill and every packing of a step.  ``Q4``: the pool holds
     q4_gs32_zpf16 rows (a global layer's flat history), decoded into the BF16 tiles; ``k`` and ``v`` are then its
-    codes views and the launch's ``ks``, ``ko``, ``vs`` and ``vo`` its scales and offsets views, which it checks
-    (unused, and passed as 0, over BF16 storage).  Byte offsets are 64-bit;
+    codes views, each row's pairs 64 bytes past its codes.  Byte offsets are 64-bit;
     positions and ring slots are 32-bit (positions below 2**30).  A CTA's shared memory is
     ``bf16_kv_attention_shared_kib(BN, TAIL, Q4)`` KiB.
 
@@ -195,8 +193,6 @@ def make_kernel(
     exp2 = ex2_ftz if FAST_MATH else ex2
     # bytes of one token-head row of the storage
     HEAD_BYTES = Q4_ROW_BYTES if Q4 else 256
-    # the byte offset of a q4_gs32_zpf16 row's (scale, offset) pairs
-    Q4_PAIRS = pairs_offset(128)
     ROW_BYTES = hkv * HEAD_BYTES
     SLOT_BYTES = columns * ROW_BYTES
     TILE = BN * 256  # bytes of one block's K (or V) rows of one kv head
@@ -942,10 +938,6 @@ def make_kernel(
         v: Int64,
         out: Int64,
         info: Int64,
-        ks: Int64,
-        ko: Int64,
-        vs: Int64,
-        vo: Int64,
         scale_log2: Float32,
         lq_rt: Int32,
         q_hs: Int64,
@@ -956,13 +948,9 @@ def make_kernel(
         # a runtime-length launch (lq None) reads its query length and layouts here; a static one folds its constants
         lay = (lq_rt, q_hs, q_rs, o_hs, o_rs)
         if cutlass.const_expr(Q4):
-            # q4_gs32_zpf16: k and v are the codes views; the launch reads each row's (scale, offset) pairs D/2 bytes
-            # past its codes, so the scales and offsets views must start there and there + 2 in every call, and the
-            # rows' 16-byte packets need 16-byte aligned codes. The binding keys the views' sizes and strides, not
-            # their offsets, so the launch checks them and aborts rather than read other bytes.
-            off_k = (ks - k != Q4_PAIRS) | (ko - k != Q4_PAIRS + 2) | (k % 16 != 0)
-            off_v = (vs - v != Q4_PAIRS) | (vo - v != Q4_PAIRS + 2) | (v % 16 != 0)
-            if off_k | off_v:
+            # q4_gs32_zpf16: k and v are the codes views, whose rows (codes and pairs) are read in 16-byte packets;
+            # abort rather than read misaligned (Helion's host code has staged such a storage before the launch)
+            if (k % 16 != 0) | (v % 16 != 0):
                 trap()
         tidx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
@@ -1085,8 +1073,8 @@ def make_kernel(
                 # one position of the group, heaviest first
                 tail_cta(qi0 + (P - 1) - rank, *args)
 
-    def _launch(q, k, v, out, info, pairs, scale_log2, lay, grid_x, stream):
-        kernel = attn_kernel(q, k, v, out, info, *pairs, scale_log2, *lay)
+    def _launch(q, k, v, out, info, scale_log2, lay, grid_x, stream):
+        kernel = attn_kernel(q, k, v, out, info, scale_log2, *lay)
         if cutlass.const_expr(CTAS > 1):
             kernel.launch(
                 grid=[grid_x * hkv, 1, 1],
@@ -1108,15 +1096,11 @@ def make_kernel(
         v: Int64,
         out: Int64,
         info: Int64,
-        ks: Int64,
-        ko: Int64,
-        vs: Int64,
-        vo: Int64,
         scale_log2: Float32,
         stream,
     ):
         lay = (Int32(lq), Int64(lq * 128), Int64(128), Int64(lq * 128), Int64(128))
-        _launch(q, k, v, out, info, (ks, ko, vs, vo), scale_log2, lay, GRID_X, stream)
+        _launch(q, k, v, out, info, scale_log2, lay, GRID_X, stream)
 
     @cute.jit
     def launch_dynamic(
@@ -1125,10 +1109,6 @@ def make_kernel(
         v: Int64,
         out: Int64,
         info: Int64,
-        ks: Int64,
-        ko: Int64,
-        vs: Int64,
-        vo: Int64,
         scale_log2: Float32,
         lq_rt: Int32,
         q_hs: Int64,
@@ -1147,7 +1127,6 @@ def make_kernel(
             v,
             out,
             info,
-            (ks, ko, vs, vo),
             scale_log2,
             (lq_rt, q_hs, q_rs, o_hs, o_rs),
             grid_x,

@@ -1541,18 +1541,27 @@ class DeviceFunction:
             )
 
     def tensor_arg(
-        self, fake_value: torch.Tensor, prefer_name: str | None = None
+        self,
+        fake_value: torch.Tensor,
+        prefer_name: str | None = None,
+        host_str: str | None = None,
     ) -> TensorArg:
+        """The device argument of ``fake_value``, passed from the host expression that supplies it, or, ``host_str``,
+        from a host variable the caller defines in the host statements before the launch."""
         if fake_value not in self._tensor_args:
             origin = HostFunction.current().tensor_argument_origin(fake_value)
             arg = TensorArg(
                 self.new_var(prefer_name or origin.suggest_var_name()),
                 fake_value,
-                origin.host_str(),
+                origin.host_str() if host_str is None else host_str,
             )
             self.arguments.append(arg)
             self._tensor_args[fake_value] = arg
-        return self._tensor_args[fake_value]
+        arg = self._tensor_args[fake_value]
+        assert host_str is None or arg.host_str() == host_str, (
+            "a device argument already passed from another host expression"
+        )
+        return arg
 
     def module_helper_name(self, name: str, alternate: str) -> str:
         """An imported helper must survive both the generated host and device

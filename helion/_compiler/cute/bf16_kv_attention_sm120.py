@@ -56,11 +56,15 @@ is the segmented source over a flat history with each K and V tile decoded from 
 (``q4_gs32_zpf16_proof.decoded_tile``, proved by ``_Q4Proof``), the codes, scales and offsets the source's views of two
 ``uint8 [LK, C, Hkv, D/2 + D/8]`` storage inputs (``_q4_layout_holds``).  Its match has ``kv_format``
 ``KV_FORMAT_Q4_GS32_ZPF16``, the codes views as ``k`` and ``v`` and the scales and offsets views beside them; its
-launch decodes each block's packed rows into the BF16 tiles the compute reads (``sm120_bf16_kv_attention_runtime``'s
-``Q4``), the values the rows hold, bit for bit, so the output is the BF16 plan's over the decoded pool.  A binding
-keys the views' sizes and strides, not their storage offsets: the launcher checks, on every call, that the scales and
-offsets views start where the launch reads the pairs, and stages a storage whose codes are not 16-byte aligned whole
-(``launcher._cute_q4_kv_views``); the launch itself checks the same and aborts for a launcher that does not.  ``q4_kv_attention_sm120.plan_q4_kv_attention_sm120`` is that plan.
+launch takes the codes views only, reads each row's pairs 64 bytes past its codes, and decodes each block's packed
+rows into the BF16 tiles the compute reads (``sm120_bf16_kv_attention_runtime``'s ``Q4``), the values the rows hold,
+bit for bit, so the output is the BF16 plan's over the decoded pool.  A binding keys the views' sizes and strides, not
+their storage offsets: the generated host code checks, before every launch, that the scales and offsets views start
+where the launch reads the pairs, and stages a storage whose codes are not 16-byte aligned whole
+(``helion.runtime.cute.q4_kv_views``, ``_check_q4_kv_views_in_host_code``), into host variables of the compiler's
+own.  The scales and offsets views are not
+launch operands, so a caller that lowers the call into a graph (ExecuTorch) computes no dtype view there.
+``q4_kv_attention_sm120.plan_q4_kv_attention_sm120`` is that plan.
 
 The caller keeps the positions below 2^30, ``col`` in ``[0, C)``, every segment's rows ``[q_start, q_start + q_len)``
 within ``[0, Lq)`` and disjoint from the others' (``sdpa_varlen``'s contract: the runtime writes such a ``seq_info``).
@@ -87,9 +91,11 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from ...language import matmul_ops
 from ...language import memory_ops
 from ...language import tile_ops
+from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
 from ..device_ir import RootGraphInfo
+from ..host_function import HostFunction
 from .analysis.match_common import MatchFailure
 from .bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
 from .bf16_kv_attention_config import Q4_PAIRS_BYTES
@@ -300,7 +306,8 @@ def _offset_from_base(x: torch.Tensor, base: torch.Tensor) -> int | None:
     None.  A runtime-length binding's offsets are expressions in the base's offset symbol: their difference must not
     depend on it or on any other symbol (for a byte view at a fp16 view's element offset, the base's offset is even:
     the launch requires its codes 16-byte aligned).  A static binding's inputs are at offset 0, which the binding does
-    not key, so the difference is the one the source's views give here; the launch checks it in every call."""
+    not key, so the difference is the one the source's views give here; the host code checks it in every call
+    (``_check_q4_kv_views_in_host_code``)."""
     rel = x.storage_offset() * x.element_size() - base.storage_offset()
     if isinstance(rel, int):
         return rel
@@ -336,8 +343,8 @@ def _q4_layout_holds(
     """The roles' views are the source's views of two q4_gs32_zpf16 storage inputs ``uint8 [LK, C, Hkv, D/2 + D/8]``
     (dense): per side, its codes ``[LK * C, Hkv, D/2]`` at the rows' first byte, and its groups' scales and offsets
     ``[LK * C, Hkv, D/32]`` fp16 at the rows' bytes ``D/2 + 4g`` and ``D/2 + 4g + 2``, none of them a lazily negated
-    view.  The launch reads the codes view's rows and checks, in every call, that the scales and offsets views start
-    where it reads the pairs (``sm120_bf16_kv_attention_runtime``)."""
+    view.  The launch reads the codes view's rows and each row's pairs 64 bytes past its codes; the host code checks, in
+    every call, that the scales and offsets views start there (``_check_q4_kv_views_in_host_code``)."""
     width = Q4_ROW_BYTES
     for codes, scales, offsets in (("kc", "ks", "ko"), ("vc", "vs", "vo")):
         base = input_of(t[codes])
@@ -402,7 +409,7 @@ class Bf16KvAttentionMatch:
     # (``q4_kv_attention_sm120``: ``k`` / ``v`` the codes views ``uint8 [LK * C, Hkv, D/2]`` of the packed storage)
     kv_format: int = 0
     # q4_gs32_zpf16: the scales and offsets views ``float16 [LK * C, Hkv, D/32]`` of the K and V storage, which the
-    # launch checks against the codes views
+    # host code checks against the codes views (not launch operands)
     ks: torch.Tensor | None = None
     ko: torch.Tensor | None = None
     vs: torch.Tensor | None = None
@@ -447,7 +454,8 @@ def match_bf16_kv_attention_sm120(
     scale = proof.scale if isinstance(proof.scale, float) else proof.scale.meta["val"]
     t = {role: cast("torch.Tensor", proof.tensors[role].meta["val"]) for role in roles}
     if q4:
-        # the launch reads the packed rows from the codes views and checks the scales and offsets views against them
+        # the launch reads the packed rows from the codes views; the host code checks the scales and offsets views
+        # against them
         t["k"], t["v"] = t["kc"], t["vc"]
     resolve = _metadata_resolver(env)
 
@@ -760,8 +768,8 @@ def plan_bf16_kv_attention_sm120(
     lowering cannot compile the kernel, so a proved kernel bound without them does not compile.  The launcher stages
     an operand whose base is not 16-byte aligned (``STAGED_PLAN_OPERANDS``) for the runtime's vector accesses; a
     runtime-length launch reads the query and writes the output in 16-bit units, so only K and V are staged.  Over
-    q4_gs32_zpf16 storage the K and V codes views are not staged as operands: the launcher stages the whole storage
-    with its scales and offsets views (``launcher._cute_q4_kv_views``), and the query and the output as above."""
+    q4_gs32_zpf16 storage the K and V codes views are not staged as operands: the host code stages the whole storage
+    (``_check_q4_kv_views_in_host_code``), and the launcher the query and the output as above."""
     env, df = CompileEnvironment.current(), DeviceFunction.current()
     match = cute_env_state(env).bf16_kv_attention_match
     if (
@@ -790,6 +798,40 @@ def plan_bf16_kv_attention_sm120(
     )
 
 
+def _check_q4_kv_views_in_host_code(
+    df: DeviceFunction, m: Bf16KvAttentionMatch
+) -> dict[str, str]:
+    """Have the host code check the six q4_gs32_zpf16 views before every launch and launch on the codes views it
+    returns, an under-aligned storage's staged copy among them, in host variables of the compiler's own, named clear of
+    the source's names (the source's variables keep their values): ``_helion_q4_kc, _helion_q4_vc =
+    _helion_q4_kv_check(kc, ks, ko, vc, vs, vo, rows, hkv)``, the generated module importing
+    ``helion.runtime.cute.q4_kv_views.checked_q4_kv_views`` once as ``_helion_q4_kv_check`` (also a name clear of the
+    source's, the kernel's own included).  The scales and offsets views are not launch operands: a caller that lowers
+    the call into a graph computes every operand there, and their float16 view of uint8 storage is a dtype view
+    ExecuTorch's AOTInductor can only emit as a fallback kernel its shims lack.  Returns the host variables of the K
+    and V launch operands by role."""
+    assert (
+        m.ks is not None and m.ko is not None and m.vs is not None and m.vo is not None
+    )
+    host = HostFunction.current()
+    views = ", ".join(
+        host.tensor_argument_origin(t).host_str()
+        for t in (m.k, m.ks, m.ko, m.v, m.vs, m.vo)
+    )
+    check = df.module_helper_name("_helion_q4_kv_check", "_helion_q4_kv_check_")
+    k_host = df.module_helper_name("_helion_q4_kc", "_helion_q4_kc_")
+    v_host = df.module_helper_name("_helion_q4_vc", "_helion_q4_vc_")
+    df.codegen.ensure_module_statements(
+        f"from helion.runtime.cute.q4_kv_views import checked_q4_kv_views as {check}"
+    )
+    df.codegen.host_statements.append(
+        statement_from_string(
+            f"{k_host}, {v_host} = {check}({views}, {m.lk * m.columns}, {m.hkv})"
+        )
+    )
+    return {"k": k_host, "v": v_host}
+
+
 def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
     df = cg.device_function
     plan = df.cute_state.root_plans.bf16_kv_attention_plan
@@ -801,18 +843,18 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
         return False
     m = plan.match
     wrapper: dict[str, object] = {"kind": BF16_KV_ATTENTION_KIND}
+    # the launch's tensor operands only (over q4_gs32_zpf16 storage, the codes views as K and V): a caller that lowers
+    # the call into a graph computes every operand there
     tensors = {"q": m.q, "k": m.k, "v": m.v, "info": m.info, "out": m.out}
-    if m.kv_format == KV_FORMAT_Q4_GS32_ZPF16:
-        # the scales and offsets views, which the launch checks against the codes views
-        assert (
-            m.ks is not None
-            and m.ko is not None
-            and m.vs is not None
-            and m.vo is not None
-        )
-        tensors.update(ks=m.ks, ko=m.ko, vs=m.vs, vo=m.vo)
+    hosts = (
+        _check_q4_kv_views_in_host_code(df, m)
+        if m.kv_format == KV_FORMAT_Q4_GS32_ZPF16
+        else {}
+    )
     for role, tensor in tensors.items():
-        wrapper[f"attn_{role}_name"] = df.tensor_arg(tensor).name
+        wrapper[f"attn_{role}_name"] = df.tensor_arg(
+            tensor, host_str=hosts.get(role)
+        ).name
     names = [f"attn_{role}_name" for role in tensors]
     if isinstance(m.scale, float):
         # a constant of the source: the host call passes its value
