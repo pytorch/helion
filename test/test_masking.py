@@ -12,6 +12,7 @@ from helion import _compat
 from helion._compiler.aten_lowering import matmul_masked_value
 from helion._compiler.aten_lowering import stack_masked_value
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.fill_value import fill_masked_value
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
@@ -89,6 +90,75 @@ class TestMatmulMaskedValue(unittest.TestCase):
 
             rhs.meta["masked_value"] = None
             self.assertIsNone(matmul_masked_value(mm))
+
+
+class TestFillMaskedValue(unittest.TestCase):
+    """``fill_masked_value`` is a function of a number and a dtype.  Its
+    table binds no kernel and asks no backend, so it carries no backend
+    marker and runs on every one, as ``TestMatmulMaskedValue`` does."""
+
+    def test_known_is_a_number_that_the_dtype_holds_exactly(self) -> None:
+        infinity = float("inf")
+        e4m3, e5m2 = torch.float8_e4m3fn, torch.float8_e5m2
+        # The number that fills a tensor of the dtype, and what the mask
+        # analysis takes its lanes to hold.
+        held = [
+            (0, torch.float32),
+            (0.0, torch.float16),
+            (1, torch.int32),
+            (0.5, torch.float16),
+            (2048, torch.float16),
+            (16777216, torch.float32),
+            (2.0, torch.int32),
+            (255, torch.uint8),
+            (True, torch.bool),
+            (0, torch.bool),
+            (True, torch.float32),
+            (16, e4m3),
+            (448.0, e4m3),
+            (-57344.0, e5m2),
+            (0.1, torch.float64),
+            (1, torch.float8_e4m3fnuz),
+            (240.0, torch.float8_e4m3fnuz),
+            (0, torch.float8_e5m2fnuz),
+        ]
+        for value, dtype in held:
+            self.assertEqual(fill_masked_value(value, dtype), value, (value, dtype))
+        # Rounded, wrapped or truncated: the tensor holds another number.
+        not_held = [
+            (2049, torch.float16),
+            (0.1, torch.float16),
+            (257, torch.bfloat16),
+            (16777217, torch.float32),
+            (0.1, torch.float32),
+            (2**53 + 1, torch.float64),
+            (17, e4m3),
+            (0.3, e5m2),
+            (1e-9, e4m3),
+            (449.0, e4m3),
+            (10**400, torch.float32),
+            (-1, torch.uint8),
+            (300, torch.uint8),
+            (2.7, torch.int32),
+            (2**31, torch.int32),
+            (2, torch.bool),
+            (0.5, torch.float8_e8m0fnu),
+            (0.3, torch.float8_e4m3fnuz),
+            (448.0, torch.float8_e4m3fnuz),
+            (17, torch.float8_e5m2fnuz),
+        ]
+        for value, dtype in not_held:
+            self.assertIsNone(fill_masked_value(value, dtype), (value, dtype))
+        # A NaN and -0.0 are not known whatever the dtype; an infinity is.
+        for dtype in (torch.float32, torch.float16, e5m2):
+            self.assertIsNone(fill_masked_value(float("nan"), dtype))
+            self.assertIsNone(fill_masked_value(-0.0, dtype))
+            self.assertEqual(fill_masked_value(infinity, dtype), infinity)
+            self.assertEqual(fill_masked_value(-infinity, dtype), -infinity)
+        self.assertEqual(fill_masked_value(infinity, e4m3), infinity)
+        # A value that is no written number.
+        self.assertIsNone(fill_masked_value(torch.zeros(()), torch.float32))
+        self.assertIsNone(fill_masked_value(None, torch.float32))
 
 
 @onlyBackends(["triton", "cute"])
@@ -188,6 +258,66 @@ class TestMasking(RefEagerTestBase, TestCase):
         )
         torch.testing.assert_close(result, torch.zeros_like(args[0]).sum(dim=1))
         self.assertNotIn("tl.where", code)
+
+    @onlyBackends(["triton"])
+    def test_mask_full_that_the_dtype_rounds(self):
+        """A float16 fill of 2049 holds 2048: each lane of ``v - 2049`` is
+        -1, the padded ones too, so the sum over 100 of 128 lanes needs its
+        mask (-128 without it)."""
+
+        @helion.kernel(config={"block_sizes": [32]})
+        def fn(x):
+            m, n = x.size()
+            out = torch.empty([m], device=x.device)
+            for tile_m in hl.tile(m):
+                v = torch.full_like(x[tile_m, :], 2049)
+                out[tile_m] = (v.float() - 2049).sum(-1)
+            return out
+
+        x = torch.zeros([100, 100], dtype=torch.float16, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        expected = (torch.full_like(x, 2049).float() - 2049).sum(-1)
+        self.assertEqual(expected[0].item(), -100.0)
+        torch.testing.assert_close(result, expected)
+
+    @onlyBackends(["triton"])
+    def test_mask_full_of_a_nan(self):
+        """The mask analysis cannot compare a NaN: a reduction over a NaN
+        fill that an op reads raised ``TypeError`` while it was bound."""
+
+        @helion.kernel(config={"block_sizes": [32]})
+        def fn(x):
+            m, n = x.size()
+            out = torch.empty([m], device=x.device)
+            for tile_m in hl.tile(m):
+                v = torch.full_like(x[tile_m, :], float("nan"))
+                out[tile_m] = (v.float() * 2).sum(-1)
+            return out
+
+        x = torch.zeros([100, 100], dtype=torch.float16, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        self.assertTrue(torch.isnan(result).all())
+
+    @onlyBackends(["triton"])
+    def test_mask_full_of_negative_zero(self):
+        """A masked lane of a sum holds +0.0, as eager's sum of elements
+        that are all -0.0 is; lanes of -0.0 past the extent made it -0.0."""
+
+        @helion.kernel(config={"block_sizes": [32]})
+        def fn(x):
+            m, n = x.size()
+            out = torch.empty([m], device=x.device)
+            for tile_m in hl.tile(m):
+                v = torch.full_like(x[tile_m, :], -0.0)
+                out[tile_m] = v.sum(-1)
+            return out
+
+        x = torch.zeros([100, 100], device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        expected = torch.full_like(x, -0.0).sum(-1)
+        self.assertFalse(torch.signbit(expected).any())
+        self.assertTrue(torch.equal(result, expected))
+        self.assertFalse(torch.signbit(result).any())
 
     def test_mask_offset(self):
         @helion.kernel(config={"block_sizes": [32]})

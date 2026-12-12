@@ -251,6 +251,7 @@ _INTERPRETED_LIBDEVICE = (
     "fmod",
     "isinf",
     "isnan",
+    "ldexp",
     "signbit",
     "trunc",
 )

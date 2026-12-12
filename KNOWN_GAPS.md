@@ -1404,8 +1404,10 @@ these labelled lines.
 ## atomic-number-operand-outside-the-targets-dtype
 
 - Area: an atomic on an integer tensor whose operand is a Python number
-  that the tensor's dtype does not hold, and the plain store of such a
-  number (`out[tile] = number`): an integer past the dtype's range
+  that the tensor's dtype does not hold, the plain store of such a
+  number (`out[tile] = number`) and the fill of a tile with one
+  (`hl.full`, `torch.full_like`, the number of a `torch.where`): an
+  integer past the dtype's range
   (`65580` for an int16, `4294967340` for an int32, `300` for a uint8 or
   an int8) or a float past it (`1e10`). The number is a scalar argument
   of the kernel or is written in the kernel, as the operand of
@@ -1485,13 +1487,36 @@ these labelled lines.
   - Pallas stores the integer wrapped (6 cells; 4294967340 on int32
     raises) and refuses the float (10 cells).
 
+  So does a fill with a written integer past the range, on the Triton
+  backend. On a B200, with `x` a uint8 tensor of three elements in a
+  block of four, `hl.full([tile], 300, dtype=x.dtype)`,
+  `torch.full_like(x[tile], 300)` and
+  `torch.where(flags[tile], x[tile], 300)` hold 44 in every element,
+  where eager's `torch.full`, `torch.full_like` and `torch.where` raise
+  (`value cannot be converted to type uint8_t without overflow`). A
+  reduction over the fill reduces the three 44s:
+  `(fill.float() - 300).sum(0)` is -768.0, and `(fill.float() /
+  300).prod(0)` the product of three quotients of 44 by 300. (18
+  kernels: the three forms stored, summed in the tile and in a dim of
+  three, as float32 and as float64, and multiplied in the tile.) The
+  other integer dtypes, a float past the range, a scalar argument and
+  the other backends were not measured for the fill.
+
   An arithmetic operand of such a number was not measured.
 - Since: on `main` when this entry was added, for reference mode and for
   the Triton and the CuTe backends: reference mode's 96 cells are the same
   there (the float's 24 raise), and the 38 that compile give the same
   elements, one by one; the store's 54 cells
   are the same there on both, cell for cell, and Pallas's store raises
-  for every float there and wraps the same integers. On Pallas the same
+  for every float there and wraps the same integers. The fill's 18
+  kernels hold a value at `9f249f95a` as well: 44 in the three that
+  store it, and the same sums and product over the `torch.where`. Over
+  `hl.full` and `torch.full_like` the sum is -1024.0 there and the
+  product that of four quotients (10 kernels): the lane past the three
+  elements is reduced as well, until "[triton] Fill an fp8 tile with
+  the value that eager converts the number to", which keeps the mask
+  of a reduction over a fill whose dtype does not hold its number. On
+  Pallas the same
   cells raise on `main` and the same give a value; seven of the values
   are others there, where `main` combines or compares a scalar argument
   with the elements before the conversion and the argument is now
@@ -1512,7 +1537,9 @@ these labelled lines.
   is which compiled kernels keep compiling: one that stores a number past
   the range for its wrapped value (a bit pattern above `2**31` into an
   int32) compiles on Triton and CuTe today, and a scalar argument takes
-  the same guard in every store of one.
+  the same guard in every store of one. The fill of a written number
+  is the store's case: eager's answer is the error, and refusing the
+  number takes away the kernels above, which compile today.
 - Pinned by: none.
 
 ## container-changed-in-place
@@ -4731,7 +4758,8 @@ these labelled lines.
   (`truediv`'s docstring: "the result stays fp32 ...; the consumer
   casts"). A store casts it, and so do the float tests `isnan`, `isinf`
   and `signbit`
-  (`TritonHandlerOpOverrides.float_test`). The arithmetic and the compares
+  (`TritonHandlerOpOverrides.float_test`) and a fill by `hl.full`
+  (`TritonBackend.filled_scalar_expr`). The arithmetic and the compares
   below do not: they compute with the fp32 quotient, and where that lies
   outside float16's range their result is not eager's. `x`, `y` and `two`
   are float16 tensors of six rows of eight columns that hold 65504 (the
@@ -4978,7 +5006,9 @@ these labelled lines.
   Gluon unit kernels (16), new-axis subscripts (4), an integer power's
   host check (1) and the example `grouped_gemm_jagged_persistent` (1).
 
-- Pinned by: `test/test_unsigned_index_operand.py::test_an_int8_element_times_an_index_is_computed_in_int64`.
+- Pinned by: `test/test_unsigned_index_operand.py::test_an_int8_element_times_an_index_is_computed_in_int64`;
+  the floor division by an int argument by
+  `test/test_triton_narrow_floor_division.py::test_an_element_by_an_int_argument_keeps_its_int64_quotient`.
 
 ## float-floor-division-on-pallas-tileir-flydsl
 
@@ -5831,7 +5861,9 @@ these labelled lines.
   an int16 tile (`-x`, `0 - x`, `x * -1`) whose result is stored into a
   wider tensor or shifted to the right, or that an extremum takes
   (`torch.clamp`, `torch.maximum`, `torch.minimum`) where the assembler
-  compares in 32 bits.
+  compares in 32 bits; under PyTorch 2.13.0 and 2.14.1 also the floor
+  division of an int16 tile by the number -1, which compiles to that
+  negation.
 - What is wrong: eager's negation of an int16 -32768 wraps to -32768, and
   the kernel's is +32768 where a wider value reads it. With `x` of int16
   and `out` of int64,
@@ -5846,9 +5878,16 @@ these labelled lines.
   stores 16384 for eager's -16384. `torch.where(-x[tile] > 0, 1, 0)` is
   eager's (the comparison is compiled without the negation), and so is
   every other value of `x` in these forms, -32767 and -1 among them, and
-  every value of an int8 and of an int32 `x`. Under Triton 3.8.0 with
-  PyTorch 2.14.1 and under Triton 3.9.0 with the nightly every cell above
-  is eager's on the B200.
+  every value of an int8 and of an int32 `x`. Under that build
+  `out[tile] = x[tile] // -1` stores 32768 and `(x[tile] // -1) >> 1`
+  stores 16384 for -32768 as well: the statements that PyTorch 2.13.0
+  and 2.14.1 write for the division, and the conversion of its quotient
+  to int16, fold to the same negation (the nightly's end in an
+  addition). A quotient that is stored into an int16 tensor, compared,
+  or divided again is eager's, and so is the shifted quotient by a
+  tensor or by an int argument of -1. Under Triton 3.8.0 with PyTorch
+  2.14.1 and under Triton 3.9.0 with the nightly every cell above is
+  eager's on the B200.
 
   The wrong step is the assembler's. The three Tritons compile the
   negation to the same PTX, `neg.s16` and then `cvt.s64.s16` (with
@@ -5911,7 +5950,10 @@ these labelled lines.
 - Pinned by: none on the CPU: the PTX is the same under the builds that
   are right and the one that is wrong, and only a device shows the
   number. `test/test_misc.py`,
-  `test_integer_clamp_by_literals_outside_the_dtype_equals_eager`,
+  `test_narrow_integer_quotients_wrap_as_their_dtype_does`, launches the
+  reproducer above and, where the device returns 32768 for it, holds
+  the two quotient cells to eager's number or to this entry's;
+  `test_integer_clamp_by_literals_outside_the_dtype_equals_eager`
   launches the extremum's reproducer once and, where the device returns
   -32768 for it, holds the three int16 cells above to eager's number or
   to this entry's.
@@ -6599,6 +6641,253 @@ these labelled lines.
   Judging it takes a census of the kernels whose text changes and device
   measurements of their values and timing.
 - Pinned by: none.
+
+## written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8
+
+- Area: a `-0.0` that a kernel writes as the value of a store, of a fill
+  (`hl.full`, `torch.full_like`, `Tensor.new_full`) or as the number of
+  a `torch.where` or a `masked_fill`, on the Triton backend under
+  Triton 3.7 and 3.8.
+- What is wrong: eager stores -0.0 and the kernel stores +0.0. Triton
+  3.7 and 3.8 build a constant that equals 0 as the null value of its
+  type (`scalar_constant` in `triton/language/semantic.py`), and -0.0
+  equals 0; Triton 3.9 does so for an integer type only, and is right.
+  With `x` and `out` of one float dtype and a float32 `w`, each of
+
+  ```python
+  out[tile] = -0.0
+  out[tile] = hl.full([tile], -0.0, dtype=out.dtype)
+  out[tile] = torch.full_like(x[tile], -0.0)
+  out[tile] = x[tile].new_full(x[tile].size(), -0.0)
+  out[tile] = torch.where(w[tile] > 0, -0.0, x[tile])
+  out[tile] = torch.where(w[tile] > 0, x[tile], -0.0)
+  out[tile] = x[tile].masked_fill(w[tile] > 0, -0.0)
+  ```
+
+  stores +0.0 where eager stores -0.0 on a B200 under Triton 3.8.0 and
+  under 3.7.1: for float16, bfloat16, float32 and float64 in all seven
+  (28 cells), and for `float8_e4m3fn` and `float8_e5m2` in the first to
+  the sixth (12 cells; the seventh was not measured for them). 40 of
+  the 56 cells measured are wrong; under Triton 3.9.0 none is. The
+  other 16 are arithmetic with the number in the four dtypes
+  (`x[tile] * -0.0`, `torch.copysign(x[tile], -0.0)`,
+  `torch.clamp(x[tile], max=-0.0)`, `(x[tile] - x[tile]) + -0.0`),
+  whose constant is written by its bits and is -0.0. So is a number
+  that is no zero and that an fp8 dtype rounds to -0.0, stored into a
+  tensor of that dtype (`out[tile] = -1e-100`): the store writes the
+  dtype's value by its bits, and only the number that is a zero as it
+  is written.
+- Since: on `main` when this entry was added; reproduced at `1b187725a`
+  on a B200 under Triton 3.8.0 and 3.7.1, in the same 40 cells.
+- Why deferred: the fix is known, the constant written by its bits as
+  the arithmetic's is, and it is not taken alone. A kernel's sum of
+  lanes that all hold -0.0 is -0.0 where eager's is +0.0, under every
+  Triton (`sum-of-negative-zeros-is-negative-zero`), and under Triton
+  3.7 and 3.8 the +0.0 of these writers hides that: with the fix a sum
+  or a mean over a tile that such a -0.0 fills turns from eager's +0.0
+  to -0.0 there, which is what Triton 3.9 computes on `main`. Measured
+  with the fix on a B200, float32, float16 and float64, a tile that its
+  block holds whole and one of three elements in a block of four: 27 of
+  36 cells turn (the sums of `torch.full_like`, `hl.full` and
+  `new_full` and the mean of `torch.full_like`, 24; the sum of a
+  `torch.where` whose every lane takes the number, whole, 3). The store
+  into an fp8 tensor alike: with its -0.0 written by its bits, the sum
+  and the mean of a whole tile that the kernel then loads from that
+  tensor, converted to float32, turn in 8 of 8 cells (the sum, stored
+  and under `torch.signbit`, and the mean; both dtypes). The sum's own
+  fix comes first, and it is in the lowering of every float sum: it
+  alters the generated code of every kernel with one, so judging it
+  takes comparisons of the generated PTX and of timing of its own.
+- Pinned by: `test/test_triton_narrow_floats.py`,
+  `test_a_float_written_for_an_fp8_tensor_is_rounded_once` (the text of
+  the store into an fp8 tensor); none for the other writers.
+
+## integer-number-stored-into-an-fp8-tensor
+
+- Area: an integer stored into a `float8_e4m3fn` or `float8_e5m2` tensor
+  that is an int argument of the kernel, on the Triton backend, or that
+  is written in the kernel and lies past the dtype's largest finite
+  value (448 and 57344), on the Triton and the CuTe backend; and a
+  float past that value, written or a float argument, on the Triton
+  backend. On the Triton backend also the fill of such a tensor
+  (`hl.full`, `torch.full_like`, the value beside the tensor in
+  `torch.where`) with an int argument, with a float argument or a
+  rounding of one past that value, and `hl.full` with an element of a
+  float16, bfloat16 or float32 tensor past it.
+- What is wrong: in `for tile in hl.tile(out.size(0)):` with `out` of
+  one of the two dtypes, on the Triton backend `out[tile] = n`
+  (`n: int`) does not compile, whatever `n` holds, and neither does
+  `out[tile] = 449` for
+  `float8_e4m3fn` or `out[tile] = 57345` for `float8_e5m2`: the store
+  hands the integer to Triton, which converts a float to an fp8 type and
+  no integer (`CompilationError: ... cannot cast int32[...] to <...,
+  fp8e4nv>`, from Triton's compiler for an NVIDIA target, without a
+  GPU). Eager stores the argument's value where the dtype holds it
+  (`out[0:2] = n` is 3.0 for 3) and refuses an integer past the dtype
+  (`RuntimeError: value cannot be converted to type c10::Float8_e4m3fn
+  without overflow`). A number written within the dtype's finite values,
+  an integer or a float, is stored as eager stores it.
+
+  A float past the largest finite value, written or a float argument,
+  compiles and is stored as Triton converts it, where eager refuses it
+  as it refuses the integer: on a B200, 60000.0, 1e9 and an infinity
+  are 448.0 in `float8_e4m3fn`, which has no infinity, and in
+  `float8_e5m2` 60000.0 is 57344.0 and 1e9 an infinity (a float number
+  stored there is an infinity from 61440 on, as a converted element
+  is).
+
+  A fill follows the store. With an int argument,
+  `hl.full([tile], n, dtype=out.dtype)`, `torch.full_like(out[tile], n)`
+  and `torch.where(flags[tile], n, out[tile])` do not compile, whatever
+  `n` holds (the same `cannot cast`), and neither does an expression of
+  int arguments (`n + 1`); eager fills with the argument's value where
+  the dtype holds it and refuses an integer past the dtype. With a
+  float argument past the dtype the fill compiles and has the value
+  that the store of such an argument has. `hl.full` also takes an
+  element of a float16, bfloat16 or float32 tensor
+  (`hl.full([tile], y[0], dtype=out.dtype)`), which it converts as the
+  elements of a tensor are converted to the dtype, where eager's
+  `torch.full` takes the element as a number and refuses one past the
+  dtype: on a B200 an infinity of a float16 or float32 `y` fills
+  `float8_e4m3fn` with 448.0, and 60000.0 of a float32 `y` fills
+  `float8_e5m2` with 57344.0. A rounding of a float argument that
+  fills the tile (`torch.sym_int(s)`) is converted in the same way:
+  for 1e9 it is 448.0 in `float8_e4m3fn` and an infinity in
+  `float8_e5m2`, where eager refuses the integer.
+  A fill with a number that is written past the dtype, and `hl.full`
+  with an element of a tensor of another dtype (float64, a bool or
+  integer dtype, the other fp8 dtype), are refused by name
+  (`BackendUnsupported: ... a fill of a torch.float8_e4m3fn tensor
+  with 449.0, which is past the largest finite value of the dtype`):
+  neither reaches this entry.
+
+  On the CuTe backend the written integer past the dtype compiles and
+  is stored where eager refuses it: on a B200, 449 is 448.0 and 100000
+  a NaN in `float8_e4m3fn`, 57345 is 57344.0 and 100000 an infinity in
+  `float8_e5m2`. An integer written within the dtype is right there.
+- Since: on `main` when this entry was added; reproduced at `9f249f95a`,
+  where the CuTe backend generates the same module for these stores,
+  and where the floats past the dtype are stored as well (the same
+  values, but 57344.0 for 1e9 in `float8_e5m2`). The fills with an int
+  argument do not compile at `9f249f95a` either. There `hl.full` with an
+  element of a float16, bfloat16 or float32 tensor compiles and fills
+  as Triton converts the element (448.0 for an infinity in
+  `float8_e4m3fn`, and 57344.0 in `float8_e5m2`, where eager fills with
+  the infinity), and a fill with a rounding of a float argument fills
+  with the argument (448.0 and 57344.0 for 1e9).
+- Why deferred: an argument's value is not known when the kernel is
+  compiled, and generated code cannot refuse it at run time. Converting
+  the argument gives every integer past the dtype a value where eager
+  refuses: the question that
+  `atomic-number-operand-outside-the-targets-dtype` leaves open for the
+  store into an integer tensor, whose answer also covers the float
+  argument, which compiles today and is converted. A written integer
+  past the dtype has no value in eager; refusing it by name is that
+  same decision for the store, since a written float past the dtype
+  compiles today. A fill's int argument is the store's question. An
+  element or a rounding past the dtype is the float argument's: the
+  kernel does not know the value when it is compiled, and it converts
+  it.
+- Pinned by: `test/test_triton_narrow_floats.py`,
+  `test_an_integer_past_an_fp8_dtype_is_stored_as_it_is_written` (the
+  written integer under Triton),
+  `test_a_float_stored_into_float8_e5m2_is_an_infinity_from_61440_on`
+  (the float store under Triton),
+  `test_an_int_argument_that_fills_an_fp8_tile_is_written_as_it_is`
+  (the fill with an int argument),
+  `test_a_value_that_fills_an_fp8_tile_is_converted_as_an_element_is`
+  and
+  `test_a_rounding_that_fills_an_fp8_tile_is_converted_as_an_fp64_element_is`
+  (the fill with an element and with a rounding),
+  `test_a_fill_with_a_number_past_an_fp8_dtype_is_refused` and
+  `test_an_element_that_triton_does_not_convert_is_refused` (the two
+  refusals).
+
+## sum-of-negative-zeros-is-negative-zero
+
+- Area: `torch.sum`, `Tensor.sum(dim)` and the mean of a float tile whose
+  lanes all hold -0.0 and that its block holds whole, on the Triton
+  backend; on the Pallas backend the sum and the mean of such a fill of
+  -0.0.
+- What is wrong: eager's sum of elements that are all -0.0 is +0.0. A
+  kernel's is -0.0 where every lane that the reduction reads holds
+  -0.0. With `x` of four float32 elements of -0.0,
+
+  ```python
+  for tile in hl.tile(x.size(0), block_size=4):
+      out[tile] = x[tile].sum()
+  ```
+
+  stores -0.0 for eager's +0.0 on a B200, under Triton 3.9.0, 3.8.0 and
+  3.7.1. With `x` of three elements under the same block size the
+  result is +0.0: the lane past the tile's extent is loaded as +0.0, so
+  the sign depends on whether the block size divides the extent.
+
+  Measured there with `x` of -0.0 and a positive `w`, for float32,
+  float16 and float64, a tile of four elements (whole) and one of three
+  (padded) in a block of four:
+
+  ```python
+  x[tile].sum()
+  torch.where(w[tile] > 0, -0.0, x[tile]).sum()
+  torch.full_like(x[tile], -0.0).sum()
+  hl.full([tile], -0.0, dtype=x.dtype).sum()
+  x[tile].new_full(x[tile].size(), -0.0).sum()
+  torch.full_like(x[tile], -0.0).mean()
+  ```
+
+  Under Triton 3.9.0, 18 of the 36 cells are -0.0 for eager's +0.0: the
+  six forms for the whole tile. For three elements all six are +0.0. A
+  fill of -0.0 follows the loaded tile in that since "[triton] Fill an
+  fp8 tile with the value that eager converts the number to": until
+  then it gave -0.0 with either extent, since the mask analysis took
+  -0.0 for the sum's identity and dropped the mask of the lane past
+  the extent, which holds -0.0 as well; it keeps that mask now. With
+  `x` of `float8_e4m3fn` or `float8_e5m2` and the tile converted to
+  float32 ahead of the reduction, 12 of 24 cells alike. Under Triton
+  3.8.0 and 3.7.1 a written -0.0 is +0.0
+  (`written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8`),
+  which hides the sign in the five forms with the number: there the
+  loaded whole tile alone is -0.0 (3 of the 36 cells and 2 of the 24).
+
+  A fill of an fp8 tile with a number that the dtype rounds to -0.0 and
+  float32 does not (-1e-9) is refused by name under Triton and does not
+  reach this; one that float32 rounds to -0.0 too (-1e-100) compiles as
+  it did, holds -0.0 under every Triton and reaches this for the whole
+  tile, as it did.
+
+  A tile that a kernel loads from a tensor into which it has stored a
+  number is a loaded tile. With `buf` of an fp8 dtype and
+  `buf[tile] = -1e-9`, which the dtype rounds to -0.0,
+  `buf[tile].to(torch.float32).sum()` and the mean of a whole tile are
+  -0.0 under the three Tritons (4 of 4 cells; +0.0 for three elements),
+  and so are they with -1e-100, and with the written -0.0 under Triton
+  3.9.0.
+
+  On the Pallas backend in interpret mode, on the CPU, with float32:
+  the sum and the mean of a fill of -0.0 (`hl.full`, `torch.full_like`)
+  are -0.0 for the whole tile and +0.0 for three elements; the sums of
+  the loaded tile and of the `torch.where` are +0.0 with either extent.
+  On the CuTe and the Metal backend the sum is
+  `cute.arch.warp_reduction_sum` and `helion_red.group_sum` of the
+  lanes, with +0.0 in a lane past the extent; neither was run.
+- Since: on `main` when this entry was added; reproduced at `1b187725a`
+  on a B200 (Triton) and on the CPU (Pallas), where the fill of -0.0
+  gives -0.0 for three elements as well, for all but the tile loaded
+  after the store of -1e-100. That store does not compile there
+  (Triton makes an fp64 constant of a number below 2**-126 and
+  converts no fp64 value to an fp8 type); the kernel has this sum since
+  the commit that added this entry, which stores the number as eager
+  does.
+- Why deferred: the fix is in the lowering of the reduction, an add of
+  +0.0 behind every float sum or a start value: it changes the
+  generated code of every kernel with a float sum that works today, so
+  judging it takes comparisons of the generated PTX and timing on a
+  quiet machine.
+- Pinned by: none for the whole tile. `test/test_masking.py`,
+  `test_mask_full_of_negative_zero`, and `test/test_fill_masks.py`,
+  `test_a_sum_over_a_fill_of_negative_zero_keeps_its_mask`, hold the
+  padded tile's +0.0.
 
 ## triton-explicit-range-scans-lose-the-logical-lane-domain
 

@@ -870,8 +870,10 @@ def test_triton_refuses_an_ldexp_that_reaches_pow(cpu_codegen: None) -> None:
         with pytest.raises(exc.BackendUnsupported) as info:
             _triton(fn, x, n, out)
         assert str(info.value).splitlines()[0].endswith(refused + product)
+    # The float x is scaled in float64, which libdevice's ldexp scales for
+    # every operand (``HelionTritonOverrides.ldexp``).
     assert _triton(_ldexp, single, counts, single) == [
-        "libdevice.ldexp(v, w.to(tl.int32))"
+        "tl.cast(libdevice.ldexp(tl.cast(v, tl.float64), w.to(tl.int32)), tl.float32)"
     ]
 
 
