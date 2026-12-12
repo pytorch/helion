@@ -168,6 +168,29 @@ def _positive_integer_shift_is_nonnegative(expression: sympy.Expr) -> bool:
     )
 
 
+def _simplify(expression: object) -> Any:  # noqa: ANN401
+    """``sympy.simplify(expression)``, called only on a compound expression:
+    simplify returns an atom (a symbol or a number) as it is, and the
+    relation analysis meets hundreds of thousands of atoms per kernel.
+    Untyped, as ``sympy.simplify`` is."""
+    if isinstance(expression, sympy.Basic) and expression.is_Atom:
+        return expression
+    return sympy.simplify(expression)
+
+
+def _is_symbol_plus(
+    expression: sympy.Basic, symbol: sympy.Basic, offset: int = 0
+) -> bool:
+    """Whether ``expression`` simplifies to ``symbol + offset``: never where
+    ``symbol`` is not among its free symbols, as it then does not vary with
+    ``symbol`` (no simplify needed)."""
+    return (
+        symbol in expression.free_symbols
+        # pyrefly: ignore [unsupported-operation]
+        and _simplify(expression - symbol - offset) == 0
+    )
+
+
 _MEMOIZED: list[functools._lru_cache_wrapper[object]] = []
 
 
@@ -228,11 +251,11 @@ def _is_provably_nonnegative(
             ):
                 continue
             # pyrefly: ignore [unsupported-operation]
-            remainder = sympy.simplify(expression - term)
+            remainder = _simplify(expression - term)
             if any(
                 _is_provably_nonnegative(
                     # pyrefly: ignore [unsupported-operation]
-                    sympy.simplify(remainder + coefficient * argument),
+                    _simplify(remainder + coefficient * argument),
                     prove_nonnegative,
                 )
                 for argument in primitive.args
@@ -246,9 +269,9 @@ def _is_provably_nonnegative(
             if quotient is None:
                 continue
             # pyrefly: ignore [unsupported-operation]
-            remainder = sympy.simplify(expression - term)
+            remainder = _simplify(expression - term)
             if isinstance(remainder, sympy.Integer) and _is_provably_nonnegative(
-                sympy.simplify(quotient[0] + remainder * quotient[1]),  # pyrefly: ignore [unsupported-operation]
+                _simplify(quotient[0] + remainder * quotient[1]),  # pyrefly: ignore [unsupported-operation]
                 prove_nonnegative,
             ):
                 # floor(n / d) + c >= 0 exactly when n + c*d >= 0 for
@@ -284,7 +307,7 @@ def _integer_expression(value: IntegerExpression, *, description: str) -> sympy.
 
 def _concrete_integer(value: IntegerExpression, *, description: str) -> int:
     """Require an integer expression to have no remaining parameters."""
-    expression = sympy.simplify(_integer_expression(value, description=description))
+    expression = _simplify(_integer_expression(value, description=description))
     if expression.free_symbols:
         raise ValueError(
             f"{description} is symbolic; substitute parameters before enumeration"
@@ -376,7 +399,7 @@ def _analyze_integer_expression(
         _base, divisor, offset = parsed
         result = sympy.Integer(0 if offset.is_zero is True else 1)
         # pyrefly: ignore [unsupported-operation]
-        exact = offset.is_zero is True or sympy.simplify(offset - divisor) == 0
+        exact = offset.is_zero is True or _simplify(offset - divisor) == 0
         return (result, result) if exact else (sympy.Integer(0), sympy.Integer(1))
 
     def combine(
@@ -418,10 +441,10 @@ def _analyze_integer_expression(
             if child is not None:
                 # pyrefly: ignore [unsupported-operation]
                 quotients = tuple(sympy.floor(item / modulus) for item in child)
-                if sympy.simplify(quotients[0] - quotients[1]) == 0:  # pyrefly: ignore [unsupported-operation]
+                if _simplify(quotients[0] - quotients[1]) == 0:  # pyrefly: ignore [unsupported-operation]
                     return (
-                        sympy.simplify(child[0] - quotients[0] * modulus),  # pyrefly: ignore [unsupported-operation]
-                        sympy.simplify(child[1] - quotients[0] * modulus),  # pyrefly: ignore [unsupported-operation]
+                        _simplify(child[0] - quotients[0] * modulus),  # pyrefly: ignore [unsupported-operation]
+                        _simplify(child[1] - quotients[0] * modulus),  # pyrefly: ignore [unsupported-operation]
                     )
             return sympy.Integer(0), modulus - 1
         if logical and value.func in (sympy.floor, sympy.ceiling):
@@ -456,7 +479,7 @@ def _analyze_integer_expression(
             if logical:
                 return combine(value.args, sympy.Add)
             if (collapsed := _exact_quotient_remainder_replacement(value)) is not None:
-                return bounds(sympy.simplify(collapsed))
+                return bounds(_simplify(collapsed))
             terms, intervals = list(value.args), []
             while terms:
                 term = terms.pop(0)
@@ -467,10 +490,10 @@ def _analyze_integer_expression(
                         # where each term holds a quotient: simplify makes none.
                         continue
                     # pyrefly: ignore [unsupported-operation]
-                    interval = quotient_bounds(sympy.simplify(term + other))
+                    interval = quotient_bounds(_simplify(term + other))
                     if (
                         interval is None
-                        and (reverse := quotient_bounds(sympy.simplify(-term - other)))  # pyrefly: ignore [unsupported-operation]
+                        and (reverse := quotient_bounds(_simplify(-term - other)))  # pyrefly: ignore [unsupported-operation]
                         is not None
                     ):
                         interval = -reverse[1], -reverse[0]
@@ -492,9 +515,7 @@ def _analyze_integer_expression(
                     interval = bounds(cast("sympy.Expr", item))
                     if interval is None:
                         return None
-                    products = tuple(
-                        sympy.simplify(a * b) for a in result for b in interval
-                    )
+                    products = tuple(_simplify(a * b) for a in result for b in interval)
                     if any(not product.is_number for product in products):
                         return None
                     result = min(products), max(products)
@@ -540,8 +561,8 @@ def _analyze_integer_expression(
         )
         rebuilt = cast("sympy.Expr", rebuilt)
         interval = bounds(rebuilt)
-        if interval is not None and sympy.simplify(interval[1] - interval[0]) == 0:  # pyrefly: ignore[unsupported-operation]
-            return sympy.simplify(interval[0])
+        if interval is not None and _simplify(interval[1] - interval[0]) == 0:  # pyrefly: ignore[unsupported-operation]
+            return _simplify(interval[0])
         if rebuilt.func in (sympy.Mod, PythonMod) and len(children) == 2:
             child = bounds(cast("sympy.Expr", children[0]))
             in_range = (
@@ -549,7 +570,7 @@ def _analyze_integer_expression(
                 and children[1].is_integer is True  # pyrefly: ignore [missing-attribute]
                 and _is_provably_nonnegative(child[0], None)
                 and _is_provably_nonnegative(
-                    sympy.simplify(children[1] - 1 - child[1]),  # pyrefly: ignore [unsupported-operation]
+                    _simplify(children[1] - 1 - child[1]),  # pyrefly: ignore [unsupported-operation]
                     None,  # pyrefly: ignore [unsupported-operation]
                 )
             )
@@ -557,7 +578,7 @@ def _analyze_integer_expression(
         if rebuilt.has(sympy.Mod, PythonMod):
             return rebuilt
         if rebuilt.func not in (sympy.Min, sympy.Max):
-            return sympy.simplify(rebuilt)
+            return _simplify(rebuilt)
         intervals = tuple(bounds(cast("sympy.Expr", child)) for child in children)
         if None in intervals:
             return rebuilt
@@ -745,7 +766,7 @@ def _domain_contains_axes(
 ) -> bool:
     counts = domain.axis_count_expressions
     return all(
-        axis in counts and sympy.simplify(counts[axis] - count) == 0
+        axis in counts and _simplify(counts[axis] - count) == 0
         for axis, count in contained.axis_counts_items
     )
 
@@ -754,7 +775,7 @@ def _positional_axis_renaming(
     current: CoordinateDomain, replacement: CoordinateDomain
 ) -> dict[int, int] | None:
     if len(current.axis_order) != len(replacement.axis_order) or any(
-        sympy.simplify(left - right) != 0
+        _simplify(left - right) != 0
         for left, right in zip(current.shape_expr, replacement.shape_expr, strict=True)
     ):
         return None
@@ -780,7 +801,7 @@ def _scalar_point_expression(piece: _CoordinateRelationPiece) -> sympy.Expr | No
         return None
     _axis, begin, end, step = piece.target_ranges[0]
     # pyrefly: ignore [unsupported-operation]
-    return begin if step == 1 and sympy.simplify(end - begin) == 1 else None
+    return begin if step == 1 and _simplify(end - begin) == 1 else None
 
 
 def _total_relation(
@@ -972,7 +993,7 @@ def _without_emptying_clips(
             if (
                 not edge.free_symbols
                 # pyrefly: ignore [unsupported-operation]
-                and sympy.simplify((unclipped if below else end) - point - 1) == 0
+                and _simplify((unclipped if below else end) - point - 1) == 0
             ):
                 break
         else:
@@ -1171,7 +1192,7 @@ class CoordinateRelation:
         for piece in self.pieces:
             if any(
                 # pyrefly: ignore [unsupported-operation]
-                step != 1 or sympy.simplify(end - begin) != 1
+                step != 1 or _simplify(end - begin) != 1
                 for _axis, begin, end, step in (
                     piece.source_bounds_items + piece.target_ranges
                 )
@@ -1351,7 +1372,7 @@ class CoordinateRelation:
                 eliminated_symbol = coordinate_axis_symbol(eliminated_axis)
                 if target_step != 1:
                     return None
-                width_expression = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                width_expression = _simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
                 if width_expression == 1 and (
                     floor_range := _projected_floor_range(
                         begin,
@@ -1364,7 +1385,7 @@ class CoordinateRelation:
                     continue
                 expanded_begin = sympy.expand(begin)
                 stride_expression = expanded_begin.coeff(eliminated_symbol)
-                base_expression = sympy.simplify(
+                base_expression = _simplify(
                     expanded_begin - stride_expression * eliminated_symbol
                 )
                 if (
@@ -1386,10 +1407,10 @@ class CoordinateRelation:
                     source_step == 1
                     and stride == 1
                     and width == 1
-                    and sympy.simplify(source_begin) == 0
-                    and sympy.simplify(source_end - source_count) == 0  # pyrefly: ignore[unsupported-operation]
-                    and sympy.simplify(base_expression) == 0
-                    and sympy.simplify(target_count - source_count) == 0  # pyrefly: ignore[unsupported-operation]
+                    and _simplify(source_begin) == 0
+                    and _simplify(source_end - source_count) == 0  # pyrefly: ignore[unsupported-operation]
+                    and _simplify(base_expression) == 0
+                    and _simplify(target_count - source_count) == 0  # pyrefly: ignore[unsupported-operation]
                 ):
                     target_ranges.append(
                         (
@@ -1413,8 +1434,8 @@ class CoordinateRelation:
                 target_ranges.append(
                     (
                         target_axis,
-                        sympy.simplify(base_expression + concrete_begin * stride),
-                        sympy.simplify(base_expression + final_source * stride + width),
+                        _simplify(base_expression + concrete_begin * stride),
+                        _simplify(base_expression + final_source * stride + width),
                         1 if width == stride * source_step else stride * source_step,
                     )
                 )
@@ -1507,14 +1528,8 @@ class CoordinateRelation:
                     for source_axis, source_count in source_counts.items()
                     if source_count == count
                     and source_axis not in (source for _target, source in retained_axes)
-                    and sympy.simplify(  # pyrefly: ignore[unsupported-operation]
-                        begin - coordinate_axis_symbol(source_axis)  # pyrefly: ignore [unsupported-operation]
-                    )
-                    == 0
-                    and sympy.simplify(  # pyrefly: ignore[unsupported-operation]
-                        end - coordinate_axis_symbol(source_axis) - 1  # pyrefly: ignore [unsupported-operation]
-                    )
-                    == 0
+                    and _is_symbol_plus(begin, coordinate_axis_symbol(source_axis))
+                    and _is_symbol_plus(end, coordinate_axis_symbol(source_axis), 1)
                 ),
                 None,
             )
@@ -1693,8 +1708,8 @@ class CoordinateRelation:
         for piece in self.pieces:
             _axis, begin, end, step = piece.source_bounds_items[0]
             shifted_begin, shifted_end = (
-                sympy.simplify(begin + offset),
-                sympy.simplify(end + offset),
+                _simplify(begin + offset),
+                _simplify(end + offset),
             )
             if not _is_provably_nonnegative(
                 shifted_begin, None
@@ -1706,8 +1721,8 @@ class CoordinateRelation:
                     tuple(
                         (
                             axis,
-                            sympy.simplify(low.xreplace(substitutions)),
-                            sympy.simplify(high.xreplace(substitutions)),
+                            _simplify(low.xreplace(substitutions)),
+                            _simplify(high.xreplace(substitutions)),
                             target_step,
                         )
                         for axis, low, high, target_step in piece.target_ranges
@@ -1833,7 +1848,7 @@ class CoordinateRelation:
                     strict=True,
                 ):
                     width = _simplify_integer_quotients(
-                        sympy.simplify(
+                        _simplify(
                             # pyrefly: ignore [unsupported-operation]
                             _normalize_integer_rounding(left_range[2])
                             - _normalize_integer_rounding(left_range[1])
@@ -1869,7 +1884,7 @@ class CoordinateRelation:
             self.source_domain,
         ) and all(
             all(
-                step == 1 and sympy.simplify(end - begin) == 1  # pyrefly: ignore [unsupported-operation]
+                step == 1 and _simplify(end - begin) == 1  # pyrefly: ignore [unsupported-operation]
                 for _axis, begin, end, step in piece.target_ranges
             )
             and _target_ranges_are_valid(
@@ -1899,13 +1914,13 @@ class CoordinateRelation:
             target_axis == expected_target_axis
             and step == 1
             # FloorDiv and Mod as floor: ``8 * (x // 8) + x % 8`` is ``x``.
-            and sympy.simplify(
+            and _simplify(
                 (begin - coordinate_axis_symbol(source_axis))  # pyrefly: ignore[unsupported-operation]
                 .replace(FloorDiv, lambda a, b: sympy.floor(a / b))
                 .rewrite(sympy.floor)
             )
             == 0
-            and sympy.simplify(end - begin) == 1  # pyrefly: ignore[unsupported-operation]
+            and _simplify(end - begin) == 1  # pyrefly: ignore[unsupported-operation]
             for source_axis, expected_target_axis, (
                 target_axis,
                 begin,
@@ -1938,7 +1953,7 @@ class CoordinateRelation:
             if len(piece.target_ranges) != 1 or piece.target_ranges[0][3] != 1:
                 return None
             # pyrefly: ignore [unsupported-operation]
-            return sympy.simplify(piece.target_ranges[0][2] - 1)
+            return _simplify(piece.target_ranges[0][2] - 1)
 
         return _max_by_source_cell(mapped, values.target_domain, maximum)
 
@@ -1966,7 +1981,7 @@ class CoordinateRelation:
         if (
             order.source_bounds_items != _full_bounds(ordinal_by_target.source_domain)
             or ordinal_step != 1
-            or sympy.simplify(ordinal_end - ordinal) != 1  # pyrefly: ignore[unsupported-operation]
+            or _simplify(ordinal_end - ordinal) != 1  # pyrefly: ignore[unsupported-operation]
         ):
             return None
         affine = _static_affine_coefficients(ordinal, domain=self.target_domain)
@@ -1981,7 +1996,7 @@ class CoordinateRelation:
             """The ordinal at the piece's upper corner over the cell ``bounds``."""
             total: sympy.Expr = sympy.Integer(constant)
             for axis, begin, end, step in piece.target_ranges:
-                width = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                width = _simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
                 if step == 1:
                     last = end - 1  # pyrefly: ignore[unsupported-operation]
                 elif isinstance(width, sympy.Integer):
@@ -2040,7 +2055,7 @@ class CoordinateRelation:
             _axis, begin, end, step = piece.target_ranges[0]
             if (
                 step != 1
-                or sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                or _simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
                 != 1
             ):
                 return None
@@ -2108,18 +2123,18 @@ class CoordinateRelation:
             if (
                 left_step != right_step
                 or left_step != 1
-                or sympy.simplify(left_end - left_value) != 1  # pyrefly: ignore [unsupported-operation]
-                or sympy.simplify(right_end - right_value) != 1  # pyrefly: ignore [unsupported-operation]
+                or _simplify(left_end - left_value) != 1  # pyrefly: ignore [unsupported-operation]
+                or _simplify(right_end - right_value) != 1  # pyrefly: ignore [unsupported-operation]
             ):
                 return False
             difference = _logical_expression_bounds(
                 # pyrefly: ignore [unsupported-operation]
-                sympy.simplify(left_value - right_value),
+                _simplify(left_value - right_value),
                 domain=left.source_domain,
                 source_bounds=bounds,
             )
             if difference is None or not _is_provably_nonnegative(
-                sympy.simplify(-difference[1] - 1),  # pyrefly: ignore [unsupported-operation]
+                _simplify(-difference[1] - 1),  # pyrefly: ignore [unsupported-operation]
                 None,  # pyrefly: ignore [unsupported-operation]
             ):
                 return False
@@ -2217,11 +2232,11 @@ def _scalar_relation_is_nondecreasing(relation: CoordinateRelation) -> bool:
             or begin >= end
             or source_step != 1
             or target_step != 1
-            or sympy.simplify(value_end - value) != 1  # pyrefly: ignore [unsupported-operation]
+            or _simplify(value_end - value) != 1  # pyrefly: ignore [unsupported-operation]
             or (previous_last is not None and first < previous_last)
             or (
                 end - begin > 1
-                and _monotonicity(sympy.simplify(value), source_symbol) not in (0, 1)
+                and _monotonicity(_simplify(value), source_symbol) not in (0, 1)
             )
         ):
             return False
@@ -2497,7 +2512,7 @@ class Incidence:
             )
             count_by_key = _constant_value_map(
                 items_by_key.source_domain,
-                sympy.simplify(fan_in),
+                _simplify(fan_in),
                 other_axes=items_by_key.target_domain.axis_order,
             )
         if keys_by_item is None:
@@ -2942,7 +2957,7 @@ class Incidence:
                         for expression in (start, stop)
                     )
                     if None in bounds or any(
-                        sympy.simplify(value[1] - value[0]) != 0  # pyrefly: ignore [unsupported-operation]
+                        _simplify(value[1] - value[0]) != 0  # pyrefly: ignore [unsupported-operation]
                         for value in bounds
                         if value is not None
                     ):
@@ -3048,7 +3063,7 @@ def _source_extremes(
         if step == 1:
             stop = (
                 end
-                if sympy.simplify(end - counts[axis]) == 0
+                if _simplify(end - counts[axis]) == 0
                 else sympy.Min(end, counts[axis])
             )
             # pyrefly: ignore [unsupported-operation]
@@ -3228,7 +3243,7 @@ def _aligned_block(
         return target_range
     (symbol,) = moving
     stride = sympy.expand(begin).coeff(symbol)
-    width = sympy.simplify(end - begin)  # pyrefly: ignore [unsupported-operation]
+    width = _simplify(end - begin)  # pyrefly: ignore [unsupported-operation]
     if (
         not stride.is_Integer
         or symbol in sympy.expand(begin - stride * symbol).free_symbols
@@ -3297,9 +3312,9 @@ def _rectangular_fiber_spec(
             if axis != other_axis or step != 1 or other_step != 1:
                 continue
             # pyrefly: ignore [unsupported-operation]
-            left_first = sympy.simplify(end - other_begin) == 0
+            left_first = _simplify(end - other_begin) == 0
             # pyrefly: ignore [unsupported-operation]
-            right_first = sympy.simplify(other_end - begin) == 0
+            right_first = _simplify(other_end - begin) == 0
             hull = (begin, other_end) if left_first else (other_begin, end)
             if not (left_first or right_first):
                 hull = _interval_hull(
@@ -3349,7 +3364,7 @@ def _rectangular_fiber_spec(
             step == 1
             and _is_provably_nonnegative(-begin, prove_nonnegative)
             and _is_provably_nonnegative(
-                sympy.simplify(end - target_count), prove_nonnegative
+                _simplify(end - target_count), prove_nonnegative
             )
         ):
             full_targets.append(target_axis)
@@ -3357,7 +3372,7 @@ def _rectangular_fiber_spec(
         interval = _single_axis_interval(begin, end, domain=normalized.source_domain)
         if interval is not None:
             source_axis, stride, offset, width = interval
-            remaining = sympy.simplify(
+            remaining = _simplify(
                 target_count
                 - width * normalized.source_domain.axis_count_expressions[source_axis]
             )
@@ -3377,7 +3392,7 @@ def _rectangular_fiber_spec(
         source_axes = tuple(source_symbols.keys() & begin.free_symbols)
         if (
             step != 1
-            or sympy.simplify(end - begin) != 1  # pyrefly: ignore [unsupported-operation]
+            or _simplify(end - begin) != 1  # pyrefly: ignore [unsupported-operation]
             or len(source_axes) != 1
             or source_symbols[source_axes[0]] in used_sources
         ):
@@ -3387,11 +3402,10 @@ def _rectangular_fiber_spec(
         quotient = _static_integer_quotient(begin)
         width = (
             1
-            if sympy.simplify(begin - source_symbol) == 0  # pyrefly: ignore [unsupported-operation]
+            if _is_symbol_plus(begin, source_symbol)
             else (
                 quotient[1]
-                if quotient is not None
-                and sympy.simplify(quotient[0] - source_symbol) == 0  # pyrefly: ignore [unsupported-operation]
+                if quotient is not None and _is_symbol_plus(quotient[0], source_symbol)
                 else None
             )
         )
@@ -3538,7 +3552,7 @@ class KeyPartition:
         counts = _full_point_map(
             coarse_domain,
             CoordinateDomain.scalar(capacity + 1, axis=count_axis, kind="value"),
-            (sympy.simplify(fiber),),
+            (_simplify(fiber),),
         )
         return cls._from_constructed(fine_by_coarse, coarse_by_fine, counts)
 
@@ -3763,7 +3777,7 @@ def _in_domain_point_support(
     }
     for target_axis, begin, end, step in piece.target_ranges:
         # pyrefly: ignore [unsupported-operation]
-        if step != 1 or sympy.simplify(end - begin) != 1:
+        if step != 1 or _simplify(end - begin) != 1:
             return None
         if not begin.free_symbols:
             if not isinstance(begin, sympy.Integer):
@@ -3849,7 +3863,7 @@ def _separable_converse(relation: CoordinateRelation) -> CoordinateRelation | No
                 if arguments & used or step != 1
                 else _factor_inverse(
                     begin,
-                    sympy.simplify(end - begin),  # pyrefly: ignore [unsupported-operation]
+                    _simplify(end - begin),  # pyrefly: ignore [unsupported-operation]
                     {argument: preimage[argument] for argument in arguments},
                     coordinate_axis_symbol(axis),
                     source,
@@ -4095,9 +4109,9 @@ def _key_major_order(
     spans = []
     for begin, end, step in ranges:
         # pyrefly: ignore [unsupported-operation]
-        offset = sympy.simplify(begin - base)
+        offset = _simplify(begin - base)
         # pyrefly: ignore [unsupported-operation]
-        count = sympy.simplify(_ceil_div(end - begin, step))
+        count = _simplify(_ceil_div(end - begin, step))
         if (
             step <= 0
             or not isinstance(offset, sympy.Integer)
@@ -4136,7 +4150,7 @@ def _key_major_order(
     if keys is None or not keys.is_total_function():
         return fiber_size, None
     # pyrefly: ignore [unsupported-operation]
-    begin = sympy.simplify(base + spans[0][0])
+    begin = _simplify(base + spans[0][0])
     segment_count = len(spans)
     grouped_domain = CoordinateDomain.scalar(
         item_domain.size,
@@ -4163,7 +4177,7 @@ def _key_major_order(
         key = _scalar_point_expression(piece)
         if key is None:
             return fiber_size, None
-        delta = sympy.simplify(item - begin.xreplace({key_symbol: key}))
+        delta = _simplify(item - begin.xreplace({key_symbol: key}))
         segment = FloorDiv(delta, segment_stride) if segment_count > 1 else 0
         # pyrefly: ignore [unsupported-operation]
         within_delta = delta - segment * segment_stride
@@ -4342,7 +4356,7 @@ def _target_ranges_are_valid(
         if step <= 0 or (clipped and step != 1):
             return False
         # pyrefly: ignore [unsupported-operation]
-        count = sympy.simplify(_ceil_div(end - begin, step))
+        count = _simplify(_ceil_div(end - begin, step))
         bounds = tuple(
             _logical_expression_bounds(
                 expression, domain=source_domain, source_bounds=source_bounds
@@ -4406,22 +4420,22 @@ def _relation_piece_covers(
     for axis, begin, end, step in required.target_ranges:
         available_begin, available_end, available_step = available_ranges[axis]
         if available_step != 1:
-            phase = sympy.simplify(begin - available_begin)  # pyrefly: ignore[unsupported-operation]
+            phase = _simplify(begin - available_begin)  # pyrefly: ignore[unsupported-operation]
             if (
                 step % available_step != 0
-                or sympy.simplify(sympy.Mod(phase, available_step)) != 0
+                or _simplify(sympy.Mod(phase, available_step)) != 0
             ):
                 return False
         if (
-            sympy.simplify(available_begin) == 0
-            and sympy.simplify(  # pyrefly: ignore[unsupported-operation]
+            _simplify(available_begin) == 0
+            and _simplify(  # pyrefly: ignore[unsupported-operation]
                 available_end - target_domain.axis_count_expressions[axis]  # pyrefly: ignore[unsupported-operation]
             )
             == 0
         ):
             continue
-        begin_delta = sympy.simplify(begin - available_begin)  # pyrefly: ignore[unsupported-operation]
-        end_delta = sympy.simplify(available_end - end)  # pyrefly: ignore[unsupported-operation]
+        begin_delta = _simplify(begin - available_begin)  # pyrefly: ignore[unsupported-operation]
+        end_delta = _simplify(available_end - end)  # pyrefly: ignore[unsupported-operation]
         if (
             begin_delta.is_nonnegative is not True
             or end_delta.is_nonnegative is not True
@@ -4438,7 +4452,7 @@ def _single_axis_interval(
 ) -> tuple[int, int, int, int] | None:
     """Recognize ``[stride * axis + offset, ... + width)`` exactly."""
     affine = _static_affine_coefficients(begin, domain=domain)
-    width_expression = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+    width_expression = _simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
     if (
         affine is None
         or width_expression.free_symbols
@@ -4465,7 +4479,7 @@ def _static_affine_coefficients(
     coefficients: dict[int, int] = {}
     for axis in domain.axis_order:
         symbol = coordinate_axis_symbol(axis)
-        coefficient = sympy.simplify(expanded.coeff(symbol))
+        coefficient = _simplify(expanded.coeff(symbol))
         if coefficient.free_symbols or coefficient.is_integer is not True:
             return None
         value = int(coefficient)
@@ -4473,7 +4487,7 @@ def _static_affine_coefficients(
             return None
         coefficients[axis] = value
         remainder -= coefficient * symbol  # pyrefly: ignore[unsupported-operation]
-    remainder = sympy.simplify(remainder)
+    remainder = _simplify(remainder)
     if remainder.free_symbols or remainder.is_integer is not True:
         return None
     return coefficients, int(remainder)
@@ -4499,7 +4513,7 @@ def _linearize_fibers(
     target_axis, expression, end, step = order_piece.target_ranges[0]
     affine = _static_affine_coefficients(expression, domain=incidence.target_domain)
     # pyrefly: ignore [unsupported-operation]
-    if step != 1 or sympy.simplify(end - expression) != 1 or affine is None:
+    if step != 1 or _simplify(end - expression) != 1 or affine is None:
         return None
     coefficients, offset = affine
     pieces = []
@@ -4508,7 +4522,7 @@ def _linearize_fibers(
         ranked = []
         for axis, begin, stop, axis_step in piece.target_ranges:
             # pyrefly: ignore [unsupported-operation]
-            extent = sympy.simplify(_ceil_div(stop - begin, axis_step))
+            extent = _simplify(_ceil_div(stop - begin, axis_step))
             if (
                 extent.free_symbols
                 or not isinstance(extent, sympy.Integer)
@@ -4537,8 +4551,8 @@ def _linearize_fibers(
                 (
                     (
                         target_axis,
-                        sympy.simplify(start),
-                        sympy.simplify(start + span),
+                        _simplify(start),
+                        _simplify(start + span),
                         output_step,
                     ),
                 ),
@@ -4577,7 +4591,7 @@ def _single_axis_floor_point(
         if quotient is None
         else _static_affine_coefficients(quotient[0], domain=domain)
     )
-    output_offset = sympy.simplify(expression - floor_term)  # pyrefly: ignore [unsupported-operation]
+    output_offset = _simplify(expression - floor_term)  # pyrefly: ignore [unsupported-operation]
     if (
         quotient is None
         or affine is None
@@ -4637,7 +4651,7 @@ def _point_expression_preimage(
             None,
         )
         coefficient = sympy.expand(expression).coeff(symbol)
-        offset = sympy.simplify(expression - coefficient * symbol)
+        offset = _simplify(expression - coefficient * symbol)
         if (
             axis is not None
             and coefficient.is_integer is True
@@ -4718,7 +4732,7 @@ def _compose_point_relations(
         step != 1
         or (
             end != begin + 1  # pyrefly: ignore[unsupported-operation]
-            and sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+            and _simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
             != 1
         )
         for piece in first.pieces
@@ -4849,9 +4863,9 @@ def _integer_partition_expressions_equal(
 ) -> bool:
     """Compare integer expressions after canonical quotient simplification."""
     difference = _simplify_integer_quotients(
-        sympy.simplify(sympy.sympify(left) - sympy.sympify(right))
+        _simplify(sympy.sympify(left) - sympy.sympify(right))
     )
-    return sympy.simplify(difference) == 0
+    return _simplify(difference) == 0
 
 
 def _normalize_integer_rounding(expression: sympy.Expr) -> sympy.Expr:
@@ -4883,7 +4897,7 @@ def _normalize_integer_rounding(expression: sympy.Expr) -> sympy.Expr:
         else:
             # pyrefly: ignore [unsupported-operation]
             remainder += term
-    return sympy.simplify(
+    return _simplify(
         integer_part + sympy.floor(remainder / divisor)  # pyrefly: ignore[bad-argument-type, unsupported-operation]
     )
 
@@ -4941,11 +4955,11 @@ def _static_quotient_difference(
         return None
     base, denominator = negative
     # pyrefly: ignore [unsupported-operation]
-    offset = sympy.simplify(positive[0] - base)
+    offset = _simplify(positive[0] - base)
     if (
         offset.is_integer is not True
         or offset.is_nonnegative is not True
-        or sympy.simplify(denominator - offset).is_nonnegative is not True
+        or _simplify(denominator - offset).is_nonnegative is not True
     ):
         return None
     return base, denominator, offset
@@ -4978,8 +4992,8 @@ def _exact_quotient_remainder_replacement(expression: sympy.Expr) -> sympy.Expr 
                 quotient_index == modulo_index
                 or quotient is None
                 or quotient[1] != int(modulus)  # pyrefly: ignore [bad-argument-type]
-                or sympy.simplify(candidate_coefficient - coefficient * modulus) != 0
-                or sympy.simplify(sympy.Mod(quotient[0], modulus) - modulo) != 0  # pyrefly: ignore [unsupported-operation]
+                or _simplify(candidate_coefficient - coefficient * modulus) != 0
+                or _simplify(sympy.Mod(quotient[0], modulus) - modulo) != 0  # pyrefly: ignore [unsupported-operation]
             ):
                 continue
             return sympy.Add(
@@ -5021,11 +5035,11 @@ def _simplify_integer_quotients(expression: sympy.Expr) -> sympy.Expr:
                     if right_coefficient != -left_coefficient:
                         continue
                     difference = _static_quotient_difference(
-                        sympy.simplify(left_quotient - right_quotient)
+                        _simplify(left_quotient - right_quotient)
                     )
                     if (
                         difference is not None
-                        and sympy.simplify(difference[2] - difference[1]) == 0  # pyrefly: ignore [unsupported-operation]
+                        and _simplify(difference[2] - difference[1]) == 0  # pyrefly: ignore [unsupported-operation]
                     ):
                         replacement = sympy.Add(
                             *(
@@ -5040,7 +5054,7 @@ def _simplify_integer_quotients(expression: sympy.Expr) -> sympy.Expr:
                     break
         if replacement is None:
             break
-        simplified = sympy.simplify(replacement)
+        simplified = _simplify(replacement)
         if simplified == result:
             break
         result = simplified
@@ -5051,16 +5065,16 @@ def _simplify_integer_quotients(expression: sympy.Expr) -> sympy.Expr:
             smaller = node.func in (sympy.Min, SymbolicMin)
             if all(
                 _is_provably_nonnegative(
-                    sympy.simplify(other - candidate if smaller else candidate - other),
+                    _simplify(other - candidate if smaller else candidate - other),
                     None,
                 )
                 for other in node.args
                 if other != candidate
             ):
                 return _simplify_integer_quotients(
-                    sympy.simplify(result.xreplace({node: candidate}))
+                    _simplify(result.xreplace({node: candidate}))
                 )
-    return sympy.simplify(result)
+    return _simplify(result)
 
 
 def _ceil_div(
@@ -5741,7 +5755,7 @@ def task_interval(
         counts = domain.axis_count_expressions
         if span.axis not in counts:
             return None
-        if sympy.simplify(counts[span.axis] - 1) != 0:
+        if _simplify(counts[span.axis] - 1) != 0:
             # pyrefly: ignore [unsupported-operation]
             lo = lo + coordinate_axis_symbol(span.axis) * size
         elif lo == 0 and _nonnegative(size - access.tensor_shape[dim]):
