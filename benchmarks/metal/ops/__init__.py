@@ -37,7 +37,8 @@ differentiates; and
 every kernel uses the same timing budgets, where ``benchmarks/run.py`` raises
 gemm's ``--rep`` to 3000 ms; and grouped_gemm's ``helion`` runs a kernel of
 this package (``_grouped_gemm_grid``) rather than the example's, so that its
-config chooses the launch (see ``grouped_gemm.py``); qmm_affine4's runs
+config chooses the launch, and it reads the groups' row offsets as an
+input built outside timing (see ``grouped_gemm.py``); qmm_affine4's runs
 ``_affine_qmm_rounded`` rather than the LLM study's ``affine_qmm``, so that
 its many-row cells multiply fp16 operands as MLX's do (see its docstring);
 and int4_gemm's runs ``_int4_gemm_metal``, the example's kernel without the
