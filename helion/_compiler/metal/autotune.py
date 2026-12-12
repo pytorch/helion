@@ -523,9 +523,13 @@ class _Candidate:
     #: The storages of ``tensors``: samples of two candidates that share one
     #: run in the order they were queued.
     storages: frozenset[int] = dataclasses.field(init=False, default=frozenset())
+    #: The tensors found in the callable, kept behind the wait for the marker
+    #: and the link ahead of each call (:meth:`_Session._time`).
+    found: list[torch.Tensor] = dataclasses.field(init=False, default_factory=list)
 
     def __post_init__(self) -> None:
         self.storages = frozenset(t.untyped_storage().data_ptr() for t in self.tensors)
+        self.found = list(self.tensors)
 
     @property
     def sample_ms(self) -> float:
@@ -618,14 +622,30 @@ class _Session:
         bound = bool(candidate.tensors)
         if not bound:
             # Nothing ties the call to the feed: the stream waits for the
-            # feed, and the call is timed from a feed of one iteration per
-            # thread after the wait.  The GPU idles for the wait (~0.1ms), as
-            # it does between synchronized calls; the call's command buffer
-            # starts a few microseconds after the marker's ends (M4 Max).
+            # feed, and the call is timed from a marker after the wait, a feed
+            # of one iteration per thread.  The GPU idles for the wait (~0.1ms
+            # on an M4 Max, ~0.5ms on an M5), as it does between synchronized
+            # calls.  Nothing orders the call's command buffer after the
+            # marker's either: the call may start first, and the marker, held
+            # back behind the call's threads, then ends late (an M5 read a
+            # 0.24ms call at 0.16ms).  So a link, another such feed, runs
+            # ahead of the call.  The marker and the link both bind the
+            # tensors found in the callable, with the sink in any slot left,
+            # so Metal orders the link after the marker; and it orders after
+            # the link every dispatch of the call in the command encoder they
+            # share (whose dispatches run in order, an aten operator's fill
+            # among them) or that binds one of those tensors.  Work that does
+            # neither (it starts in another command buffer, as after a timing
+            # event the callable records, or in another encoder, on tensors
+            # the timer did not find) can still start before the marker ends:
+            # its time is missed while it overlaps the one-iteration marker,
+            # or longer if it holds the marker back behind its threads.
+            # ``_wait_gap`` takes the link off.
             start.wait()
-            self.feed.run(1)
+            self.feed.run(1, candidate.found)
             start = _event()
             start.record()
+            self.feed.run(1, candidate.found)
         dispatches: list[list[object]] = []
         if bound:
             with recording_dispatches() as dispatches:

@@ -419,6 +419,79 @@ class TestMetalAutotuneTimingSamples(unittest.TestCase):
             any(nested(c, inner) for c in nested(rebenchmark.__code__, outer))
         )
 
+    def test_a_call_behind_the_wait_follows_a_link(self) -> None:
+        """Behind the wait a call is timed from a one-iteration marker, and a
+        one-iteration link that binds the marker's buffer and the tensors
+        found in the callable runs right ahead of the call, so the call's
+        work in the link's encoder or on those tensors cannot start before
+        the marker ends; a bound call follows its feed alone."""
+        session = _session()
+        (candidate,) = session.candidates
+        log: list[object] = []
+
+        class Event(_StubEvent):
+            def record(self) -> None:
+                log.append("record")
+
+            def wait(self) -> None:
+                log.append("wait")
+
+        session.feed.run = lambda iters, tensors=(): log.append(  # type: ignore[method-assign]
+            ("feed", iters, len(tensors))
+        )
+        candidate.fn = lambda: log.append("call")
+        found = metal_autotune._Candidate(lambda: None, [torch.zeros(4)])
+        found.fn = candidate.fn
+        found.use_wait()  # its tensors stay found for the link
+        with patch.object(metal_autotune, "_event", Event):
+            session._time(candidate, 500)
+            hidden = list(log)
+            log.clear()
+            session._time(found, 500)
+            waited = list(log)
+            log.clear()
+            _bind(candidate, [torch.zeros(4)])
+            session._time(candidate, 500)
+
+        def behind_the_wait(found: int) -> list[object]:
+            return [
+                ("feed", 500, 0),
+                "record",
+                "wait",
+                ("feed", 1, found),
+                "record",
+                ("feed", 1, found),
+                "call",
+                "record",
+            ]
+
+        self.assertEqual(hidden, behind_the_wait(0))
+        self.assertEqual(waited, behind_the_wait(1))
+        self.assertEqual(log, [("feed", 500, 1), "record", "call", "record"])
+
+    def test_the_link_follows_the_marker_through_a_shared_buffer(self) -> None:
+        """The marker and the link bind the same buffers, the tensors found
+        in the callable and the sink in any slot left, so Metal orders the
+        link after the marker even when the callable fills every slot."""
+        session = _session()
+        bound: list[list[torch.Tensor]] = []
+        session.feed.run = (
+            lambda iters, tensors=(): bound.append(  # type: ignore[method-assign]
+                [*tensors[: metal_autotune._FEED_BINDINGS]]
+            )
+        )
+        for count in (1, metal_autotune._FEED_BINDINGS):
+            bound.clear()
+            candidate = metal_autotune._Candidate(
+                lambda: None, [torch.zeros(4) for _ in range(count)]
+            )
+            candidate.use_wait()
+            with patch.object(metal_autotune, "_event", _StubEvent):
+                session._time(candidate, 500)
+            _, marker, link = bound
+            self.assertEqual(len(marker), count)
+            self.assertTrue(all(a is b for a, b in zip(marker, link, strict=True)))
+
     def test_a_timed_call_whose_dispatches_change_takes_the_wait(self) -> None:
         """Every bound call records what its shaders bind: one that binds none
         of the tensors its feed binds (the proof's call did) switches the
