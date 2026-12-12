@@ -2994,11 +2994,12 @@ class TestLoopDots(TestCase):
     @skipIfRefEager("generates code")
     def test_flash_loop_dots(self) -> None:
         """Flash attention's loop dots (``paired_attention``) issue
-        asynchronously: each restaged operand waits on its own dot's barrier,
-        each result is read (waiting on that barrier) at its first use, the
-        rescaled accumulator is read at the next step's rescale and after the
-        loop, and the second P V product accumulates onto the first's tensor
-        memory (no read or put between them)."""
+        asynchronously: each score is read (waiting on its MMA's barrier, its
+        restaged operands live until then) at its first use; the rescaled
+        accumulator is read at the next step's rescale and after the loop, so
+        the P V products' restages wait on their own dot's barrier; and the
+        second P V product accumulates onto the first's tensor memory (no read
+        or put between them)."""
         args = (
             torch.empty([128, 128], dtype=torch.bfloat16),
             torch.empty([5, 2, 64, 128], dtype=torch.bfloat16),
@@ -3012,14 +3013,21 @@ class TestLoopDots(TestCase):
         self.assertEqual(code.count("acc_alloc(64, 128)"), 1)
         self.assertRegex(code, r"acc_put\(tmem_acc\w*, acc\)\n(\s*#.*\n)*\s*for ")
         reads = re.findall(
-            r"(\w+) = _helion_gluon\.acc_get\((\w+), (\w+), (\w+)\)", code
+            r"(\w+) = _helion_gluon\.acc_get\((\w+), (\w+), (\w+)(?:, (\w+))?\)",
+            code,
         )
         self.assertEqual([r[0] for r in reads], ["s_a", "s_b", "acc_copy_0", "acc"])
         # Each read waits on the barrier and count its MMA arrives on (the last
         # two: the second P V product's), after the second score MMA issues.
-        for (call, _), (_, tm, done, count) in zip(mmas[:2], reads[:2], strict=True):
+        for (call, _), (_, tm, done, count, ops) in zip(
+            mmas[:2], reads[:2], strict=True
+        ):
             self.assertIn(f", {tm}, 1, {done}, {count}, 1", call)
+            self.assertIn(f"{ops} = _helion_gluon.tmem_dot({call}", code)
+            self.assertNotIn(done, call.split(tm)[0])
+        self.assertEqual([r[4] for r in reads[2:]], ["", ""])
         self.assertIn(f", {reads[2][2]}, {reads[2][3]}, 1", mmas[3][0])
+        self.assertEqual(mmas[3][0].count(f"{reads[2][2]}, {reads[2][3]}, 1"), 3)
         self.assertLess(code.index(mmas[1][0]), code.index("s_a = _helion_gluon"))
         pv = code[code.index(mmas[2][0]) : code.index(mmas[3][0])]
         self.assertNotIn("acc_get(", pv)
