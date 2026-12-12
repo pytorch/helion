@@ -1440,6 +1440,7 @@ class GluonBackend(TritonBackend):
             "cross_loop_dsmem",
             "worker_registers",
             "cross_loop_claim_groups",
+            "cross_loop_body_groups",
         ):
             return True
         return key not in self._IGNORED_KEYS and super().supports_config_key(key)
@@ -1500,8 +1501,9 @@ class GluonBackend(TritonBackend):
         statements = finalize_ring(fn_def, ctx)
         ring = ctx.device_function.ring
         for body in statements:
-            # Later regions' bodies (``RingLowering.bodies``) are pipelined as
-            # the kernel's is (``DeviceFunction`` pipelines ``fn_def``).
+            # Later regions' bodies and second body groups' copies
+            # (``RingLowering.bodies``) are pipelined as the kernel's body is
+            # (``DeviceFunction`` pipelines ``fn_def``).
             if isinstance(body, ast.FunctionDef) and ring and body.name in ring.bodies:
                 body.body = self.pipeline_loops(body.body, ctx.device_function)
         transports = dsmem_transports(ctx.device_function)

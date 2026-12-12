@@ -91,6 +91,10 @@ from ..indexing_strategy import TensorDescriptorIndexingStrategy
 from ..indexing_strategy import concrete_extents
 from ..indexing_strategy import in_warp_specialized_loop
 from ..indexing_strategy import whole_box_descriptor
+from ..program_id import BODY_GROUP_VAR
+from ..program_id import BodyGroupFacts
+from ..program_id import body_groups
+from ..program_id import refuse_body_groups
 from ..tile_dependency import TILE_ACCESS_META
 from . import gluon_ops
 from .distributed_ops import tagged_access
@@ -738,6 +742,41 @@ def idle():
     """A region's warps beyond its partitions' (the kernel's most of any region)."""
 
 
+@gluon.jit
+def runtime(value: gl.constexpr):
+    """``value`` as an int32 the compiler cannot see through (a register copy in
+    inline asm): each of two body groups passes its group to their shared
+    noinline task body this way (``_shared_task``), where a constant would let
+    LLVM fold or specialize the body per group."""
+    return gl.inline_asm_elementwise(
+        "mov.u32 $0, $1;",
+        "=r,r",
+        [gl.program_id(0) * 0 + value],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def lane(pointer):
+    """A store's or atomic's ``pointer`` in a shared task body
+    (``_shared_task``), a scalar one as a one-element tensor.  Triton 3.8
+    predicates a scalar store or atomic on ``%tid.x == 0``, which no thread of a
+    worker partition is in a noinline function it calls, so drops it; a tensor's
+    elements are predicated per lane (FOLLOWUP_PR.md: drop with the fix)."""
+    # (A conditional expression: Triton specializes it; the static ``if`` form
+    # fails the carried-value walk of a two-branch ``if``.)
+    return pointer + gl.zeros([1], gl.int32) if len(pointer.shape) == 0 else pointer
+
+
+@gluon.jit
+def unlane(old, pointer):
+    """The ``old`` value an atomic on ``lane(pointer)`` returns, a scalar again
+    for a scalar ``pointer``."""
+    return gl.sum(old, 0) if len(pointer.shape) == 0 else old
+
+
 # ---- the lowering ------------------------------------------------------------
 
 _DEPTH_NAME = "S"  # a channel's depth (num_stages): _channel(_DEPTH_NAME, c)
@@ -976,6 +1015,164 @@ def _allocate(
     return order, regs, body
 
 
+def _group_facts(
+    body: ast.FunctionDef, df: DeviceFunction, claims: bool, tagged: bool
+) -> BodyGroupFacts:
+    """The ring's ``BodyGroupFacts`` of a region's root, what it does once:
+    claims, tagged peers and dsmem sends a CTA, and memory writes outside the
+    root's task loop (the loop of alternate positions, ``BODY_GROUP_VAR``;
+    timeline stamps, maxima both groups merge, aside)."""
+    loops = [
+        n
+        for n in ast.walk(body)
+        if isinstance(n, ast.For) and BODY_GROUP_VAR in _names(n.iter)
+    ]
+    inside = {id(n) for loop in loops for n in ast.walk(loop)}
+    stamps = df.sync_names("stamp")
+    inside |= {
+        id(n)
+        for st in ast.walk(body)
+        if isinstance(st, ast.Assign) and _stored_names([st]) & stamps
+        for n in ast.walk(st)
+    }
+    return BodyGroupFacts(
+        claims=claims,
+        peers=tagged,
+        replicas=bool(dsmem_transports(df)),
+        outside_writes=len(loops) != 1
+        or any(
+            isinstance(call, ast.Call)
+            and id(call) not in inside
+            and not _launch_op(call)
+            and _may_write(call)
+            for st in body.body
+            for call in ast.walk(st)
+        ),
+    )
+
+
+def _group_copies(
+    functions: list[ast.FunctionDef], renames: dict[str, str]
+) -> list[ast.FunctionDef]:
+    """Group 1's copies of the workers ``functions``: the same code on the other
+    positions of its CTA's tasks, on its own ring state (``renames``), issuing
+    no code prefetch (group 0's covers the CTA); group 0 keeps the originals.
+    Binds each group's ``BODY_GROUP_VAR``."""
+    copies = []
+    for fn in functions:
+        copy = cast("ast.FunctionDef", clone_ast(fn))
+        copy.name = f"{fn.name}_g1"
+        for arg in copy.args.args:
+            arg.arg = renames.get(arg.arg, arg.arg)
+        copy.body = _rewrite_prefetch_code(copy.body, lambda call: None)
+        for statement in copy.body:
+            ast_rename(statement, renames)
+        copies.append(copy)
+    for group, fns in enumerate((functions, copies)):
+        for fn in fns:
+            fn.body.insert(0, statement_from_string(f"{BODY_GROUP_VAR} = {group}"))
+    return copies
+
+
+class _OneLanePointers(ast.NodeTransformer):
+    """A shared task body's stores and atomics on ``lane`` pointers, the old
+    value an atomic returns through ``unlane`` (``_shared_task``)."""
+
+    def visit_Expr(self, node: ast.Expr) -> ast.Expr:
+        if not _is_store(node.value):
+            return cast("ast.Expr", self.generic_visit(node))
+        self.generic_visit(node.value)
+        _lane(node.value)
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if not _is_store(node):
+            return node
+        pointer = cast("ast.AST", clone_ast(node.args[0]))
+        _lane(node)
+        return expr_from_string(
+            f"{ALIAS}.unlane({{old}}, {{pointer}})", old=node, pointer=pointer
+        )
+
+
+def _is_store(node: ast.AST) -> TypeGuard[ast.Call]:
+    """A ``tl.store`` or ``tl.atomic_*``."""
+    return _is_tl_call(node, None) and (
+        cast("ast.Attribute", node.func).attr == "store"
+        or cast("ast.Attribute", node.func).attr.startswith("atomic_")
+    )
+
+
+def _lane(call: ast.Call) -> None:
+    """``call``'s pointer through ``lane``."""
+    call.args[0] = cast(
+        "ast.expr", expr_from_string(f"{ALIAS}.lane({{pointer}})", pointer=call.args[0])
+    )
+
+
+def _shared_task(
+    body: ast.FunctionDef, renames: dict[str, str], returns: list[str]
+) -> tuple[ast.FunctionDef, ast.FunctionDef, ast.FunctionDef]:
+    """Two body groups on ONE task body (``cross_loop_body_groups``): ``body``
+    becomes a noinline function (``RingLowering.emit``) of its arguments and
+    its group (``BODY_GROUP_VAR``), which each group's 4-warp worker partition
+    calls on its own ring state (``renames``) with its group as a runtime value
+    (``runtime``): one copy of the body's code, whose instructions both groups'
+    warps fetch.  Returns the default partition, which takes the launch state
+    and hands the next region its names (``returns``: the top-level statements
+    they come from), and group 0's and group 1's partitions.
+
+    Two Triton 3.8 limits shape this (fin/FOLLOWUP_PR.md, 12-12); drop the
+    workarounds once Triton lifts them.  A noinline call from the default
+    partition fails to lower ("missing 'ws_num_warps'"), so the default
+    partition does not run a group: it idles at setmaxnreg's minimum
+    (``_allocate``'s bodies).  A scalar store or atomic in a noinline function
+    is predicated on the CTA's thread 0, which a worker partition does not
+    hold, so it would be dropped: the task's stores and atomics take ``lane``
+    pointers (``_OneLanePointers``)."""
+    needed, kept = set(returns), []
+    for statement in reversed(body.body):
+        if isinstance(statement, ast.Assign) and _stored_names([statement]) & needed:
+            kept.insert(0, clone_ast(statement))
+            needed |= _names(statement.value)
+    result = f"return {', '.join(returns)}," if returns else "pass"
+    functions = [
+        _function(
+            f"{body.name}_default", body.args, [*kept, statement_from_string(result)]
+        )
+    ]
+    for group in (0, 1):
+        fn = _function(f"{body.name}_w{group}", body.args, [])
+        for arg in fn.args.args:
+            arg.arg = renames.get(arg.arg, arg.arg) if group else arg.arg
+        names = ", ".join(a.arg for a in fn.args.args)
+        fn.body = [
+            statement_from_string(f"{body.name}({names}, {ALIAS}.runtime({group}))")
+        ]
+        functions.append(fn)
+    for fn in functions:
+        fn.decorator_list = cast("list[ast.expr]", clone_ast(body.decorator_list))
+    body.args.args.append(create_arg(BODY_GROUP_VAR))
+    body.body = [
+        _OneLanePointers().visit(st)
+        for st in body.body
+        if not isinstance(st, ast.Return)
+    ]
+    default, group0, group1 = functions
+    return default, group0, group1
+
+
+def _decorate(fn: ast.FunctionDef, option: str, value: int) -> None:
+    """``fn``'s native kernel decorator (its last) with keyword ``option``."""
+    native = fn.decorator_list[-1]
+    if not isinstance(native, ast.Call):
+        native = fn.decorator_list[-1] = create(
+            ast.Call, func=native, args=[], keywords=[]
+        )
+    native.keywords.append(create(ast.keyword, arg=option, value=ast.Constant(value)))
+
+
 def _channel(name: str, channel: int) -> str:
     """A channel's ``full`` / ``empty`` / ``step`` / depth ``S`` (or ``pace`` /
     ``paced`` / ``run``)."""
@@ -1083,7 +1280,8 @@ class _Region:
     barriers, then the names earlier phases hand it), the names its body
     returns, the barriers the kernel retires after it, its module constants,
     the shell's arguments, its channel, lane, view and tail counts, and its
-    phase."""
+    phase, and its body groups (``cross_loop_body_groups``) with group 1's
+    names of its buffers and barriers."""
 
     body: ast.FunctionDef
     partitions: list[ast.FunctionDef]
@@ -1099,21 +1297,31 @@ class _Region:
     shell_arguments: ast.arguments
     counts: tuple[int, ...]
     phase: int
+    groups: int = 1
+    renames: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    def worker_warps(self, body_warps: int) -> int:
+        """The warps of its workers: each group's, at two groups both bodies
+        among them (``_shared_task``)."""
+        workers = sum(w for w, _ in self.workers)
+        return (workers + body_warps * (self.groups > 1)) * self.groups
 
     def registers(
         self, df: DeviceFunction, manual: list[int] | None, width: int | None
     ) -> tuple[list[ast.FunctionDef | None], list[tuple[int, bool]], list[int], int]:
-        """The region's functions (the body first, its workers in ``_allocate``'s
-        order; None for an idle partition), their workers and budgets
-        (``manual``: the ``worker_registers`` of the region, pinned) and the
-        launch's maxnreg, in a CTA of ``width`` worker warps (``_cta_warps``)."""
+        """The region's functions (the default partition first: the body, or at
+        two groups ``_shared_task``'s; its workers in ``_allocate``'s order;
+        None for an idle partition), their workers and budgets (``manual``: the
+        ``worker_registers`` of the region, pinned) and the launch's maxnreg, in
+        a CTA of ``width`` worker warps (``_cta_warps``)."""
         partitions: list[ast.FunctionDef | None] = list(self.partitions)
         workers, roles = self.workers, self.roles
         # A persistent grid of ``num_sm_multiplier`` CTAs a SM keeps them
         # resident: each takes its share of the register file (the launch's
         # ``maxnreg``).
         ctas = df.config.num_sm_multiplier
-        threads = 32 * ctas * _cta_warps(df.config.num_warps, workers, width)
+        warps = self.worker_warps(df.config.num_warps)
+        threads = 32 * ctas * _cta_warps(df.config.num_warps, [(warps, False)], width)
         device = CompileEnvironment.current().device
         if (
             threads
@@ -1124,7 +1332,7 @@ class _Region:
                 "exceed the SM's thread slots"
             )
         # Idle partitions fill the region to ``width`` (``RingLowering.emit``).
-        idle = _pieces(width - sum(w for w, _ in workers)) if width else []
+        idle = _pieces(width - warps) if width else []
         partitions += [None] * len(idle)
         workers = [*workers, *((w, False) for w in idle)]
         roles = [*roles, *(["idle"] * len(idle))]
@@ -1134,9 +1342,8 @@ class _Region:
             *([MIN_REGISTERS] * len(idle)),
         ]
         body_warps = df.config.num_warps
-        order, regs, body = _allocate(
-            body_warps, workers, floors, [False] * len(workers), ctas, width
-        )
+        pinned = [False] * len(workers)
+        order, regs, body = _allocate(body_warps, workers, floors, pinned, ctas, width)
         if any(polls) and body < MAX_REGISTERS:
             # Tagged pollers only beside a body they leave its cap (the rule's
             # call, also under hand-set budgets).
@@ -1151,20 +1358,46 @@ class _Region:
                     f"worker_registers has {len(manual)} values for "
                     f"{len(self.partitions)} workers ({names})"
                 )
+            floors = [*manual, *floors[len(manual) :]]
             pinned = [i < len(manual) for i in range(len(workers))]
             order, regs, body = _allocate(
-                body_warps,
-                workers,
-                [*manual, *floors[len(manual) :]],
-                pinned,
-                ctas,
-                width,
+                body_warps, workers, floors, pinned, ctas, width
             )
         partitions, workers, roles = (
             [partitions[i] for i in order],
             [workers[i] for i in order],
             [roles[i] for i in order],
         )
+        head: ast.FunctionDef = self.body
+        if self.groups > 1:
+            # Both groups run the body as a shared task from a worker as wide as
+            # the body each (``_shared_task``), holding one budget; group 1 has
+            # a copy of every other partition (idle ones aside) at group 0's
+            # floors and pins.
+            floors, pinned = [floors[i] for i in order], [pinned[i] for i in order]
+            real = [i for i, p in enumerate(partitions) if p is not None]
+            copies = _group_copies(
+                [cast("ast.FunctionDef", partitions[i]) for i in real], self.renames
+            )
+            head, group0, group1 = _shared_task(self.body, self.renames, self.returns)
+            at = len(workers) + 1
+            partitions = [group0, *partitions, group1, *copies]
+            workers = [
+                (body_warps, False),
+                *workers,
+                (body_warps, False),
+                *(workers[i] for i in real),
+            ]
+            roles = ["body", *roles, "body_g1", *(f"{roles[i]}_g1" for i in real)]
+            _, regs, body = _allocate(
+                body_warps,
+                workers,
+                [MIN_REGISTERS, *floors, MIN_REGISTERS, *(floors[i] for i in real)],
+                [False, *pinned, False, *(pinned[i] for i in real)],
+                ctas,
+                width,
+                (0, at),
+            )
         if body < MIN_REGISTERS:
             # Triton's AllocateWarpGroups would drop every setmaxnreg silently.
             if manual is not None:
@@ -1185,7 +1418,7 @@ class _Region:
             roles.index("mma") if "mma" in roles else None,
             self.phase,
         )
-        return [self.body, *partitions], workers, regs, maxnreg
+        return [head, *partitions], workers, regs, maxnreg
 
 
 class RingLowering:
@@ -2186,9 +2419,10 @@ class RingLowering:
         return _GATED
 
     def _tmem_share(self) -> int:
-        """Tensor-memory columns of a CTA: a power of two, ``num_sm_multiplier``
-        CTAs a SM."""
-        ctas = self.device_function.config.num_sm_multiplier
+        """Tensor-memory columns of a CTA's body group: a power of two,
+        ``num_sm_multiplier`` CTAs a SM, ``cross_loop_body_groups`` a CTA."""
+        df = self.device_function
+        ctas = df.config.num_sm_multiplier * body_groups(df)
         return 1 << ((_TMEM_COLUMNS // ctas).bit_length() - 1)
 
     def _emit_scale_buffers(self) -> None:
@@ -2485,12 +2719,18 @@ class RingLowering:
             regions.append(
                 lowering._region(fn, k, len(phases), launch_state, ins[k], outs)
             )
+        if body_groups(df) > 1 and all(r.groups == 1 for r in regions):
+            raise exc.InvalidConfig(
+                "cross_loop_body_groups: no root's task loop takes the groups"
+            )
         # Each region fills to the widest region's warpgroups: Triton 3.8 pads a
         # narrower one with warpgroups at 16 registers (no setmaxnreg value),
         # idle partitions hold the minimum.
         width = None
         if len(regions) > 1:
-            width = 4 * -(-max(sum(w for w, _ in r.workers) for r in regions) // 4)
+            width = 4 * -(
+                -max(r.worker_warps(df.config.num_warps) for r in regions) // 4
+            )
         setup = [] if pre_wait is None else [f"{pre_wait.name}({', '.join(arguments)})"]
         transports = dsmem_transports(df)
         functions = []
@@ -2507,14 +2747,18 @@ class RingLowering:
             region_functions, workers, regs, maxnreg = region.registers(
                 df, manual, width
             )
-            call = f"({', '.join([*arguments, *region.extra, *region.ins])},)"
+            # (Each function's own arguments: group 1's copies take its names.)
             tasks = [
                 f"({ALIAS}.idle, ())"
                 if fn is None
-                else f"({fn.name}, {'()' if not fn.args.args else call})"
+                else f"({fn.name}, ({', '.join(a.arg for a in fn.args.args)},))"
+                if fn.args.args
+                else f"({fn.name}, ())"
                 for fn in region_functions
             ]
             functions += [fn for fn in region_functions if fn is not None]
+            if region.groups > 1:
+                functions.append(region.body)
             warps = [w for w, _ in workers]
             specialize = (
                 f"gl.warp_specialize([{', '.join(tasks)}], "
@@ -2542,14 +2786,10 @@ class RingLowering:
         # options) and, several CTAs a SM, their share of the register file.
         shell.decorator_list = cast("list[ast.expr]", clone_ast(body.decorator_list))
         if df.config.num_sm_multiplier > 1:
-            native = shell.decorator_list[-1]
-            if not isinstance(native, ast.Call):
-                native = shell.decorator_list[-1] = create(
-                    ast.Call, func=native, args=[], keywords=[]
-                )
-            native.keywords.append(
-                create(ast.keyword, arg="maxnreg", value=ast.Constant(maxnreg))
-            )
+            _decorate(shell, "maxnreg", maxnreg)
+        for region in regions:
+            if region.groups > 1:
+                _decorate(region.body, "noinline", True)  # (``_shared_task``)
         for region in regions:
             df.codegen.module_statements.extend(
                 statement_from_string(f"{constant} = tl.constexpr({value})")
@@ -2887,6 +3127,11 @@ class RingLowering:
                     " warps",
                 )
         body.body = _without_waits(_without_mma(body.body, mma), df, frozenset())
+        # A root's region at two body groups: its task loop deals alternate
+        # positions (``BODY_GROUP_VAR``) to a copy of every partition.
+        bodies = body_groups(df) if BODY_GROUP_VAR in _all_names(body.body) else 1
+        if bodies > 1:
+            refuse_body_groups(None, _group_facts(body, df, bool(claims), bool(tagged)))
         if timeline is not None:
             foreign = set().union(*(n for r, n in stamps.items() if r != "body"))
             body.body = _body_stamps(
@@ -3059,6 +3304,17 @@ class RingLowering:
                 if s.descriptor is None
             ),
         ]
+        renames = {n: f"{n}_g1" for n in extra} if bodies > 1 else {}
+        if bodies > 1:
+            # Group 1's buffers and barriers: its own of each (a later region's
+            # barriers at the kernel's entry beside group 0's).
+            for lines in [setup] if barriers is setup else [setup, barriers]:
+                lines += [
+                    ast.unparse(ast_rename(statement, renames))
+                    for statement in map(statement_from_string, lines)
+                    if _stored_names([statement]) & set(extra)
+                ]
+            retire += [(renames[b], depth) for b, depth in retire]
         return _Region(
             body,
             partitions,
@@ -3074,6 +3330,8 @@ class RingLowering:
             shell_arguments,
             (len(channels), len(buffers), len(views), len(tails)),
             phase,
+            bodies,
+            renames,
         )
 
     @staticmethod
@@ -4705,6 +4963,14 @@ def _computes_tensors(body: list[ast.stmt]) -> bool:
     return False
 
 
+def _launch_op(call: ast.Call) -> bool:
+    """A code prefetch or a PDL op (``gdc_wait`` / ``gdc_launch_dependents``),
+    which every body group may run."""
+    return _is_prefetch_code(call) or (
+        isinstance(call.func, ast.Attribute) and call.func.attr.startswith("gdc_")
+    )
+
+
 def _is_prefetch_code(node: ast.AST) -> TypeGuard[ast.Call]:
     return _is_tl_call(node, frozenset(["prefetch_code"]), ("helion_prefetch_code",))
 
@@ -4871,8 +5137,8 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
     df = ctx.device_function
     if df.ring is None:
         # Hand-set overrides of the ring (its workers' budgets, its K loops'
-        # tails, its claim groups): without a ring (none lowered, or it
-        # fell back) they would be ignored silently.
+        # tails, its claim groups, its body groups): without a ring (none
+        # lowered, or it fell back) they would be ignored silently.
         config = df.config.config
         tails = cast("list[int]", config.get(_TAIL_KEY) or [])
         for key, what, given in (
@@ -4886,6 +5152,11 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
                 "cross_loop_claim_groups",
                 "claim groups",
                 bool(config.get("cross_loop_claim_groups")),
+            ),
+            (
+                "cross_loop_body_groups",
+                "body groups",
+                bool(config.get("cross_loop_body_groups")),
             ),
         ):
             if given:

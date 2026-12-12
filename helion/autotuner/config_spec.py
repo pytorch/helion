@@ -1081,6 +1081,7 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "cross_loop_transport",
         "worker_registers",
         "cross_loop_claim_groups",
+        "cross_loop_body_groups",
         "load_cache_modifiers",
         "store_cache_modifiers",
         "host_tensor_descriptors",
@@ -3444,6 +3445,7 @@ class ConfigSpec:
             "cross_loop_dsmem",
             "cross_loop_transport",
             "cross_loop_claim_groups",
+            "cross_loop_body_groups",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",
@@ -3658,6 +3660,21 @@ class ConfigSpec:
             or not ring_depth(config, self.backend_name)
         ):
             config.pop("cross_loop_claim_groups", None)
+        # ``cross_loop_body_groups`` (a hand override the search never
+        # proposes): per top-level root, the body warpgroups running its tasks
+        # (``program_id.body_groups``); all 1 is no entry.
+        bodies = config.get("cross_loop_body_groups")
+        if bodies is not None and (
+            not isinstance(bodies, (list, tuple))
+            or not all(type(g) is int and g in (1, 2) for g in bodies)
+        ):
+            raise InvalidConfig(
+                f"cross_loop_body_groups must be a list of 1 or 2, got {bodies!r}"
+            )
+        if bodies is not None and max(bodies, default=1) == 1:
+            config.pop("cross_loop_body_groups")
+        elif bodies is not None:
+            config["cross_loop_body_groups"] = list(bodies)
         surface.normalize_recurrence_families(self, config, fix_invalid=_fix_invalid)
         surface.normalize_pre_pid_type(self, config, fix_invalid=_fix_invalid)
         indirect_modes = (

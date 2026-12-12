@@ -766,3 +766,17 @@ def paired_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch
             run_max = new_max
         out[tile_m, :] = acc / run_sum[:, None]
     return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Each N step's dot of the task's row panel, scaled in the step (the same
+    value at every step: Triton's LICM stages it once)."""
+    m, _ = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        a = x[tile_m, :]
+        for tile_n in hl.tile(n):
+            out[tile_m, tile_n] = hl.dot((a * 2).to(x.dtype), y[:, tile_n])
+    return out
