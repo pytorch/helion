@@ -1122,11 +1122,10 @@ class TestFragmentMma(unittest.TestCase):
 
     def test_pipelined_stage(self) -> None:
         """Tile copies loaded a tile ahead (``metal_fragment_stage`` with
-        ``range_num_stages=[2]``), the first compiler seed of a kernel that
-        stages: a half matmul with tails along M, N and K (K 40 in tiles of
-        16 and 32: the last tile ahead is masked, past the loop's end none
-        is loaded), and attention (S = 80) at its first seed and in K and V
-        tiles of 32 (a tail)."""
+        ``range_num_stages=[2]``): a half matmul with tails along M, N and K
+        (K 40 in tiles of 16 and 32: the last tile ahead is masked, past the
+        loop's end none is loaded), and attention (S = 80) at its first
+        fragment seed, which stages, and in K and V tiles of 32 (a tail)."""
         x = torch.randn(13, 40, device=DEVICE, dtype=torch.float16)
         y = torch.randn(40, 20, device=DEVICE, dtype=torch.float16)
         bias = torch.randn(20, device=DEVICE)
@@ -1152,7 +1151,13 @@ class TestFragmentMma(unittest.TestCase):
         ref_out, ref_lse = ex._attention_reference(
             q.cpu().float(), k.cpu().float(), v.cpu().float()
         )
-        (seed, *_) = _seeds(kernel.bind((q, k, v)).config_spec)
+        # Attention's MPP seeds (mpp_chain_heuristic) come first where MPP is
+        # available.
+        seed = next(
+            c
+            for c in _seeds(kernel.bind((q, k, v)).config_spec)
+            if c.config.get("metal_matmul") == "fragment"
+        )
         self.assertTrue(seed.config.get("metal_fragment_stage"), seed)
         self.assertEqual(seed.config.get("range_num_stages"), [2], seed)
         for config in (seed, pipelined([1, 16, 32])):
