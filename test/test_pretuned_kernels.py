@@ -2192,6 +2192,8 @@ def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
         "embed_tp1",
         "gdn_tp1",
         "commit_tp1",
+        "qsa_tp1",
+        "qsa_decode_tp1",
     ],
 )
 def test_qwen3_8_megakernels_check(name: str) -> None:
