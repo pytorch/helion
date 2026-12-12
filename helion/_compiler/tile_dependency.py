@@ -17,6 +17,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch.utils._sympy.functions import CeilDiv
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Max as SymbolicMax
 from torch.utils._sympy.functions import Min as SymbolicMin
@@ -239,17 +240,16 @@ def _is_provably_nonnegative(
                 return True
         for term in expression.args:
             coefficient, primitive = term.as_coeff_Mul()
+            if coefficient != 1:
+                continue
             quotient = _static_integer_quotient(cast("sympy.Expr", primitive))
+            if quotient is None:
+                continue
             # pyrefly: ignore [unsupported-operation]
             remainder = sympy.simplify(expression - term)
-            if (
-                coefficient == 1
-                and quotient is not None
-                and isinstance(remainder, sympy.Integer)
-                and _is_provably_nonnegative(
-                    sympy.simplify(quotient[0] + remainder * quotient[1]),  # pyrefly: ignore [unsupported-operation]
-                    prove_nonnegative,
-                )
+            if isinstance(remainder, sympy.Integer) and _is_provably_nonnegative(
+                sympy.simplify(quotient[0] + remainder * quotient[1]),  # pyrefly: ignore [unsupported-operation]
+                prove_nonnegative,
             ):
                 # floor(n / d) + c >= 0 exactly when n + c*d >= 0 for
                 # integer c and positive integer d.
@@ -462,6 +462,10 @@ def _analyze_integer_expression(
                 term = terms.pop(0)
                 interval = None
                 for index, other in enumerate(terms):
+                    if not (_has_quotient(term) and _has_quotient(other)):
+                        # A pair is a difference of two static quotients only
+                        # where each term holds a quotient: simplify makes none.
+                        continue
                     # pyrefly: ignore [unsupported-operation]
                     interval = quotient_bounds(sympy.simplify(term + other))
                     if (
@@ -4906,6 +4910,12 @@ def _static_integer_quotient(
     return cast("sympy.Expr", numerator), int(denominator)
 
 
+def _has_quotient(expression: sympy.Expr) -> bool:
+    """Whether ``expression`` holds a floor or ceiling of a division, the
+    only sources of the static quotients ``_static_integer_quotient`` parses."""
+    return expression.has(sympy.floor, sympy.ceiling, FloorDiv, CeilDiv)
+
+
 def _static_quotient_difference(
     expression: sympy.Expr,
 ) -> tuple[sympy.Expr, int, sympy.Expr] | None:
@@ -5008,12 +5018,13 @@ def _simplify_integer_quotients(expression: sympy.Expr) -> sympy.Expr:
                     terms[left_index + 1 :], left_index + 1
                 ):
                     right_coefficient, right_quotient = right.as_coeff_Mul()
+                    if right_coefficient != -left_coefficient:
+                        continue
                     difference = _static_quotient_difference(
                         sympy.simplify(left_quotient - right_quotient)
                     )
                     if (
-                        right_coefficient == -left_coefficient
-                        and difference is not None
+                        difference is not None
                         and sympy.simplify(difference[2] - difference[1]) == 0  # pyrefly: ignore [unsupported-operation]
                     ):
                         replacement = sympy.Add(
