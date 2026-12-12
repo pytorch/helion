@@ -179,6 +179,9 @@ def qwen3_5_gdn_mixer_tp4(
     symmetric_partial,  # [T, 4096] bf16 symmetric memory
     group_name: hl.ProcessGroupName,
     local_partial: hl.constexpr = False,  # True: stop at this rank's out_proj partial
+    # True: also store the check-only intermediates (qkvz, core output, gated norm, ba);
+    # one request always stores them (its fixed config's memory-op slots)
+    materialize: hl.constexpr = False,
 ):
     hl.specialize(hidden_states.size())
     hl.specialize(hidden_states.stride())
@@ -445,15 +448,16 @@ def qwen3_5_gdn_mixer_tp4(
             cv_out.to(torch.bfloat16),
             extra_mask=cv_live[:, None],
         )
-        hl.store(
-            qkvz,
-            [
-                (cv_lane if reqs == 1 else cv_req * win + cv_lane)[:, None],
-                cv_channels[None, :],
-            ],
-            cv_x.to(torch.bfloat16),
-            extra_mask=cv_live[:, None],
-        )
+        if reqs == 1 or materialize:
+            hl.store(
+                qkvz,
+                [
+                    (cv_lane if reqs == 1 else cv_req * win + cv_lane)[:, None],
+                    cv_channels[None, :],
+                ],
+                cv_x.to(torch.bfloat16),
+                extra_mask=cv_live[:, None],
+            )
         store_conv_window(
             cv_x,
             state2,
@@ -726,12 +730,13 @@ def qwen3_5_gdn_mixer_tp4(
         o_tile = exp_g[None, :] * hw_q + hl.dot(d_spec, f_mat)
         out_cols = (hv * head_v + v_tile.index)[None, :]
         o_bf = o_tile.T.to(torch.bfloat16)
-        hl.store(
-            core_out,
-            [(lane if reqs == 1 else c_req * win + lane)[:, None], out_cols],
-            o_bf,
-            extra_mask=live[:, None],
-        )
+        if reqs == 1 or materialize:
+            hl.store(
+                core_out,
+                [(lane if reqs == 1 else c_req * win + lane)[:, None], out_cols],
+                o_bf,
+                extra_mask=live[:, None],
+            )
         # The gated norm's input: the BF16 output as FP32, every lane (a 32-bit
         # unmasked slab of the head, its two halves' tasks the producers).
         if reqs == 1:
@@ -742,12 +747,13 @@ def qwen3_5_gdn_mixer_tp4(
             # (over 2 requests the task holds the whole head: its gated RMSNorm and
             # out_proj's FP8 input here, the gate from the z rows' partials; the gated
             # norm's root and its wait are gone)
-            hl.store(
-                qkvz,
-                [gc_rows[:, None], (conv_dim + gc_channels)[None, :]],
-                gc_z.to(torch.bfloat16),
-                extra_mask=gc_live[:, None],
-            )
+            if reqs == 1 or materialize:
+                hl.store(
+                    qkvz,
+                    [gc_rows[:, None], (conv_dim + gc_channels)[None, :]],
+                    gc_z.to(torch.bfloat16),
+                    extra_mask=gc_live[:, None],
+                )
             gc_o = o_bf.to(torch.float32)
             gc_rstd = torch.rsqrt(torch.sum(gc_o * gc_o, dim=1) / head_v + NORM_EPS)
             gc_gated = (
@@ -756,12 +762,13 @@ def qwen3_5_gdn_mixer_tp4(
                 * gate_norm_weight[v_tile].to(torch.float32)[None, :]
             ) * (gc_z * torch.sigmoid(gc_z))
             gc_bf = gc_gated.to(torch.bfloat16)
-            hl.store(
-                gated_out,
-                [gc_rows[:, None], gc_channels[None, :]],
-                gc_bf,
-                extra_mask=gc_live[:, None],
-            )
+            if reqs == 1 or materialize:
+                hl.store(
+                    gated_out,
+                    [gc_rows[:, None], gc_channels[None, :]],
+                    gc_bf,
+                    extra_mask=gc_live[:, None],
+                )
             hl.store(
                 attn_fp8,
                 [gc_rows[:, None], gc_channels[None, :]],
@@ -788,18 +795,19 @@ def qwen3_5_gdn_mixer_tp4(
             extra_mask=spec_store[:, None],
         )
         if v_tile.begin == 0:
-            hl.store(
-                ba,
-                [lane if reqs == 1 else c_req * win + lane, hv],
-                b_s.to(torch.bfloat16),
-                extra_mask=live,
-            )
-            hl.store(
-                ba,
-                [lane if reqs == 1 else c_req * win + lane, v_heads + hv],
-                a_s.to(torch.bfloat16),
-                extra_mask=live,
-            )
+            if reqs == 1 or materialize:
+                hl.store(
+                    ba,
+                    [lane if reqs == 1 else c_req * win + lane, hv],
+                    b_s.to(torch.bfloat16),
+                    extra_mask=live,
+                )
+                hl.store(
+                    ba,
+                    [lane if reqs == 1 else c_req * win + lane, v_heads + hv],
+                    a_s.to(torch.bfloat16),
+                    extra_mask=live,
+                )
             hl.store(
                 g1, [(rslot * v_heads + hv) * ring + phys_s], g_s, extra_mask=spec_store
             )
@@ -836,15 +844,16 @@ def qwen3_5_gdn_mixer_tp4(
                     gn_live,
                     conv_dim + gn_channels,
                 )
-                hl.store(
-                    qkvz,
-                    [
-                        (gn[0].id * win + gn_lane)[:, None],
-                        (conv_dim + gn_channels)[None, :],
-                    ],
-                    gn_z.to(torch.bfloat16),
-                    extra_mask=gn_live[:, None],
-                )
+                if reqs == 1 or materialize:
+                    hl.store(
+                        qkvz,
+                        [
+                            (gn[0].id * win + gn_lane)[:, None],
+                            (conv_dim + gn_channels)[None, :],
+                        ],
+                        gn_z.to(torch.bfloat16),
+                        extra_mask=gn_live[:, None],
+                    )
                 z_g = gn_z * torch.sigmoid(gn_z)
             gn_w = gate_norm_weight[:].to(torch.float32)
             gn_inv = 1.0 / out_proj_scales[0]
@@ -855,15 +864,16 @@ def qwen3_5_gdn_mixer_tp4(
             rstd = torch.rsqrt(torch.sum(o_f * o_f, dim=1) / head_v + NORM_EPS)
             gated = (o_f * rstd[:, None] * gn_w[None, :]) * z_g
             gated_bf = gated.to(torch.bfloat16)
-            hl.store(
-                gated_out,
-                [
-                    (gn_lane if reqs == 1 else gn[0].id * win + gn_lane)[:, None],
-                    gn_cols,
-                ],
-                gated_bf,
-                extra_mask=gn_live[:, None],
-            )
+            if reqs == 1 or materialize:
+                hl.store(
+                    gated_out,
+                    [
+                        (gn_lane if reqs == 1 else gn[0].id * win + gn_lane)[:, None],
+                        gn_cols,
+                    ],
+                    gated_bf,
+                    extra_mask=gn_live[:, None],
+                )
             hl.store(
                 attn_fp8,
                 [
@@ -1069,9 +1079,11 @@ CASES = ((0, 0), (2, 5), (3, 14), (9, 11))
 LOCAL = os.environ.get("Q35_GDN_LOCAL") == "1" and ms.B > 1
 
 
-def _args(*args: object) -> tuple:
-    """``ms.kernel_args(*args)``, + ``local_partial`` under ``LOCAL``."""
-    return (*ms.kernel_args(*args), *((True,) if LOCAL else ()))
+def _args(*args: object, materialize: bool = False) -> tuple:
+    """``ms.kernel_args(*args)``; several requests: + ``local_partial`` (``LOCAL``)
+    and ``materialize`` (the check's intermediates; the timing runs as served)."""
+    extra = () if ms.B == 1 else (LOCAL, materialize)
+    return (*ms.kernel_args(*args), *extra)
 
 
 def _clone(d: dict) -> dict:
@@ -1097,7 +1109,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     partials = symmetric_partials(ms.ROWS, ms.HIDDEN, group.group_name, device)
 
     def run(layer, state, x, partial) -> tuple:
-        out = _call(*_args(layer, state, x, partial, group.group_name))
+        out = _call(
+            *_args(layer, state, x, partial, group.group_name, materialize=True)
+        )
         torch.cuda.synchronize()
         return out, partial.clone()
 
