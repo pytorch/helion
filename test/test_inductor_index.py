@@ -435,6 +435,121 @@ class TestSpanSubscript(TestCase):
             unknown,
         )
 
+    @z0_axis
+    def test_non_innermost_unit_stride_span_and_declines(self):
+        # Sliding-window gather over [4096, 192, 7] tiles where tile_y (192
+        # bf16 = 384B, a multiple of 16B) has unit stride and tile_z + tile_x
+        # selects the span: reads the [4096, 192] view as [span, tile_y] and
+        # load() permutes back to [tile_z, tile_y, tile_x].
+        sizes = {"z0_": 4096, "y": 192, "x": 7}
+        index = lambda z0_, y, x: (-576) + y + 192 * x + 192 * z0_  # noqa: E731
+        found, stores = self.span(sizes, index, 4096 * 192)
+        assert found is not None
+        self.assertEqual(found[:3], ([4096, 192], [192, 1], 0))
+        self.assertEqual(
+            found[3],
+            ["(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1])", "tile_y"],
+        )
+        self.assertEqual(found[4], ("tile_z", "tile_x", "tile_y"))
+        # Stores keep the flat index rather than emitting a permuted view.
+        self.assertEqual(len(stores[0]), 1)
+        self.assertEqual(stores[0], stores[1])
+
+        # load() permutes the loaded tile back to kernel axis order and aligns
+        # an extra_mask over (tile_z, tile_x) to (tile_z, tile_x, 1).
+        layout = FixedLayout(
+            torch.device("cuda"), torch.bfloat16, [4096, 192], [192, 1]
+        )
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        graph.name_to_buffer["buf0"] = InputBuffer(name="buf0", layout=layout)
+        mask_zx = CSEVariable(
+            "m_zx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_x")
+        )
+        mask_zyx = CSEVariable(
+            "m_zyx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_y", "tile_x")
+        )
+        interpreter = SimpleNamespace(current_node=None)
+        with (
+            V.set_graph_handler(graph),
+            V.set_interpreter_handler(interpreter),
+            graph.set_current_device(layout.device),
+        ):
+            features = SIMDKernelFeatures(
+                [], sympy.Integer(4096 * 192 * 7), sympy.Integer(1)
+            )
+            kernel = HelionKernel(sizes, features=features)
+            z, y, x = (kernel.symbols[axis] for axis in ("z0_", "y", "x"))
+            expr = (-576) + y + 192 * x + 192 * z
+            with V.set_kernel_handler(kernel):
+                kernel.load_masks.append(mask_zx)
+                res_ok = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+                # A mask that mixes tile_y and tile_x declines the permuted view.
+                kernel.load_masks.append(mask_zyx)
+                res_flat = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+        self.assertEqual(res_ok.shape, ("tile_z", "tile_y", "tile_x"))
+        self.assertEqual(res_flat.shape, ("tile_z", "tile_y", "tile_x"))
+        lines = kernel.compute.getvalue().splitlines()
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y],"
+            " extra_mask=m_zx.reshape([tile_z, tile_x, 1])).permute(0, 2, 1)",
+            lines[0],
+        )
+        self.assertNotIn(".permute(", lines[1])
+
+        # Reduction axes in `axes` decline non-innermost span views.
+        found_r, _ = self.span(
+            {"y": 192, "r0_": 7},
+            lambda y, r0_: y + 192 * r0_,
+            192 * 7,
+            persistent=True,
+        )
+        self.assertIsNone(found_r)
+
+    @z0_axis
+    def test_sliding_window_unfold_non_innermost_span_end_to_end(self):
+        def fn(x):
+            b, seq, chan, win = 16, 256, 192, 7
+            pad = (win - 1) // 2
+            unsq = x.view(b, seq, chan).permute(0, 2, 1).contiguous().unsqueeze(-1)
+            padded = torch.ops.aten.constant_pad_nd.default(unsq, [0, 0, pad, pad], 0.0)
+            i_l = torch.ops.prims.iota.default(
+                seq,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(0)
+            i_k = torch.ops.prims.iota.default(
+                win,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(-1)
+            idx = (i_l + i_k).unsqueeze(-1).unsqueeze(-1)
+            zero = torch.ops.aten.full.default(
+                [1, 1], 0, dtype=torch.int64, layout=torch.strided, device=x.device
+            )
+            gathered = torch.ops.aten.index.Tensor(padded, [None, None, idx, zero])
+            return (
+                gathered.permute(0, 1, 2, 4, 3, 5)
+                .view(b, chan * win, seq)
+                .permute(0, 2, 1)
+                .view(b, seq, chan, win)
+                .contiguous()
+            )
+
+        (source,) = helion_sources(fn, cuda_tensor(4096, 192), backend="triton")
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y]",
+            source,
+        )
+        self.assertIn(".permute(0, 2, 1)", source)
+
 
 @z0_axis
 class TestAxisSplit(TestCase):

@@ -1837,6 +1837,56 @@ def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
         test.assertNotIn("//", copy)
 
 
+def check_sliding_window_unfold(test: InductorBackendTestCase, backend: str) -> None:
+    """A 1D sliding-window unfold over [4096, 192, 7] tiles where tile_y has
+    unit stride and tile_z + tile_x selects the span: span_subscript() emits a
+    2D view [span, tile_y] with extra_mask aligned to [tile_z, tile_x, 1] and
+    load() permutes back to [tile_z, tile_y, tile_x], matching eager on both
+    Triton and CuTe."""
+    b, seq, chan, win = 16, 256, 192, 7
+    pad = (win - 1) // 2
+    x = torch.randn(b * seq, chan, device=DEVICE, dtype=torch.bfloat16)
+
+    def unfold(x):
+        unsq = x.view(b, seq, chan).permute(0, 2, 1).contiguous().unsqueeze(-1)
+        padded = torch.ops.aten.constant_pad_nd.default(unsq, [0, 0, pad, pad], 0.0)
+        i_l = torch.ops.prims.iota.default(
+            seq,
+            start=0,
+            step=1,
+            dtype=torch.int64,
+            device=x.device,
+            requires_grad=False,
+        ).unsqueeze(0)
+        i_k = torch.ops.prims.iota.default(
+            win,
+            start=0,
+            step=1,
+            dtype=torch.int64,
+            device=x.device,
+            requires_grad=False,
+        ).unsqueeze(-1)
+        idx = (i_l + i_k).unsqueeze(-1).unsqueeze(-1)
+        zero = torch.ops.aten.full.default(
+            [1, 1], 0, dtype=torch.int64, layout=torch.strided, device=x.device
+        )
+        gathered = torch.ops.aten.index.Tensor(padded, [None, None, idx, zero])
+        return (
+            gathered.permute(0, 1, 2, 4, 3, 5)
+            .view(b, chan * win, seq)
+            .permute(0, 2, 1)
+            .view(b, seq, chan, win)
+            .contiguous()
+        )
+
+    (source,) = test.compile(unfold, x, tol=0, backend=backend)
+    test.assertIn(
+        "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y]",
+        source,
+    )
+    test.assertIn(".permute(0, 2, 1)", source)
+
+
 def check_split_axes(test: InductorBackendTestCase, backend: str) -> None:
     """MobileViT's fold after a LayerNorm at a small shape: a LayerNorm over 48
     channels of [128, 16, 48], whose result goes back to patches as
@@ -3800,6 +3850,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_split_axes(self):
         check_split_axes(self, "cute")
+
+    def test_sliding_window_unfold(self):
+        check_sliding_window_unfold(self, "cute")
 
     @looped
     def test_welford(self):
@@ -6499,6 +6552,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_split_axes(self):
         check_split_axes(self, "triton")
+
+    def test_sliding_window_unfold(self):
+        check_sliding_window_unfold(self, "triton")
 
     def test_long_rdims_join_dims_split_by_r_invariant_reads(self):
         # An rdim of 2048 over (y, x) = [4, 16], with an r-invariant value of
