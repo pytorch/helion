@@ -2504,6 +2504,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 return False
 
         if not env.tensor_descriptor_base_is_aligned(fake_tensor):
+            env.note_descriptor_refusal(fake_tensor)
             return False
         has_layout_guard = env.has_tensor_descriptor_layout_guard(fake_tensor)
 

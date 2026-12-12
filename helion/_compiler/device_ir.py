@@ -101,7 +101,6 @@ from .node_masking import remove_unnecessary_masking
 from .roll_reduction import EffectfulReductionReplay
 from .roll_reduction import ReductionRoller
 from .source_location import current_location
-from .tuple_constants import TupleConstants
 from .type_info import BlockSizeType
 from .type_info import CallableType
 from .type_info import ClassType
@@ -2609,9 +2608,7 @@ class WalkDeviceAST(NodeVisitor):
         super().__init__()
         self.device_ir = device_ir
         hf = device_ir.host_function
-        self.tuple_constants = (
-            TupleConstants(hf.fn.__code__) if hf is not None else None
-        )
+        self.tuple_constants = hf.tuple_constants if hf is not None else None
         self.scope: dict[str, object] = {}
         # Static unrolling changes values without changing the shared AST types.
         # Preserve their actual input paths for folded comparison guards.

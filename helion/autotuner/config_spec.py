@@ -11,9 +11,12 @@ import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import Generic
 from typing import Iterator
 from typing import NamedTuple
+from typing import TypeVar
 from typing import cast
+from typing import overload
 import warnings
 
 import torch
@@ -1158,7 +1161,57 @@ class SearchDimensionInfo(NamedTuple):
     num_items: int
 
 
+_SeedFieldT = TypeVar("_SeedFieldT")
+
+
+class _CompilerSeedField(Generic[_SeedFieldT]):
+    """A field the compiler seed ranking sets (``rank_compiler_seed_configs``):
+    reading or writing it first ranks the seeds a binding deferred
+    (``ConfigSpec.defer_compiler_seeds``), so every reader sees what an
+    eager ranking would have left."""
+
+    def __set_name__(self, owner: type[ConfigSpec], name: str) -> None:
+        self._attribute = "_" + name
+
+    @overload
+    def __get__(
+        self, spec: None, owner: type[ConfigSpec]
+    ) -> _CompilerSeedField[_SeedFieldT]: ...
+
+    @overload
+    def __get__(self, spec: ConfigSpec, owner: type[ConfigSpec]) -> _SeedFieldT: ...
+
+    def __get__(
+        self, spec: ConfigSpec | None, owner: type[ConfigSpec]
+    ) -> _SeedFieldT | _CompilerSeedField[_SeedFieldT]:
+        if spec is None:
+            return self
+        spec._rank_deferred_compiler_seeds()
+        return getattr(spec, self._attribute)
+
+    def __set__(self, spec: ConfigSpec, value: _SeedFieldT) -> None:
+        spec._rank_deferred_compiler_seeds()
+        setattr(spec, self._attribute, value)
+
+    def __delete__(self, spec: ConfigSpec) -> None:
+        # ``unittest.mock.patch.object`` deletes the field to restore it.
+        spec._rank_deferred_compiler_seeds()
+        delattr(spec, self._attribute)
+
+
 class ConfigSpec:
+    compiler_default_config: _CompilerSeedField[helion.Config | None] = (
+        _CompilerSeedField()
+    )
+    compiler_seed_configs: _CompilerSeedField[list[helion.Config]] = (
+        _CompilerSeedField()
+    )
+    compiler_seed_overflow_requested: _CompilerSeedField[bool] = _CompilerSeedField()
+    compiler_seed_timeout_retry_repetitions: _CompilerSeedField[int | None] = (
+        _CompilerSeedField()
+    )
+    autotuner_heuristics: _CompilerSeedField[list[str]] = _CompilerSeedField()
+
     def __init__(
         self,
         *,
@@ -2200,18 +2253,21 @@ class ConfigSpec:
         self._override_refusal_warned = False
         # Whether ``warn_wide_persistent_rows_refused`` has warned.
         self._wide_row_refusal_warned = False
-        self.compiler_default_config: helion.Config | None = None
-        self.compiler_seed_configs: list[helion.Config] = []
+        # The binding's seed ranking when it waits until a seed field is used
+        # (``defer_compiler_seeds``).
+        self._deferred_compiler_seeds: Callable[[], None] | None = None
+        self.compiler_default_config = None
+        self.compiler_seed_configs = []
         # A compiler may request complete initial coverage of its normalized
         # seeds after the unchanged nominal and declared-coverage population.
-        self.compiler_seed_overflow_requested: bool = False
+        self.compiler_seed_overflow_requested = False
         self._compiler_coverage_groups: tuple[CompilerCoverageGroup, ...] = ()
         self._compiler_coverage_fields: tuple[tuple[str | int, ...], ...] = ()
         self.cute_matmul_min_blocks_search_enabled: bool = False
         # Compiler paths can opt their seeds into a single bounded timeout
         # retry. ``None`` leaves all benchmark behavior unchanged.
-        self.compiler_seed_timeout_retry_repetitions: int | None = None
-        self.autotuner_heuristics: list[str] = []
+        self.compiler_seed_timeout_retry_repetitions = None
+        self.autotuner_heuristics = []
         self.matmul_facts: list[MatmulFact] = []
         # Whole-kernel composed contraction fact (built for ANY kernel with >=1
         # matmul fact); both matmul front ends read it so workload analysis is
@@ -4265,6 +4321,20 @@ class ConfigSpec:
             ", ".join(f"reduction_loops[{i}]" for i in slots),
             lines[0] if lines else type(refusal).__name__,
         )
+
+    def defer_compiler_seeds(self, rank: Callable[[], None]) -> None:
+        """Have ``rank`` set the compiler seed fields (``_CompilerSeedField``)
+        when one of them is first read or written, not now: a binding that
+        can wait (``deferred_seed_facts``) spends the ranking only on a
+        default config or a search."""
+        self._deferred_compiler_seeds = rank
+
+    def _rank_deferred_compiler_seeds(self) -> None:
+        rank = getattr(self, "_deferred_compiler_seeds", None)
+        if rank is not None:
+            # The ranking sets the seed fields itself.
+            self._deferred_compiler_seeds = None
+            rank()
 
     def _base_default_config(self) -> helion.Config:
         config = self.flat_config(lambda x: x.default())

@@ -36,6 +36,7 @@ from .ast_extension import statement_from_string
 from .compile_environment import CompileEnvironment
 from .output_header import SOURCE_MODULE
 from .output_header import library_import_value
+from .tuple_constants import TupleConstants
 from .type_printer import print_ast
 from .variable_origin import AttributeOrigin
 from .variable_origin import GlobalOrigin
@@ -508,6 +509,12 @@ class HostFunction:
     def body(self, value: list[ast.stmt]) -> None:
         self.definition.body = value
         self.__dict__.pop("binding_counts", None)
+
+    @functools.cached_property
+    def tuple_constants(self) -> TupleConstants:
+        """The tuple constants of the kernel function's code, read once for
+        every walk of its device code (``WalkDeviceAST``)."""
+        return TupleConstants(self.fn.__code__)
 
     @functools.cached_property
     def binding_counts(self) -> Counter[str]:

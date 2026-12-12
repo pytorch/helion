@@ -1636,7 +1636,7 @@ def generate_ast(
     with policy.scope():
         while True:
             try:
-                return _generate_ast(
+                module = _generate_ast(
                     func,
                     config,
                     emit_repro_caller,
@@ -1648,6 +1648,8 @@ def generate_ast(
                     _host_prefix=_host_prefix,
                     _bounded_cache_request=_bounded_cache_request,
                 )
+                CompileEnvironment.current().report_descriptor_refusals()
+                return module
             except policy.signals as signal:
                 # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
                 # and every error propagates from the single pass above.

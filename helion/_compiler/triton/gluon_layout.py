@@ -25,8 +25,6 @@ import re
 from typing import TYPE_CHECKING
 from typing import Any
 
-from torch.utils._pytree import tree_leaves
-from torch.utils._pytree import tree_map
 from triton._utils import get_iterable_path
 from triton.compiler import code_generator
 from triton.experimental import gluon
@@ -57,6 +55,56 @@ def _apply_with_path(
             _apply_with_path(item, fn, (*path, idx))
     else:
         fn(path, value)
+
+
+def _is_named_tuple(value: Any) -> bool:
+    """Whether ``value`` is a named tuple (``torch.utils._pytree``'s test)."""
+    kind = type(value)
+    fields = getattr(kind, "_fields", None)
+    return (
+        isinstance(value, tuple)
+        and kind is not tuple
+        and isinstance(fields, tuple)
+        and all(type(field) is str for field in fields)
+        and callable(getattr(kind, "_make", None))
+        and callable(getattr(kind, "_asdict", None))
+    )
+
+
+def _leaves(tree: Any) -> list[Any]:
+    """The leaves of a builder call's arguments, in order: lists, tuples (named
+    ones too) and dicts nest, anything else (a Triton tuple too) is a leaf, as
+    ``torch.utils._pytree.tree_leaves`` reads them, without its tree specs."""
+    out: list[Any] = []
+
+    def collect(node: Any) -> None:
+        kind = type(node)
+        if kind is list or kind is tuple or _is_named_tuple(node):
+            for item in node:
+                collect(item)
+        elif kind is dict:
+            for item in node.values():
+                collect(item)
+        else:
+            out.append(node)
+
+    collect(tree)
+    return out
+
+
+def _map_leaves(fn: Callable[[Any], Any], tree: Any) -> Any:
+    """``tree`` with each leaf (``_leaves``) replaced by ``fn`` of it, ``fn``
+    called on them in order."""
+    kind = type(tree)
+    if kind is list:
+        return [_map_leaves(fn, item) for item in tree]
+    if kind is tuple:
+        return tuple([_map_leaves(fn, item) for item in tree])
+    if kind is dict:
+        return {key: _map_leaves(fn, item) for key, item in tree.items()}
+    if _is_named_tuple(tree):
+        return kind(*[_map_leaves(fn, item) for item in tree])
+    return fn(tree)
 
 
 def _pow2_div(v: int) -> int:
@@ -338,7 +386,7 @@ class HelionGluonSemantic(GluonSemantic):
         return None
 
     def _note(self, name: str, args: tuple, kwargs: dict, out: Any) -> None:
-        ins = [x for x in tree_leaves((args, kwargs)) if _is_block(x)]
+        ins = [x for x in _leaves((args, kwargs)) if _is_block(x)]
         outs = out if isinstance(out, (list, tuple)) else (out,)
         in_ids = {x.handle.id() for x in ins}
         for idx, o in enumerate(outs):
@@ -394,9 +442,7 @@ class HelionGluonSemantic(GluonSemantic):
         while stack and budget >= 0:
             budget -= 1
             recipe = self._m(stack.pop()).recipe
-            stack += [
-                a for a in tree_leaves(recipe[1:3] if recipe else ()) if _is_auto(a)
-            ]
+            stack += [a for a in _leaves(recipe[1:3] if recipe else ()) if _is_auto(a)]
         return budget >= 0
 
     def _consume(self, obj: Any, fresh: bool = False) -> Any:
@@ -417,7 +463,7 @@ class HelionGluonSemantic(GluonSemantic):
             self._m(x).consume()
             return x
 
-        return tree_map(one, obj)
+        return _map_leaves(one, obj)
 
     def _again(self, x: Any) -> Any:
         """Another consumer's copy of consumed auto ``x``: its replay, else (a replay
@@ -593,7 +639,7 @@ class HelionGluonSemantic(GluonSemantic):
                     own,
                     sum(
                         self._convert_cost(a, size, memo, depth + 1, target)
-                        for a in tree_leaves(recipe[1:3])
+                        for a in _leaves(recipe[1:3])
                     ),
                 )
         return memo[key]
@@ -601,7 +647,7 @@ class HelionGluonSemantic(GluonSemantic):
     def _fold_splats(self, name: str, args: tuple, kwargs: dict) -> Any:
         """As Triton's reorder-broadcast pass: an elementwise or shape op whose tensor
         operands are all splats is the splat of the op on their scalars (or None)."""
-        blocks = [x for x in tree_leaves((args, kwargs)) if _is_block(x)]
+        blocks = [x for x in _leaves((args, kwargs)) if _is_block(x)]
         recipes = [self._m(x).recipe for x in blocks]
         if not blocks or any(r is None or r[0] != "splat" for r in recipes):
             return None
@@ -628,7 +674,7 @@ class HelionGluonSemantic(GluonSemantic):
                 ),
                 layout,
             )
-            args, kwargs = tree_map(
+            args, kwargs = _map_leaves(
                 lambda a: source[a.handle.id()] if _is_block(a) else a, (args, kwargs)
             )
             return self.splat(getattr(self, name)(*args, **kwargs), shape, layout)
@@ -668,7 +714,7 @@ class HelionGluonSemantic(GluonSemantic):
                 name, (self.remat(args[0], SliceLayout(axis, layout)), axis), {}
             )
         else:
-            args, kwargs = tree_map(
+            args, kwargs = _map_leaves(
                 lambda a: self.remat(a, layout) if _is_block(a) else a, (args, kwargs)
             )
             out = self._call(name, args, kwargs, idx)
@@ -864,6 +910,15 @@ class HelionGluonSemantic(GluonSemantic):
             for x in (src, index)
         )
         return super().gather(src, index, axis)
+
+    def histogram(self, input: Any, num_bins: int, mask: Any, layout: Any) -> Any:  # noqa: A002
+        # As TritonToTritonGPU (``tl.histogram`` passes no layout): an auto input takes
+        # the default layout (the mask meets it in ``broadcast_impl_value``), the
+        # result the default layout of its shape.
+        input = self.settle(input, default_layout(_shape(input), self._warps()))  # noqa: A001
+        if layout is None:
+            layout = default_layout([num_bins], self._warps())
+        return super().histogram(input, num_bins, mask, layout)
 
     def split(self, a: Any) -> Any:
         # As TritonToTritonGPU: the split dim in-thread (Gluon cannot infer split siblings from auto).
@@ -1325,7 +1380,7 @@ def _wrap(name: str) -> None:
         if outer:
             args, kwargs = self._consume((args, kwargs))
             self.operands = frozenset(
-                x.handle.id() for x in tree_leaves((args, kwargs)) if _is_auto(x)
+                x.handle.id() for x in _leaves((args, kwargs)) if _is_auto(x)
             )
         self.depth += 1
         try:
@@ -1341,7 +1396,7 @@ def _wrap(name: str) -> None:
                 for o in (out if isinstance(out, (list, tuple)) else (out,))
                 if _is_block(o)
             }
-            for x in tree_leaves((args, kwargs)):
+            for x in _leaves((args, kwargs)):
                 if _is_auto(x) and x.handle.id() in outs:
                     self._m(x).consumed = False
         if record:

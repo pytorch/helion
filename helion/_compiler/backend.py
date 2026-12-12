@@ -464,6 +464,11 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def lowers_histogram(self) -> bool:
+        """Whether ``hl.histogram`` lowers on the device."""
+        return False
+
+    @property
     def takes_stack_tensor_store_calls(self) -> bool:
         """Whether ``hl.store`` on a stack tensor is traced for this backend.
 
@@ -1526,6 +1531,13 @@ class Backend(abc.ABC):
         ``()`` means the backend plants no compiler seeds.
         """
         return ()
+
+    @property
+    def defers_compiler_seeds(self) -> bool:
+        """Whether ranking this backend's compiler seeds writes nothing but the
+        config spec's seed fields, so that a binding may rank them only when a
+        default config or a search asks (``deferred_seed_facts``)."""
+        return False
 
     def seed_fact_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         """Heuristics outside :meth:`autotuner_heuristics` that own cache facts.

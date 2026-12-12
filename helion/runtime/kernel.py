@@ -62,6 +62,7 @@ from .._compiler.ast_extension import unparse
 from .._compiler.autotuner_heuristics import compiler_promotion_specialization_key
 from .._compiler.autotuner_heuristics import compiler_seed_configs
 from .._compiler.autotuner_heuristics import compiler_seed_specialization_facts
+from .._compiler.autotuner_heuristics import deferred_seed_facts
 from .._compiler.autotuner_heuristics import register_compiler_coverage_groups
 from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import registry_generation
@@ -139,6 +140,7 @@ if TYPE_CHECKING:
     from .._compiler.compile_environment import PreparedGuardFactory
     from .._compiler.compile_environment import RuntimeInputSpecialization
     from .._compiler.compile_environment import TensorDescriptorLayoutGuard
+    from .._compiler.device_ir import DeviceIR
     from .._compiler.host_function import HostFunction
     from ..autotuner import ConfigSpec
     from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
@@ -4595,21 +4597,46 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 self.env.backend.host_structural_facts(
                     self.host_function, self.env.config_spec
                 )
+                device_ir = self.host_function.device_ir
+                other_args = {
+                    name: value
+                    for name, value in runtime_args.items()
+                    if not isinstance(value, torch.Tensor)
+                }
                 with self.env.use_runtime_arg_values(runtime_args):
-                    self.env.config_spec.compiler_seed_configs = compiler_seed_configs(
-                        self.env,
-                        self.host_function.device_ir,
+                    # Ranking the seeds waits for a default config or a search,
+                    # holding the arguments besides the tensors (held weakly)
+                    # only where none of them holds a tensor.
+                    waiting_facts = (
+                        None
+                        if any(
+                            _contains_tensor(value, set())
+                            for value in other_args.values()
+                        )
+                        else deferred_seed_facts(self.env, device_ir)
                     )
+                    if waiting_facts is None:
+                        self._rank_compiler_seeds(device_ir)
                     if not self._cache_managed:
                         self.env.snapshot_runtime_input_specialization_results(
                             runtime_args
                         )
+                if waiting_facts is not None:
+                    self.env.config_spec.defer_compiler_seeds(
+                        functools.partial(
+                            self._rank_deferred_compiler_seeds, device_ir, other_args
+                        )
+                    )
                 self._compiler_seed_specialization_extractors = (
                     _compiler_seed_specialization_extractors(
-                        compiler_seed_specialization_facts(
-                            self.env.backend_name,
-                            self.config_spec.autotuner_heuristics,
-                            self.env,
+                        (
+                            compiler_seed_specialization_facts(
+                                self.env.backend_name,
+                                self.config_spec.autotuner_heuristics,
+                                self.env,
+                            )
+                            if waiting_facts is None
+                            else waiting_facts
                         )
                         | self.env.compiler_fact_specialization_facts,
                         self.settings.persistent_reserved_sms,
@@ -4636,19 +4663,57 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         )
                     )
 
-                if not self.env.settings.disable_autotuner_heuristics:
-                    for seed_config in self.env.config_spec.autotune_seed_configs():
-                        if (
-                            seed_config
-                            not in self.env.config_spec.compiler_seed_configs
-                        ):
-                            self.env.config_spec.compiler_seed_configs.append(
-                                seed_config
-                            )
                 with self.env.use_runtime_arg_values(runtime_args):
                     register_compiler_coverage_groups(
                         self.env, self.host_function.device_ir
                     )
+
+    def _rank_compiler_seeds(self, device_ir: DeviceIR) -> None:
+        """Rank this binding's compiler seeds, the user's autotune seeds after
+        them (``compiler_seed_configs``)."""
+        spec = self.env.config_spec
+        spec.compiler_seed_configs = compiler_seed_configs(self.env, device_ir)
+        if not self.env.settings.disable_autotuner_heuristics:
+            for seed_config in spec.autotune_seed_configs():
+                if seed_config not in spec.compiler_seed_configs:
+                    spec.compiler_seed_configs.append(seed_config)
+
+    def _rank_deferred_compiler_seeds(
+        self, device_ir: DeviceIR, other_args: dict[str, object]
+    ) -> None:
+        """The seeds a binding deferred (``ConfigSpec.defer_compiler_seeds``),
+        ranked on the arguments it was bound with: ``other_args``, those
+        besides its tensors, and the tensors of the call underway or else its
+        own while they live (as code generation reads them,
+        ``_runtime_arg_values_for_codegen``).  It runs in this binding's
+        environment, wherever the first read is, and keys the input-size
+        guards it records, if any, as code generation does."""
+        with contextlib.ExitStack() as stack:
+            active = (
+                CompileEnvironment.current()
+                if CompileEnvironment.has_current()
+                else None
+            )
+            if active is not self.env:
+                if active is not None:
+                    stack.enter_context(active.suspend())
+                stack.enter_context(self.env)
+            stack.enter_context(self._runtime_arg_values_for_codegen())
+            values = {**other_args, **self.env.runtime_arg_values_by_name}
+            stack.enter_context(self.env.use_runtime_arg_values(values))
+            shape_env = self.env.shape_env
+            guards = (
+                len(shape_env.guards),
+                len(shape_env.replacements),
+                len(self.env.keyed_size_equalities),
+            )
+            self._rank_compiler_seeds(device_ir)
+            if guards != (
+                len(shape_env.guards),
+                len(shape_env.replacements),
+                len(self.env.keyed_size_equalities),
+            ):
+                self._publish_guarded_input_facts()
 
     def _apply_mark_static(self, args: tuple[object, ...]) -> None:
         """

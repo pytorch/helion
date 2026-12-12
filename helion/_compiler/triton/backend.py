@@ -211,6 +211,11 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def lowers_histogram(self) -> bool:
+        # ``tl.histogram`` (``gl.histogram`` on Gluon, ``gluon_layout``).
+        return True
+
+    @property
     def lowers_mask_select(self) -> bool:
         return True
 
@@ -364,6 +369,29 @@ class TritonBackend(Backend):
             # the narrowing is correct for them too when they do.
             return ("barrier", "static")
         return super().cross_loop_pipelines()
+
+    @property
+    def defers_compiler_seeds(self) -> bool:
+        # The Triton family's heuristics and its (default) postprocessing set
+        # only the seed fields.
+        return True
+
+    # A device tensor that holds more elements per thread than this spills
+    # its registers, and its unrolled code can take LLVM and ptxas minutes
+    # (``exc.OversizedThreadTensor``); None warns of none.
+    thread_tensor_elements_limit: int | None = 512
+
+    def after_codegen(self, bound: BoundKernel[Any], config: Config) -> None:
+        if self.thread_tensor_elements_limit is not None:
+            from ..compile_environment import warn_oversized_thread_tensor
+
+            # Block sizes resolve through the host function's origins.
+            host_function = bound.host_function
+            assert host_function is not None
+            with host_function:
+                warn_oversized_thread_tensor(
+                    config, 32 * config.num_warps, self.thread_tensor_elements_limit
+                )
 
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
         from ..._compat import get_mtia_tunable_fragments
@@ -1417,6 +1445,10 @@ class TileIRBackend(TritonBackend):
         return False
 
     @property
+    def lowers_histogram(self) -> bool:
+        return False
+
+    @property
     def warns_fast_math_unused(self) -> bool:
         return False
 
@@ -1437,6 +1469,9 @@ class TileIRBackend(TritonBackend):
 
     def supports_block_ptr_indexing(self) -> bool:
         return False
+
+    # Tile IR distributes a tile over no warps of the config.
+    thread_tensor_elements_limit = None
 
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from ..autotuner_heuristics.tileir import TILEIR_HEURISTICS

@@ -560,6 +560,14 @@ class RemoteReadWithoutProducer(BaseWarning):
     )
 
 
+class HostCallDropsTensorDescriptors(BaseWarning):
+    message = (
+        "The host code calls Python at {0} that Helion cannot see into: the call "
+        "may change any tensor, so {1} cannot use a tensor descriptor (TMA). Move "
+        "the call to the caller, or pass its result as an argument."
+    )
+
+
 class TensorOperationInWrapper(BaseWarning):
     message = (
         "A tensor operation outside of the `hl.tile` or `hl.grid` loop will not be fused "
@@ -599,6 +607,16 @@ class FastMathUnused(BaseWarning):
         "(fp32 division is then within 2 ulp). If the kernel's consumers "
         "tolerate that, set @helion.kernel(fast_math=True) or HELION_FAST_MATH=1. "
         "Silence with ignore_warnings=[helion.exc.FastMathUnused]."
+    )
+
+
+class OversizedThreadTensor(BaseWarning):
+    message = (
+        "A tensor of shape {0} holds {1} elements in each of {2} threads, more "
+        "than {3}: its registers spill, and LLVM and ptxas can take minutes to "
+        "compile the kernel's unrolled code. Loop over a smaller block of the "
+        "axis, or raise num_warps. Silence with "
+        "ignore_warnings=[helion.exc.OversizedThreadTensor]."
     )
 
 
