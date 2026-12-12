@@ -818,6 +818,18 @@ class MetalBackend(Backend):
     def device_code_in_strings(self) -> bool:
         return True
 
+    def min_dot_search_size(self, floor: tuple[int, int, int]) -> tuple[int, int, int]:
+        """M and N down to 8: the scalar path takes any block, the 8x8
+        ``simdgroup_matrix`` atom any multiple of 8 (a fragment group that
+        isn't a multiple of 16 keeps off the 16x16 atom,
+        ``fragment_mma.nax_refusal``), and MPP M and N multiples of 8, one of
+        them of 16 (``MetalSearchSurface`` raises a draw with both at 8).  K
+        keeps *floor*: MPP takes K in multiples of 16.  On the M5 Max the
+        decode partial at 4 query rows over 1024 keys ran 6% faster on an
+        8-row MPP tile than on the best 16-row tile."""
+        m, n, k = floor
+        return min(m, 8), min(n, 8), k
+
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic

@@ -1008,6 +1008,85 @@ def _fit_stages(config_spec: ConfigSpec, config: dict[str, object]) -> None:
             stages[index] = 0
 
 
+def _fit_mpp_tiles(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Raise an MPP config's N block (else its M block) to 16 where a
+    matmul's M and N would both be under 16, which ``matmul2d`` refuses
+    (``mpp_matmul``'s tile check).  The search's floor of 8
+    (``MetalBackend.min_dot_search_size``), which the fragment and scalar
+    lowerings take, draws such tiles; a provided config with them compiled
+    under the floor of 16, which raised both blocks, and compiles still.  A
+    block past its loop's extent counts as its block; the op cuts it and
+    pads the other dim (``mpp_matmul.op_dims``).  A dim whose tile the
+    config doesn't say (a block of the kernel's own fixed size) counts as
+    under 16."""
+    blocks = config.get("block_sizes")
+    if metal_matmul(config) != "mpp" or not isinstance(blocks, list):
+        return
+    sizes = config_spec.block_sizes
+    valid = set(sizes.valid_block_ids())
+
+    def dim(block: int | None, static: int | None) -> int | None:
+        """The matmul dim's tile: a searched block's size, a whole dim's
+        extent, None when unknown here (a block of the kernel's own fixed
+        size, which the config doesn't hold, or a dynamic extent)."""
+        if block is None:
+            return static
+        if block in valid:
+            return int(cast("int", sizes.config_get(blocks, block, 1)))
+        return None
+
+    for fact in config_spec.matmul_facts:
+        dims = (
+            dim(fact.m_block_id, fact.static_m),
+            dim(fact.n_block_id, fact.static_n),
+        )
+        if any(d is not None and d >= 16 for d in dims):
+            continue
+        # Both under 16, as far as the config says: raise a searched block,
+        # as the floor of 16 did.
+        for block in (fact.n_block_id, fact.m_block_id):
+            if (
+                block is not None
+                and block in valid
+                and int(cast("int", sizes.config_get(blocks, block, 1))) < 16
+                and sizes.block_id_lookup(block)._fragment(config_spec).high >= 16
+            ):
+                blocks[sizes.block_id_to_index(block)] = 16
+                break
+
+
+def floored(config_spec: ConfigSpec, config: Mapping[str, object]) -> Config | None:
+    """``config`` with every block under its default's floor raised to it
+    (``BlockSizeSpec.default_floor``: a matmul's M and N, which the search
+    takes down to 8, ``MetalBackend.min_dot_search_size``), or None where
+    no block is under: the tiles the floor of 16 gave the config."""
+    blocks = config.get("block_sizes")
+    if not isinstance(blocks, list):
+        return None
+    raised = list(blocks)
+    for index, spec in enumerate(config_spec.block_sizes):
+        size = raised[index] if index < len(raised) else None
+        if isinstance(size, int) and size < spec.default_floor:
+            raised[index] = spec.default_floor
+    if raised == blocks:
+        return None
+    return Config.from_dict({**config, "block_sizes": raised})
+
+
+def _keep_floor_steps(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Give a provided config whose 4-bit MPP steps (:func:`steps_fit`)
+    don't fit its blocks under their default's floor the floor's blocks
+    (:func:`floored`) where the steps fit them: under the floor of 16 the
+    config had them, and compiled.  The search's own draws stage the codes
+    whole instead (``MetalSearchSurface.normalize_after_sequences``); a
+    refusal codegen finds is retried at the floor (``MetalRetry``)."""
+    if metal_mpp_stage_nibbles(config) != 3 or steps_fit(config_spec, config):
+        return
+    raised = floored(config_spec, config)
+    if raised is not None and steps_fit(config_spec, raised.config):
+        config["block_sizes"] = raised.config["block_sizes"]
+
+
 class MetalSearchSurface(BackendSearchSurface):
     config_keys = frozenset(
         {
@@ -1309,6 +1388,8 @@ class MetalSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
         super().normalize_after_sequences(config_spec, config, fix_invalid=fix_invalid)
+        if not fix_invalid:
+            _keep_floor_steps(config_spec, config)
         if metal_mpp_stage_nibbles(config) == 3 and not steps_fit(config_spec, config):
             # Stepping K over the tile takes each SIMD group's 16 rows; any
             # other tile stages the codes as int8 for the whole threadgroup's
@@ -1444,6 +1525,7 @@ class MetalSearchSurface(BackendSearchSurface):
             # No reduction dim stays persistent to deal: the key changes
             # nothing, so one config, not two.
             del config[METAL_BLOCKED_SLICES]
+        _fit_mpp_tiles(config_spec, config)
         if fix_invalid:
             _fit_share(config_spec, config)
             _fit_row_split(config_spec, config)

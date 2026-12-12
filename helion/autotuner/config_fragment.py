@@ -479,6 +479,26 @@ class BooleanFragment(ConfigSpecFragment):
 
 
 class BlockSizeFragment(PowerOfTwoFragment):
+    #: The least default, above ``low`` where a block's search goes below its
+    #: default's floor (``BlockSizeSpec.default_floor``).  An instance holds
+    #: its own only then, so every other fragment keeps its fields.
+    default_floor: int = 1
+
+    def __init__(
+        self,
+        low: int,
+        high: int,
+        default_val: int | None = None,
+        *,
+        default_floor: int = 1,
+    ) -> None:
+        super().__init__(low, high, default_val)
+        if default_floor > low:
+            self.default_floor = default_floor
+
+    def default(self) -> int:
+        return self.clamp(max(self.default_val, self.default_floor))
+
     def category(self) -> Category:
         return Category.BLOCK_SIZE
 
@@ -745,11 +765,14 @@ def _fragment_domain_fields(
     in their existing fingerprint() implementation.
     """
     if isinstance(fragment, BaseIntegerFragment):
-        return (
+        fields: tuple[tuple[str, object], ...] = (
             ("low", fragment.low),
             ("high", fragment.high),
             ("default_val", fragment.default_val),
         )
+        if isinstance(fragment, BlockSizeFragment) and fragment.default_floor > 1:
+            fields += (("default_floor", fragment.default_floor),)
+        return fields
     if isinstance(fragment, NumThreadsFragment):
         return (("high", fragment.high),)
     if isinstance(fragment, BooleanFragment):

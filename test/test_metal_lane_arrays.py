@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
 #: One SIMD group: 2 threads by 8 lanes of keys and 16 threads of queries,
 #: and the scalar contraction walks the 32-wide head dim in slice lanes.
-_SCALAR = helion.Config(block_sizes=[8, 16], num_warps=1, metal_matmul="scalar")
+_SCALAR = helion.Config(block_sizes=[16, 16], num_warps=1, metal_matmul="scalar")
 
 
 def _lane_arrays(dtype: torch.dtype) -> tuple[str, list[tuple[str, str, str]]]:

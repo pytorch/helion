@@ -2768,7 +2768,9 @@ class ConfigSpec:
         block keeps its minimum and its structural pin, as ``_normalize``
         does: below the minimum it stays at the minimum, wider than its
         extent, and a pinned block stays at its pin.  ``config`` holds
-        normalized ``block_sizes`` and ``num_threads``."""
+        normalized ``block_sizes`` and ``num_threads``.  A block at or above
+        its default's floor (``BlockSizeSpec.default_floor``) stays there, so
+        a default keeps its meaning where the search goes below the floor."""
         block_sizes_list = config.get("block_sizes")
         if not isinstance(block_sizes_list, list):
             return
@@ -2785,6 +2787,9 @@ class ConfigSpec:
                 or new_block_sizes[i] is None
             ):
                 continue
+            size = new_block_sizes[i]
+            if isinstance(size, int) and size >= spec.default_floor:
+                minimum = max(minimum, spec.default_floor)
             try:
                 outer_index = self.block_sizes.block_id_to_index(bb)
             except KeyError:
@@ -4354,7 +4359,8 @@ class ConfigSpec:
     def shrink_block_sizes_once(self, config: helion.Config) -> helion.Config | None:
         """Return a copy of *config* with its largest block size halved.
 
-        ``None`` once every block size sits at its minimum.  Used to back off a
+        ``None`` once every block size sits at its minimum, or where
+        normalization restores each halved block.  Used to back off a
         config Helion chose itself after the backend compiler rejected it for a
         hardware limit Helion cannot model (scratch space, shared memory,
         register pressure).
@@ -4362,18 +4368,26 @@ class ConfigSpec:
         block_sizes = config.config.get("block_sizes")
         if not isinstance(block_sizes, list) or not block_sizes:
             return None
-        best_idx = widest_halvable(
-            (i, value, self.block_sizes[i].shrink_minimum)
-            for i, value in enumerate(block_sizes)
-            if isinstance(value, int)
-        )
-        if best_idx is None:
-            return None
-        shrunk = [*block_sizes]
-        shrunk[best_idx] //= 2
-        new_config = helion.Config.from_dict({**config.config, "block_sizes": shrunk})
-        self.normalize(new_config, _fix_invalid=True)
-        return new_config
+        # Blocks whose halving normalization undoes (a backend's least tile
+        # for the config's other keys): the next widest is tried instead.
+        restored: set[int] = set()
+        while True:
+            best_idx = widest_halvable(
+                (i, value, self.block_sizes[i].shrink_minimum)
+                for i, value in enumerate(block_sizes)
+                if isinstance(value, int) and i not in restored
+            )
+            if best_idx is None:
+                return None
+            shrunk = [*block_sizes]
+            shrunk[best_idx] //= 2
+            new_config = helion.Config.from_dict(
+                {**config.config, "block_sizes": shrunk}
+            )
+            self.normalize(new_config, _fix_invalid=True)
+            if new_config.config.get("block_sizes") != block_sizes:
+                return new_config
+            restored.add(best_idx)
 
     def iter_search_dimensions(
         self, value_limit: int = 100
@@ -4983,6 +4997,11 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         bounded_hint = max(bounded_hint, 1)
         self.min_size: int = min_size
         self.autotuner_min: int = min_size
+        # The least block of the default config, which may sit above the
+        # search's ``min_size``: a backend that searches a matmul's blocks
+        # below ``min_dot_size`` keeps that as the default's floor
+        # (``update_default_floor``).
+        self.default_floor: int = 1
         # Largest power-of-two block that fits inside the dimension. allow_overshoot
         # may raise max_size above this for matmul dims, but the default block size
         # stays clamped to dim_max_size (see _fragment).
@@ -5103,6 +5122,14 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         if self.max_size < self.min_size:
             self.max_size = self.min_size
 
+    def update_default_floor(self, value: int) -> None:
+        """Keep the default config's block at least *value*, and the search's
+        ceiling with it, as ``update_min`` would, without lowering the
+        search's floor (``Backend.min_dot_search_size``)."""
+        self.default_floor = assert_integer_power_of_two(max(value, self.default_floor))
+        if self.max_size < self.default_floor:
+            self.max_size = self.default_floor
+
     @property
     def max_size(self) -> int:
         return self._max_size
@@ -5185,6 +5212,7 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             low,
             self.max_size,
             default,
+            default_floor=self.default_floor,
         )
 
 

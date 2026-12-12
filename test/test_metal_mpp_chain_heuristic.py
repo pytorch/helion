@@ -217,12 +217,24 @@ class TestMppChainSeeds(unittest.TestCase):
             ],
         )
 
-    def test_few_rows_cap_the_rows_and_scale_the_simd_groups(self) -> None:
-        """4 rows: every row block at the block's least (16), each SIMD
-        group keeping its share of a tile's rows; the repeat drops.  64-key
-        chunks keep the 128-key tile: their length is a runtime value."""
+    def test_few_rows_take_8_row_tiles(self) -> None:
+        """4 rows: the few-row tiles, 8 rows each, one tile covering the
+        rows, so the loop order stays.  64-key chunks keep the 128- and
+        256-key tiles: their length is a runtime value."""
         self.assertEqual(
             _seeds(split_keys.bind(_split_args(4, 1024, 16))),
+            [
+                ([1, 8, 256], 16, [[0, 1, 2]]),
+                ([1, 8, 128], 4, [[0, 1, 2]]),
+                ([1, 8, 64], 2, [[0, 1, 2]]),
+            ],
+        )
+
+    def test_16_rows_keep_the_16_row_tiles(self) -> None:
+        """16 rows: every tile capped to them, each SIMD group keeping its
+        share of a tile's rows; the repeats drop."""
+        self.assertEqual(
+            _seeds(split_keys.bind(_split_args(16, 1024, 16))),
             [
                 ([1, 16, 128], 2, [[0, 1, 2]]),
                 ([1, 16, 64], 2, [[0, 1, 2]]),

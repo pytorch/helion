@@ -18,7 +18,7 @@ with these tiles it picks the 128-wide one.
 
 Each seed takes the largest fragment K tile (``MAX_STEPS`` steps) the K
 extent allows (and, for a K held as parts, also half of it), a row block of
-16 (a Metal matmul block's least), a column block of 16 or 32, and, where
+16 (a Metal matmul block's default floor), a column block of 16 or 32, and, where
 SIMD groups can split the K loop (``operand_elements.split_refusal``), 8 or
 16 of them, capped at the largest power of two the K loop has tiles for: the
 few threadgroups a few-row matmul's output columns make need the split to
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 #: Most rows of x a seed is for: past them the matmul is not few-row, and
 #: MPP's and the scalar lowerings' own seeds and defaults apply.
 MAX_ROWS = 32
-#: The row block: a Metal matmul block's least (``min_dot_size``).
+#: The row block: a Metal matmul block's default floor (``min_dot_size``).
 ROW_BLOCK = 16
 #: The column blocks the seeds try.
 COLUMN_BLOCKS = (16, 32)

@@ -5262,7 +5262,7 @@ def op_dims(
     (``fragment_mma.plan_atom``, decided here first, at ``cg``).
 
     MPP computes every row and column of its descriptor, so a block past its
-    loop's extent (M = 4 under ``hl.dot``'s 16-row minimum block) multiplies
+    loop's extent (M = 4 under an 8- or 16-row block) multiplies
     padding.  A row of the product depends only on its own lhs row, so the
     rows the op keeps are unchanged, and the cooperative tensor has no
     element past the op's dims for a store to reach.  A group with a

@@ -8251,7 +8251,7 @@ class TestMetalLaneArrays(unittest.TestCase):
         from bfloat arrays (NaN); the arrays hold float."""
         q = torch.randn(8, 32, device=DEVICE, dtype=torch.bfloat16)
         k = torch.randn(16, 32, device=DEVICE, dtype=torch.bfloat16)
-        config = helion.Config(block_sizes=[8, 16], num_warps=1, metal_matmul="scalar")
+        config = helion.Config(block_sizes=[16, 16], num_warps=1, metal_matmul="scalar")
         out, _, msl = run_with_msl(scores_softmax, (q, k), config)
         torch.testing.assert_close(
             out.cpu().double(),

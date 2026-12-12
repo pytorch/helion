@@ -144,6 +144,37 @@ def _codes_args(m: int, x_dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
     return x, torch.randint(0, 256, (128, 128), dtype=torch.uint8)
 
 
+def test_provided_steps_keep_16_rows() -> None:
+    """A provided stepped config with 8 rows, under the 16-row floor of a
+    matmul's default (``MetalBackend.min_dot_search_size``), takes 16 rows,
+    as normalization gave it before the search reached 8; on threads of its
+    own, which codegen checks, it compiles at 16 rows (``MetalRetry``); a
+    searched one keeps its rows and stages the codes whole."""
+    args = _w4a8_args(128)
+    spec = cpu_bind(w4a8_steps, args).config_spec
+    provided = helion.Config(
+        block_sizes=[8, 64], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    spec.normalize(provided)
+    assert provided["block_sizes"] == [16, 64]
+    assert provided[METAL_MPP_STAGE_NIBBLES] == 3
+    knobs = {
+        "num_threads": [1, 32],
+        "num_warps": 1,
+        "metal_matmul": "mpp",
+        "metal_mpp_stage_nibbles": 3,
+    }
+    eight = render_msl(w4a8_steps, args, helion.Config(block_sizes=[8, 64], **knobs))
+    sixteen = render_msl(w4a8_steps, args, helion.Config(block_sizes=[16, 64], **knobs))
+    assert eight == sixteen
+    searched = helion.Config(
+        block_sizes=[8, 64], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    spec.normalize(searched, _fix_invalid=True)
+    assert searched["block_sizes"] == [8, 64]
+    assert searched[METAL_MPP_STAGE_NIBBLES] == 1
+
+
 def test_search_offers_staging_beside_an_int8_lhs() -> None:
     """The key's field where an op reads signed codes beside int8, and none
     beside half, whose codes the staged tile doesn't hold."""
