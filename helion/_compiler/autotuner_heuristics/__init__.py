@@ -163,22 +163,82 @@ def compiler_seed_configs(
     env: CompileEnvironment,
     device_ir: DeviceIR,
 ) -> list[Config]:
-    configs: list[Config] = []
-    heuristics = get_heuristics(env.backend_name)
-    backend = env.backend
+    register_compiler_seed_facts(env, device_ir)
+    return rank_compiler_seed_configs(env, device_ir)
+
+
+def register_compiler_seed_facts(env: CompileEnvironment, device_ir: DeviceIR) -> None:
+    """Register every heuristic's and the backend's correctness facts
+    (``env.compiler_fact_specialization_facts``), the first half of
+    :func:`compiler_seed_configs`: every binding registers them, a binding
+    that ranks its seeds later at bind too (:func:`deferred_seed_facts`)."""
     registered_fact_specialization_facts: set[CompilerHeuristicSpecializationFact] = (
         set()
     )
-    for heuristic in heuristics:
+    for heuristic in get_heuristics(env.backend_name):
         registered_fact_specialization_facts.update(
             heuristic.register_facts(env, device_ir)
         )
     registered_fact_specialization_facts.update(
-        backend.register_seed_facts(env, device_ir)
+        env.backend.register_seed_facts(env, device_ir)
     )
     env.compiler_fact_specialization_facts = frozenset(
         registered_fact_specialization_facts
     )
+
+
+def deferred_seed_facts(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> frozenset[CompilerHeuristicSpecializationFact] | None:
+    """The seed facts a binding's key holds where it ranks its compiler seeds
+    only once a default config or a search asks
+    (``ConfigSpec.defer_compiler_seeds``), or None where it ranks them now.
+
+    An eagerly ranked key holds the facts of the heuristics that fired
+    (:func:`compiler_seed_specialization_facts`); a waiting one holds those
+    of every heuristic that can fire, an eligible ranked one or one the
+    backend's postprocessing appends, so that a heuristic still keys only
+    the kernels it is eligible for.  A binding waits where the backend's
+    ranking writes nothing but the seed fields
+    (``Backend.defers_compiler_seeds``), and not where the facts would hold
+    the inputs' exact metadata under dynamic shapes, which would split the
+    binding by shape for a heuristic that might not fire.  Where it waits,
+    the heuristics' facts are registered first, as the ranking does
+    (:func:`register_compiler_seed_facts`).  A size guard the ranking
+    records is keyed when it runs, as code generation's are."""
+    if (
+        env.settings.disable_autotuner_heuristics
+        or not env.backend.defers_compiler_seeds
+    ):
+        return None
+    register_compiler_seed_facts(env, device_ir)
+    facts: set[CompilerHeuristicSpecializationFact] = set()
+    for heuristic in get_heuristics(env.backend_name):
+        try:
+            eligible = heuristic.is_eligible(env, device_ir)
+        except Exception:
+            # As in the ranking: a heuristic that fails never fires.
+            continue
+        if eligible:
+            facts.update(heuristic.seed_specialization_facts(env))
+    for heuristic in env.backend.seed_fact_heuristics():
+        facts.update(heuristic.seed_specialization_facts(env))
+    if "input_tensor_metadata" in facts and not env.settings.static_shapes:
+        return None
+    return frozenset(facts)
+
+
+def rank_compiler_seed_configs(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+) -> list[Config]:
+    """Rank every eligible heuristic's seeds: the second half of
+    :func:`compiler_seed_configs`, after the facts are registered.  Sets the
+    config spec's seed fields (``autotuner_heuristics``, the promoted
+    ``compiler_default_config``) and returns the deduplicated seeds."""
+    configs: list[Config] = []
+    heuristics = get_heuristics(env.backend_name)
+    backend = env.backend
     env.config_spec.autotuner_heuristics = []
     env.config_spec.compiler_default_config = None
     env.config_spec.compiler_seed_timeout_retry_repetitions = None

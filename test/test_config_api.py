@@ -1492,9 +1492,13 @@ class TestConfigAPI(TestCase):
                 given = spec.normalized_config(
                     {"block_sizes": default.block_sizes, "reduction_loops": [None]}
                 )
+                # On the modelled device, which the seeds behind a default
+                # read where they are ranked.
+                plain_default = plain.default_config()
+                plain_reference = plain.autotune_reference_config()
             with self.subTest(kernel=fn.__name__):
-                self.assertEqual(default, plain.default_config())
-                self.assertEqual(reference, plain.autotune_reference_config())
+                self.assertEqual(default, plain_default)
+                self.assertEqual(reference, plain_reference)
                 self.assertEqual(given.reduction_loops, reference.reduction_loops)
                 self.assertIsNotNone(given.reduction_loops[0])
                 self.assertEqual(drawn, [reference.reduction_loops] * 4)
@@ -1546,6 +1550,9 @@ class TestConfigAPI(TestCase):
                 given = spec.normalized_config(
                     {"block_sizes": default.block_sizes, "reduction_loops": [None]}
                 )
+                # On the modelled device, which the seeds behind a default
+                # read where they are ranked.
+                plain_default = plain.default_config()
             with self.subTest(kernel=fn.__name__):
                 (slot,) = spec.reduction_loops
                 self.assertFalse(slot.override_persistent)
@@ -1555,7 +1562,7 @@ class TestConfigAPI(TestCase):
                 self.assertIsNotNone(
                     spec.autotune_reference_config().reduction_loops[0]
                 )
-                self.assertEqual(default, plain.default_config())
+                self.assertEqual(default, plain_default)
                 self.assertEqual(given.reduction_loops, [None])
                 self.assertEqual(drawn, [[None]] * 4)
                 self.assertFalse(
