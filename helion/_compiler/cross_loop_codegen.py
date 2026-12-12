@@ -3960,12 +3960,20 @@ def emit_cross_loop_schedule(
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
 
     def peer_counter_publications(
-        root: int, coordinates: dict[int, str], sem: str, guard: str | None = None
+        root: int,
+        coordinates: dict[int, str],
+        sem: str,
+        guard: str | None = None,
+        skip: Collection[ReadinessCounterPlan] = (),
     ) -> list[ast.stmt]:
         result: list[ast.stmt] = []
         for plan in peer_counter_plans:
             publication = plan.producers[0].incidence.keys_by_item
-            if plan.producers[0].producer_root != root or publication is None:
+            if (
+                plan.producers[0].producer_root != root
+                or publication is None
+                or plan in skip
+            ):
                 continue
             key, membership = relation_flat_target(
                 publication,
@@ -6186,7 +6194,18 @@ def emit_cross_loop_schedule(
             f"{launch_worker_count}"
         )
         coordinates = execution_coordinates(root, f"({skipped}) - {segment_begin}")
-        body = peer_counter_publications(root, coordinates, "relaxed")
+        # Keyed peer arrivals of skipped tiles that own their keys: one vector
+        # add a worker, on its share of the skipped keys (each worker's lane
+        # strides them), instead of one add on every rank a skipped task.
+        peer_keys_by_tile = {
+            plan: tile_keys
+            for plan in peer_counter_plans
+            if plan.producers[0].producer_root == root
+            and (tile_keys := skipped_keys_by_tile(root, plan.producers[0])) is not None
+        }
+        body = peer_counter_publications(
+            root, coordinates, "relaxed", skip=peer_keys_by_tile
+        )
         # Local counters' skipped arrivals without a per-task loop: in closed
         # form where every tile of the guarded axis arrives alike, else as one
         # vector over the worker's skipped tasks.  A continuation's elections
@@ -6206,6 +6225,27 @@ def emit_cross_loop_schedule(
                 root, plan, readiness_producer, live, first, segment_end
             )
         ]
+        for plan, (advance, count) in peer_keys_by_tile.items():
+            key_count = cast("int", plan.readiness_key_domain.size)
+            width = 1 << (-(-key_count // launch_worker_count) - 1).bit_length()
+            keys = device_function.new_var("tile_dependency_skipped_keys", dce=True)
+            task_count = static_pipeline_plan.execution_orders[root].task_count
+            inner = guarded_extents[root].inner_tasks
+            skipped_tiles = f"(tl.minimum({live}, {task_count}) // {inner})"
+            first_key = (
+                skipped_tiles if advance == 1 else f"{advance} * {skipped_tiles}"
+            )
+            trailer += [
+                statement_from_string(
+                    f"{keys} = {first_key} + ({lane}) + {launch_worker_count} * "
+                    f"tl.arange(0, {width})"
+                ),
+                statement_from_string(
+                    f"helion_dist_utils._add_keys_on_every_rank({peer_key_ptrs}, "
+                    f"{peer_key_word(plan, keys)}, {count}, {keys} < {key_count}, "
+                    f"{world_size}, {lanes})"
+                ),
+            ]
         # A skipped task writes nothing, so its arrivals need no release,
         # unless a counter of the root carries what the worker's barrier waits
         # ordered (``carrying_producers``).
@@ -6263,6 +6303,77 @@ def emit_cross_loop_schedule(
             ]
 
         return over_skipped(marks), [*over_skipped(body), *trailer]
+
+    def skipped_keys_by_tile(
+        root: int, readiness_producer: ReadinessProducer
+    ) -> tuple[int, int] | None:
+        """(keys a tile, arrivals a key) when every tile of the guarded
+        (slowest) axis arrives on keys of its own: each task on one key, tile
+        t on keys [t * advance, (t + 1) * advance), and every key the same
+        count, all from its tile.  The tiles a guard skips (whole ones,
+        ``_GuardedExtent.inner_tasks``) then own the keys from the first
+        skipped tile's on, and each of those takes its whole count."""
+        inner = guarded_extents[root].inner_tasks
+        execution = static_pipeline_plan.execution_orders[root]
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
+        bounds = cast(
+            "CoordinateRelation", readiness_producer.incidence.count_by_key
+        ).value_bounds()
+        key_count = keys.target_domain.size
+        if (
+            bounds is None
+            or bounds[0] != bounds[1]
+            or execution.task_count % inner
+            or not isinstance(key_count, int)
+            or not keys.is_total_function()
+        ):
+            return None
+        ordinal_keys = execution.tasks_by_ordinal.then(keys)
+        if ordinal_keys is None or len(ordinal_keys.pieces) != 1:
+            return None
+        (piece,) = ordinal_keys.pieces
+        # The task's key, flat in the key domain's order (``relation_flat_target``).
+        ranges = {
+            axis: (begin, end, step) for axis, begin, end, step in piece.target_ranges
+        }
+        begin: sympy.Expr = sympy.Integer(0)
+        multiplier = 1
+        for axis in keys.target_domain.axis_order:
+            axis_begin, axis_end, axis_step = ranges[axis]
+            count = sympy.sympify(keys.target_domain.axis_count_expressions[axis])
+            if (
+                axis_step != 1
+                or sympy.simplify(axis_end - axis_begin) != 1  # pyrefly: ignore[unsupported-operation]
+                or not count.is_Integer
+            ):
+                return None
+            begin = begin + axis_begin * multiplier  # pyrefly: ignore[unsupported-operation]
+            multiplier *= int(count)
+        (ordinal_axis,) = execution.tasks_by_ordinal.source_domain.axis_order
+        ordinal = coordinate_axis_symbol(ordinal_axis)
+        advance = sympy.simplify(
+            begin.xreplace({ordinal: ordinal + inner}) - begin  # pyrefly: ignore[unsupported-operation]
+        )
+        if (
+            len(ranges) != len(piece.target_ranges)
+            or not advance.is_Integer
+            or int(advance) * (execution.task_count // inner) != key_count
+        ):
+            return None
+        # The first tile's tasks: on keys [0, advance).
+        first_tile = tuple(
+            (axis, 0, inner, axis_step)
+            if axis == ordinal_axis
+            else (axis, lo, hi, axis_step)
+            for axis, lo, hi, axis_step in piece.source_bounds_items
+        )
+        span = _logical_expression_bounds(begin, ordinal_keys.source_domain, first_tile)
+        if span is None or (sympy.simplify(span[0]), sympy.simplify(span[1])) != (
+            0,
+            int(advance) - 1,
+        ):
+            return None
+        return int(advance), int(bounds[0])
 
     def skipped_arrivals_vectorize(
         root: int, readiness_producer: ReadinessProducer

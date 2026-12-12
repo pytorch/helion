@@ -265,6 +265,34 @@ def keyed_then_inband_kernel(
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
+def guarded_slot_sum_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    live: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    by_column: hl.constexpr,
+) -> torch.Tensor:
+    """Each rank stores the live slots (``live`` of the rows) of ``x``, a
+    task a column tile of a slot, then sums every rank's copy of each tile
+    (or, ``by_column``, of its column tile's slots)."""
+    peers = remote_views(symm, group_name)
+    out = torch.zeros_like(x)
+    for tile_c, tile_s in hl.tile([x.size(1), x.size(0)], block_size=[64, 1]):
+        bound = torch.sum(live[:])
+        if tile_s.begin < bound:
+            symm[tile_s, tile_c] = x[tile_s, tile_c]
+    for tile_c, tile_s in hl.tile([x.size(1), x.size(0)], block_size=[64, 1]):
+        acc = hl.zeros([tile_s, tile_c], dtype=x.dtype)
+        for peer in peers:
+            if by_column:
+                acc = acc + torch.sum(peer[:, tile_c], dim=0)[None, :]
+            else:
+                acc = acc + peer[tile_s, tile_c]
+        out[tile_s, tile_c] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
 def rank_slot_gather_kernel(
     symm: torch.Tensor,
     x: torch.Tensor,
@@ -996,6 +1024,41 @@ class TestInbandCodegen(TestCase):
                 code = bound.to_triton_code()
                 self.assertIn("on flat/m_peers use inband", logs.output[-1])
                 self.assertEqual("_wait_at_least" in code, polls != "full")
+
+    def test_guard_skipped_peer_arrivals_of_tiles_owning_their_keys(self) -> None:
+        """A guard-skipped tile whose tasks own their keyed peer counters
+        arrives in one vector add a worker on its share of the skipped keys,
+        with each key's whole count; keys every tile arrives on alike keep the
+        add on every rank a skipped task."""
+        group = fake_world(4)
+        symm, x = torch.zeros(2, 8, 256)
+        live = torch.tensor([3], dtype=torch.int32)
+        codes = {}
+        for by_column in (False, True):
+            with cuda_metadata_trace():
+                bound = cpu_bind(
+                    guarded_slot_sum_kernel, (symm, x, live, group, by_column)
+                )
+                codes[by_column] = bound.to_triton_code()
+        # 8 slots of 4 column tiles: slot s owns keys [4 s, 4 s + 4), one
+        # arrival each; 148 workers take one key each.
+        code = codes[False]
+        self.assertNotIn("tile_dependency_skipped_task ", code)
+        self.assertIn(
+            "tile_dependency_skipped_keys = 4 * (tl.minimum(tile_dependency_live_tasks"
+            ", 32) // 4) + tl.program_id(0) + 148 * tl.arange(0, 1)",
+            code,
+        )
+        self.assertIn(
+            "_add_keys_on_every_rank(tile_dependency_peer_keys_ptrs, 0 + "
+            "tile_dependency_skipped_keys * 16, 1, tile_dependency_skipped_keys < 32, "
+            "4, 4)",
+            code,
+        )
+        # A column tile's key takes a task of every slot.
+        code = codes[True]
+        self.assertNotIn("_add_keys_on_every_rank", code)
+        self.assertIn("for tile_dependency_skipped_task in range(", code)
 
     def test_remote_read_without_producer_warns(self) -> None:
         """A peer load of an allocation no root of the kernel stores has no
