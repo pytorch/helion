@@ -10,16 +10,80 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from typing import cast
 
+import torch
+from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloorToInt
+from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import TruncToInt
 from torch.utils._sympy.printers import PRECEDENCE
 
+from ... import exc
+from ..host_function import HostFunction
 from ..triton.printer import HelionTritonPrinter
+from ..triton.printer import names_triton_module
+from ..triton.printer import refuse_rounding_that_sympy_kept
 
 if TYPE_CHECKING:
     import sympy
 
 
+def _with_a_positive_zero(rounded: str) -> str:
+    """``rounded``, the text of a float rounding, with +0.0 for its zero, as
+    the float of Python's integer 0 is: ``jnp.ceil(-0.25)`` is -0.0.  A
+    selection, since XLA folds ``+ 0.0`` away."""
+    return f"jnp.where({rounded} == 0, 0.0, {rounded})"
+
+
+def rounding_stays_a_float(value: object) -> bool:
+    """Whether ``value``, an integer to type propagation, is a float in this
+    printer's text: a ``torch.SymInt`` whose expression holds ``math.floor``,
+    ``math.ceil``, ``math.trunc`` or ``round`` of a scalar.  Each of them
+    stays a float here (``_print_rounding_to_int``, ``_print_RoundToInt``),
+    and so does arithmetic over one.  A rounding that a host statement
+    computed is the host's integer, which the kernel takes as an argument:
+    no float.
+
+    A tensor of integers does not take such a value
+    (``codegen.scalar_in_tensor_dtype`` refuses it by name)."""
+    if not isinstance(value, torch.SymInt):
+        return False
+    expr = value._sympy_()
+    if expr in HostFunction.current().expr_to_origin:
+        return False
+    return expr.has(FloorToInt, CeilToInt, TruncToInt, RoundToInt)
+
+
 class HelionPallasPrinter(HelionTritonPrinter):
     """Pallas printer that emits plain Python operators instead of Triton runtime helpers."""
+
+    def doprint(self, expr: sympy.Expr, **options: bool) -> str:
+        """``expr`` as Pallas text.  A function with no form here would be
+        Inductor's Triton text, a NameError when the kernel runs: it is
+        refused instead."""
+        text = super().doprint(expr, **options)
+        if names_triton_module(text):
+            raise exc.BackendUnsupported("pallas", f"scalar expression {expr}")
+        return text
+
+    def _print_rounding_to_int(self, expr: sympy.Expr, rounding: str) -> str:
+        # ``math.floor``, ``math.ceil`` or ``math.trunc`` of a float scalar
+        # itself, or the floor or the ceiling of a remainder of float
+        # scalars, the roundings that the kernel computed without while
+        # SymPy dropped them: ``jnp`` has a function of each name.  A
+        # rounding that SymPy kept then stays the error it was
+        # (``refuse_rounding_that_sympy_kept``).  The rounded value stays a
+        # float: an integer here is an int32 (a TPU has no int64), which
+        # does not hold a whole float from 2**31, and the kernel computed
+        # with the float before.  An index and a loop's bound take it as
+        # they take any value.
+        refuse_rounding_that_sympy_kept("pallas", expr)
+        value = self._print(expr.args[0])  # pyrefly: ignore [missing-attribute]
+        return _with_a_positive_zero(f"jnp.{rounding}({value})")
+
+    def _print_RoundToInt(self, expr: sympy.Expr) -> str:
+        # ``round`` of a scalar: SymPy never dropped it, so it is refused
+        # with the roundings that it kept.
+        return self._print_rounding_to_int(expr, "round")
 
     def _print_FloorDiv(self, expr: sympy.Expr) -> str:
         lhs, rhs = expr.args

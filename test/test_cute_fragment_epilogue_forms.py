@@ -1056,9 +1056,8 @@ def live_tiles(
 
 
 def test_epilogue_under_a_data_dependent_if_keeps_the_generic_lowering() -> None:
-    # No fused epilogue runs inside an ``if``: the branch hands the
-    # accumulator on to the code behind it, so the planner does not own the
-    # region, and the kernel binds for its generic lowering as before.
+    # The branch hands nothing on; the program lacks the later forms' split,
+    # and the kernel binds for its generic lowering as before.
     out = torch.empty(
         [OPS.a.shape[0], OPS.a.shape[1], OPS.w.shape[2]], dtype=torch.bfloat16
     )
@@ -1069,9 +1068,9 @@ def test_epilogue_under_a_data_dependent_if_keeps_the_generic_lowering() -> None
     assert not state.search_enabled
     decline = state.epilogue_decline
     assert decline is not None
-    assert decline.code == "E-REGION"
+    assert decline.code == "E-LIMIT"
     assert "tcgen05" not in bound.to_code(bound.config_spec.default_config())
-    with pytest.raises(exc.InvalidConfig, match="E-REGION: a program value"):
+    with pytest.raises(exc.InvalidConfig, match="E-LIMIT: a program in these"):
         bound.to_code(cute_epilogue.dense_config(pid_type="flat"))
 
 

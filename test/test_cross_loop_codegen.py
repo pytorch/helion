@@ -12,6 +12,7 @@ from unittest import mock
 
 import pytest
 import torch
+import torch.distributed as dist
 
 import helion
 from helion._compat import supports_host_tensor_descriptor
@@ -53,7 +54,13 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing import skipUnlessTensorDescriptor
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cuda_metadata_trace
+from helion._testing.distributed_kernels import fake_group as fake_group
+from helion._testing.distributed_kernels import remote_views
 from helion._testing.timeline_checks import check_written
 from helion.autotuner.benchmark_provider import _triton_compile
 import helion.language as hl
@@ -1541,6 +1548,97 @@ def fixed_index_view_halves(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _two_roots_reading(scratch: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """``scratch`` written, ``x`` only loaded: read-only unless it overlaps
+    ``scratch`` at run time."""
+    out = torch.empty_like(scratch)
+    mid = torch.empty_like(scratch)
+    for tile_m in hl.tile(scratch.size(0)):
+        mid[tile_m, :] = scratch[tile_m, :] * 2.0
+        scratch[tile_m, :] = mid[tile_m, :]
+    for tile_m in hl.tile(scratch.size(0)):
+        out[tile_m, :] = x[tile_m, :] + torch.sum(mid[:, :], dim=0)
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _peer_sum(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    unmapped: hl.constexpr,
+) -> torch.Tensor:
+    """``symm`` only loaded here, but symmetric: peers' kernels write it.
+    ``unmapped``: its peer views start past the allocation base."""
+    peers = remote_views(symm[1:] if unmapped else symm, group_name)
+    mid = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        mid[tile] = x[tile] * 2
+    for tile in hl.tile(x.size(0)):
+        acc = mid[tile] + symm[tile]
+        if not unmapped:
+            for peer in peers:
+                acc = acc + peer[tile]
+        out[tile] = acc
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+class TestReadOnlyAllocations(TestCase):
+    """The allocations ``_hoist_read_only`` may move loads of
+    (``_read_only_allocations``), as kernel argument names."""
+
+    def _read_only(self, bound: Any, block: int) -> set[str]:
+        names: set[str] = set()
+        real = cross_loop_codegen._ReadOnlyHoist.of
+
+        def of(device_function: DeviceFunction, read_only: Any = None) -> Any:
+            hoist = real(device_function, read_only)
+            if hoist is not None:
+                arguments = cross_loop_codegen._argument_allocations(device_function)
+                names.update(n for n, a in arguments.items() if a in hoist.read_only)
+            return hoist
+
+        with mock.patch.object(cross_loop_codegen._ReadOnlyHoist, "of", of):
+            bound.to_triton_code(
+                helion.Config(
+                    block_sizes=[block, block],
+                    cross_loop_pipeline="static",
+                    pid_type="persistent_blocked",
+                    num_warps=4,
+                )
+            )
+        return names
+
+    def test_an_argument_overlapping_a_written_one_is_not_read_only(self) -> None:
+        scratch = torch.randn(64, 128)
+        for x, expected in (
+            (torch.randn(64, 128), {"x"}),
+            (scratch.view_as(scratch), set()),
+        ):
+            with cuda_metadata_trace():
+                bound = cpu_bind(_two_roots_reading, (scratch, x))
+                self.assertEqual(self._read_only(bound, 1), expected)
+
+    @skipUnlessCudaBuilt()
+    @pytest.mark.usefixtures("fake_group")
+    def test_symmetric_memory_is_never_read_only(self) -> None:
+        """Mapped peer views, and the local of a group whose views are not
+        mapped (``CompilerState.symmetric_locals``), alike."""
+        group = dist.group.WORLD.group_name
+        for unmapped in (False, True):
+            symm = torch.zeros(257 if unmapped else 256)
+            with cuda_metadata_trace():
+                bound = cpu_bind(_peer_sum, (symm, torch.zeros(256), group, unmapped))
+                self.assertEqual(self._read_only(bound, 64), {"x"}, unmapped)
+            _peer_sum.reset()
+
+
 class TestCrossLoopCodegenHelpers(TestCase):
     @pytest.mark.cpu_only
     @skipIfNotTriton("Triton's software pipeliner")
@@ -1800,6 +1898,120 @@ class TestCrossLoopCodegenHelpers(TestCase):
             guarded("n > 0", kept=frozenset({1})),
             [["w1", "x", "w2", "if n > 0:"], ["y", "w3", store]],
         )
+
+    @pytest.mark.cpu_only
+    def test_read_only_loads_cross_only_compiler_waits(self) -> None:
+        """A load of read-only memory (``ro``), with its address's pure chain,
+        issues before the earliest compiler wait it would follow (a spin, a
+        poll's words, a wait-only guard, a run of spins), passing statements
+        that order no read-only memory; it never crosses user ordering, the
+        PDL wait, a loop, a branch, what its address needs, or its block."""
+        hoist = cross_loop_codegen._ReadOnlyHoist(
+            frozenset({1}),
+            frozenset({"w", "v", "word", "r", "ready"}),
+            frozenset({"w", "v", "word"}),
+            frozenset({"ready"}),
+        )
+        allocations = {"ro": 1, "rw": 2, "c": 3}
+        asm = "tl.inline_asm_elementwise(asm='{}', constraints='=r,l', args=[{}], dtype=tl.uint32, is_pure=False, pack=1)"
+        spin = f"w = {asm.format('ld.acquire', 'state')}\nwhile w != e:\n    w = {asm.format('ld.acquire', 'state')}"
+
+        def heads(source: str, groups: list[str] | None = None) -> list[str]:
+            body = ast.parse(source).body
+            run = [
+                s
+                for s in body
+                if any(ast.unparse(s).startswith(g) for g in groups or ())
+            ]
+            out = cross_loop_codegen._hoist_read_only(
+                body, hoist, allocations, {}, groups=None if groups is None else [run]
+            )
+            return [ast.unparse(s).split("\n")[0].split(" = ")[0] for s in out]
+
+        def moved(between: str, load: str = "x = tl.load(ro + i)") -> bool:
+            order = heads(f"i = pid * 4\n{spin}\n{between}\n{load}")
+            return order.index(load.split(" = ")[0]) < order.index("w")
+
+        self.assertEqual(
+            heads(f"{spin}\nj = pid * 4\nx = tl.load(ro + j)"),
+            ["j", "x", "w", "while w != e:"],
+        )
+        for passes in (
+            "u = i * 2",
+            "y = tl.load(c + i)",  # a plain load
+            "tl.store(c + i, 1)",  # a plain store of other memory
+            "tl.atomic_add(c + 0, 1, sem='relaxed')",
+            "tl.debug_barrier()",  # orders the CTA's own accesses only
+            f"v = {asm.format('ld.acquire', 'state + 1')}\nwhile v != e:\n    v = {asm.format('x', 'state + 1')}",
+            "word = tl.load(state + 2, volatile=True)",  # a poll's word
+            "tl.store(state + 2, word)",  # a poll's rearm store
+            "y = tl.load(ro + 1)\nz = y * 2",  # a read-only load's chain
+            f"if first:\n    {spin.replace(chr(10), chr(10) + '    ')}",  # wait-only guard
+            "acc = _helion_gluon.ksplit_zeros(16, 8, 4)",  # registers only
+        ):
+            self.assertTrue(moved(passes), passes)
+        for stops in (
+            "z = " + asm.format("user", "c"),  # user asm
+            "helper(c)",
+            "tl.atomic_add(c + 0, 0, sem='acquire')",
+            "y = tl.load(c + 0, volatile=True)",  # a volatile load of a user tensor
+            "tl.extra.cuda.gdc_wait()",  # the PDL wait
+            "for k in tl.range(0, 4):\n    u = k",  # a loop
+            "if n > 0:\n    tl.store(c + 0, 1)",  # a branch
+            "i = tl.load(rw + 0)",  # the address needs written memory
+            "q = _helion_gluon.pipe_alloc(c + 0, 2, True, True)",  # on-chip ops
+        ):
+            self.assertFalse(moved(stops), stops)
+        self.assertFalse(moved("u = 0", "x = tl.load(rw + i)"))  # not read-only
+        self.assertFalse(moved("u = 0", "x = tl.load(ro + w)"))  # needs the wait
+        self.assertFalse(moved("u = 0", "x = tl.load(ro + i, volatile=True)"))
+        # It never passes a statement reading or assigning what it assigns.
+        self.assertFalse(moved("y = x + 1"))
+        self.assertFalse(moved("x = tl.load(rw + 0)"))
+        # A run of spins: before its first, not between two.
+        run = f"v = {asm.format('x', 'state + 1')}\nwhile v != e:\n    v = {asm.format('x', 'state + 1')}"
+        self.assertEqual(
+            heads(f"{spin}\n{run}\nx = tl.load(ro + 0)")[:3],
+            ["x", "w", "while w != e:"],
+        )
+        # A load in a branch moves in its block only.
+        body = ast.parse(
+            f"{spin}\nif n > 0:\n    u = n * 2\n    {spin.replace(chr(10), chr(10) + '    ')}\n    x = tl.load(ro + 0)"
+        ).body
+        out = cross_loop_codegen._hoist_read_only(body, hoist, allocations, {})
+        self.assertEqual(
+            [ast.unparse(s).split(" = ")[0] for s in out[:2]],
+            ["w", "while w != e:\n    w"],
+        )
+        self.assertEqual(ast.unparse(out[-1].body[1]).split(" = ")[0], "x")
+        # Pipe prologues (``groups``) move as a whole, stopping at a CTA barrier
+        # and at other on-chip operations; loads stay where they are.
+        prologue = (
+            "r = _helion_gluon.pipe_alloc(ro + offs, 2, True, True)\n"
+            "_helion_gluon.pipe_put(r, ro + offs)\n_helion_gluon.pipe_commit()"
+        )
+        groups = ["r = ", "_helion_gluon.pipe_put", "_helion_gluon.pipe_commit"]
+        source = f"{spin}\nacc = _helion_gluon.ksplit_zeros(16, 8, 4)\ns = tl.load(rw + 0)\n{{}}{prologue}\nfor k in tl.range(0, 4):\n    u = k"
+        self.assertEqual(
+            heads(source.format(""), groups)[:4],
+            [
+                "r",
+                "_helion_gluon.pipe_put(r, ro + offs)",
+                "_helion_gluon.pipe_commit()",
+                "w",
+            ],
+        )
+        for stops in (
+            "tl.debug_barrier()\n",
+            "q = _helion_gluon.pipe_alloc(c + 0, 2, True, True)\n",
+            "t = tl.load_tensor_descriptor(c_desc, [0, 0])\n",  # a TMA copy
+            "t = buf.load(layout)\n",  # shared memory
+            "ready = _helion_gluon.cluster_ready(bar)\n",  # a dsmem exchange
+        ):
+            self.assertEqual(heads(source.format(stops), groups)[0], "w", stops)
+        poll = "word = tl.load(state + 2, volatile=True)\n"
+        self.assertEqual(heads(source.format(poll), groups)[0], "r")
+        self.assertEqual(heads(f"{spin}\nx = tl.load(ro + 0)", [])[0], "w")
 
     @pytest.mark.cpu_only
     def test_volatile_load_stays_ahead_of_an_early_publication(self) -> None:
@@ -2866,6 +3078,103 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         )
         torch.testing.assert_close(out, (x + 1) * 2 + 3)
         self.assertNotIn("fence.proxy.async", code)
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR emits no proxy fences")
+    @skipIfCudaCapabilityLessThan((9, 0), reason="TMA needs sm90+")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_proxy_fence_only_where_tma_touches_a_written_allocation(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def three_stage(x: torch.Tensor) -> torch.Tensor:
+            a = torch.empty_like(x)
+            b = torch.empty_like(x)
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                a[tile_m, tile_n] = x[tile_m, tile_n] + 1
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                b[tile_m, tile_n] = a[tile_m, tile_n] * 2
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                out[tile_m, tile_n] = b[tile_m, tile_n] + 3
+            return out
+
+        x = torch.arange(64 * 128, device=DEVICE, dtype=torch.float32).reshape(64, 128)
+        with mock.patch.object(
+            cross_loop_scheduler, "choose_final_arrival_continuations", return_value=()
+        ):
+            code, out = code_and_output(
+                three_stage,
+                (x,),
+                pid_type="persistent_blocked",
+                cross_loop_pipeline="dynamic",
+                num_sm_multiplier=1,
+                num_warps=4,
+                # Only b is TMA-stored: b is written and async-accessed, a is
+                # written and read through pointers only.
+                indexing=[
+                    "pointer",
+                    "pointer",
+                    "pointer",
+                    "tensor_descriptor",
+                    "pointer",
+                    "pointer",
+                ],
+            )
+        torch.testing.assert_close(out, (x + 1) * 2 + 3)
+        drains = [
+            line for line in code.splitlines() if "cp.async.bulk.wait_group 0;" in line
+        ]
+        fenced = [line for line in drains if "fence.proxy.async.global" in line]
+        # The release ordering b keeps its proxy fence; the one ordering only a
+        # still completes the bulk group but needs none.
+        self.assertTrue(fenced, msg="\n".join(drains))
+        self.assertLess(len(fenced), len(drains), msg="\n".join(drains))
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR emits no proxy fences")
+    @skipIfCudaCapabilityLessThan((9, 0), reason="TMA needs sm90+")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_proxy_fences_kept_when_tma_read_input_overlaps_written_one(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def two_stage(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            a = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                a[tile_m, tile_n] = x[tile_m, tile_n] * 2
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                out[tile_m, tile_n] = a[tile_m, tile_n] + 1
+            return out
+
+        def drains(*args: torch.Tensor) -> tuple[list[str], torch.Tensor]:
+            code, out = code_and_output(
+                two_stage,
+                args,
+                pid_type="persistent_blocked",
+                cross_loop_pipeline="dynamic",
+                num_sm_multiplier=1,
+                num_warps=4,
+                # x is TMA-read and never written; out is written with plain stores.
+                indexing=["tensor_descriptor", "pointer", "pointer", "pointer"],
+            )
+            lines = code.splitlines()
+            drained = [line for line in lines if "cp.async.bulk.wait_group 0;" in line]
+            return drained, out
+
+        x = torch.arange(64 * 128, device=DEVICE, dtype=torch.float32).reshape(64, 128)
+        separate, out = drains(x, torch.empty_like(x))
+        torch.testing.assert_close(out, x * 2 + 1)
+        # No allocation is both TMA-accessed and written: no drain fences.
+        self.assertTrue(separate)
+        self.assertFalse(
+            [line for line in separate if "fence.proxy.async.global" in line]
+        )
+        # Passed as out too, x is one allocation with out, TMA-read and
+        # written: the drains, which order it, keep their fences.
+        y = x.clone()
+        overlapping, out = drains(y, y)
+        torch.testing.assert_close(out, x * 2 + 1)
+        self.assertTrue(overlapping)
+        self.assertTrue(all("fence.proxy.async.global" in line for line in overlapping))
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")

@@ -64,11 +64,10 @@ LOG2E = math.log2(math.e)
 # The 2-D ``hl.dot`` attention forms (CPU-bound only; never launched).
 # ---------------------------------------------------------------------------
 @helion.kernel(static_shapes=True, backend="cute")
-def dot_attention_wrong_scale(
+def dot_attention_custom_scale(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:
-    """``dot_attention_k_major`` with a score scale that is not the softmax
-    scale of the head dim: not an attention body."""
+    """``dot_attention_k_major`` with a positive custom literal scale (0.5)."""
     batch_heads = q.size(0)
     seq_len = q.size(1)
     head_dim = q.size(2)
@@ -81,6 +80,35 @@ def dot_attention_wrong_scale(
         for tile_n in hl.tile(seq_len):
             k_tile = k[bh.begin, tile_n, :]
             qk = hl.dot(q_tile, k_tile.transpose(0, 1)) * 0.5
+            m_new = torch.maximum(m_i, torch.amax(qk, dim=-1))
+            p = torch.exp2(qk - m_new[:, None])
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + torch.sum(p, dim=-1)
+            acc = acc * alpha[:, None]
+            v_tile = v[bh.begin, :, tile_n]
+            acc = hl.dot(p.to(v.dtype), v_tile.t(), acc=acc)
+            m_i = m_new
+        out[bh.begin, tile_m, :] = (acc / l_i[:, None]).to(q.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="cute")
+def dot_attention_negative_scale(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """A negative literal score scale flips ``amax`` and must decline."""
+    batch_heads = q.size(0)
+    seq_len = q.size(1)
+    head_dim = q.size(2)
+    out = torch.empty([batch_heads, seq_len, head_dim], dtype=q.dtype, device=q.device)
+    for bh, tile_m in hl.tile([batch_heads, seq_len], block_size=[1, None]):
+        m_i = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.full([tile_m], 0.0, dtype=torch.float32)
+        acc = hl.zeros([tile_m, head_dim], dtype=torch.float32)
+        q_tile = q[bh.begin, tile_m, :]
+        for tile_n in hl.tile(seq_len):
+            k_tile = k[bh.begin, tile_n, :]
+            qk = hl.dot(q_tile, k_tile.transpose(0, 1)) * -0.5
             m_new = torch.maximum(m_i, torch.amax(qk, dim=-1))
             p = torch.exp2(qk - m_new[:, None])
             alpha = torch.exp2(m_i - m_new)
@@ -447,10 +475,14 @@ def test_fp16_dot_form_matches_fp8_form_plan() -> None:
     )
 
 
-def test_wrong_post_dot_scale_declines() -> None:
+def test_custom_post_dot_scale_matches_and_nonpositive_declines() -> None:
     q, k, v = _qkv(torch.bfloat16)
     v = v.transpose(1, 2).contiguous()
-    assert _pattern(_bind(dot_attention_wrong_scale, (q, k, v))) is None
+    pattern = _pattern(_bind(dot_attention_custom_scale, (q, k, v)))
+    assert pattern is not None
+    assert math.isclose(pattern.score_plan.qk_scale_log2, 0.5, rel_tol=1e-6)
+    assert pattern.score_plan.runtime_scale is None
+    assert _pattern(_bind(dot_attention_negative_scale, (q, k, v))) is None
 
 
 def test_grid_form_promotes_to_a_flash_root() -> None:

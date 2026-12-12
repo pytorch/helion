@@ -25,6 +25,10 @@ Overrides:
   lose every digit of a small ``x`` (``log1p(1e-8)`` is 0); later ones still
   take ``exp(x) - 1`` for ``|x| >= 0.1``.  log1p takes c10's accurate
   function, as torch's MPS kernels do; expm1 Kahan's formula.
+- ``copysign``: the shading language's own ``metal::copysign``, in the text
+  that Inductor's MPS overrides have for it.  Those of PyTorch 2.13 and 2.14
+  have none, and the float floor division's Metal form
+  (``inductor_lowering_extra``, eager's ``c10::metal::div_floor``) calls it.
 """
 
 from __future__ import annotations
@@ -99,6 +103,14 @@ class MetalOverrides(_InductorMetalOverrides):
         minus_one = ops.constant(-1.0, torch.float32)
         result = ops.where(ops.eq(um1, minus_one), um1, result)
         return ops.where(ops.eq(u, one), xf, result)
+
+    @staticmethod
+    def copysign(a: CSEVariable | str, b: CSEVariable | str) -> str:
+        # A builtin of the Metal shading language.  The operands take their
+        # common type, as in the text of the overrides that have the op.
+        typecast_a = f"static_cast<decltype({a}+{b})>({a})"
+        typecast_b = f"static_cast<decltype({a}+{b})>({b})"
+        return f"metal::copysign({typecast_a}, {typecast_b})"
 
     @staticmethod
     def truediv(a: object, b: object) -> str:

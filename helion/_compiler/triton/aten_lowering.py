@@ -466,9 +466,9 @@ def codegen_sort(ctx: LoweringContext, node: Node) -> object:
     infinity (last ascending, first descending) and signed zeros compare
     equal, as in eager, and the values keep the selected elements' bits. A
     sort whose indices go unused orders -0.0 below +0.0 and NaNs among
-    themselves by their bits instead. The lanes that pad the sorted dim to a
-    power of two, or past the end of a partial tile, hold no element and
-    reach no output.
+    themselves by their bits instead, unless ``stable=True`` asks for the
+    input order. The lanes that pad the sorted dim to a power of two, or past
+    the end of a partial tile, hold no element and reach no output.
 
     Note: tl.sort only works on the last dimension currently.
     """
@@ -619,13 +619,22 @@ def _codegen_selection(
     The lanes outside the elements (_selection_valid) select after every
     element. Values of up to 32 bits select value/index keys
     (_codegen_packed_selection) and 64-bit values select by ranks
-    (_codegen_rank_selection), except where the indices go unused and the
-    values have an image that orders them alone (_emit_image_selection, see
-    below).
+    (_codegen_rank_selection), except where the indices go unused, a float
+    sort is not asked to be stable, and the values have an image that orders
+    them alone (_emit_image_selection, see below).
     """
     ndim = _selection_rank(ctx, input_tensor)
     indices_used = any(
         user.target is getitem and user.args[1] == 1 for user in node.users
+    )
+    # ``torch.sort(..., stable=True)`` keeps equal elements in their input
+    # order, which the two zeros and NaNs of different bits show in the
+    # values alone: a float orders by the keys then, not by an image of its
+    # bits. Equal integers are the same bits, so their image is stable.
+    keep_input_order = indices_used or (
+        input_tensor.dtype.is_floating_point
+        and node.target is torch.ops.aten.sort.stable
+        and node.kwargs.get("stable") is True
     )
 
     def emit(source: str) -> None:
@@ -643,7 +652,7 @@ def _codegen_selection(
     # to 32 bits keeps its value/index keys and gathers its k outputs, as the
     # GB300 sort-or-topk dispatch (_keys_selection_source) was measured on
     # those keys. float8 has no bit-exact image.
-    if not indices_used and (
+    if not keep_input_order and (
         not dtype.is_floating_point
         or (dtype in _INFINITY_BITS and (k is None or dtype.itemsize == 8))
     ):

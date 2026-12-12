@@ -3,11 +3,14 @@
 """CuTe-DSL runtime: BF16-KV pool prefill attention on sm_120 (mma.sync bf16, fp32 accumulate).
 
 Semantics (those of the Helion source ``bf16_kv_attention_sm120`` proves, ExecuTorch's ``triton::sdpa_varlen`` on BF16
-storage for a step of one segment):
-  * The segment comes at run time from the first row ``(0, q_len, col, kv_end)`` of the int32 ``seq_info``: query row
-    i is absolute position ``kv_end - q_len + i`` and sees the keys below ``kv_end`` (at most ``lk`` on a global
-    layer's flat history) and above ``position - window`` on a sliding layer, whose ring of ``lk`` slots holds the
-    newest ``lk`` keys; rows ``i >= q_len`` give zeros.
+storage):
+  * The segments come at run time from the rows ``(q_start, q_len, col, kv_end)`` of the int32 ``seq_info``: query
+    row ``q_start + i`` (``i < q_len``) of a segment is absolute position ``kv_end - q_len + i`` of the sequence in
+    column ``col`` and sees the keys below ``kv_end`` (at most ``lk`` on a global layer's flat history) and above
+    ``position - window`` on a sliding layer, whose ring of ``lk`` slots holds the newest ``lk`` keys.  A segmented
+    launch (``MULTI``) writes only the segments' rows (the caller zeroes the others: the source's
+    ``torch.zeros_like(q)``); the unsegmented one serves the first row of ``seq_info`` as a segment that starts at row
+    0 (``q_start`` is not read) and writes zeros to the rows past ``q_len``.
   * Key ``p`` of the sequence lives in pool row ``slot * columns + col`` (``slot = p % lk`` on a ring, ``p`` on a
     flat history) of the ``[lk * columns, hkv, 128]`` bf16 K and V storage.
   * S = (q @ K^T) * F in fp32 from bf16 MMAs (F, the score scale with log2(e) folded in, is the launch's scalar);
@@ -31,14 +34,33 @@ exactly its visible keys.  For finite K and V that is the source's value.  Where
 value, the source (whose PV dot spans its query tile's key range, with p = 0 for a key a row does not see) and the
 fp32 reference may give NaN in a row that does not see that key; the plan gives that row's visible keys' value.
 
-Tail split (``TAIL`` > 0, 4 warps per CTA): the last ``TAIL`` position groups of each kv head, positions
-0 .. 4 * TAIL - 1 (the lightest under causal masking, and the last the grid schedules), run as one-position CTAs.
+Work units: a segment's rows are cut into position groups of ``P`` rows, numbered from its heaviest (latest) rows
+first; the groups of the segments follow each other in the order of their rows of ``seq_info``, so no group holds
+rows of two segments.  Each CTA reads ``q_len`` of every row of ``seq_info`` to find its group (a segmented launch's
+grid covers ``ceil(Lq / P) + S - 1`` groups, the most a packing of ``Lq`` rows into ``S`` segments has; the CTAs past
+the step's groups exit).
+
+Tail split (``TAIL`` > 0, 4 warps per CTA): the last ``TAIL`` position groups of each kv head (for one segment its
+positions 0 .. 4 * TAIL - 1, the lightest under causal masking, and the last the grid schedules), run as
+one-position CTAs.
 Warp w sweeps part w of the position's visible keys (parts of a whole number of 16-key blocks, the keys outside its
 part masked, so each key counts once), staging each block's K and V rows in its own shared-memory slot (``cp.async``,
 then a warp barrier). The warps then merge their (m, l, O) in shared memory: warp 0 rescales each to the common max
 (the safe max again) and stores the row, the same softmax summed in another order. A tail-split CTA is about a quarter
 as long as a whole one, so when the grid does not fill a whole number of waves, its last wave idles the GPU for less
 time. The grid is one-dimensional with the kv heads innermost, so every kv head's tail-split CTAs come last.
+
+q4_gs32_zpf16 storage (``Q4``, a global layer's flat history): the pool holds packed rows of 80 bytes per token-head
+(``q4_gs32_zpf16``: 64 code bytes, then the 4 groups' (scale, offset) pairs), at ``(slot * columns + col) * hkv + kvh``
+from ``k`` and ``v``, the source's codes views; the launch also takes its scales and offsets views (``ks``, ``ko``,
+``vs``, ``vo``), and aborts (``trap``) unless they start 64 and 66 bytes past the codes and the codes are 16-byte
+aligned, which the binding, keying sizes and strides but not storage offsets, cannot tell.  The CTA copies a block's packed K and V rows into a double-buffered shared stage (``cp.async``, five 16-byte packets a
+row, keys outside the union zero-filled: zero codes, scales and offsets, which decode to zeros), and its threads then
+decode the block into the BF16 tiles the compute reads, one 16-byte chunk (8 dims) at a time with
+``q4_gs32_zpf16.decode_chunk``, to the chunk's swizzled address: the values ``triton::kv_scratch`` decodes, bit for bit,
+so the output is the BF16 path's over those values.  With two BF16 stages (``q4_bf16_stages``) the next block decodes
+while this one computes, behind the one barrier per block; with one, a second barrier separates the decode from the
+compute.  A tail-split warp stages and decodes its 16-key blocks in its own slots.
 
 Fragment maps (thread lane = 4*g + c), the mma's own: k-step s of QK^T covers dims [16s, 16s + 16) (the query words
 of head h0 + 8r at dims 16s + 8half + 2c, +1); n-tile i of a block covers keys [8i, 8i + 8); k-step kk of PV covers
@@ -59,16 +81,22 @@ import cutlass.cute as cute
 from helion._compiler.cute._flash_row_mma_runtime import mma_bf16
 from helion._compiler.cute._flash_row_mma_runtime import pack_bf16x2
 from helion._compiler.cute.bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
+from helion._compiler.cute.bf16_kv_attention_config import Q4_ROW_BYTES
 from helion._compiler.cute.bf16_kv_attention_config import bf16_kv_attention_shared_kib
+from helion._compiler.cute.bf16_kv_attention_config import q4_bf16_stages
 from helion._compiler.cute.device.ptx import cp_async_16_zfill
 from helion._compiler.cute.device.ptx import ldmatrix_x4
 from helion._compiler.cute.device.ptx import ldmatrix_x4_trans
+from helion._compiler.cute.device.ptx import lds_b32
 from helion._compiler.cute.device.ptx import lds_v4_f32
 from helion._compiler.cute.device.ptx import mask_key_after
 from helion._compiler.cute.device.ptx import ptx_op
 from helion._compiler.cute.device.ptx import stg_b32
 from helion._compiler.cute.device.ptx import stg_lo_b16
+from helion._compiler.cute.device.ptx import sts_v4_b32
 from helion._compiler.cute.device.ptx import sts_v4_f32
+from helion._compiler.cute.q4_gs32_zpf16 import decode_chunk
+from helion._compiler.cute.q4_gs32_zpf16 import pairs_offset
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import and_b32
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import ex2
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import ex2_ftz
@@ -84,6 +112,15 @@ from helion.runtime.cute.launch_descriptor import DRIVER_DEFAULT_SMEM_CARVEOUT
 
 U = Uint32
 
+trap = ptx_op(
+    "trap",
+    "trap;",
+    (),
+    side_effects=True,
+    memory=False,
+    doc="abort the launch (an operand that breaks the launch's contract)",
+)
+
 zero_unless_less = ptx_op(
     "zero_unless_less",
     "{.reg .pred p; setp.lt.s32 p, $2, $3; selp.s32 $0, $1, 0, p;}",
@@ -92,6 +129,17 @@ zero_unless_less = ptx_op(
     side_effects=False,
     memory=False,
     doc="$1 where $2 < $3, else 0",
+)
+
+
+select_s32 = ptx_op(
+    "select_s32",
+    "{.reg .pred p; setp.ne.s32 p, $1, 0; selp.s32 $0, $2, $3, p;}",
+    (Int32, Int32, Int32),
+    (Int32,),
+    side_effects=False,
+    memory=False,
+    doc="$2 where $1 != 0, else $3",
 )
 
 
@@ -107,22 +155,34 @@ def make_kernel(
     FAST_MATH: bool,
     CTAS: int = 1,
     TAIL: int = 0,
+    SEGS: int = 1,
+    MULTI: bool = False,
+    Q4: bool = False,
 ):
     """The ``@cute.jit`` launch of one problem: ``lq`` query positions over a pool of ``lk`` rows by ``columns``
     columns of ``hkv`` kv heads; a ``window`` > 0 sliding layer keeps key ``p`` in ring slot ``p % lk``; ``P`` query
     positions (warps) per CTA, ``BN`` keys per block, ``REV`` sweeps the newest keys first; ``FAST_MATH``
     (``Settings.fast_math``) lets exp2 flush results below the normal fp32 range; ``CTAS`` > 1 declares that many
     CTAs per SM to ptxas (``min_blocks_per_mp``), capping the registers per thread so they fit; ``TAIL`` > 0 runs the
-    last ``TAIL`` position groups of each kv head as tail-split CTAs (``P`` = 4).  The segment is read at run time
-    from the first row of the int32 ``seq_info`` table, so one compiled kernel serves every chunk of a prefill.  Byte
-    offsets are 64-bit; positions and ring slots are 32-bit (positions below 2**30).  A CTA's shared memory is
-    ``bf16_kv_attention_shared_kib(BN, TAIL)`` KiB.
+    last ``TAIL`` position groups of each kv head as tail-split CTAs (``P`` = 4).  ``MULTI`` serves every one of the
+    ``SEGS`` rows of the int32 ``seq_info`` table as a segment (else its first row, from query row 0), read at run
+    time, so one compiled kernel serves every chunk of a prefill and every packing of a step.  ``Q4``: the pool holds
+    q4_gs32_zpf16 rows (a global layer's flat history), decoded into the BF16 tiles; ``k`` and ``v`` are then its
+    codes views and the launch's ``ks``, ``ko``, ``vs`` and ``vo`` its scales and offsets views, which it checks
+    (unused, and passed as 0, over BF16 storage).  Byte offsets are 64-bit;
+    positions and ring slots are 32-bit (positions below 2**30).  A CTA's shared memory is
+    ``bf16_kv_attention_shared_kib(BN, TAIL, Q4)`` KiB.
 
     ``lq`` None compiles one launch for every query length: the launch then takes ``lq`` (at least 1, any value; the
     grid is computed from it at launch) and the element strides of the query's and the output's q heads and rows (the
     head dim contiguous), and the query and output rows are read and written in 16-bit units, rows ``>= lq`` of the
     last position group skipped, so the two need no layout or alignment beyond their element type's.  The grid's
-    ``(ceil(lq / P) + min(TAIL, ceil(lq / P)) * (P - 1)) * hkv`` CTAs stay below 2**31 for the caller's ``lq``."""
+    ``(U + min(TAIL, U) * (P - 1)) * hkv`` CTAs, ``U = ceil(lq / P)`` position groups (``+ SEGS - 1`` with
+    ``MULTI``), stay below 2**31 for the caller's ``lq``."""
+    assert SEGS >= 1
+    EXTRA = (
+        SEGS - 1 if MULTI else 0
+    )  # the groups beyond ceil(lq / P) a packing of lq rows into SEGS segments has
     DYN = lq is None
     assert BN in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_bn"] and (
         DYN or lq % P == 0
@@ -131,14 +191,23 @@ def make_kernel(
     KK = BN // 16
     nblk = 0 if DYN else lq // P
     RING = window > 0
+    assert not (Q4 and RING)  # q4_gs32_zpf16 storage is a global layer's flat history
     exp2 = ex2_ftz if FAST_MATH else ex2
-    ROW_BYTES = hkv * 256
+    # bytes of one token-head row of the storage
+    HEAD_BYTES = Q4_ROW_BYTES if Q4 else 256
+    # the byte offset of a q4_gs32_zpf16 row's (scale, offset) pairs
+    Q4_PAIRS = pairs_offset(128)
+    ROW_BYTES = hkv * HEAD_BYTES
     SLOT_BYTES = columns * ROW_BYTES
     TILE = BN * 256  # bytes of one block's K (or V) rows of one kv head
     STAGE_BYTES = 2 * TILE
     THREADS = 32 * P
     STAGES = 2  # double-buffered: the barrier before a block's compute also frees the stage the next copy refills
     assert (BN * 16) % THREADS == 0  # issue: whole 16-byte copies per thread
+    # q4_gs32_zpf16: the BF16 tile stages, then two stages of a block's packed K and V rows
+    BSTAGES = q4_bf16_stages(BN) if Q4 else STAGES
+    Q4_STAGE_BYTES = 2 * BN * Q4_ROW_BYTES
+    Q4_BASE = BSTAGES * STAGE_BYTES
 
     def ring_slot(key, base):
         # Every key a CTA reads lies in [lo_c, hi_c] with hi_c - lo_c < lk (lo_c >= kv_len - lk, hi_c < kv_len), so
@@ -189,7 +258,120 @@ def make_kernel(
                     sdst + which * (ROWS * 256) + swizzled(r, ch), src, nbytes
                 )
 
+    @cute.jit
+    def q4_packet(
+        idx, n0, sdst, which, src_head, lo, hi, base, ROWS: cutlass.Constexpr
+    ):
+        # packet idx (row idx // 5, its 16-byte packet idx % 5) of the K (which 0) or V rows of keys n0 ..; a key
+        # outside [lo, hi] is zero-filled (no global read)
+        r = idx // (Q4_ROW_BYTES // 16)
+        ch = idx % (Q4_ROW_BYTES // 16)
+        key = n0 + r
+        nbytes = zero_unless_less(zero_unless_less(Int32(16), key, hi + 1), lo - 1, key)
+        slot = ring_slot(imin(imax(key, lo), hi), base)
+        src = src_head + Int64(slot) * SLOT_BYTES + Int64(ch * 16)
+        cp_async_16_zfill(
+            sdst + which * (ROWS * Q4_ROW_BYTES) + r * Q4_ROW_BYTES + ch * 16,
+            src,
+            nbytes,
+        )
+
+    @cute.jit
+    def issue_q4(
+        n0,
+        sdst,
+        lo,
+        hi,
+        base,
+        kh,
+        vh,
+        tid,
+        NTHREADS: cutlass.Constexpr,
+        ROWS: cutlass.Constexpr,
+    ):
+        # thread tid's share (of NTHREADS) of the packed K and V rows of keys n0 .. n0 + ROWS - 1, five 16-byte packets
+        # a row, into the stage at sdst (K, then V ROWS * 80 bytes on); keys outside [lo, hi] are zero-filled
+        PACKETS = ROWS * (Q4_ROW_BYTES // 16)
+        for which in cutlass.range_constexpr(2):  # 0: K, 1: V
+            src_head = kh if which == 0 else vh
+            for i in cutlass.range_constexpr((PACKETS + NTHREADS - 1) // NTHREADS):
+                idx = tid + NTHREADS * i
+                if cutlass.const_expr((i + 1) * NTHREADS <= PACKETS):
+                    q4_packet(idx, n0, sdst, which, src_head, lo, hi, base, ROWS)
+                else:  # the last round's threads past the block's packets copy nothing
+                    if idx < PACKETS:
+                        q4_packet(idx, n0, sdst, which, src_head, lo, hi, base, ROWS)
+
+    @cute.jit
+    def dequant(
+        sq,
+        sdst,
+        tid,
+        NTHREADS: cutlass.Constexpr,
+        ROWS: cutlass.Constexpr,
+    ):
+        # thread tid's share of the BF16 decode of the packed K and V rows of a block (at sq, as issue_q4 stages them)
+        # into the tiles at sdst (K, then V ROWS * 256 bytes on): one 16-byte chunk (8 dims, one code word under its
+        # group's pair word) at a time, 16 consecutive threads the 16 chunks of a row, to the chunk's swizzled address
+        for m in cutlass.range_constexpr(2 * ROWS * 16 // NTHREADS):
+            dequant_chunk(sq, sdst, tid, m, NTHREADS, ROWS)
+
+    @cute.jit
+    def dequant_chunk(
+        sq,
+        sdst,
+        tid,
+        m: cutlass.Constexpr,
+        NTHREADS: cutlass.Constexpr,
+        ROWS: cutlass.Constexpr,
+    ):
+        # thread tid's chunk m of a block's decode (dequant): K's chunks first, then V's
+        w, p = dequant_load(sq, tid, m, NTHREADS, ROWS)
+        dequant_store(sdst, tid, w, p, m, NTHREADS, ROWS)
+
+    @cute.jit
+    def dequant_load(
+        sq,
+        tid,
+        m: cutlass.Constexpr,
+        NTHREADS: cutlass.Constexpr,
+        ROWS: cutlass.Constexpr,
+    ):
+        # the code word and the group's pair word of thread tid's chunk m (row idx // 16, chunk idx % 16)
+        PER = ROWS * 16 // NTHREADS
+        idx = tid + NTHREADS * (m % PER)
+        ch = idx % 16
+        row = sq + (m // PER) * (ROWS * Q4_ROW_BYTES) + (idx // 16) * Q4_ROW_BYTES
+        return lds_b32(row + 4 * ch), lds_b32(row + 64 + 4 * (ch // 4))
+
+    @cute.jit
+    def dequant_store(
+        sdst,
+        tid,
+        w,
+        p,
+        m: cutlass.Constexpr,
+        NTHREADS: cutlass.Constexpr,
+        ROWS: cutlass.Constexpr,
+    ):
+        # chunk m decoded from its words, to its swizzled address in the BF16 tile
+        PER = ROWS * 16 // NTHREADS
+        idx = tid + NTHREADS * (m % PER)
+        d = decode_chunk(w, p)
+        sts_v4_b32(
+            sdst + (m // PER) * (ROWS * 256) + swizzled(idx // 16, idx % 16),
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+        )
+
     def make_compute(NT, KK, VOFF):
+        # the chunks of a block's decode each thread takes (DQ: interleaved with the MMAs of the block before: chunk m
+        # after slot m % DQ_SLOTS, the slots its QK^T n-tiles and then its PV k-steps)
+        DQ_CHUNKS = 2 * (8 * NT) * 16 // THREADS
+        DQ_SLOTS = NT + KK
+
         @cute.jit
         def compute(
             n0,
@@ -206,8 +388,22 @@ def make_kernel(
             pa,
             acc,
             st,
+            dq_src,
+            dq_dst,
+            tid,
+            dq_live,
+            DQ: cutlass.Constexpr,
         ):
+            # DQ (q4_gs32_zpf16, two BF16 stages): while dq_live, also decode the next block's packed rows at dq_src into
+            # its BF16 stage at dq_dst, a share of the thread's chunks after each n-tile's MMAs, so the decode issues
+            # among the tensor work instead of stalling it behind the barrier
             sv = sk + VOFF
+            # DQ: the next block's words are read up front, so the decode between the MMAs waits on no shared load (past
+            # the sweep's last block they are a stale stage's, read and not decoded)
+            words = []
+            if cutlass.const_expr(DQ):
+                for m in cutlass.range_constexpr(DQ_CHUNKS):
+                    words.append(dequant_load(dq_src, tid, m, THREADS, BN))
             # ---- S = Q K^T: K fragments by ldmatrix (n-tile i: keys 8i..8i+7; two k-steps per x4) ----
             for i in cutlass.range_constexpr(4 * NT):
                 sc[i] = Float32(0.0)
@@ -232,6 +428,12 @@ def make_kernel(
                         )
                         for e in cutlass.range_constexpr(4):
                             sc[4 * i + e] = r4[e]
+                if cutlass.const_expr(DQ):
+                    if dq_live:
+                        for m in cutlass.range_constexpr(i, DQ_CHUNKS, DQ_SLOTS):
+                            dequant_store(
+                                dq_dst, tid, words[m][0], words[m][1], m, THREADS, BN
+                            )
             # ---- scale, mask, online softmax ----
             mx0 = st[0]
             mx1 = st[1]
@@ -312,6 +514,12 @@ def make_kernel(
                         )
                         for e in cutlass.range_constexpr(4):
                             acc[4 * j + e] = r4[e]
+                if cutlass.const_expr(DQ):
+                    if dq_live:
+                        for m in cutlass.range_constexpr(NT + kk, DQ_CHUNKS, DQ_SLOTS):
+                            dequant_store(
+                                dq_dst, tid, words[m][0], words[m][1], m, THREADS, BN
+                            )
 
         return compute
 
@@ -322,15 +530,20 @@ def make_kernel(
     # of short CTAs
     assert TAIL == 0 or P == 4
     if not DYN:
-        TAIL = min(TAIL, nblk)
+        TAIL = min(TAIL, nblk + EXTRA)
     # keys per block of a tail-split warp, staged in its own shared-memory slot
     TBN = 16
     compute_tail = make_compute(TBN // 8, TBN // 16, TBN * 256)
-    NMAIN = nblk - TAIL  # a static launch's main and tail-split CTAs per kv head
-    GRID_X = NMAIN + TAIL * P
-    SMEM_BYTES = bf16_kv_attention_shared_kib(BN, TAIL) * 1024
-    assert SMEM_BYTES >= STAGES * STAGE_BYTES and (
-        TAIL == 0 or SMEM_BYTES >= P * 2 * TBN * 256
+    NMAIN = nblk - TAIL  # an unsegmented static launch's main (whole) CTAs per kv head
+    GRID_X = nblk + EXTRA - TAIL + TAIL * P
+    SMEM_BYTES = bf16_kv_attention_shared_kib(BN, TAIL, Q4) * 1024
+    # a tail-split warp's slots: its BF16 tiles (all warps' first), then, over q4_gs32_zpf16 storage, its packed rows
+    TAIL_SLOT = 2 * TBN * 256
+    TAIL_Q4_SLOT = 2 * TBN * Q4_ROW_BYTES
+    assert (
+        BSTAGES * STAGE_BYTES + 2 * Q4_STAGE_BYTES if Q4 else STAGES * STAGE_BYTES
+    ) <= SMEM_BYTES and (
+        TAIL == 0 or P * (TAIL_SLOT + (TAIL_Q4_SLOT if Q4 else 0)) <= SMEM_BYTES
     )
 
     def row_bounds(qi, q_len, q_offset, kv_len):
@@ -343,10 +556,10 @@ def make_kernel(
         return lo, hi
 
     @cute.jit
-    def load_q(q, qi, h0, c, qa, lr, hs, rs):
+    def load_q(q, row0, qi, extent, h0, c, qa, hs, rs):
         # the query fragments in the mma's own k order: word (r, s, half) holds dims 16s + 8half + 2c, +1 of head
-        # h0 + 8r
-        if cutlass.const_expr(not DYN):
+        # h0 + 8r, of packed row row0 + qi; a position at or past extent reads nothing
+        if cutlass.const_expr(not DYN and not MULTI):
             for r in cutlass.range_constexpr(2):
                 qrow = q + (Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(4 * c)
                 for s in cutlass.range_constexpr(8):
@@ -354,14 +567,32 @@ def make_kernel(
                         qa[r * 16 + 2 * s + half] = Uint32(
                             ldg_s32(qrow + 32 * s + 16 * half)
                         )
-        else:
-            # a runtime layout: head and row strides hs, rs (elements), 16-bit reads; a row past lq reads nothing
+        elif cutlass.const_expr(not DYN):
+            # a segment's rows of a static layout: 32-bit reads
             for w in cutlass.range_constexpr(32):
                 qa[w] = Uint32(0)
-            if qi < lr:
+            if qi < extent:
                 for r in cutlass.range_constexpr(2):
                     qrow = (
-                        q + (Int64(h0 + 8 * r) * hs + Int64(qi) * rs) * 2 + Int64(4 * c)
+                        q
+                        + (Int64(h0 + 8 * r) * lq + Int64(row0) + qi) * 256
+                        + Int64(4 * c)
+                    )
+                    for s in cutlass.range_constexpr(8):
+                        for half in cutlass.range_constexpr(2):
+                            qa[r * 16 + 2 * s + half] = Uint32(
+                                ldg_s32(qrow + 32 * s + 16 * half)
+                            )
+        else:
+            # a runtime layout: head and row strides hs, rs (elements), 16-bit reads
+            for w in cutlass.range_constexpr(32):
+                qa[w] = Uint32(0)
+            if qi < extent:
+                for r in cutlass.range_constexpr(2):
+                    qrow = (
+                        q
+                        + (Int64(h0 + 8 * r) * hs + (Int64(row0) + qi) * rs) * 2
+                        + Int64(4 * c)
                     )
                     for s in cutlass.range_constexpr(8):
                         for half in cutlass.range_constexpr(2):
@@ -371,7 +602,7 @@ def make_kernel(
                             )
 
     @cute.jit
-    def store_out(out, qi, h0, c, st, acc, lr, hs, rs):
+    def store_out(out, row0, qi, extent, h0, c, st, acc, hs, rs):
         # ---- epilogue: n-tile j holds dims 8j + 2c, +1 ----
         l0 = st[2]
         l1 = st[3]
@@ -382,7 +613,7 @@ def make_kernel(
             zero_unless_positive(Float32(1.0) / l0, l0),
             zero_unless_positive(Float32(1.0) / l1, l1),
         ]
-        if cutlass.const_expr(not DYN):
+        if cutlass.const_expr(not DYN and not MULTI):
             for r in cutlass.range_constexpr(2):
                 orow = out + (Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(4 * c)
                 for j in cutlass.range_constexpr(16):
@@ -392,13 +623,30 @@ def make_kernel(
                             acc[4 * j + 2 * r] * inv[r], acc[4 * j + 2 * r + 1] * inv[r]
                         ),
                     )
-        else:
-            # a runtime layout (load_q): 16-bit writes; a row past lq writes nothing
-            if qi < lr:
+        elif cutlass.const_expr(not DYN):
+            # a segment's rows of a static layout: 32-bit writes; a position at or past extent writes nothing
+            if qi < extent:
                 for r in cutlass.range_constexpr(2):
                     orow = (
                         out
-                        + (Int64(h0 + 8 * r) * hs + Int64(qi) * rs) * 2
+                        + (Int64(h0 + 8 * r) * lq + Int64(row0) + qi) * 256
+                        + Int64(4 * c)
+                    )
+                    for j in cutlass.range_constexpr(16):
+                        stg_b32(
+                            orow + 16 * j,
+                            pack_bf16x2(
+                                acc[4 * j + 2 * r] * inv[r],
+                                acc[4 * j + 2 * r + 1] * inv[r],
+                            ),
+                        )
+        else:
+            # a runtime layout (load_q): 16-bit writes; a position at or past extent writes nothing
+            if qi < extent:
+                for r in cutlass.range_constexpr(2):
+                    orow = (
+                        out
+                        + (Int64(h0 + 8 * r) * hs + (Int64(row0) + qi) * rs) * 2
                         + Int64(4 * c)
                     )
                     for j in cutlass.range_constexpr(16):
@@ -409,9 +657,95 @@ def make_kernel(
                         stg_lo_b16(orow + 16 * j + 2, pair >> 16)
 
     @cute.jit
+    def q4_sweep(
+        ntile,
+        lo_c,
+        hi_c,
+        lo_w,
+        hi_w,
+        partial,
+        args,
+        scale_log2,
+        g,
+        c,
+        lane,
+        tidx,
+        sbase,
+        qa,
+        sc,
+        pa,
+        acc,
+        st,
+    ):
+        # q4_gs32_zpf16 storage: block i's packed rows land in packed stage i % 2 (issue_q4, at sq + (i % 2) *
+        # Q4_STAGE_BYTES) and decode into BF16 stage i % BSTAGES (dequant), which the compute reads
+        sq = sbase + Q4_BASE
+        if cutlass.const_expr(BSTAGES == 2):
+            # blocks 0 and 1 in flight, block 0 decoded before the sweep
+            if ntile > 0:
+                issue_q4(block_start(0, lo_c, hi_c), sq, *args)
+            cute.arch.cp_async_commit_group()
+            if ntile > 1:
+                issue_q4(block_start(1, lo_c, hi_c), sq + Q4_STAGE_BYTES, *args)
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(1)
+            cute.arch.barrier()
+            if ntile > 0:
+                dequant(sq, sbase, tidx, THREADS, BN)
+            for it in cutlass.range(ntile, unroll=1):
+                # block it + 1's packed rows landed; the barrier publishes them and block it's decode, and tells every
+                # warp is past block it - 1, whose BF16 stage block it + 1 decodes into; block it's packed stage, which
+                # the copy issued next refills, was decoded before it
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.barrier()
+                if it + 2 < ntile:
+                    issue_q4(
+                        block_start(it + 2, lo_c, hi_c),
+                        sq + (it % 2) * Q4_STAGE_BYTES,
+                        *args,
+                    )
+                cute.arch.cp_async_commit_group()
+                # block it + 1 decodes among block it's QK^T MMAs (compute's DQ)
+                n0 = block_start(it, lo_c, hi_c)
+                state = (sbase + (it % BSTAGES) * STAGE_BYTES, lo_w, hi_w, scale_log2, g, c, lane, qa, sc, pa, acc, st,
+                         sq + ((it + 1) % 2) * Q4_STAGE_BYTES, sbase + ((it + 1) % BSTAGES) * STAGE_BYTES, tidx,
+                         it + 1 < ntile, True)  # fmt: skip
+                if (it == 0) | (it + 2 >= ntile) | partial:
+                    compute(n0, True, *state)
+                else:
+                    compute(n0, False, *state)
+        else:
+            # one BF16 stage: a block decodes between two barriers, its successor's packed rows in flight
+            if ntile > 0:
+                issue_q4(block_start(0, lo_c, hi_c), sq, *args)
+            cute.arch.cp_async_commit_group()
+            for it in cutlass.range(ntile, unroll=1):
+                # block it's packed rows landed; the barrier publishes them and tells every warp is past block it - 1,
+                # whose BF16 stage block it decodes into
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.barrier()
+                if it + 1 < ntile:
+                    issue_q4(
+                        block_start(it + 1, lo_c, hi_c),
+                        sq + ((it + 1) % 2) * Q4_STAGE_BYTES,
+                        *args,
+                    )
+                cute.arch.cp_async_commit_group()
+                dequant(sq + (it % 2) * Q4_STAGE_BYTES, sbase, tidx, THREADS, BN)
+                cute.arch.barrier()
+                n0 = block_start(it, lo_c, hi_c)
+                state = (sbase, lo_w, hi_w, scale_log2, g, c, lane, qa, sc, pa, acc, st, Int32(0), Int32(0), tidx, False,
+                         False)  # fmt: skip
+                if (it == 0) | (it + 2 >= ntile) | partial:
+                    compute(n0, True, *state)
+                else:
+                    compute(n0, False, *state)
+
+    @cute.jit
     def main_cta(
-        u,
-        nb,
+        qi0,
+        row0,
+        extent,
         lay,
         q,
         out,
@@ -434,7 +768,6 @@ def make_kernel(
         acc,
         st,
     ):
-        qi0 = (nb - 1 - u) * P  # heaviest (latest) positions first
         qi = qi0 + warp
         # this warp's visible keys [lo_w, hi_w] (empty for a row past the segment), and the CTA's union [lo_c, hi_c]
         lo_w, hi_w = row_bounds(qi, q_len, q_offset, kv_len)
@@ -449,42 +782,50 @@ def make_kernel(
             (imax(hi_c - lo_c + 1, Int32(0)) + (BN - 1)) // BN, qi0, q_len
         )
         partial = qi0 + P > q_len  # some of the CTA's rows are past the segment
-        load_q(q, qi, h0, c, qa, lay[0], lay[1], lay[2])
+        load_q(q, row0, qi, extent, h0, c, qa, lay[1], lay[2])
         args = (lo_c, hi_c, base, kh, vh, tidx, THREADS, BN)
-        # blocks 0 .. STAGES - 2 in flight before the sweep
-        for pre in cutlass.range_constexpr(STAGES - 1):
-            if pre < ntile:
-                issue(block_start(pre, lo_c, hi_c), sbase + pre * STAGE_BYTES, *args)
-            cute.arch.cp_async_commit_group()
-        for it in cutlass.range(ntile, unroll=1):
-            # block it's copies landed (at most STAGES - 2 later groups pending); the barrier also tells every warp is
-            # past block it - 1, whose stage the copy issued next refills
-            cute.arch.cp_async_wait_group(STAGES - 2)
-            cute.arch.barrier()
-            nxt = it + (STAGES - 1)
-            if nxt < ntile:
-                issue(
-                    block_start(nxt, lo_c, hi_c),
-                    sbase + (nxt % STAGES) * STAGE_BYTES,
-                    *args,
-                )
-            cute.arch.cp_async_commit_group()
-            sk = sbase + (it % STAGES) * STAGE_BYTES
-            # only the sweep's first and last two blocks can hold keys outside this warp's range (the warps' ranges
-            # differ by fewer than P keys at each end, P < BN), unless the CTA's last rows are past the segment: their
-            # empty ranges are masked through the whole sweep
-            n0 = block_start(it, lo_c, hi_c)
-            state = (sk, lo_w, hi_w, scale_log2, g, c, lane, qa, sc, pa, acc, st)
-            if (it == 0) | (it + 2 >= ntile) | partial:
-                compute(n0, True, *state)
-            else:
-                compute(n0, False, *state)
-        store_out(out, qi, h0, c, st, acc, lay[0], lay[3], lay[4])
+        if cutlass.const_expr(Q4):
+            q4_sweep(ntile, lo_c, hi_c, lo_w, hi_w, partial, args, scale_log2, g, c, lane, tidx, sbase, qa, sc, pa,
+                     acc, st)  # fmt: skip
+        else:
+            # blocks 0 .. STAGES - 2 in flight before the sweep
+            for pre in cutlass.range_constexpr(STAGES - 1):
+                if pre < ntile:
+                    issue(
+                        block_start(pre, lo_c, hi_c), sbase + pre * STAGE_BYTES, *args
+                    )
+                cute.arch.cp_async_commit_group()
+            for it in cutlass.range(ntile, unroll=1):
+                # block it's copies landed (at most STAGES - 2 later groups pending); the barrier also tells every warp is
+                # past block it - 1, whose stage the copy issued next refills
+                cute.arch.cp_async_wait_group(STAGES - 2)
+                cute.arch.barrier()
+                nxt = it + (STAGES - 1)
+                if nxt < ntile:
+                    issue(
+                        block_start(nxt, lo_c, hi_c),
+                        sbase + (nxt % STAGES) * STAGE_BYTES,
+                        *args,
+                    )
+                cute.arch.cp_async_commit_group()
+                sk = sbase + (it % STAGES) * STAGE_BYTES
+                # only the sweep's first and last two blocks can hold keys outside this warp's range (the warps' ranges
+                # differ by fewer than P keys at each end, P < BN), unless the CTA's last rows are past the segment: their
+                # empty ranges are masked through the whole sweep
+                n0 = block_start(it, lo_c, hi_c)
+                state = (sk, lo_w, hi_w, scale_log2, g, c, lane, qa, sc, pa, acc, st, Int32(0), Int32(0), tidx,
+                         False, False)  # fmt: skip
+                if (it == 0) | (it + 2 >= ntile) | partial:
+                    compute(n0, True, *state)
+                else:
+                    compute(n0, False, *state)
+        store_out(out, row0, qi, extent, h0, c, st, acc, lay[3], lay[4])
 
     @cute.jit
     def tail_cta(
-        t,
-        tl,
+        qi,
+        row0,
+        extent,
         lay,
         q,
         out,
@@ -507,7 +848,6 @@ def make_kernel(
         acc,
         st,
     ):
-        qi = tl * P - 1 - t  # one position; heaviest first
         lo, hi = row_bounds(qi, q_len, q_offset, kv_len)
         base = Int32(0)
         if cutlass.const_expr(RING):
@@ -517,17 +857,41 @@ def make_kernel(
         lo_w = lo + warp * part
         hi_w = imin(lo_w + part - 1, hi)
         nb = (imax(hi_w - lo_w + 1, Int32(0)) + (TBN - 1)) // TBN
-        load_q(q, qi, h0, c, qa, lay[0], lay[1], lay[2])
-        wbase = sbase + warp * (2 * TBN * 256)
+        load_q(q, row0, qi, extent, h0, c, qa, lay[1], lay[2])
+        wbase = sbase + warp * TAIL_SLOT
+        # over q4_gs32_zpf16 storage, the warp's packed rows, past every warp's BF16 tiles
+        wq = sbase + P * TAIL_SLOT + warp * TAIL_Q4_SLOT
+        if cutlass.const_expr(Q4):
+            # block 0's packed rows in flight before the sweep; each block's copy is issued once the block before it
+            # has decoded (the one packed slot is then free), so it lands while that block computes
+            if nb > 0:
+                n00 = lo_w
+                if cutlass.const_expr(REV):
+                    n00 = hi_w + 1 - TBN
+                issue_q4(n00, wq, lo_w, hi_w, base, kh, vh, lane, 32, TBN)
+            cute.arch.cp_async_commit_group()
         for j in cutlass.range(nb, unroll=1):
             n0 = lo_w + j * TBN
             if cutlass.const_expr(REV):
                 n0 = hi_w + 1 - (j + 1) * TBN
-            issue(n0, wbase, lo_w, hi_w, base, kh, vh, lane, 32, TBN)
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
+            if cutlass.const_expr(Q4):
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_warp()
+                dequant(wq, wbase, lane, 32, TBN)
+                cute.arch.sync_warp()
+                if j + 1 < nb:
+                    n1 = n0 + TBN
+                    if cutlass.const_expr(REV):
+                        n1 = n0 - TBN
+                    issue_q4(n1, wq, lo_w, hi_w, base, kh, vh, lane, 32, TBN)
+                cute.arch.cp_async_commit_group()
+            else:
+                issue(n0, wbase, lo_w, hi_w, base, kh, vh, lane, 32, TBN)
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
             cute.arch.sync_warp()
-            state = (wbase, lo_w, hi_w, scale_log2, g, c, lane, qa, sc, pa, acc, st)
+            state = (wbase, lo_w, hi_w, scale_log2, g, c, lane, qa, sc, pa, acc, st, Int32(0), Int32(0), lane, False,
+                     False)  # fmt: skip
             if (n0 < lo_w) | (n0 + (TBN - 1) > hi_w):
                 compute_tail(n0, True, *state)
             else:
@@ -569,7 +933,7 @@ def make_kernel(
                     acc[4 * k4 + 1] = acc[4 * k4 + 1] * a0 + x[1] * b0
                     acc[4 * k4 + 2] = acc[4 * k4 + 2] * a1 + x[2] * b1
                     acc[4 * k4 + 3] = acc[4 * k4 + 3] * a1 + x[3] * b1
-            store_out(out, qi, h0, c, st, acc, lay[0], lay[3], lay[4])
+            store_out(out, row0, qi, extent, h0, c, st, acc, lay[3], lay[4])
 
     @cute.kernel
     def attn_kernel(
@@ -578,6 +942,10 @@ def make_kernel(
         v: Int64,
         out: Int64,
         info: Int64,
+        ks: Int64,
+        ko: Int64,
+        vs: Int64,
+        vo: Int64,
         scale_log2: Float32,
         lq_rt: Int32,
         q_hs: Int64,
@@ -586,34 +954,85 @@ def make_kernel(
         o_rs: Int64,
     ):
         # a runtime-length launch (lq None) reads its query length and layouts here; a static one folds its constants
-        nb = nblk
-        tl = TAIL
-        nmain = NMAIN
-        if cutlass.const_expr(DYN):
-            nb = (lq_rt + (P - 1)) // P
-            tl = cutlass.min(nb, Int32(TAIL))
-            nmain = nb - tl
         lay = (lq_rt, q_hs, q_rs, o_hs, o_rs)
+        if cutlass.const_expr(Q4):
+            # q4_gs32_zpf16: k and v are the codes views; the launch reads each row's (scale, offset) pairs D/2 bytes
+            # past its codes, so the scales and offsets views must start there and there + 2 in every call, and the
+            # rows' 16-byte packets need 16-byte aligned codes. The binding keys the views' sizes and strides, not
+            # their offsets, so the launch checks them and aborts rather than read other bytes.
+            off_k = (ks - k != Q4_PAIRS) | (ko - k != Q4_PAIRS + 2) | (k % 16 != 0)
+            off_v = (vs - v != Q4_PAIRS) | (vo - v != Q4_PAIRS + 2) | (v % 16 != 0)
+            if off_k | off_v:
+                trap()
         tidx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         # one-dimensional grid, kv heads innermost: unit u's CTAs for every kv head are adjacent, so the tail-split
-        # units (u >= NMAIN) of every kv head come last
+        # units of every kv head come last
         unit = bx // hkv
         warp = tidx // 32
         lane = tidx % 32
         g = lane // 4
         c = lane % 4
-        q_len = ldg_s32(info + 4)
-        col = ldg_s32(info + 8)
-        kv_len = ldg_s32(info + 12)
+        # the step's position groups: the segment's (MULTI: every segment's, in seq_info's order), heaviest first
+        groups = Int32(nblk)
+        if cutlass.const_expr(DYN):
+            groups = (lq_rt + (P - 1)) // P
+        counts = []
+        if cutlass.const_expr(MULTI):
+            groups = Int32(0)
+            for sg in cutlass.range_constexpr(SEGS):
+                n = (imax(ldg_s32(info + (16 * sg + 4)), Int32(0)) + (P - 1)) // P
+                counts.append(n)
+                groups = groups + n
+        tl = cutlass.min(groups, Int32(TAIL))
+        nmain = groups - tl
+        if cutlass.const_expr(not DYN and not MULTI):
+            tl = Int32(TAIL)
+            nmain = Int32(NMAIN)
+        # this CTA's group and, in a tail-split unit, its position's rank in the group
+        group = select_s32(
+            zero_unless_less(Int32(1), nmain - 1, unit),
+            nmain + (unit - nmain) // P,
+            unit,
+        )
+        rank = (unit - nmain) % P
+        # the group's segment and its rank among the segment's groups
+        seg = Int32(0)
+        gs = group
+        nseg = groups
+        if cutlass.const_expr(MULTI):
+            first = Int32(0)
+            for sg in cutlass.range_constexpr(SEGS):
+                hit = zero_unless_less(
+                    zero_unless_less(Int32(1), group, first + counts[sg]),
+                    first - 1,
+                    group,
+                )
+                seg = select_s32(hit, Int32(sg), seg)
+                gs = select_s32(hit, group - first, gs)
+                nseg = select_s32(hit, counts[sg], nseg)
+                first = first + counts[sg]
+        row = info + Int64(seg) * 16
+        q_len = ldg_s32(row + 4)
+        col = ldg_s32(row + 8)
+        kv_len = ldg_s32(row + 12)
+        row0 = Int32(0)
+        extent = lq_rt
+        if cutlass.const_expr(not DYN):
+            extent = Int32(lq)
+        if cutlass.const_expr(MULTI):
+            # the segment's rows of the packed step; past q_len, rows of another segment (or none)
+            row0 = ldg_s32(row)
+            extent = imax(q_len, Int32(0))
         q_offset = kv_len - q_len
         if cutlass.const_expr(not RING):
             kv_len = imin(kv_len, Int32(lk))
+        qi0 = (nseg - 1 - gs) * P  # the group's first position: heaviest groups first
         kvh = bx % hkv
         # 64-bit: the matcher's grid bound allows more kv heads than 32-bit head and byte offsets hold
         h0 = Int64(kvh) * 16 + g
-        kh = k + Int64(col) * ROW_BYTES + Int64(kvh) * 256
-        vh = v + Int64(col) * ROW_BYTES + Int64(kvh) * 256
+        kh = k + Int64(col) * ROW_BYTES + Int64(kvh) * HEAD_BYTES
+        vh = v + Int64(col) * ROW_BYTES + Int64(kvh) * HEAD_BYTES
         qa = cute.make_rmem_tensor(32, Uint32)
         acc = cute.make_rmem_tensor(64, Float32)
         for j in cutlass.range_constexpr(16):
@@ -629,6 +1048,9 @@ def make_kernel(
         tiles = cute.arch.alloc_smem(Uint32, SMEM_BYTES // 4, alignment=128)
         sbase = Int32(tiles.toint())
         args = (
+            row0,
+            extent,
+            lay,
             q,
             out,
             q_len,
@@ -650,16 +1072,21 @@ def make_kernel(
             acc,
             st,
         )
-        if cutlass.const_expr(TAIL == 0):
-            main_cta(unit, nb, lay, *args)
+        if cutlass.const_expr(TAIL == 0 and not MULTI):
+            main_cta(qi0, *args)
+        elif cutlass.const_expr(TAIL == 0):
+            # the CTAs past the step's groups exit
+            if unit < nmain:
+                main_cta(qi0, *args)
         else:
             if unit < nmain:
-                main_cta(unit, nb, lay, *args)
-            else:
-                tail_cta(unit - nmain, tl, lay, *args)
+                main_cta(qi0, *args)
+            elif unit < nmain + tl * P:
+                # one position of the group, heaviest first
+                tail_cta(qi0 + (P - 1) - rank, *args)
 
-    def _launch(q, k, v, out, info, scale_log2, lay, grid_x, stream):
-        kernel = attn_kernel(q, k, v, out, info, scale_log2, *lay)
+    def _launch(q, k, v, out, info, pairs, scale_log2, lay, grid_x, stream):
+        kernel = attn_kernel(q, k, v, out, info, *pairs, scale_log2, *lay)
         if cutlass.const_expr(CTAS > 1):
             kernel.launch(
                 grid=[grid_x * hkv, 1, 1],
@@ -681,11 +1108,15 @@ def make_kernel(
         v: Int64,
         out: Int64,
         info: Int64,
+        ks: Int64,
+        ko: Int64,
+        vs: Int64,
+        vo: Int64,
         scale_log2: Float32,
         stream,
     ):
         lay = (Int32(lq), Int64(lq * 128), Int64(128), Int64(lq * 128), Int64(128))
-        _launch(q, k, v, out, info, scale_log2, lay, GRID_X, stream)
+        _launch(q, k, v, out, info, (ks, ko, vs, vo), scale_log2, lay, GRID_X, stream)
 
     @cute.jit
     def launch_dynamic(
@@ -694,6 +1125,10 @@ def make_kernel(
         v: Int64,
         out: Int64,
         info: Int64,
+        ks: Int64,
+        ko: Int64,
+        vs: Int64,
+        vo: Int64,
         scale_log2: Float32,
         lq_rt: Int32,
         q_hs: Int64,
@@ -702,9 +1137,9 @@ def make_kernel(
         o_rs: Int64,
         stream,
     ):
-        # the grid: ceil(lq / P) position groups, the last min(TAIL, groups) of them tail-split into P one-position
-        # CTAs
-        groups = (lq_rt + (P - 1)) // P
+        # the grid: ceil(lq / P) position groups (+ SEGS - 1 with MULTI: the most a packing of lq rows into SEGS
+        # segments has), the last min(TAIL, groups) of them tail-split into P one-position CTAs
+        groups = (lq_rt + (P - 1)) // P + EXTRA
         grid_x = groups + cutlass.min(groups, Int32(TAIL)) * (P - 1)
         _launch(
             q,
@@ -712,6 +1147,7 @@ def make_kernel(
             v,
             out,
             info,
+            (ks, ko, vs, vo),
             scale_log2,
             (lq_rt, q_hs, q_rs, o_hs, o_rs),
             grid_x,

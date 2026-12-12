@@ -773,12 +773,8 @@ def _batched_aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
 
 
 def _aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
-    # The TMA aux producer is admitted on either the edge+K-tail family, the
-    # full-tile cluster_m=2 family, or short-K batched exact-shape aux kernels.
-    # Exact-shape aux tensors use the aux-TMA producer on both full and
-    # partial-output tiles; non-staged aux operands remain on the direct
-    # guarded load path.
-    return (
+    # Members loops keep C-input aux staging disabled (one C ring shared across members).
+    return state.member_count <= 1 and (
         _aux_tma_edge_search_enabled(state)
         or _aux_tma_full_tile_search_enabled(state)
         or _batched_aux_tma_search_enabled(state)
@@ -2384,6 +2380,7 @@ def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
     """
     return (
         state.search_enabled
+        and state.member_count <= 1
         and state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
         # an operand the epi_tma ring carries (not only an excluded mask)

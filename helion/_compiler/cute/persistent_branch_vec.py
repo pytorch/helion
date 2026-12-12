@@ -87,7 +87,8 @@ _PREDICATED_LANE_DTYPES = frozenset(
 # Element bytes of each generated ``NAME(pointer, values)`` packet flush; the
 # lane passes treat exactly these helpers as one store of ``values``.
 PACKET_STORE_BYTES = {
-    helper: itemsize for _carrier, itemsize, helper in _STORE_DTYPE_INFO.values()
+    **{helper: itemsize for _carrier, itemsize, helper in _STORE_DTYPE_INFO.values()},
+    "_cute_store_u64_vec": 8,
 }
 
 
@@ -625,8 +626,12 @@ _VECTOR_FLUSH_MAX_WIDTH = {
     **{helper: 16 // itemsize for helper, itemsize in PACKET_STORE_BYTES.items()},
     "_cute_store_u16x8_l2_evict_last": 8,
     "_cute_store_u32x4_l2_evict_last": 4,
+    "_cute_store_u64_vec_l2_evict_last": 2,
+    "_cute_store_u8_vec_l2_evict_last": 16,
     "_cute_store_u16x8_streaming": 8,
     "_cute_store_u32x4_streaming": 4,
+    "_cute_store_u64_vec_streaming": 2,
+    "_cute_store_u8_vec_streaming": 16,
 }
 # The generated vector loads besides ``cute.arch.load``: the L2-policy helpers
 # (16- and 8-byte forms), called the same way

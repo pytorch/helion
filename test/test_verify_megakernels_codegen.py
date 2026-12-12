@@ -30,6 +30,7 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from helion._compat import gluon_api_available
 from helion._testing import skipIfRefEagerMark
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing.triton_codegen import SM100_DEVICE_PROPERTIES
 from helion._testing.triton_codegen import gluon_cpu_codegen
 from helion.runtime.settings import _get_backend
@@ -469,8 +470,8 @@ def test_inkling_generates_code(build: str | tuple[str, int]) -> None:
 
 # The Qwen3.5 TP4 kernels (``_qwen3_5_tp4``): package and the tensors whose
 # loads their configs carry over DSMEM. Each pins its pointer accesses by
-# indexing slot (``_POINTER_OPS``: each slot's load or store and tensor; the GDN
-# mixer has none) and its DSMEM transports by candidate position, as the tensor
+# indexing slot (``_POINTER_OPS``: each slot's load or store and tensor) and its
+# DSMEM transports by candidate position, as the tensor
 # and root of each enabled candidate's load (a tensor can have candidates in
 # several roots: token_experts in the MoE's W13 and W2 roots), so a kernel or
 # compiler change that moves either must update its config. They bind in 7-12
@@ -587,12 +588,29 @@ def test_qwen3_5_pinned_slots(name: str) -> None:
         f.indexing_index: f"{f.kind} {f.tensor_name}"
         for f in bound.config_spec.memory_op_facts
     }
-    pointer_ops = {} if name == "qwen3_5_gdn_mixer_tp4" else module._POINTER_OPS
-    assert {slot: facts[slot] for slot in pointer_ops} == pointer_ops
+    assert {slot: facts[slot] for slot in module._POINTER_OPS} == module._POINTER_OPS
     graph = bound.host_function.device_ir.tile_dependency_graph
     candidates = [(load.tensor_name, load.root) for _, load in graph.dsmem_candidates]
     flags = kernel.configs[0].config.get("cross_loop_dsmem", [False] * len(candidates))
     assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
+
+
+@skipUnlessCudaBuilt()
+@_needs_gluon
+def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
+    """The search never proposes ``cross_loop_dsmem`` (a hand override): the
+    GDN mixer's 18 candidates, most of which a rule refuses under every
+    config, leave its random configs valid."""
+    from helion.autotuner.config_generation import ConfigGeneration
+
+    name = "qwen3_5_gdn_mixer_tp4"
+    package, _ = _QWEN3_5_KERNELS[name]
+    module = importlib.import_module(f"pretuned_kernels.megakernels.{package}.{name}")
+    with _modelled_ranks(4) as group:
+        bound = getattr(module, name).bind(_qwen3_5_args(name, group.group_name))
+        generation = ConfigGeneration(bound.config_spec)
+        generation.random_config()
+        assert len(generation.random_population(20)) == 20
 
 
 # The GLM-5.3 TP4 kernels (``glm5_3_tp4/``) bound at their served windows: the
@@ -911,10 +929,10 @@ def _glm5_3_flash_args(
     if name == "mtp_eh_tp4":
         sym = module.symmetric_buffers(T, H // 4, group_name, _CPU)[0]
         return module.kernel_args(
-            empty(T, dtype=i64), empty(154880 // 4, H, dtype=bf16),
+            empty(T, dtype=i64), empty(154880, H, dtype=bf16),
             empty(T, H, dtype=bf16), empty(H, dtype=bf16), empty(H, dtype=bf16),
             empty(H // 4, 2 * H, dtype=bf16), empty(H, dtype=bf16), sym,
-            (empty(T, H, dtype=bf16), empty(T, H, dtype=bf16)), group_name, 0,
+            (empty(T, H, dtype=bf16), empty(T, H, dtype=bf16)), group_name,
         )  # fmt: skip
     if name == "mtp_moe_tp4":
         w = {

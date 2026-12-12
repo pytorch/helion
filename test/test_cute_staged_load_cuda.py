@@ -388,3 +388,116 @@ def test_staged_load_scaled_extra_mask_matches_eager() -> None:
         fn = bound.compile_config(cfg)
         fn(x, out)
         torch.testing.assert_close(out, ref, atol=0.0, rtol=0.0)
+
+
+def test_masked_padded_transpose_register_seed_matches_eager() -> None:
+    """End-to-end CUDA numerics check for lane-invariant masked 2D
+    register-transpose seeding."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def padded_transpose(in0: torch.Tensor, out0: torch.Tensor) -> None:
+        for tile_z, tile_y, tile_x in hl.tile([16, 128, 56]):
+            mask = tile_x.index < 49
+            val = hl.load(in0, [tile_z, tile_y, tile_x], extra_mask=mask)
+            out0[tile_z, tile_y, tile_x] = torch.where(mask, val, 0.0)
+
+    torch.manual_seed(0)
+    raw = torch.randn(16, 49, 128, device=DEVICE, dtype=torch.bfloat16)
+    in_t = raw.transpose(1, 2)
+    out_t = torch.empty(16, 128, 56, device=DEVICE, dtype=torch.bfloat16)
+    bound_t = padded_transpose.bind((in_t, out_t))
+    reg_seeds = [
+        s
+        for s in bound_t.config_spec.compiler_seed_configs
+        if not s.config.get("cute_staged_load")
+        and s.config.get("cute_vector_widths", [1, 1, 1])[1] > 1
+        and s.config.get("cute_vector_widths", [1, 1, 1])[2] > 1
+    ]
+    assert reg_seeds
+    cfg_t = bound_t.config_spec.normalized_config(reg_seeds[0])
+    code_t = bound_t.to_code(cfg_t)
+    assert "_reg2d_vec" in code_t
+    assert "_cute_load_v16b_if(" in code_t or "_cute_load_v32b_if(" in code_t
+    bound_t.compile_config(cfg_t)(in_t, out_t)
+    expected_t = torch.nn.functional.pad(in_t.contiguous(), (0, 7))
+    torch.testing.assert_close(out_t, expected_t, atol=0.0, rtol=0.0)
+
+
+def test_gathered_maxpool_staged_store_matches_eager() -> None:
+    """End-to-end CUDA numerics check for gathered-load NHWC->NCHW max-pool
+    store staging via ``cute_staged_load`` with swizzled SMEM and CTA ordering."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def maxpool_nhwc_to_nchw(in0: torch.Tensor, out0: torch.Tensor) -> None:
+        for tile_z, tile_y, tile_x in hl.tile([8, 64, 128]):
+            base = (
+                2 * (tile_y.index % 8)
+                + 34 * (tile_y.index // 8)
+                + 289 * tile_z.index.reshape([tile_z, 1])
+            )
+            acc = in0[base, tile_x].to(torch.float32)
+            for dh in hl.static_range(3):
+                for dw in hl.static_range(3):
+                    if dh != 0 or dw != 0:
+                        acc = torch.maximum(
+                            acc, in0[base + 17 * dh + dw, tile_x].to(torch.float32)
+                        )
+            out0[tile_z, tile_y, tile_x] = acc.to(torch.bfloat16)
+
+    torch.manual_seed(0)
+    x_nhwc = torch.randn(8, 17, 17, 128, device=DEVICE, dtype=torch.bfloat16)
+    in_p = x_nhwc.reshape(8 * 289, 128)
+    out_buf = torch.empty(8, 128, 64, device=DEVICE, dtype=torch.bfloat16)
+    out_p = out_buf.transpose(1, 2)
+    bound_p = maxpool_nhwc_to_nchw.bind((in_p, out_p))
+    assert bound_p.config_spec.cute_transposed_load_sites
+    staged_seeds = [
+        s
+        for s in bound_p.config_spec.compiler_seed_configs
+        if s.config.get("cute_staged_load")
+    ]
+    assert staged_seeds
+    cfg_p = bound_p.config_spec.normalized_config(staged_seeds[0])
+    code_p = bound_p.to_code(cfg_p)
+    assert "_cta_store = cute.arch.alloc_smem(" in code_p
+    assert "cute.arch.store(out0.iterator" in code_p
+    assert "_cta_order_index" in code_p
+    assert "^" in code_p
+    bound_p.compile_config(cfg_p)(in_p, out_p)
+    ref_p = (
+        torch.nn.functional.max_pool2d(
+            x_nhwc.permute(0, 3, 1, 2), kernel_size=3, stride=2
+        )
+        .reshape(8, 128, 64)
+        .transpose(1, 2)
+    )
+    torch.testing.assert_close(out_p, ref_p, atol=0.0, rtol=0.0)
+
+
+def test_permuted_inner_4d_head_permute_seed_matches_eager() -> None:
+    """End-to-end CUDA numerics check for 4D ``[B, H, S, D] <-> [B, S, H, D]``
+    same-inner-dim permute seeding."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def head_permute_4d(in0: torch.Tensor, out0: torch.Tensor) -> None:
+        for tile_w, tile_z, tile_y, tile_x in hl.tile([32, 8, 56, 32]):
+            mask = (tile_y.index < 49).reshape([1, 1, tile_y, 1])
+            val = hl.load(in0, [tile_w, tile_z, tile_y, tile_x], extra_mask=mask)
+            out0[tile_w, tile_z, tile_y, tile_x] = torch.where(mask, val, 0.0)
+
+    torch.manual_seed(0)
+    raw_4d = torch.randn(32, 49, 8, 32, device=DEVICE, dtype=torch.bfloat16)
+    in_4d = raw_4d.permute(0, 2, 1, 3)
+    out_4d = torch.empty(32, 8, 56, 32, device=DEVICE, dtype=torch.bfloat16)
+    bound_4d = head_permute_4d.bind((in_4d, out_4d))
+    perm_seeds = [
+        s
+        for s in bound_4d.config_spec.compiler_seed_configs
+        if s.config.get("block_sizes") == [1, 8, 8, 32]
+        and s.config.get("num_threads") in ([1, 8, 8, 2], [1, 8, 8, 4])
+    ]
+    assert perm_seeds
+    cfg_4d = bound_4d.config_spec.normalized_config(perm_seeds[0])
+    bound_4d.compile_config(cfg_4d)(in_4d, out_4d)
+    ref_4d = torch.nn.functional.pad(in_4d.contiguous(), (0, 0, 0, 7))
+    torch.testing.assert_close(out_4d, ref_4d, atol=0.0, rtol=0.0)

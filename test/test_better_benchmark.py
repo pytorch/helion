@@ -39,6 +39,7 @@ from benchmarks.cute.better_benchmark import inductor_code
 from benchmarks.cute.better_benchmark import inductor_pretuned
 from benchmarks.cute.better_benchmark import ncu_profile
 from benchmarks.cute.better_benchmark import plan_run
+from benchmarks.cute.better_benchmark import polish
 from benchmarks.cute.better_benchmark import report
 from benchmarks.cute.better_benchmark import rng_check
 from benchmarks.cute.better_benchmark import select_kernels
@@ -1307,6 +1308,99 @@ def test_a_replay_draws_from_the_generator_state_its_caller_left(
         assert not torch.equal(replayed(1), replayed(2))
 
 
+def _replays_without_a_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand-ins for what ``bench._replayed`` needs of a device: a capture
+    that runs the call into its outputs without drawing from PyTorch's
+    generators (a real capture launches nothing, and PyTorch keeps the
+    generator's state for the replay), and a replay that runs the call
+    again into the same outputs, drawing from the generator as it stands
+    then, as a replayed ``randint`` does."""
+
+    class Graph:
+        def __init__(self, fn: Callable[[], torch.Tensor]) -> None:
+            state = torch.get_rng_state()
+            self.fn = fn
+            self.outputs = fn()
+            torch.set_rng_state(state)
+
+        def replay(self) -> None:
+            self.outputs.copy_(self.fn())
+
+    def capture_graph(fn: Callable[[], torch.Tensor]) -> tuple[Graph, torch.Tensor]:
+        graph = Graph(fn)
+        return graph, graph.outputs
+
+    monkeypatch.setattr(common, "capture_graph", capture_graph)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+
+def test_every_judged_call_starts_a_host_draw_from_the_gates_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A graph that draws its seeds on the host (inductor_seeds: a randint
+    # from PyTorch's global generator in Inductor's wrapper, and the same
+    # call in the port's forward). The draw is the generator's next one, so
+    # the anchor and a candidate agree only when both start from one
+    # generator state.
+    monkeypatch.setattr(common, "bb_path", lambda: None)
+    harness = types.SimpleNamespace(detect_stochastic_outputs=lambda *args: [0])
+    monkeypatch.setitem(sys.modules, "oracle_harness", harness)
+    monkeypatch.setattr(common, "flatten_outputs", lambda value: [value])
+
+    def make_inputs(*point: str, seed: int = 0) -> list[torch.Tensor]:
+        # As common.make_inputs: it reseeds, then draws the inputs.
+        common.seed_everything(seed)
+        return [torch.rand(3)]
+
+    monkeypatch.setattr(common, "make_inputs", make_inputs)
+
+    def draws(x: torch.Tensor) -> torch.Tensor:
+        return x + torch.randint(0, 1000, [3])
+
+    class Repro(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return draws(x)
+
+    def call(inputs: list[torch.Tensor]) -> torch.Tensor:
+        return draws(inputs[0])
+
+    gate = common.AnchoredGate("r", "s", Repro(), draws)
+    # The output repeats under one seed: it is judged against the anchor's.
+    assert gate.stochastic == gate.random == {0}
+    # Called directly, as check_port.py hands a port's forward to the
+    # gate: the gate seeds right before the call, so the call's first draw
+    # is the anchor's.
+    direct = gate.check(call)
+    assert direct["pass"]
+    # As bench.py judges it: a replay behind a warm-up call on fresh inputs.
+    # The inputs reseed the generator with their own seed and the warm-up
+    # draws from it, so the replay goes back to the generator state its
+    # caller left before it draws.
+    _replays_without_a_device(monkeypatch)
+    replay = bench._replayed(call, lambda: common.make_inputs("r", "s"))
+    replayed = gate.check(replay)
+    assert replayed["pass"]
+    # Outside the gate too (the replay compared with eager, the one that
+    # check_written runs again): from the gate's seed, the anchor's draw.
+    inputs = common.make_inputs("r", "s")
+    common.seed_everything(1)
+    expected = call(inputs)
+    for _ in range(2):
+        given = common.make_inputs("r", "s")
+        common.seed_everything(1)
+        assert torch.equal(replay(given), expected)
+    # The gate is no weaker for it: a candidate whose draw is another one,
+    # or whose values are off, fails as before.
+
+    def draws_twice(inputs: list[torch.Tensor]) -> torch.Tensor:
+        torch.randint(0, 1000, [3])
+        return draws(inputs[0])
+
+    assert not gate.check(draws_twice)["pass"]
+    assert not gate.check(bench._replayed(draws_twice, common.make_inputs))["pass"]
+    assert not gate.check(lambda inputs: draws(inputs[0]) + 1)["pass"]
+
+
 @pytest.mark.parametrize("shape", [(), (7,), (5, 3), (2, 9), (3, 0), (2, 3, 4)])
 def test_slices_cover_each_element_once_within_the_budget(
     monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...]
@@ -1807,6 +1901,80 @@ def test_foreign_gpu_activity_finds_its_gpu_after_a_failed_lookup(
     assert len(activity["processes"]) == 1
 
 
+@_requires_proc
+def test_a_block_inside_another_records_its_own_stretch_of_the_samples(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A step of a job that is judged by its own stretch (the cache-hint
+    # polish at the end of an autotune): a foreign process computes during
+    # the first inner block and idles during the second. Each block records
+    # what the job's samples saw while it ran, and no block but the outer
+    # one starts a sampling thread.
+    other = os.getppid()
+    busy = threading.Event()
+    sampled = threading.Semaphore(0)
+    queries: list[str] = []
+
+    def pmon(uuid: str) -> list[tuple[int, int]]:
+        queries.append(uuid)
+        sampled.release()
+        return [(other, 40 if busy.is_set() else 0)]
+
+    def wait_for(samples: int) -> None:
+        upto = len(queries) + samples
+        while len(queries) < upto:
+            assert sampled.acquire(timeout=30)
+
+    monkeypatch.setattr(common, "gpu_info", lambda: {"uuid": "GPU-a"})
+    monkeypatch.setattr(common, "_pmon_sample", pmon)
+    monkeypatch.setattr(common, "FOREIGN_ACTIVITY_INTERVAL_S", 0.05)
+    job: dict[str, Any] = {}
+    computing: dict[str, Any] = {}
+    idle: dict[str, Any] = {}
+    with common.watch_foreign_gpu_activity(job):
+        sampler = common._activity_sampler
+        assert sampler is not None
+        wait_for(2)
+        busy.set()
+        with common.watch_foreign_gpu_activity(computing):
+            assert common._activity_sampler is sampler
+            wait_for(4)
+        busy.clear()
+        with common.watch_foreign_gpu_activity(idle):
+            wait_for(2)
+        wait_for(1)
+    assert common._activity_sampler is None and not sampler.thread.is_alive()
+    name = f"{common._process_owner(other)}:{other}"
+    whole = job["foreign_gpu_activity"]
+    during, after = computing["foreign_gpu_activity"], idle["foreign_gpu_activity"]
+    assert during["processes"][name]["max_sm"] == 40
+    assert during["processes"][name]["busy_s"] > 0.0
+    # (seen, never active: the block began behind the last busy sample)
+    assert after["processes"] == {name: {"max_sm": 0, "active_s": 0.0, "busy_s": 0.0}}
+    assert whole["processes"][name]["max_sm"] == 40
+    assert whole["processes"][name]["busy_s"] >= during["processes"][name]["busy_s"]
+    # an inner block counts the samples of its stretch, the one it ends
+    # with included, and its own seconds
+    assert during["samples"] >= 5 and after["samples"] >= 3
+    assert during["samples"] + after["samples"] < whole["samples"]
+    assert 0.0 < during["watched_s"] < whole["watched_s"]
+    assert 0.0 < after["watched_s"] < whole["watched_s"]
+    assert during["unknown_samples"] == after["unknown_samples"] == 0
+    for record in (job, computing, idle):
+        assert common.activity_coverage_issue(record) is None
+    # one query a sample, whatever the number of blocks
+    assert len(queries) == whole["samples"]
+    # The seconds of a block's first sample are those since the block
+    # began, not those since the sample before it (here: 100 s earlier).
+    sampler = common._ActivitySampler()
+    sampler.last -= 100.0
+    window = sampler.open()
+    busy.set()
+    late = sampler.close(window)
+    assert late["samples"] == 1 and late["processes"][name]["max_sm"] == 40
+    assert late["processes"][name]["busy_s"] < 50.0 and late["max_gap_s"] < 50.0
+
+
 def _activity_record(
     samples: int, unknown: int, *, wall_s: float = 60.0, **coverage: float
 ) -> dict[str, object]:
@@ -1909,6 +2077,37 @@ def test_no_job_starts_beside_work_that_would_contaminate_it(
     outputs["--query-gpu=uuid,utilization.gpu"] = usage
     monkeypatch.setattr(common, "_nvidia_smi", lambda *args: outputs[args[0]])
     assert campaign.busy_uuids() == {"GPU-b", "GPU-c"}
+
+
+def test_the_audit_finds_the_traceback_of_a_dead_sampling_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A sampling thread that dies leaves Python's traceback in the job's log,
+    # under a line that names the thread by its target: the audit looks for
+    # that line, so it is taken here from a thread that died.
+    sampler = common._ActivitySampler()
+
+    def dies() -> None:
+        raise RuntimeError("the sampling died")
+
+    monkeypatch.setattr(sampler, "take", dies)
+    monkeypatch.setattr(common, "FOREIGN_ACTIVITY_INTERVAL_S", 0.01)
+    # (Python's own hook, which prints to stderr; pytest's collects)
+    monkeypatch.setattr(threading, "excepthook", threading.__excepthook__)
+    sampler.thread.start()
+    sampler.thread.join(timeout=30)
+    assert not sampler.thread.is_alive()
+    printed = capsys.readouterr().err
+    assert printed.startswith("Exception in thread ")
+    assert "RuntimeError: the sampling died" in printed
+    log = tmp_path / "job.log"
+    log.write_text("# the job's command\n" + printed)
+    assert audit_activity.sampler_died(log)
+    log.write_text("# the job's command\n")
+    assert not audit_activity.sampler_died(log)
+    assert not audit_activity.sampler_died(tmp_path / "no.log")
 
 
 def test_the_audit_flags_records_whose_samples_miss_their_jobs(
@@ -2221,7 +2420,13 @@ def test_an_autotune_record_names_the_outputs_it_judged_against_inductor(
         )
         tie_order_repro.clear()
         job = argparse.Namespace(
-            repro_id="r", shape="s", backend="cute", rtol=2e-2, atol=2e-2, regime=None
+            repro_id="r",
+            shape="s",
+            backend="cute",
+            rtol=2e-2,
+            atol=2e-2,
+            regime=None,
+            no_polish=True,
         )
         return autotune.run(job)
 
@@ -2237,6 +2442,60 @@ def test_an_autotune_record_names_the_outputs_it_judged_against_inductor(
     record = tuned(_NEITHER_ORDER)
     assert record["status"] == "error" and _NEITHER in str(record["error"])
     assert "kernels" not in record and "exact_vs_inductor" not in record
+
+
+def test_an_autotune_hands_its_ok_record_to_the_cache_hint_polish(
+    tie_order_repro: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernels = _toy_kernels("cute")
+    monkeypatch.setattr(autotune, "register_post_autotune_hook", lambda hook: None)
+    monkeypatch.setattr(common, "bound_kernel_records", lambda port: kernels)
+    monkeypatch.setattr(common, "pin_roundtrip", lambda port, kernels: {"k": True})
+    handed: list[dict[str, Any]] = []
+
+    def polished(record: dict[str, Any], **judged: Any) -> dict[str, Any]:
+        handed.append({"record": dict(record), **judged})
+        return {**record, "polish": {"status": "unchanged"}}
+
+    monkeypatch.setattr(polish, "polished", polished)
+
+    def tuned(order: list[int], **fields: Any) -> dict[str, Any]:
+        monkeypatch.setattr(
+            common, "load_port", lambda *args, **kwargs: _ordering(order)
+        )
+        job = argparse.Namespace(
+            repro_id="r",
+            shape="s",
+            backend="cute",
+            rtol=2e-2,
+            atol=1e-3,
+            regime=None,
+            no_polish=False,
+        )
+        vars(job).update(fields)
+        return autotune.run(job)
+
+    # The record the polish returns is the autotune's, with its wall time.
+    record = tuned(_INDUCTOR_ORDER)
+    assert record["status"] == "ok" and record["polish"] == {"status": "unchanged"}
+    assert record["wall_s"] >= 0.0
+    # The polish gets the checked record and what its picks were judged by:
+    # eager's outputs, the tolerances and Inductor's outputs.
+    (call,) = handed
+    assert call["record"]["status"] == "ok" and call["record"]["kernels"] == kernels
+    assert call["record"]["pin_roundtrip"] == {"k": True}
+    assert torch.equal(call["expected"][1], torch.tensor(_EAGER_ORDER))
+    assert (call["rtol"], call["atol"]) == (2e-2, 1e-3)
+    assert call["stochastic"] == set()
+    assert torch.equal(call["inductor"]()[1], torch.tensor(_INDUCTOR_ORDER))
+    # No polish with --no-polish, in the regime alone, on Triton, or for a
+    # record that failed.
+    handed.clear()
+    assert "polish" not in tuned(_EAGER_ORDER, no_polish=True)
+    assert "polish" not in tuned(_EAGER_ORDER, regime="alone")
+    assert "polish" not in tuned(_EAGER_ORDER, backend="triton")
+    assert tuned(_NEITHER_ORDER)["status"] == "error"
+    assert not handed
 
 
 def test_a_bench_record_names_the_outputs_it_judged_against_inductor(
@@ -2350,12 +2609,27 @@ def test_only_the_standard_listing_keeps_inductor_from_behind_a_port() -> None:
         ),
     ]
     assert bench.carryover_risk(listing) == []
-    study = [*common.INDUCTOR_IMPLS, "oracle", "helion_cute", "memcopy"]
+    compiles = common.DEFAULT_INDUCTOR_IMPLS
+    study = [*compiles, "oracle", "helion_cute", "memcopy"]
     assert bench.carryover_risk(study) == []
     # Without the oracle, or with the port listed among the compiles.
-    assert bench.carryover_risk([*common.INDUCTOR_IMPLS, "helion_cute", "memcopy"]) == [
+    assert bench.carryover_risk([*compiles, "helion_cute", "memcopy"]) == [
         "inductor_max behind helion_cute in reverse rounds"
     ]
+    # inductor_noassert is a compile like the others: listed right behind
+    # inductor_max it keeps the study's neighbours, and it is named where
+    # a listing puts it behind the port.
+    every = [*common.INDUCTOR_IMPLS, "oracle", "helion_cute", "memcopy"]
+    assert every[4] == "inductor_noassert" and bench.carryover_risk(every) == []
+    assert bench.behind_helion(every) == bench.behind_helion(study)
+    assert bench.carryover_risk([*common.INDUCTOR_IMPLS, "helion_cute", "memcopy"]) == [
+        "inductor_noassert behind helion_cute in reverse rounds"
+    ]
+    # It runs no Helion code, and helion.inductor's code keeps its place in
+    # a listing with it: after the ports and before the memcopy.
+    assert not common.runs_helion_code(common.NOASSERT_IMPL)
+    both = [*every[:-1], "inductor_helion_pretuned", "memcopy"]
+    assert bench.carryover_risk(both) == []
     assert bench.carryover_risk(["inductor", "helion_cute", "inductor_cd"]) == [
         "inductor_cd behind helion_cute in forward rounds",
         "inductor behind helion_cute in reverse rounds",
@@ -2371,7 +2645,7 @@ def test_only_the_standard_listing_keeps_inductor_from_behind_a_port() -> None:
         "inductor behind helion_cute in forward rounds",
         "inductor behind helion_cute at the start of the next sample in reverse rounds",
     ]
-    assert bench.carryover_risk([*common.INDUCTOR_IMPLS, "oracle", "helion_cute"]) == [
+    assert bench.carryover_risk([*compiles, "oracle", "helion_cute"]) == [
         "inductor behind helion_cute at the start of the next sample in forward rounds"
     ]
     # Not an Inductor compile there: no risk.
@@ -2382,8 +2656,9 @@ def test_only_the_standard_listing_keeps_inductor_from_behind_a_port() -> None:
 def test_bench_warns_of_an_inductor_compile_behind_a_port(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # The study's listing: both fields in the record, nothing to warn of.
-    study = [*common.INDUCTOR_IMPLS, "oracle", "helion_cute", "memcopy"]
+    # The default listing: both fields in the record, nothing to warn of.
+    compiles = common.DEFAULT_INDUCTOR_IMPLS
+    study = [*compiles, "oracle", "helion_cute", "memcopy"]
     record: dict[str, Any] = {}
     bench.note_carryover(record, study)
     assert record == {
@@ -2397,7 +2672,7 @@ def test_bench_warns_of_an_inductor_compile_behind_a_port(
     # Without the oracle between them an Inductor compile runs right behind
     # the port in every round of one order: the record names it, and so
     # does the log, once.
-    bench.note_carryover(record, [*common.INDUCTOR_IMPLS, "helion_cute", "memcopy"])
+    bench.note_carryover(record, [*compiles, "helion_cute", "memcopy"])
     assert record["behind_helion"]["reverse"] == {"helion_cute": "inductor_max"}
     assert record["carryover_risk"] == [
         "inductor_max behind helion_cute in reverse rounds"
@@ -2410,7 +2685,7 @@ def test_bench_warns_of_an_inductor_compile_behind_a_port(
     timings = {impl: {"cold_us": 10.0} for impl in study}
     timings["oracle"] = {"timing_error": "Traceback ..."}
     timed = bench.timed_implementations(timings)
-    assert timed == [*common.INDUCTOR_IMPLS, "helion_cute", "memcopy"]
+    assert timed == [*compiles, "helion_cute", "memcopy"]
     bench.note_carryover(record, timed)
     assert record["behind_helion"] == {
         "forward": {"helion_cute": "memcopy"},
@@ -2459,7 +2734,7 @@ def test_an_aggregate_keeps_what_ran_behind_a_port(tmp_path: Path) -> None:
     processes = _three_processes(tmp_path)
     names = list(processes)
     digests = dict.fromkeys(names, "")
-    study = [*common.INDUCTOR_IMPLS, "oracle", "helion_cute", "memcopy"]
+    study = [*common.DEFAULT_INDUCTOR_IMPLS, "oracle", "helion_cute", "memcopy"]
     whole: dict[str, Any] = {}
     bench.note_carryover(whole, study)
     without: dict[str, Any] = {}
@@ -2867,7 +3142,13 @@ def test_an_autotune_fails_a_pick_that_skips_part_of_its_output(
         monkeypatch.setattr(common, "load_port", load_port)
         filled_memory.clear()
         job = argparse.Namespace(
-            repro_id="r", shape="s", backend="cute", rtol=2e-2, atol=2e-2, regime=None
+            repro_id="r",
+            shape="s",
+            backend="cute",
+            rtol=2e-2,
+            atol=2e-2,
+            regime=None,
+            no_polish=True,
         )
         return autotune.run(job)
 
@@ -3128,6 +3409,7 @@ def test_an_autotune_record_names_how_each_kernel_was_tuned(
             rtol=2e-2,
             atol=2e-2,
             regime=regime,
+            no_polish=True,
         )
         return autotune.run(job)
 
@@ -3594,12 +3876,71 @@ def test_a_captured_replay_starts_from_filled_outputs_and_buffers(
         assert torch.equal(bench._replayed(in_place, inputs)(inputs()), expected)
 
 
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_seeded_replay_draws_what_the_seeded_direct_call_draws(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(common, "flatten_outputs", _tensors_of)
+    # What a judged replay from a seeded generator state rests on
+    # (``bench._replayed``): PyTorch gives a replayed
+    # randint the generator's seed and offset of the moment of the replay,
+    # not those of the capture, and advances the generator.
+
+    def inputs() -> list[torch.Tensor]:
+        # As common.make_inputs: it reseeds, then draws the inputs.
+        common.seed_everything(0)
+        return [torch.rand(64, device=DEVICE)]
+
+    def call(inputs: list[torch.Tensor]) -> list[torch.Tensor]:
+        # inductor_seeds(4) as Inductor's wrapper and a port's forward draw
+        # it, and an output that depends on the seeds.
+        seeds = torch.empty([4], dtype=torch.int64, device=DEVICE)
+        torch.randint(-(2**63), 2**63 - 1, [4], out=seeds)
+        return [seeds, inputs[0] * (seeds % 1024).sum()]
+
+    def drawn(outputs: list[torch.Tensor]) -> list[torch.Tensor]:
+        return [output.clone() for output in outputs]
+
+    def same(a: list[torch.Tensor], b: list[torch.Tensor]) -> bool:
+        return all(itertools.starmap(torch.equal, zip(a, b, strict=True)))
+
+    with common.gc_paused():
+        given = inputs()
+        common.seed_everything(1)
+        direct = drawn(call(given))
+        graph, outputs = common.capture_graph(lambda: call(given))
+        common.seed_everything(1)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert same(drawn(outputs), direct)
+        # The next replay draws on: other seeds.
+        graph.replay()
+        torch.cuda.synchronize()
+        assert not torch.equal(outputs[0], direct[0])
+        common.seed_everything(1)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert same(drawn(outputs), direct)
+        # What bench.py judges: the warm-up's inputs reseed the generator
+        # and the warm-up call draws, and the replay from the seeded state
+        # its caller left still draws what the direct call drew, every time.
+        replay = bench._replayed(call, inputs)
+        for _ in range(2):
+            given = inputs()
+            common.seed_everything(1)
+            assert same(drawn(replay(given)), direct)
+
+
 def _triton_kernel(
-    name: str, meta: dict[str, object], *configs: tuple[dict[str, int], int, bool]
+    name: str,
+    meta: dict[str, object],
+    *configs: tuple[dict[str, int], int, bool],
+    src: str = "def k():\n    pass\n",
 ) -> types.SimpleNamespace:
     """A stand-in for one of Inductor's ``CachingAutotuner`` objects with
     these launchers: each config's kwargs, its warps and whether coordinate
-    descent found it."""
+    descent found it. ``src`` is the kernel's source."""
     launchers = []
     for kwargs, warps, tuned in configs:
         config = types.SimpleNamespace(kwargs=kwargs, num_warps=warps, num_stages=1)
@@ -3617,13 +3958,13 @@ def _triton_kernel(
     return types.SimpleNamespace(
         inductor_meta=meta,
         triton_meta={"device": 0},
-        fn=types.SimpleNamespace(__name__=name),
+        fn=types.SimpleNamespace(__name__=name, src=src),
         launchers=launchers,
     )
 
 
 def _toy_triton_cache(
-    cache: Path, key: str, name: str, backend: str = "cuda", **metadata: str
+    cache: Path, key: str, name: str, backend: str = "cuda", **metadata: object
 ) -> None:
     """An entry of a Triton cache directory as ``triton.compile`` leaves it:
     the kernel's metadata, its group file and a file per stage."""
@@ -3645,7 +3986,11 @@ def test_a_bench_record_names_the_config_each_inductor_kernel_ended_on(
     # cache holds none of the others'.
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
     _toy_triton_cache(
-        tmp_path, "TRITON_POI_0-0", "triton_poi_fused_add_0", triton_version="3.9.0"
+        tmp_path,
+        "TRITON_POI_0-0",
+        "triton_poi_fused_add_0",
+        triton_version="3.9.0",
+        debug=True,
     )
     pointwise = _triton_kernel(
         "triton_poi_0",
@@ -3655,6 +4000,18 @@ def test_a_bench_record_names_the_config_each_inductor_kernel_ended_on(
             "backend_hash": "37875C9E2A70",
         },
         ({"XBLOCK": 2048}, 2, True),
+        # Two bounds checks, as Inductor writes them. The assert of the
+        # graph's own (aten._assert_async), which Inductor writes whatever
+        # assert_indirect_indexing says, and the comment are none.
+        src=(
+            "def triton_poi_fused_add_0(in_ptr0, out_ptr0, xnumel, XBLOCK):\n"
+            "    tl.device_assert((0 <= tmp4) & (tmp4 < 4), "
+            '"index out of bounds: 0 <= tmp4 < 4")\n'
+            "    tl.device_assert(((0 <= tmp9) & (tmp9 < 8)) | ~(xmask), "
+            '"index out of bounds: 0 <= tmp9 < 8")\n'
+            "    tl.device_assert(tmp12, 'the mask must hold')\n"
+            "    # tl.device_assert\n"
+        ),
     )
     # A mix-order reduction: its split size is a block size of the config
     # and what the kernel was generated for.
@@ -3674,6 +4031,8 @@ def test_a_bench_record_names_the_config_each_inductor_kernel_ended_on(
         "grid_type": "Grid1D",
         # The Triton build and backend Inductor generated the kernel for.
         "backend_hash": "37875C9E2A70",
+        # The bounds checks in the kernel's source.
+        "bounds_checks": 2,
         "block_sizes": {"XBLOCK": 2048},
         "num_warps": 2,
         "num_stages": 1,
@@ -3685,12 +4044,15 @@ def test_a_bench_record_names_the_config_each_inductor_kernel_ended_on(
             "backend": "cuda",
             "triton_version": "3.9.0",
             "meta_ws": None,
+            # Compiled with Triton's debug option: the checks are in it.
+            "debug": True,
             "kinds": ["cubin", "ptx"],
         },
         # The binary's name in Triton's cache.
         "cache_hash": "TRITON_POI_0-0",
     }
     assert second["artifact"] is None and second["backend_hash"] is None
+    assert second["bounds_checks"] == 0
     assert second["name"] == "triton_per_1" and second["rsplit_size"] == 16
     assert second["block_sizes"]["RSPLIT_SIZE"] == 16
     assert second["num_warps"] == 8 and not second["found_by_coordesc"]
@@ -3901,14 +4263,14 @@ def test_the_better_benchmark_revision_is_checked_once_wherever_it_is(
 
 def test_the_selection_and_the_ports_match() -> None:
     # Every measured point has its port and every port its point: 48 picked
-    # by select_kernels.py, then the extras, then the next 99 by model share
-    # (``--after``), each repro once.
+    # by select_kernels.py, then the extras, then the next 99 and the next
+    # 100 by model share (two ``--after`` steps), each repro once.
     kernels = json.loads(common.SELECTION_PATH.read_text())["kernels"]
     ports = {path.stem for path in common.KERNELS_DIR.glob("*.py")}
     assert sorted(k["repro"] for k in kernels) == sorted(ports)
-    assert len(ports) == len(kernels) == 150
+    assert len(ports) == len(kernels) == 250
     assert [k["reason"] == "extra" for k in kernels] == (
-        [False] * 48 + [True] * 3 + [False] * 99
+        [False] * 48 + [True] * 3 + [False] * 199
     )
     assert {k["reason"] for k in kernels[51:]} == {"next model share"}
 
@@ -3921,7 +4283,7 @@ def test_every_port_loads_on_both_backends_without_a_config() -> None:
     # a GPU. load_port raises for a port without a kernel and for a kernel
     # that names a backend ("Leave the backend alone"), hence both backends;
     # "Let the autotuner tile" is static shapes and no config. No kernel is
-    # bound, so the 150 ports load in seconds without a GPU.
+    # bound, so the 250 ports load in seconds without a GPU.
     for point in json.loads(common.SELECTION_PATH.read_text())["kernels"]:
         for backend in ("cute", "triton"):
             port = common.load_port(point["repro"], backend)
@@ -3960,9 +4322,9 @@ def test_every_selected_point_has_pinned_inductor_code(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # One helion.inductor output module per point of the study's 48 and the
-    # three extras (the next 99 have none yet), which loads at that point's
-    # shape on CPU with every Helion kernel pinned to one config
-    # (common.load_inductor_pretuned), and has bench.py's entry.
+    # three extras (the next 99 and the 100 after them have none yet), which
+    # loads at that point's shape on CPU with every Helion kernel pinned to
+    # one config (common.load_inductor_pretuned), and has bench.py's entry.
     from helion.inductor.kernel_sequence import SequencedKernel
 
     kernels = [
@@ -5186,12 +5548,15 @@ def test_a_launched_kernel_must_be_the_builds_own_through_its_switch(
         "backend": "cuda",
         "triton_version": fb,
         "meta_ws": "true",
+        # Metadata that names no debug option.
+        "debug": None,
         "kinds": ["cubin", "ptx"],
     }
     assert common.compiled_artifact(0, "TILE") == {
         "backend": "tileir",
         "triton_version": "3.9.0",
         "meta_ws": None,
+        "debug": None,
         "kinds": ["cubin", "tileir", "ttir"],
     }
     assert common.compiled_artifact(0, "ABSENT") is None
@@ -6422,11 +6787,12 @@ def test_board_claims_are_renewed_every_third_of_the_ttl() -> None:
 # (``BB_STUB_PLAN``: {record name: [max SM per attempt]}; a negative share
 # leaves every sample unknown, and None fails the attempt without a record).
 # With ``BB_STUB_LEAVE`` it leaves a worker behind in a session of its own and
-# writes its pid there. Like autotune.py it records its HELION_* environment
+# writes its pid there; with ``BB_STUB_SLEEP`` an autotune takes that many
+# seconds. Like autotune.py it records its HELION_* environment
 # and the run its seed was taken from, and like the autotuner it appends to
 # the CSV file of ``HELION_AUTOTUNE_LOG`` (here: its attempt).
 _STUB_JOB = """
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -6439,6 +6805,9 @@ sm = plan.get(out.name, [0])[min(attempt, len(plan.get(out.name, [0]))) - 1]
 if sm is None:
     # The attempt fails (a timeout or an out-of-memory error, say).
     sys.exit(1)
+if "BB_STUB_SLEEP" in os.environ and "--backend" in args:
+    # An autotune that takes this long.
+    time.sleep(float(os.environ["BB_STUB_SLEEP"]))
 record = {
     "repro": args[0],
     "shape": args[args.index("--shape") + 1],
@@ -6457,6 +6826,8 @@ record = {
 }
 if "BB_SEED_FROM" in os.environ:
     record["seed_from"] = os.environ["BB_SEED_FROM"]
+if "--no-polish" in args:
+    record["no_polish"] = True
 if "HELION_AUTOTUNE_LOG" in os.environ:
     search = Path(os.environ["HELION_AUTOTUNE_LOG"]).with_suffix(".csv")
     search.parent.mkdir(parents=True, exist_ok=True)
@@ -6475,6 +6846,14 @@ if "--configs-dir" in args:
     if "--impls" in args:
         impls = args[args.index("--impls") + 1]
     for impl in impls.split(","):
+        if impl == "inductor_noassert":
+            # bench.py's default rule: left out of a point whose Inductor
+            # kernels hold no bounds check, and the record says which.
+            unchecked = os.environ.get("BB_STUB_UNCHECKED", "").split(",")
+            checks = 0 if args[0] in unchecked else 1
+            record["noassert"] = {"bounds_checks": checks, "left_out": not checks}
+            if not checks:
+                continue
         entry = {"status": "ok"}
         if impl.startswith("helion_"):
             name = f"{args[0]}__{record['shape']}__{impl.removeprefix('helion_')}.json"
@@ -7040,6 +7419,144 @@ def test_a_campaign_on_a_written_plan_runs_exactly_its_jobs(
     assert "already holds records" in capsys.readouterr().err
 
 
+def _polish_campaign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *flags: str
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]]:
+    """A stub campaign of two points on both backends: its autotune records
+    and its bench records by file name, and its start event. A stub autotune
+    or bench that was given ``--no-polish`` says so in its record."""
+    kernels = [
+        {"repro": "sum_000000000001", "shape": "s1"},
+        {"repro": "sum_000000000002", "shape": "s1"},
+    ]
+    run, events = _stub_campaign(
+        tmp_path, monkeypatch, {}, *flags, kernels=kernels, backends="cute,triton"
+    )
+    autotunes = {
+        path.name: json.loads(path.read_text())
+        for path in (run / "configs").glob("*.json")
+    }
+    benches = {
+        path.name: json.loads(path.read_text())
+        for path in (run / "bench").glob("*.json")
+    }
+    assert sorted(autotunes) == [
+        f"sum_00000000000{n}__s1__{backend}.json"
+        for n in (1, 2)
+        for backend in ("cute", "triton")
+    ]
+    assert len(benches) == 2
+    start = next(event for event in events if event["kind"] == "campaign_start")
+    return autotunes, benches, start
+
+
+@pytest.mark.slow
+@_requires_proc
+def test_a_campaign_passes_no_polish_to_every_cute_autotune_of_the_port_regime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    autotunes, benches, start = _polish_campaign(tmp_path, monkeypatch, "--no-polish")
+    assert start["no_polish"] is True
+    # Every CuTe autotune runs in the port regime (the campaign names none:
+    # the backend's default) and was told to end with its searches.
+    cute = [record for name, record in autotunes.items() if "__cute" in name]
+    assert len(cute) == 2 and common.default_regime("cute") == "port"
+    for record in cute:
+        assert record["no_polish"] is True
+        assert not common.polishes("cute", "port", record["no_polish"])
+    # (the Triton autotunes get the flag too, which changes nothing there;
+    # a bench takes no such flag)
+    assert all(record.get("no_polish") for record in autotunes.values())
+    assert not any("no_polish" in record for record in benches.values())
+
+
+@pytest.mark.slow
+@_requires_proc
+def test_a_campaign_that_is_not_told_otherwise_polishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    autotunes, benches, start = _polish_campaign(tmp_path, monkeypatch)
+    assert start["no_polish"] is False
+    # No job is told to skip the polish, so autotune.py's own rule stands:
+    # the CuTe autotunes, in the port regime, end with it; Triton's do not.
+    assert not any("no_polish" in record for record in autotunes.values())
+    assert not any("no_polish" in record for record in benches.values())
+    assert common.polishes("cute", common.default_regime("cute"), False)
+    assert not common.polishes("triton", common.default_regime("triton"), False)
+
+
+def test_a_job_that_polishes_has_the_polish_timeout_on_top() -> None:
+    def timeout(kind: str, backend: str | None = None, **flags: object) -> float:
+        args = argparse.Namespace(
+            autotune_timeout_s=100.0,
+            polish_timeout_s=20.0,
+            bench_timeout_s=30.0,
+            regime=None,
+            no_polish=False,
+        )
+        vars(args).update(flags)
+        job = campaign.Job(kind, "sum_000000000001", "s1", backend)
+        return campaign.job_timeout_s(job, args)
+
+    # The polish runs inside the autotune job, behind searches whose checked
+    # picks are written when the job ends: it has time of its own, so that
+    # searches that end within their timeout keep their picks.
+    assert timeout("autotune", "cute") == 120.0
+    assert timeout("autotune", "cute", regime="port") == 120.0
+    # an autotune that ends with its searches has their timeout
+    assert timeout("autotune", "cute", no_polish=True) == 100.0
+    assert timeout("autotune", "cute", regime="alone") == 100.0
+    assert timeout("autotune", "triton") == 100.0
+    assert timeout("autotune", "triton", regime="port") == 100.0
+    assert timeout("bench") == 30.0
+    # the default: twice the polish's budget, for the builds and checks of
+    # the step outside it
+    assert campaign.POLISH_TIMEOUT_S == 2 * polish.BUDGET_S
+
+
+@pytest.mark.slow
+@_requires_proc
+def test_a_campaign_does_not_kill_an_autotune_in_its_polish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both autotunes take 10 s against a timeout of 1 s (killing a job takes
+    # a second or two, in which the other must not finish). The CuTe one
+    # ends with the polish and may run longer, by the default of
+    # --polish-timeout-s: it finishes. The Triton one has no polish and is
+    # killed.
+    monkeypatch.setenv("BB_STUB_SLEEP", "10")
+    point = "sum_000000000001__s1"
+
+    def ends(name: str, *flags: str) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+        (tmp_path / name).mkdir()
+        run, events = _stub_campaign(
+            tmp_path / name,
+            monkeypatch,
+            {},
+            "--autotune-timeout-s",
+            "1",
+            *flags,
+            backends="cute,triton",
+        )
+        ended = {e["job"]: e for e in events if e["kind"] == "job_end"}
+        cute, triton = (ended[f"autotune:{point}__{b}"] for b in ("cute", "triton"))
+        return run / "configs", cute, triton
+
+    configs, cute, triton = ends("default")
+    assert not cute["timed_out"] and cute["returncode"] == 0
+    assert triton["timed_out"] and triton["returncode"] != 0
+    assert [path.name for path in configs.glob("*.json")] == [f"{point}__cute.json"]
+    # Without that time (--polish-timeout-s 0), or without a polish
+    # (--no-polish), the CuTe autotune is killed at the searches' timeout too.
+    for name, flags in (
+        ("no_time", ("--polish-timeout-s", "0")),
+        ("no_polish", ("--no-polish",)),
+    ):
+        configs, cute, triton = ends(name, *flags)
+        assert cute["timed_out"] and triton["timed_out"]
+        assert not list(configs.glob("*.json"))
+
+
 def test_a_campaign_on_another_runs_picks_only_benches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -7258,6 +7775,58 @@ def test_a_baseline_without_helion_benches_the_listing_without_the_port(
     assert json.loads(
         (run / campaign.RUN_BACKEND).read_text()
     ) == common.triton_identity(control)
+
+
+@pytest.mark.slow
+@_requires_proc
+def test_one_campaign_listing_serves_points_with_and_without_bounds_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The recipe for Inductor's bounds checks: the campaign names
+    # inductor_noassert in --bench-impls, right behind inductor_max, and the
+    # benches decide point by point. Here the first point's Inductor
+    # kernels hold a check and the second's hold none.
+    impls = (
+        "inductor,inductor_cd,inductor_cdmk,inductor_max,inductor_noassert,"
+        "oracle,memcopy"
+    )
+    assert impls.split(",")[:5] == list(common.INDUCTOR_IMPLS)
+    kernels = [
+        {"repro": "sum_000000000001", "shape": "s1"},
+        {"repro": "sum_000000000002", "shape": "s2"},
+    ]
+    monkeypatch.setenv("BB_STUB_UNCHECKED", "sum_000000000002")
+
+    def bench() -> list[dict[str, object]]:
+        _, events = _stub_campaign(
+            tmp_path,
+            monkeypatch,
+            {},
+            "--phases",
+            "bench",
+            "--bench-impls",
+            impls,
+            kernels=kernels,
+            backends="cute",
+        )
+        return events
+
+    run = tmp_path / "run"
+    assert sorted(e["job"] for e in bench() if e["kind"] == "job_start") == [
+        "bench:sum_000000000001__s1",
+        "bench:sum_000000000002__s2",
+    ]
+    checked = json.loads((run / "bench" / "sum_000000000001__s1.json").read_text())
+    assert list(checked["impls"]) == impls.split(",")
+    assert checked["noassert"] == {"bounds_checks": 1, "left_out": False}
+    free = json.loads((run / "bench" / "sum_000000000002__s2.json").read_text())
+    assert list(free["impls"]) == [
+        impl for impl in impls.split(",") if impl != common.NOASSERT_IMPL
+    ]
+    assert free["noassert"] == {"bounds_checks": 0, "left_out": True}
+    # Both records stand, the one without the compile too: a restart with
+    # the same listing benches nothing.
+    assert not [e for e in bench() if e["kind"] == "job_start"]
 
 
 @pytest.mark.slow
@@ -8718,6 +9287,8 @@ def test_the_report_adds_rot_us_beside_cold_us_and_changes_nothing_else(
     )
     # Without the rot_us rows, column and section it reads as before.
     start = text.index("## Rotating inputs")
+    end = text.index("## Fastest Inductor compile")
+    assert plain_text.endswith(text[end:])
     kept = []
     for line in text[:start].splitlines():
         cells = line.split(" | ")
@@ -8727,7 +9298,7 @@ def test_the_report_adds_rot_us_beside_cold_us_and_changes_nothing_else(
             del cells[6]
         kept.append(" | ".join(cells))
     kept = "\n".join(kept).replace(f"|{'---|' * 17}", f"|{'---|' * 16}", 1) + "\n"
-    assert kept == plain_text
+    assert kept + text[end:] == plain_text
 
 
 def test_the_goal_file_takes_only_the_ratios_the_aggregates_count(
@@ -8761,6 +9332,57 @@ def test_the_goal_file_takes_only_the_ratios_the_aggregates_count(
     }
     # Records made before the sampling count on request.
     assert ratios("--include-unsampled")["sum_000000000001[unsampled]"] == 2.0
+
+
+def test_the_report_lists_a_record_as_its_polish_lets_it_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two autotune records made without the sampling and polished later with
+    # it (polish.py on the record); a foreign process computed during one of
+    # the polishes. Without --include-unsampled neither counts, for want of
+    # samples of its own. With it the first counts and the second does not,
+    # and the report's lists say so: the second is contaminated, not one of
+    # the records without samples that are counted.
+    run = tmp_path / "run"
+    times = {"inductor": 100.0, "helion_cute": 50.0}
+    move = {
+        "move": "k: loads -> first",
+        "readings": [{"gain": 0.05}, {"gain": 0.05}, {"gain": 0.06}],
+        "margins": {polish.STANDARD: 0.01, polish.SWEPT: 0.012},
+    }
+    for shape, max_sm in (("quiet", 0), ("busy", 40)):
+        polished = {
+            "status": "polished",
+            "accepted": [move],
+            "foreign_gpu_activity": _toy_activity(max_sm),
+        }
+        _toy_bench(run, "sum_000000000001", shape, times)
+        _toy_tuned(run, "sum_000000000001", shape, "cute", None, polish=polished)
+    goal = tmp_path / "goal.json"
+
+    def reported(*flags: str) -> tuple[dict[str, object], dict[str, Any]]:
+        argv = ["report.py", str(run), "--goal", str(goal), *flags]
+        monkeypatch.setattr(sys, "argv", argv)
+        report.main()
+        shapes = json.loads(goal.read_text())["shapes"]
+        ratios = {shape["name"]: shape["ratio"] for shape in shapes}
+        return ratios, json.loads((run / "report.json").read_text())
+
+    quiet, busy = (f"sum_000000000001__{shape}__cute" for shape in ("quiet", "busy"))
+    ratios, found = reported()
+    assert set(ratios.values()) == {None}
+    assert found["unsampled"]["autotune"] == [busy, quiet]
+    assert found["contaminated"]["autotune"] == {}
+    ratios, found = reported("--include-unsampled")
+    assert ratios == {
+        "sum_000000000001[quiet]": 2.0,
+        "sum_000000000001[busy]": None,
+    }
+    assert found["unsampled"]["autotune"] == [quiet]
+    assert found["contaminated"]["autotune"] == {
+        busy: ["during its cache-hint polish: eve:7 (40% SM, 3.0 s)"]
+    }
+    assert found["uncovered"]["autotune"] == {}
 
 
 def _toy_process(
@@ -9905,6 +10527,9 @@ def test_the_max_autotune_compile_takes_the_modes_options_without_its_graph_wrap
     assert options == torch._inductor.list_mode_options("max-autotune-no-cudagraphs")
     assert common.inductor_options("inductor") == {}
     assert common.inductor_options("inductor_cd") == {"coordinate_descent_tuning": True}
+    # inductor_noassert: the same options without Inductor's bounds checks.
+    unchecked = common.inductor_options("inductor_noassert")
+    assert unchecked == {**options, "assert_indirect_indexing": False}
     with pytest.raises(ValueError, match="not an Inductor implementation"):
         common.inductor_options("oracle")
 
@@ -9925,9 +10550,18 @@ def test_the_max_autotune_compile_takes_the_modes_options_without_its_graph_wrap
         {"compile_policy": policy, "options": {"coordinate_descent_tuning": True}},
         {"compile_policy": policy, "options": multi_kernel},
         {"compile_policy": policy, "options": options},
+        {"compile_policy": policy, "options": unchecked},
     ]
-    assert common.ALL_IMPLS[:4] == common.INDUCTOR_IMPLS
+    # The default listing times the first four; inductor_noassert is a
+    # compile only of the benches whose listing names it.
+    assert common.ALL_IMPLS[:4] == common.DEFAULT_INDUCTOR_IMPLS
+    assert (
+        *common.DEFAULT_INDUCTOR_IMPLS,
+        "inductor_noassert",
+    ) == common.INDUCTOR_IMPLS
+    assert common.NOASSERT_IMPL not in common.ALL_IMPLS
     assert set(common.INDUCTOR_IMPLS) <= set(bench.GATED_IMPLS)
+    assert set(inductor_code.COMPILES) == set(common.INDUCTOR_IMPLS)
 
     record = {
         "repro": "sum_000000000001",
@@ -9943,8 +10577,8 @@ def test_the_max_autotune_compile_takes_the_modes_options_without_its_graph_wrap
     times = [
         report.impl_time(record, impl, "cold_us") for impl in common.INDUCTOR_IMPLS
     ]
-    # The record times no inductor_cdmk.
-    assert times == [100.0, 90.0, None, 80.0]
+    # The record times no inductor_cdmk and no inductor_noassert.
+    assert times == [100.0, 90.0, None, 80.0, None]
 
 
 def test_the_max_autotune_compile_counts_in_each_process_of_a_repeated_bench(
@@ -10015,8 +10649,18 @@ def test_the_max_autotune_compile_counts_in_each_process_of_a_repeated_bench(
     # The compiles the records hold (no inductor_cdmk).
     assert list(row["inductor_configs"]) == ["inductor", "inductor_cd", "inductor_max"]
     assert len(row["inductor_configs"]["inductor_max"]) == 3
-    assert list(row["numerics"])[:4] == list(common.INDUCTOR_IMPLS)
-    assert list(row["kernels"])[:4] == list(common.INDUCTOR_IMPLS)
+    # The row of a record without inductor_noassert does not name it.
+    compiles = list(common.DEFAULT_INDUCTOR_IMPLS)
+    assert list(row["numerics"]) == [
+        *compiles,
+        "oracle",
+        "helion_triton",
+        "helion_cute",
+    ]
+    assert list(row["kernels"]) == [*compiles, "helion_cute", "helion_triton"]
+    # The compile each process's baseline is: max-autotune where it ran.
+    assert row["fastest_compile"] == ["inductor_max", "inductor_max", "inductor_cd"]
+    assert rows["s2"]["fastest_compile"] == ["inductor_max"]
     assert rows["s2"]["inductor"] == 80.0
     assert rows["s2"]["cute_vs_inductor"] == pytest.approx(80 / 60)
     shapes = {s["name"]: s["ratio"] for s in json.loads(goal.read_text())["shapes"]}
@@ -10031,6 +10675,484 @@ def test_the_max_autotune_compile_counts_in_each_process_of_a_repeated_bench(
         "- sum_000000000001[s1] inductor_max: not usable in 1 of 3 bench "
         f"processes ({names[2]})\n"
     ) in text
+    assert (
+        "## Fastest Inductor compile\n\n"
+        "Inductor's time is that of the fastest of its compiles in each bench "
+        "process (`common.INDUCTOR_IMPLS`, those the bench timed). By `cold_us` "
+        "that was `inductor_cd` in 1, `inductor_max` in 3 of the 4 bench "
+        "processes with a usable compile. Per kernel (of a repeated bench, "
+        "each compile with the processes it was the fastest in):\n\n"
+        "| repro | shape | fastest by cold_us | fastest by bb_us |\n"
+        "|---|---|---|---|\n"
+        "| sum_000000000001 | s1 | inductor_max 2/3, inductor_cd 1/3 "
+        "| inductor_max 2/3, inductor_cd 1/3 |\n"
+        "| sum_000000000001 | s2 | inductor_max | inductor_max |\n"
+    ) in text
+    assert "inductor_noassert" not in text
+
+
+def test_inductor_noassert_turns_off_what_keeps_the_bounds_checks() -> None:
+    """What ``inductor_noassert`` rests on in the installed PyTorch: the
+    option exists and is on by default, ``torch.compile`` with Inductor takes
+    it (and refuses a name Inductor does not know), it is what decides
+    whether Inductor compiles a kernel with Triton's debug asserts, and the
+    bounds checks Inductor writes are the statements ``common.bounds_checks``
+    counts. The compiles name Inductor: a plugin can make another backend
+    torch.compile's default (torch_tpu does on the TPU lane), and only
+    Inductor's wrapper checks the names of its options."""
+    from torch._inductor.codegen.common import Kernel
+    import torch._inductor.config
+    from torch._inductor.runtime import triton_heuristics
+
+    assert torch._inductor.config.assert_indirect_indexing is True
+    options = common.inductor_options("inductor_noassert")
+    assert options["assert_indirect_indexing"] is False
+    torch.compile(lambda x: x + 1, backend="inductor", options=options)
+    with pytest.raises(RuntimeError, match="Unexpected optimization option"):
+        torch.compile(
+            lambda x: x + 1,
+            backend="inductor",
+            options={"assert_indirect_indexes": False},
+        )
+    if requires_torch_version("2.14"):
+        # Older Inductor writes the same condition inline where it compiles
+        # a kernel: no helper to call.
+        debug = triton_heuristics._should_enable_triton_debug_asserts
+        assert debug({"assert_indirect_indexing": True}) is True
+        assert debug({"assert_indirect_indexing": False}) is False
+    # The checks the harness counts are the statements Inductor writes for
+    # an indirect index, in each of their forms: both bounds, masked, one
+    # bound.
+    kernel = types.SimpleNamespace(assert_function="tl.device_assert")
+    for bounds in (("0", "32"), ("0", "32", "xmask"), ("0", None), (None, "ks0")):
+        statement = Kernel.indirect_assert(kernel, "tmp4", *bounds)  # type: ignore[arg-type]
+        assert statement.startswith("tl.device_assert(")
+        assert common.bounds_checks(f"    {statement}\n") == 1
+    # An assert of the graph's own (aten._assert_async), which Inductor
+    # writes with the message's repr whatever the option says, is none;
+    # nor is a comment.
+    assert (
+        common.bounds_checks(
+            "    tl.device_assert(tmp7, 'x must be positive')\n"
+            '    tl.device_assert(tmp7, "it\'s wrong")\n'
+            '    # tl.device_assert(tmp4 < 4, "index out of bounds: tmp4 < 4")\n'
+        )
+        == 0
+    )
+
+
+_COMPILED = {"backend": "cuda", "triton_version": "3.9.0", "meta_ws": None}
+# What a bench record says of a kernel with a bounds check, compiled with
+# Triton's debug option, and of one without (``inductor_kernel_configs``).
+_CHECKED = {"bounds_checks": 1, "artifact": {**_COMPILED, "debug": True}}
+_FREE = {"bounds_checks": 0, "artifact": {**_COMPILED, "debug": False}}
+
+
+def test_inductor_noassert_must_launch_kernels_without_bounds_checks() -> None:
+    checked = {"name": "triton_poi_k", **_CHECKED}
+    free = {"name": "triton_red_k", **_FREE}
+    # The other compiles launch what Inductor makes by default.
+    for impl in common.DEFAULT_INDUCTOR_IMPLS:
+        assert common.assert_issue(impl, [checked, free]) is None
+    assert common.assert_issue("inductor_noassert", [free, free]) is None
+    assert common.assert_issue("inductor_noassert", []) is None
+    # A kernel with its checks in the source was not generated without them.
+    assert common.assert_issue("inductor_noassert", [free, checked]) == (
+        "triton_poi_k holds 1 tl.device_assert bounds check(s): it was not "
+        "generated with assert_indirect_indexing off"
+    )
+    # A binary compiled with Triton's debug option, also of a kernel that
+    # holds no check, and of one that has not settled on one launcher.
+    debugged = {**free, "artifact": {**_COMPILED, "debug": True}}
+    issue = "triton_red_k launches a binary that Triton compiled with debug asserts on"
+    assert common.assert_issue("inductor_noassert", [debugged]) == issue
+    unsettled = {
+        "name": "triton_red_k",
+        "bounds_checks": 0,
+        "launchers": [free, debugged],
+    }
+    assert common.assert_issue("inductor_noassert", [unsettled]) == issue
+    # A binary the cache cannot tell, or metadata without the option: the
+    # kernel's source alone.
+    for artifact in (None, {**_COMPILED, "debug": None}):
+        untold = {**free, "artifact": artifact}
+        assert common.assert_issue("inductor_noassert", [untold]) is None
+
+
+def _bench_of_compiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kernels: list[dict[str, object]]
+) -> tuple[argparse.Namespace, list[str]]:
+    """A bench of ``tie_order_repro``'s stand-in compiles without a device:
+    ``kernels`` are what the compiles launch, one each, in the order the
+    bench reads them (they are taken from the list). Returns the arguments
+    of ``bench.run`` (``impls`` and ``noassert`` are the caller's to set)
+    and the list the timed implementations are added to."""
+    monkeypatch.setattr(
+        common,
+        "inductor_kernel_configs",
+        lambda launched: [{"name": "triton_k", **kernels.pop(0)}],
+    )
+    accounting = types.SimpleNamespace(count_bytes_effective=lambda *args: 24)
+    monkeypatch.setitem(sys.modules, "byte_accounting", accounting)
+    monkeypatch.setattr(bench, "_replayed", lambda call, fresh_inputs: call)
+    monkeypatch.setattr(common, "foreign_gpu_processes", list)
+    monkeypatch.setattr(common, "gpu_temperature", lambda: None)
+    timed: list[str] = []
+
+    def time_impls(
+        fns: dict[str, Callable[[], object]], **rounds: int
+    ) -> dict[str, dict[str, float]]:
+        timed.extend(fns)
+        return {impl: {"bb_us": 2.0, "cold_us": 1.0} for impl in fns}
+
+    monkeypatch.setattr(bench, "time_impls", time_impls)
+    args = argparse.Namespace(
+        repro_id="r",
+        shape="s",
+        impls="inductor_max,inductor_noassert",
+        noassert="checked",
+        configs_dir=tmp_path,
+        rounds=2,
+        rep_ms=1,
+        cold_rounds=2,
+        cold_timer="events",
+        rotate_inputs=0,
+        placement_seed=None,
+        fixed_placement=True,
+    )
+    return args, timed
+
+
+def test_a_noassert_compile_that_launches_a_checked_kernel_is_not_timed(
+    tie_order_repro: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A process whose inductor_noassert compile came back with a kernel
+    # that holds a bounds check (a cache that does not key on the option):
+    # an error of that compile, beside a max-autotune compile that counts.
+    checked, free = _CHECKED, _FREE
+    # What each compile launches, in the order the bench reads them:
+    # inductor_max's kernel, that of the gate's anchor (the default
+    # compile, which the listing leaves out), inductor_noassert's.
+    kernels = [checked, checked, checked]
+    args, timed = _bench_of_compiles(tmp_path, monkeypatch, kernels)
+    record = bench.run(args, _toy_backend())
+    assert record["status"] == "ok" and timed == ["inductor_max"]
+    assert tie_order_repro == ["inductor_max", "inductor", "inductor_noassert"]
+    entries = record["impls"]
+    assert entries["inductor_max"]["status"] == "ok"
+    assert entries["inductor_max"]["inductor_configs"][0]["bounds_checks"] == 1
+    refused = entries["inductor_noassert"]
+    assert refused["status"] == "error" and "cold_us" not in refused
+    assert (
+        refused["error"]
+        .rstrip()
+        .endswith(
+            "RuntimeError: triton_k holds 1 tl.device_assert bounds check(s): it "
+            "was not generated with assert_indirect_indexing off"
+        )
+    )
+    # The entry still names what it launched.
+    assert refused["inductor_configs"][0]["artifact"]["debug"] is True
+    assert kernels == []
+    # A compile without the checks is timed like the others.
+    kernels[:] = [checked, checked, free]
+    timed.clear()
+    entries = bench.run(args, _toy_backend())["impls"]
+    assert timed == ["inductor_max", "inductor_noassert"]
+    assert entries["inductor_noassert"]["status"] == "ok"
+    assert entries["inductor_noassert"]["inductor_configs"][0]["bounds_checks"] == 0
+
+
+def test_a_bench_times_inductor_noassert_only_where_a_kernel_holds_a_check(
+    tie_order_repro: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kernels: list[dict[str, object]] = []
+    args, timed = _bench_of_compiles(tmp_path, monkeypatch, kernels)
+    default = list(common.DEFAULT_INDUCTOR_IMPLS)
+    args.impls = ",".join(common.INDUCTOR_IMPLS)
+
+    def benched(*launched: dict[str, object]) -> dict[str, Any]:
+        kernels[:] = launched
+        timed.clear()
+        tie_order_repro.clear()
+        return bench.run(args, _toy_backend())
+
+    # A point whose Inductor kernels hold no bounds check: the compile
+    # without them would be inductor_max's code once more. It is not
+    # compiled, the record has no entry for it and says why, and the rounds
+    # are those of the listing without it.
+    record = benched(_FREE, _FREE, _FREE, _FREE)
+    assert record["status"] == "ok" and kernels == []
+    assert list(record["impls"]) == default == timed == tie_order_repro
+    assert record["noassert"] == {"bounds_checks": 0, "left_out": True}
+    # A point with a check has the compile: five compiles, five timings.
+    record = benched(_CHECKED, _CHECKED, _CHECKED, _CHECKED, _FREE)
+    assert record["status"] == "ok" and kernels == []
+    assert list(record["impls"]) == list(common.INDUCTOR_IMPLS) == timed
+    assert record["impls"]["inductor_noassert"]["status"] == "ok"
+    assert record["noassert"] == {"bounds_checks": 1, "left_out": False}
+    # --noassert always: timed on the point without a check too (a
+    # control), and the record tells of no decision.
+    args.noassert = "always"
+    record = benched(_FREE, _FREE, _FREE, _FREE, _FREE)
+    assert list(record["impls"]) == list(common.INDUCTOR_IMPLS) == timed
+    assert "noassert" not in record
+    # The point's kernels are the default compile's, also where the listing
+    # leaves that compile out or has it later: it is compiled, and read,
+    # before the decision, and once (the gate's anchor is the same compile).
+    args.noassert = "checked"
+    args.impls = "inductor_noassert,inductor_max"
+    record = benched(_FREE, _FREE)
+    assert list(record["impls"]) == ["inductor_max"] == timed and kernels == []
+    assert tie_order_repro == ["inductor", "inductor_max"]
+    assert record["noassert"] == {"bounds_checks": 0, "left_out": True}
+    record = benched(_CHECKED, _FREE, _CHECKED)
+    assert timed == ["inductor_noassert", "inductor_max"] and kernels == []
+    assert tie_order_repro == ["inductor", "inductor_noassert", "inductor_max"]
+    assert record["noassert"] == {"bounds_checks": 1, "left_out": False}
+    # An aggregate of several processes keeps what they decided, also
+    # where its first process was benched with a listing without the
+    # compile and says nothing.
+    left_out = {"bounds_checks": 0, "left_out": True}
+    processes = {
+        f"sum_000000000001__s1.r{repeat}.json": {
+            **_toy_process(tmp_path, repeat, {"inductor": 2.0, "helion_cute": 1.0}),
+            **({"noassert": left_out} if repeat > 1 else {}),
+        }
+        for repeat in (1, 2, 3)
+    }
+    aggregate = common.aggregate_bench_records(
+        processes,  # type: ignore[arg-type]
+        dict.fromkeys(processes, "sha"),
+    )
+    assert aggregate["noassert"] == left_out
+    assert common.NOASSERT_IMPL not in aggregate["impls"]
+    for process in processes.values():
+        process.pop("noassert", None)
+    plain = common.aggregate_bench_records(
+        processes,  # type: ignore[arg-type]
+        dict.fromkeys(processes, "sha"),
+    )
+    assert "noassert" not in plain
+    # The rule is one of two.
+    argv = ["bench.py", "r", "--configs-dir", "c", "--output", "o"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--noassert", "never"])
+    with pytest.raises(SystemExit) as exit_:
+        bench.main()
+    assert exit_.value.code == 2
+    assert "argument --noassert: invalid choice: 'never'" in capsys.readouterr().err
+
+
+def test_a_record_that_holds_inductor_noassert_takes_it_into_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two points benched with the three default compiles and the port, the
+    # second with inductor_noassert as well, which is the fastest there, and
+    # with the pinned helion.inductor code, which has no such checks either.
+    run = tmp_path / "run"
+    times = {
+        "inductor": 100.0,
+        "inductor_cd": 90.0,
+        "inductor_max": 80.0,
+        "helion_cute": 60.0,
+    }
+    _toy_bench(run, "sum_000000000001", "s1", times)
+    unchecked_times = {"inductor_noassert": 72.0, "inductor_helion_pretuned": 66.0}
+    _toy_bench(run, "sum_000000000001", "s2", {**times, **unchecked_times})
+    # A third point in three processes: inductor_noassert is the fastest
+    # compile in the first two and failed in the third.
+    names = [f"sum_000000000001__s3.r{repeat}.json" for repeat in (1, 2, 3)]
+    processes = {
+        name: _toy_process(
+            run,
+            repeat,
+            {**times, "inductor_noassert": 75.0},
+            shape="s3",
+            **({"inductor_noassert": _FAILED} if repeat == 3 else {}),
+        )
+        for repeat, name in enumerate(names, start=1)
+    }
+    aggregate = common.aggregate_bench_records(
+        processes,  # type: ignore[arg-type]
+        dict.fromkeys(processes, "sha"),
+    )
+    # The aggregate keeps the compile's picks like the other compiles'.
+    unchecked = aggregate["impls"]["inductor_noassert"]["per_process"]
+    assert unchecked["cold_us"] == [75.0, 75.0, None]
+    assert [bool(picks) for picks in unchecked["inductor_configs"]] == [True] * 3
+    out = common.bench_record_path(run / "bench", "sum_000000000001", "s3")
+    out.write_text(json.dumps(aggregate))
+    # A fourth point whose bench listed the compile and left it out: its
+    # Inductor kernels hold no bounds check (bench.py's noassert).
+    _toy_bench(run, "sum_000000000001", "s4", times)
+    left_out = {"bounds_checks": 0, "left_out": True}
+    _add_fields(run, "sum_000000000001", "s4", noassert=left_out)
+    for shape in ("s1", "s2", "s3", "s4"):
+        _toy_tuned(run, "sum_000000000001", shape, "cute")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(run)])
+    report.main()
+    result = json.loads((run / "report.json").read_text())
+    rows = {row["shape"]: row for row in result["rows"]["cold_us"]}
+    # The record without the compile reads as it would without this report
+    # knowing of it: its row is the one summarize makes of the default
+    # compiles alone.
+    plain = rows["s1"]
+    assert plain["inductor"] == 80.0
+    assert plain["cute_vs_inductor"] == pytest.approx(80 / 60)
+    assert plain["fastest_compile"] == ["inductor_max"]
+    assert "noassert" not in json.dumps(plain)
+    # The point whose bench left the compile out reads the same, and its
+    # row says that the compile was listed.
+    skipped = rows["s4"]
+    assert skipped.pop("noassert") == "left out"
+    assert {**skipped, "shape": "s1"} == plain
+    held = rows["s2"]
+    assert held["noassert"] == "kept" == rows["s3"]["noassert"]
+    assert held["inductor"] == 72.0
+    assert held["cute_vs_inductor"] == pytest.approx(72 / 60)
+    assert held["fastest_compile"] == ["inductor_noassert"]
+    assert held["numerics"]["inductor_noassert"] == "ok"
+    assert list(held["numerics"])[:5] == list(common.INDUCTOR_IMPLS)
+    # helion.inductor's code is held against the same baseline, and the
+    # row's verdicts name it and the compile in the gate's order: each only
+    # where the bench timed it.
+    assert held["helion_inductor_vs_inductor"] == pytest.approx(72 / 66)
+    assert list(held["numerics"]) == [
+        impl for impl in common.GATED_IMPLS if impl != "inductor_helion"
+    ]
+    assert list(plain["numerics"]) == [
+        impl for impl in common.GATED_IMPLS if impl in common.ALL_IMPLS
+    ]
+    assert list(held["kernels"])[:5] == list(common.INDUCTOR_IMPLS)
+    repeated = rows["s3"]
+    assert repeated["cute_vs_inductor_per_process"] == pytest.approx(
+        [75 / 60, 75 / 60, 80 / 60]
+    )
+    assert repeated["fastest_compile"] == [
+        "inductor_noassert",
+        "inductor_noassert",
+        "inductor_max",
+    ]
+    assert repeated["inductor_missing"] == {"inductor_noassert": [names[2]]}
+    # The compiles the records hold (no inductor_cdmk).
+    assert list(repeated["inductor_configs"]) == [
+        "inductor",
+        "inductor_cd",
+        "inductor_max",
+        "inductor_noassert",
+    ]
+    # By bb_us the same compiles are the fastest: the toy records' bb_us is
+    # twice their cold_us.
+    text = (run / "report.md").read_text()
+    assert (
+        "By `cold_us` that was `inductor_max` in 3, `inductor_noassert` in 3 of "
+        "the 6 bench processes with a usable compile. `inductor_noassert`, the "
+        "options of `inductor_max` without Inductor's bounds checks, is one of "
+        "the compiles of 2 kernel(s). 1 kernel(s) whose bench listed it have no "
+        "bounds check in Inductor's kernels, so it was left out there "
+        "(`bench.py --noassert`; README, Inductor's bounds checks). Per kernel "
+    ) in text
+    assert (
+        "| sum_000000000001 | s1 | inductor_max | inductor_max |\n"
+        "| sum_000000000001 | s2 | inductor_noassert | inductor_noassert |\n"
+        "| sum_000000000001 | s3 | inductor_noassert 2/3, inductor_max 1/3 "
+        "| inductor_noassert 2/3, inductor_max 1/3 |\n"
+        "| sum_000000000001 | s4 | inductor_max | inductor_max |\n"
+    ) in text
+    assert (
+        "- sum_000000000001[s3] inductor_noassert: not usable in 1 of 3 bench "
+        f"processes ({names[2]})\n"
+    ) in text
+    assert "So it does `inductor_noassert`, the options of `inductor_max`" in text
+    # Equal timings name the first compile of the listing order, a process
+    # without a usable compile none, and each timer names its own fastest.
+    assert report.fastest_compiles(
+        {"inductor": [5.0, None], "inductor_max": [5.0, None]}
+    ) == ([5.0, None], ["inductor", None])
+    assert report.fastest_compile_counts([None]) == "none usable"
+    row = {"repro": "p", "shape": "s", "fastest_compile": ["inductor_max"]}
+    other = {**row, "fastest_compile": ["inductor_noassert"]}
+    assert report.fastest_compile_lines({"cold_us": [row], "bb_us": [other]})[-2] == (
+        "| p | s | inductor_max | inductor_noassert |"
+    )
+    # A run without a usable Inductor timing has no such section.
+    none = {**row, "fastest_compile": [None]}
+    assert report.fastest_compile_lines({"cold_us": [none], "bb_us": [none]}) == []
+    # fastest_inductor takes the compile in as well, as a code of its own.
+    impls = {
+        "inductor_max": _compile([10.0] * 6),
+        "inductor_noassert": _compile(
+            [9.0] * 6,
+            inductor_configs=[
+                {
+                    "name": "k",
+                    "block_sizes": {"XBLOCK": 1},
+                    "num_warps": 1,
+                    "cache_hash": "B",
+                }
+            ],
+        ),
+    }
+    assert common.fastest_inductor(impls) == {
+        "same_code": [["inductor_max"], ["inductor_noassert"]],
+        "cold_us": {"headline": 9.0, "debiased": 9.0},
+    }
+
+
+def test_a_failed_inductor_noassert_is_none_of_a_kernels_compiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two points whose records hold an inductor_noassert entry that no
+    # baseline takes: the compile was refused in the first (an error, as
+    # for a kernel that came back with its checks), and failed the gate in
+    # both processes of the second's repeated bench.
+    run = tmp_path / "run"
+    times = {
+        "inductor": 100.0,
+        "inductor_max": 80.0,
+        "inductor_noassert": 70.0,
+        "helion_cute": 60.0,
+    }
+    refused = {**_FAILED, "numerics_pass": None}  # an error is not judged
+    _toy_bench(run, "sum_000000000001", "s1", times, inductor_noassert=refused)
+    names = [f"sum_000000000001__s2.r{repeat}.json" for repeat in (1, 2)]
+    processes = {
+        name: _toy_process(
+            run, repeat, times, shape="s2", inductor_noassert={"numerics_pass": False}
+        )
+        for repeat, name in enumerate(names, start=1)
+    }
+    aggregate = common.aggregate_bench_records(
+        processes,  # type: ignore[arg-type]
+        dict.fromkeys(processes, "sha"),
+    )
+    out = common.bench_record_path(run / "bench", "sum_000000000001", "s2")
+    out.write_text(json.dumps(aggregate))
+    for shape in ("s1", "s2"):
+        _toy_tuned(run, "sum_000000000001", shape, "cute")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(run)])
+    report.main()
+    result = json.loads((run / "report.json").read_text())
+    rows = {row["shape"]: row for row in result["rows"]["cold_us"]}
+    # Neither row counts the compile as kept, and both baselines are the
+    # fastest of the other compiles.
+    for row in rows.values():
+        assert row["noassert"] == "failed"
+        assert row["inductor"] == 80.0
+        assert set(row["fastest_compile"]) == {"inductor_max"}
+    assert rows["s1"]["numerics"]["inductor_noassert"] == "?"
+    assert rows["s2"]["numerics"]["inductor_noassert"] == "FAIL"
+    assert (
+        "is one of the compiles of 0 kernel(s). 0 kernel(s) whose bench listed "
+        "it have no bounds check in Inductor's kernels, so it was left out "
+        "there (`bench.py --noassert`; README, Inductor's bounds checks). On 2 "
+        "kernel(s) it did not run or failed the numerics gate in every bench "
+        "process (numerics column): their baseline is of the other compiles. "
+        "Per kernel "
+    ) in (run / "report.md").read_text()
 
 
 def test_a_runs_report_names_the_triton_build_of_its_records(

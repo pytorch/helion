@@ -31,6 +31,8 @@ for that epilogue) and match the reference.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import torch
 
@@ -866,3 +868,210 @@ def test_merged_m_pair_512x256_matches_reference() -> None:
         torch.cuda.synchronize()
         for actual, ref in zip(out, refs, strict=True):
             torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _b2b_gemm_barrier(
+    x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    hdim = w1.size(0)
+    n = w2.size(0)
+    h = torch.empty([m, hdim], dtype=x.dtype, device=x.device)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, th in hl.tile([m, hdim]):
+        a1 = hl.zeros([tm, th], dtype=torch.float32)
+        for tk in hl.tile(k):
+            a1 = torch.addmm(a1, x[tm, tk], w1[th, tk].T)
+        h[tm, th] = torch.nn.functional.silu(a1).to(x.dtype)
+    hl.barrier()
+    for tm2, tn in hl.tile([m, n]):
+        a2 = hl.zeros([tm2, tn], dtype=torch.float32)
+        for th2 in hl.tile(hdim):
+            a2 = torch.addmm(a2, h[tm2, th2], w2[tn, th2].T)
+        y[tm2, tn] = a2.to(x.dtype)
+    return y
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_barrier_b2b_dep_zero_cuda() -> None:
+    # Back-to-back hl.barrier() GEMM (dep_part=0, 2-CTA TMA store): vary inputs
+    # across 4 consecutive launches and verify every output against its own
+    # reference so a missing counter reset cannot hide behind stale data.
+    generator = torch.Generator().manual_seed(2035)
+    batches = [
+        (
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((256, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+        )
+        for _ in range(4)
+    ]
+    refs = [
+        torch.nn.functional.silu(x.float() @ w1.float().T).to(torch.bfloat16).float()
+        @ w2.float().T
+        for x, w1, w2 in batches
+    ]
+    bound = _b2b_gemm_barrier.bind(batches[0])
+    state = bound.config_spec._cute_tcgen05_config
+    assert state.region_phase_deps == ((0, 1, 0),)
+    seed = next(
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    fn = bound.compile_config(seed)
+    for (x, w1, w2), ref in zip(batches, refs, strict=True):
+        out = fn(x, w1, w2)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _three_phase_gemm_barrier(
+    x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    h1_dim = w1.size(0)
+    h2_dim = w2.size(0)
+    n = w3.size(0)
+    h1 = torch.empty([m, h1_dim], dtype=x.dtype, device=x.device)
+    h2 = torch.empty([m, h2_dim], dtype=x.dtype, device=x.device)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, t1 in hl.tile([m, h1_dim]):
+        a1 = hl.zeros([tm, t1], dtype=torch.float32)
+        for tk in hl.tile(k):
+            a1 = torch.addmm(a1, x[tm, tk], w1[t1, tk].T)
+        h1[tm, t1] = a1.to(x.dtype)
+    hl.barrier()
+    for tm2, t2 in hl.tile([m, h2_dim]):
+        a2 = hl.zeros([tm2, t2], dtype=torch.float32)
+        for th1 in hl.tile(h1_dim):
+            a2 = torch.addmm(a2, h1[tm2, th1], w2[t2, th1].T)
+        h2[tm2, t2] = a2.to(x.dtype)
+    hl.barrier()
+    for tm3, tn in hl.tile([m, n]):
+        a3 = hl.zeros([tm3, tn], dtype=torch.float32)
+        for th2 in hl.tile(h2_dim):
+            a3 = torch.addmm(a3, h2[tm3, th2], w3[tn, th2].T)
+        y[tm3, tn] = a3.to(x.dtype)
+    return y
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_barrier_multiwave_concurrent_streams_and_3phase_cuda() -> None:
+    # 1. Multi-wave (> resident clusters) b2b barrier GEMM + concurrent 2-stream
+    #    launches: exercises CTAs running both producer and consumer tiles,
+    #    cached ready flags, multi-tile counter reset, and cooperative full-grid
+    #    residency under concurrent streams (no deadlock).
+    generator = torch.Generator().manual_seed(2036)
+
+    def _b2b_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            (torch.randn((2048, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((1024, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((1024, 1024), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+        )
+
+    batch_a, batch_b = _b2b_batch(), _b2b_batch()
+    ref_a = (
+        torch.nn.functional.silu(batch_a[0].float() @ batch_a[1].float().T)
+        .to(torch.bfloat16)
+        .float()
+        @ batch_a[2].float().T
+    )
+    ref_b = (
+        torch.nn.functional.silu(batch_b[0].float() @ batch_b[1].float().T)
+        .to(torch.bfloat16)
+        .float()
+        @ batch_b[2].float().T
+    )
+    bound_mw = _b2b_gemm_barrier.bind(batch_a)
+    seed_mw = next(
+        s
+        for s in bound_mw.config_spec.compiler_seed_configs
+        if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    # Pin a 128x128 tile so both producer (2048x1024 -> 128 tiles) and consumer
+    # (2048x1024 -> 128 tiles) exceed the device's resident 2-CTA cluster count,
+    # guaranteeing multi-wave execution (every CTA runs both producer & consumer
+    # tiles, hits the cached ready flag, and exercises multi-tile counter reset
+    # plus full-GPU cooperative residency under concurrent 2-stream launches).
+    cfg_mw_dict = dict(seed_mw.config)
+    cfg_mw_dict["block_sizes"] = [128, 128, 64, 128, 128, 64]
+    bound_mw.config_spec.normalize(cfg_mw_dict, _fix_invalid=True)
+    cfg_mw = helion.Config.from_dict(cfg_mw_dict)
+    code_mw = bound_mw.to_code(cfg_mw)
+    cluster_m = int(cfg_mw.config.get("tcgen05_cluster_m", 1))
+    num_sm = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+    grid_clusters = max(1, num_sm // cluster_m)
+    prod_match = re.search(r"_TCGEN05_SYNC_TARGET_0 = (\d+)", code_mw)
+    cons_match = re.search(r"_TCGEN05_SYNC_RESET_0 = (\d+)", code_mw)
+    assert prod_match is not None and cons_match is not None
+    prod_target = int(prod_match.group(1))
+    cons_reset = int(cons_match.group(1))
+    assert prod_target // cluster_m > grid_clusters
+    assert cons_reset // cluster_m > grid_clusters
+    fn_mw = bound_mw.compile_config(cfg_mw)
+    # Warm up first, then launch concurrently on two non-default streams.
+    torch.testing.assert_close(fn_mw(*batch_a).float(), ref_a, atol=2e-2, rtol=2e-2)
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    for _ in range(4):
+        with torch.cuda.stream(s1):
+            out_a = fn_mw(*batch_a)
+        with torch.cuda.stream(s2):
+            out_b = fn_mw(*batch_b)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_a.float(), ref_a, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_b.float(), ref_b, atol=2e-2, rtol=2e-2)
+
+    # 2. Three-phase barrier chain (0 -> 1 -> 2) across 2 consecutive launches.
+    b3_inputs = [
+        (
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((256, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((512, 512), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+        )
+        for _ in range(2)
+    ]
+    bound_3 = _three_phase_gemm_barrier.bind(b3_inputs[0])
+    assert bound_3.config_spec._cute_tcgen05_config.region_phase_deps == (
+        (0, 1, 0),
+        (1, 2, 0),
+    )
+    seed_3 = next(
+        s
+        for s in bound_3.config_spec.compiler_seed_configs
+        if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    fn_3 = bound_3.compile_config(seed_3)
+    for x, w1, w2, w3 in b3_inputs:
+        h1_ref = (x.float() @ w1.float().T).to(torch.bfloat16).float()
+        h2_ref = (h1_ref @ w2.float().T).to(torch.bfloat16).float()
+        y_ref = h2_ref @ w3.float().T
+        out_3 = fn_3(x, w1, w2, w3)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_3.float(), y_ref, atol=3e-2, rtol=3e-2)

@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import ExitStack
 import itertools
 import math
+import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -987,10 +988,27 @@ def _fragment_grid_origin_scan(x: torch.Tensor, begin: hl.constexpr):
     return out
 
 
-@pytest.mark.parametrize("block_rows", [1, 16, 64])
-@pytest.mark.parametrize("begin", [0, 3])
-@pytest.mark.parametrize("mode", ["serial", "cooperative"])
-def test_fragment_grid_origins_cover_each_output_once(block_rows, begin, mode):
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fragment_grid_origin_scan_in_tiles_of_16(x: torch.Tensor, begin: hl.constexpr):
+    out = torch.full((x.size(0),), -1, dtype=torch.int64, device=x.device)
+    for row in hl.tile(begin, x.size(0), block_size=16):
+        values = hl.cumsum(x[row, :] + 1, dim=-1)
+        out[row] = values.amax(-1).to(torch.int64) + row.index.to(torch.int64)
+    return out
+
+
+def _finite_int(value: float) -> int:
+    """An integer conversion of the fragment simulator for a kernel that
+    converts a masked element's value and does not store it: an infinity
+    or a NaN gives 0, where the simulator's own conversion raises."""
+    return int(value) if math.isfinite(value) else 0
+
+
+def _fragment_grid_origin_source(
+    kernel: object, begin: int, mode: str, block_rows: int | None = None
+) -> str:
+    """The code of a grid-origin scan over 37 rows from ``begin``, with
+    ``block_rows`` as the config's block size where the kernel takes one."""
     with (
         mock_cuda_unavailable(),
         _target(),
@@ -1001,15 +1019,69 @@ def test_fragment_grid_origins_cover_each_output_once(block_rows, begin, mode):
             return_value=232448,
         ),
     ):
-        bound = cpu_bind(_fragment_grid_origin_scan, (torch.ones(37, 5), begin))
+        bound = cpu_bind(kernel, (torch.ones(37, 5), begin))
         config = bound.config_spec.default_config()
-        config.config["block_sizes"][0] = block_rows
+        if block_rows is not None:
+            config.config["block_sizes"][0] = block_rows
         config.config["cute_fragment_scan"] = mode
-        source = bound.to_code(config)
+        return bound.to_code(config)
+
+
+@pytest.mark.parametrize("block_rows", [1, 16, 64])
+@pytest.mark.parametrize("begin", [0, 3])
+@pytest.mark.parametrize("mode", ["serial", "cooperative"])
+def test_fragment_grid_origins_cover_each_output_once(block_rows, begin, mode):
+    source = _fragment_grid_origin_source(
+        _fragment_grid_origin_scan, begin, mode, block_rows
+    )
     counts = generated_output_address_coverage(
         source, "out", (37 - begin + block_rows - 1) // block_rows, 128
     )
     assert counts == dict.fromkeys(range(begin, 37), 1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("begin", [0, 3])
+@pytest.mark.parametrize("mode", ["serial", "cooperative"])
+def test_fragment_grid_origins_of_a_tile_with_an_explicit_block_size(begin, mode):
+    # A guard of the layout that the compiler has: a root tile's explicit
+    # block size is the tile of a config's block size.  Read as a step of its
+    # loop, it would record no grid origin: "computed fragments require
+    # rectangular flattened grid tiles".
+    source = _fragment_grid_origin_source(
+        _fragment_grid_origin_scan_in_tiles_of_16, begin, mode
+    )
+    of_the_config = _fragment_grid_origin_source(
+        _fragment_grid_origin_scan, begin, mode, 16
+    )
+    statements = [
+        [line for line in code.splitlines() if not line.lstrip().startswith("#")]
+        for code in (
+            source.replace("_fragment_grid_origin_scan_in_tiles_of_16", "kernel"),
+            of_the_config.replace("_fragment_grid_origin_scan", "kernel"),
+        )
+    ]
+    assert statements[0] == statements[1]
+    blocks = (37 - begin + 15) // 16
+    counts = generated_output_address_coverage(source, "out", blocks, 128)
+    assert counts == dict.fromkeys(range(begin, 37), 1)
+    # The values of the generated code, run on the CPU a phase at a time.
+    x = torch.arange(37 * 5, dtype=torch.float32).reshape(37, 5)
+    actual = torch.full((37,), -1, dtype=torch.int64)
+    # The rows past the range are masked: their sums are infinities, which
+    # the kernel converts and does not store.
+    _simulate_independent_fragment(
+        source,
+        {"x": x},
+        {"out": actual},
+        blocks,
+        int32=_finite_int,
+        int64=_finite_int,
+        uint64=_finite_int,
+    )
+    expected = torch.full((37,), -1, dtype=torch.int64)
+    expected[begin:] = (x[begin:] + 1).sum(-1).long() + torch.arange(begin, 37)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("block_rows", [1, 16])
@@ -1025,6 +1097,19 @@ def test_fragment_grid_origins_native_scan_rows_and_tail(block_rows, mode):
     bound = kernel.bind((x, 3))
     config = bound.config_spec.default_config()
     config.config["block_sizes"][0] = block_rows
+    config.config["cute_fragment_scan"] = mode
+    expected = torch.full((37,), -1, device=DEVICE, dtype=torch.int64)
+    expected[3:] = (x[3:] + 1).sum(-1).long() + torch.arange(3, 37, device=DEVICE)
+    torch.testing.assert_close(
+        bound.compile_config(config)(x, 3), expected, rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("mode", ["serial", "cooperative"])
+def test_fragment_grid_origins_native_scan_in_tiles_of_an_explicit_size(mode):
+    x = torch.arange(37 * 5, device=DEVICE, dtype=torch.float32).reshape(37, 5)
+    bound = _fragment_grid_origin_scan_in_tiles_of_16.bind((x, 3))
+    config = bound.config_spec.default_config()
     config.config["cute_fragment_scan"] = mode
     expected = torch.full((37,), -1, device=DEVICE, dtype=torch.int64)
     expected[3:] = (x[3:] + 1).sum(-1).long() + torch.arange(3, 37, device=DEVICE)
@@ -6254,11 +6339,29 @@ def _completed_scan_source(x, threshold, kind="paired", threads=128, enabled=Tru
 
 
 def _completed_scan_model_source(source):
-    """Lift only full-mask shuffle-up into the existing lane scheduler."""
+    """Lift only full-mask shuffle-up into the existing lane scheduler, and
+    write a float32 constant that the kernel spells by its bits as that
+    float.
+
+    The backend writes a fill of a literal -0.0 as
+    ``cutlass.Int32(-2147483648).bitcast(cutlass.Float32)`` (the DSL's own
+    constant of it can be the 0.0 that the kernel made first).  The model's
+    ``cutlass.Int32`` is numpy's, which has no ``bitcast``."""
 
     class UpToIndex(ast.NodeTransformer):
         def visit_Call(self, node):
             node = self.generic_visit(node)
+            function = node.func
+            if (
+                isinstance(function, ast.Attribute)
+                and function.attr == "bitcast"
+                and isinstance(function.value, ast.Call)
+                and ast.unparse(function.value.func) == "cutlass.Int32"
+                and ast.unparse(node.args[0]) == "cutlass.Float32"
+            ):
+                bits = ast.literal_eval(function.value.args[0])
+                (value,) = struct.unpack("<f", struct.pack("<i", bits))
+                return ast.copy_location(ast.Constant(value), node)
             if ast.unparse(node.func) != "cute.arch.shuffle_sync_up":
                 return node
             keys = {k.arg: k.value for k in node.keywords}

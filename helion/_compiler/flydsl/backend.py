@@ -19,6 +19,7 @@ from ..backend import BackendState
 if TYPE_CHECKING:
     import ast
 
+    import sympy
     from torch._inductor.ops_handler import OpsHandler
 
     from ...autotuner.config_spec import ConfigSpec
@@ -281,6 +282,19 @@ class FlyDSLBackend(Backend):
                 self.name, f"block too large: {n_threads} threads"
             )
         return [f"_num_threads={n_threads}"]
+
+    def sympy_printer_expr(self, expr: sympy.Expr) -> str:
+        # A FlyDSL module has none of a Triton kernel's modules.  A scalar
+        # function with no FlyDSL form would name one (``abs(s)`` is
+        # ``tl_math.abs``, the floor of a float quotient a ``triton_helpers``
+        # call) and fail when the kernel is traced: refuse it when it is
+        # printed, as the op handler does an op without a form.
+        from ..triton.printer import names_triton_module
+
+        text = super().sympy_printer_expr(expr)
+        if names_triton_module(text):
+            raise exc.BackendUnsupported(self.name, f"scalar expression {expr}")
+        return text
 
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
         # A folded index bound is a Python integer, not a FlyDSL value with .to().

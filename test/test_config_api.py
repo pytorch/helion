@@ -4,8 +4,10 @@ import importlib
 import inspect
 import json
 import os
+from pathlib import Path
 import pickle
 import re
+import tempfile
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -109,6 +111,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.padded_range_kernels import grid_pick_column
 from helion._testing.padded_range_kernels import host_arange_mark
 from helion._testing.padded_range_kernels import host_arange_mark_then_row_sums
+from helion._testing.triton_codegen import interpret_triton_selection
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import ListOf
@@ -522,6 +525,88 @@ def _mark_columns_beside_a_row_sum(
         out[tile_m, :] = torch.where(cols[None, :] == pos[tile_m][:, None], -1.0, row)
         sums[tile_m] = y[tile_m, :].sum(-1)
     return out, sums
+
+
+def _double_in_tiles_of_explicit_sizes(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(out.size(), block_size=[8, 16]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+
+
+def _double_in_tiles_of_one_explicit_size(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(out.size(), block_size=[8, None]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+
+
+def _double_in_tiles_of_registered_sizes(x: torch.Tensor, out: torch.Tensor) -> None:
+    block_m = hl.register_block_size(out.size(0))
+    block_n = hl.register_block_size(out.size(1))
+    for tile_m, tile_n in hl.tile(out.size(), block_size=[block_m, block_n]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+
+
+def _double_and_add_one_in_loops_sharing_registered_sizes(
+    x: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    # Two root loops over the same registered sizes share one flatten_loops
+    # slot.
+    block_m = hl.register_block_size(out.size(0))
+    block_n = hl.register_block_size(out.size(1))
+    for tile_m, tile_n in hl.tile(out.size(), block_size=[block_m, block_n]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+    for tile_a, tile_b in hl.tile(out.size(), block_size=[block_m, block_n]):
+        other[tile_a, tile_b] = x[tile_a, tile_b] + 1.0
+
+
+def _double_and_accumulate_in_loops_sharing_registered_sizes(
+    x: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    # The second loop adds into its target: it is right only where every
+    # element is loaded and stored once.
+    block_m = hl.register_block_size(out.size(0))
+    block_n = hl.register_block_size(out.size(1))
+    for tile_m, tile_n in hl.tile(out.size(), block_size=[block_m, block_n]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+    for tile_a, tile_b in hl.tile(out.size(), block_size=[block_m, block_n]):
+        other[tile_a, tile_b] += x[tile_a, tile_b]
+
+
+def _double_and_add_one_in_loops_of_two_extents(
+    x: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    # The loops share the registered sizes and one flatten_loops slot, and
+    # the second ends a row and a column short.
+    block_m = hl.register_block_size(out.size(0))
+    block_n = hl.register_block_size(out.size(1))
+    for tile_m, tile_n in hl.tile(out.size(), block_size=[block_m, block_n]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+    for tile_a, tile_b in hl.tile(
+        [out.size(0) - 1, out.size(1) - 1], block_size=[block_m, block_n]
+    ):
+        other[tile_a, tile_b] = x[tile_a, tile_b] + 1.0
+
+
+def _double_and_add_one_in_loops_over_the_sizes_and_over_each(
+    x: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    # The loops over one registered size each share the pair's slot, but not
+    # the pair's flattened size.
+    block_m = hl.register_block_size(out.size(0))
+    block_n = hl.register_block_size(out.size(1))
+    for tile_m, tile_n in hl.tile(out.size(), block_size=[block_m, block_n]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+    for tile_r in hl.tile(out.size(0), block_size=block_m):
+        for tile_c in hl.tile(out.size(1), block_size=block_n):
+            other[tile_r, tile_c] = x[tile_r, tile_c] + 1.0
+
+
+def _guarded_pair() -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """A 64 x 32 ``x`` and ``out`` that lead larger buffers, and the zeros
+    behind ``out``: a load or a store past either lands in its buffer."""
+    size = 64 * 32
+    x_buffer = torch.arange(12 * size, dtype=torch.float32)
+    out_buffer = torch.zeros(12 * size)
+    args = (x_buffer[:size].view(64, 32), out_buffer[:size].view(64, 32))
+    return args, out_buffer[size:]
 
 
 def _mark_columns_beside_rerun_atomics(
@@ -1003,7 +1088,7 @@ class TestConfigAPI(TestCase):
                 (
                     helion.Config(
                         cross_loop_pipeline="dynamic",
-                        cross_loop_tmem_prefetch=[True],
+                        cross_loop_tmem_prefetch=[4],
                         pid_type="persistent_blocked",
                     ),
                     False,
@@ -1011,14 +1096,14 @@ class TestConfigAPI(TestCase):
                 (
                     helion.Config(
                         cross_loop_pipeline="dynamic",
-                        cross_loop_tmem_prefetch=[True],
+                        cross_loop_tmem_prefetch=[4],
                         pid_type="persistent_blocked",
                     ),
                     True,  # the autotuner's fixing path drops them the same way
                 ),
                 (
                     helion.Config(
-                        cross_loop_tmem_prefetch=[True], pid_type="persistent_blocked"
+                        cross_loop_tmem_prefetch=[4], pid_type="persistent_blocked"
                     ),
                     False,
                 ),
@@ -1028,7 +1113,7 @@ class TestConfigAPI(TestCase):
                 self.assertNotIn("cross_loop_pipeline", config)
                 self.assertEqual(config.get("cross_loop_tmem_prefetch", []), [])
                 self.assertIn(
-                    "cross_loop_tmem_prefetch=[True]: this kernel",
+                    "cross_loop_tmem_prefetch=[4]: this kernel",
                     "\n".join(logs.output),
                 )
 
@@ -1653,6 +1738,175 @@ class TestConfigAPI(TestCase):
             )
             self.assertIn(f"{block} = 64", code)
 
+    def _check_flattened_root_tile(
+        self, fn: Callable[..., object], sizes: list[int]
+    ) -> None:
+        """``fn(x, out)``, which doubles ``x`` in one root tile loop, at
+        ``flatten_loops=[True]``: the slot is a choice, and the flattened
+        loop walks the loop's elements."""
+        args, guard = _guarded_pair()
+        with cpu_render_target():
+            bound = cpu_bind(helion.kernel(fn, static_shapes=True), args)
+            spec = bound.config_spec
+            (slot,) = spec.flatten_loops
+            self.assertIsInstance(slot._fragment(spec), BooleanFragment)
+            asked = helion.Config(block_sizes=sizes, flatten_loops=[True])
+            self.assertEqual(spec.normalized_config(asked).flatten_loops, [True])
+            code = bound.to_code(asked)
+            self.assertNotEqual(code, bound.to_code(helion.Config(block_sizes=sizes)))
+        if _get_backend() == "cute":
+            # Each thread decodes an element: no index is a multiple of a
+            # block size.
+            self.assertIn("indices_1 = offsets_0_1 % 32\n", code)
+            self.assertIn("indices_0 = offsets_0_1 // 32\n", code)
+            return
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            pytest.MonkeyPatch.context() as monkeypatch,
+        ):
+            interpret_triton_selection(
+                code, args, Path(directory) / "kernel.py", monkeypatch
+            )
+        torch.testing.assert_close(args[1], args[0] * 2.0, rtol=0, atol=0)
+        self.assertEqual(int(guard.count_nonzero()), 0)
+
+    @skipIfRefEager("ref mode has no config spec")
+    def test_flatten_loops_of_a_tile_with_explicit_block_sizes_walks_its_elements(
+        self,
+    ) -> None:
+        # A guard of the layout that the compiler has: the block_size argument
+        # of a flattened root tile is the tile's size.  Read as a step between
+        # elements, which it is for hl.grid, each lane would index a tile's
+        # begin (2032 of the 2048 elements wrong for sizes of 8 and 16), and
+        # the lanes past the last tile would store out of bounds.
+        for fn, sizes in (
+            (_double_in_tiles_of_explicit_sizes, []),
+            (_double_in_tiles_of_one_explicit_size, [16]),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                self._check_flattened_root_tile(fn, sizes)
+
+    @skipIfRefEager("ref mode has no config spec")
+    def test_flatten_loops_of_a_tile_with_registered_block_sizes_walks_its_elements(
+        self,
+    ) -> None:
+        # Registered block sizes reach the tile as its block_size argument
+        # too.  A guard, as above: read as steps, its lanes would index rows
+        # and columns a block size apart, far past the tensor.
+        self._check_flattened_root_tile(_double_in_tiles_of_registered_sizes, [8, 16])
+
+    @skipIfNotTriton("runs the loops in Triton's CPU interpreter")
+    @skipIfRefEager("ref mode has no config spec")
+    def test_flatten_loops_refuses_a_second_loop_over_shared_registered_sizes(
+        self,
+    ) -> None:
+        # Loops that are given the same registered block sizes share one
+        # flatten_loops slot, and the dispatch lays out one flattened tile per
+        # block tuple.  Two flattened tiles over one tuple would index every
+        # load and store by the outer product of their flat lanes: a plain
+        # store would repeat the right value, and the accumulating store on
+        # 63 x 31, whose blocks end inside a row, would have 465 of its 1953
+        # elements wrong.  The second loop is refused, where an assertion of
+        # the strategy ended it, and each kernel is right with the slot off.
+        def short(value: torch.Tensor) -> torch.Tensor:
+            expected = torch.zeros_like(value)
+            expected[:-1, :-1] = value[:-1, :-1]
+            return expected
+
+        flattened = helion.Config(block_sizes=[8, 16], flatten_loops=[True])
+        for fn, shape, other_of in (
+            (
+                _double_and_add_one_in_loops_sharing_registered_sizes,
+                (64, 32),
+                lambda x: x + 1.0,
+            ),
+            (
+                _double_and_add_one_in_loops_over_the_sizes_and_over_each,
+                (64, 32),
+                lambda x: x + 1.0,
+            ),
+            (
+                _double_and_add_one_in_loops_of_two_extents,
+                (64, 32),
+                lambda x: short(x + 1.0),
+            ),
+            (
+                _double_and_accumulate_in_loops_sharing_registered_sizes,
+                (64, 32),
+                lambda x: x,
+            ),
+            (
+                _double_and_accumulate_in_loops_sharing_registered_sizes,
+                (63, 31),
+                lambda x: x,
+            ),
+        ):
+            with self.subTest(fn=fn.__name__, shape=shape):
+                x = torch.arange(shape[0] * shape[1], dtype=torch.float32).view(shape)
+                args = (x, torch.zeros(shape), torch.zeros(shape))
+                with cpu_render_target():
+                    bound = cpu_bind(helion.kernel(fn, static_shapes=True), args)
+                    self.assertEqual(len(bound.config_spec.flatten_loops), 1)
+                    with self.assertRaisesRegex(
+                        exc.InvalidConfig, "two loops over the same block sizes"
+                    ):
+                        bound.to_code(flattened)
+                    code = bound.to_code(helion.Config(block_sizes=[8, 16]))
+                with (
+                    tempfile.TemporaryDirectory() as directory,
+                    pytest.MonkeyPatch.context() as monkeypatch,
+                ):
+                    interpret_triton_selection(
+                        code, args, Path(directory) / "kernel.py", monkeypatch
+                    )
+                torch.testing.assert_close(args[1], x * 2.0, rtol=0, atol=0)
+                torch.testing.assert_close(args[2], other_of(x), rtol=0, atol=0)
+
+    @skipIfNotTriton("Triton configs are the saved configs that must keep loading")
+    @skipIfRefEager("ref mode has no config spec")
+    def test_saved_flatten_loops_of_a_tile_with_explicit_block_sizes_loads(
+        self,
+    ) -> None:
+        # What an older version saved for the tile loop over block sizes of 8
+        # and 16 when its search turned flatten_loops on.  That version's
+        # kernel had 128 lanes for the 16 tiles of a 64 x 32 tensor, each at
+        # a tile's begin: 2032 of the 2048 elements were wrong, and 112
+        # stores went past the tensor.  A guard that such a config keeps
+        # loading as it was saved, and that its flattened kernel, which walks
+        # the loop's elements, is right and stays in bounds.
+        saved = helion.Config.from_json(
+            '{"flatten_loops": [true], "block_sizes": [], "l2_groupings": [1],'
+            ' "loop_orders": [[0, 1]], "range_unroll_factors": [0],'
+            ' "range_num_stages": [0], "range_multi_buffers": [null],'
+            ' "range_flattens": [null], "num_warps": 4, "num_stages": 1,'
+            ' "load_eviction_policies": [""], "indexing": ["pointer", "pointer"],'
+            ' "atomic_indexing": [], "pid_type": "flat",'
+            ' "range_warp_specializes": []}'
+        )
+        args, guard = _guarded_pair()
+        with cpu_render_target():
+            bound = cpu_bind(
+                helion.kernel(
+                    _double_in_tiles_of_explicit_sizes,
+                    backend="triton",
+                    static_shapes=True,
+                ),
+                args,
+            )
+            loaded = bound.config_spec.normalized_config(saved)
+            self.assertEqual(loaded.flatten_loops, [True])
+            code = bound.to_code(saved)
+            self.assertNotEqual(code, bound.to_code(helion.Config()))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            pytest.MonkeyPatch.context() as monkeypatch,
+        ):
+            interpret_triton_selection(
+                code, args, Path(directory) / "kernel.py", monkeypatch
+            )
+        torch.testing.assert_close(args[1], args[0] * 2.0, rtol=0, atol=0)
+        self.assertEqual(int(guard.count_nonzero()), 0)
+
     @skipIfNotTriton("Triton configs are the saved configs that must keep loading")
     @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
     def test_saved_reduction_loops_of_dims_retired_by_either_rule_load(self) -> None:
@@ -1922,19 +2176,20 @@ class TestConfigAPI(TestCase):
         # through the range nor the sum over it masks them again.
         self.assertNotIn("tl.arange(0, 256) < 200", code)
 
-    def test_cross_loop_pipeline_is_barrier_only_on_amd(self) -> None:
+    def test_cross_loop_pipeline_is_barrier_and_static_on_amd(self) -> None:
         with patch("helion._compat.is_hip", return_value=True):
             backend = TritonBackend()
             # Barrier mode lowers to portable Triton (grid barrier plus a
-            # cooperative launch); static/dynamic emit PTX counter waits.
-            self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
+            # cooperative launch) and static mode's counter waits lower to
+            # acquire-atomic polls; only dynamic keeps PTX waits.
+            self.assertEqual(backend.cross_loop_pipelines(), ("barrier", "static"))
             spec = ConfigSpec(backend=backend)
             self.assertTrue(spec.supports_config_key("cross_loop_pipeline"))
             spec.enable_cross_loop_pipeline(choices=backend.cross_loop_pipelines())
             fragment = spec._flat_fields()["cross_loop_pipeline"]
             self.assertIsInstance(fragment, EnumFragment)
             assert isinstance(fragment, EnumFragment)
-            self.assertEqual(fragment.choices, ("barrier",))
+            self.assertEqual(fragment.choices, ("barrier", "static"))
             # The in-band multi-rank transport is still NVIDIA-only.
             self.assertFalse(spec.supports_config_key("cross_loop_inband_protocol"))
 

@@ -57,6 +57,8 @@ from ..dtype_utils import cast_ast
 from .argreduce import codegen_cute_tile_argreduce
 from .cute_mma import codegen_cute_mma
 from .cute_mma import codegen_cute_mma_direct_mm
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_read
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import CuteShapeChainView
@@ -87,6 +89,7 @@ from .matmul_utils import cute_synthetic_lane_k_extent
 from .matmul_utils import emit_cute_serial_mm_from_load_views
 from .matmul_utils import emit_cute_serial_scalar_mm_from_loads
 from .matmul_utils import emit_cute_synthetic_lane_fold_mm
+from .memory_ops import _cute_constant_along_needs
 from .memory_ops import is_raw_e4m3fn_load_value
 from .state import cute_codegen_state
 from .synthetic_axes import allocate_arange_coord
@@ -152,37 +155,51 @@ def _serial_mm_from_load_views(
     return result
 
 
-def _integer_fill_cute(ctx: LoweringContext, node: Node, value: object) -> object:
-    """One element per thread: the fill's ``value``, an integer or a bool
-    converted to the float dtype as in the pointwise lowering
+def _converted_fill_cute(ctx: LoweringContext, node: Node, value: object) -> object:
+    """One element per thread: the fill's ``value`` converted as the
+    pointwise lowering converts it, where that is not the DSL's own
+    conversion: an integer or a bool to the float dtype
     (``integer_to_float_expr``), where MLIR could fold an 8-bit float
-    conversion into it; None for any other fill."""
-    from .handler_ops import integer_to_float_expr
+    conversion into it, and a constant of the config or a literal to a
+    16-bit float or to fp32, which the fill holds as a tensor of its dtype
+    does (``converted_scalar``, ``fill_literal_in_dtype``); None for any
+    other fill."""
+    from .handler_ops import converted_scalar
+    from .handler_ops import fill_literal_in_dtype
+    from .handler_ops import keeps_the_dsls_doubles
     from .handler_ops import scalar_value_dtype
 
     dtype = node.kwargs.get("dtype", torch.get_default_dtype())
-    if not (isinstance(value, Node) and isinstance(dtype, torch.dtype)):
+    if not isinstance(dtype, torch.dtype):
         return None
+    if not isinstance(value, Node):
+        if keeps_the_dsls_doubles(node, ctx.cg.device_function):
+            # A fill of an expression with a reciprocal root of a number in
+            # a power keeps its double.
+            return None
+        return fill_literal_in_dtype(value, dtype)
     value_ast = _env_arg(ctx, value)
     if not isinstance(value_ast, ast.AST):
         return None
-    return integer_to_float_expr(
+    return converted_scalar(
         value_ast,
         dtype,
         scalar_value_dtype(value.meta.get("val")),
         ctx.cg.device_function,
+        fill=True,
+        node=node,
     )
 
 
 @full_lowering.register_codegen("cute")
 def codegen_full_cute(ctx: LoweringContext, node: Node) -> object:
-    converted = _integer_fill_cute(ctx, node, node.args[1])
+    converted = _converted_fill_cute(ctx, node, node.args[1])
     return codegen_full(ctx, node) if converted is None else converted
 
 
 @scalar_tensor_lowering.register_codegen("cute")
 def codegen_scalar_tensor_cute(ctx: LoweringContext, node: Node) -> object:
-    converted = _integer_fill_cute(ctx, node, node.args[0])
+    converted = _converted_fill_cute(ctx, node, node.args[0])
     return codegen_scalar_tensor(ctx, node) if converted is None else converted
 
 
@@ -926,6 +943,108 @@ def _cute_compacted_tile_begin_lane_expr(
     return _wrap_iota_coord_expr(ctx, expr, start, step, dtype)
 
 
+def _cute_ranges_along(node: Node, dim: int) -> set[Node]:
+    """The ``hl.arange`` nodes that the index tensor ``node`` provably varies
+    with along its dim ``dim``.
+
+    This is the walk of ``_cute_constant_along`` over (value, dim) pairs
+    (``_cute_constant_along_needs``: a reshape that keeps the dims, an
+    ``expand``, a subscript of slices, a pointwise op, whose operands line up
+    from the right), which here collects the ranges it ends at.  A dim that
+    provably holds one element has no range (a range of one element among
+    them: it holds its start on every thread and takes no coordinate), and
+    neither has a value that no rule sees through (a load, a host tensor).
+    """
+    ranges: set[Node] = set()
+    pending: list[tuple[object, int]] = [(node, dim)]
+    seen: set[tuple[Node, int]] = set()
+    while pending:
+        value, value_dim = pending.pop()
+        if not isinstance(value, Node) or (value, value_dim) in seen:
+            continue
+        seen.add((value, value_dim))
+        needs = _cute_constant_along_needs(value, value_dim)
+        if needs == []:
+            continue
+        if value.target is torch.ops.prims.iota.default:
+            ranges.add(value)
+        else:
+            pending.extend(needs or ())
+    return ranges
+
+
+def _cute_refuse_ranges_of_one_broadcast_dim(source_node: Node) -> None:
+    """Refuse the free range ``source_node`` where a load or store broadcasts
+    its index tensor together with one made of another ``hl.arange``, and
+    both vary along one dim of the broadcast shape with their ranges:
+    ``x[tile, a, b, c]`` with ``a`` of two dims reads element ``j`` of the
+    last dim at ``b[j]`` and ``c[j]``.
+
+    The two ranges would have to run on one thread coordinate.  Two ranges
+    that index one load or store never do: where their keys are the same,
+    the claim check of ``_cute_free_arange_axis_expr`` refuses the second,
+    and otherwise each has a coordinate of its own (a thread axis, or the one
+    an earlier lowering gave the other).  A thread ``(j1, j2)`` would hold
+    ``x[.., b[j1], c[j2]]``, and whatever reads the value would read other
+    elements than the access names.
+
+    A partner is an entry that the other range reaches as an index of this
+    access (``cute_free_arange_memory_index_positions``: through the ops a
+    range's coordinate is followed through) and that varies with it along
+    the dim (``_cute_ranges_along``).  An index tensor that holds one element
+    along the dim, or varies along it with this range alone (``rows +
+    offsets[cols]`` beside ``cols``), is none.  Neither is one that another
+    range reaches only through a value (``offsets[hl.arange(4)]``,
+    ``torch.abs``): that range is placed by its own uses, on this range's
+    axis or on another, which this access does not show (KNOWN_GAPS.md,
+    cute-free-ranges-met-through-a-value-on-two-thread-axes).
+    """
+    env = CompileEnvironment.current()
+    for access, position in cute_free_arange_memory_index_positions(source_node):
+        entries = access.args[1]
+        assert isinstance(entries, (list, tuple))
+        values = [
+            entry.meta.get("val") if isinstance(entry, Node) else entry
+            for entry in entries
+        ]
+        tensors = [
+            entry
+            for entry in entries
+            if isinstance(entry, Node)
+            and isinstance(entry.meta.get("val"), torch.Tensor)
+        ]
+        if len(tensors) < 2 or not env.should_broadcast_tensor_indexers(values):
+            continue
+        mine = entries[position]
+        for sized_by in env.tensor_indexer_broadcast_sources(
+            [entry.meta["val"] for entry in tensors]
+        ):
+            along = [
+                (tensors[which], _cute_ranges_along(tensors[which], dim))
+                for which, dim in sized_by
+            ]
+            if not any(
+                entry is mine and source_node in ranges for entry, ranges in along
+            ):
+                continue
+            for entry, ranges in along:
+                if entry is mine:
+                    continue
+                for other in ranges - {source_node}:
+                    if any(
+                        user is access and entries[at] is entry
+                        for user, at in cute_free_arange_memory_index_positions(other)
+                    ):
+                        raise exc.BackendUnsupported(
+                            "cute",
+                            "two hl.arange() index tensors of one load/store "
+                            "run along one dim of the shape they broadcast to "
+                            "on different thread coordinates; the SIMT "
+                            "lowering has no one coordinate for both (index "
+                            "the dim through one range)",
+                        )
+
+
 def _cute_free_arange_axis_expr(
     cg: GenerateAST,
     source_node: Node,
@@ -945,6 +1064,7 @@ def _cute_free_arange_axis_expr(
         return None
     if not cute_iota_is_free_memory_index(source_node, cg):
         return None
+    _cute_refuse_ranges_of_one_broadcast_dim(source_node)
     # The synthetic axis is keyed by the arange dim's positional lane class
     # (``FreeArangeLanes``): the dims that meet in the kernel's values share
     # one axis whatever their start and step, so a value loaded on a lane is
@@ -1020,7 +1140,9 @@ def _wrap_iota_coord_expr(
     if start != 0:
         expr = f"{{start}} + ({expr})"
     if dtype != torch.int32:
-        expr = f"{CompileEnvironment.current().backend.dtype_str(dtype)}({expr})"
+        expr = cute_cast_text(
+            expr, CompileEnvironment.current().backend.dtype_str(dtype)
+        )
     return expr_from_string(
         expr,
         start=ctx.to_ast(start),
@@ -1100,7 +1222,7 @@ def _cute_iota_expr(
         # dim is a scalar, so the range is its ``start``.
         expr = "{start}"
         if dtype != torch.int32:
-            expr = f"{env.backend.dtype_str(dtype)}({expr})"
+            expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
         return expr_from_string(expr, start=ctx.to_ast(start))
     length_hint: int | None = None
     if isinstance(length_arg, (int, torch.SymInt)):
@@ -1227,7 +1349,7 @@ def _cute_iota_expr(
         if start != 0:
             expr = f"{{start}} + ({expr})"
         if dtype != torch.int32:
-            expr = f"{env.backend.dtype_str(dtype)}({expr})"
+            expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
         return expr_from_string(
             expr,
             start=ctx.to_ast(start),
@@ -1280,7 +1402,7 @@ def _cute_iota_expr(
                 if start != 0:
                     expr = f"{{start}} + ({expr})"
                 if dtype != torch.int32:
-                    expr = f"{env.backend.dtype_str(dtype)}({expr})"
+                    expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
                 return expr_from_string(
                     expr,
                     start=ctx.to_ast(start),
@@ -1422,7 +1544,7 @@ def _cute_iota_expr(
     if start != 0:
         expr = f"{{start}} + ({expr})"
     if dtype != torch.int32:
-        expr = f"{env.backend.dtype_str(dtype)}({expr})"
+        expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
     return expr_from_string(
         expr,
         start=ctx.to_ast(start),
@@ -1809,7 +1931,14 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
         terms.append(other_mask)
     mask_expr = " and ".join(f"({term})" for term in terms)
     tensor_name = ctx.cg.device_function.tensor_arg(tensor).name
-    load_expr = f"{tensor_name}[{', '.join(index_exprs)}]"
+    # The read of an unsigned tensor is a signed value, and of a packed fp4
+    # tensor a signed byte (``dtypes.cute_unsigned_read``): cast back to the
+    # tensor's type, it joins the unsigned zero of its masked lanes (the DSL
+    # refuses a join of a signed and an unsigned value).  Signed, bool and
+    # float reads are returned as they are.
+    load_expr = cute_unsigned_read(
+        f"{tensor_name}[{', '.join(index_exprs)}]", tensor.dtype
+    )
     if tensor.dtype is torch.bool:
         load_expr = f"({load_expr} != cutlass.Uint8(0))"
         if mask_expr is None:

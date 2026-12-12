@@ -258,3 +258,59 @@ def bool_extrema(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         out[4, tile] = torch.clamp(a, min=b)
         out[5, tile] = torch.clamp(a, max=b)
     return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def clamps_by_numbers_and_tensors(
+    x: torch.Tensor, bounds: torch.Tensor, low: int, high: int
+) -> torch.Tensor:
+    """The elements of ``x`` clamped by numbers, the run-time ``low`` and
+    ``high`` and the literals -5 and 1000, and by the first element of the
+    int64 ``bounds``, a tensor."""
+    out = torch.empty([8, x.size(0)], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        elements = x[tile]
+        bound = bounds[0]
+        out[0, tile] = torch.clamp_min(elements, low)
+        out[1, tile] = torch.clamp_max(elements, high)
+        out[2, tile] = torch.clamp(elements, low, high)
+        out[3, tile] = torch.clamp_min(elements, -5)
+        out[4, tile] = torch.clamp(elements, -5, 1000)
+        out[5, tile] = torch.clamp_min(elements, bound)
+        out[6, tile] = torch.maximum(elements, bound)
+        out[7, tile] = torch.clamp_max(elements, bound)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def clamp_rows_by_a_number(x: torch.Tensor, low: int) -> torch.Tensor:
+    """The rows of a three-dimensional ``x`` under ``hl.grid``, clamped from
+    below by the run-time ``low``.  With two trailing dims of one size the
+    rows are a computed fragment, which has a lowering of its own."""
+    out = torch.empty_like(x)
+    for row in hl.grid(x.size(0)):
+        out[row, :, :] = torch.clamp_min(x[row, :, :], low)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def clamps_of_computed_values(
+    x: torch.Tensor, y: torch.Tensor, high: int
+) -> torch.Tensor:
+    """Clamps by numbers of values that another operation makes from the
+    elements of ``x`` and ``y`` (an extremum, a select on a compare), clamps
+    of the elements by a number that the loop computes, ``tile.begin - 5``
+    (below zero in the first two tiles of four), a clamp by zero, and that
+    number of the loop where a select takes it for a value."""
+    out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0), block_size=4):
+        v = x[tile]
+        w = y[tile]
+        out[0, tile] = torch.clamp_max(torch.maximum(v, w), 5)
+        out[1, tile] = torch.clamp_max(torch.where(v > w, v, w), high)
+        out[2, tile] = torch.clamp_min(torch.minimum(v, w), 3)
+        out[3, tile] = torch.clamp(v, tile.begin - 5, 7)
+        out[4, tile] = torch.clamp_min(v, tile.begin - 5)
+        out[5, tile] = torch.clamp_min(v, 0)
+        out[6, tile] = torch.where(v > 3, v, tile.begin - 5)
+    return out

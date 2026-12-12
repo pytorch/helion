@@ -105,7 +105,13 @@ from ..device_ir import NodeArgsGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..emitter_protocols import statements_and_reads_adapter
+from ..indexing_strategy import block_scalar_origin
+from ..indexing_strategy import scalar_index_may_be_negative
 from ..utils import is_full_slice
+from ..variable_origin import GridOrigin
+from ..variable_origin import TileBeginOrigin
+from ..variable_origin import TileEndOrigin
+from ..variable_origin import TileIdOrigin
 from . import target_facts
 from .analysis.match_common import host_tensor_name
 from .analysis.match_common import root_grid_origin_is_canonical
@@ -330,6 +336,31 @@ def _gated_mma_dtype_str(dtype: torch.dtype) -> str:
 
 def _node_val(node: torch.fx.Node) -> object:
     return node.meta.get("val")
+
+
+# The scalars of a leading axis that a captured symbol can stand for, with the
+# tile op each is (``_GatedEmitter.tile_scalar_expr``).
+_LEADING_AXIS_SCALARS: dict[type, object] = {
+    GridOrigin: tile_ops.tile_begin,
+    TileBeginOrigin: tile_ops.tile_begin,
+    TileIdOrigin: tile_ops.tile_id,
+    TileEndOrigin: tile_ops.tile_end,
+}
+
+
+def _leading_axis_scalar(
+    val: object, leading_block_ids: Sequence[int]
+) -> GridOrigin | None:
+    """The origin of a captured value that is one scalar of a leading axis
+    the gated kernel has an expression for (``_LEADING_AXIS_SCALARS``)."""
+    origin = block_scalar_origin(val) if isinstance(val, torch.SymInt) else None
+    if (
+        origin is not None
+        and origin.block_id in leading_block_ids
+        and type(origin) in _LEADING_AXIS_SCALARS
+    ):
+        return origin
+    return None
 
 
 def _symnode_block_id(node: object) -> int | None:
@@ -724,6 +755,18 @@ class _ProgramChecker:
             val = _node_val(node)
             if not isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)):
                 return None
+            if _leading_axis_scalar(val, self.leading_block_ids) is not None:
+                return frozenset()
+            # Any other value is printed from its expression, with the
+            # general lowering's names for the symbols.  This kernel defines
+            # none for a scalar of a block (``tile_offset_N``, ``begin_N``):
+            # ``tile.count`` of a leading axis, a scalar of the q tile, an
+            # expression such as ``tile.end + 1``.
+            expr = cast("sympy.Basic", val.node.expr)
+            if any(
+                block_scalar_origin(symbol) is not None for symbol in expr.free_symbols
+            ):
+                return None
             return frozenset()
         if target is torch.ops.aten.scalar_tensor.default:
             return frozenset() if isinstance(node.args[0], (int, float, bool)) else None
@@ -803,6 +846,17 @@ class _ProgramChecker:
         indices = node.args[1]
         if not isinstance(indices, (list, tuple)) or not indices:
             return None
+        # The load's address is its indices as written, times the strides.
+        # A literal below zero, or a symbolic int that may be, counts from
+        # the dim's end: the generic lowering takes the kernel.  (A loaded
+        # element is used as it is everywhere.)
+        for index in indices:
+            value = _node_val(index) if isinstance(index, torch.fx.Node) else index
+            if isinstance(value, torch.SymInt):
+                if scalar_index_may_be_negative(value):
+                    return None
+            elif isinstance(value, int) and not isinstance(value, bool) and value < 0:
+                return None
         domain = self._check_args(indices)
         if domain is None or domain:
             return None
@@ -906,7 +960,10 @@ def _parse_row_access(
     for dim in (0, 1):
         index = indices[dim]
         if isinstance(index, int) and not isinstance(index, bool):
-            if lane_dim is not None:
+            # The lane is used as written (``flash_lane``).  One below zero
+            # counts from the dim's end: the generic lowering takes the
+            # kernel.
+            if lane_dim is not None or index < 0:
                 return None
             lane_dim = dim
             lane_constant = index
@@ -2849,11 +2906,15 @@ class _GatedEmitter:
                 )
             val = _node_val(node)
             assert isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool))
-            if isinstance(val, torch.SymInt):
-                axis_block = self.env.get_block_id(val)
-                if axis_block in match.leading_block_ids:
-                    axis = match.leading_block_ids.index(axis_block)
-                    return _Value(f"flash_axis{axis}", "i")
+            # A scalar of a leading axis, by its kind: the axis runs at block
+            # size 1, so its begin, id and grid index are the coordinate and
+            # its end is one more.  ``_check_node`` declines every other
+            # value whose expression names a scalar of a block.
+            origin = _leading_axis_scalar(val, match.leading_block_ids)
+            if origin is not None:
+                return self.tile_scalar_expr(
+                    _LEADING_AXIS_SCALARS[type(origin)], origin.block_id
+                )
             expr = self.df.sympy_expr(cast("sympy.Expr", val.node.expr))
             if isinstance(val, torch.SymFloat):
                 return self._bind("cta", _Value(f"cutlass.Float32({expr})", "f"))

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import glob
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+from cutlass._mlir import ir
 import pytest
 import torch
 from torch._inductor.codecache import PyCodeCache
@@ -156,3 +158,38 @@ def test_the_key_reads_the_kernels_name_without_a_default() -> None:
     keys = [key(__name__=MAIN), key(__name__=FILL)]
     assert None not in keys
     assert keys[0] != keys[1]
+
+
+def test_disk_reload_disables_mlir_multithreading_no_llvm_worker_leak() -> None:
+    """JITting multiple disk-reloaded MLIR modules via
+    ``CompiledCuteLauncher._jit_cuda_dialect_function`` must disable MLIR
+    multithreading on each module's context so retaining many compiled kernels
+    (e.g. phase-cached benchmark sweeps) does not leak ``N * nproc``
+    ``llvm-worker`` threads."""
+
+    def _llvm_worker_count() -> int:
+        count = 0
+        for path in glob.glob("/proc/self/task/*/comm"):
+            try:
+                if "llvm" in Path(path).read_text().strip().lower():
+                    count += 1
+            except OSError:
+                pass
+        return count
+
+    def _dummy_jit() -> None:
+        return None
+
+    before = _llvm_worker_count()
+    src = "module { llvm.func @_mlir_ciface_f() { llvm.return } llvm.func @g() { llvm.return } }"
+    retained: list[object] = []
+    for _ in range(4):
+        with ir.Context():
+            module = ir.Module.parse(src)
+        inst = CompiledCuteLauncher(_dummy_jit, "", cache_key=None)
+        retained.append(
+            inst._jit_cuda_dialect_function(module, "f", has_gpu_module=False)
+        )
+    after = _llvm_worker_count()
+    assert after == before, f"leaked llvm-worker threads: {before} -> {after}"
+    assert len(retained) == 4

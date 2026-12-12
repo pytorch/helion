@@ -2369,3 +2369,361 @@ def test_bank_retiming_line_of_raw_windows_tells_a_tie_from_a_near_tie():
         f"{a}: 0.023211 | 0.02284 0.023211 | 0.023211; "
         f"{b}: 0.025944 | 0.026166 0.0259440001 | 0.0259440001"
     )
+
+
+def test_worker_phase_cache_reuses_loaded_fns_and_shared_banks(monkeypatch):
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+    monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "replay")
+    benchmark_job.release_phase_benchmark_cache()
+
+    loads: list[str] = []
+    unloads: list[str] = []
+    bank_builds: list[int] = []
+    warms: list[tuple[str, int]] = []
+
+    def fake_load(spec):
+        loads.append(spec)
+        fn = lambda *args, _spec=spec: _spec  # noqa: E731
+        fn._name = spec  # type: ignore[attr-defined]
+        return fn
+
+    def fake_unload(fn):
+        unloads.append(fn._name)
+
+    @dataclasses.dataclass(frozen=True)
+    class FakeCycle:
+        fn: object
+        banks: tuple[object, ...]
+        extra_input_bytes: int
+        memory_budget_bytes: int | None
+        device: object
+
+        def warm(self, *, retained_cycles: int = 1):
+            warms.append((self.fn._name, retained_cycles))  # type: ignore[attr-defined]
+            return ()
+
+    def fake_make_cycle(fn, args, count):
+        bank_builds.append(count)
+        return FakeCycle(fn, (args,) * count, 128, 1024, None)
+
+    monkeypatch.setattr(benchmark_job, "_load_compiled_fn_for_worker", fake_load)
+    monkeypatch.setattr(benchmark_job, "_unload_compiled_fn", fake_unload)
+    monkeypatch.setattr(
+        benchmark_job, "load_trusted_kernel_args", lambda path: ("arg",)
+    )
+    monkeypatch.setattr(benchmark_job, "_cuda_device_of", lambda args: None)
+    monkeypatch.setattr(benchmark_job, "steady_graph_dispatch", lambda **kw: None)
+    monkeypatch.setattr(benchmark_job, "synchronize_device", lambda: None)
+    monkeypatch.setattr(benchmark_job, "InputBankCycle", FakeCycle)
+    monkeypatch.setattr(benchmark_job, "make_input_bank_cycle", fake_make_cycle)
+    monkeypatch.setattr(
+        benchmark_job,
+        "do_bench_cuda_graph",
+        lambda cycle, **kw: [6.0 if cycle.fn._name == "fn0" else 3.0],
+    )
+
+    try:
+        # Three sweeps across two candidates in one phase: each loads and warms
+        # once, shared read-only banks clone once, and nothing unloads mid-phase.
+        for _sweep in range(3):
+            for slot, name in ((0, "fn0"), (1, "fn1")):
+                job = benchmark_job.BenchmarkJob(
+                    fn_spec=name,  # type: ignore[arg-type]
+                    args_path="/tmp/args.pt",
+                    warmup=0,
+                    rep=1,
+                    input_banks=3,
+                    l2_flush_mode="replay",
+                    phase_cache_key=("phase-a", slot),
+                )
+                assert job() == (2.0 if slot == 0 else 1.0)
+        assert loads == ["fn0", "fn1"]
+        assert bank_builds == [3]
+        assert warms == [("fn0", 1), ("fn1", 1)]
+        assert unloads == []
+
+        # Switching to l2_flush_mode="off" (retained_cycles=2) re-warms once
+        # without reloading the module or rebuilding shared banks.
+        off_job = benchmark_job.BenchmarkJob(
+            fn_spec="fn0",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            l2_flush_mode="off",
+            phase_cache_key=("phase-a", 0),
+        )
+        assert off_job() == 2.0
+        assert loads == ["fn0", "fn1"]
+        assert bank_builds == [3]
+        assert warms == [("fn0", 1), ("fn1", 1), ("fn0", 2)]
+
+        # A mutated-args job reuses the loaded module, builds fresh banks, and
+        # warms those fresh banks (never skipping warm on fresh tensor storage).
+        mut_job = benchmark_job.BenchmarkJob(
+            fn_spec="fn0",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            mutated_arg_indices=(0,),
+            l2_flush_mode="replay",
+            phase_cache_key=("phase-a", 0),
+        )
+        monkeypatch.setattr(benchmark_job, "_clone_args", lambda a, *_, **__: a)
+        assert mut_job() == 2.0
+        assert loads == ["fn0", "fn1"]
+        assert bank_builds == [3, 3]
+        assert warms == [("fn0", 1), ("fn1", 1), ("fn0", 2), ("fn0", 1)]
+
+        # A private-copy job (args_slot set) also builds fresh banks and warms
+        # them on every sweep while still reusing the loaded wrapper.
+        monkeypatch.setattr(
+            benchmark_job,
+            "load_private_kernel_args",
+            lambda path, slot: (f"priv-{slot}",),
+        )
+        priv_job = benchmark_job.BenchmarkJob(
+            fn_spec="fn0",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            args_slot=0,
+            l2_flush_mode="replay",
+            phase_cache_key=("phase-a", 0),
+        )
+        assert priv_job() == 2.0
+        assert priv_job() == 2.0
+        assert loads == ["fn0", "fn1"]
+        assert bank_builds == [3, 3, 3, 3]
+        assert warms == [
+            ("fn0", 1),
+            ("fn1", 1),
+            ("fn0", 2),
+            ("fn0", 1),
+            ("fn0", 1),
+            ("fn0", 1),
+        ]
+
+        # An uncached job clears the prior phase cache before running.
+        uncached = benchmark_job.BenchmarkJob(
+            fn_spec="fn_plain",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            l2_flush_mode="replay",
+        )
+        assert uncached() == 1.0
+        assert unloads == ["fn0", "fn1", "fn_plain"]
+    finally:
+        benchmark_job.release_phase_benchmark_cache()
+
+
+def test_worker_phase_cache_cleans_up_on_error_and_oom(monkeypatch):
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+    monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "replay")
+    benchmark_job.release_phase_benchmark_cache()
+
+    unloads: list[str] = []
+    warms: list[str] = []
+    fail_mode = {"kind": None}
+
+    def fake_load_err(spec):
+        fn = lambda *args, _spec=spec: _spec  # noqa: E731
+        fn._name = spec  # type: ignore[attr-defined]
+        return fn
+
+    @dataclasses.dataclass(frozen=True)
+    class FakeCycle:
+        fn: object
+        banks: tuple[object, ...]
+        extra_input_bytes: int
+        memory_budget_bytes: int | None
+        device: object
+
+        def warm(self, *, retained_cycles: int = 1):
+            warms.append(self.fn._name)  # type: ignore[attr-defined]
+            if self.fn._name == "fn_bad":  # type: ignore[attr-defined]
+                if fail_mode["kind"] == "oom":
+                    raise InputBankMemoryError("outputs exceed budget")
+                raise RuntimeError("kernel fault")
+            if self.fn._name == "fn_good" and retained_cycles == 2:  # type: ignore[attr-defined]
+                raise InputBankMemoryError("cached off window exceeds budget")
+            return ()
+
+    monkeypatch.setattr(benchmark_job, "_load_compiled_fn_for_worker", fake_load_err)
+    monkeypatch.setattr(
+        benchmark_job, "_unload_compiled_fn", lambda fn: unloads.append(fn._name)
+    )
+    monkeypatch.setattr(
+        benchmark_job, "load_trusted_kernel_args", lambda path: ("arg",)
+    )
+    monkeypatch.setattr(benchmark_job, "_cuda_device_of", lambda args: None)
+    monkeypatch.setattr(benchmark_job, "steady_graph_dispatch", lambda **kw: None)
+    monkeypatch.setattr(benchmark_job, "synchronize_device", lambda: None)
+    monkeypatch.setattr(benchmark_job, "InputBankCycle", FakeCycle)
+    monkeypatch.setattr(
+        benchmark_job,
+        "make_input_bank_cycle",
+        lambda fn, args, count: FakeCycle(fn, (args,) * count, 128, 1024, None),
+    )
+    monkeypatch.setattr(benchmark_job, "do_bench_cuda_graph", lambda cycle, **kw: [3.0])
+
+    try:
+        good = benchmark_job.BenchmarkJob(
+            fn_spec="fn_good",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            l2_flush_mode="replay",
+            phase_cache_key=("phase-b", 0),
+        )
+        assert good() == 1.0
+
+        # Non-OOM failure unloads only the failing candidate and clears warmed
+        # markers so remaining candidates safely re-warm before graph capture.
+        fail_mode["kind"] = "runtime"
+        bad = benchmark_job.BenchmarkJob(
+            fn_spec="fn_bad",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            l2_flush_mode="replay",
+            phase_cache_key=("phase-b", 1),
+        )
+        with pytest.raises(RuntimeError, match="kernel fault"):
+            bad()
+        assert unloads == ["fn_bad"]
+        assert 0 in benchmark_job._PHASE_COMPILED_FNS
+        assert good() == 1.0
+        assert warms == ["fn_good", "fn_bad", "fn_good"]
+
+        # InputBankMemoryError on a fresh candidate drops the entire phase cache.
+        fail_mode["kind"] = "oom"
+        with pytest.raises(InputBankMemoryError, match="outputs exceed budget"):
+            bad()
+        assert benchmark_job._PHASE_COMPILED_FNS == {}
+        assert benchmark_job._PHASE_SHARED_BANKS == {}
+        assert unloads == ["fn_bad", "fn_bad", "fn_good"]
+
+        # InputBankMemoryError on an ALREADY-CACHED candidate (replay ok, then
+        # over-budget off window on the same slot) must unload BOTH that cached
+        # candidate and all other cached siblings.
+        other = benchmark_job.BenchmarkJob(
+            fn_spec="fn_other",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            l2_flush_mode="replay",
+            phase_cache_key=("phase-c", 1),
+        )
+        good_c = benchmark_job.BenchmarkJob(
+            fn_spec="fn_good",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            l2_flush_mode="replay",
+            phase_cache_key=("phase-c", 0),
+        )
+        assert good_c() == 1.0
+        assert other() == 1.0
+        good_c_off = benchmark_job.BenchmarkJob(
+            fn_spec="fn_good",  # type: ignore[arg-type]
+            args_path="/tmp/args.pt",
+            warmup=0,
+            rep=1,
+            input_banks=3,
+            l2_flush_mode="off",
+            phase_cache_key=("phase-c", 0),
+        )
+        with pytest.raises(InputBankMemoryError, match="cached off window"):
+            good_c_off()
+        assert benchmark_job._PHASE_COMPILED_FNS == {}
+        assert benchmark_job._PHASE_SHARED_BANKS == {}
+        assert unloads == ["fn_bad", "fn_bad", "fn_good", "fn_good", "fn_other"]
+    finally:
+        benchmark_job.release_phase_benchmark_cache()
+
+
+def test_provider_phase_cache_lifecycle_caches_fn_spec_and_releases_worker(
+    monkeypatch,
+):
+    fn0 = lambda: None  # noqa: E731
+    fn1 = lambda: None  # noqa: E731
+    serialized: list[object] = []
+
+    def fake_serialize(fn):
+        serialized.append(fn)
+        return f"spec-{id(fn)}"
+
+    seen_jobs: list[object] = []
+    worker = Mock()
+    worker.alive.return_value = True
+
+    def fake_run(job, **kwargs):
+        seen_jobs.append(job)
+        return 1.5
+
+    worker.run.side_effect = fake_run
+
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider._precompile_args_path = "/tmp/args.pt"
+    provider._subprocess_wrapper_unloadable = False
+    provider._input_bank_count = 3
+    provider.mutated_arg_indices = ()
+    provider._prelude_path = None
+    provider.trace_search_candidates = False
+    provider.settings = Settings(autotune_benchmark_input_banks=3)
+    provider._benchmark_worker = worker
+    provider._subprocess_benchmark_uses_wall_clock = lambda: False
+    provider._probe_long_kernel = lambda: False
+    provider._worker_compile_timeout = lambda: 30.0
+    provider._get_benchmark_worker = lambda: worker
+    provider.log = Mock()
+    monkeypatch.setattr(benchmark_provider, "_serialize_compiled_fn", fake_serialize)
+
+    provider.begin_phase_benchmark_cache([fn0, fn1])
+    for _ in range(3):
+        provider._run_subprocess_benchmark_job(fn0, warmup=0, rep=1)
+        provider._run_subprocess_benchmark_job(fn1, warmup=0, rep=1)
+    assert serialized == [fn0, fn1]
+    keys = [job.phase_cache_key for job in seen_jobs]
+    assert all(key is not None for key in keys)
+    assert len({key[0] for key in keys}) == 1
+    assert [key[1] for key in keys] == [0, 1, 0, 1, 0, 1]
+
+    provider.release_phase_benchmark_cache()
+    assert seen_jobs[-1] is benchmark_job.release_phase_benchmark_cache
+    assert provider._phase_cache_id is None
+    assert provider._phase_fn_slots is None
+    assert provider._phase_fn_specs is None
+
+    # Verify _WorkerFinalSelectionMeasurer wiring on normal exit vs exception.
+    measurer_events: list[tuple[str, object]] = []
+    provider.begin_phase_benchmark_cache = lambda fns: measurer_events.append(
+        ("begin", list(fns))
+    )
+    provider.release_phase_benchmark_cache = lambda *, release_worker=True: (
+        measurer_events.append(("release", release_worker))
+    )
+    provider.release_private_argument_copies = Mock()
+    with base_search._WorkerFinalSelectionMeasurer(
+        provider, [fn0, fn1], private_copies=False, timeout_s=30.0
+    ):
+        pass
+    assert measurer_events == [("begin", [fn0, fn1]), ("release", True)]
+    measurer_events.clear()
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        base_search._WorkerFinalSelectionMeasurer(
+            provider, [fn0], private_copies=False, timeout_s=30.0
+        ),
+    ):
+        raise RuntimeError("boom")
+    assert measurer_events == [("begin", [fn0]), ("release", False)]

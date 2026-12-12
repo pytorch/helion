@@ -123,8 +123,14 @@ def test_a_users_condition_selects_the_offset() -> None:
     msl = render_msl(
         previous_rows, (torch.randn(3, 128),), helion.Config(block_sizes=[128])
     )
-    load = r"x\[\(v_\d+ \? \(\(sub \* 128\) \+ indices_0\) : 0\)\]"
+    load = r"x\[\(v_\d+ \? \(\((sub|index_\d+) \* 128\) \+ indices_0\) : 0\)\]"
     assert re.search(load, msl), msl
+    # A row below zero counts from the end of x's 3 rows: the load's row is
+    # ``sub`` itself or ``sub`` wrapped by the row count.
+    row = re.search(load, msl).group(1)
+    if row != "sub":
+        wrapped = f"auto {row} = ((sub < 0) ? (((sub + 3) < 0) ? sub : (sub + 3))"
+        assert f"{wrapped} : sub);" in msl, msl
 
 
 @helion.kernel(backend="metal", static_shapes=True)

@@ -642,6 +642,10 @@ def _region_clc_supported(
     if not isinstance(blocks, list):
         return False
     merged = bool(config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY))
+    if merged and state.region_phase_deps:
+        # Dependent merged launches keep static ascending round-robin dealing
+        # so every producer tile launches before dependent consumer tiles.
+        return False
     swizzle = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1)
     pad = swizzle if type(swizzle) is int and swizzle > 1 and not merged else 1
     launches = []
@@ -939,6 +943,22 @@ def _normalize_region_merge(
         config["tcgen05_cluster_m"] = 2
         config["tcgen05_cluster_n"] = 1
         config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "two"
+    if state.region_phase_deps:
+        # Dependent merged launches synchronize a single 4-warp epilogue group
+        # and gate only the A/B TMA warp; disallow multi-group epilogues,
+        # C-input/aux-TMA epilogue loaders, and cp.async A producers.
+        for dep_key, expected in (
+            (TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1),
+            (TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, TCGEN05_AUX_LOAD_MODE_SIMT),
+            ("tcgen05_cp_async_a", False),
+        ):
+            if dep_key in config and config[dep_key] != expected:
+                if not fix_invalid:
+                    raise InvalidConfig(
+                        f"tcgen05_merge_roots with inter-phase dependencies requires "
+                        f"{dep_key}={expected!r}"
+                    )
+                config[dep_key] = expected
 
 
 def _normalize_region_aligned_n(
@@ -1044,6 +1064,8 @@ def _region_split_k_refusal(
     CTA."""
     key = TCGEN05_REGION_SPLIT_K_CONFIG_KEY
     reason = f"{key}[{region}]={split} needs "
+    if config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True and state.region_phase_deps:
+        return reason + "independent merged roots (no inter-phase dependencies)"
     launch = facts.region_launch_config(state, config, region)
     if launch.get("pid_type") not in (
         "persistent_blocked",
@@ -9093,6 +9115,8 @@ def epi_tma_refusal(
     ``region_launch_config`` projects it; its AB ring is priced beside
     the aux rings by the region budgets.
     """
+    if state.member_count > 1:
+        return "requires a single-member matmul"
     if not state.exact_shape_aux_kernel_detected:
         return "requires an exact-shape auxiliary operand in the epilogue chain"
     if not state.exact_aux_tma_provable:
@@ -9741,6 +9765,8 @@ def _normalize_member_group(
         TCGEN05_STRATEGY_CONFIG_KEY: "role_local_monolithic",
         TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: "static_persistent",
         TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 0,
+        TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY: 0,
+        TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: "simt",
         "tcgen05_cluster_n": 1,
         TCGEN05_SPLIT_K_CONFIG_KEY: 1,
         TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 1,

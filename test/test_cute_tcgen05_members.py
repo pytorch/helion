@@ -218,11 +218,35 @@ def test_members_loop_renders_one_cta_and_three_members() -> None:
 
 
 def test_members_loop_refuses_what_it_does_not_render() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def members2_cross_acc(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = w0.size(0)
+        y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tile_m, tile_n in hl.tile([m, n]):
+            acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                xa = x[tile_m, tile_k]
+                acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+                acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+            y0[tile_m, tile_n] = (acc0 + acc1).to(x.dtype)
+            y1[tile_m, tile_n] = acc1.to(x.dtype)
+        return y0, y1
+
     with gb300_target(), forbid_cuda_work():
-        # an epilogue beyond the store of the accumulator: not a members
-        # loop the stacked MMA renders, so it keeps its lowering
-        bound = members2_relu._bind_isolated(_args(2))
-        assert not bound.config_spec.tcgen05.search_enabled
+        # single-anchor unary epilogues now render on the stacked MMA
+        bound_relu = members2_relu._bind_isolated(_args(2))
+        assert bound_relu.config_spec.tcgen05.search_enabled
+        assert bound_relu.config_spec.tcgen05.member_count == 2
+        code_relu = bound_relu.to_code(_pair_config(128))
+        assert "CtaGroup.TWO, (256, 256)" in code_relu
+        # a cross-accumulator combine is not a per-member unary epilogue
+        bound_cross = members2_cross_acc._bind_isolated(_args(2))
+        assert not bound_cross.config_spec.tcgen05.search_enabled
         # a stacked N past one MMA
         bound = members2._bind_isolated(_args(2))
         with pytest.raises(helion.exc.InvalidConfig, match="differs in"):
@@ -992,3 +1016,253 @@ def test_members_loop_prices_single_shared_c_ring() -> None:
     )
     assert smem_off is not None and smem_shared is not None
     assert smem_off == smem_shared
+
+
+def test_members_loop_epilogues_colvec_rowvec_residual_and_swap_ab() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def colvec_gemm2(
+        h: torch.Tensor,
+        wg: torch.Tensor,
+        wu: torch.Tensor,
+        rstd: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, d = h.size()
+        n = wg.size(0)
+        og = torch.empty([m, n], dtype=h.dtype, device=h.device)
+        ou = torch.empty([m, n], dtype=h.dtype, device=h.device)
+        for tm, tn in hl.tile([m, n]):
+            ag = hl.zeros([tm, tn], dtype=torch.float32)
+            au = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(d):
+                ha = h[tm, tk]
+                ag = torch.addmm(ag, ha, wg[tn, tk].T)
+                au = torch.addmm(au, ha, wu[tn, tk].T)
+            r = rstd[tm][:, None]
+            og[tm, tn] = torch.nn.functional.silu(r * ag).to(h.dtype)
+            ou[tm, tn] = (r * au).to(h.dtype)
+        return og, ou
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def qkv_bias_act(
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor,
+        bk: torch.Tensor,
+        bv: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = wq.size(0)
+        oq = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        ok = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        ov = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            aq = hl.zeros([tm, tn], dtype=torch.float32)
+            ak = hl.zeros([tm, tn], dtype=torch.float32)
+            av = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                xa = x[tm, tk]
+                aq = torch.addmm(aq, xa, wq[tn, tk].T)
+                ak = torch.addmm(ak, xa, wk[tn, tk].T)
+                av = torch.addmm(av, xa, wv[tn, tk].T)
+            oq[tm, tn] = torch.nn.functional.silu(aq + bq[tn]).to(x.dtype)
+            ok[tm, tn] = (ak + bk[tn]).to(x.dtype)
+            ov[tm, tn] = torch.relu(av + bv[tn]).to(x.dtype)
+        return oq, ok, ov
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def members2_res(
+        x: torch.Tensor,
+        w0: torch.Tensor,
+        w1: torch.Tensor,
+        r0: torch.Tensor,
+        r1: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = w0.size(0)
+        y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            a0 = hl.zeros([tm, tn], dtype=torch.float32)
+            a1 = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                xa = x[tm, tk]
+                a0 = torch.addmm(a0, xa, w0[tn, tk].T)
+                a1 = torch.addmm(a1, xa, w1[tn, tk].T)
+            y0[tm, tn] = (a0 + r0[tm, tn]).to(x.dtype)
+            y1[tm, tn] = (a1 + r1[tm, tn]).to(x.dtype)
+        return y0, y1
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def members2_alias_out(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = w0.size(0)
+        y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            a0 = hl.zeros([tm, tn], dtype=torch.float32)
+            a1 = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                xa = x[tm, tk]
+                a0 = torch.addmm(a0, xa, w0[tn, tk].T)
+                a1 = torch.addmm(a1, xa, w1[tn, tk].T)
+            y0[tm, tn] = a0.to(x.dtype)
+            y1[tm, tn] = (a1 + y0[tm, tn]).to(x.dtype)
+        return y0, y1
+
+    with gb300_target(), forbid_cuda_work():
+        # 1. Full-tile M=4096 colvec_gemm2: stacked 2-CTA & member-major
+        h4 = torch.empty((4096, 4096), dtype=torch.bfloat16)
+        wg = torch.empty((14336, 4096), dtype=torch.bfloat16)
+        wu = torch.empty((14336, 4096), dtype=torch.bfloat16)
+        ss4 = torch.empty((4096,), dtype=torch.float32)
+        b4 = colvec_gemm2._bind_isolated((h4, wg, wu, ss4))
+        assert b4.config_spec.tcgen05.member_count == 2
+        assert b4.config_spec.tcgen05.member_major_offered
+        assert not b4.config_spec.tcgen05.swap_ab
+        code_stacked = b4.to_code(b4.config_spec.compiler_seed_configs[0])
+        assert "tcgen05_aux" in code_stacked
+        mm_cfg = dict(b4.config_spec.compiler_seed_configs[0].config)
+        mm_cfg["tcgen05_member_major"] = True
+        code_mm = b4.to_code(helion.Config(**mm_cfg))
+        assert "tcgen05_member_idx" in code_mm and "tcgen05_aux" in code_mm
+
+        # 2. Partial-M M=1000 colvec_gemm2: 2-CTA clipped seed only (no invalid 1-CTA seed)
+        h1k = torch.empty((1000, 4096), dtype=torch.bfloat16)
+        ss1k = torch.empty((1000,), dtype=torch.float32)
+        b1k = colvec_gemm2._bind_isolated((h1k, wg, wu, ss1k))
+        seeds1k = b1k.config_spec.compiler_seed_configs
+        assert seeds1k and all(s.config["tcgen05_cluster_m"] == 2 for s in seeds1k)
+        for seed in seeds1k:
+            b1k.config_spec.normalize(dict(seed.config), _fix_invalid=False)
+        code1k = b1k.to_code(seeds1k[0])
+        assert "tcgen05_aux" in code1k
+
+        # 3. Decode M=16 colvec_gemm2: swap_ab 1-CTA member-major with transposed colvec
+        h16 = torch.empty((16, 4096), dtype=torch.bfloat16)
+        ss16 = torch.empty((16,), dtype=torch.float32)
+        b16 = colvec_gemm2._bind_isolated((h16, wg, wu, ss16))
+        assert b16.config_spec.tcgen05.swap_ab
+        assert b16.config_spec.tcgen05.member_count == 2
+        code16 = b16.to_code(b16.config_spec.compiler_seed_configs[0])
+        assert "stride=(0, 1)" in code16 and "tcgen05_aux" in code16
+
+        # 3b. Small-grid partial-M M=300 N=512 colvec_gemm2: _member_seed_configs
+        # must set static_persistent explicitly so 2-CTA seeds survive on high-SM GPUs.
+        h300 = torch.empty((300, 512), dtype=torch.bfloat16)
+        w512 = torch.empty((512, 512), dtype=torch.bfloat16)
+        ss300 = torch.empty((300,), dtype=torch.float32)
+        b300 = colvec_gemm2._bind_isolated((h300, w512, w512, ss300))
+        seeds300 = b300.config_spec.compiler_seed_configs
+        assert seeds300 and all(
+            s.config["tcgen05_persistence_model"] == "static_persistent"
+            for s in seeds300
+        )
+
+        # 3c. FP32-output swapped members with colvec must not use the single-row
+        # scalar colvec fast-path (transposed colvecs vary across MMA N columns).
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def colvec_gemm2_fp32(
+            h: torch.Tensor,
+            wg: torch.Tensor,
+            wu: torch.Tensor,
+            rstd: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m, d = h.size()
+            n = wg.size(0)
+            og = torch.empty([m, n], dtype=torch.float32, device=h.device)
+            ou = torch.empty([m, n], dtype=torch.float32, device=h.device)
+            for tm, tn in hl.tile([m, n]):
+                ag = hl.zeros([tm, tn], dtype=torch.float32)
+                au = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(d):
+                    ha = h[tm, tk]
+                    ag = torch.addmm(ag, ha, wg[tn, tk].T)
+                    au = torch.addmm(au, ha, wu[tn, tk].T)
+                r = rstd[tm][:, None]
+                og[tm, tn] = r * ag
+                ou[tm, tn] = r * au
+            return og, ou
+
+        x16 = torch.empty((16, 512), dtype=torch.bfloat16)
+        b16_f32 = colvec_gemm2_fp32._bind_isolated((x16, w512, w512, ss16))
+        assert b16_f32.config_spec.tcgen05.swap_ab
+        code16_f32 = b16_f32.to_code(b16_f32.config_spec.compiler_seed_configs[0])
+        assert "stride=(0, 1)" in code16_f32
+        assert "[0, 0, 0, cutlass.Int32(_tcgen05_subtile)]" not in code16_f32
+
+        # 4. 3-member QKV + per-member bias + mixed activations (prefill + decode swap_ab)
+        b512 = torch.empty((512,), dtype=torch.bfloat16)
+        bqkv = qkv_bias_act._bind_isolated((x16, w512, w512, w512, b512, b512, b512))
+        assert bqkv.config_spec.tcgen05.swap_ab
+        assert bqkv.config_spec.tcgen05.member_count == 3
+        code_qkv = bqkv.to_code(bqkv.config_spec.compiler_seed_configs[0])
+        assert "stride=(1, 0)" in code_qkv
+
+        # 5. Exact 2-D residual: stacked admitted at M=512 (no aux-TMA search knob),
+        # swap_ab declined at M=16
+        r16 = torch.empty((16, 512), dtype=torch.bfloat16)
+        bres16 = members2_res._bind_isolated((x16, w512, w512, r16, r16))
+        assert not bres16.config_spec.tcgen05.swap_ab
+        x512 = torch.empty((512, 512), dtype=torch.bfloat16)
+        r512 = torch.empty((512, 512), dtype=torch.bfloat16)
+        bres512 = members2_res._bind_isolated((x512, w512, w512, r512, r512))
+        assert bres512.config_spec.tcgen05.member_count == 2
+        assert (
+            "tcgen05_aux_load_mode" not in bres512.config_spec.default_config().config
+        )
+        with pytest.raises(helion.exc.InvalidConfig):
+            bres512.to_code(
+                helion.Config(
+                    **(
+                        dict(bres512.config_spec.compiler_seed_configs[0].config)
+                        | {"tcgen05_aux_load_mode": "epi_tma"}
+                    )
+                )
+            )
+        assert bres512.to_code(bres512.config_spec.compiler_seed_configs[0])
+
+        # 6. Aliasing member output (fresh or argument) in another member's aux
+        # declines the members loop altogether (stacked async TMA stores only
+        # wait on SMEM reuse).
+        balias = members2_alias_out._bind_isolated((x512, w512, w512))
+        assert balias.config_spec.tcgen05.member_count == 1
+        assert "tma_atom_b_m1" not in balias.to_code(
+            balias.config_spec.default_config()
+        )
+
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def members2_arg_out_aux(
+            x: torch.Tensor,
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            y0: torch.Tensor,
+            y1: torch.Tensor,
+            r1: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m, k = x.size()
+            n = w0.size(0)
+            for tm, tn in hl.tile([m, n]):
+                a0 = hl.zeros([tm, tn], dtype=torch.float32)
+                a1 = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    xa = x[tm, tk]
+                    a0 = torch.addmm(a0, xa, w0[tn, tk].T)
+                    a1 = torch.addmm(a1, xa, w1[tn, tk].T)
+                y0[tm, tn] = a0.to(x.dtype)
+                y1[tm, tn] = (a1 + r1[tm, tn]).to(x.dtype)
+            return y0, y1
+
+        y0_arg = torch.empty((512, 512), dtype=torch.bfloat16)
+        y1_arg = torch.empty((512, 512), dtype=torch.bfloat16)
+        barg = members2_arg_out_aux._bind_isolated(
+            (x512, w512, w512, y0_arg, y1_arg, r512)
+        )
+        assert barg.config_spec.tcgen05.member_count == 1
+        assert not barg.config_spec.tcgen05.search_enabled
+        assert "tma_atom_b_m1" not in barg.to_code(
+            helion.Config(block_sizes=[128, 64, 64], pid_type="flat")
+        )

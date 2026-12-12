@@ -100,6 +100,33 @@ def reshaped_tile_row_sum(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True)
+def reshaped_tile_doubled(x: torch.Tensor) -> torch.Tensor:
+    """A 64-wide tile reshaped to a literal width and stored through the
+    tile."""
+    m, n = x.shape
+    out = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 64]):
+        out[tile_m, tile_n] = x[tile_m, tile_n].reshape([tile_m, 64]) * 2
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def reshaped_tile_planes(x: torch.Tensor, through_tile: hl.constexpr) -> torch.Tensor:
+    """The planes of ``x``, one per grid index, each a 64-wide tile reshaped
+    to a literal width and stored through the tile or through ``:``."""
+    m, p, n = x.shape
+    out = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 64]):
+        for plane in hl.grid(p):
+            doubled = x[tile_m, plane, tile_n].reshape([tile_m, 64]) * 2
+            if through_tile:
+                out[tile_m, plane, tile_n] = doubled
+            else:
+                out[tile_m, plane, :] = doubled
+    return out
+
+
+@helion.kernel(static_shapes=True)
 def literal_carry_beside_grid_tile(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """A literal carry holding a 64-wide grid tile through an inner loop."""
     m, n = x.shape
@@ -168,6 +195,24 @@ class TestLiteralDims(RefEagerTestBase, TestCase):
         # the sum found the reduction block of 64 for the tile's dim.
         x = _ints(96, 64)
         self._assert_refused_on_cute(reshaped_tile_row_sum, (x,), x.sum(1))
+
+    def test_tile_reshaped_to_literal_width_and_stored(self) -> None:
+        # The store's index is still the tile.  CuTe looked for it by the
+        # literal the block size had become, gave the tile no thread axis and
+        # wrote the first column of each row's tile.
+        x = _ints(96, 128)
+        _code, result = code_and_output(reshaped_tile_doubled, (x,))
+        torch.testing.assert_close(result, 2 * x)
+
+    def test_scalar_index_beside_tile_of_literal_width(self) -> None:
+        # A grid index keeps no dim of the loaded plane: the tile holds the
+        # literal dim, as it does beside an integer.  CuTe gave the index a
+        # holder and the dim none: it refused the store through the tile and
+        # stored each tile's first element through ``:``.
+        x = _ints(96, 4, 64)
+        _code, result = code_and_output(reshaped_tile_planes, (x, True))
+        torch.testing.assert_close(result, 2 * x)
+        self._assert_refused_on_cute(reshaped_tile_planes, (x, False), 2 * x)
 
     def test_agreeing_literal_dims(self) -> None:
         x, y = _ints(96, 640), _ints(96, 64)

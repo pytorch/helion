@@ -17,6 +17,7 @@ from helion._compiler.pallas.dma import DmaTransfer
 from helion._compiler.pallas.dma import allocate_dma_resources
 from helion._compiler.pallas.dma import async_copy_statements
 from helion._compiler.pallas.plan_tiling import pattern_value_dims
+from helion._compiler.pallas.printer import rounding_stays_a_float
 from helion._compiler.pallas.vmem_scalar_load import classify_vmem_scalar_load
 from helion._compiler.pallas.vmem_scalar_load import emit_vmem_scalar_load
 from helion._compiler.variable_origin import TileEndOrigin
@@ -115,7 +116,13 @@ def load_expr(
         indexing_patterns=patterns,
         tensor_name=arg_name,
     )
-    scalar_load = classify_vmem_scalar_load(state, tensor, parts, patterns)
+    scalar_load = classify_vmem_scalar_load(
+        state,
+        tensor,
+        parts,
+        patterns,
+        [entry for entry in subscript if entry is not None],
+    )
     if scalar_load is None:
         result = expr_from_string(f"{active_name}[{', '.join(parts)}]")
         result = _padded_value_for_load(
@@ -415,8 +422,12 @@ def _tile_mask_term(
         return None
     env = CompileEnvironment.current()
     if env.is_jagged_tile(block_id):
+        # Along this dim: the value may have the tile's size at another
+        # one as well.
         mask_shape = env.jagged_tile_mask_shapes[block_id]
-        expand = state.tile_strategy.jagged_tile_expand_str(mask_shape, sizes)
+        expand = state.tile_strategy.jagged_tile_expand_str(
+            mask_shape, sizes, value_dim
+        )
     elif not _tile_of_a_flattened_loop(state, block_id) and any(
         (size_block_id := env.resolve_block_id(size)) is not None
         and _tile_of_a_flattened_loop(state, size_block_id)
@@ -794,10 +805,37 @@ def scalar_in_tensor_dtype(
     ``jnp.maximum(prev, value)``, the ``jnp.where`` of a compare-and-swap):
     where JAX's promotion of the two gives the tensor's dtype the scalar is
     left as it is (a bool beside anything, an int beside float32, a written
-    int beside any number)."""
+    int beside any number).
+
+    One integer scalar is no int32 in the text: the rounding of a float
+    scalar (``math.floor(s)``) and arithmetic over one, which the printer
+    leaves a float (``printer.rounding_stays_a_float``).  A tensor of
+    integers has no right way to take it from device code: a float32 does
+    not go into a ref of integers; converted, a float saturates where an
+    integer wraps (-3 is 253 in a uint8), arithmetic over it was made in
+    float32 and has lost the integers past 2**24, and one past the int32
+    range gets a value where eager raises.  It is refused by name, in every
+    position (a store, an atomic's operand).  A rounding that a host
+    statement computed is the host's integer, taken as any integer scalar,
+    and a float tensor takes the float."""
     if isinstance(value_arg, torch.Tensor):
         return value
     dtype = tensor.dtype
+    if (
+        not dtype.is_floating_point
+        and dtype != torch.bool
+        and rounding_stays_a_float(value_arg)
+    ):
+        from helion import exc
+
+        assert isinstance(value_arg, torch.SymInt)
+        raise exc.BackendUnsupported(
+            "pallas",
+            f"scalar expression {value_arg._sympy_()} for a tensor of {dtype} "
+            "(the rounding of a float scalar stays a float in device code; "
+            "compute it in a host statement above the device loop and use "
+            "that name)",
+        )
     if isinstance(value_arg, (torch.SymBool, bool)):
         same = promoted or dtype == torch.bool
     elif isinstance(value_arg, torch.SymInt):

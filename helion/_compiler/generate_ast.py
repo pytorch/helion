@@ -1151,7 +1151,11 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     else None
                 ):
                     for item in old_value:
-                        new_list.append(self.visit(item))  # mutation in visit
+                        # Not every item is a node: the key of a dict's
+                        # ``**`` entry is None.
+                        new_list.append(  # mutation in visit
+                            self.visit(item) if isinstance(item, ast.AST) else item
+                        )
             elif isinstance(old_value, ast.AST):
                 fields[field] = self.visit(  # pyrefly: ignore[unsupported-operation]
                     old_value
@@ -1160,6 +1164,12 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                 fields[field] = old_value
         # pyrefly: ignore[bad-return, bad-argument-type]
         return node.new(fields)
+
+    def visit_Global(self, node: ast.Global) -> ast.AST:
+        # The wrapper is another module than the kernel's.  It reads that
+        # module's globals through it, and a name it binds is its own, so
+        # the statement cannot mean here what it means in the kernel.
+        raise exc.StatementNotSupported(type(node).__name__)
 
     @staticmethod
     def _wrap_root_body(
@@ -1178,6 +1188,17 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             assert not node.orelse
 
             assert node._root_id is not None
+            if node._root_id == 0:
+                # The checks of host scalars that nodes of the device loops
+                # ask for (``HostScalarCheck``), before the launch: those of
+                # the operations that the launch is known to reach
+                # (``settle_host_scalar_checks``), in the order the program
+                # reaches them.  No host statement stands between two device
+                # loops, so every such scalar has its value here.
+                for check in self.host_function.device_ir.host_scalar_checks():
+                    self.device_function.host_scalar_check(
+                        check.scalar, check.failure, check.message, check.reached
+                    )
             if len(self.host_function.device_ir.root_ids) == 1:
                 body = self.device_function.body
             else:
@@ -1188,6 +1209,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     self.device_function.set_pid(
                         ForEachProgramID(
                             self.device_function.new_var("pid_shared", dce=False),
+                            pre_wait=CompileEnvironment.current().pdl_pre_wait_roots,
                         )
                     )
                     self.device_function.body.extend(
@@ -1208,6 +1230,10 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                 try:
                     iter_node = node.iter
                     assert isinstance(iter_node, ExtendedAST)
+                    # The loop's call stays the node being processed while
+                    # its setup is generated: a number of the call that code
+                    # generation finds no name for is refused by its argument
+                    # (``HostFunction.refuse_unnamed_root_loop_number``).
                     with iter_node:
                         assert isinstance(iter_node, ast.Call)
                         args = []
@@ -1331,9 +1357,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                         )
             if node._root_id == len(self.host_function.device_ir.root_ids) - 1:
                 if isinstance(self.device_function.pid, ForEachProgramID):
-                    self.device_function.body.extend(
-                        self.device_function.pid.codegen_dispatch()
-                    )
+                    pid = self.device_function.pid
+                    self.device_function.body.extend(pid.codegen_dispatch(pid.pre_wait))
+                    self.device_function.set_pre_wait(pid.codegen_pre_wait())
                 if self.suppressed_lane_names:
                     _drop_dead_lane_derived_assignments(
                         self.device_function.body,
@@ -1619,13 +1645,15 @@ def generate_ast(
     per-pass state of the memory transforms lives on the pass's
     ``GenerateAST`` (``prologue_first_indexing``), so a retry starts it afresh.
     """
+    from .device_ir import refuse_replaced_power_scalars
+
     prefix_length = len(_host_prefix) if _host_prefix is not None else 0
     backend = CompileEnvironment.current().backend
     policy = backend.retry_policy()
     with policy.scope():
         while True:
             try:
-                return _generate_ast(
+                module = _generate_ast(
                     func,
                     config,
                     emit_repro_caller,
@@ -1637,6 +1665,11 @@ def generate_ast(
                     _host_prefix=_host_prefix,
                     _bounded_cache_request=_bounded_cache_request,
                 )
+                # Every replacement that code generation makes has been
+                # made: a power's scalar that one replaced is judged here.
+                with func:
+                    refuse_replaced_power_scalars(func.device_ir)
+                return module
             except policy.signals as signal:
                 # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
                 # and every error propagates from the single pass above.

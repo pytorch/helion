@@ -21,6 +21,8 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import split_view_layout_kernels as layout_kernels
+from helion._testing import split_view_store_kernels
 import helion.language as hl
 
 
@@ -177,6 +179,70 @@ class TestCuteSplitViewConsumers(TestCase):
         with self.assertRaisesRegex(exc.BackendUnsupported, message):
             code_and_output(kernel, args, block_sizes=[32])
 
+    def test_view_beside_another_lane_under_thread_layouts(self) -> None:
+        # The view's dim rides the lane of the block of ``x``'s columns.  A
+        # block that indexes the same thread axis beside it (the planes'
+        # ``:`` with the same explicit thread count, or at the default
+        # config beside a sum of the row) is refused unless every thread
+        # has every coordinate; the other layouts are right.
+        k = layout_kernels
+        x, narrow = k.inputs(DEVICE, 65)
+        half = k.halves(x)
+        pairs = x[:, 1::2].expand(4, 65, 8)
+        two = {"num_threads": [2] * 4, "cute_vector_widths": [1] * 4}
+        for kernel, args, expected, config in (
+            (k.planes_of_halves, (x,), half.expand(4, 65, 8), {}),
+            (k.planes_of_halves, (x,), half.expand(4, 65, 8), {"num_threads": [8] * 4}),
+            # Two threads each walk every pair: the shared axis stays.  So
+            # it does for the quads on two threads of vector width 2.
+            (k.planes_of_pairs, (x,), pairs, two),
+            (
+                k.planes_of_quads,
+                (x,),
+                x[:, 3::4].expand(6, 65, 4),
+                {"num_threads": [2] * 4, "cute_vector_widths": [2] * 4},
+            ),
+            # Two views of two blocks on one axis of four threads, which
+            # have every pair of their coordinates between them.
+            (
+                k.pairs_beside_halves,
+                (x, narrow),
+                x[:, 1::2, None] + narrow[:, None, 2:],
+                {"num_threads": [4] * 5, "cute_vector_widths": [1] * 5},
+            ),
+            (
+                k.halves_beside_a_row,
+                (x, narrow),
+                half[:, :, None] + narrow[:, None, :],
+                {},
+            ),
+        ):
+            with self.subTest(kernel=kernel.fn.__name__, config=config):
+                _code, result = code_and_output(
+                    kernel, args, block_sizes=[32], **config
+                )
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        lane = "meets the lane of block"
+        with self.assertRaisesRegex(exc.BackendUnsupported, lane):
+            code_and_output(k.planes_of_halves, (x,), block_sizes=[32], **two)
+        # The sum owns a thread axis at the default config; with one thread
+        # for it the kernel compiles.
+        self._refused(k.planes_of_scaled_halves, (x,), lane)
+        _code, result = code_and_output(
+            k.planes_of_scaled_halves,
+            (x,),
+            block_sizes=[32],
+            num_threads=[1, 1, 4, 8],
+        )
+        scaled = half * x.sum(-1)[:, None]
+        torch.testing.assert_close(
+            result, scaled.expand(4, 65, 8), rtol=1e-5, atol=1e-5
+        )
+        # Without the planes the store's own ``:`` indexes the sum's axis,
+        # and the address does not read its lane.
+        _code, result = code_and_output(k.scaled_halves, (x,), block_sizes=[32])
+        torch.testing.assert_close(result, scaled, rtol=1e-5, atol=1e-5)
+
     def test_operand_on_another_lane_refused(self) -> None:
         # ``bias[tile, :]`` is distributed by its own full-slice block; the
         # thread holding ``a[c]`` holds ``bias`` at another position.
@@ -243,6 +309,54 @@ class TestCuteSplitViewConsumers(TestCase):
                     result, torch.where(a > 0, a * b, torch.zeros_like(a))
                 )
                 torch.testing.assert_close(hi, b)
+
+    def test_store_beside_a_tensor_index(self) -> None:
+        # Only a store through tiles, ints and ``:`` is re-addressed by the
+        # view's coordinate.  Beside a tensor index a view dim on ``:`` is
+        # refused (``test_cute_split_view_stores.py``); a dim of one element
+        # that ``expand`` broadcasts is no view dim and is stored.
+        cols = torch.randperm(65, device=DEVICE)
+        x = torch.randn([65, 16], device=DEVICE)
+        narrow = torch.randn([65, 2], device=DEVICE)
+        _code, result = code_and_output(
+            split_view_store_kernels.pairs_expanded_through_tile_index,
+            (narrow, cols),
+            block_sizes=[32],
+        )
+        expected = torch.zeros([65, 8], device=DEVICE)
+        expected[cols] = narrow[:, 1:].expand(65, 8)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        _code, result = code_and_output(
+            split_view_store_kernels.behind_int, (x,), block_sizes=[32]
+        )
+        torch.testing.assert_close(result[3], x[:, 8:], rtol=0, atol=0)
+        self.assertEqual(int(result[:3].count_nonzero()), 0)
+
+    def test_one_element_view_dim_broadcast(self) -> None:
+        # A view dim of one element that ``expand``, an element-wise op or
+        # ``torch.where`` widens keeps no coordinate: the store addresses the
+        # ``:`` by its own lanes, not all of it at 0.
+        x = torch.randn([64, 2], device=DEVICE)
+        wide = torch.randn([64, 8], device=DEVICE)
+        w = torch.randn([8], device=DEVICE)
+        _code, result = code_and_output(
+            split_view_store_kernels.pair_column_widened,
+            (x, wide, w),
+            block_sizes=[32],
+        )
+        expected = split_view_store_kernels.pair_column_widened_reference(x, wide, w)
+        for got, want in zip(result, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def test_store_of_fewer_dims_than_its_subscript(self) -> None:
+        # ``hl.store`` broadcasts the view over the leading dims; its own
+        # are the trailing ones, re-addressed by the view's coordinate.
+        x = torch.randn([64, 16], device=DEVICE)
+        _code, (planes, plain) = code_and_output(
+            split_view_store_kernels.over_leading_dims, (x,), block_sizes=[32]
+        )
+        torch.testing.assert_close(planes, x[:, 8:].expand(4, 64, 8), rtol=0, atol=0)
+        torch.testing.assert_close(plain, x[:, 8:], rtol=0, atol=0)
 
     def test_loop_carry_refused(self) -> None:
         # The device loop's body placeholder carries no view coordinates.

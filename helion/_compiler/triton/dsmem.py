@@ -14,7 +14,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..cross_loop_dsmem import CLUSTER_READY
-from ..cross_loop_dsmem import DsmemFallback
+from ..cross_loop_dsmem import DsmemRefusal
 from ..cross_loop_dsmem import config_int
 from ..cross_loop_dsmem import dsmem_transports
 from ..cross_loop_dsmem import send_layout
@@ -89,21 +89,21 @@ def _slab_offsets(
         state, fake_tensor, subscript, for_store=for_store
     )
     if per_dim.has_mask() and for_store:
-        raise transport.fallback("C1: a masked tile")
+        raise transport.refusal("C1: a masked tile")
     if len(subscript) != len(strides):
-        raise transport.fallback("C1: a subscript of new or elided dimensions")
+        raise transport.refusal("C1: a subscript of new or elided dimensions")
     env = CompileEnvironment.current()
     config = state.device_function.config
     # This config's sizes, never a block's size hint: the tile Gluon lays out.
     shape = [config_int(size, config) for size in per_dim.output_size]
     if None in shape:
-        raise transport.fallback("C1: a tile of a size the config leaves dynamic")
+        raise transport.refusal("C1: a tile of a size the config leaves dynamic")
     if not shape and not for_store:
-        raise transport.fallback("C1: a load of one element")
+        raise transport.refusal("C1: a load of one element")
     # One element moves as a tile of one.
     shape_str = state.tile_strategy.shape_str(per_dim.output_size) if shape else "[1]"
-    # The send lays its tile over ``num_warps`` warps (a ring falls back when
-    # it sits in a partition of another count, ``gluon_ring``; a receive takes
+    # The send lays its tile over ``num_warps`` warps (refused when it sits
+    # in a ring partition of another count, ``gluon_ring``; a receive takes
     # its partition's), with the fewest copies of an element and then the most
     # elements a thread the slab's alignment allows (``send_layout``).
     vec, copies = send_layout(
@@ -118,7 +118,7 @@ def _slab_offsets(
         if ranged and not isinstance(k, slice):
             origin = _block_size_origin(k)
             if origin is None:
-                raise transport.fallback("C1: a range that is no tile")
+                raise transport.refusal("C1: a range that is no tile")
             begin = state.codegen.offset_var(
                 _resolve_codegen_block_id(state, origin.block_id)
             )
@@ -158,8 +158,8 @@ def dsmem_store_codegen(
         cache_modifier: ast.AST | None,
     ) -> ast.AST:
         if extra_mask is not None:
-            # Off for every load it feeds.
-            raise DsmemFallback(
+            # Refused for every entry it feeds.
+            raise DsmemRefusal(
                 (transport.index for transport, _ in transports),
                 f"{transports[0][0].name}: C1: a masked store",
             )
@@ -227,7 +227,7 @@ def dsmem_load_codegen(state: CodegenState, codegen_load: LoadCodegen) -> LoadCo
         cache_modifier: ast.AST | None,
     ) -> ast.AST:
         if extra_mask is not None:
-            raise transport.fallback("C1: a masked load")
+            raise transport.refusal("C1: a masked load")
         offsets, _, vec, _, mask = _slab_offsets(
             state, transport, fake_tensor, subscript, store=-1
         )

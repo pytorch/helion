@@ -2486,6 +2486,7 @@ _REDO_HELPER_PREFIXES = (
     "_cute_exact_div_",
     "_cute_join_cast",
     "_cute_copysign",
+    "_cute_hypot",
     "_cute_python_mod",
     "_cute_fp8",
     "_cute_float4_",

@@ -6,6 +6,7 @@ import torch
 
 import helion
 from helion._compat import supports_tensor_descriptor
+from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -276,6 +277,22 @@ def matmul_strided_out(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
         out[tile_m, tile_n.index * 2] = acc * 2.0
+    return out
+
+
+@helion.kernel
+def matmul_minus_sums(
+    x: torch.Tensor, y: torch.Tensor, dim: hl.constexpr
+) -> torch.Tensor:
+    """Each tile of the product minus its sums along ``dim``, kept."""
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.sum(dim, keepdim=True) - acc
     return out
 
 
@@ -901,6 +918,62 @@ class TestEpilogueSubtiling(TestCase):
         expected[:, ::2] = 2.0 * (args[0] @ args[1])
         torch.testing.assert_close(output, expected, atol=1e-1, rtol=1e-2)
         _assert_no_split_codegen(self, code)
+
+    @skipIfRefEager("test checks generated backend code")
+    def test_no_split_through_a_reduction_of_the_split_tile(self):
+        """Split along the column tile, each half would be subtracted from
+        the sum of that half."""
+        args = (
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+        )
+        if _get_backend() == "cute":
+            if not get_cute_mma_support().tcgen05_tf32:
+                self.skipTest(
+                    "without the tf32 MMA atom CuTe lowers this product as a dot "
+                    "over lanes, which was not run"
+                )
+            # With the atom the product is an MMA, and the sum over the
+            # tile's lanes would split the lane loop behind it: refused by
+            # name, with the option and without it.
+            with self.assertRaisesRegex(
+                helion.exc.BackendUnsupported,
+                "'acc_frag' is the accumulator fragment of a matrix product",
+            ):
+                code_and_output(
+                    matmul_minus_sums,
+                    (*args, 1),
+                    block_sizes=[64, 64, 32],
+                    epilogue_subtile=2,
+                )
+            return
+        product = args[0] @ args[1]
+        # One tile along the summed dim, so that eager's sum is the tile's.
+        code, output = code_and_output(
+            matmul_minus_sums, (*args, 1), block_sizes=[64, 64, 32], epilogue_subtile=2
+        )
+        torch.testing.assert_close(
+            output, product.sum(1, keepdim=True) - product, atol=1e-1, rtol=1e-2
+        )
+        _assert_no_split_codegen(self, code)
+
+    @skipIfCute("CuTe refuses a reduction of the product's row tile")
+    @skipIfRefEager("test checks generated backend code")
+    def test_split_through_a_reduction_of_another_tile(self):
+        """The sums along the row tile are the same for both halves of the
+        column tile: that store keeps its pieces."""
+        args = (
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+        )
+        product = args[0] @ args[1]
+        code, output = code_and_output(
+            matmul_minus_sums, (*args, 0), block_sizes=[64, 32, 32], epilogue_subtile=2
+        )
+        torch.testing.assert_close(
+            output, product.sum(0, keepdim=True) - product, atol=1e-1, rtol=1e-2
+        )
+        _assert_split_codegen(self, code, 2)
 
     @onlyBackends("triton")
     @skipIfRefEager("test checks generated backend code")

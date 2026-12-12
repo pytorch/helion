@@ -4,8 +4,12 @@ Reads ``<run>/bench/*.json`` (and the autotune records under
 ``<run>/configs``) and writes ``<run>/report.md`` and ``<run>/report.json``.
 Speedups are ``baseline_us / helion_cute_us`` (>1 means Helion+CuTe is
 faster); ``inductor`` is the fastest of the Inductor compiles a record
-holds (``common.INDUCTOR_IMPLS``: default, coordinate descent and the
-options of ``mode="max-autotune"``). A record of
+holds (``common.INDUCTOR_IMPLS``: default, coordinate descent, coordinate
+descent with multi-kernel reductions, the options of
+``mode="max-autotune"`` and, in the records of benches that
+listed it, the same without Inductor's bounds checks,
+``inductor_noassert``), and the report names which one that was
+(Fastest Inductor compile). A record of
 several bench processes (``campaign.py --bench-repeats``: the aggregate
 ``<point>.json``; its per-process records ``<point>.r<k>.json`` are no rows
 of their own) gives each timing as the median over the processes and each
@@ -97,7 +101,7 @@ which records were timed that way, why the others were not, and that the two
 speedups bracket the hint-free one only where the CuTe config has no such
 hints (``ROTATION_CAVEAT``). Every other number is computed as without them.
 
-Inductor's time is a minimum of up to three compiles' readings, which reads
+Inductor's time is the minimum of its compiles' readings, which reads
 low where they are close. Where bench records hold the figure or the rounds
 and kernel configs to take it from (``common.fastest_inductor``: the
 compiles that ended on the same code pooled, the fastest distinct one
@@ -306,6 +310,233 @@ def tuning_regime_lines(regimes: dict[str, Any]) -> list[str]:
     return lines
 
 
+def polish_status(record: dict[str, Any]) -> str:
+    """What the cache-hint polish did to an autotune record (``polish.py``):
+    ``polished`` (the record's kernels hold the moves it accepted),
+    ``unchanged`` (it ran and accepted none), ``discarded`` (foreign GPU
+    work reached it, ``polish.sampled_for_foreign_work``), ``not eligible``,
+    ``error``, or ``searched`` for a record without a polish: one made
+    before the step existed, with ``--no-polish``, or outside the port
+    regime. Every record but a ``polished`` one holds the picks of its
+    searches."""
+    return record.get("polish", {}).get("status", "searched")
+
+
+def cache_hint_polishes(autotunes: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the cache-hint polish did to the run's autotune records
+    (``polish_status``), per backend: ``records`` counts them by status;
+    ``polished`` names (``<repro>__<shape>__<backend>``) the ports whose
+    kernels hold accepted moves, each with those moves (the move, its gains
+    in the two standard readings and the swept one, and the margins they
+    cleared); ``errors`` the ports whose polish ended in an error, with the
+    last line of what it says; ``discarded`` the ports whose polish foreign
+    GPU work reached, with why (their records hold the searches' picks and
+    count as their jobs' samples say); ``output_check_failures`` the moves
+    whose outputs differed from the searched picks' (a policy that changes
+    a value changed more than a hint: the order of a reduction's adds, or a
+    compiler defect), by port; ``move_errors`` the moves that did not build
+    or could not be read, by port (a polish whose moves all fail that way
+    still ends ``unchanged``: a policy of the search space that does not
+    build, or a harness path that broke, shows here). Provisional records
+    are left out."""
+    records: dict[str, dict[str, int]] = {}
+    polished: dict[str, list[dict[str, Any]]] = {}
+    errors: dict[str, str] = {}
+    discarded: dict[str, str] = {}
+    failures: dict[str, list[str]] = {}
+    move_errors: dict[str, list[str]] = {}
+    for record in autotunes:
+        if record.get("provisional"):
+            continue
+        status = polish_status(record)
+        by_status = records.setdefault(record["backend"], {})
+        by_status[status] = by_status.get(status, 0) + 1
+        log = record.get("polish", {})
+        point = f"{record['repro']}__{record['shape']}__{record['backend']}"
+        if status == "polished":
+            polished[point] = [
+                {
+                    "move": move["move"],
+                    "gains": [reading["gain"] for reading in move["readings"]],
+                    "margins": move["margins"],
+                }
+                for move in log["accepted"]
+            ]
+        if status == "error":
+            text = (log.get("error") or log.get("reason") or "").strip()
+            errors[point] = text.splitlines()[-1] if text else ""
+        if status == "discarded":
+            discarded[point] = log.get("reason", "")
+        if log.get("output_check_failures"):
+            failures[point] = [
+                f"{failure['move']}: {failure['error']}"
+                for failure in log["output_check_failures"]
+            ]
+        failed = [
+            f"{move['move']}: {move['decision']}: {move.get('error', '')}"
+            for stage in log.get("stages", [])
+            for move in stage["moves"]
+            if move.get("decision", "").startswith("error: ")
+        ]
+        if failed:
+            move_errors[point] = failed
+    return {
+        "records": records,
+        "polished": polished,
+        "errors": errors,
+        "discarded": discarded,
+        "output_check_failures": failures,
+        "move_errors": move_errors,
+    }
+
+
+def polish_activity(record: dict[str, Any]) -> tuple[str, list[str]] | None:
+    """What the activity samples of a cache-hint polish say against a
+    record, for the report's lists of records: ``("contaminated", the
+    processes)``, ``("unsampled", [])`` for a polish made without the
+    sampling or ``("uncovered", [why])``, as the record's own samples sort
+    it into those lists; None when they say nothing. A polish's samples are
+    of its own stretch, and they count only where it moved the record's
+    kernels (``common.activity_issue``)."""
+    polish = record.get("polish") or {}
+    if polish.get("status") != "polished":
+        return None
+    if polish.get("foreign_gpu_activity") is None:
+        return "unsampled", []
+    processes = common.foreign_activity(polish)
+    if processes:
+        return "contaminated", [
+            f"during its cache-hint polish: {process}" for process in processes
+        ]
+    if processes is None:
+        issue = common.activity_coverage_issue(polish)
+        return "uncovered", [f"its cache-hint polish: {issue}"]
+    return None
+
+
+def activity_list(
+    record: dict[str, Any], include_unsampled: bool
+) -> tuple[str, list[str]] | None:
+    """The report's list for a record by its foreign GPU activity:
+    ``("contaminated", the processes)``, ``("unsampled", [])`` for one made
+    without the sampling, or ``("uncovered", [why])``; None for a record
+    that stands. A record is in one list, and the lists say what
+    ``common.activity_issue`` counts: the contaminated and the uncovered
+    records are left out, the unsampled ones unless ``include_unsampled``.
+    A record's own samples sort it; one that they leave standing, or that
+    counts without samples, can fall to those of its cache-hint polish
+    (``polish_activity``)."""
+    found = common.foreign_activity(record)
+    if record.get("contaminated") and "aggregate" in record:
+        # No process of the repeated bench was clean.
+        found = [*(found or []), f"all {processes(record)} bench processes"]
+    elif record.get("contaminated"):
+        attempts = len(record.get("contaminated_attempts", []))
+        found = [*(found or []), f"the cleanest of {attempts} attempts"]
+    if found:
+        return "contaminated", found
+    unsampled = found is None and record.get("foreign_gpu_activity") is None
+    if unsampled and not include_unsampled:
+        return "unsampled", []
+    if found is None and not unsampled:
+        return "uncovered", [common.activity_coverage_issue(record) or ""]
+    polish = polish_activity(record)
+    if polish is None and unsampled:
+        return "unsampled", []
+    return polish
+
+
+def cache_hint_polish_lines(polishes: dict[str, Any]) -> list[str]:
+    """The report's section on ``cache_hint_polishes``; nothing for a run
+    none of whose autotune records was polished or tried."""
+    tried = [
+        backend
+        for backend, by_status in polishes["records"].items()
+        if set(by_status) != {"searched"}
+    ]
+    if not tried:
+        return []
+    lines = [
+        "## Cache-hint polish",
+        "",
+        (
+            "What the polish of cache hints on the port's own replay did to "
+            "the autotune records (`polish.py`; README, How a port is tuned): "
+            "a `polished` record's kernels hold the moves it accepted, every "
+            "other record the picks of its searches (`searched`: no polish "
+            "ran on it)."
+        ),
+        "",
+    ]
+    for backend, by_status in sorted(polishes["records"].items()):
+        lines.append(
+            f"- {backend}: "
+            + ", ".join(
+                f"{count} record(s) `{status}`"
+                for status, count in sorted(by_status.items())
+            )
+            + "."
+        )
+    lines.append("")
+    if polishes["polished"]:
+        lines += [
+            (
+                "Polished ports and the moves they hold (gains over the incumbent "
+                "in the two standard readings and behind the pin release):"
+            ),
+            "",
+        ]
+        for point, moves in sorted(polishes["polished"].items()):
+            for move in moves:
+                gains = " / ".join(f"{100 * gain:+.2f}%" for gain in move["gains"])
+                lines.append(f"- {point}: {move['move']} ({gains})")
+        lines.append("")
+    if polishes["errors"]:
+        lines += ["Polishes that ended in an error (the searches' picks stand):", ""]
+        lines += [
+            f"- {point}: {error}" for point, error in sorted(polishes["errors"].items())
+        ]
+        lines.append("")
+    if polishes["discarded"]:
+        lines += [
+            (
+                "Polishes discarded: another process computed on the GPU "
+                "during them, or their activity samples do not cover them "
+                "(the searches' picks stand and the records count as their "
+                "jobs' samples say; `polish.py` polishes such a record again):"
+            ),
+            "",
+        ]
+        lines += [
+            f"- {point}: {why}" for point, why in sorted(polishes["discarded"].items())
+        ]
+        lines.append("")
+    if polishes["output_check_failures"]:
+        lines += [
+            (
+                "Moves whose outputs differed from the searched picks' (rejected: "
+                "the policy changed more than a hint, the order of a "
+                "reduction's adds or a compiler defect):"
+            ),
+            "",
+        ]
+        for point, moves in sorted(polishes["output_check_failures"].items()):
+            lines += [f"- {point}: {move}" for move in moves]
+        lines.append("")
+    if polishes["move_errors"]:
+        lines += [
+            (
+                "Moves that did not build or could not be read (not tried "
+                "further; a polish all of whose moves fail so ends `unchanged`):"
+            ),
+            "",
+        ]
+        for point, moves in sorted(polishes["move_errors"].items()):
+            lines += [f"- {point}: {move}" for move in moves]
+        lines.append("")
+    return lines
+
+
 def processes(record: dict[str, Any]) -> int:
     """How many bench processes a record is of: one, or those an aggregate
     record counts (``common.aggregate_bench_records``)."""
@@ -350,6 +581,22 @@ def impl_times(
     ]
 
 
+def ran_in_a_process(record: dict[str, Any], impl: str) -> bool:
+    """Whether an Inductor compile of a record ran and passed the gate
+    (``usable``) in at least one process: the record's one, or one of an
+    aggregate's, whose compiles count process by process (``impl_times``)."""
+    info = record["impls"].get(impl) or {}
+    if "aggregate" not in record:
+        return usable(info)
+    per_process = info.get("per_process")
+    return per_process is not None and any(
+        usable({"status": status, "numerics_pass": passed})
+        for status, passed in zip(
+            per_process["status"], per_process["numerics_pass"], strict=True
+        )
+    )
+
+
 def debiased_baseline(record: dict[str, Any], metric: str) -> list[float | None]:
     """The de-biased fastest Inductor compile's time in each process of a
     record (``common.fastest_inductor``: the baseline without what choosing
@@ -390,6 +637,100 @@ def with_fastest_inductor(record: dict[str, Any], path: Path) -> dict[str, Any]:
             per_process.append(common.fastest_inductor(json.loads(held)["impls"]))
         record["fastest_inductor_per_process"] = per_process
     return record
+
+
+def fastest_compiles(
+    compiles: dict[str, list[float | None]],
+) -> tuple[list[float | None], list[str | None]]:
+    """Inductor's baseline in each process of a record, and the compile it
+    is the timing of: ``compiles`` are the usable timings of each compile
+    by process (``impl_times``), and the baseline is the smallest of them.
+    Equal timings name the first compile in the order of ``compiles``; a
+    process without a usable compile has neither."""
+    names = list(compiles)
+    baseline: list[float | None] = []
+    fastest: list[str | None] = []
+    for process in zip(*compiles.values(), strict=True):
+        timed = [
+            (time, place) for place, time in enumerate(process) if time is not None
+        ]
+        time, place = min(timed) if timed else (None, None)
+        baseline.append(time)
+        fastest.append(None if place is None else names[place])
+    return baseline, fastest
+
+
+def fastest_compile_counts(names: list[str | None]) -> str:
+    """The compiles that were the fastest in a record's processes, in a
+    cell: the compile's name for one process or where every process agrees,
+    else each with the number of processes it was the fastest in."""
+    counts = collections.Counter(
+        "none usable" if name is None else name for name in names
+    )
+    if len(counts) == 1:
+        return next(iter(counts))
+    return ", ".join(
+        f"{name} {count}/{len(names)}" for name, count in counts.most_common()
+    )
+
+
+def fastest_compile_lines(rows: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """The report's section on which Inductor compile each kernel's baseline
+    is (``fastest_compiles``): how many processes each compile was the
+    fastest in by ``cold_us``, then a row per kernel with the compile by
+    ``cold_us`` and by ``bb_us`` (each timer's ratio is over its own
+    fastest). Nothing for a run without a usable Inductor timing."""
+    cold = sorted(rows["cold_us"], key=operator.itemgetter("repro", "shape"))
+    by_bb = {(r["repro"], r["shape"]): r["fastest_compile"] for r in rows["bb_us"]}
+    totals = collections.Counter(
+        name for r in cold for name in r["fastest_compile"] if name is not None
+    )
+    if not totals:
+        return []
+    share = ", ".join(
+        f"`{impl}` in {totals[impl]}" for impl in common.INDUCTOR_IMPLS if totals[impl]
+    )
+    intro = (
+        "Inductor's time is that of the fastest of its compiles in each "
+        "bench process (`common.INDUCTOR_IMPLS`, those the bench timed). "
+        f"By `cold_us` that was {share} of the {sum(totals.values())} bench "
+        "processes with a usable compile."
+    )
+    # The kernels that have inductor_noassert among their compiles, where a
+    # bench of the run listed it.
+    decided = collections.Counter(r["noassert"] for r in cold if "noassert" in r)
+    if decided:
+        intro += (
+            f" `{common.NOASSERT_IMPL}`, the options of `inductor_max` without "
+            f"Inductor's bounds checks, is one of the compiles of "
+            f"{decided['kept']} kernel(s). {decided['left out']} kernel(s) "
+            "whose bench listed it have no bounds check in Inductor's kernels, "
+            "so it was left out there (`bench.py --noassert`; README, "
+            "Inductor's bounds checks)."
+        )
+        if decided["failed"]:
+            intro += (
+                f" On {decided['failed']} kernel(s) it did not run or failed "
+                "the numerics gate in every bench process (numerics column): "
+                "their baseline is of the other compiles."
+            )
+    lines = [
+        "## Fastest Inductor compile",
+        "",
+        intro + " Per kernel (of a repeated bench, each compile with the processes "
+        "it was the fastest in):",
+        "",
+        "| repro | shape | fastest by cold_us | fastest by bb_us |",
+        "|---|---|---|---|",
+    ]
+    lines += [
+        f"| {r['repro']} | {r['shape']}"
+        f" | {fastest_compile_counts(r['fastest_compile'])}"
+        f" | {fastest_compile_counts(by_bb[r['repro'], r['shape']])} |"
+        for r in cold
+    ]
+    lines.append("")
+    return lines
 
 
 def middle(values: list[float | None]) -> float | None:
@@ -477,19 +818,15 @@ def summarize(
             issues[f"{backend} autotune"] = issue
     # Each implementation's timing in each process of the record (one, or
     # those of an aggregate); Inductor's is the fastest of its compiles
-    # (default, coordinate descent, max-autotune) in that process, of those
-    # that are usable there.
+    # (default, coordinate descent, max-autotune and, where the bench
+    # listed it, max-autotune without the bounds checks) in that process,
+    # of those that are usable there.
     compiles = {
         impl: impl_times(record, impl, metric) for impl in common.INDUCTOR_IMPLS
     }
+    baseline, fastest = fastest_compiles(compiles)
     times: dict[str, list[float | None]] = {
-        "inductor": [
-            min(usable_times) if usable_times else None
-            for usable_times in (
-                [t for t in process if t is not None]
-                for process in zip(*compiles.values(), strict=True)
-            )
-        ],
+        "inductor": baseline,
         # The same baseline without the bias of choosing the fastest of
         # noisy readings; beside the headline, which stays the minimum.
         "inductor_debiased": debiased_baseline(record, metric),
@@ -509,7 +846,21 @@ def summarize(
         "total_bytes": record.get("total_bytes"),
         **{impl: middle(values) for impl, values in times.items()},
         "processes": processes(record),
+        # Which compile that baseline is, in each process.
+        "fastest_compile": fastest,
     }
+    # Where the bench's listing named inductor_noassert: whether the record
+    # holds that compile and a baseline can take it ("kept": it ran and
+    # passed the gate in at least one process), holds it without that
+    # ("failed": an error, as for a kernel that came back with its checks,
+    # or a failed gate, in every process), or the bench left it out because
+    # no Inductor kernel of the point holds a bounds check (bench.py's
+    # noassert). A record whose listing did not name it says nothing.
+    if common.NOASSERT_IMPL in record["impls"]:
+        ran = ran_in_a_process(record, common.NOASSERT_IMPL)
+        row["noassert"] = "kept" if ran else "failed"
+    elif record.get("noassert", {}).get("left_out"):
+        row["noassert"] = "left out"
 
     def speedup(impl: str, base: str) -> tuple[float | None, list[float]]:
         """``base`` time over ``impl`` time: the ratio in each process, and
@@ -547,16 +898,28 @@ def summarize(
         row["cute_of_sol"] = row["memcopy"] / cute
     if row["inductor"] and row["memcopy"]:
         row["inductor_of_sol"] = row["memcopy"] / row["inductor"]
+    # The compiles a row names: those of the default listing, timed or not,
+    # and inductor_noassert where the record holds it, so that the row of a
+    # record without it is what it was before that compile existed.
+    listed = [
+        impl
+        for impl in common.INDUCTOR_IMPLS
+        if impl in common.DEFAULT_INDUCTOR_IMPLS or impl in record["impls"]
+    ]
     row["numerics"] = {
         impl: verdict(record["impls"].get(impl) or {})
         for impl in common.GATED_IMPLS
+        # Of the Inductor compiles those the row names (listed), and
         # helion.inductor's code only where the bench timed it: the cold
         # compile is opt-in, and a point without pinned code skips it.
-        if impl not in common.OPT_IN_IMPLS
-        or (record["impls"].get(impl) or {}).get("status") not in (None, "skipped")
+        if (impl in listed or impl not in common.INDUCTOR_IMPLS)
+        and (
+            impl not in common.OPT_IN_IMPLS
+            or (record["impls"].get(impl) or {}).get("status") not in (None, "skipped")
+        )
     }
     kernels = {}
-    for impl in (*common.INDUCTOR_IMPLS, "helion_cute", "helion_triton"):
+    for impl in (*listed, "helion_cute", "helion_triton"):
         info = record["impls"].get(impl) or {}
         kernels[impl] = [k["name"] for k in info.get("kernels", [])]
     row["kernels"] = kernels
@@ -1128,7 +1491,6 @@ def main() -> None:
     provisional: list[str] = []
     for kind, recs in (("bench", records), ("autotune", autotunes)):
         for rec in recs:
-            found = common.foreign_activity(rec)
             name = f"{rec['repro']}__{rec['shape']}"
             if kind == "autotune":
                 name += f"__{rec['backend']}"
@@ -1137,18 +1499,13 @@ def main() -> None:
                 continue
             if rec.get("reused_from"):
                 reused.append(name)
-            if rec.get("contaminated") and "aggregate" in rec:
-                # No process of the repeated bench was clean.
-                found = [*(found or []), f"all {processes(rec)} bench processes"]
-            elif rec.get("contaminated"):
-                attempts = len(rec.get("contaminated_attempts", []))
-                found = [*(found or []), f"the cleanest of {attempts} attempts"]
-            if found:
-                contaminated[kind][name] = found
-            elif found is None and rec.get("foreign_gpu_activity") is None:
+            listed = activity_list(rec, args.include_unsampled)
+            if listed is not None and listed[0] == "contaminated":
+                contaminated[kind][name] = listed[1]
+            elif listed is not None and listed[0] == "unsampled":
                 unsampled[kind].append(name)
-            elif found is None:
-                uncovered[kind][name] = common.activity_coverage_issue(rec) or ""
+            elif listed is not None:
+                uncovered[kind][name] = listed[1][0]
     # The gate's reference is the eager module when its float64 run failed
     # (common.AnchoredGate): ops without float64 kernels, or anything else.
     eager_reference = {
@@ -1353,6 +1710,8 @@ def main() -> None:
         lines.append("")
     regimes = tuning_regimes(autotunes)
     lines += tuning_regime_lines(regimes)
+    polishes = cache_hint_polishes(autotunes)
+    lines += cache_hint_polish_lines(polishes)
     counted = "counted" if args.include_unsampled else "left out of the aggregates"
     lines += [
         "## Foreign GPU activity",
@@ -1437,6 +1796,7 @@ def main() -> None:
         if not left:
             lines.append("- none")
         lines += ["", ROTATION_CAVEAT, ""]
+    lines += fastest_compile_lines(rows)
     picks = inductor_config_lines(rows["cold_us"])
     if picks:
         lines += [
@@ -1449,6 +1809,15 @@ def main() -> None:
                 "tunes `inductor_cd`, `inductor_cdmk` and `inductor_max` again "
                 "in every bench process, and its pick moves a reading (README, "
                 "Baseline)."
+                + (
+                    " So it does `inductor_noassert`, the options of "
+                    "`inductor_max` without Inductor's bounds checks."
+                    if any(
+                        common.NOASSERT_IMPL in r["inductor_configs"]
+                        for r in rows["cold_us"]
+                    )
+                    else ""
+                )
             ),
             "",
             *picks,
@@ -1550,6 +1919,7 @@ def main() -> None:
         "reused": reused,
         "provisional": provisional,
         "tuning_regimes": regimes,
+        "cache_hint_polishes": polishes,
         "contaminated": contaminated,
         "unsampled": unsampled,
         "uncovered": uncovered,

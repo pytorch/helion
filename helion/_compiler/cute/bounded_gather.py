@@ -242,7 +242,7 @@ def indexed_load_shapes(
         index.meta.get("val") if isinstance(index, Node) else index for index in indices
     ]
     if env.should_broadcast_tensor_indexers(fake_indices):
-        if all(tensor.ndim == 1 for tensor in tensors.values()):
+        if env.tensor_indexers_are_cartesian(list(tensors.values())):
             # Multiple 1D indexers use the existing Cartesian convention.
             result = tuple(shape[0] for shape in logical.values())
         else:

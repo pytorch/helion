@@ -21,6 +21,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import re
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -34,6 +35,8 @@ from triton.experimental.gluon.language._layouts import AutoLayout
 from triton.experimental.gluon.language._layouts import SliceLayout
 from triton.experimental.gluon.language._semantic import GluonSemantic
 import triton.language as tl
+
+from .prefetch import PREFETCH_ASMS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -128,6 +131,18 @@ _WRITES = 0
 def _wrote() -> None:
     global _WRITES
     _WRITES += 1
+    _ordered()
+
+
+# Ordering points traced so far: the writes, and the calls and volatile loads that may wait
+# (a callee traced once is a bare call after, its writes uncounted): a load re-issues only
+# before the next (``_reload_into``).
+_ORDERS = 0
+
+
+def _ordered() -> None:
+    global _ORDERS
+    _ORDERS += 1
 
 
 @dataclasses.dataclass
@@ -137,6 +152,9 @@ class _Meta:
     ai: _AI | None = None  # integer and pointer values
     consumed: bool = False  # an auto value already has its one consumer
     writes: int | None = None  # a replayable value reading memory: _WRITES then
+    # a concrete load's (pointer, mask, other, flags, block, _ORDERS then): re-issued in a
+    # wider layout (``_reload_into``)
+    reload: tuple | None = None
 
     def consume(self) -> None:
         if _JOURNAL is not None:
@@ -216,6 +234,8 @@ _STATE: dict[int, _Meta] = {}
 # (semantic, argument values) of the calls whose callees are being traced.
 _CALLERS: list[tuple[Any, list[Any]]] = []
 _POPULARITY: collections.Counter[Any] = collections.Counter()
+# Layouts a global access was coalesced into (Triton's anchors).
+_ANCHORS: set[Any] = set()
 
 
 class HelionGluonSemantic(GluonSemantic):
@@ -228,6 +248,7 @@ class HelionGluonSemantic(GluonSemantic):
         # which ``_consume`` hands it back unchanged.
         self.operands: frozenset[int] = frozenset()
         self.popularity = _POPULARITY  # values produced per concrete layout
+        self.anchors = _ANCHORS
         self.workers: list[list[Any]] = []  # warp_specialize partitions' arguments
 
     # ---- metadata ------------------------------------------------------------
@@ -535,22 +556,35 @@ class HelionGluonSemantic(GluonSemantic):
         size: Callable[[Any], int] = _nbytes,
         memo: dict[int, int] | None = None,
         depth: int = 0,
+        target: Any = None,
     ) -> int:
         """What putting concrete ``x`` in another layout converts, by ``size``
         (register bytes; a pointer tensor's re-coalescing counts elements): ``x``
         itself, or, re-emitting its recipe (Triton's backward rematerialization),
         its operands' if less.  A creation or a shared-memory read converts
         nothing (it is re-created there); so a narrow load cast up converts
-        before the cast, and a broadcast converts its source."""
+        before the cast, and a broadcast converts its source.  Into ``target``, a
+        load that layout widens is re-issued there (``_reload_into``): its pointer,
+        mask and other convert instead."""
         if not _is_block(x) or _is_auto(x):
             return 0
         memo = {} if memo is None else memo
         key = x.handle.id()
         if key not in memo:
             # A concrete value's recipe is a rematerializable op's (``_note``).
-            recipe = self.meta.get(key, _Meta()).recipe
+            m = self.meta.get(key, _Meta())
+            recipe = m.recipe
             own = size(x)
-            if recipe is None or depth >= _REMAT_DEPTH:
+            if recipe is None and self._reload_into(x, target) and depth < _REMAT_DEPTH:
+                memo[key] = min(
+                    own,
+                    sum(
+                        self._convert_cost(a, size, memo, depth + 1, target)
+                        for a in m.reload[:3]  # pyrefly: ignore [unsupported-operation]
+                        if _is_block(a)
+                    ),
+                )
+            elif recipe is None or depth >= _REMAT_DEPTH:
                 memo[key] = own
             elif recipe[0] in _REBUILT:
                 memo[key] = 0
@@ -558,7 +592,7 @@ class HelionGluonSemantic(GluonSemantic):
                 memo[key] = min(
                     own,
                     sum(
-                        self._convert_cost(a, size, memo, depth + 1)
+                        self._convert_cost(a, size, memo, depth + 1, target)
                         for a in tree_leaves(recipe[1:3])
                     ),
                 )
@@ -609,9 +643,21 @@ class HelionGluonSemantic(GluonSemantic):
             return self._adopt(self._consume(x), layout)
         if x.type.layout == layout:
             return x
-        if self._convert_cost(x) >= _nbytes(x):
+        if self._convert_cost(x, target=layout) >= _nbytes(x):
             return super().convert_layout(x, layout)
-        name, args, kwargs, idx = self.meta[x.handle.id()].recipe  # pyrefly: ignore [not-iterable]
+        m = self.meta[x.handle.id()]
+        if m.recipe is None:  # a load ``layout`` widens (``_reload_into``)
+            assert m.reload is not None
+            ptr, mask, other, flags = m.reload[:4]
+            ptr, mask, other = (self.remat(a, layout) for a in (ptr, mask, other))
+            return self._loaded(
+                GluonSemantic.load(self, ptr, mask, other, *flags),
+                ptr,
+                mask,
+                other,
+                flags,
+            )
+        name, args, kwargs, idx = m.recipe  # pyrefly: ignore [not-iterable]
         if name in _REBUILT:
             # Its arguments but the layout, then ``layout``.
             keep = {"full": 3, "shared_load": 1}.get(name, 2)
@@ -630,25 +676,44 @@ class HelionGluonSemantic(GluonSemantic):
 
     def unify(self, args: Any) -> Any:
         """One layout for the concrete tensor operands of an elementwise op: the one
-        whose others convert the fewest bytes (``_convert_cost``), else the layout
-        more values have."""
+        whose others convert the fewest bytes (``_convert_cost``), else (as Triton,
+        whose layouts propagate from its coalesced memory accesses) a layout a global
+        access took, if one of the operands' layouts gives its access a vector
+        (``_vector_anchor``), else the layout more values have."""
         blocks = [x for x in args if _is_block(x) and not _is_auto(x)]
         layouts = list(dict.fromkeys(x.type.layout for x in blocks))
         if len(layouts) <= 1:
             return args
-        memo: dict[int, int] = {}
+        memos: dict[Any, dict[int, int]] = {}
+        vector = any(self._vector_anchor(layout) for layout in layouts)
         lead = min(
             layouts,
             key=lambda layout: (
                 sum(
-                    self._convert_cost(x, memo=memo)
+                    self._convert_cost(
+                        x, memo=memos.setdefault(layout, {}), target=layout
+                    )
                     for x in blocks
                     if x.type.layout != layout
                 ),
+                vector and layout not in self.anchors,
                 -self.popularity[layout],
             ),
         )
         return [self.remat(x, lead) if any(x is y for y in blocks) else x for x in args]
+
+    def _vector_anchor(self, layout: Any) -> bool:
+        """Whether ``layout`` is one a global access took that gives each thread more
+        than one contiguous element of the access (along its fastest dimension), a
+        vector a conversion would narrow. Accesses of one element per thread keep no
+        width to protect: among their layouts and derived ones, popularity decides (a
+        128-element load spread over 4 warps beside a reduction's row that each warp
+        holds whole keeps the row's layout, and the reductions after it in a warp)."""
+        if layout not in self.anchors:
+            return False
+        if not isinstance(layout, gl.BlockedLayout):
+            return True
+        return layout.size_per_thread[next(iter(layout.order))] > 1
 
     def binary_op_sanitize_overflow_impl(
         self, lhs: Any, rhs: Any, binary_op: Any
@@ -663,18 +728,45 @@ class HelionGluonSemantic(GluonSemantic):
     def where(self, condition: Any, x: Any, y: Any) -> Any:
         return super().where(*self.unify([condition, x, y]))
 
-    def seed_default(self, args: Any) -> Any:
-        """Triton's default layout for a side-effecting op whose tensor operands are all auto."""
+    def seed_default(self, args: Any, warp_first: bool = False) -> Any:
+        """Triton's default layout for a side-effecting op whose tensor operands are all auto;
+        with ``warp_first``, the copies a small operand's layout gives several threads stay in
+        lanes of one warp (``_warp_first``)."""
         tensors = [x for x in args if _is_block(x)]
         if not tensors or not all(_is_auto(x) for x in tensors):
             return args
         args = self._consume(list(args))
-        return [
-            self._adopt(x, default_layout(_shape(x), self._warps()))
-            if _is_block(x)
-            else x
-            for x in args
-        ]
+
+        def layout(x: Any) -> Any:
+            lay = default_layout(_shape(x), self._warps())
+            return self._warp_first(lay, _shape(x)) if warp_first else lay
+
+        return [self._adopt(x, layout(x)) if _is_block(x) else x for x in args]
+
+    def _warp_first(self, layout: Any, shape: list[int]) -> Any:
+        """``layout`` with no warp holding a copy of another warp's elements: each warp basis
+        that moves no element (a copy across warps) is traded for the highest lane basis that
+        does, so the same elements are spread over the warps and the copies sit in lanes of
+        one warp; ``layout`` itself when no warp holds a copy (or no lane basis is left to
+        trade: fewer elements than warps).  For per-element side effects that a copy repeats
+        (an ``hl.prefetch``: a warp merges equal lanes into one issue, warps do not)."""
+        ll = gl._unwrap_if_constexpr(self.to_linear_layout(layout, shape))
+        warps = [list(b) for b in ll.warp_bases]  # pyrefly: ignore [missing-attribute]
+        lanes = [list(b) for b in ll.lane_bases]  # pyrefly: ignore [missing-attribute]
+        copies = [i for i, b in enumerate(warps) if not any(b)]
+        moving = [j for j, b in enumerate(lanes) if any(b)]
+        pairs = list(zip(copies[::-1], moving[::-1], strict=False))
+        if not pairs:
+            return layout
+        for i, j in pairs:
+            warps[i], lanes[j] = lanes[j], [0] * len(shape)
+        return gl.DistributedLinearLayout(
+            [list(b) for b in ll.reg_bases],  # pyrefly: ignore [missing-attribute]
+            lanes,
+            warps,
+            [list(b) for b in ll.block_bases],  # pyrefly: ignore [missing-attribute]
+            list(shape),
+        )
 
     def _join(self, args: list[Any]) -> list[Any]:
         """``unify``, then the auto tensor operands adopt that layout."""
@@ -808,7 +900,66 @@ class HelionGluonSemantic(GluonSemantic):
             # Gluon infers a reduce operand only from a matching slice layout: seed it here (Triton's default).
             lay = default_layout(_shape(inputs[0]), self._warps())
             inputs = [self._adopt(x, lay) for x in inputs]
+        if inputs and (lay := self._reduce_layout(inputs, axis, region_builder_fn)):
+            # The results stay in the slice of ``lay``: their consumers' ``unify``
+            # places any conversion (operands rebuilt in ``lay``, as loads are,
+            # follow them there).
+            inputs = [self.remat(x, lay) for x in inputs]
         return super().reduction(inputs, axis, region_builder_fn)
+
+    def _reduce_layout(
+        self, inputs: list[Any], axis: int | None, region_builder_fn: Any
+    ) -> Any:
+        """The layout ``inputs`` reduce over ``axis`` in (``_reduce_bases``), or
+        None for their own."""
+        if axis is None:
+            return None
+        shape = _shape(inputs[0])
+        ll = gl._unwrap_if_constexpr(
+            self.to_linear_layout(inputs[0].type.layout, shape)
+        )
+        regs, lanes = ll.reg_bases, ll.lane_bases  # pyrefly: ignore [missing-attribute]
+        crossing = any(b[axis] for b in ll.warp_bases)  # pyrefly: ignore [missing-attribute]
+        bases = _reduce_bases(regs, lanes, axis, False, crossing)
+        if bases and all(b[axis] for b in lanes):
+            redux = self._redux(inputs, axis, region_builder_fn)
+            bases = _reduce_bases(regs, lanes, axis, redux, crossing)
+        if bases is None:
+            return None
+        return gl.DistributedLinearLayout(
+            *bases,
+            [list(b) for b in ll.warp_bases],  # pyrefly: ignore [missing-attribute]
+            [list(b) for b in ll.block_bases],  # pyrefly: ignore [missing-attribute]
+            shape,
+        )
+
+    def _redux(self, inputs: list[Any], axis: int, region_builder_fn: Any) -> bool:
+        """Whether Triton reduces a whole warp of ``inputs`` with one
+        ``redux.sync`` a register (NVIDIA's ``warpReduce``: one operand, an
+        integer of at most 32 bits whose combine is a lone add, min, max, and,
+        or or xor, or, on sm_100 alone, an f32 min or max), read off a scratch
+        reduce of the combine (dead: the canonicalizer drops it)."""
+        dtype = inputs[0].dtype
+        if len(inputs) != 1 or dtype.primitive_bitwidth > 32:
+            return False
+        if dtype.is_int():
+            kinds = _REDUX_INT
+        elif dtype.is_fp32() and int(self.builder.options.arch[2:5]) == 100:
+            kinds = _REDUX_F32
+        else:
+            return False
+        probe = self.builder.create_reduce([inputs[0].handle], axis)
+        region_builder_fn(probe)
+        text = probe.str_nodebug()
+        text = text[text.index("^bb") :]
+        # The combine's calls (to ``tt.func``s the inliner folds in later).
+        while (ops := _region_ops(text)) == ["tt.call"]:
+            callee = re.search(r'(?:callee = |tt\.call )@(?:"([^"]+)"|([\w$.]+))', text)
+            name = callee and (callee[1] or callee[2])
+            if not name or not self.generator.module.has_function(name):
+                return False
+            text = self.generator.module.get_function(name).str_nodebug()
+        return len(ops) == 1 and ops[0] in kinds
 
     def associative_scan(
         self, inputs: Any, axis: int, region_builder_fn: Any, reverse: bool
@@ -846,6 +997,8 @@ class HelionGluonSemantic(GluonSemantic):
 
     def load(self, ptr: Any, mask: Any, other: Any, *args: Any) -> Any:  # pyrefly: ignore [bad-override]
         # Big loads anchor; small ones adopt their consumer's layout unless they cannot be replayed (volatile).
+        # The operands as given (an auto pointer's recipe, not its adopted copy) re-issue it (``_loaded``).
+        given = (ptr, mask, other)
         if _is_auto(ptr) and all(
             x is None or not _is_block(x) or _is_auto(x) for x in (mask, other)
         ):
@@ -854,7 +1007,44 @@ class HelionGluonSemantic(GluonSemantic):
         elif (new := self._recoalesce(ptr)) is not ptr:
             ptr = new
             mask, other = (self.remat(x, ptr.type.layout) for x in (mask, other))
-        return super().load(ptr, mask, other, *args)
+        out = super().load(ptr, mask, other, *args)
+        if args[-1]:
+            _ordered()  # a volatile load (a poll) orders what follows
+        if _is_block(out) and not _is_auto(out):
+            self.anchors.add(out.type.layout)
+        return self._loaded(out, *given, args)
+
+    def _loaded(self, out: Any, ptr: Any, mask: Any, other: Any, flags: tuple) -> Any:
+        """Note a concrete, non-volatile load's operands, so a consumer's wider layout can re-issue it."""
+        if _is_block(out) and not _is_auto(out) and not flags[-1] and _is_block(ptr):
+            m = self._m(out)
+            if m.recipe is None and m.reload is None:
+                self.popularity[out.type.layout] += 1
+                block = self.builder.get_insertion_block().id()
+                m.reload = (ptr, mask, other, flags, block, _ORDERS)
+        return out
+
+    def _reload_into(self, x: Any, layout: Any) -> bool:
+        """Whether load ``x`` is re-issued in ``layout`` rather than converted: as Triton's coalesce,
+        which gives an access the widest vector of the same-shape accesses around it, ``layout``
+        holds at least as many of its contiguous elements per thread (it never narrows a load),
+        no write intervened since (the reload reads what the load read), and it is emitted in
+        the load's own block (not under a branch the load was not, nor per iteration of a loop
+        whose later iterations follow a write)."""
+        m = self.meta.get(x.handle.id())
+        if m is None or m.reload is None or m.reload[5] != _ORDERS:
+            return False
+        if m.reload[4] != self.builder.get_insertion_block().id():
+            return False
+        lay = x.type.layout
+        if not (
+            isinstance(layout, gl.BlockedLayout) and isinstance(lay, gl.BlockedLayout)
+        ):
+            return False
+        fast = next(iter(lay.order))
+        return (
+            layout.size_per_thread[fast] >= lay.size_per_thread[fast] and layout != lay
+        )
 
     def _store_like(
         self, ptr: Any, val: Any, mask: Any, max_bits: int = 128
@@ -1058,6 +1248,54 @@ def _operand_smem(
     return gl.SwizzledSharedLayout(vec, per_phase, max(phases // per_phase, 1), order)
 
 
+# The combines NVIDIA's ``warpReduce`` lowers to ``redux.sync`` (on integers of
+# at most 32 bits; the f32 ones on sm_100 only).
+_REDUX_INT = (
+    "arith.addi", "arith.maxsi", "arith.maxui", "arith.minsi", "arith.minui",
+    "arith.andi", "arith.ori", "arith.xori",
+)  # fmt: skip
+_REDUX_F32 = ("arith.maxnumf", "arith.minnumf", "arith.maximumf", "arith.minimumf")
+
+
+def _region_ops(text: str) -> list[str]:
+    """The ops a printed region computes values with (the code generator's
+    placeholder ``ub.poison`` returns aside)."""
+    ops = re.findall(r'%\w+(?::\d+)? = "?(\w+\.[\w.]+)', text)
+    return [op for op in ops if op != "ub.poison"]
+
+
+def _reduce_bases(
+    regs: list[list[int]],
+    lanes: list[list[int]],
+    axis: int,
+    redux: bool,
+    crossing: bool,
+) -> tuple[list[list[int]], list[list[int]]] | None:
+    """Register and lane bases a reduction over ``axis`` moves less data in, or
+    None.
+
+    Triton reduces a thread's registers first, then shuffles once per lane basis
+    along ``axis`` for each register left (one per element of the kept axes it
+    holds; a whole warp's ``redux`` reduction once), and with warps along
+    ``axis`` (``crossing``) stores each register left for the warps' partial
+    sums.  Swapping those lane bases
+    with registers of the kept axes (warps as they are: the conversion stays in
+    the warp) pays when the shuffles saved exceed the conversion's store and
+    load of every register (the combines are as many in any layout): a
+    tensor-memory tile with a row per thread, summed over its rows."""
+    regs, lanes = [list(b) for b in regs], [list(b) for b in lanes]
+    kept = [i for i, b in enumerate(regs) if b[axis] == 0 and any(b)]
+    along = [i for i, b in enumerate(lanes) if b[axis] != 0]
+    swaps = min(len(kept), len(along))
+    before = ((1 if redux else len(along)) + crossing) << len(kept)
+    after = (len(along) - swaps + crossing) << (len(kept) - swaps)
+    if before - after <= 2 << len(regs):
+        return None
+    for r, lane in zip(kept[:swaps], along[:swaps], strict=True):
+        regs[r], lanes[lane] = lanes[lane], regs[r]
+    return regs, lanes
+
+
 def _broadcast_shape(*shapes: list[int]) -> list[int]:
     n = max(map(len, shapes))
     return [max(([1] * (n - len(s)) + s)[i] for s in shapes) for i in range(n)]
@@ -1173,6 +1411,7 @@ def install(enabled: Any) -> None:
             if self.caller_context is None and kwargs.get("is_kernel"):
                 _STATE.clear()
                 _POPULARITY.clear()
+                _ANCHORS.clear()
                 _note_arguments(self.prototype)
             elif _CALLERS:
                 _note_arguments(self.prototype, _CALLERS[-1])
@@ -1308,6 +1547,7 @@ def install(enabled: Any) -> None:
             return call_jit(self, fn, args, kwargs, *rest, **kw)
         finally:
             _CALLERS.pop()
+            _ordered()
 
     code_generator.CodeGenerator.call_JitFunction = call_JitFunction
     # A side-effecting inline asm whose tensor operands are all auto (``bar.warp.sync`` on an
@@ -1320,7 +1560,10 @@ def install(enabled: Any) -> None:
     ):
         if isinstance(_semantic, HelionGluonSemantic):
             if not tl.core._unwrap_if_constexpr(is_pure):
-                args = _semantic.seed_default(args)
+                # A prefetch's operand repeats no element across warps.
+                args = _semantic.seed_default(
+                    args, warp_first=tl.core._unwrap_if_constexpr(asm) in PREFETCH_ASMS
+                )
                 _wrote()
             args = _semantic.unify(list(args))
         return inline_asm(

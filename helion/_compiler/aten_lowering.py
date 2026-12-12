@@ -32,6 +32,8 @@ from .ast_extension import expr_from_string
 from .compile_environment import CompileEnvironment
 from .compile_environment import _to_sympy
 from .compile_environment import shape_env_var_hints
+from .fill_value import fill_masked_value
+from .fill_value import fill_value_ast
 from .host_function import HostFunction
 from .node_masking import apply_masking
 from .node_masking import broadcasts_onto_masked_lanes
@@ -371,9 +373,7 @@ def codegen_getitem(ctx: LoweringContext, node: Node) -> object:
 
 full_lowering = register_lowering(
     torch.ops.aten.full.default,
-    masked_value_fn=lambda n: (
-        n.args[1] if isinstance(n.args[1], (int, float, bool)) else None
-    ),
+    masked_value_fn=lambda n: fill_masked_value(n.args[1], n.meta["val"].dtype),
 )
 
 
@@ -405,6 +405,17 @@ def codegen_where(ctx: LoweringContext, node: Node) -> object:
     )
 
 
+def _number_ast(ctx: LoweringContext, arg: object, dtype: torch.dtype) -> ast.AST:
+    """The value ``arg`` that fills a tensor of ``dtype``: a number written
+    in the kernel, or the node of a scalar or of a 0-d tensor
+    (``fill_value.fill_value_ast``)."""
+    if not isinstance(arg, Node):
+        return fill_value_ast(ctx.cg, arg, arg, dtype, constant_repr)
+    return fill_value_ast(
+        ctx.cg, arg.meta["val"], _env_arg(ctx, arg), dtype, constant_repr
+    )
+
+
 @full_lowering.register_codegen("common")
 def codegen_full(ctx: LoweringContext, node: Node) -> object:
     env = CompileEnvironment.current()
@@ -414,10 +425,7 @@ def codegen_full(ctx: LoweringContext, node: Node) -> object:
     device = node.kwargs.get("device", env.device)
     assert device == env.device, f"expected {env.device}, got {device}"
     assert not node.kwargs.get("pin_memory"), "pin_memory not supported"
-    value_ast = map_arg(node.args[1], lambda arg: _env_arg(ctx, arg))
-    if isinstance(value_ast, (int, float, bool)):
-        value_ast = expr_from_string(constant_repr(value_ast))
-    assert isinstance(value_ast, ast.AST), value_ast
+    value_ast = _number_ast(ctx, node.args[1], dtype)
     # pyrefly: ignore [not-iterable]
     shape_dims = ctx.cg.device_function.tile_strategy.shape_dims([*size])
     return expr_from_string(
@@ -436,11 +444,7 @@ def codegen_scalar_tensor(ctx: LoweringContext, node: Node) -> object:
     layout = node.kwargs.get("layout", torch.strided)
     assert layout in (None, torch.strided), f"layout={layout}"
     assert not node.kwargs.get("pin_memory"), "pin_memory not supported"
-    value_arg = node.args[0]
-    value_ast = _env_arg(ctx, value_arg) if isinstance(value_arg, Node) else value_arg
-    if isinstance(value_ast, (int, float, bool)):
-        value_ast = expr_from_string(constant_repr(value_ast))
-    assert isinstance(value_ast, ast.AST), value_ast
+    value_ast = _number_ast(ctx, node.args[0], dtype)
     return expr_from_string(
         env.backend.full_expr([], "{value}", dtype),
         value=value_ast,

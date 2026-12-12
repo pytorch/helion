@@ -4,9 +4,12 @@ Compiles the repro at one shape point in a private Inductor cache (with
 ``coordinate_descent_tuning=True``, better-benchmark's tuned configuration,
 unless ``--impl`` names another of ``bench.py``'s Inductor compiles) and copies
 the generated output module(s) to ``--output`` (stdout by default) under a
-header that lists the launched kernels (also printed when writing to
-``--output``). Use it to see which Triton kernels a Helion port has to
-reproduce.
+header that names the compile and lists the launched kernels (also printed
+when writing to ``--output``). Use it to see which Triton kernels a Helion
+port has to reproduce. A ``tl.device_assert`` with the message ``index out
+of bounds`` is a bounds check that Inductor compiles into the binary
+(``common.inductor_options``); ``--impl inductor_noassert`` dumps the
+kernels without those.
 
 Example::
 
@@ -28,6 +31,15 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from benchmarks.cute.better_benchmark import common
+
+# How the header of a dump names each compile (``common.INDUCTOR_IMPLS``).
+COMPILES = {
+    "inductor": "default",
+    "inductor_cd": "coordinate_descent_tuning",
+    "inductor_cdmk": "coordinate_descent_tuning, triton.multi_kernel=1",
+    "inductor_max": "max-autotune options",
+    "inductor_noassert": "max-autotune options, assert_indirect_indexing off",
+}
 
 
 def main() -> None:
@@ -67,9 +79,8 @@ def dump(args: argparse.Namespace, cache: str) -> None:
     shape = args.shape or common.default_shape(args.repro_id)
     instance = common.load_repro_module(args.repro_id).Repro()
     inputs = common.make_inputs(args.repro_id, shape, seed=0)
-    compiled = common.compile_inductor(
-        args.repro_id, shape, instance, impl="inductor" if args.no_cd else args.impl
-    )
+    impl = "inductor" if args.no_cd else args.impl
+    compiled = common.compile_inductor(args.repro_id, shape, instance, impl=impl)
     with torch.no_grad():
         compiled(*inputs)
     torch.cuda.synchronize()
@@ -88,7 +99,7 @@ def dump(args: argparse.Namespace, cache: str) -> None:
     ]
     header = (
         f"# better-benchmark repro {args.repro_id} shape {shape}\n"
-        f"# Inductor {'default' if args.no_cd else 'coordinate_descent_tuning'}; "
+        f"# Inductor {COMPILES[impl]}; "
         f"{len(launches)} kernel launch(es): {', '.join(launches)}\n"
     )
     body = header + "\n\n".join(modules)

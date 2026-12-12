@@ -1586,3 +1586,70 @@ def test_gated_program_matches_float64(knobs: dict[str, object]) -> None:
             (s64[:, r0 : r0 + 16] * lower) @ (x64[:, r0 : r0 + 16] * e)
         ) * e
     assert _rel(out, ref) < TF32_REL
+
+
+def _leading_literal(
+    a: torch.Tensor, b: torch.Tensor, entry: hl.constexpr
+) -> torch.Tensor:
+    # ``_plain_dot`` with one more leading dim on the left operand, indexed
+    # by a literal.
+    n = b.size(0)
+    k = b.size(2)
+    out = torch.zeros([n, 16, k], dtype=torch.float32, device=b.device)
+    block_k = hl.register_block_size(k)
+    for tile_n, tile_k in hl.tile([n, k], block_size=[1, block_k]):
+        rows = 0 + hl.arange(16)
+        cols = 0 + hl.arange(16)
+        out[tile_n, rows, tile_k] += hl.dot(
+            a[int(entry), tile_n, rows, cols], b[tile_n, rows, tile_k]
+        )
+    return out
+
+
+def _row_ahead_of_the_batch(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # The left operand's row is the batch tile's begin minus one: -1 in the
+    # first CTA.
+    n = b.size(0)
+    k = b.size(2)
+    out = torch.zeros([n, 16, k], dtype=torch.float32, device=b.device)
+    block_k = hl.register_block_size(k)
+    for tile_n, tile_k in hl.tile([n, k], block_size=[1, block_k]):
+        rows = 0 + hl.arange(16)
+        cols = 0 + hl.arange(16)
+        out[tile_n, rows, tile_k] += hl.dot(
+            a[0, tile_n.begin - 1, rows, cols][None, :, :], b[tile_n, rows, tile_k]
+        )
+    return out
+
+
+def _leading_args():
+    return (
+        torch.empty(3, 64, 64, 64, dtype=torch.float32, device=CPU_DEVICE),
+        torch.empty(64, 64, 128, dtype=torch.float32, device=CPU_DEVICE),
+    )
+
+
+@pytest.mark.parametrize(
+    ("fn", "extra", "needle"),
+    [
+        (_leading_literal, (-1,), "below zero counts from the end"),
+        (_row_ahead_of_the_batch, (), "may be below zero"),
+    ],
+)
+def test_a_scalar_subscript_below_zero_is_refused(fn, extra, needle) -> None:
+    """A scalar subscript is a byte offset in this family, the entry times
+    its dim's stride.  A literal below zero, and an expression that may be,
+    count from the dim's end: the family leaves the kernel to the general
+    lowering.  It took ``a[-1, ...]`` as the plane ahead of the tensor."""
+    bound = _bind(fn, (*_leading_args(), *extra))
+    assert bound.config_spec.cute_register_subblocks_facts is None
+    program, reason = _program(bound)
+    assert program is None and reason is not None and needle in reason, reason
+
+
+def test_a_literal_scalar_subscript_from_zero_up_is_a_byte_offset() -> None:
+    bound = _bind(_leading_literal, (*_leading_args(), 2))
+    program, reason = _program(bound)
+    assert program is not None, reason
+    # Two planes of 64 x 64 x 64 fp32 elements from the tensor's base.
+    assert f"+ {2 * 64 * 64 * 64 * 4})" in _source(bound, **{KEY: family.MODE_ON})

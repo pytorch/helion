@@ -25,6 +25,7 @@ from ..backend import AutotuneGridPolicy
 from ..backend import Backend
 from ..backend import BackendState
 from ..backend import DeviceIRStage
+from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
@@ -985,6 +986,11 @@ class MetalBackend(Backend):
         return "metal"
 
     @property
+    def float_floor_division(self) -> FloorDivision:
+        # Eager's kernel on Metal is ``c10::metal::div_floor``.
+        return FloorDivision.EAGER
+
+    @property
     def lowers_mask_select(self) -> bool:
         return True
 
@@ -1082,6 +1088,17 @@ class MetalBackend(Backend):
         from .printer import metal_texpr
 
         return metal_texpr(expr)
+
+    @property
+    def rounds_floats_as_floats(self) -> bool:
+        return True
+
+    def float_rounding_expr(self, rounding: str, operand: str) -> str:
+        # MSL's function, without the cast to long of ``metal_texpr``'s
+        # integer rounding: the floor, the ceiling or the truncation
+        # (``round`` is refused when its integer is printed).  ``+ 0.0``
+        # makes a negative zero the +0.0 of the integer.
+        return f"(metal.{rounding}({operand}) + 0.0)"
 
     def thread_index(self, axis: int) -> str:
         """The ``tid`` component for a thread axis, rejecting a fourth one.

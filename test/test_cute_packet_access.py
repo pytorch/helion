@@ -230,6 +230,18 @@ CORPUS_FORMS: list[tuple[str, tuple[object, ...] | None]] = [
         "_cute_store_u32x4_l2_evict_last(PTR, V)",
         ("flush", None, None, "_cute_store_u32x4_l2_evict_last", False, ()),
     ),
+    (
+        "_cute_store_u64_vec(PTR, V)",
+        ("flush", None, None, "_cute_store_u64_vec", False, ()),
+    ),
+    (
+        "_cute_store_u64_vec_l2_evict_last(PTR, V)",
+        ("flush", None, None, "_cute_store_u64_vec_l2_evict_last", False, ()),
+    ),
+    (
+        "_cute_store_u64_vec_streaming(PTR, V)",
+        ("flush", None, None, "_cute_store_u64_vec_streaming", False, ()),
+    ),
     # not accesses: other helpers, host code, pointer-table reads with arguments
     (
         "_cute_store_shared_remote_x4(PTR, V, V, V, smem_ptr=S, mbar_ptr=M, peer_cta_rank_in_cluster=R)",

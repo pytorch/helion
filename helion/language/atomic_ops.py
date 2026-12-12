@@ -9,9 +9,12 @@ from torch.fx import has_side_effect
 
 from .. import exc
 from .._compiler.ast_extension import expr_from_string
+from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.indexing_strategy import SubscriptIndexing
 from .._compiler.utils import normalize_index_slices
+from .._compiler.utils import refuse_bool_index_entry
 from . import _decorators
+from .tile_interface import TileInterface
 
 __all__ = [
     "atomic_add",
@@ -46,6 +49,13 @@ def _prepare_mem_args(
     from .tile_proxy import Tile
 
     _validate_sem(sem)
+    for value in values:
+        if isinstance(value, TileInterface):
+            # A tile is an index.  As a value it would reach the trace,
+            # which has no node for a tile.
+            raise exc.IncorrectTileUsage(
+                "the value of an atomic operation (`tile.index` is its indices)"
+            )
     index = Tile._prepare_index(index)
     index = Tile._tiles_to_sizes_for_index(index)
     index = normalize_index_slices(target.shape, index)
@@ -143,7 +153,21 @@ def _ref_update(
     """
     from .ref_tile import RefTile
 
-    tiles = [isinstance(idx, RefTile) for idx in index]
+    # A tile's block size where the entry is a tile, else None.
+    tiles = [idx._block_size if isinstance(idx, RefTile) else None for idx in index]
+    for idx in index:
+        # Ahead of the number a 0-d index tensor becomes: a float one is no
+        # index, as one of more dims is none (``_ref_lane_coords``).  A tile
+        # is a tensor too, and is its slice.
+        if (
+            isinstance(idx, torch.Tensor)
+            and not isinstance(idx, RefTile)
+            and idx.ndim == 0
+            and (idx.dtype.is_floating_point or idx.dtype.is_complex)
+        ):
+            raise IndexError(
+                "tensors used as indices must be long, int, byte or bool tensors"
+            )
     index = [
         idx._slice
         if isinstance(idx, RefTile)
@@ -160,13 +184,13 @@ def _ref_update(
             prev = view.clone()
             # Each entry but a number takes one dim of the view, in order.
             tile_dims = {
-                dim
+                dim: tile
                 for dim, tile in enumerate(
                     tile
                     for idx, tile in zip(index, tiles, strict=True)
                     if not isinstance(idx, int)
                 )
-                if tile
+                if tile is not None
             }
             operands = tuple(
                 _ref_broadcast(operand, view.shape, tile_dims) for operand in operands
@@ -315,15 +339,45 @@ _UNSIGNED_BITS = {
     torch.uint64: torch.int64,
 }
 
+# The integers that hold a float dtype's bit patterns.
+_FLOAT_BITS = {
+    torch.float16: torch.int16,
+    torch.bfloat16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+}
+
+
+def _ref_swap(
+    old: torch.Tensor, expected: torch.Tensor, value: torch.Tensor
+) -> torch.Tensor:
+    """What a compare-and-swap leaves where ``old`` was.  It compares bit
+    patterns, as the compiled atomic does: a NaN is swapped for the NaN it
+    expects, and 0.0 is not -0.0."""
+    bits = _FLOAT_BITS.get(old.dtype)
+    if bits is None:
+        return torch.where(old == expected, value, old)
+    same = old.contiguous().view(bits) == expected.contiguous().view(bits)
+    return torch.where(same, value, old)
+
 
 def _ref_broadcast(
-    value: torch.Tensor, shape: torch.Size, tile_dims: set[int]
+    value: torch.Tensor, shape: torch.Size, tile_dims: dict[int, int]
 ) -> torch.Tensor:
     """``value`` broadcast to the lanes' ``shape``: without the extra leading
     dims of size 1 that a subscript store drops, and cut to the lanes along
-    the ``tile_dims`` where a tile's padded value runs past them, as a
-    subscript store cuts it (``_trim_to_tiles``). A value that runs past the
-    lanes along any other dim is refused, as compiled code refuses it."""
+    the ``tile_dims`` (each with its tile's block size) where a tile's
+    padded value runs past them, as a subscript store cuts it
+    (``_trim_to_tiles``). A tile's padded value is as long as the tile's
+    block: a value of another length that runs past the lanes there, and
+    one that runs past them along any other dim, is refused, as eager
+    PyTorch refuses it. The rule is reference mode's own and stricter than
+    compiled code's: a tile without a ``block_size`` has its whole extent
+    as its block here (3 for ``hl.tile(3)``), and compiled code has the
+    config's (4 by Triton's default for that tile), so compiled code takes
+    a value of a literal length that fills its block's lanes
+    (``torch.full([4], 3)``) and stores the lanes inside the dim, where
+    reference mode raises."""
     from ..runtime.ref_mode import RefModeTorchFunctionMode
 
     if value.shape == shape:
@@ -332,9 +386,12 @@ def _ref_broadcast(
     if extra > 0:
         value = value.reshape(value.shape[extra:])
     lead = len(shape) - value.ndim
-    value = RefModeTorchFunctionMode._trim_to_tiles(
-        value, shape[lead:], [dim - lead for dim in tile_dims if dim >= lead]
-    )
+    padded = [
+        dim - lead
+        for dim, block in tile_dims.items()
+        if dim >= lead and value.size(dim - lead) == block
+    ]
+    value = RefModeTorchFunctionMode._trim_to_tiles(value, shape[lead:], padded)
     return value.expand(shape)
 
 
@@ -343,8 +400,8 @@ def _ref_lane_coords(
     index: list[object],
     *,
     drop_out_of_range: bool = False,
-    tiles: list[bool],
-) -> tuple[list[torch.Tensor], torch.Tensor | None, set[int]]:
+    tiles: list[int | None],
+) -> tuple[list[torch.Tensor], torch.Tensor | None, dict[int, int]]:
     """Each lane's coordinate along every dim of ``target``, laid out like
     the compiled result of ``target[index]``: several 1-D index tensors
     form a cartesian product, one dim each in place, while other index
@@ -356,10 +413,12 @@ def _ref_lane_coords(
     them, instead leave their lanes out of the returned mask, at the
     clamped coordinate a load in a device loop reads, as a subscript store
     there drops them; the mask is None where nothing can be dropped (no
-    index tensor, or eager rules). Last comes the set of the dims that the
-    slices ``tiles`` marks as tiles take."""
+    index tensor, or eager rules). Last come the dims that the slices of
+    tiles take, each with the block size ``tiles`` gives for it (None for an
+    entry that is no tile).  A float number in the index raises, as a float
+    index tensor does and as compiled code refuses it."""
     tensors = [idx for idx in index if isinstance(idx, torch.Tensor)]
-    cartesian = len(tensors) > 1 and all(t.ndim == 1 for t in tensors)
+    cartesian = CompileEnvironment.tensor_indexers_are_cartesian(tensors)
     group = () if cartesian else torch.broadcast_shapes(*(t.shape for t in tensors))
     indexed = sum(idx is not None for idx in index)
     if indexed > target.ndim:
@@ -368,8 +427,8 @@ def _ref_lane_coords(
     rank = 0
     group_start: int | None = None
     dim = -1
-    tile_dims: set[int] = set()
-    trailing = [False] * (target.ndim - indexed)
+    tile_dims: dict[int, int] = {}
+    trailing: list[int | None] = [None] * (target.ndim - indexed)
     for idx, tile in zip(
         [*index, *[slice(None)] * len(trailing)], [*tiles, *trailing], strict=True
     ):
@@ -382,8 +441,8 @@ def _ref_lane_coords(
             placed.append(
                 (torch.arange(*idx.indices(size), device=target.device), rank, None)
             )
-            if tile:
-                tile_dims.add(rank)
+            if tile is not None:
+                tile_dims[rank] = tile
             rank += 1
             continue
         if isinstance(idx, torch.Tensor) and (
@@ -392,6 +451,8 @@ def _ref_lane_coords(
             raise IndexError(
                 "tensors used as indices must be long, int, byte or bool tensors"
             )
+        if isinstance(idx, float):
+            raise IndexError(f"an index must hold integers, got the float {idx!r}")
         coord = torch.as_tensor(idx, device=target.device, dtype=torch.int64)
         inside: torch.Tensor | None = None
         if drop_out_of_range and isinstance(idx, torch.Tensor):
@@ -487,11 +548,16 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    from .._compiler.compile_environment import CompileEnvironment
-
-    local = CompileEnvironment.current().backend.local_fetch_add_fake_shape(
-        target, index
-    )
+    # Ahead of the backend's own shape, which does not read the entries as
+    # ``compute_shape`` does.
+    for entry in index:
+        refuse_bool_index_entry(entry)
+    env = CompileEnvironment.current()
+    # ``SubscriptIndexing.result_shape``'s refusals, ahead of the backend's
+    # own shape as well.
+    env.refuse_repeated_first_indexer_beside_a_zero_dim_index(index)
+    env.refuse_repeated_first_indexer_beside_one_tile_at_two_dims(index)
+    local = env.backend.local_fetch_add_fake_shape(target, index)
     if local is not None:
         return local
     target_shape = SubscriptIndexing.compute_shape(target, index)
@@ -561,7 +627,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -615,7 +681,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -666,7 +732,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -717,7 +783,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -772,7 +838,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -824,7 +890,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -856,7 +922,10 @@ def atomic_cas(
     Atomically compare-and-swap a value at ``target[index]``.
 
     If the current value equals ``expected``, writes ``value``. Otherwise
-    leaves memory unchanged.
+    leaves memory unchanged. For a float target the Triton and CuTe
+    backends and reference mode compare bit patterns: a NaN equals the same
+    NaN, and 0.0 does not equal -0.0. The Pallas backend compares values:
+    a NaN equals nothing, and 0.0 equals -0.0.
 
     Args:
         target: Tensor to update.
@@ -897,7 +966,7 @@ def _(
     value: torch.Tensor,
     sem: str = "relaxed",
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -914,7 +983,7 @@ def _(
     return _ref_update(
         target,
         index,
-        lambda old, exp, val: torch.where(old == exp, val, old),
+        _ref_swap,
         _ref_operand(target, expected),
         _ref_operand(target, value),
     )

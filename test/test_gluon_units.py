@@ -40,6 +40,7 @@ from helion._testing.gluon_kernels import crossed_parts
 from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import gated_wy_beside_scaled_vx
 from helion._testing.gluon_kernels import gated_wy_then_scaled_vx
+from helion._testing.gluon_kernels import gathered_attention
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
@@ -309,26 +310,87 @@ class TestAccumulatorRings(TestCase):
         self.assertIn("holds an accumulator live with this one", "\n".join(logs.output))
         self.assertNotIn("warp_specialize", code)
 
-    def test_tensor_memory_ledgers_by_root(self) -> None:
-        """Roots' tensor memory, block scales included, is not live together: the
-        tails get the columns the root taking the most leaves."""
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_single_task_root_takes_one_accumulator(self) -> None:
+        """A ring one dot fills, in the K loop of a root whose tasks the
+        workers each run at most one of a launch (one static wave: 148 tasks on
+        148 SMs), takes one accumulator: depth past a worker's fills buys no
+        overlap.  With a task more, a worker runs two: the ring keeps two
+        accumulators; so does a K loop inside another loop of its task (filled
+        once per outer step)."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        with gluon_cpu_codegen():
+            w = torch.empty([256, 1024], dtype=torch.bfloat16)
+            nested = scale_then_nested_wx.bind((x, w, torch.empty_like(w)))
+            code = nested.to_triton_code(
+                helion.Config(**gluon_tail_ring_config(nested, task_loop=1))
+            )
+            self.assertEqual(
+                re.findall(r"acc_buffers\(([^)]*)\)", code),
+                ["128, 32, 1", "128, 32, 2"],
+            )
+            for tasks, depth in ((148, 1), (149, 2)):
+                with self.subTest(tasks=tasks):
+                    w = torch.empty([tasks * 128, 1024], dtype=torch.bfloat16)
+                    bound = scale_then_wx.bind((x, w))
+                    code = bound.to_triton_code(
+                        helion.Config(**gluon_tail_ring_config(bound))
+                    )
+                    self.assertEqual(
+                        re.findall(r"acc_buffers\(([^)]*)\)", code),
+                        [f"128, 32, {depth}"],
+                    )
+
+    def test_tensor_memory_live_at_once(self) -> None:
+        """Tensor memory the dots allocate in their roots' code takes columns
+        only while live, as Triton's allocator gives them: the tails get what
+        the accumulator rings, the block-scale buffers and the most allocations
+        live at once leave."""
+        Nested = gluon_ring._Nested
+        d1, d2, d3, d4, d5, d6, d7 = (object() for _ in range(7))
         ring = SimpleNamespace(
-            acc_rings={((128, 64), 1): 0},
-            tmem={1: [(128, 128)], 2: [(128, 64)]},
-            scale_tmem={2: [(128, 64)], 3: [(128, 32)]},
+            acc_rings={((128, 64), 1): 0},  # 2 x 64 columns
+            nested=[
+                # Root 1 (graph 10): an accumulator around its loop (graph 11).
+                Nested((128, 128), d1, (11, 10), 11),
+                # Root 2 (graph 20): a dot's accumulator and block scales.
+                Nested((128, 64), d2, (20,), None),
+                Nested((128, 64), d2, (20,), None),
+            ],
             scale_slots={},
             scale_buffers=0,
             _tmem_share=lambda: 512,
+            _acc_depth=lambda key: gluon_ring._ACC_DEPTH,
         )
         tmem_left = gluon_ring.RingLowering._tmem_left
-        # Accumulator rings: 2 x 64 columns; root 1 takes 128, root 2 64 + 64 of
-        # scales, root 3 32 of scales.
+        # Roots run one after another: root 1's 128 or root 2's 64 + 64.
         self.assertEqual(tmem_left(ring), 512 - 128 - 128)
-        ring.scale_tmem[1] = [(128, 32)]
-        self.assertEqual(tmem_left(ring), 512 - 128 - 160)
-        # A channel's block-scale buffers live for the whole kernel: every root's
-        # charge, ``scale_buffers`` each.  Triton gives a [128, 16] buffer of
-        # 8-bit scales 16 columns, a [32, 32] one 16 too.
+        # A ring of one accumulator (``_acc_depth``) takes its columns once.
+        ring._acc_depth = lambda key: 1
+        self.assertEqual(tmem_left(ring), 512 - 64 - 128)
+        ring._acc_depth = lambda key: gluon_ring._ACC_DEPTH
+        # Root 3 (graph 30): three dots one after another (none around a loop)
+        # are never live together: 64 columns, not 96.
+        ring.nested += [
+            Nested((128, 16), d3, (30,), None),
+            Nested((128, 16), d4, (30,), None),
+            Nested((512, 16), d5, (30,), None),
+        ]
+        self.assertEqual(tmem_left(ring), 512 - 128 - 128)
+        # An accumulator around root 3's loop (graph 31) is live with a dot's
+        # in that loop (and with nothing outside it): 160 + 64.
+        ring.nested += [
+            Nested((128, 160), d6, (31, 30), 31),
+            Nested((128, 64), d7, (31, 30), None),
+        ]
+        self.assertEqual(tmem_left(ring), 512 - 128 - 224)
+        # The MMA partition's (block scales without buffers) are live beside the
+        # body's whatever runs where: its 32 more.
+        ring.nested.append(Nested((128, 32), d1, (11, 10), None, mma=True))
+        self.assertEqual(tmem_left(ring), 512 - 128 - 256)
+        # A channel's block-scale buffers live for the whole kernel,
+        # ``scale_buffers`` each: a [128, 16] buffer of 8-bit scales takes 16
+        # columns, a [32, 32] one 16 too.
         e4m3 = torch.float8_e4m3fn
         ring.scale_slots = {
             (True, 0, e4m3, 2048): gluon_ring._ScaleSlots(
@@ -338,12 +400,16 @@ class TestAccumulatorRings(TestCase):
                 "_helion_scales1", 32, 32, "S"
             ),
         }
-        self.assertEqual(tmem_left(ring), 512 - 128 - 160)
         ring.scale_buffers = 4
-        self.assertEqual(tmem_left(ring), 512 - 128 - 128 - 160)
+        self.assertEqual(tmem_left(ring), 512 - 128 - 128 - 256)
         # Two CTAs a SM: each has half.
         ring._tmem_share = lambda: 256
-        self.assertEqual(tmem_left(ring), 256 - 128 - 128 - 160)
+        self.assertEqual(tmem_left(ring), 256 - 128 - 128 - 256)
+        # A 64-row allocation takes half the lanes (row offset 0 or 16), first
+        # fit: one beside a 64-row one, or in the half a 128-row one left.
+        columns = gluon_ring._tmem_columns
+        self.assertEqual(columns([(64, 16), (64, 64)]), 64)
+        self.assertEqual(columns([(64, 32), (128, 32), (64, 16)]), 64)
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
@@ -601,6 +667,15 @@ def _gemv_inputs(
     )
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _add_one_gluon(x: torch.Tensor) -> torch.Tensor:
+    """A kernel without dsmem candidates."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + 1.0
+    return out
+
+
 _DSMEM_RING = {
     **_RING,
     "num_warps": 4,
@@ -622,19 +697,12 @@ def _dsmem_gemv_code() -> str:
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 class TestDsmem(TestCase):
-    def _fallback(self, kernel: object, args: tuple[object, ...], config: dict) -> str:
-        """The kernel's code under ``config`` and the fallback it logged."""
-        with (
-            gluon_cpu_codegen(),
-            self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs,
-        ):
-            code = kernel.bind(args).to_triton_code(helion.Config(**config))
-        self.assertNotIn("cluster_send", code)
-        self.assertNotIn("_cluster_size", code)
-        (reason,) = [
-            line for line in logs.output if "cross_loop_dsmem fallback" in line
-        ]
-        return reason
+    def _refusal(self, kernel: object, args: tuple[object, ...], config: dict) -> str:
+        """The refusal (``exc.InvalidConfig``) the kernel's code under
+        ``config`` raises."""
+        with gluon_cpu_codegen(), self.assertRaises(helion.exc.InvalidConfig) as caught:
+            kernel.bind(args).to_triton_code(helion.Config(**config))
+        return str(caught.exception)
 
     def test_dsmem_codegen(self) -> None:
         """An entry the rules accept: one send and one receive in the body, the
@@ -663,35 +731,39 @@ class TestDsmem(TestCase):
         self.assertEqual(shell[-1].strip(), "_helion_gluon.cluster_exit('')")
         self.assertIn("_helion_split_k_parts_finish(", shell[-2])
 
-    def test_dsmem_falls_back(self) -> None:
+    def test_normalize_refuses(self) -> None:
         """Parts stored at every K step (each task's slab sent more than once),
-        under a mask, or of 16 bits break a C1 rule under every config:
-        normalize turns their entry off, so the kernel never regenerates.
-        Phase loops (``cross_loop_pipeline`` barrier) have no task lanes (C2),
-        so normalize resets the key there, as for dynamic packets."""
+        under a mask, or of 16 bits break a C1 rule under every config, and
+        phase loops (``cross_loop_pipeline`` barrier) have no task lanes (C2):
+        normalize refuses the config, naming the entry and the rule."""
         args = _split_k_inputs()
         for kernel, kernel_args, rule in (
-            (_split_k_parts_variant, (*args, True, False), "a store in a loop"),
-            (_split_k_parts_variant, (*args, False, True), "a masked store"),
-            (split_k_parts, _split_k_inputs(part_dtype=torch.float16), "16 bits"),
+            (_split_k_parts_variant, (*args, True, False), "C1: an access in a loop"),
+            (_split_k_parts_variant, (*args, False, True), "C1: a masked access"),
+            (
+                split_k_parts,
+                _split_k_inputs(part_dtype=torch.float16),
+                "C1: not 32-bit elements",
+            ),
         ):
             with self.subTest(rule=rule), gluon_cpu_codegen():
                 bound = kernel.bind(kernel_args)
-                config = helion.Config(**_DSMEM_RING)
-                bound.config_spec.normalize(config)
-                self.assertEqual(config["cross_loop_dsmem"], [False])
-                with self.assertNoLogs("helion._compiler.triton.gluon_ring", "INFO"):
-                    self.assertNotIn("cluster_send", bound.to_triton_code(config))
+                with self.assertRaisesRegex(
+                    helion.exc.InvalidConfig, rf"cross_loop_dsmem\[0\]: .*{rule}"
+                ):
+                    bound.config_spec.normalize(helion.Config(**_DSMEM_RING))
         with gluon_cpu_codegen():
             bound = split_k_parts.bind(args)
-            config = helion.Config(num_warps=4, cross_loop_dsmem=[True])
-            bound.config_spec.normalize(config)
-            self.assertEqual(config["cross_loop_dsmem"], [False])
-            self.assertNotIn("cluster_send", bound.to_triton_code(config))
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "cross_loop_pipeline='barrier'"
+            ):
+                bound.config_spec.normalize(
+                    helion.Config(num_warps=4, cross_loop_dsmem=[True])
+                )
 
-    def test_slab_rules_fall_back(self) -> None:
+    def test_slab_rules_refuse(self) -> None:
         """C1: parts whose rows overlap (a row stride of 32 under 64-element
-        blocks) and dynamic strides keep the counter edge."""
+        blocks) and dynamic strides refuse the config."""
         x, w4, part = _split_k_inputs()
         overlapping = torch.empty(part.numel()).as_strided(
             part.shape, (part.stride(0), 32, 1)
@@ -709,12 +781,12 @@ class TestDsmem(TestCase):
             ),
         ):
             with self.subTest(reason=reason):
-                self.assertIn(reason, self._fallback(kernel, args, _DSMEM_RING))
+                self.assertIn(reason, self._refusal(kernel, args, _DSMEM_RING))
 
-    def test_dropped_entry_warns_once(self) -> None:
-        """An entry the config sets that codegen (overlapping rows) or
-        normalize (a rule broken under every config) turns off warns with its
-        reason (ConfigRequestDropped), once a kernel."""
+    def test_refusal_names_the_entry(self) -> None:
+        """A refused entry, whether codegen (overlapping rows) or normalize (a
+        rule broken under every config) finds the rule, names its entry, its
+        load and the rule."""
         x, w4, part = _split_k_inputs()
         overlapping = torch.empty(part.numel()).as_strided(
             part.shape, (part.stride(0), 32, 1)
@@ -723,35 +795,22 @@ class TestDsmem(TestCase):
             (split_k_parts, (x, w4, overlapping), "the load's region overlaps itself"),
             (_split_k_parts_variant, (x, w4, part, False, True), "a masked access"),
         ):
-            # A fresh binding: another test's may have warned already.
-            kernel.reset()
-            with self.subTest(reason=reason), gluon_cpu_codegen():
-                bound = kernel.bind(args)
-                with contextlib.redirect_stderr(io.StringIO()) as stderr:
-                    for _ in range(2):
-                        bound.to_triton_code(helion.Config(**_DSMEM_RING))
-                (line,) = [
-                    line
-                    for line in stderr.getvalue().splitlines()
-                    if "ConfigRequest" in line
-                ]
+            with self.subTest(reason=reason):
                 self.assertEqual(
-                    line,
-                    "WARNING[ConfigRequestDropped]: The config asks for "
-                    "cross_loop_dsmem[0]=True, which this kernel drops: part4: "
-                    f"C1: {reason}.",
+                    self._refusal(kernel, args, _DSMEM_RING).splitlines()[0],
+                    f"cross_loop_dsmem[0]: part4: C1: {reason}",
                 )
 
-    def test_codegen_rules_fall_back(self) -> None:
-        """The C1 and C2 rules codegen checks turn their entries off: a
+    def test_codegen_rules_refuse(self) -> None:
+        """The C1 and C2 rules codegen checks refuse their entries: a
         replicated slab's producer root storing an element twice in a task
         (the zero then the sum: a later cluster's zero could land after
         cluster 0 arrives; or elements 1023 and -1 of 1024), storing in a
         loop, adding atomically, reading what it stores or read before a later
-        root's write, or carrying other slabs (whose fallback then leaves no
-        cluster transport); per-rank slabs of one consumer root on different
-        axes; a load that indexes neither of two consumer axes.  The code is
-        the code with the named loads' entries off.  Stores a constant apart
+        root's write, or carrying other slabs (with no cluster transport
+        beside it); per-rank slabs of one consumer root on different axes; a
+        load that indexes neither of two consumer axes.  Without the refused
+        entries the config compiles.  Stores a constant apart
         (``2 * e`` and ``2 * e + 1``) keep the replicated slab, and a row's
         tiles that every task of the next root reads whole their per-rank
         slab."""
@@ -770,7 +829,7 @@ class TestDsmem(TestCase):
             "block_sizes": [256, 256],
         }
         # One case a rule, no grid: (kernel, args, config, the loads carried,
-        # those the code drops, the first fallback's reason; None: none)
+        # those refused, the refusal's reason; None: none)
         cases = [
             (
                 _scaled_gather_variant,
@@ -843,51 +902,50 @@ class TestDsmem(TestCase):
                     for enabled in (on, [n for n in on if n not in off])
                 )
                 if reason is None:
-                    with self.assertNoLogs(
-                        "helion._compiler.triton.gluon_ring", "INFO"
-                    ):
-                        code = bound.to_triton_code(carried)
+                    code = bound.to_triton_code(carried)
                     self.assertNotEqual(code, bound.to_triton_code(kept))
                     continue
-                with self.assertLogs(
-                    "helion._compiler.triton.gluon_ring", "INFO"
-                ) as logs:
-                    code = bound.to_triton_code(carried)
-                first = next(line for line in logs.output if "dsmem fallback" in line)
-                self.assertIn(reason, first)
-                self.assertEqual(code, bound.to_triton_code(kept))
+                with self.assertRaises(helion.exc.InvalidConfig) as caught:
+                    bound.to_triton_code(carried)
+                self.assertIn(reason, str(caught.exception))
+                bound.to_triton_code(kept)
 
     def test_normalize_holds_slab_limits(self) -> None:
-        """Normalize turns off the entries whose slabs break a limit of the
-        config alone, in candidate order, so they never regenerate the kernel:
+        """Normalize refuses the configs whose entries' slabs break a limit of
+        the config alone, naming the first such entry in candidate order:
         clusters of 16 (more than 8), slabs past ``MAX_CLUSTER_SLAB`` (2 x 256
         x 64 fp32 parts, or 2 x 2 x 128 x 64 halves from two stores), and of
-        two pairs of 4 and 2 splits the second (a launch has one cluster size),
-        whose first is carried.  A whole table that a root of two axes of
+        two pairs of 4 and 2 splits the second (a launch has one cluster size;
+        the first alone is carried).  A whole table that a root of two axes of
         several tasks reads is replicated (clusters of 1); with one axis, of
         the table's 8 producer tasks, per-rank (clusters of 8)."""
         x, w4, part = _split_k_inputs(splits=4)
         pairs = (x, w4, part, torch.empty([2, *part.shape[1:]]))
         halves = (*_split_k_inputs(t=128)[:2], torch.empty([2, 2, 128, 1024]))
-        for kernel, args, flags, expected in (
-            (split_k_parts, _split_k_inputs(), [True], [True]),
-            (split_k_parts, _split_k_inputs(splits=16), [True], [False]),
-            (split_k_parts, _split_k_inputs(t=256), [True], [False]),
-            (split_k_halves, halves, [True], [False]),
-            (_two_split_k_pairs, pairs, [True, True], [True, False]),
-            (_two_split_k_pairs, pairs, [False, True], [False, True]),
+        for kernel, args, flags, refused in (
+            (split_k_parts, _split_k_inputs(), [True], None),
+            (split_k_parts, _split_k_inputs(splits=16), [True], 0),
+            (split_k_parts, _split_k_inputs(t=256), [True], 0),
+            (split_k_halves, halves, [True], 0),
+            (_two_split_k_pairs, pairs, [True, True], 1),
+            (_two_split_k_pairs, pairs, [True, False], None),
+            (_two_split_k_pairs, pairs, [False, True], None),
         ):
             with self.subTest(args=[a.shape for a in args], flags=flags):
                 config = helion.Config(**{**_DSMEM_RING, "cross_loop_dsmem": flags})
                 with gluon_cpu_codegen():
                     bound = kernel.bind(args)
-                    bound.config_spec.normalize(config)
-                    self.assertEqual(config["cross_loop_dsmem"], expected)
-                    if expected == [True, False]:
-                        with self.assertNoLogs(
-                            "helion._compiler.triton.gluon_ring", "INFO"
+                    if refused is not None:
+                        with self.assertRaisesRegex(
+                            helion.exc.InvalidConfig,
+                            rf"^cross_loop_dsmem\[{refused}\]: \w+: C1: ",
                         ):
-                            code = bound.to_triton_code(config)
+                            bound.config_spec.normalize(config)
+                        continue
+                    bound.config_spec.normalize(config)
+                    self.assertEqual(config["cross_loop_dsmem"], flags)
+                    if flags == [True, False]:
+                        code = bound.to_triton_code(config)
                         self.assertIn("_cluster_size=4", code)
                         self.assertEqual(code.count("cluster_send("), 1)
         table = DsmemSlabFacts(numel=(8, 16), tiles=((1, 16),), axes=((8, 1), (4, 1)))
@@ -896,11 +954,24 @@ class TestDsmem(TestCase):
 
     def test_normalize_counts_entries_without_slab_facts(self) -> None:
         """An entry whose slab normalize cannot evaluate still takes one of the
-        15 entries, so entries past the 15th turn off with or without slab
-        facts."""
+        15 entries, so a 16th entry is refused with or without slab facts."""
         facts = DsmemSlabFacts(numel=(2048,), tiles=((1024,),))
         spec = SimpleNamespace(cross_loop_dsmem_slabs=(None,) * 16 + (facts,))
-        config = {"cross_loop_dsmem": [True] * 17}
+        for flags, refused in (
+            ([True] * 15 + [False, True], 16),
+            ([True] * 16 + [False], 15),
+        ):
+            with (
+                self.subTest(refused=refused),
+                self.assertRaisesRegex(
+                    helion.exc.InvalidConfig,
+                    rf"^cross_loop_dsmem\[{refused}\]: C1: more than 15 entries",
+                ),
+            ):
+                ConfigSpec._normalize_dsmem(
+                    cast("ConfigSpec", spec), {"cross_loop_dsmem": flags}
+                )
+        config = {"cross_loop_dsmem": [True] * 15 + [False] * 2}
         ConfigSpec._normalize_dsmem(cast("ConfigSpec", spec), config)
         self.assertEqual(config["cross_loop_dsmem"], [True] * 15 + [False] * 2)
 
@@ -920,20 +991,26 @@ class TestDsmem(TestCase):
             )
             self.assertEqual(code.count(f"tl.float32, {barrier}, 4)"), 1)
 
-    def test_config_wide_rejection_regenerates_once(self) -> None:
+    def test_config_wide_refusal_names_every_entry(self) -> None:
         """A reason of the whole config (the cluster occupancy query fails)
-        turns off every enabled entry in one regeneration."""
+        refuses it, naming every enabled entry."""
         x, w4, part = _split_k_inputs()
         with mock.patch(
             "helion._testing.triton_codegen._cluster_capacity",
             side_effect=RuntimeError("CUDA cluster occupancy query failed"),
         ):
-            reason = self._fallback(
+            reason = self._refusal(
                 _two_split_k_pairs,
                 (x, w4, part, torch.empty_like(part)),
                 {**_DSMEM_RING, "cross_loop_dsmem": [True, True]},
             )
-        self.assertIn("C2: CUDA cluster occupancy query failed", reason)
+        self.assertTrue(
+            reason.startswith(
+                "cross_loop_dsmem[0], cross_loop_dsmem[1]: C2: CUDA cluster "
+                "occupancy query failed"
+            ),
+            reason,
+        )
 
     def test_small_tiles_send_copies(self) -> None:
         """C3 lays out the tile of this config's block sizes, never their
@@ -1048,7 +1125,7 @@ class TestDsmem(TestCase):
     def test_split_axes_of_one_root_agree(self) -> None:
         """Two entries from one root whose keys split on different task axes
         (``crossed_parts``): one dispatch of the root serves one axis, so the
-        second entry falls back; alone, each takes its own axis."""
+        pair is refused; alone, each takes its own axis."""
         args = tuple(torch.empty([2, 2, 512]) for _ in range(3))
         lane = "tl.program_id(0) // 2 * 2 // 2"
         codes = {}
@@ -1059,17 +1136,16 @@ class TestDsmem(TestCase):
                 codes[entries.index(True)] = bound.to_triton_code(
                     helion.Config(**config)
                 )
-            with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
+            with self.assertRaises(helion.exc.InvalidConfig) as caught:
                 config = {**_DSMEM_RING, "cross_loop_dsmem": [True, True]}
-                both = bound.to_triton_code(helion.Config(**config))
+                bound.to_triton_code(helion.Config(**config))
         self.assertIn(f"{lane} * 2 + tl.program_id(0) % 2", codes[0])
         self.assertIn(
             f"{lane} % 2 + {lane} // 2 * 4 + tl.program_id(0) % 2 * 2", codes[1]
         )
-        self.assertEqual(both, codes[0])
         self.assertIn(
             "q: C2: allocations of one producer root split on different axes",
-            "\n".join(logs.output),
+            str(caught.exception),
         )
 
     def test_narrow_tiles_send_words(self) -> None:
@@ -1116,8 +1192,8 @@ class TestDsmem(TestCase):
         """With an entry on, the launch takes the SMs whole clusters keep
         resident (132 of 148 in clusters of 4), host and device alike, with
         no ``persistent_reserved_sms``; a capacity of 4 SMs leaves a producer
-        root of more than one wave, and of 2 no whole cluster: both fall
-        back."""
+        root of more than one wave, and of none no whole cluster: both are
+        refused."""
         args = _split_k_inputs(splits=4)
         with (
             mock.patch(
@@ -1132,13 +1208,95 @@ class TestDsmem(TestCase):
         self.assertNotIn(", 148)", code)
         for capacity, reason in (
             (4, "C2: a producer root of more than one wave"),
-            (2, "C2: clusters of 4 keep 2 SMs resident"),
+            (0, "C2: clusters of 4 keep 0 SMs resident"),
         ):
             with mock.patch(
                 "helion._testing.triton_codegen._cluster_capacity",
                 return_value=capacity,
             ):
-                self.assertIn(reason, self._fallback(split_k_parts, args, _DSMEM_RING))
+                self.assertIn(reason, self._refusal(split_k_parts, args, _DSMEM_RING))
+
+    def test_odd_clusters_keep_the_next_even_count(self) -> None:
+        """Clusters of odd size keep the next even size's count resident
+        (GB300's driver table: 3 -> 36 x 3, 5 -> 23 x 5, 7 -> 15 x 7), even
+        sizes the driver's own, and reserved SMs come off it."""
+        from helion.runtime.triton import launcher
+
+        clusters = {1: 152, 2: 76, 3: 46, 4: 36, 5: 28, 6: 23, 7: 15, 8: 15}
+        device = torch.device("cuda", 0)
+        properties = SimpleNamespace(multi_processor_count=152, major=10, minor=0)
+        with (
+            patch.object(
+                launcher,
+                "_cluster_capacity",
+                side_effect=lambda index, size: clusters[size] * size,
+            ),
+            patch("torch.cuda.get_device_properties", return_value=properties),
+            patch("torch.version.hip", None),
+        ):
+            capacities = {
+                size: launcher.get_cluster_capacity(device, size) for size in clusters
+            }
+            self.assertEqual(
+                capacities,
+                {1: 152, 2: 152, 3: 108, 4: 144, 5: 115, 6: 138, 7: 105, 8: 120},
+            )
+            self.assertEqual(
+                helion.runtime.get_num_sm(device, reserved_sms=6, cluster_size=3),
+                102,
+            )
+
+    def test_odd_cluster_schedule_takes_the_paired_count(self) -> None:
+        """The static schedule and the host's check take the paired count:
+        111 SMs in clusters of 3 and 120 in clusters of 5 under the 148-SM
+        model, not 147 and 145."""
+        for splits, workers in ((3, 111), (5, 120)):
+            with gluon_cpu_codegen():
+                code = split_k_parts.bind(
+                    _split_k_inputs(splits=splits)
+                ).to_triton_code(helion.Config(**_DSMEM_RING))
+            self.assertIn(
+                f"built for {workers} SMs in clusters of {splits}", code, splits
+            )
+
+    def test_search_never_proposes_entries(self) -> None:
+        """``cross_loop_dsmem`` is a hand override: the search's random configs
+        never set an entry (a refused entry would make most of them invalid),
+        so all of them are valid; a pinned config keeps its entries."""
+        from helion.autotuner.config_generation import ConfigGeneration
+
+        with gluon_cpu_codegen():
+            bound = split_k_parts.bind(_split_k_inputs())
+            spec = bound.config_spec
+            self.assertEqual(spec.cross_loop_dsmem.length, 1)
+            generation = ConfigGeneration(spec)
+            self.assertNotIn("cross_loop_dsmem", spec._flat_fields())
+            for _ in range(50):
+                config = generation.unflatten(generation.random_flat())
+                self.assertFalse(any(config.config.get("cross_loop_dsmem") or []))
+            self.assertEqual(len(generation.random_population(20)), 20)
+            pinned = helion.Config(**_DSMEM_RING)
+            spec.normalize(pinned)
+            self.assertEqual(pinned["cross_loop_dsmem"], [True])
+
+    def test_entry_without_a_candidate_refused(self) -> None:
+        """An entry set on a kernel with no cluster candidate refuses the
+        config, as does a value that is no list (a bare True)."""
+        x = torch.empty([64, 64])
+        with gluon_cpu_codegen():
+            bound = _add_one_gluon.bind((x,))
+            self.assertEqual(bound.config_spec.cross_loop_dsmem.length, 0)
+            for value in ([True], True):
+                with (
+                    self.subTest(value=value),
+                    self.assertRaisesRegex(
+                        helion.exc.InvalidConfig,
+                        "this kernel has no cluster candidate",
+                    ),
+                ):
+                    bound.to_triton_code(
+                        helion.Config(block_sizes=[32, 32], cross_loop_dsmem=value)
+                    )
 
     def test_check_runs_on_the_host(self) -> None:
         """C2's element check builds host tensors whatever the default device
@@ -1149,9 +1307,9 @@ class TestDsmem(TestCase):
                 code = bound.to_triton_code(helion.Config(**_DSMEM_RING))
         self.assertIn("cluster_send", code)
 
-    def test_multi_wave_producer_falls_back_on_counts(self) -> None:
+    def test_multi_wave_producer_refused_on_counts(self) -> None:
         """C2: a producer root of more than one wave (2 x 160 tasks on 148
-        workers) falls back on its task count, before the elements are
+        workers) is refused on its task count, before the elements are
         enumerated."""
         x = torch.empty([16, 2048], dtype=torch.bfloat16)
         w4 = torch.empty([160, 16, 64, 128], dtype=torch.bfloat16)
@@ -1161,7 +1319,7 @@ class TestDsmem(TestCase):
         ):
             self.assertIn(
                 "C2: a producer root of more than one wave",
-                self._fallback(split_k_parts, (x, w4, part), _DSMEM_RING),
+                self._refusal(split_k_parts, (x, w4, part), _DSMEM_RING),
             )
 
 
@@ -1193,12 +1351,17 @@ class TestTmemPrefetch(TestCase):
     def test_a_tail_streams_a_k_loops_last_steps(self) -> None:
         """The K loop behind its task's gate, its weight (operand A) streamed
         ungated, is a candidate; the key is a hand-set override (no search
-        dimension, no default entry, an all-off entry dropped). Enabled, its
-        last 14 of 16 steps (448 columns beside the accumulator ring's 64; 2
-        with three CTAs an SM, 128 columns each) read A from tensor memory: the
-        MMA partition copies them in a fill loop, the gated producer skips the
-        fill steps ahead of its dependency wait, and only the producer's put of
-        a step past the fill takes ``HEAD`` (paced or not)."""
+        dimension, no default entry, an all-off entry dropped: 0, None or
+        False; True a deprecated alias that warns), a tile count a loop. With
+        15, its last 15 of 16 steps (480
+        columns beside the accumulator ring's 32: one accumulator, each worker
+        running at most one of the root's tasks; all there are; 3 with three
+        CTAs an SM, 128 columns each) read A from tensor memory: the MMA
+        partition copies them in a fill loop, the gated producer skips the fill
+        steps ahead of its dependency wait, and only the producer's put of a
+        step past the fill takes ``HEAD`` (paced or not). A count the tensor
+        memory or the loop cannot hold is an invalid config: the compiler takes
+        exactly the count."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
@@ -1210,24 +1373,50 @@ class TestTmemPrefetch(TestCase):
                 {d.name for d in spec.iter_search_dimensions()},
             )
             self.assertNotIn("cross_loop_tmem_prefetch", spec.default_config().config)
-            for entry, kept in (([True], True), ([False], False)):
+            for entry, kept in (
+                ([15], True),
+                ([0], False),
+                ([None], False),
+                ([False], False),
+            ):
                 config = self._ring(bound, cross_loop_tmem_prefetch=entry).config
                 spec.normalize(config)
                 self.assertEqual("cross_loop_tmem_prefetch" in config, kept)
+            with self.assertRaisesRegex(helion.exc.InvalidConfig, "tile count"):
+                spec.normalize(self._ring(bound, cross_loop_tmem_prefetch=[-1]).config)
+            # True, the pre-count form, still loads: a deprecated alias for as many
+            # as fit (a saved config keeps working; nothing shipped states it).
+            config = self._ring(bound, cross_loop_tmem_prefetch=[True]).config
+            with self.assertWarnsRegex(FutureWarning, "deprecated"):
+                spec.normalize(config)
+            self.assertEqual(config["cross_loop_tmem_prefetch"], [True])
             plain = bound.to_triton_code(self._ring(bound))
             code = bound.to_triton_code(
-                self._ring(bound, cross_loop_tmem_prefetch=[True])
+                self._ring(bound, cross_loop_tmem_prefetch=[15])
             )
             shared = bound.to_triton_code(
-                self._ring(bound, num_sm_multiplier=3, cross_loop_tmem_prefetch=[True])
+                self._ring(bound, num_sm_multiplier=3, cross_loop_tmem_prefetch=[3])
             )
+            for extra, error in (
+                ({"cross_loop_tmem_prefetch": [16]}, "512 tensor-memory columns, 480"),
+                (
+                    {"num_sm_multiplier": 3, "cross_loop_tmem_prefetch": [4]},
+                    "128 tensor-memory columns, 96",
+                ),
+                ({"cross_loop_tmem_prefetch": [17]}, "loop 4 has 16 steps"),
+            ):
+                with (
+                    self.subTest(**extra),
+                    self.assertRaisesRegex(helion.exc.InvalidConfig, error),
+                ):
+                    bound.to_triton_code(self._ring(bound, **extra))
             # The first root loading x by pointer: the weight producer paces its
             # first fill (``ring_put_paced``).
             paced = bound.to_triton_code(
                 self._ring(
                     bound,
                     indexing=["pointer", *["tensor_descriptor"] * 4],
-                    cross_loop_tmem_prefetch=[True],
+                    cross_loop_tmem_prefetch=[15],
                 )
             )
         self.assertNotIn("tail_fill(", plain)
@@ -1237,8 +1426,8 @@ class TestTmemPrefetch(TestCase):
         self.assertIn("TAIL=_helion_ring_tail0", mma)
         self.assertNotIn("HEAD=", mma)
         self.assertIn("HEAD=", functions["_helion_scale_then_wx_producer0"])
-        self.assertIn("tail_buffers(w_ring_desc, 14, 128, 64)", code)
-        self.assertIn("tail_buffers(w_ring_desc, 2, 128, 64)", shared)
+        self.assertIn("tail_buffers(w_ring_desc, 15, 128, 64)", code)
+        self.assertIn("tail_buffers(w_ring_desc, 3, 128, 64)", shared)
         gated = functions["_helion_scale_then_wx_producer1"]
         self.assertLess(gated.index("ring_skip("), gated.index("ld.acquire"))
         # Paced, the K loop's put still passes over the tail steps.
@@ -1255,11 +1444,106 @@ class TestTmemPrefetch(TestCase):
         w = torch.empty([256, 2, 512], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
             bound = scale_then_chunked_wx.bind((x, w))
-            code = bound.to_triton_code(
-                self._ring(bound, cross_loop_tmem_prefetch=[True])
-            )
+            code = bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[8]))
         self.assertEqual(code.count("tail_fill("), 1)
         self.assertIn("tail_buffers(w_ring_desc, 8, 128, 64)", code)
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_tile_count_takes_exactly_that_many(self) -> None:
+        """A tile count takes exactly that many steps (0: none, dropped as an
+        all-off entry); the count True resolves to (15 of 16 steps here: one
+        accumulator, a single-task root) emits True's code. A count past what
+        fits (16) or the loop's steps (17), a negative one or a non-integer is an
+        invalid config."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        w = torch.empty([256, 1024], dtype=torch.bfloat16)
+        with gluon_cpu_codegen():
+            bound = scale_then_wx.bind((x, w))
+            spec = bound.config_spec
+            for entry, kept in (([5], True), ([0], False)):
+                config = self._ring(bound, cross_loop_tmem_prefetch=entry).config
+                spec.normalize(config)
+                self.assertEqual("cross_loop_tmem_prefetch" in config, kept)
+            with self.assertWarnsRegex(FutureWarning, "deprecated"):
+                code = bound.to_triton_code(
+                    self._ring(bound, cross_loop_tmem_prefetch=[True])
+                )
+            self.assertEqual(
+                bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[15])),
+                code,
+            )
+            five = bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[5]))
+            for entry in ([16], [17]):
+                with self.assertRaises(helion.exc.InvalidConfig):
+                    bound.to_triton_code(
+                        self._ring(bound, cross_loop_tmem_prefetch=entry)
+                    )
+            for entry in ([-1], [1.5]):
+                with self.assertRaises(helion.exc.InvalidConfig):
+                    spec.normalize(
+                        self._ring(bound, cross_loop_tmem_prefetch=entry).config
+                    )
+        self.assertIn("tail_buffers(w_ring_desc, 5, 128, 64)", five)
+        self.assertEqual(five.count("tail_fill("), 1)
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_fully_tailed_operand_takes_no_slot_bytes(self) -> None:
+        """A K loop reading A from tensor memory at every step (a chunk's 8)
+        loads no A into a slot: A takes no bytes and names its fill's slot (the
+        16 KB weight lane), which the activation box (4 KB) views: a 16 KB slot,
+        not 20.  With a step left to stream (15 of 16 tailed), A keeps its lane
+        beside the activation's.  Where leaving A out saves no bytes (a fully
+        tailed bf16 loop beside a partly tailed fp16 one, whose activation needs
+        a lane of its own anyway), the channel keeps its packing."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        bf16, fp16 = torch.bfloat16, torch.float16
+        with gluon_cpu_codegen():
+            chunked = scale_then_chunked_wx.bind(
+                (x, torch.empty([256, 2, 512], dtype=bf16))
+            )
+            full = chunked.to_triton_code(
+                self._ring(chunked, cross_loop_tmem_prefetch=[8])
+            )
+            wx = scale_then_wx.bind((x, torch.empty([256, 1024], dtype=bf16)))
+            part = wx.to_triton_code(self._ring(wx, cross_loop_tmem_prefetch=[15]))
+            mixed = scale_then_wx_and_f16_vx.bind(
+                (
+                    x[:, :256],
+                    torch.empty([256, 256], dtype=bf16),
+                    torch.empty([32, 1024], dtype=fp16),
+                    torch.empty([256, 1024], dtype=fp16),
+                )
+            )
+            tie = mixed.to_triton_code(
+                self._ring(
+                    mixed,
+                    task_loop=2,
+                    block_sizes=[32, 64, 32, 64, 128, 32, 64, 64],
+                    cross_loop_tmem_prefetch=[4, 10],
+                )
+            )
+        lanes = r"(\w+) = _helion_ring\.ring_buffer\((\w+), _helion_ring_S1 \* 1\)"
+        self.assertEqual(
+            re.findall(lanes, full), [("_helion_ring_buf1", "w_ring_desc")]
+        )
+        self.assertIn(
+            "ring_view(_helion_ring_buf1, y_chunks_ring_desc, _helion_ring_S1 * 4)",
+            full,
+        )
+        tailed = [
+            line
+            for line in full.splitlines()
+            if "ring_put(" in line and "HEAD=" in line
+        ]
+        self.assertTrue(tailed)
+        self.assertTrue(all("ring_put(_helion_ring_buf1," in line for line in tailed))
+        two_lanes = [
+            ("_helion_ring_buf1", "w_ring_desc"),
+            ("_helion_ring_buf2", "y_ring_desc"),
+        ]
+        self.assertEqual(re.findall(lanes, part), two_lanes)
+        self.assertEqual(re.findall(lanes, tie), two_lanes)
+        self.assertIn("tail_buffers(w_ring_desc, 4, 128, 64)", tie)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_loops_that_take_no_tail(self) -> None:
@@ -1302,7 +1586,7 @@ class TestTmemPrefetch(TestCase):
                     "loop 4: cross_loop_pipeline is 'barrier'",
                 ),
             ):
-                config = self._ring(bound, **extra, cross_loop_tmem_prefetch=[True])
+                config = self._ring(bound, **extra, cross_loop_tmem_prefetch=[4])
                 with (
                     self.subTest(**extra),
                     contextlib.redirect_stderr(io.StringIO()) as logs,
@@ -1311,7 +1595,7 @@ class TestTmemPrefetch(TestCase):
                     self.assertNotIn("tail_fill(", code)
                     self.assertIn(reason, logs.getvalue())
             pair = _w1x_then_w3x.bind((x, w, torch.empty_like(w)))
-            config = self._ring(pair, task_loop=1, cross_loop_tmem_prefetch=[True] * 2)
+            config = self._ring(pair, task_loop=1, cross_loop_tmem_prefetch=[4] * 2)
             with contextlib.redirect_stderr(io.StringIO()) as logs:
                 code = pair.to_triton_code(config)
             self.assertIn(
@@ -1327,7 +1611,7 @@ class TestTmemPrefetch(TestCase):
             config = self._ring(
                 guarded,
                 indexing=[*pointers[:2], "pointer", *["tensor_descriptor"] * 3],
-                cross_loop_tmem_prefetch=[True],
+                cross_loop_tmem_prefetch=[4],
             )
             with contextlib.redirect_stderr(io.StringIO()) as logs:
                 code = guarded.to_triton_code(config)
@@ -1341,7 +1625,7 @@ class TestTmemPrefetch(TestCase):
             )
             with contextlib.redirect_stderr(io.StringIO()) as logs:
                 code = selected.to_triton_code(
-                    self._ring(selected, cross_loop_tmem_prefetch=[True])
+                    self._ring(selected, cross_loop_tmem_prefetch=[4])
                 )
             self.assertIn(
                 "loop 4: A's coordinates follow a dependency wait",
@@ -1357,7 +1641,7 @@ class TestTmemPrefetch(TestCase):
                 [[4], [5]],
             )
             with contextlib.redirect_stderr(io.StringIO()) as logs:
-                for entry, fills in (([True, True], 1), ([False, True], 0)):
+                for entry, fills in (([4, 4], 1), ([0, 4], 0)):
                     config = self._ring(
                         nested, task_loop=1, cross_loop_tmem_prefetch=entry
                     )
@@ -1367,7 +1651,7 @@ class TestTmemPrefetch(TestCase):
             # Once a kernel: both configs turn the inner loop away.
             self.assertEqual(
                 logs.getvalue().count(
-                    "cross_loop_tmem_prefetch[1]=True, which this kernel drops: "
+                    "cross_loop_tmem_prefetch[1]=4, which this kernel drops: "
                     "loop 5: inside another loop of its task."
                 ),
                 1,
@@ -1382,16 +1666,18 @@ class TestTmemPrefetch(TestCase):
                 "this kernel lowers no ring for this config",
             ):
                 bound.to_triton_code(
-                    self._ring(bound, num_stages=1, cross_loop_tmem_prefetch=[True])
+                    self._ring(bound, num_stages=1, cross_loop_tmem_prefetch=[4])
                 )
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_block_scales_take_from_the_tails_budget(self) -> None:
         """An nvfp4 dot in the K loop's task keeps its block scales in tensor
-        memory beside the two accumulator rings (2 x 64 columns): a buffer per
-        ring slot of each (``slot_scales``), 96 columns (four slots of a_scale's
-        [128, 16] of 16 and b_scale's [32, 16] of 8: Triton spreads each over all
-        128 lanes), leave 288, 9 tiles of 32 (12 without them)."""
+        memory beside the two accumulator rings (2 x 32 columns: one
+        accumulator each, a worker running at most one task of each root): a
+        buffer per ring slot of each (``slot_scales``), 96 columns (four slots
+        of a_scale's [128, 16] of 16 and b_scale's [32, 16] of 8: Triton spreads
+        each over all 128 lanes), leave 352: 11 tiles of 32 fit, 12 do not (14
+        would without them)."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         a = torch.empty([256, 256], dtype=torch.uint8)
@@ -1402,22 +1688,30 @@ class TestTmemPrefetch(TestCase):
         with gluon_cpu_codegen():
             bound = scale_then_wx_and_nvfp4.bind((x, w, a, a_scale, b, b_scale))
             code = bound.to_triton_code(
-                self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[True])
+                self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[11])
             )
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "384 tensor-memory columns, 352 left"
+            ):
+                bound.to_triton_code(
+                    self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[12])
+                )
         self.assertIn("_helion_gluon.tmem_dot_scaled(", code)
         self.assertEqual(code.count("tail_fill("), 1)
         self.assertEqual(code.count("slot_scales("), 2)
-        self.assertIn("tail_buffers(w_ring_desc, 9, 128, 64)", code)
+        self.assertIn("tail_buffers(w_ring_desc, 11, 128, 64)", code)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_tails_share_a_buffer_per_tile_shape(self) -> None:
         """Two tasks' K loops of one tile shape fill one buffer (14 of 16 steps
-        each, beside the accumulator ring they share), with more tasks than
+        each, beside the accumulator ring they share, of two accumulators: both
+        roots fill it), with more tasks than
         workers (every worker runs both roots' tasks: the first root's waits,
         ahead of the second's task loop, are not the second's); an fp16 loop
         after a bf16 one in a task takes a buffer of its own, ahead of the
         task's waits too, from the columns the first leaves (4 of 4 steps, then
-        8 of 16)."""
+        10 of 16: each root's ring one accumulator, a worker running at most
+        one of its tasks)."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         many = torch.empty([152 * 128, 1024], dtype=torch.bfloat16)
@@ -1428,7 +1722,7 @@ class TestTmemPrefetch(TestCase):
                     tasks,
                     block_sizes=[32, 64, *[128, 32, 64] * 2],
                     range_warp_specializes=[None, True, None, True, None],
-                    cross_loop_tmem_prefetch=[True, True],
+                    cross_loop_tmem_prefetch=[14, 14],
                 )
             )
             mixed = scale_then_wx_and_f16_vx.bind(
@@ -1444,17 +1738,18 @@ class TestTmemPrefetch(TestCase):
                     mixed,
                     task_loop=2,
                     block_sizes=[32, 64, 32, 64, 128, 32, 64, 64],
-                    cross_loop_tmem_prefetch=[True, True],
+                    cross_loop_tmem_prefetch=[4, 10],
                 )
             )
         fills = re.findall(r"tail_fill\(.*", shared)
         self.assertEqual(len(fills), 2)
         self.assertTrue(all("_helion_ring_tail0" in fill for fill in fills))
         self.assertIn("tail_buffers(w1_ring_desc, 14, 128, 64)", shared)
+        self.assertIn("acc_buffers(128, 32, 2)", shared)
         self.assertNotIn("_helion_ring_tail1", shared)
         self.assertEqual(split.count("tail_fill("), 2)
         self.assertIn("tail_buffers(w_ring_desc, 4, 128, 64)", split)
-        self.assertIn("tail_buffers(v_ring_desc, 8, 128, 64)", split)
+        self.assertIn("tail_buffers(v_ring_desc, 10, 128, 64)", split)
         self.assertIn("TAIL=_helion_ring_tail1", split)
         # Both fills' steps: the gated producer skips them all before its wait.
         gated = split.split("def _helion_scale_then_wx_and_f16_vx_producer1")[1]
@@ -1510,6 +1805,64 @@ class TestRingTimeline(TestCase):
         lines = [line for line in code.splitlines() if "# src[" not in line]
         (ready,) = [i for i, line in enumerate(lines) if "* 4 + 2)" in line]
         self.assertRegex(lines[ready - 1], r"inband_word\w*, .* = tl\.inline_asm")
+
+
+class TestPartitionStamps(TestCase):
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_partition_stamps_only_add_statements(self) -> None:
+        """megakernel_timeline_steps: off, no partition stamps (the timeline's
+        own code); on, each producer stamps its puts, the MMA partition its
+        dots (a scaled dot from within) and accumulator commits, the body its
+        accumulator takes, and dropping the timeline's statements leaves the
+        code as off."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        w = torch.empty([256, 1024], dtype=torch.bfloat16)
+        a = torch.empty([256, 256], dtype=torch.uint8)
+        b = torch.empty([256, 32], dtype=torch.uint8)
+        scales = [torch.empty([n, 32], dtype=torch.float8_e4m3fn) for n in (256, 32)]
+        cases = (
+            (scale_then_wx, (x, w), -1, "_helion_gluon.stamp_dot("),
+            (scale_then_wx_and_nvfp4, (x, w, a, scales[0], b, scales[1]), 1, "stamp=("),
+        )
+        for source, args, task_loop, dot in cases:
+            codes = []
+            for steps in (0, 4):
+                kernel = helion.kernel(
+                    source.fn,
+                    static_shapes=True,
+                    backend="gluon",
+                    megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+                    megakernel_timeline_steps=steps,
+                )
+                with gluon_cpu_codegen():
+                    bound = kernel.bind(args)
+                    config = gluon_tail_ring_config(bound, task_loop=task_loop)
+                    codes.append(bound.to_triton_code(helion.Config(**config)))
+            off, on = codes
+            self.assertNotIn("stamp_put(", off)
+            self.assertNotIn("'parts'", off)
+            name = f"_helion_{source.name}"
+            functions = {
+                role: on.split(f"def {name}_{role}(")[1].split("\n@")[0]
+                for role in ("producer0", "producer1", "mma", "body")
+            }
+            for role in ("producer0", "producer1"):
+                self.assertIn("_helion_gluon.stamp_put(", functions[role])
+            self.assertIn(dot, functions["mma"])
+            commit, acc = (f"tile_dependency_timeline_task + {i})" for i in (4, 5))
+            self.assertIn(commit, functions["mma"])
+            self.assertIn(acc, functions["body"])
+
+            def code(text: str) -> list[str]:
+                return [
+                    re.sub(r", stamp=\(.*\)\)$", ")", line)
+                    for line in text.splitlines()
+                    if "tile_dependency_timeline" not in line.split("stamp=")[0]
+                    and "_timeline=" not in line
+                    and not line.lstrip().startswith("#")
+                ]
+
+            self.assertEqual(code(on), code(off))
 
 
 @pytest.mark.usefixtures("fake_group")
@@ -2369,6 +2722,28 @@ class TestLayoutSemantic(TestCase):
             self.assertIsNot(consume([other])[0], other)
         self.assertEqual(copies, [own, other])
 
+    def test_reduction_takes_lane_rows_into_registers(self) -> None:
+        """A [128, 16] tensor-memory tile (a row per thread, warps along the
+        rows) reduced over its rows: four row lane bases trade places with the
+        columns' registers (80 shuffles and 16 partial stores -> 1 and 1, for
+        32 moves).  Not for a whole-warp ``redux`` combine (16 + 16 -> 1 + 1),
+        over its columns (registers already), or a [16, 512] row reduction in
+        the default layout (20 -> 3 shuffles, for 128 moves)."""
+        regs = [[0, 1], [0, 2], [0, 4], [0, 8]]
+        lanes = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]]
+        self.assertEqual(
+            gluon_layout._reduce_bases(regs, lanes, 0, False, True),
+            (
+                [[1, 0], [2, 0], [4, 0], [8, 0]],
+                [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0]],
+            ),
+        )
+        self.assertIsNone(gluon_layout._reduce_bases(regs, lanes, 0, True, True))
+        self.assertIsNone(gluon_layout._reduce_bases(regs, lanes, 1, False, False))
+        regs = [[0, 32], [0, 64], [0, 128], [0, 256], [4, 0], [8, 0]]
+        lanes = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]]
+        self.assertIsNone(gluon_layout._reduce_bases(regs, lanes, 1, False, False))
+
 
 class TestTlNamespace(TestCase):
     def test_every_emitted_name_resolves(self) -> None:
@@ -2399,6 +2774,150 @@ class TestTlNamespace(TestCase):
                 "make_tensor_descriptor",
                 "_experimental_make_tensor_descriptor",
             },
+        )
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_few_rows(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([*rows.shape, 64], dtype=cache.dtype, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        out[tile_b.begin, :, :] = cache[rows[tile_b.begin, :], :64]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_misaligned(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([*rows.shape, 64], dtype=cache.dtype, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        out[tile_b.begin, :, :] = cache[rows[tile_b.begin, :], 4:68]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_partial_tile(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([rows.size(0), 64], dtype=cache.dtype, device=cache.device)
+    for tile_r in hl.tile(rows.size(0), block_size=128):
+        out[tile_r, :] = cache[rows[tile_r], :64]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([rows.size(0), 64, 128], dtype=cache.dtype, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        out[tile_b.begin, :, :] = cache[:64, rows[tile_b.begin, :]]
+    return out
+
+
+class TestRowGathers(TestCase):
+    _LOG = "helion._compiler.indexing_strategy"
+
+    @staticmethod
+    def _code(kernel: object, args: tuple[object, ...], indexing: str) -> str:
+        bound = cast("helion.Kernel", kernel).bind(args)
+        config = helion.Config(
+            block_sizes=[],
+            num_warps=4,
+            indexing=[
+                indexing if f.tensor_name == "cache" else "pointer"
+                for f in bound.config_spec.memory_op_facts
+            ],
+        )
+        return bound.to_triton_code(config)
+
+    @skipIfRefEager("generates code")
+    def test_rows_lower_to_tma_gathers(self) -> None:
+        """``t[rows, columns]`` and ``t[rows[:, None], columns[None, :]]`` under
+        tensor-descriptor indexing: one TMA gather each, on a descriptor of one
+        row's column box laid out for the gathered rows; read in place by MMAs
+        in both orders (tcgen05 reads bf16 and fp8 either way), each waited
+        for before its first read.  Pointer indexing keeps pointer gathers."""
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            args = (
+                torch.empty([4096, 192], dtype=dtype),
+                torch.empty([6, 128], dtype=torch.int32),
+                torch.empty([6, 16, 192], dtype=dtype),
+            )
+            with self.subTest(dtype=dtype), gluon_cpu_codegen():
+                code = self._code(gathered_attention, args, "tensor_descriptor")
+                self.assertEqual(code.count("tl.gather_tensor_descriptor("), 2)
+                self.assertIn("(cache_desc_gather, picked, ", code)
+                self.assertIn(
+                    "(cache_desc_gather_1, tl.reshape(subscript, [128]), ", code
+                )
+                self.assertEqual(code.count("TRANSPOSED=False, DEFER=True)"), 2)
+                self.assertIn("keys = _helion_gluon.copy_wait(keys, False)", code)
+                self.assertRegex(code, r"\[1, _RDIM_SIZE_\d\], gather_rows=128\)")
+                self.assertIn("[1, 64], gather_rows=128)", code)
+                code = self._code(gathered_attention, args, "pointer")
+                self.assertNotIn("gather_tensor_descriptor", code)
+
+    @skipIfRefEager("generates code")
+    def test_rows_a_tma_gather_cannot_read_stay_pointer_gathers(self) -> None:
+        """Fewer than 8 rows, a column start off 16 bytes, a partial tile of row
+        indices (a masked row would read the row its index names, not 0), or
+        gathered columns: a pointer gather, the reason logged."""
+        cache = torch.empty([4096, 128], dtype=torch.bfloat16)
+        for kernel, rows, reason in (
+            (_gather_few_rows, [6, 4], "at least 8 rows"),
+            (_gather_misaligned, [6, 128], "not provably 16-byte aligned"),
+            (_gather_partial_tile, [200], "a partial tile"),
+            (_gather_columns, [6, 128], "no t[rows, columns]"),
+        ):
+            args = (cache, torch.empty(rows, dtype=torch.int32))
+            with (
+                self.subTest(kernel=kernel.name),
+                gluon_cpu_codegen(),
+                self.assertLogs(self._LOG, "INFO") as logs,
+            ):
+                code = self._code(kernel, args, "tensor_descriptor")
+                self.assertNotIn("gather_tensor_descriptor", code)
+                self.assertIn(reason, "\n".join(logs.output))
+
+    def test_copies_wait_before_their_first_read(self) -> None:
+        """A TMA copy issues where it stands and waits before the first statement
+        of its block reading it (another copy's wait reads none: both land
+        together) or writing what it copies; one read right away keeps its own
+        wait."""
+        module = ast.parse(
+            "a = tl.gather_tensor_descriptor(d, r, 0, TRANSPOSED=False)\n"
+            "b = tl.load_tensor_descriptor(e, [0, 0])\n"
+            "tl.store(o + x, y)\n"
+            "c = a + b\n"
+            "for i in tl.range(4):\n"
+            "    f = tl.load_tensor_descriptor(e, [i, 0])\n"
+            "    g = i * 2\n"
+            "    h = f + g\n"
+            "k = tl.load_tensor_descriptor(e, [0, 0])\n"
+            "m = k\n"
+            "n = tl.load_tensor_descriptor(e, [1, 0])\n"
+            "q = x + 1\n"
+            "tl.store(e + x, y)\n"
+            "p = n\n"
+        )
+        gluon_pipeline._deferred_waits(module.body, {"d": 0, "e": 1, "o": 2})
+        self.assertEqual(
+            ast.unparse(module).splitlines(),
+            [
+                "a = tl.gather_tensor_descriptor(d, r, 0, TRANSPOSED=False, DEFER=True)",
+                "b = tl.load_tensor_descriptor(e, [0, 0], DEFER=True)",
+                "tl.store(o + x, y)",
+                "a = _helion_gluon.copy_wait(a, False)",
+                "b = _helion_gluon.copy_wait(b, None)",
+                "c = a + b",
+                "for i in tl.range(4):",
+                "    f = tl.load_tensor_descriptor(e, [i, 0], DEFER=True)",
+                "    g = i * 2",
+                "    f = _helion_gluon.copy_wait(f, None)",
+                "    h = f + g",
+                "k = tl.load_tensor_descriptor(e, [0, 0])",
+                "m = k",
+                "n = tl.load_tensor_descriptor(e, [1, 0], DEFER=True)",
+                "q = x + 1",
+                "n = _helion_gluon.copy_wait(n, None)",
+                "tl.store(e + x, y)",
+                "p = n",
+            ],
         )
 
 
@@ -2452,6 +2971,57 @@ class TestNativeKernel(TestCase):
         backend = SimpleNamespace(parse_options=parse_options, parse_attr=str)
         kernel._pack_args(backend, {"num_warps": 4}, {"x": 1}, [("i32", "")], None)
         self.assertEqual(options, {"maxnreg": 128, "num_warps": 4})
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gathered_rows(
+    x: torch.Tensor, g: torch.Tensor, ids: torch.Tensor, written: hl.constexpr
+) -> torch.Tensor:
+    """The second root's loop pipelines ``ids`` and ``g`` (read-only), and
+    with ``written`` also ``mid`` (the first root's); ``mid[tile_t, cols]``
+    takes a loaded index, so it stays a plain load, which waits for the
+    first root."""
+    rows, hidden = x.size()
+    mid = torch.empty([rows, hidden], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for tile_t, tile_n in hl.tile([rows, hidden], block_size=[1, None]):
+        mid[tile_t, tile_n] = x[tile_t, tile_n].to(torch.float32) * 2.0
+    for tile_t in hl.tile(rows, block_size=1):
+        acc = hl.zeros([tile_t, 64], dtype=torch.float32)
+        for tile_k in hl.tile(hidden, block_size=64):
+            cols = ids[tile_k]
+            term = mid[tile_t, cols] * g[None, tile_k].to(torch.float32)
+            if written:
+                term = term + mid[tile_t, tile_k]
+            acc = acc + term
+        out[tile_t, :64] = acc.to(x.dtype)
+    return out
+
+
+class TestReadOnlyPrologues(TestCase):
+    @skipIfRefEager("checks generated code")
+    def test_read_only_rings_fill_before_the_wait(self) -> None:
+        """A pipeline whose rings all hold read-only memory issues its prologue
+        before the compiler wait the loop needs (``_hoist_read_only``); one
+        with a ring of memory the kernel writes keeps it after the wait."""
+        x = torch.empty([8, 512], dtype=torch.bfloat16)
+        g = torch.empty([512], dtype=torch.bfloat16)
+        ids = torch.zeros([512], dtype=torch.int32)
+        config = helion.Config(
+            block_sizes=[128],
+            num_warps=4,
+            num_stages=2,
+            cross_loop_pipeline="static",
+            pid_type="persistent_blocked",
+            range_num_stages=[0, 0, 2],
+        )
+        for written in (False, True):
+            with gluon_cpu_codegen():
+                code = _gathered_rows.bind((x, g, ids, written)).to_triton_code(config)
+            root = code[code.index("def tile_dependency_root_1(") :]
+            wait = root.index("while tile_dependency_")
+            fill = root.index("_helion_gluon.pipe_alloc(ids")
+            self.assertEqual(fill > wait, written, code)
 
 
 class TestBodyPipeline(TestCase):

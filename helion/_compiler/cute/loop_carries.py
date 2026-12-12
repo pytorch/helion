@@ -5,7 +5,9 @@
 integer-reduction hoist.  ``finish_device_loop_body`` runs after it
 (``CuteBackend.finish_device_loop_body``): the hoist's finalization and the
 ``_cute_join_cast`` of every carried value whose DSL type may differ from
-its FX dtype (``carried_type_joins``).
+its FX dtype (``carried_type_joins``).  ``finish_while_loop_body`` casts
+the floats that a ``while`` loop carries
+(``CuteBackend.finish_while_loop_body``).
 """
 
 from __future__ import annotations
@@ -132,34 +134,38 @@ def prepare_device_loop(
     device_loop.integer_reduction_hoist = prepare(graph_info, state, device_loop)
 
 
-def carried_type_joins(state: CodegenState, initials: dict[int, str]) -> dict[int, str]:
+def carried_type_joins(
+    state: CodegenState, initials: dict[int, str], tensors: bool = True
+) -> dict[int, tuple[str, bool]]:
     """The initial variable of each carried value CuTe DSL may retype.
 
     CuTe DSL requires a loop-carried variable to keep the type it had
     before the loop, but a value's DSL type can differ from its FX dtype:
-    a 16-bit value combined with a Python float becomes Float32, and int32
-    index math on Int64 shape arguments becomes Int64.  The end of the
-    body casts such a value to the type of an alias of its initial value,
-    which only tracing knows (``_cute_join_cast``, as for a value one
-    branch of a dynamic if reassigns).  fp32/fp64 values keep their DSL
-    type, so their loops (accumulators) stay as emitted.  Returns the
-    initial variable per loop output.
+    a 16-bit value combined with a Python float becomes Float32, int32
+    index math on Int64 shape arguments becomes Int64, and a float with an
+    int mixed in becomes Float64 (``k + 0.0``).  The end of the body casts
+    such a value to the type of an alias of its initial value, which only
+    tracing knows (``_cute_join_cast``, as for a value one branch of a
+    dynamic if reassigns).  fp32/fp64 tensors keep their DSL type, so their
+    loops (accumulators) stay as emitted.  Returns per loop output the
+    initial variable and whether the value is a float, whose cast is exact:
+    of the floats, and with ``tensors`` of the tensors.
     """
     if state.fx_node is None:
         return {}
-    joins: dict[int, str] = {}
+    joins: dict[int, tuple[str, bool]] = {}
     for user in state.fx_node.users:
         if user.target is not operator.getitem:
             continue
         val = user.meta.get("val")
-        if not isinstance(val, torch.Tensor) or val.dtype in (
-            torch.float32,
-            torch.float64,
-        ):
+        if isinstance(val, torch.Tensor):
+            if not tensors or val.dtype in (torch.float32, torch.float64):
+                continue
+        elif not isinstance(val, torch.SymFloat):
             continue
         index = cast("int", user.args[1])
         if index in initials:
-            joins[index] = initials[index]
+            joins[index] = (initials[index], isinstance(val, torch.SymFloat))
     return joins
 
 
@@ -178,8 +184,26 @@ def finish_device_loop_body(
         # keeps its type.
         hoist.finish(outputs)
         joins = {}
+    _cast_carries(state, outputs, joins)
+
+
+def finish_while_loop_body(
+    state: CodegenState, outputs: list[object], initials: dict[int, str]
+) -> None:
+    """Cast the floats a ``while`` loop carries in ``outputs``; the tensors
+    it carries stay as emitted."""
+    _cast_carries(state, outputs, carried_type_joins(state, initials, tensors=False))
+
+
+def _cast_carries(
+    state: CodegenState, outputs: list[object], joins: dict[int, tuple[str, bool]]
+) -> None:
+    """Cast each output of ``joins`` to the type of its initial variable.  A
+    float's cast is exact: a Float64 that the body binds to a float which is
+    a Float32 ahead of the loop is refused while the DSL traces the kernel
+    (``join_cast``)."""
     device_function = state.device_function
-    for index, initial in joins.items():
+    for index, (initial, is_float) in joins.items():
         value = cast("ast.AST", outputs[index])
         if isinstance(value, ast.Name) and (
             device_function.cute_state.get_tcgen05_store_value(
@@ -198,9 +222,10 @@ def finish_device_loop_body(
             statement_from_string(f"{before} = {initial}")
         )
         joined = device_function.new_var(f"{before}_join")
+        exact = ", exact=True" if is_float else ""
         state.codegen.add_statement(
             statement_from_string(
-                f"{joined} = _cute_join_cast({{value}}, {before})",
+                f"{joined} = _cute_join_cast({{value}}, {before}{exact})",
                 value=value,
             )
         )

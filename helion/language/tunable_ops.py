@@ -57,7 +57,9 @@ def register_block_size(min_or_max: int, max_or_none: int | None = None, /) -> i
     allocations and inside hl.tile(..., block_size=...).
 
     This is useful if you have two loops where you want them to share a block size,
-    or if you need to allocate a kernel tensor before the hl.tile() loop.
+    or if you need to allocate a kernel tensor before the hl.tile() loop.  The loops
+    that share it run one after the other: two dimensions of one hl.tile(), and two
+    nested loops, need a block size each.
 
     The signature can one of:
         hl.register_block_size(max)

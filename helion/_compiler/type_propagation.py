@@ -236,6 +236,8 @@ class TypePropagation(ast.NodeVisitor):
         self.func = func
         self.scope = scope
         self.device_loop_depth = 0
+        # The target of the assignment of a number that is being typed.
+        self._number_assignment_target: ast.Subscript | None = None
         self.device_loop_count = 0
         self.range_sites: dict[ast.AST, str] = {}
         self.observed_range_sites: set[ast.AST] = set()
@@ -404,10 +406,11 @@ class TypePropagation(ast.NodeVisitor):
         )
 
     def _compare_values(self, op: ast.cmpop, left: object, right: object) -> object:
+        device = self.origin().is_device()
         if isinstance(op, (ast.Is, ast.IsNot)):
-            return _eval_compare(op, left, right)
+            return _eval_compare(op, left, right, device=device)
         with _track_host_storage_effects((left, right), self.origin()):
-            result = _eval_compare(op, left, right)
+            result = _eval_compare(op, left, right, device=device)
         if self.origin().is_host():
             _register_host_operator_allocation((left, right), result)
         return result
@@ -642,6 +645,26 @@ class TypePropagation(ast.NodeVisitor):
                     raise exc.FailedToUnpackTile from None
                 # pyrefly: ignore [bad-argument-type]
                 raise exc.FailedToUnpackTupleAssign(len(lhs), rhs) from None
+            # pyrefly: ignore [not-iterable]
+            starred = sum(isinstance(elt, ast.Starred) for elt in lhs)
+            # pyrefly: ignore [bad-argument-type]
+            names = len(lhs) - starred
+            if len(elements) < names or (len(elements) > names and not starred):
+                # Python's "not enough values to unpack" or "too many values
+                # to unpack", for the number of items that the typing holds.
+                if isinstance(rhs, CollectionType) and not rhs.contents_exact:
+                    # The result of a filtered comprehension, an element of
+                    # one, what is built from them: held with the items of
+                    # the typing, which are not the run's.
+                    raise exc.TypeInferenceError(
+                        f"Cannot unpack into {names} names a collection whose "
+                        "contents are known only when the kernel runs. Its "
+                        f"typing holds {len(elements)}, which may not be the "
+                        f"number of its items when it runs: {rhs!s}."
+                    )
+                raise exc.FailedToUnpackTupleAssign(
+                    f"at least {names}" if starred else names, rhs
+                )
             used_star = False
             idx = 0
             # pyrefly: ignore [not-iterable]
@@ -651,7 +674,6 @@ class TypePropagation(ast.NodeVisitor):
                     used_star = True
                     # pyrefly: ignore [bad-argument-type]
                     star_len = len(elements) - len(lhs) + 1
-                    assert star_len >= 0, "wrong number of elements to unpack"
                     self._assign(
                         elt.value,
                         SequenceType(
@@ -665,16 +687,33 @@ class TypePropagation(ast.NodeVisitor):
                 else:
                     self._assign(elt, elements[idx])
                     idx += 1
-            assert idx == len(elements), "wrong number of elements to unpack"
             return None
         if isinstance(lhs, ast.Subscript):
             # TODO(jansel): test different types of subscript
             lhs_base_type = self.visit(lhs.value)
-            if isinstance(lhs_base_type, (TensorType, StackTensorType)):
-                self.visit(lhs)  # need to populate shape info
-            updated_type = lhs_base_type.propagate_setitem(
-                self.visit(lhs.slice), rhs, self.origin()
+            # An assignment of a number gives the region's shape to no result
+            # and compares it with no value: the checks of that shape at bind
+            # leave its subscript to the lowering (``CompileEnvironment.
+            # subscript_that_nothing_compares``).
+            compared = isinstance(rhs, TensorType) or not isinstance(
+                lhs_base_type, TensorType
             )
+            if isinstance(lhs_base_type, (TensorType, StackTensorType)):
+                self._number_assignment_target = None if compared else lhs
+                try:
+                    self.visit(lhs)  # need to populate shape info
+                finally:
+                    self._number_assignment_target = None
+            slice_type = self.visit(lhs.slice)
+            if compared:
+                updated_type = lhs_base_type.propagate_setitem(
+                    slice_type, rhs, self.origin()
+                )
+            else:
+                with CompileEnvironment.current().subscript_that_nothing_compares():
+                    updated_type = lhs_base_type.propagate_setitem(
+                        slice_type, rhs, self.origin()
+                    )
             if (
                 isinstance(lhs.value, ast.Attribute)
                 and isinstance(lhs_base_type, (TensorType, StackTensorType))
@@ -771,9 +810,10 @@ class TypePropagation(ast.NodeVisitor):
         element_types: dict[int | str, TypeInfo] = {}
         contents_exact = True
         for key_node, value_node in zip(node.keys, node.values, strict=True):
+            # The key before the value, as Python evaluates an entry.
+            key = None if key_node is None else self.visit(key_node)
             value = self.visit(value_node)
-            if key_node is not None:
-                key = self.visit(key_node)
+            if key is not None:
                 if not (
                     isinstance(key, LiteralType) and isinstance(key.value, (str, int))
                 ):
@@ -1579,20 +1619,49 @@ class TypePropagation(ast.NodeVisitor):
             and self.device_loop_depth == 0
             and self._literal_integer_choice(node.slice)
         )
-        # ellipsis expansion not yet supported for StackTensorType.
+        # What the code after type propagation can rely on.  In device code
+        # a tensor subscript is in normal form: `...` is written out as
+        # slices and every dim of the tensor has an entry, which the device
+        # lowering wants.  In host code, where PyTorch runs the statement, a
+        # tuple is put in normal form only when the syntax says which dims
+        # its entries index: a tuple of slices and literals
+        # (``_literal_index``), which the backends' passes over host code
+        # read by counting.  A tuple with any other entry stays as written,
+        # whole: the value of a name or of a call decides which dims it
+        # indexes, and this rewrite does not evaluate or drop code.  A lone
+        # key stays as written where ``_basic_host_subscript`` or a choice
+        # between two integers shows what Python indexes by.  (A
+        # StackTensorType's subscript is not rewritten at all: expanding its
+        # `...` is not supported yet.)
         if isinstance(value_type, TensorType) and (
             self.device_loop_depth
-            or not (integer_choice or self._basic_host_subscript(node.slice))
+            or (
+                _literal_index(node.slice)
+                if isinstance(node.slice, ast.Tuple)
+                else not (integer_choice or self._basic_host_subscript(node.slice))
+            )
         ):
+            if isinstance(node.slice, ast.Tuple) and any(
+                isinstance(entry, ast.Starred) for entry in node.slice.elts
+            ):
+                # Only a device subscript gets here with a starred entry.
+                # The lowering takes none, and the count below would take
+                # it for the index of one dim.
+                raise exc.StatementNotSupported("Starred")
             self._expand_ellipsis_in_subscript(node, value_type.fake_value.ndim)
             self._pad_trailing_dims(node, value_type.fake_value.ndim)
         slice_type = self.visit(node.slice)
-        if integer_choice and isinstance(value_type, TensorType):
-            result = value_type.propagate_getitem(
-                slice_type, self.origin(), sample_integer_row=True
-            )
-        else:
-            result = value_type.propagate_getitem(slice_type, self.origin())
+        with (
+            CompileEnvironment.current().subscript_that_nothing_compares()
+            if node is self._number_assignment_target
+            else contextlib.nullcontext()
+        ):
+            if integer_choice and isinstance(value_type, TensorType):
+                result = value_type.propagate_getitem(
+                    slice_type, self.origin(), sample_integer_row=True
+                )
+            else:
+                result = value_type.propagate_getitem(slice_type, self.origin())
         if (
             self.device_loop_depth == 0
             and isinstance(value_type, CollectionType)
@@ -1615,7 +1684,7 @@ class TypePropagation(ast.NodeVisitor):
                 create(ast.Slice, lower=None, upper=None, step=None)
                 for _ in range(ndim)
             ]
-            node.slice = create(ast.Tuple, elts=slices, ctx=ast.Load())
+            node.slice = create(ast.Tuple, elts=slices, ctx=create(ast.Load))
             return
         if not isinstance(sl, ast.Tuple):
             return
@@ -1631,7 +1700,7 @@ class TypePropagation(ast.NodeVisitor):
                 "an index can only have a single ellipsis (...)"
             )
         idx = ellipsis_indices[0]
-        dims_consumed = _count_dims_in_subscript(sl.elts)
+        dims_consumed = self._count_dims_in_subscript(sl.elts)
         n_expand = ndim - dims_consumed
         if n_expand < 0:
             raise exc.TypeInferenceError(
@@ -1646,7 +1715,7 @@ class TypePropagation(ast.NodeVisitor):
     def _pad_trailing_dims(self, node: ast.Subscript, ndim: int) -> None:
         sl = node.slice
         if isinstance(sl, ast.Tuple):
-            consumed = _count_dims_in_subscript(sl.elts)
+            consumed = self._count_dims_in_subscript(sl.elts)
             missing = ndim - consumed
             if missing > 0:
                 sl.elts.extend(
@@ -1671,7 +1740,39 @@ class TypePropagation(ast.NodeVisitor):
                     create(ast.Slice, lower=None, upper=None, step=None)
                     for _ in range(missing)
                 ]
-                node.slice = create(ast.Tuple, elts=elts, ctx=ast.Load())
+                # In host code a lone key gets here only where
+                # ``_basic_host_subscript`` cannot show that Python indexes by
+                # it as this padding does; the plain ``ast.Load()`` stops the
+                # bind there (KNOWN_GAPS.md,
+                # host-subscript-short-of-the-tensors-rank-is-an-internal-error).
+                # A device subscript, also one in a function that host code
+                # defines, which the host code is walked through again, gets
+                # a node of the walk's kind.
+                node.slice = create(
+                    ast.Tuple,
+                    elts=elts,
+                    ctx=create(ast.Load) if self.device_loop_depth else ast.Load(),
+                )
+
+    def _count_dims_in_subscript(self, elts: list[ast.expr]) -> int:
+        """The dims that the entries of a subscript index: none for a
+        literal ``None`` or ``...``, one for any other.  A literal bool of
+        host code indexes none (PyTorch gives it a dim of its own in the
+        result).  Device code takes no bool entry: the subscript is refused
+        when it is typed, whatever this count says of it."""
+        host = self.device_loop_depth == 0
+        return sum(
+            1
+            for elt in elts
+            if not (
+                isinstance(elt, ast.Constant)
+                and (
+                    elt.value is ...
+                    or elt.value is None
+                    or (host and isinstance(elt.value, bool))
+                )
+            )
+        )
 
     def visit_Slice(self, node: ast.Slice) -> TypeInfo:
         lower = (
@@ -2212,14 +2313,24 @@ class TypePropagation(ast.NodeVisitor):
     visit_MatchOr: _VisitMethod = _not_supported
 
 
-def _count_dims_in_subscript(elts: list[ast.expr]) -> int:
-    return sum(
-        1
-        for elt in elts
-        if not (
-            isinstance(elt, ast.Constant) and (elt.value is ... or elt.value is None)
+def _literal_index(index: ast.Tuple) -> bool:
+    """Whether the syntax of a tuple index says which dims its entries
+    index: every entry is a slice, ``...``, ``None``, a bool or an integer,
+    written out."""
+
+    def literal(entry: ast.expr) -> bool:
+        if isinstance(entry, ast.Slice):
+            return True
+        if isinstance(entry, ast.UnaryOp) and isinstance(entry.op, ast.USub):
+            entry = entry.operand
+            return isinstance(entry, ast.Constant) and type(entry.value) is int
+        return isinstance(entry, ast.Constant) and (
+            entry.value is ...
+            or entry.value is None
+            or type(entry.value) in (bool, int)
         )
-    )
+
+    return all(literal(entry) for entry in index.elts)
 
 
 def _is_op_stmt(statement: ast.stmt, result_types: tuple[type[TypeInfo], ...]) -> bool:
@@ -2268,6 +2379,29 @@ def _check_no_stmts_between_loops(body: list[ast.stmt]) -> None:
             host_stmt_after_loop = True
 
 
+def _is_pdl_wait(statement: ast.stmt) -> bool:
+    """Whether ``statement`` is a bare ``hl.pdl_wait()``."""
+    if not isinstance(statement, ast.Expr):
+        return False
+    op = getattr(statement.value, "_type_info", None)
+    return isinstance(op, PdlResultType) and op.value == "wait"
+
+
+def _has_tensor_bound(loop: ast.stmt) -> bool:
+    """Whether a top-level loop's ``hl.tile`` / ``hl.grid`` takes a tensor as a
+    bound (its value is loaded at run time)."""
+    call = loop.iter if isinstance(loop, ast.For) else None
+    if not isinstance(call, ast.Call):
+        return False
+    values: list[ast.expr] = []
+    for value in [*call.args, *(keyword.value for keyword in call.keywords)]:
+        elements = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+        values.extend(elements)
+    return any(
+        isinstance(getattr(value, "_type_info", None), TensorType) for value in values
+    )
+
+
 def _place_pdl_ops(body: list[ast.stmt]) -> None:
     """Run top level hl.pdl_* ops at entry if they precede the loops, else at
     exit; hl.prefetch_code() prefetches at entry before the first grid loop, or,
@@ -2281,6 +2415,25 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
         for index, stmt in enumerate(body)
         if isinstance(stmt, ExtendedAST) and stmt._loop_type == LoopType.GRID
     ]
+    # Grid loops ahead of the entry wait are pre-wait loops: they run at entry,
+    # before the wait (prefetch only: ``check_pre_wait_loops`` on the device
+    # IR), so they are no loop the PDL ops follow.
+    wait_at = next(
+        (index for index, stmt in enumerate(body) if _is_pdl_wait(stmt)), None
+    )
+    pre_wait = {at for at, _ in roots if wait_at is not None and at < wait_at}
+    if pre_wait:
+        assert wait_at is not None
+        if not any(at > wait_at for at, _ in roots):
+            raise exc.PdlPlacement
+        for at in range(wait_at):
+            stmt = body[at]
+            if _is_op_stmt(stmt, (BarrierResultType,)):
+                raise exc.PdlPreWaitLoop("hl.barrier() before hl.pdl_wait()")
+            if at in pre_wait and _has_tensor_bound(stmt):
+                # Its trip count would be a load before the wait.
+                raise exc.PdlPreWaitLoop("a loop bound is a tensor")
+        env.pdl_pre_wait_loops = len(pre_wait)
     seen_loop = False
     trigger_root = None
     for index, stmt in enumerate(body):
@@ -2296,7 +2449,9 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
             raise exc.PdlPlacement
         if isinstance(stmt, ast.For):
             # A host loop is no root: an op after it still runs at entry.
-            seen_loop = seen_loop or any(at == index for at, _ in roots)
+            seen_loop = seen_loop or any(
+                at == index and at not in pre_wait for at, _ in roots
+            )
             continue
         if not ops:
             continue
@@ -2335,6 +2490,11 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
             env.config_spec.has_explicit_pdl = True
             if between:
                 env.pdl_trigger_root = trigger_root
+            if index == wait_at and pre_wait and env.backend.uses_triton_compiler:
+                # The pre-wait loops run at entry, just before this wait;
+                # elsewhere they stay ordinary roots (after the wait).
+                env.pdl_pre_wait_roots = len(pre_wait)
+                env.pdl_pre_wait_at = len(env.pdl_entry) - 1
 
 
 def propagate_types(func: HostFunction) -> None:

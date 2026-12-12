@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import re
 
 import pytest
 import sympy
@@ -10,6 +12,7 @@ from torch._inductor.codegen.common import get_backend_features
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import Pointwise
+from torch._inductor.lowering import lowerings
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
@@ -27,6 +30,8 @@ from helion._testing import import_example
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cuda_metadata_trace
+from helion._testing.inductor_cpu import require_cuda_build
 from helion.autotuner._metadata.ir_features import _has_networkx_node_link
 from helion.autotuner._metadata.ir_features import _lowering_features
 from helion.autotuner._metadata.ir_features import extract_ir_graph
@@ -387,3 +392,271 @@ def test_a_device_without_an_inductor_scheduling_has_no_backend_feature():
         assert graph.has_feature(torch.device("cpu"), feature) == (
             feature in get_backend_features("cpu")
         )
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _write_through_an_index(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    rows: torch.Tensor,
+    columns: torch.Tensor,
+    operation: hl.constexpr,
+) -> torch.Tensor:
+    """The rows of a tile of ``x`` with ``y``'s values written at the
+    positions that ``rows`` (one index a row) or ``columns`` (one a value)
+    give; or, for the last two operations, selected without such a write."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        values = x[tile, :]
+        other = y[tile, :]
+        row = rows[tile]
+        column = columns[tile, :]
+        if operation == "index_put":
+            result = values.index_put((row,), other)
+        elif operation == "index_put that accumulates":
+            result = values.index_put((row,), other, accumulate=True)
+        elif operation == "index_put with two index tensors":
+            result = values.index_put((row[:, None], column), other)
+        elif operation == "_unsafe_index_put":
+            result = torch.ops.aten._unsafe_index_put(values, [row], other)
+        elif operation == "put":
+            result = values.put(row, y[tile, 0])
+        elif operation == "index_put_":
+            values.index_put_((row,), other)
+            result = values
+        elif operation == "index_copy":
+            result = values.index_copy(0, row, other)
+        elif operation == "index_fill":
+            result = values.index_fill(0, row, 1.0)
+        elif operation == "index_add":
+            result = values.index_add(0, row, other)
+        elif operation == "scatter":
+            result = values.scatter(1, column, other)
+        elif operation == "scatter of a number":
+            result = values.scatter(1, column, 1.0)
+        elif operation == "scatter_":
+            values.scatter_(1, column, other)
+            result = values
+        elif operation == "scatter that adds":
+            result = values.scatter(1, column, other, reduce="add")
+        elif operation == "scatter_add":
+            result = values.scatter_add(1, column, other)
+        elif operation == "scatter_reduce":
+            result = values.scatter_reduce(1, column, other, reduce="sum")
+        elif operation == "index_put of one value under a mask":
+            result = values.index_put((column > 0,), y[0, 0])
+        else:
+            result = torch.gather(values, 1, column)
+        out[tile, :] = result
+    return out
+
+
+def _index_write_arguments(operation: str) -> tuple[object, ...]:
+    values = torch.empty(8, 16)
+    rows = torch.empty(8, dtype=torch.int64)
+    columns = torch.empty(8, 16, dtype=torch.int64)
+    return values, values.clone(), rows, columns, operation
+
+
+@pytest.mark.parametrize(
+    "operation",
+    # The two Inductor lowerings that build a Scatter buffer (``index_put``
+    # and ``scatter_reduce``) by each path into them: the forms of the two
+    # operations themselves (accumulating, two index tensors, in place, a
+    # number, ``reduce=``) and the operations that decompose into them.
+    [
+        "index_put",
+        "index_put that accumulates",
+        "index_put with two index tensors",
+        "_unsafe_index_put",
+        "put",
+        "index_put_",
+        "index_copy",
+        "index_fill",
+        "index_add",
+        "scatter",
+        "scatter of a number",
+        "scatter_",
+        "scatter that adds",
+        "scatter_add",
+        "scatter_reduce",
+    ],
+)
+@skipIfRefEager("ref mode runs the operation eagerly and prepares no lowering")
+def test_a_write_through_an_index_is_refused(operation):
+    """Inductor lowers these to a ``Scatter``: a write of the values into
+    another buffer, at the positions that its ``output_indexer`` computes
+    from the index.  ``Scatter`` subclasses ``Pointwise``, and prepared as
+    one it became the node's value position by position: the kernel stored
+    the values where the loop stood and never read the index.  (The trace
+    sees a CUDA device: on a CPU Inductor takes the adding forms to a
+    fallback kernel, which was refused already.)"""
+    refusal = r"writes its values at the positions that an index gives"
+    with (
+        cuda_metadata_trace(),
+        pytest.raises(exc.InductorLoweringError, match=refusal),
+    ):
+        cpu_bind(_write_through_an_index, _index_write_arguments(operation))
+
+
+@pytest.mark.parametrize(
+    "operation", ["index_put of one value under a mask", "a gather"]
+)
+@skipIfRefEager("ref mode runs the operation eagerly and prepares no lowering")
+def test_a_selection_that_is_no_write_through_an_index_compiles(operation):
+    """Inductor lowers an ``index_put`` of one value under a boolean mask as
+    a ``where``, and a gather reads through its index: neither is a
+    ``Scatter``, and both compile as before."""
+    with cuda_metadata_trace():
+        bound = cpu_bind(_write_through_an_index, _index_write_arguments(operation))
+        code = bound.to_code(helion.Config(block_sizes=[8]))
+    ast.parse(code)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _write_into_a_view(
+    x: torch.Tensor, y: torch.Tensor, operation: hl.constexpr
+) -> torch.Tensor:
+    """The 8 by 8 values of ``x`` with values of ``y`` written into a view
+    of them; or, for the last operation, over the whole of them."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=8):
+        values = x[tile, :]
+        if operation == "diagonal_scatter":
+            result = torch.diagonal_scatter(values, y[tile, 0])
+        elif operation == "as_strided_scatter into the transpose":
+            result = torch.as_strided_scatter(values, y[tile, :], (8, 8), (1, 8))
+        elif operation == "as_strided_scatter into the whole":
+            result = torch.as_strided_scatter(values, y[tile, :], (8, 8), (8, 1))
+        else:
+            result = values.clone()
+            result.copy_(y[tile, :])
+        out[tile, :] = result
+    return out
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "diagonal_scatter",
+        "as_strided_scatter into the transpose",
+        "as_strided_scatter into the whole",
+    ],
+)
+@skipIfRefEager("ref mode runs the operation eagerly and prepares no lowering")
+def test_a_write_into_a_view_is_refused(operation):
+    """Inductor lowers these to a clone and a copy whose mutation layout
+    has a view of the clone for its target.  Prepared as a value at the
+    loop's positions, the copy became the node's: the kernel stored the
+    diagonal's values across every row, and the other tensor untransposed.
+    (Into the view that is the whole tensor the store was right; the write
+    still goes through a view, and is refused with the others.)"""
+    values = torch.empty(8, 8)
+    refusal = r"writes its values into a view of another value"
+    with (
+        cuda_metadata_trace(),
+        pytest.raises(exc.InductorLoweringError, match=refusal),
+    ):
+        cpu_bind(_write_into_a_view, (values, values.clone(), operation))
+
+
+@skipIfRefEager("ref mode runs the operation eagerly and prepares no lowering")
+def test_an_in_place_copy_of_a_whole_value_compiles():
+    """``copy_`` on a clone compiles as before: Helion lowers it as the
+    functional ``copy``, so Inductor registers no write for it and neither
+    refusal applies.  The trace runs ``copy_`` on fake CUDA tensors, which a
+    PyTorch without CUDA refuses."""
+    require_cuda_build()
+    values = torch.empty(8, 8)
+    with cuda_metadata_trace():
+        bound = cpu_bind(_write_into_a_view, (values, values.clone(), "copy_"))
+        code = bound.to_code(helion.Config(block_sizes=[]))
+    ast.parse(code)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _through_an_eager_kernel(
+    x: torch.Tensor, y: torch.Tensor, rows: torch.Tensor, operation: hl.constexpr
+) -> torch.Tensor:
+    """The rows of a tile of ``x`` through an operation that Inductor does
+    not lower element-wise: it calls the operation's eager kernel."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        values = x[tile, :]
+        other = y[tile, :]
+        if operation == "index_reduce":
+            result = values.index_reduce(0, rows[tile], other, "prod")
+        elif operation == "index_reduce_":
+            values.index_reduce_(0, rows[tile], other, "amax")
+            result = values
+        elif operation == "masked_scatter":
+            result = values.masked_scatter(other > 0, other)
+        else:
+            result = torch.isin(values, other).to(x.dtype)
+        out[tile, :] = result
+    return out
+
+
+@pytest.mark.parametrize(
+    ("operation", "trace", "target"),
+    [
+        # The whole lowering is Inductor's fallback handler, on any device.
+        ("index_reduce", cuda_metadata_trace, "aten.index_reduce.default"),
+        # No lowering at all: Inductor would register the handler at the
+        # call, so the refusal is taken ahead of it.
+        ("index_reduce_", cuda_metadata_trace, "aten.index_reduce_.default"),
+        # The handler with a CPU device (a decomposition with a CUDA one).
+        ("masked_scatter", contextlib.nullcontext, "aten.masked_scatter.default"),
+        # With a CPU device the lowering of searchsorted, which isin
+        # decomposes into, asks for the eager kernel itself.
+        ("isin", contextlib.nullcontext, "aten.searchsorted.Tensor"),
+    ],
+)
+@skipIfRefEager("ref mode runs the operation eagerly and prepares no lowering")
+def test_a_call_of_an_eager_kernel_is_refused_by_name(operation, trace, target):
+    """Where Inductor has no element-wise lowering it lowers an operation
+    to a call of its eager kernel, which a device loop cannot make.  The
+    refusal says so and names the operation.  It was the text of the
+    failure inside Inductor: ``TypeError: 'NullHandler' object does not
+    support the context manager protocol``, with the operands' buffers."""
+    values = torch.empty(8, 16)
+    rows = torch.empty(8, dtype=torch.int64)
+    refusal = rf"Lowering {re.escape(target)} calls the operation's eager kernel"
+    with trace(), pytest.raises(exc.InductorLoweringError, match=refusal) as raised:
+        cpu_bind(_through_an_eager_kernel, (values, values.clone(), rows, operation))
+    assert "NullHandler" not in str(raised.value)
+
+
+@pytest.mark.parametrize("ci", ["true", None], ids=["CI set", "CI unset"])
+@skipIfRefEager("ref mode runs the operation eagerly and prepares no lowering")
+def test_an_operation_without_a_lowering_is_refused_ahead_of_inductor(
+    ci: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inductor has no lowering for ``aten.index_reduce_.default``.  Its
+    ``GraphLowering.call_function`` registers the fallback handler for such
+    an overload at the call; where the environment sets ``CI``, as every CI
+    job does, and the overload has a decomposition, it raises instead:
+    ``AssertionError: make_fallback(aten.index_reduce_.default): a
+    decomposition exists, we should switch to it``.  The refusal is taken
+    ahead of that call, so it is the same with and without the variable,
+    and Inductor's table of lowerings is as it was."""
+    target = torch.ops.aten.index_reduce_.default
+    # Whatever ran in this process before: the overload has no lowering.
+    monkeypatch.delitem(lowerings, target, raising=False)
+    if ci is None:
+        monkeypatch.delenv("CI", raising=False)
+    else:
+        monkeypatch.setenv("CI", ci)
+    values = torch.empty(8, 16)
+    rows = torch.empty(8, dtype=torch.int64)
+    refusal = (
+        r"Lowering aten\.index_reduce_\.default calls the operation's eager kernel"
+    )
+    with (
+        cuda_metadata_trace(),
+        pytest.raises(exc.InductorLoweringError, match=refusal),
+    ):
+        cpu_bind(
+            _through_an_eager_kernel, (values, values.clone(), rows, "index_reduce_")
+        )
+    assert target not in lowerings

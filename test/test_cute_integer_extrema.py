@@ -30,6 +30,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute.dtypes import cute_cast_text
 from helion._compiler.cute.handler_ops import kernel_has_signed_integer_extrema
 from helion._compiler.cute.lane_loops.markers import _combine_expr
 from helion._compiler.cute.lane_loops.markers import _LaneReduceMarker
@@ -44,6 +45,9 @@ from helion._testing.integer_extremum_kernels import ONE_WARP
 from helion._testing.integer_extremum_kernels import SEQUENCE
 from helion._testing.integer_extremum_kernels import SEQUENCE_FOUR_WARPS
 from helion._testing.integer_extremum_kernels import bool_extrema
+from helion._testing.integer_extremum_kernels import clamp_rows_by_a_number
+from helion._testing.integer_extremum_kernels import clamps_by_numbers_and_tensors
+from helion._testing.integer_extremum_kernels import clamps_of_computed_values
 from helion._testing.integer_extremum_kernels import register_bool_extrema
 from helion._testing.integer_extremum_kernels import register_maxima_of_negated
 from helion._testing.integer_extremum_kernels import register_minima_of_negated
@@ -763,3 +767,200 @@ def test_a_register_region_reads_its_bool_inputs_as_booleans() -> None:
     operand = r"cutlass\.Boolean\(\w+\)"
     assert len(re.findall(rf"= {operand} & {operand}$", code, re.MULTILINE)) == 8
     assert len(re.findall(rf"= {operand} \| {operand}$", code, re.MULTILINE)) == 8
+
+
+# A conversion to uint64 (through Int64: ``dtypes.cute_cast_text``), and
+# the two extrema of a clamp of uint64 elements by a number: the unsigned
+# one, and the one taken in Int64 and converted back.
+_UINT64 = r"cutlass\.Uint64\(cutlass\.Int64\((\w+)\)\)"
+_UNSIGNED_EXTREMUM = (
+    rf"cute\.math\.(max|min)\({_UINT64}, {_UINT64}, propagate_nan=True\)"
+)
+_SIGNED_EXTREMUM = (
+    r"cutlass\.Uint64\(cutlass\.Int64\(cute\.math\.(max|min)\("
+    r"cutlass\.Int64\((\w+)\), cutlass\.Int64\((\w+)\), propagate_nan=True\)\)\)"
+)
+# A run-time number selects between them by its sign.
+_SELECTED_EXTREMUM = (
+    rf"{_SIGNED_EXTREMUM} if cutlass\.Int64\((\w+)\) < 0 else {_UNSIGNED_EXTREMUM}"
+)
+
+
+def _clamps_code(dtype: torch.dtype) -> str:
+    """The code of the clamps of ``dtype`` elements by numbers and by a
+    tensor (``clamps_by_numbers_and_tensors``)."""
+    with cpu_render_target():
+        elements = torch.empty(64, dtype=dtype)
+        bounds = torch.empty(4, dtype=torch.int64)
+        arguments = (elements, bounds, -5, 1000)
+        bound = cpu_bind(clamps_by_numbers_and_tensors, arguments)
+        return bound.to_code(bound.config_spec.default_config())
+
+
+def _selected_extrema(code: str) -> list[str]:
+    """The kinds of the extrema of ``code`` that a run-time number selects
+    by its sign, after checking each one: both extrema are of the same kind
+    and operands, and the number tested is the one compared."""
+    kinds = []
+    for assigned in re.findall(r"^\s+v_\d+ = (.*)$", code, re.MULTILINE):
+        selected = re.fullmatch(_SELECTED_EXTREMUM, assigned)
+        if selected is None:
+            continue
+        signed, elements, number, tested, unsigned, same, again = selected.groups()
+        assert signed == unsigned
+        assert elements == same
+        assert number == tested == again
+        kinds.append(signed)
+    return kinds
+
+
+def test_a_clamp_of_uint64_elements_by_a_number_compares_by_its_sign() -> None:
+    """Eager compares the number of a clamp as the number it is.  One that
+    is not below zero is a uint64 value, and the unsigned extremum with it
+    is right for every element.  One below zero keeps the Int64 comparison
+    that the clamp had while a uint64 element was a signed register, which
+    leaves the elements below 2**63, as eager does (an unsigned comparison
+    with the converted number, 2**64 - 5 for -5, would replace every one of
+    them; ``KNOWN_GAPS.md``, ``clamp-bound-not-a-python-integer``, has the
+    elements it gets wrong).  A literal picks its extremum where the kernel
+    is generated; a run-time number selects in the kernel.  A bound that is
+    a tensor is another node: eager converts it, and it is compared
+    unsigned."""
+    code = _clamps_code(torch.uint64)
+    assigned = re.findall(r"^\s+v_\d+ = (.*)$", code, re.MULTILINE)
+    # clamp_min, clamp_max and clamp by the run-time numbers.
+    assert _selected_extrema(code) == ["max", "min", "max", "min"]
+    assert code.count(" = cutlass.Uint64(cutlass.Int64(low))\n") == 2
+    assert code.count(" = cutlass.Uint64(cutlass.Int64(high))\n") == 2
+    # clamp_min and clamp by the literal -5.
+    signed = [re.fullmatch(_SIGNED_EXTREMUM, text) for text in assigned]
+    assert [match.group(1) for match in signed if match] == ["max", "max"]
+    # clamp by the literal 1000; then the tensor bound of clamp_min, maximum
+    # and clamp_max.
+    unsigned = [re.fullmatch(_UNSIGNED_EXTREMUM, text) for text in assigned]
+    kinds = [match.group(1) for match in unsigned if match]
+    assert kinds == ["min", "max", "max", "min"]
+    assert code.count(" = -5\n") == 2 and code.count(" = 1000\n") == 1
+    assert code.count(" = cutlass.Uint64(cutlass.Int64(bound))\n") == 3
+    # The rows of a [2, 4, 4] tensor under hl.grid are a computed fragment,
+    # which has a lowering of its own: the same extremum.
+    with cpu_render_target():
+        rows = torch.empty(2, 4, 4, dtype=torch.uint64)
+        bound = cpu_bind(clamp_rows_by_a_number, (rows, -5))
+        fragment = bound.to_code(bound.config_spec.default_config())
+    assert _selected_extrema(fragment) == ["max"]
+
+
+def test_a_signed_value_of_the_loop_is_converted_to_uint64_through_int64() -> None:
+    """``tile.begin - 5`` is an Int32 in the kernel, -5 in the first tile.
+    The DSL widens by the signedness of the type it converts to, so
+    ``cutlass.Uint64`` of it is 4294967291; through ``cutlass.Int64`` it is
+    the 64 bits of -5, as torch converts a signed number and as the
+    conversion was while a uint64 value was an ``Int64``: where a clamp
+    takes it for its bound, which then is a number below zero in the tiles
+    where it is one, and where a select takes it for a value.  The clamps
+    by the numbers that are not below zero, zero among them, and of the
+    values of other extrema are unsigned."""
+    with cpu_render_target():
+        elements = torch.empty(32, dtype=torch.uint64)
+        bound = cpu_bind(clamps_of_computed_values, (elements, elements.clone(), 9))
+        code = bound.to_code(bound.config_spec.default_config())
+    numbers = re.findall(r"^\s+(\w+) = -5 \+ tile_begin_0$", code, re.MULTILINE)
+    converted = re.findall(rf"^\s+(\w+) = {_UINT64}$", code, re.MULTILINE)
+    of_the_loop = [target for target, source in converted if source in numbers]
+    assert len(of_the_loop) == 3
+    assert [target.startswith("scalar_tensor") for target in of_the_loop] == [
+        False,
+        False,
+        True,
+    ]
+    # The clamps by the argument and, twice, by the number of the loop.
+    assert _selected_extrema(code) == ["min", "max", "max"]
+    for target in of_the_loop[:2]:
+        assert f"if cutlass.Int64({target}) < 0 else" in code
+    assigned = re.findall(r"^\s+v_\d+ = (.*)$", code, re.MULTILINE)
+    # No number of the trace is below zero.
+    assert not [text for text in assigned if re.fullmatch(_SIGNED_EXTREMUM, text)]
+    # The maximum and its clamp by 5, the minimum and its clamp by 3, the
+    # clamps by 7 and by 0.
+    unsigned = [re.fullmatch(_UNSIGNED_EXTREMUM, text) for text in assigned]
+    kinds = [match.group(1) for match in unsigned if match]
+    assert kinds == ["max", "min", "min", "max", "min", "max"]
+    assert cute_cast_text("value", "cutlass.Uint64") == (
+        "cutlass.Uint64(cutlass.Int64(value))"
+    )
+    assert cute_cast_text("value", "cutlass.Uint32") == "cutlass.Uint32(value)"
+
+
+@pytest.mark.parametrize("cutlass_name", ["Uint32", "Uint8", "Int64"])
+def test_a_clamp_of_other_elements_by_a_number_is_lowered_as_before(
+    cutlass_name: str,
+) -> None:
+    """Only uint64 elements changed their register type.  A clamp of uint32
+    or uint8 elements by a number converts the number and compares
+    unsigned, and one of int64 elements compares as it did: no extremum is
+    taken in another type than the elements'."""
+    dtype = getattr(torch, cutlass_name.lower())
+    code = _clamps_code(dtype)
+    assert not re.findall(_SIGNED_EXTREMUM, code, re.MULTILINE)
+    extremum = (
+        rf" = cute\.math\.(?:max|min)\(cutlass\.{cutlass_name}\(\w+\), "
+        rf"cutlass\.{cutlass_name}\(\w+\), propagate_nan=True\)$"
+    )
+    assert len(re.findall(extremum, code, re.MULTILINE)) == 10
+    if dtype is torch.uint8:
+        # -5 and 1000 in eight bits.
+        assert code.count(" = cutlass.Uint8(251)\n") == 2
+        assert code.count(" = cutlass.Uint8(232)\n") == 1
+    else:
+        assert code.count(" = -5\n") == 2 and code.count(" = 1000\n") == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _clamp_by_an_integer_taken_at_a_hint(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    block_size = hl.register_block_size(x.size(0))
+    high = min(block_size - 3, 3) * 128 - 128
+    for tile in hl.tile(x.size(0), block_size=block_size):
+        out[tile] = torch.clamp_max(x[tile], high)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _clamp_by_an_element_of_a_comprehension(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=32):
+        high = [tile.begin * 3 for j in (0,)][0]  # noqa: RUF015
+        out[tile] = torch.clamp_max(x[tile], high)
+    return out
+
+
+def _uint8_clamp_bound(kernel: Kernel[Any]) -> str:
+    """What the kernel's clamp of uint8 elements takes for its bound: the
+    text assigned to the second operand of its one extremum."""
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (torch.empty(32, dtype=torch.uint8),))
+        code = bound.to_code(bound.config_spec.default_config())
+    (name,) = re.findall(
+        r" = cute\.math\.min\(cutlass\.Uint8\(load\), cutlass\.Uint8\((\w+)\), ", code
+    )
+    (assigned,) = re.findall(rf"^\s+{name} = (.*)$", code, re.MULTILINE)
+    return assigned
+
+
+def test_a_uint8_clamp_by_an_integer_taken_at_a_hint_keeps_its_constant() -> None:
+    """Tracing evaluates the host statement's ``min(block_size - 3, 3)`` at
+    the hint of the block size, 32, and hands the clamp the Python integer
+    256 (``KNOWN_GAPS.md``, ``python-number-taken-at-a-hint``).  Converted,
+    that is 0 in eight bits, the bound that the kernel has at a block size
+    of 4: the constant stays as it was."""
+    bound = _uint8_clamp_bound(_clamp_by_an_integer_taken_at_a_hint)
+    assert bound == "cutlass.Uint8(0)"
+
+
+def test_a_uint8_clamp_by_an_element_of_a_comprehension_takes_the_runs_number() -> None:
+    """An element of a comprehension over a loop value is the run's number,
+    not the hint's: the clamp converts it as it converts ``tile.begin * 3``
+    written in the loop, with no constant."""
+    bound = _uint8_clamp_bound(_clamp_by_an_element_of_a_comprehension)
+    assert re.fullmatch(r"cutlass\.Uint8\([a-z_]\w*\)", bound)

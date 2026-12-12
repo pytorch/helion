@@ -41,6 +41,7 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..indexing_strategy import _get_tile_with_offset_info
 from ..indexing_strategy import compute_slice_size
+from ..indexing_strategy import is_block_size_index
 from ..rebound_dims import REBOUND_CHECK_TARGETS
 from ..rebound_dims import VIEW_TARGETS
 from ..rebound_dims import block_extent
@@ -815,6 +816,10 @@ def _flat_index_from_coords(
 ) -> str:
     """Convert ND coordinate expressions to a flat row-major index."""
     ndim = len(shape)
+    if ndim == 0:
+        # A 0-d value holds one element: an expand of a scalar load
+        # (``scale[tile.begin].expand(...)``) reads it at index 0.
+        return "cutlass.Int32(0)"
     if ndim == 1:
         return coords[0]
     parts: list[str] = []
@@ -2154,9 +2159,11 @@ def _fx_subscript_dims(
             block_ids.append(None)
             continue
         if isinstance(idx, torch.SymInt):
-            if (block_id := env.get_block_id(idx)) is not None:
+            # A scalar index, of a block or not, is no dim of the value
+            # (``block_scalar_origin``).
+            if is_block_size_index(idx):
                 sizes.append(idx)
-                block_ids.append(block_id)
+                block_ids.append(env.get_block_id(idx))
         elif isinstance(idx, torch.Tensor):
             sizes.extend(idx.shape)
             block_ids.extend(tensor_dim_block_ids(env, idx.shape))

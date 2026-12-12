@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -25,6 +26,9 @@ import helion
 from helion._compiler.cross_loop_codegen import _allocation
 from helion._compiler.device_function import SyncRole
 from helion._compiler.loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
+from helion._compiler.loop_dependency_checker import _Access
+from helion._compiler.loop_dependency_checker import _Pending
+from helion._compiler.loop_dependency_checker import _Proofs
 from helion._compiler.loop_dependency_checker import emit_intra_loop_raw_barrier
 from helion._compiler.loop_dependency_checker import mark_intra_loop_raw_barriers
 from helion._testing import DEVICE
@@ -72,6 +76,18 @@ def _resets_what_it_added_into(x: torch.Tensor) -> torch.Tensor:
         hl.atomic_add(x, [tile_m, hl.arange(64) + 64], x.new_ones([tile_m, 64]))
         x[tile_m, :] = x.new_zeros([tile_m, 128])
     return x
+
+
+def _reads_a_range_of_a_reshaped_tile_it_stored(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    first = torch.empty([x.size(0), 32], device=x.device)
+    for tile_m, tile_n in hl.tile(x.size(), block_size=[None, 64]):
+        # The reshape of the tile to its own shape makes the shape
+        # environment replace the tile's block size by 64: the store's index
+        # is still the tile, not the single index 64.
+        out[tile_m, tile_n] = x[tile_m, tile_n].reshape([tile_m, 64]) * 2.0
+        first[tile_m, :] = out[tile_m, 0:32]
+    return first
 
 
 def _gathers_and_updates(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
@@ -518,6 +534,13 @@ def _tma_code(fn: object, indexing: list[str], **config: object) -> str:
         (_resets_what_it_added_into, "tl.atomic_add(x", "tl.store(x", ()),
         (_packed_load_after_a_store, "tl.store(x", "tl.load(x.to(", ()),
         (_fp4_load_after_a_store, "tl.store(x", "tl.load(x.to(", ()),
+        # A store through a tile whose block size became a literal.
+        (
+            _reads_a_range_of_a_reshaped_tile_it_stored,
+            "tl.store(out",
+            "tl.load(out",
+            (),
+        ),
         # Loaded indices may name one element twice; a transpose moves values.
         (_gathers_and_updates, "tl.load(x", "tl.store(x", ()),
         (_transposes_its_own_tile, "tl.load(x", "tl.store(x", ()),
@@ -778,6 +801,41 @@ def test_a_barrier_fence_covers_what_it_orders() -> None:
         assert roles["barrier_fence"].covers == {
             _allocation(fakes[name]) for name in ("x", "y", "out")
         }
+
+
+def test_the_walk_meets_pending_accesses_in_issue_order() -> None:
+    # The walk compares a node's accesses with the pending ones in the order
+    # they were issued.  In a set's order, the nodes' and storages'
+    # addresses, which vary from run to run, the short-circuiting comparison
+    # queried a run-dependent subset of the pairs; a query that reads a
+    # specialized stride guards it, which can specialize a size it is
+    # computed from (a contiguous view's), so the generated code varied.
+    graph = torch.fx.Graph()
+    nodes = [graph.placeholder(f"n{i}") for i in range(8)]
+    pending, accesses = _Pending(), _Pending()
+    for node in reversed(nodes[:4]):
+        pending.add(node, "write", [7])
+    for node in nodes[4:]:
+        accesses.add(node, "read", [7, 3])
+    met = []
+
+    def meets(earlier: _Access, later: _Access, **kwargs: object) -> bool:
+        met.append((earlier.node, later.node, later.storage))
+        return False
+
+    with patch("helion._compiler.loop_dependency_checker._meets", meets):
+        proofs = cast("_Proofs", None)
+        assert not pending.conflicts(accesses, reads=True, proofs=proofs)
+    assert met == [
+        (earlier, later, storage)
+        for later in nodes[4:]
+        for storage in (7, 3)
+        for earlier in reversed(nodes[:4])
+    ]
+    issued = accesses.without(pending)
+    assert [(a.node, a.storage) for a in issued.accesses] == [
+        (node, storage) for node in nodes[4:] for storage in (7, 3)
+    ]
 
 
 @skipUnlessTritonBarriers
