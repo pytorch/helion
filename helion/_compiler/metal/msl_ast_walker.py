@@ -383,6 +383,67 @@ class EmitState:
 # ---------------------------------------------------------------------------
 
 
+#: The rounds of ``_combined_atomic_add``: a SIMD group whose lanes add to
+#: as many addresses takes one atomic per address.
+_COMBINE_ROUNDS = 2
+
+
+def _combined_atomic_add(
+    pad: str, base: str, offset: str, value: str, pred: str | None, root: str
+) -> list[str]:
+    """An ``hl.atomic_add`` that each SIMD group combines
+    (``metal_atomic_combine``).  In each of :data:`_COMBINE_ROUNDS` rounds the
+    lanes still to combine take the first one's offset, and those that share
+    it sum their values (``-0.0`` adds nothing, a negative zero included);
+    then one atomic adds each round's sum at its first lane, and each other
+    lane's own value at its own offset.  So a SIMD group's first
+    :data:`_COMBINE_ROUNDS` addresses take one add each and every other lane
+    adds its own value: a group never adds more often than without the key,
+    after the rounds' broadcasts and sums.  A lane the mask turns off
+    evaluates neither its offset nor its value.  The block's names start with ``root``, which none of the
+    kernel's do (``EmitState.fresh``)."""
+    on, at, add, left, issue, amount, mine, total = (
+        f"{root}_{name}"
+        for name in ("on", "at", "add", "left", "issue", "amount", "mine", "sum")
+    )
+    inner = pad + "    "
+    body = pad + "        "
+    lines = [
+        f"{pad}{{",
+        f"{inner}bool {on} = {pred or 'true'};",
+        f"{inner}if ({on}) {{",
+        f"{body}int {at} = static_cast<int>({offset});",
+        f"{body}float {add} = static_cast<float>({value});",
+        f"{body}bool {left} = true;",
+        f"{body}bool {issue} = true;",
+        f"{body}float {amount} = {add};",
+    ]
+    for _ in range(_COMBINE_ROUNDS):
+        lines += [
+            f"{body}if ({left}) {{",
+            f"{body}    bool {mine} = {at} == ::metal::simd_broadcast_first({at});",
+            f"{body}    float {total} = ::metal::simd_sum({mine} ? {add} : -0.0f);",
+            f"{body}    if ({mine}) {{",
+            f"{body}        {issue} = ::metal::simd_is_first();",
+            f"{body}        {amount} = {total};",
+            f"{body}        {left} = false;",
+            f"{body}    }}",
+            f"{body}}}",
+        ]
+    return [
+        *lines,
+        f"{body}if ({issue}) {{",
+        (
+            f"{body}    ::metal::atomic_fetch_add_explicit("
+            f"(device ::metal::atomic<float>*)&{base}[{at}], {amount}, "
+            "::metal::memory_order_relaxed);"
+        ),
+        f"{body}}}",
+        f"{inner}}}",
+        f"{pad}}}",
+    ]
+
+
 def _emit_tl_store(
     node: ast.Call,
     parts: list[str],
@@ -719,18 +780,41 @@ def _emit_stmts(
                 _emit_tl_store(call, parts, indent, subs, state.split)
             elif is_atomic_add(call):
                 ptr, value, mask, _axes, _lanes = call.args
-                access = _ptr_access_expr(ptr, subs=subs)
                 val = _ast_expr_to_msl(value, subs=subs)
-                add = (
-                    "::metal::atomic_fetch_add_explicit("
-                    f"(device ::metal::atomic<float>*)&{access}, "
-                    f"static_cast<float>({val}), ::metal::memory_order_relaxed);"
+                pred = (
+                    None
+                    if isinstance(mask, ast.Constant) and mask.value is None
+                    else _ast_expr_to_msl(mask, subs=subs)
                 )
-                if isinstance(mask, ast.Constant) and mask.value is None:
-                    parts.append(f"{pad}{add}")
+                combine = any(
+                    k.arg == "combine"
+                    and isinstance(k.value, ast.Constant)
+                    and k.value.value
+                    for k in call.keywords
+                )
+                if (
+                    combine
+                    and isinstance(ptr, ast.BinOp)
+                    and isinstance(ptr.op, ast.Add)
+                    and isinstance(ptr.left, ast.Name)
+                ):
+                    offset = _ast_expr_to_msl(ptr.right, subs=subs)
+                    parts.extend(
+                        _combined_atomic_add(
+                            pad, ptr.left.id, offset, val, pred, state.fresh("_cmb")
+                        )
+                    )
                 else:
-                    pred = _ast_expr_to_msl(mask, subs=subs)
-                    parts.append(f"{pad}if ({pred}) {{ {add} }}")
+                    access = _ptr_access_expr(ptr, subs=subs)
+                    add = (
+                        "::metal::atomic_fetch_add_explicit("
+                        f"(device ::metal::atomic<float>*)&{access}, "
+                        f"static_cast<float>({val}), ::metal::memory_order_relaxed);"
+                    )
+                    if pred is None:
+                        parts.append(f"{pad}{add}")
+                    else:
+                        parts.append(f"{pad}if ({pred}) {{ {add} }}")
             elif _is_call_to(call, LANE_PUT):
                 assert isinstance(call, ast.Call)
                 array, lane, value = (_ast_expr_to_msl(a, subs=subs) for a in call.args)
