@@ -269,6 +269,21 @@ class _RecordedPlans(dict["tuple[object, ...]", "LaunchPlan"]):
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def subtract_row_max(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``y = x - max(x, dim=1)``: a loop over a row's tiles for its max, then
+    another, on tiles of its own block, that reads them again
+    (``tile_stash``).  ``y`` may be ``x``."""
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        mi = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            mi = torch.maximum(mi, torch.amax(x[tile_m, tile_n].float(), dim=1))
+        for tile_n in hl.tile(n):
+            y[tile_m, tile_n] = (x[tile_m, tile_n].float() - mi[:, None]).to(y.dtype)
+    return y
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def elementwise_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """``x + y`` over one tiled dim: a tail tile masks every position of
     its loads, and the kernel has no reduction dim."""

@@ -1357,7 +1357,9 @@ class MetalBackend(Backend):
         ``hl.barrier()`` separates two roots, one per phase
         (``MetalKernelFacts.tile_barrier``, which exposes ``metal_barrier``
         to the search)."""
+        from ..compile_environment import CompileEnvironment
         from .lane_alias import register_lane_argument_overlap
+        from .row_reduction_heuristic import sibling_tile_loops
         from .search_surface import kernel_facts
 
         register_lane_argument_overlap(device_ir)
@@ -1381,6 +1383,10 @@ class MetalBackend(Backend):
                 kernel_facts(config_spec),
                 atomic_adds=True,
                 atomic_collisions=atomic_collisions,
+            )
+        if sibling_tile_loops(CompileEnvironment.current(), device_ir):
+            config_spec.backend_facts = dataclasses.replace(
+                kernel_facts(config_spec), tile_stash=True
             )
 
     def _register_search_surface(
@@ -2736,6 +2742,8 @@ class MetalBackend(Backend):
         from .free_arange import check_free_arange_launch
         from .mpp_matmul import check_mpp_launch
         from .search_surface import metal_flat_threadgroup
+        from .search_surface import metal_tile_stash
+        from .tile_stash import TILE_STASH_GLOBAL
 
         if CompileEnvironment.current().settings.fast_math:
             # MSL emission takes the setting's max, min and folds.
@@ -2745,6 +2753,12 @@ class MetalBackend(Backend):
         if not CompileEnvironment.current().settings.fp_contraction:
             DeviceFunction.current().codegen.ensure_module_statements(
                 f"{NO_FP_CONTRACTION_GLOBAL} = True"
+            )
+        if metal_tile_stash(config.config):
+            # MSL emission stashes a tile loop's loads for the next loop over
+            # its tiles (``tile_stash``).
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{TILE_STASH_GLOBAL} = True"
             )
         # Static shapes only: a kernel compiled with dynamic ones runs one
         # shader at many sizes (an export's included), whose spans the

@@ -197,7 +197,8 @@ _BASE_VALID_KEYS = """
     metal_fragment_row_split
     metal_fragment_share metal_fragment_stage
     metal_lane_walk metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles
-    metal_tabulate_max_entries num_ctas num_sm_multiplier num_stages num_threads num_warps occupancy
+    metal_tabulate_max_entries metal_tile_stash num_ctas num_sm_multiplier num_stages
+    num_threads num_warps occupancy
     pallas_emit_pipeline_group_size pallas_fold_dot_lhs_cast
     pallas_indirect_access_mode pallas_internal_scratch pallas_load_buffer_count
     pallas_loop_type pallas_pre_broadcast pallas_use_low_level_scheduler
@@ -414,7 +415,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     metal_flat_threadgroup metal_fragment_hoist metal_fragment_row_split
     metal_fragment_share
     metal_fragment_stage metal_lane_walk
-    metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles metal_tabulate_max_entries num_ctas num_threads occupancy
+    metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles metal_tabulate_max_entries
+    metal_tile_stash num_ctas num_threads occupancy
     pallas_emit_pipeline_group_size pallas_fold_dot_lhs_cast
     pallas_indirect_access_mode pallas_load_buffer_count pallas_loop_type
     pallas_pre_broadcast pallas_use_low_level_scheduler

@@ -178,6 +178,9 @@ from .strict_row_scan import match_counted_pair
 from .ticketed_phases import serialize_tiles
 from .tile_completion import TILE_COMPLETION_GLOBAL
 from .tile_sharing import share_tiles
+from .tile_stash import TILE_STASH_GLOBAL
+from .tile_stash import element_bytes as stash_element_bytes
+from .tile_stash import stash_tile_loads
 from .topk import TOPK_PREAMBLE
 from .topk import TOPK_SITE_GLOBAL_PREFIX
 from .topk import Layout as TopkLayout
@@ -481,6 +484,11 @@ class _MetalKernel:
             or self._may_replay_visible_max
             or self._has_lane_loops
             or bool(_read_inside_slices(self._fn.__globals__))
+            # The tile stash keeps a tensor's loads only where the call
+            # proves it apart (``tile_stash``); keyed, the masked loads of a
+            # buffer that may overlap a written one stay under their masks
+            # too (KNOWN_GAPS.md, metal-selected-loads-unproven-storage).
+            or self._fn.__globals__.get(TILE_STASH_GLOBAL) is True
         )
 
     @functools.cached_property
@@ -1321,6 +1329,37 @@ def _generate_msl_kernel(
     # input's direct-load/disjoint proof was checked on the nominated pair.
     if readonly_sibling and counted_pair is not None:
         counted_pair.lower(body_stmts, compensated_loops)
+    # A later loop over a tile loop's tiles reads that loop's loads from
+    # registers where the config asks (``tile_stash``): of a tensor that
+    # shares no storage and that the call proves apart from every other
+    # argument, both of which the plan keys on (``_plan_key``,
+    # ``_plan_keys_relations``).
+    if fn_globals.get(TILE_STASH_GLOBAL) is True:
+        stash_shared = {i for group in _shared_storage(args) for i in group}
+        stash_overlaps = _possible_overlaps(param_names, args)
+        body_stmts, _ = stash_tile_loads(
+            body_stmts,
+            # The loops' bounds: literals and the block sizes, which the
+            # module's globals carry; never a baked size, which an export
+            # may set at run time (``MetalLaunch.to_mlx``).
+            constants={
+                name: value
+                for name, value in fn_globals.items()
+                if name.startswith("_BLOCK_SIZE_") and type(value) is int
+            },
+            stashable=frozenset(
+                name
+                for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
+                if isinstance(arg, torch.Tensor)
+                and i not in stash_shared
+                and name not in stash_overlaps
+            ),
+            element_types={
+                name: (DTYPE_TO_METAL[dtype], stash_element_bytes(dtype))
+                for name, dtype in tensor_dtypes.items()
+            },
+            taken={*param_names, *fn_globals, *LAUNCH_DIM_VARS},
+        )
     # The threads each SIMD group lays the tiles out over when SIMD groups
     # split the fragment or register runs' K loops (``fragment_mma``,
     # ``mpp_registers``) or the fragment grids' rows: the launch stacks one
