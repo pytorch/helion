@@ -387,6 +387,28 @@ def scores_with_reversed_bias(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def head_row_scores(
+    cache: torch.Tensor, slots: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """Each block's queries against the cache rows ``slots`` picks from head 1 of
+    a [rows, heads, dim] cache, the head index spread over the columns as
+    ``1 + cols * 0``: a register gather of whole rows straight into a dot."""
+    blocks = slots.size(0)
+    dim = hl.specialize(cache.size(2))
+    out = torch.empty(
+        [blocks, q.size(1), slots.size(1)], dtype=torch.float32, device=q.device
+    )
+    for tile_b in hl.tile(blocks, block_size=1):
+        cols = hl.arange(dim)
+        picked = slots[tile_b.begin, :]
+        keys = hl.load(cache, [picked[:, None], 1 + cols[None, :] * 0, cols[None, :]])
+        out[tile_b.begin, :, :] = hl.dot(
+            q[tile_b.begin, :, :], keys.T, out_dtype=torch.float32
+        )
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def column_softmax_stats(
     k: torch.Tensor, q: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -810,6 +832,26 @@ class TestGluon(TestCase):
         # sm_103, so a Triton that starts emitting one fails here.
         if torch.cuda.get_device_capability() == (10, 3):
             self.assertNotRegex(asm["ptx"], r"redux\.sync\.max[.a-zA-Z]*\.f32")
+
+    def test_gathered_rows_load_sixteen_bytes(self) -> None:
+        # The head index spread over the columns (1 + cols * 0) is constant along
+        # them, as in Triton's axis info, so the gather loads each row's 256
+        # contiguous bf16 16 bytes a thread, not one element at a time.
+        cache = torch.randn(512, 2, 256, device=DEVICE, dtype=torch.bfloat16)
+        slots = torch.randint(0, 512, (4, 64), device=DEVICE, dtype=torch.int32)
+        q = torch.randn(4, 64, 256, device=DEVICE, dtype=torch.bfloat16)
+        asm, out = _asm(head_row_scores, (cache, slots, q), num_stages=1)
+        layouts = dict(re.findall(r"^(#\w+) = (.*)$", asm["ttgir"], re.MULTILINE))
+        gathers = re.findall(
+            r"tt\.load .*tensor<64x256x!tt\.ptr<bf16>, (#\w+)>", asm["ttgir"]
+        )
+        self.assertTrue(gathers)
+        for layout in gathers:
+            self.assertIn("sizePerThread = [1, 8]", layouts[layout])
+        keys = cache[slots.long(), 1].float()
+        torch.testing.assert_close(
+            out, q.float() @ keys.transpose(1, 2), rtol=1e-3, atol=1e-2
+        )
 
     def test_gather_takes_its_neighbours_width(self) -> None:
         # As Triton's coalesce, the gathers (one element per thread on their own)

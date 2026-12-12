@@ -331,7 +331,7 @@ class HelionGluonSemantic(GluonSemantic):
             if out.dtype.is_ptr():
                 ptr_ty = out.type.element_ty if _is_block(out) else out.dtype
                 elem = max(1, ptr_ty.element_ty.primitive_bitwidth // 8)
-            return _binary_ai(name, lhs, rhs, elem)
+            return _binary_ai(name, lhs, rhs, elem, shape)
         if name in _COMBINE:
             lhs, rhs = self._ai(args[0], shape), self._ai(args[1], shape)
             return _combine_ai(name, lhs, rhs, shape)
@@ -1098,7 +1098,21 @@ class HelionGluonSemantic(GluonSemantic):
         return super().atom_red_typechecking_impl(ptr, val, mask, op)
 
 
-def _binary_ai(name: str, lhs: _AI, rhs: _AI, elem: int) -> _AI:
+def _binary_ai(name: str, lhs: _AI, rhs: _AI, elem: int, shape: list[int]) -> _AI:
+    """Triton's AxisInfo of an add, sub or mul (``elem``: a pointer's element bytes)
+    of ``shape``: a result of known value (two constants, or a product with a zero)
+    is that constant over the whole shape (``BinaryOpVisitorImpl``)."""
+    value = None
+    if lhs.value is not None and rhs.value is not None:
+        value = {
+            "add": lhs.value + rhs.value,
+            "sub": lhs.value - rhs.value,
+            "mul": lhs.value * rhs.value,
+        }[name]
+    elif name == "mul" and 0 in (lhs.value, rhs.value):
+        value = 0
+    if value is not None:
+        return _AI.constant(value, shape)
     contig, div, const = [], [], []
     for d in range(len(lhs.contig)):
         lc, rc, lk, rk = lhs.contig[d], rhs.contig[d], lhs.const[d], rhs.const[d]
@@ -1124,14 +1138,7 @@ def _binary_ai(name: str, lhs: _AI, rhs: _AI, elem: int) -> _AI:
             dv = _gcd(ld, rd)
         contig.append(c)
         div.append(dv)
-    value = None
-    if lhs.value is not None and rhs.value is not None:
-        value = {
-            "add": lhs.value + rhs.value,
-            "sub": lhs.value - rhs.value,
-            "mul": lhs.value * rhs.value,
-        }[name]
-    return _AI(tuple(contig), tuple(div), tuple(const), value)
+    return _AI(tuple(contig), tuple(div), tuple(const))
 
 
 _COMBINE = {
