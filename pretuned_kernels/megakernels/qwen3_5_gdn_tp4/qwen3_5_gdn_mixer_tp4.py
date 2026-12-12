@@ -113,8 +113,8 @@ _MEMORY_OPS = 90
 _POINTER_OPS = {
     45: "load h0_2",
     46: "load kc2",
-    47: "load mixed_qkv",
-    48: "load mixed_qkv",
+    51: "load mixed_qkv",
+    52: "load mixed_qkv",
 }
 
 
@@ -579,28 +579,9 @@ def qwen3_5_gdn_mixer_tp4(
             extra_mask=hist_live[:, None],
         )
 
-        # The window's q / k / v rows (the conv's output), issued with the gates' loads.
-        q_full = hl.load(
-            mixed_qkv,
-            [(lane if reqs == 1 else c_r.index)[:, None], q_channels[None, :]],
-            extra_mask=live[:, None],
-        ).to(torch.float32)
-        k_full = hl.load(
-            mixed_qkv,
-            [(lane if reqs == 1 else c_r.index)[:, None], k_channels[None, :]],
-            extra_mask=live[:, None],
-        ).to(torch.float32)
-        v_s = (
-            hl.load(
-                mixed_qkv,
-                [(lane if reqs == 1 else c_r.index)[:, None], v_channels[None, :]],
-                extra_mask=live[:, None],
-            )
-            .to(torch.float32)
-            .T
-        )
         # Gates (in_proj_ba: its K slices' partials summed, BF16), beta, the window's
-        # cumulative decay.
+        # cumulative decay: ahead of the conv's rows (the ba root ends early, so its wait
+        # and loads issue before the conv wait instead of after the key products).
         ba_rows = (hl.arange(ba_slices) * tokens)[:, None] + (
             lane if reqs == 1 else c_req * win + lane
         )[None, :]
@@ -620,6 +601,43 @@ def qwen3_5_gdn_mixer_tp4(
         cum_g = torch.cumsum(g_s, dim=0)
         exp_g = torch.exp(cum_g)
 
+        if reqs > 2:
+            # (over 2 requests: the gated norm's gate, from the z rows' partials. Named before
+            # the conv's rows, so its wait precedes the conv wait and its loads issue
+            # before that spin: the z root ends about when the conv does, and a wait
+            # first named later would hold them until after every conv-dependent product.)
+            gc_live = lanes < win
+            gc_rows = c_req * win + torch.where(gc_live, lanes, 0)
+            gc_channels = hv * head_v + v_tile.index
+            gc_z = proj_rows(
+                z_partials,
+                z_chunks,
+                inproj_scales[1],
+                c_req * win + lanes,
+                gc_live,
+                conv_dim + gc_channels,
+            )
+
+        # The window's q / k / v rows (the conv's output).
+        q_full = hl.load(
+            mixed_qkv,
+            [(lane if reqs == 1 else c_r.index)[:, None], q_channels[None, :]],
+            extra_mask=live[:, None],
+        ).to(torch.float32)
+        k_full = hl.load(
+            mixed_qkv,
+            [(lane if reqs == 1 else c_r.index)[:, None], k_channels[None, :]],
+            extra_mask=live[:, None],
+        ).to(torch.float32)
+        v_s = (
+            hl.load(
+                mixed_qkv,
+                [(lane if reqs == 1 else c_r.index)[:, None], v_channels[None, :]],
+                extra_mask=live[:, None],
+            )
+            .to(torch.float32)
+            .T
+        )
         q_rnorm = torch.where(
             live, 1.0 / torch.sqrt(torch.sum(q_full * q_full, dim=1) + 1e-6), 0.0
         )
@@ -724,17 +742,6 @@ def qwen3_5_gdn_mixer_tp4(
             # (over 2 requests the task holds the whole head: its gated RMSNorm and
             # out_proj's FP8 input here, the gate from the z rows' partials; the gated
             # norm's root and its wait are gone)
-            gc_live = lanes < win
-            gc_rows = c_req * win + torch.where(gc_live, lanes, 0)
-            gc_channels = hv * head_v + v_tile.index
-            gc_z = proj_rows(
-                z_partials,
-                z_chunks,
-                inproj_scales[1],
-                c_req * win + lanes,
-                gc_live,
-                conv_dim + gc_channels,
-            )
             hl.store(
                 qkvz,
                 [gc_rows[:, None], (conv_dim + gc_channels)[None, :]],
