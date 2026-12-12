@@ -65,6 +65,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.metal.campaign import roofline  # noqa: E402
 from benchmarks.metal.campaign.supervisor import TRACKS  # noqa: E402
+from benchmarks.metal.campaign.supervisor import t2_mlx_lm_problem  # noqa: E402
 
 CAMPAIGN = REPO_ROOT / "benchmarks" / "metal" / "campaign"
 INT4_SWEEP = ";".join(
@@ -414,6 +415,21 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
             "(the records name its commit; put OUT outside it):\n" + dirty
         )
         return 2
+    # The tracks and their prerequisites, before provenance() records this run.
+    tracks = (
+        [f"t{n}" for n in args.tracks.split(",")] if args.tracks else sorted(TRACKS)
+    )
+    unknown = [t for t in tracks if t not in TRACKS]
+    if unknown:
+        steps.say(f"REFUSED: no track {unknown} in this checkout ({sorted(TRACKS)})")
+        return 2
+    problem = t2_mlx_lm_problem() if "t2" in tracks else None
+    if problem:
+        steps.say(
+            f"REFUSED: Track 2: {problem}; install it (benchmarks/metal/README.md) "
+            "or leave Track 2 out with --tracks"
+        )
+        return 2
     sha = git("rev-parse", "HEAD")
     environment: dict[str, Any] = {
         "machine": machine(),
@@ -427,13 +443,6 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
         steps.say(f"REFUSED: {refusal}")
         return 2
     steps.say(f"helion {environment['helion_ref']}; {environment['runtime_versions']}")
-    tracks = (
-        [f"t{n}" for n in args.tracks.split(",")] if args.tracks else sorted(TRACKS)
-    )
-    unknown = [t for t in tracks if t not in TRACKS]
-    if unknown:
-        steps.say(f"REFUSED: no track {unknown} in this checkout ({sorted(TRACKS)})")
-        return 2
     sup = [sys.executable, "-m", "benchmarks.metal.campaign.supervisor"]
     for name in tracks:
         base = track_args(args, name, out)
