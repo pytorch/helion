@@ -935,9 +935,9 @@ def _write_error_result(
 
 def _stage_passes() -> tuple[str, ...]:
     """The Helion compiler stage passes this process compiles under, in install
-    order (``helion.runtime.triton.stage_hooks``: ``hl.prefetch_code``'s and the
-    TMA cache policies', imported by the first kernel that needs one); a
-    spawned child installs them only when told."""
+    order (``helion.runtime.triton.stage_hooks``: ``hl.prefetch_code``'s, the
+    TMA cache policies' and Gluon's SLP switch, imported by the first kernel
+    that needs one); a spawned child installs them only when told."""
     from triton import knobs
 
     from ..runtime.triton.stage_hooks import stage_passes
