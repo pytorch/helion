@@ -34,11 +34,10 @@ memory-op list and positional ``indexing`` do not change when it adopts them):
 
 Kernel recipe (the Qwen3.5 form): this step's window tokens stay out of the splits, so the split
 loop masks only columns (keys past the committed cache) and the merge adds the window's own causal
-partial. Through the compiler (tcloop's tc-1 tree, hd 128 B=8 128K) a column-only mask on every step
-is the cheapest form: 63.8 us vs 69.5 with a 2-D causal mask in the loop and 65.6 with the 2-D mask
-moved behind an in-body ``if`` (the branch itself costs). interior_step + an in-body ``if`` remain
-for loops that must keep a 2-D mask. (Helion traces a helper with fake tensors, so a helper cannot
-branch on a tensor value: such an ``if`` stays in the kernel body.)
+partial. A column-only mask is cheaper than a 2-D causal mask in the loop (tc-1 tree, hd 128 B=8
+128K: 63.8 vs 69.5 us), and on lc-v4 the column mask itself belongs behind an in-body ``if`` taken
+only by the steps past interior_end (below). (Helion traces a helper with fake tensors, so a helper
+cannot branch on a tensor value: such an ``if`` stays in the kernel body.)
 
     caller:  p = plan(get_num_sm(dev) * NUM_SM_MULTIPLIER, groups, max_pages, row_tiles, head_dim)
              kernel(..., splits=p.splits, merge_cols=p.merge_cols, per_box=p.per_box, slots=p.slots)
@@ -55,12 +54,14 @@ branch on a tensor value: such an ``if`` stays in the kernel body.)
             run_max, run_sum, acc = attend_step(q, [k_a, k_b], [v_a, v_b], [valid_a, valid_b],
                                                 run_max, run_sum, acc, scale_log2, kv_fp8)
         part, lse = split_finish(acc, run_max, run_sum, out_scale)
-    peeled form (masks only on the tail step): mid = interior_end(lo, hi, cache_end, page, 2), the
-    loop above over [lo, mid) with valid [None, None], a second over [mid, hi) with the masks.
-    Measured (attnroot s45 / s46 / s48, lc-v3): the peel pays where the mask math is a large share
-    of the step (Muse hd 64: R=4 128K 91.9 -> 76.8, R=8 197 -> 162; minimal kernel hd 128 B=8 32K /
-    128K -0.5 / -5.2) and costs a little at hd 256 and B=1 (+0.4..1.0: the second loop's entry is
-    not prefetched across, a compiler gap); measure it per kernel.
+    masks only where needed (the form to use): mid = interior_end(lo, hi, cache_end, page, 2) and,
+    in the loop above, s_a, s_b = step_scores(q, [k_a, k_b]); if blk + 2 > mid: s_a / s_b =
+    masked(..., valid_a / valid_b); fused_step([s_a, s_b], [v_a, v_b], ...). The branch stays in the
+    kernel body (a helper cannot branch on a tensor value) and compiles to a jump over the mask math
+    on every mask-free step. Measured like for like (attnroot s56 / s53, lc-v4): never slower than
+    masks on every step (minimal kernel hd 128 / 256, B=1 / 8, 8K..128K: -0.01..-6.0 us; Muse hd 64:
+    R=4 128K 92.1 -> 73.6, R=8 197 -> 156). A second, peeled loop for the masked step loses at hd 256
+    and B=1 (its loop boundary drains the MMAs and re-stages the accumulator and Q).
     merge root, per (group, row tile, merge_cols columns):
         w_part, w_lse = window_partial(q rows, window K, window V columns, causal valid, ...)
         m_max = w_lse, then merge_max over the active groups' lse
@@ -246,10 +247,10 @@ def interior_end(
     pages_per_step: int = 2,
 ) -> torch.Tensor:
     """The end of a split's mask-free steps: the steps from ``lo`` up to it have every page inside
-    [lo, hi) and every key below ``seen_by_all``. The kernel body peels: one loop without masks
-    (attend_step with ``valid`` None) up to it, one masked loop from it to ``hi``. With
-    ``seen_by_all`` the committed cache length (the column-mask recipe) that tail is at most one
-    step (an odd last page, or the page holding the cache end) and most splits have none."""
+    [lo, hi) and every key below ``seen_by_all``. The kernel body masks only the steps from it on,
+    behind an in-body ``if blk + pages_per_step > end:`` (the module's recipe). With ``seen_by_all``
+    the committed cache length (the column-mask recipe) that is at most one step (an odd last page,
+    or the page holding the cache end) and most splits have none."""
     full = torch.minimum(hi, seen_by_all // page) - lo
     return lo + torch.clamp_min(full, 0) // pages_per_step * pages_per_step
 
