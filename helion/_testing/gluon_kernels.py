@@ -805,3 +805,122 @@ def panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         for tile_n in hl.tile(n):
             out[tile_m, tile_n] = hl.dot((a * 2).to(x.dtype), y[:, tile_n])
     return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def step_scaled_mm(
+    x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """Each N step's ``x @ w`` tile (K one step, as ``scale``'s dtype) scaled per
+    column: a dot whose result is fresh at every step, which the body reads in
+    that step."""
+    m, _ = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            acc = hl.dot(x[tile_m, :], w[:, tile_n], out_dtype=scale.dtype)
+            out[tile_m, tile_n] = (acc * scale[tile_n][None, :]).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def scaled_panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Each N step's dot of the task's row panel, scaled once ahead of the loop:
+    an operand the body computes that every step's dot reads unchanged."""
+    m, _ = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        a = (x[tile_m, :] * 2).to(x.dtype)
+        for tile_n in hl.tile(n):
+            out[tile_m, tile_n] = hl.dot(a, y[:, tile_n], out_dtype=torch.float32)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def decayed_state(k: torch.Tensor, v: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """Per task the state ``S = g[t] * S + k[t].T @ v[t]`` over the steps ``t`` (a
+    chunked linear recurrence): a carried accumulator each step rewrites before
+    its dot, whose operands are both loads."""
+    b, t, d = k.size()
+    e = v.size(2)
+    out = torch.empty([b, d, e], dtype=torch.float32, device=k.device)
+    for tile_b in hl.tile(b, block_size=1):
+        state = hl.zeros([d, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            decay = g[tile_b.begin, tile_t.begin]
+            kt = k[tile_b.begin, tile_t, :].T
+            state = hl.dot(kt, v[tile_b.begin, tile_t, :], acc=state * decay)
+        out[tile_b.begin, :, :] = state
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def scaled_state(x: torch.Tensor, v: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """``decayed_state`` of a computed operand B: each step's rows of ``v``
+    scaled by ``g`` (the body computes it every step)."""
+    b, m, t = x.size()
+    e = v.size(2)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=x.device)
+    for tile_b in hl.tile(b, block_size=1):
+        state = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            scale = g[tile_b.begin, tile_t]
+            w = (v[tile_b.begin, tile_t, :] * scale[:, None]).to(v.dtype)
+            state = hl.dot(x[tile_b.begin, :, tile_t], w, acc=state * 0.5)
+        out[tile_b.begin, :, :] = state
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def chained_state(k: torch.Tensor, v: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """``decayed_state`` of two key halves a step: two dots accumulating onto
+    the decayed state one after the other (a chain onto one accumulator)."""
+    b, t, d = k.size()
+    e = v.size(2)
+    out = torch.empty([b, d, e], dtype=torch.float32, device=k.device)
+    for tile_b in hl.tile(b, block_size=1):
+        state = hl.zeros([d, e], dtype=torch.float32)
+        for tile_t in hl.tile(t, block_size=128):
+            decay = g[tile_b.begin, tile_t.begin]
+            lo, hi = tile_t.begin, tile_t.begin + 64
+            state = hl.dot(
+                k[tile_b.begin, lo : lo + 64, :].T,
+                v[tile_b.begin, lo : lo + 64, :],
+                acc=state * decay,
+            )
+            state = hl.dot(
+                k[tile_b.begin, hi : hi + 64, :].T,
+                v[tile_b.begin, hi : hi + 64, :],
+                acc=state,
+            )
+        out[tile_b.begin, :, :] = state
+    return out
+
+
+@helion.kernel(
+    static_shapes=True, backend="gluon", ignore_warnings=[helion.exc.FastMathUnused]
+)
+def running_max_dots(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Per task the scores of a query block (loaded once) against each step's
+    key tile, exponentiated against their running row max, times the step's
+    value tile onto a carried product the max's change rescales: a held
+    operand, a fresh result each step and a carried accumulator."""
+    b, m, _ = q.size()
+    t = k.size(1)
+    e = v.size(2)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=q.device)
+    for tile_b in hl.tile(b, block_size=1):
+        qb = q[tile_b.begin, :, :]
+        run_max = hl.full([m], -1e30, dtype=torch.float32)
+        acc = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            s = hl.dot(qb, k[tile_b.begin, tile_t, :].T, out_dtype=torch.float32)
+            new_max = torch.maximum(run_max, torch.amax(s, dim=1))
+            p = torch.exp2(s - new_max[:, None])
+            rescale = torch.exp2(run_max - new_max)[:, None]
+            acc = hl.dot(p.to(q.dtype), v[tile_b.begin, tile_t, :], acc=acc * rescale)
+            run_max = new_max
+        out[tile_b.begin, :, :] = acc
+    return out

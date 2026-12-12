@@ -91,6 +91,7 @@ from ..indexing_strategy import TensorDescriptorIndexingStrategy
 from ..indexing_strategy import concrete_extents
 from ..indexing_strategy import in_warp_specialized_loop
 from ..indexing_strategy import whole_box_descriptor
+from ..node_masking import loop_carries
 from ..program_id import BODY_GROUP_VAR
 from ..program_id import BodyGroupFacts
 from ..program_id import body_groups
@@ -572,6 +573,42 @@ def ring_pass(full, empty, step, S: gl.constexpr, ARRIVALS: gl.constexpr):
     mbarrier.arrive(full.index(s), count=ARRIVALS)
 
 
+# A held operand (``RingLowering._hold``): a computed operand of an MMA-partition
+# dot that its loop does not vary, stored once ahead of the loop.
+
+
+@gluon.jit
+def hold_fill(buffer, ready, free, count, value):
+    """The body's side: once the MMAs reading the previous instance completed,
+    ``value`` into the buffer, fenced for the MMAs' reads."""
+    mbarrier.wait(free.index(0), (count & 1) ^ 1)
+    gluon_ops.slot_store(buffer.index(0), value)
+    fence_async_shared()
+    mbarrier.arrive(ready.index(0))
+
+
+@gluon.jit
+def hold_wait(buffer, ready, count):
+    """The MMA side, ahead of the loop: the operand once the body stored it."""
+    mbarrier.wait(ready.index(0), count & 1)
+    return buffer.index(0)
+
+
+@gluon.jit
+def hold_free(free):
+    """The MMA side, after the loop: free once the MMAs reading it complete."""
+    tcgen05_commit(free.index(0))
+
+
+@gluon.jit
+def carry_store(buffer, value):
+    """The body's side of a carried dot's step operand: ``value`` into its
+    buffer (the MMAs reading the last one complete: ``gluon_ops.carry_take``),
+    fenced for the MMAs' reads, which ``gluon_ops.carry_ready`` releases."""
+    gluon_ops.slot_store(buffer.index(0), value)
+    fence_async_shared()
+
+
 # A tail (``cross_loop_tmem_prefetch``): a K loop's last steps read operand A from
 # tensor memory, filled through the ring's slots by steps of their own.
 
@@ -785,6 +822,8 @@ _TAIL_KEY = "cross_loop_tmem_prefetch"
 # roots write stream after the body's waits.
 _UNGATED, _GATED = 0, 1
 _ACC_DEPTH = 2
+# The classes of the dots the MMA partition issues (``RingLowering._issue_class``).
+_RESIDENT, _PER_STEP, _CARRIED = 1, 2, 3
 # Gated producers polling tagged words (round-trip bound): each fills every
 # _TAGGED_POLLERS-th tagged step.
 _TAGGED_POLLERS = 2
@@ -830,8 +869,11 @@ def _tmem_peak(captures: list[tuple[int, int]], nested: Iterable[_Nested]) -> in
     )
 
 
-# Calls of a dot's MMA side: on its channels, and on its accumulator ring.
-_ACC_CALLS = frozenset(["acc_claim", "acc_commit"])
+# Calls of a dot's MMA side: on its channels, and on its accumulator ring and
+# held operands.
+_ACC_CALLS = frozenset(
+    ["acc_claim", "acc_commit", "hold_wait", "hold_free", "carry_claim"]
+)
 _MMA_CALLS = (
     frozenset(["ring_acquire", "tmem_dot", "tmem_dot_scaled", "tail_fill"]) | _ACC_CALLS
 )
@@ -1203,6 +1245,22 @@ def _acc(index: int) -> tuple[str, ...]:
     return tuple(f"_helion_acc{k}{index}" for k in ("", "_full", "_empty", "_tile"))
 
 
+def _held(index: int) -> tuple[str, ...]:
+    """Buffer, ready and free barriers and instance counter of a held operand."""
+    return tuple(f"_helion_hold{k}{index}" for k in ("", "_ready", "_free", "_count"))
+
+
+def _carry(index: int) -> tuple[str, ...]:
+    """Tensor memory, ready and done barriers and step counter of a carried
+    accumulator (``gluon_ops.carry_ready``)."""
+    return tuple(f"_helion_carry{k}{index}" for k in ("", "_ready", "_done", "_count"))
+
+
+def _operand(index: int) -> str:
+    """Buffer of an operand the body stores beside a carried accumulator."""
+    return f"_helion_carry_operand{index}"
+
+
 @dataclasses.dataclass
 class _Site:
     dot: int
@@ -1457,6 +1515,20 @@ class RingLowering:
         self.acc_keys: dict[torch.fx.Node, tuple[tuple[int, ...], int]] = {}
         # The dots whose MMA side stores scales from registers (4-warp layouts).
         self.storing: set[int] = set()
+        # The MMA-partition dots whose ring takes one accumulator a statement.
+        self.per_step: set[torch.fx.Node] = set()
+        # Held operands (``_hold``): each one's (dtype, rows, columns) by index
+        # (``_held``), and slot by loop input.
+        self.holds: dict[int, tuple[torch.dtype, int, int]] = {}
+        self.held: dict[torch.fx.Node, str] = {}
+        # Carried accumulators (``_CARRIED``): each one's index (``_carry``) and
+        # shape by key (``_carry_key``), and the operands the body stores beside
+        # them (index, ``_operand``; dtype, rows, columns, whether in tensor
+        # memory) by key, dot in its chain and position.
+        self.carries: dict[tuple[object, ...], tuple[int, int, int]] = {}
+        self.carried: dict[
+            tuple[object, ...], tuple[int, torch.dtype, int, int, bool]
+        ] = {}
         # Tensor memory the dots allocate in their roots' code (``nested_tmem``):
         # the dots outside the ring, and the block scales of those without a
         # channel's buffers.  Triton's liveness-based allocator gives columns to
@@ -1819,7 +1891,7 @@ class RingLowering:
         self.open.pop(node, None)
         if node in self.register_dots:
             return self._ring_register_dot(interp, node, dot_index)
-        filled = self._fill(interp, node, dot_index)
+        filled = self._fill(interp, node, dot_index) or self._hold(interp, node)
         try:
             return self._ring_dot(interp, node, dot_index)
         finally:
@@ -1859,7 +1931,7 @@ class RingLowering:
             # the body's parity wait for its slot would alias.
             or any(cast("list[int]", df.config.config.get(_TAIL_KEY) or []))
             or node.target is dot_scaled
-            or not self._issuable(interp, node)
+            or self._issue_class(interp, node) != _RESIDENT
             or not gluon_ops.tmem_dot_supported(df, node)
             or gluon_ops.padded_k(node) is not None
             or self._acc_key(interp, node, peek=True) is None
@@ -1928,16 +2000,157 @@ class RingLowering:
         env[operand] = SharedValue(result)
         return replaced
 
-    def _issuable(self, interp: GraphInterpreter, node: torch.fx.Node) -> bool:
-        """Whether a dot reading only ring slots issues from the MMA partition: it
-        is under a warp-specialized loop, into a fresh accumulator (else the body
-        issues it)."""
+    def _hold(
+        self, interp: GraphInterpreter, node: torch.fx.Node
+    ) -> dict[torch.fx.Node, object]:
+        """A second body group's MMA-partition dot holds the computed operands
+        its loop does not vary (inputs of the loop it does not carry): the body
+        stores each once ahead of the loop (the dot's innermost; an outer loop
+        not varying it stores it again each run) into a buffer of its own, which
+        the MMA side waits for there and frees after the loop (one instance a
+        run on either side, whatever the trip count).  A carried dot's (``_CARRIED``)
+        other computed operands are its step's: the body stores them into a
+        buffer each before its ``carry_ready``, which their MMAs wait for, and
+        rewrites them only once those complete (``carry_take``); tensor memory
+        for operand A as it is (tcgen05 reads A from there) of 64 or 128 rows,
+        else shared memory.  Returns the bindings it replaced: none unless every
+        computed operand has a buffer."""
         df = self.device_function
-        return (
-            in_warp_specialized_loop(df, cast("GenerateAST", interp.cg), requested=True)
-            and gluon_ops.resident(df, node)
-            and gluon_ops.fresh_accumulator(df, node)
-        )
+        env = cast("dict[torch.fx.Node, object]", interp.env)
+        computed = [
+            (p, cast("torch.fx.Node", node.args[p]))
+            for p in gluon_ops.operands(node.target)
+            if not isinstance(env.get(cast("torch.fx.Node", node.args[p])), SharedValue)
+        ]
+        kind = self._issue_class(interp, node)
+        if (
+            not computed
+            or kind not in (_PER_STEP, _CARRIED)
+            or node.target is dot_scaled
+        ):
+            return {}
+        held, stepped = [], []
+        a_position = matmul_operand_positions()[node.target][0]
+        for position, operand in computed:
+            # The buffer holds the value before its transposes (as a TMA slot).
+            source, orders = operand, []
+            while source.op == "call_function" and (
+                source.target in gluon_ops._TRANSPOSES or gluon_ops._is_identity(source)
+            ):
+                if source.target in gluon_ops._TRANSPOSES:
+                    orders.append(gluon_ops._permutation(source))
+                source = cast("torch.fx.Node", source.args[0])
+            value = source.meta["val"]
+            if (
+                gluon_ops.is_scale(node, position)
+                or value.ndim != 2
+                or value.element_size() > 2
+                or not (_loop_input(df, source) or kind == _CARRIED)
+            ):
+                return {}
+            (held if _loop_input(df, source) else stepped).append(
+                (
+                    operand,
+                    source,
+                    orders,
+                    position,
+                    position == a_position and not orders,
+                )
+            )
+        loop = cast("GenerateAST", interp.cg)._active_loop_stack()[-1]
+        replaced = {}
+        for operand, source, orders, *_ in held:
+            if source not in self.held:
+                index = len(self.holds)
+                buffer, ready, free, count = _held(index)
+                value = source.meta["val"]
+                rows, cols = concrete_extents(value.shape)
+                self.holds[index] = (value.dtype, rows, cols)
+                slot = self.held[source] = df.new_var("hold_slot")
+                loop.outer_prefix += [
+                    statement_from_string(
+                        f"{ALIAS}.hold_fill({buffer}, {ready}, {free}, {count}, {{v}})",
+                        v=_outer_value(loop, cast("ast.expr", env[source])),
+                    ),
+                    statement_from_string(
+                        f"{slot} = {ALIAS}.hold_wait({buffer}, {ready}, {count})"
+                    ),
+                ]
+                loop.outer_suffix += [
+                    statement_from_string(f"{ALIAS}.hold_free({free})"),
+                    statement_from_string(f"{count} = {count} + 1"),
+                ]
+            result: ast.AST = expr_from_string(self.held[source])
+            for order in reversed(orders):
+                result = gluon_ops.permute(result, order)
+            replaced[operand] = env[operand]
+            env[operand] = SharedValue(result)
+        for operand, source, orders, position, a in stepped:
+            value = source.meta["val"]
+            rows, cols = concrete_extents(value.shape)
+            # (The loops sharing its chain's carry take turns in it too.)
+            chain = _carried_chain(df, node)
+            key = (
+                self._carry_key(node),
+                chain.index(node),
+                position,
+                a,
+                value.dtype,
+                rows,
+                cols,
+            )
+            if key not in self.carried:
+                # (tcgen05 reads A in its accumulator's lanes: 64 rows only
+                # beside a one-block accumulator, ``gluon_ops.acc_layout``.)
+                n = concrete_extents(node.meta["val"].shape)[-1]
+                tmem = (
+                    a
+                    and (rows == 128 or (rows == 64 and n <= 256))
+                    and cols <= 512
+                    and cols & (cols - 1) == 0
+                    and self._tmem_left(operand=(key[0], value.dtype, cols)) >= 0
+                )
+                self.carried[key] = (len(self.carried), value.dtype, rows, cols, tmem)
+            index, *_, tmem = self.carried[key]
+            buffer = _operand(index)
+            store = f"{gluon_ops.ALIAS}.acc_put" if tmem else f"{ALIAS}.carry_store"
+            cast("GenerateAST", interp.cg).add_statement(
+                statement_from_string(
+                    f"{store}({buffer}, {{v}})", v=cast("ast.AST", env[source])
+                )
+            )
+            result = expr_from_string(buffer if tmem else f"{buffer}.index(0)")
+            for order in reversed(orders):
+                result = gluon_ops.permute(result, order)
+            replaced[operand] = env[operand]
+            env[operand] = SharedValue(result)
+        return replaced
+
+    def _issue_class(self, interp: GraphInterpreter, node: torch.fx.Node) -> int | None:
+        """The class of a dot under a warp-specialized loop that issues from the
+        MMA partition once its operands are slots, else None (the body issues
+        it): ``_RESIDENT``, its loop's accumulator resident and fresh (a ring
+        accumulator a loop); with a second body group (``cross_loop_body_groups``,
+        whose body then works beside the MMAs one group waits for),
+        ``_PER_STEP``, a fresh result each statement (an accumulator a step), and
+        ``_CARRIED``, a result its loop carries into the input its accumulator
+        is computed from (``_carried_chain``: tensor memory the body rewrites
+        between the steps' MMAs, ``gluon_ops.carry_ready``)."""
+        df = self.device_function
+        if not in_warp_specialized_loop(
+            df, cast("GenerateAST", interp.cg), requested=True
+        ):
+            return None
+        if gluon_ops.resident(df, node) and gluon_ops.fresh_accumulator(df, node):
+            return _RESIDENT
+        if self._groups(node) < 2:
+            return None
+        if gluon_ops.per_step(df, node):
+            # (Else the body issues it, in the tensor memory a ring would lack.)
+            return _PER_STEP if self._acc_key(interp, node, peek=True) else None
+        if _carried_chain(df, node) and self._carry_key(node) in self._carry_tiles:
+            return _CARRIED
+        return None
 
     def _acc_key(
         self, interp: GraphInterpreter, node: torch.fx.Node, peek: bool = False
@@ -1978,11 +2191,18 @@ class RingLowering:
             cast("torch.fx.Node", node.args[i]) for i in gluon_ops.operands(node.target)
         ]
         self.dot_roots[node] = self.tmem_root(cast("GenerateAST", interp.cg))
-        self.mma[node] = self._issuable(interp, node) and all(
+        kind = self._issue_class(interp, node)
+        self.mma[node] = kind is not None and all(
             isinstance(env.get(a), SharedValue) for a in operands
         )
-        ring = None
-        if self.mma[node]:
+        ring = carry = None
+        if self.mma[node] and kind == _CARRIED:
+            key = self._carry_key(node)
+            m, n = concrete_extents(node.meta["val"].shape)[-2:]
+            carry = _carry(self.carries.setdefault(key, (len(self.carries), m, n))[0])
+        elif self.mma[node]:
+            if kind == _PER_STEP:
+                self.per_step.add(node)
             key = cast("tuple[tuple[int, ...], int]", self._acc_key(interp, node))
             self.acc_keys[node] = key
             ring = _acc(self.acc_rings.setdefault(key, len(self.acc_rings)))
@@ -2015,6 +2235,8 @@ class RingLowering:
             (empty, step, depth),
             ring,
             (slots[0], slots[1]) if slots else None,
+            node in self.per_step,
+            carry,
         )
 
     def _ring_register_dot(
@@ -2203,8 +2425,10 @@ class RingLowering:
     ) -> tuple[tuple[int, ...], int]:
         """The first accumulator ring of ``shape`` with no dot whose accumulator
         is live with ``node``'s: one dot's loop (a ring dot's own graph,
-        ``gluon_ops.resident``) is, or holds, the other's.  RingFallback when
-        no ring of the shape exists, or each holds a live accumulator."""
+        ``gluon_ops.resident``) is, or holds, the other's; but two ``per_step``
+        dots' never are (each claims, commits and is taken at its statement,
+        in the same order on either side).  RingFallback when no ring of the
+        shape exists, or each holds a live accumulator."""
         rings = sorted(key for key in self.acc_rings if key[0] == shape)
         if not rings:
             raise RingFallback("the ring: no tensor memory for an accumulator ring")
@@ -2213,6 +2437,9 @@ class RingLowering:
             key
             for dot, key in self.acc_keys.items()
             if key[0] == shape
+            and not (
+                dot in self.per_step and gluon_ops.per_step(self.device_function, node)
+            )
             and (mine[0] in (theirs := self._chain(dot)) or theirs[0] in mine)
         }
         for key in rings:
@@ -2310,6 +2537,14 @@ class RingLowering:
         root = cg.current_root_graph_info
         return None if root is None else root.graph_id
 
+    def _groups(self, dot: torch.fx.Node) -> int:
+        """The body groups of the root ``dot`` sits in (``body_groups``)."""
+        df = self.device_function
+        if body_groups(df) == 1:
+            return 1
+        roots = HostFunction.current().device_ir.root_ids
+        return body_groups(df, roots.index(self._chain(dot)[-1]))
+
     def _chain(self, dot: torch.fx.Node) -> tuple[int, ...]:
         """The graph of ``dot`` and those around it (its loops' and branches'),
         innermost first, up to its root's."""
@@ -2345,13 +2580,13 @@ class RingLowering:
         """An accumulator ring's depth: the fills its MMA partition may run ahead
         of the body.  Depth past the fills a worker makes in a launch buys no
         overlap: a ring only one dot fills, once a task (its K loop directly in
-        its root's body), of a root a worker runs one task of a launch
-        (``DeviceFunction.single_task_roots``) takes one accumulator; any other
-        ring, and every ring while dots still take theirs (``acc_keyed``),
-        _ACC_DEPTH.  (An MMA-partition dot is resident in a K loop, never
-        directly in its root graph.)"""
+        its root's body; not a statement's, ``per_step``), of a root a worker
+        runs one task of a launch (``DeviceFunction.single_task_roots``) takes
+        one accumulator; any other ring, and every ring while dots still take
+        theirs (``acc_keyed``), _ACC_DEPTH.  (A resident dot sits in a K loop,
+        never directly in its root graph.)"""
         dots = [dot for dot, k in self.acc_keys.items() if k == key]
-        if not self.acc_keyed or len(dots) != 1:
+        if not self.acc_keyed or len(dots) != 1 or dots[0] in self.per_step:
             return _ACC_DEPTH
         (dot,) = dots
         root = self.dot_roots.get(dot)
@@ -2359,11 +2594,60 @@ class RingLowering:
             return _ACC_DEPTH
         return 1 if self._chain(dot)[1:2] == (root,) else _ACC_DEPTH
 
-    def _tmem_left(self, *rings: tuple[int, ...]) -> int:
+    def _carry_key(self, node: torch.fx.Node) -> tuple[object, ...]:
+        """A carried dot's tensor memory and barriers (``_carried_chain``): one a
+        shape, place among its loop's carried accumulators of that shape and
+        loop depth, which loops at that depth (never live at once in a body
+        group) take in turn."""
+        first = _carried_chain(self.device_function, node)[0]
+        shape = tuple(concrete_extents(first.meta["val"].shape)[-2:])
+        peers = [
+            n
+            for n in first.graph.nodes
+            if gluon_ops.is_dot(n)
+            and _carried_chain(self.device_function, n)[:1] == [n]
+            and tuple(concrete_extents(n.meta["val"].shape)[-2:]) == shape
+        ]
+        return shape, len(self._chain(first)), peers.index(first)
+
+    @functools.cached_property
+    def _carry_tiles(self) -> dict[tuple[object, ...], tuple[int, int]]:
+        """The tensor memory of every carried accumulator the loops may hand off
+        (``_carry_key``): all the kernel's, known before any ring is sized;
+        none if they alone overfill a body group's share (the body issues their
+        dots)."""
+        df = self.device_function
+        tiles = {
+            self._carry_key(n): cast("tuple[int, int]", self._carry_key(n)[0])
+            for info in df.graph_infos()
+            for n in info.graph.nodes
+            if gluon_ops.is_dot(n)
+            and self._groups(n) > 1
+            and _carried_chain(df, n)[:1] == [n]
+        }
+        return tiles if _tmem_columns([*tiles.values()]) <= self._tmem_share() else {}
+
+    def _tmem_left(
+        self,
+        *rings: tuple[int, ...],
+        operand: tuple[tuple[object, ...], torch.dtype, int] | None = None,
+    ) -> int:
         """Tensor-memory columns of a CTA (``_tmem_share``) the accumulator rings
-        (and ``rings`` more, _ACC_DEPTH each), the channels' block-scale buffers
-        and the root taking the most beside them leave: its other dots' tensor
-        memory and the block scales they allocate."""
+        (and ``rings`` more, _ACC_DEPTH each), the carried accumulators (all
+        the loops', ahead of the rings sized before them) with their operands in
+        tensor memory (and ``operand`` more: its carry, dtype and columns),
+        which Triton places beside them (in their lanes), the channels'
+        block-scale buffers and the root taking the most beside them leave: its
+        other dots' tensor memory and the block scales they allocate."""
+        carries = dict(self._carry_tiles)
+        operands = [
+            (cast("tuple[object, ...]", k[0]), d, c)
+            for k, (_, d, _, c, tmem) in self.carried.items()
+            if tmem
+        ]
+        for key, dtype, cols in [*operands, *([operand] if operand else [])]:
+            rows, width = carries[key]
+            carries[key] = (rows, width + cols * dtype.itemsize // 4)
         acc = [
             *(
                 (m, n * self._acc_depth(key))
@@ -2371,6 +2655,7 @@ class RingLowering:
                 for m, n in [key[0]]
             ),
             *((m, n * _ACC_DEPTH) for m, n in rings),
+            *carries.values(),
             *(
                 (128, gluon_ops.scale_columns(s.rows, s.cols))
                 for s in self.scale_slots.values()
@@ -2815,14 +3100,17 @@ class RingLowering:
         return {
             *(_link(s.dot, s.group, "step") for s in self.sites.values()),
             *(_acc(index)[3] for index in self.acc_rings.values()),
+            *(_held(index)[3] for index in self.holds),
+            *(_carry(index)[3] for index, _, _ in self.carries.values()),
             _TASK_STEP,
             _TASK_MARK,
         }
 
     def _phase_view(self, names: set[str], before: list[_Region]) -> RingLowering:
         """The ring state of the phase whose statements read ``names``: its sites,
-        accumulator rings, block-scale buffers and tails, named after those of the
-        regions ``before`` it."""
+        accumulator rings, block-scale buffers, tails, held operands and carried
+        accumulators with their operands, named after those of the regions
+        ``before`` it."""
         view = copy.copy(self)
         view.sites = {k: s for k, s in self.sites.items() if s.name in names}
         view.acc_rings = {
@@ -2832,6 +3120,13 @@ class RingLowering:
             k: s for k, s in self.scale_slots.items() if s.name in names
         }
         view.tails = [t for t in self.tails if t.load in view.sites]
+        view.holds = {i: s for i, s in self.holds.items() if _held(i)[0] in names}
+        view.carries = {
+            k: c for k, c in self.carries.items() if _carry(c[0])[0] in names
+        }
+        view.carried = {
+            k: c for k, c in self.carried.items() if _operand(c[0]) in names
+        }
         view.bases = tuple(
             sum(r.counts[i] for r in before) for i in range(len(self.bases))
         )
@@ -3008,11 +3303,16 @@ class RingLowering:
         claims = _take_claims(body.body, df.sync_names("claim"))
         ids = list(channels.values())
         accs = [_acc(index) for index in self.acc_rings.values()]
+        holds = [(shape, _held(index)) for index, shape in self.holds.items()]
+        carries = [(c[1:], _carry(c[0])) for c in self.carries.values()]
+        operands = [(c[1:], _operand(c[0])) for c in self.carried.values()]
         body.body[:0] = [
             statement_from_string(f"{counter} = tl.full([], 0, tl.int32)")
             for counter in [
                 *(_channel("step", c) for c in ids),
                 *(acc[3] for acc in accs),
+                *(names[3] for _, names in holds),
+                *(names[3] for _, names in carries),
                 *([_TASK_STEP] if claims else []),
             ]
         ]
@@ -3234,6 +3534,9 @@ class RingLowering:
             *(buffer for buffer, *_ in buffers),
             *(view for view, *_ in views),
             *(n for acc in accs for n in acc[:3]),
+            *(n for _, names in holds for n in names[:3]),
+            *(n for _, names in carries for n in names[:3]),
+            *(name for _, name in operands),
             *(tail[0] for tail in tails),
             *scale_slots,
             *([task[_TASKS], task[_TASK_FULL], task[_TASK_EMPTY]] if claims else []),
@@ -3288,11 +3591,30 @@ class RingLowering:
             setup.append(f"{acc} = {gluon_ops.ALIAS}.acc_buffers({dims})")
             barriers += [f"{b} = {ALIAS}.ring_barriers({depth})" for b in bars]
             retire += [(b, str(depth)) for b in bars]
+        dtype_str = CompileEnvironment.current().backend.dtype_str
+        for (dtype, rows, cols), (buffer, *bars, _) in holds:
+            setup.append(
+                f"{buffer} = {ALIAS}.fill_buffer({dtype_str(dtype)}, {rows}, {cols}, 1)"
+            )
+            barriers += [f"{b} = {ALIAS}.ring_barriers(1)" for b in bars]
+            retire += [(b, "1") for b in bars]
+        for (rows, cols), (tm, *bars, _) in carries:
+            setup.append(f"{tm} = {gluon_ops.ALIAS}.acc_tile({rows}, {cols})")
+            barriers += [f"{b} = {ALIAS}.ring_barriers(1)" for b in bars]
+            retire += [(b, "1") for b in bars]
+        setup += [
+            f"{name} = "
+            + (
+                f"{gluon_ops.ALIAS}.operand_tile({dtype_str(d)}, {r}, {c})"
+                if tmem
+                else f"{ALIAS}.fill_buffer({dtype_str(d)}, {r}, {c}, 1)"
+            )
+            for (d, r, c, tmem), name in operands
+        ]
         setup += [
             f"{b} = {ALIAS}.tail_buffers({d}, {n}, {rows}, {cols})"
             for b, d, n, rows, cols in tails
         ]
-        dtype_str = CompileEnvironment.current().backend.dtype_str
         setup += [
             f"{s.name} = {gluon_ops.ALIAS}.slot_scales({dtype_str(d)}, {s.rows}, "
             f"{s.cols}, {_channel(_DEPTH_NAME, channels[kind])})"
@@ -3550,6 +3872,83 @@ def _dot_between(load: torch.fx.Node, dot: torch.fx.Node) -> bool:
             return True
         node = node.next
     return False
+
+
+def _loop_input(device_function: DeviceFunction, node: torch.fx.Node) -> bool:
+    """Whether ``node`` is an input of its loop that the loop does not carry."""
+    info = device_function.graph_info(node.graph)
+    if node.op != "placeholder" or not isinstance(info, ForLoopGraphInfo):
+        return False
+    loop, _ = control_flow_parent_entries(device_function.graph_infos())[info.graph_id]
+    return all(
+        carry.placeholder is not node for carry in loop_carries(loop, node.graph)
+    )
+
+
+def _carried_chain(
+    device_function: DeviceFunction, node: torch.fx.Node
+) -> list[torch.fx.Node]:
+    """The dots of a dot's carried accumulator, first to last (none if it has
+    none): a chain of dots each accumulating onto the one before
+    (``gluon_ops.chained``) whose last's result its loop carries into an input
+    the first's accumulator is computed from, but is not
+    (``gluon_ops.resident``): the body uses the carried value between the
+    steps' MMAs (rescales it, reads it).  Every operand is a 2-D value of at
+    most 16 bits, which a buffer of the step can hold (``_hold``)."""
+    chain = [node]
+    while isinstance(acc := gluon_ops._accumulator(chain[0]), torch.fx.Node) and (
+        gluon_ops.is_dot(acc) and gluon_ops.chained(device_function, acc)
+    ):
+        chain.insert(0, acc)
+    while gluon_ops.chained(device_function, chain[-1]):
+        chain.append(next(u for u in chain[-1].users if gluon_ops.is_dot(u)))
+    info = device_function.graph_info(node.graph)
+    accumulator = gluon_ops._accumulator(chain[0])
+    if (
+        not isinstance(accumulator, torch.fx.Node)
+        or node.meta["val"].dtype != torch.float32  # (``gluon_ops.acc_tile``'s)
+        or gluon_ops._carried(chain[0]) is not None
+        or not isinstance(info, ForLoopGraphInfo)
+        or isinstance(info, ReductionLoopGraphInfo)
+        or any(
+            dot.target is dot_scaled
+            or any(
+                (value := cast("torch.fx.Node", dot.args[p]).meta["val"]).ndim != 2
+                or value.element_size() > 2
+                for p in matmul_operand_positions()[dot.target]
+            )
+            for dot in chain
+        )
+    ):
+        return []
+    inputs, todo = set(), [accumulator]
+    while todo:
+        for arg in todo.pop().all_input_nodes:
+            if arg not in inputs:
+                inputs.add(arg)
+                todo.append(arg)
+    loop, _ = control_flow_parent_entries(device_function.graph_infos())[info.graph_id]
+    for carry in loop_carries(loop, node.graph):
+        update = carry.update
+        while isinstance(update, torch.fx.Node) and gluon_ops._is_identity(update):
+            update = update.args[0]
+        if update is chain[-1] and carry.placeholder in inputs:
+            return chain
+    return []
+
+
+def _outer_value(loop: object, value: ast.expr) -> ast.expr:
+    """A loop input's ``value`` in the loop's body as the loop starts: through
+    the copies the body makes of its inputs (``codegen_call_with_graph``; the
+    loop reassigns only the names it carries, which no hold reads)."""
+    copies = {
+        st.targets[0].id: st.value
+        for st in cast("list[ast.stmt]", getattr(loop, "inner_statements", []))
+        if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Name)
+    }
+    while isinstance(value, ast.Name) and value.id in copies:
+        value = copies[value.id]
+    return value
 
 
 def _slice(
