@@ -124,7 +124,6 @@ from .packet_access import store_pointer
 from .packet_access import vector_type_source
 from .staged_stores import _INDEX_RANGE
 from .staged_stores import _LOOP_CALLS
-from .staged_stores import _MAX_BLOCKS
 from .staged_stores import _PDL_CALLS
 from .staged_stores import PACKET_BYTES
 from .staged_stores import _Affine
@@ -140,6 +139,7 @@ from .staged_stores import _Mask
 from .staged_stores import _pointer_terms
 from .staged_stores import _Symbol
 from .staged_stores import _with_static_strides
+from .staged_stores import grid_admitted
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1029,7 +1029,7 @@ def _prove(
         loop_index: int | None = None
     else:
         loop_idx, loop_stmt, loop_var, loop_trips = loop_info
-        if int(np.prod(block_grid_dims)) * loop_trips > _MAX_BLOCKS:
+        if not grid_admitted(int(np.prod(block_grid_dims)) * loop_trips):
             raise _Decline
         interpreter.run(body[:loop_idx])
         if loop_var in interpreter.symbols or loop_var in interpreter.env:
@@ -1572,7 +1572,7 @@ def stage_cta_loads(
     # bounded grid.
     if thread_block_dims is None or block_grid_dims is None:
         return False
-    if not 0 < int(np.prod(block_grid_dims)) <= _MAX_BLOCKS:
+    if not grid_admitted(int(np.prod(block_grid_dims))):
         return False
     try:
         (
