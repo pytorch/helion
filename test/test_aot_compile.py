@@ -70,6 +70,16 @@ class TestAOTRuntimeEmbedding(TestCase):
                 "unsupported Helion runtime helper",
             ),
             ("collision", "helion", _synthetic_code("helion"), "collides"),
+            (
+                "class fallback",
+                "add",
+                (
+                    "import helion.language as hl\n"
+                    "class Label:\n    value = hl.constexpr\n    hl = None\n"
+                    "def add(x):\n    return Label.value\n"
+                ),
+                "unsupported Helion import",
+            ),
         )
         for name, kernel_name, code, error in cases:
             with (
@@ -101,7 +111,20 @@ class TestAOTRuntimeEmbedding(TestCase):
             self.assertNotIn("import helion", path.read_text())
             self.assertEqual(import_path(path).chunk(100, 3), 64)
             plain = generate_standalone_file("add", [_synthetic_code()], "", Path(tmp))
-            self.assertNotIn("_make_helion_functions", plain.read_text())
+            self.assertNotIn("_make_helion_namespace", plain.read_text())
+
+    def test_removes_helion_language_import_for_postponed_class_annotations(
+        self,
+    ) -> None:
+        code = (
+            "import helion.language as hl\n"
+            "class Label:\n    value: hl.constexpr\n    hl = None\n"
+            "def label(x):\n    return Label.__annotations__['value']\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file("label", [code], "", Path(tmp))
+            self.assertNotIn("import helion", path.read_text())
+            self.assertEqual(import_path(path).label(None), "hl.constexpr")
 
 
 @helion.kernel(
@@ -325,7 +348,8 @@ class TestAOTConfigNames(TestCase):
         """A class body reads a name from the module while it has not bound
         the name itself, so there the identifier can be either."""
         codes = [
-            _shared_names_code("pick_refused", high) + "\nclass Holder:\n    HIGH = 0\n"
+            _shared_names_code("pick_refused", high)
+            + "\nclass Holder:\n    original = HIGH\n    HIGH = 0\n"
             for high in (2, 3)
         ]
         with (

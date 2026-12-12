@@ -366,6 +366,75 @@ A CuTe export also changes the entry point's signature and scalars:
   by value, so `kernel.bind(args)` can return a `BoundKernel` created by an
   earlier call with other values.
 
+### Experimental explicit kernel artifacts
+
+An explicitly selected artifact can skip Helion's frontend and source generation
+in a new process. Export the input signatures and configurations needed by the
+deployment, then load that file:
+
+```python
+from helion.experimental import ArtifactCase, export_artifact, load_artifact
+
+# Preparation: compile the selected program and input signatures once.
+export_artifact(
+    my_kernel,
+    [ArtifactCase(args=(example_input,), config=selected_config)],
+    "my_kernel.py",
+)
+
+# Deployment: the original kernel function and its module are not required.
+compiled = load_artifact("my_kernel.py")
+result = compiled(actual_input)
+```
+
+The artifact is a snapshot of the emitted program. Loading it does not inspect
+the original Python function, its globals, or the current compiler settings, and
+does not claim to reproduce a fresh compilation of them. After changing the
+program or its compilation settings, export and select a new artifact. This is
+an explicit deployment decision; ordinary `@helion.kernel` calls do not discover
+or load these files automatically.
+
+Use `@helion.aot_kernel` to tune and select configurations with AOT heuristics.
+Use artifact export after selecting a configuration when deploying an exact
+set of compiled programs and input signatures.
+
+Each case uses a supplied configuration and static tensor shapes. The loader
+requires the same Python patch version, full Torch and Triton versions,
+CUDA/ROCm build, platform, tensor-factory defaults, and target GPU identity.
+The manifest records the producing Helion package version when installed.
+Compatibility is determined by the artifact format and runtime checks.
+
+Calls follow the original positional-only and positional-or-keyword parameter
+kinds and defaults. They must match the exported tensor types, dtypes, devices
+(including indices), shapes, strides, storage offsets and sizes, object and
+storage alias relationships, and scalar/container values. A call outside the
+prepared cases raises an error. For deployment, include every signature the
+service can submit, or explicitly route other signatures to the native kernel.
+
+Each call checks its arguments against the prepared cases before launch. The
+check adds host overhead that depends on the number of inputs and their
+metadata. On an H200, a prepared vLLM `scaled_mm` call took about 33 µs
+versus 20 µs natively in a warmed launch microbenchmark. CUDA graph replay
+reuses captured work without re-running those Python checks.
+
+This initial API targets Triton inference kernels with ordinary `torch.Tensor`
+or `torch.nn.Parameter` inputs with `requires_grad=False`. Built-in default
+device contexts are supported when their effective device matches the export.
+Tensor subclasses, conjugate/negative views, other Torch modes, autocast,
+distributed kernels, tensor-descriptor indexing or prefetch, runtime input
+specialization, and NaN or bytes scalar values are unsupported. CPU examples
+can be exported for code inspection. Execution requires accelerator tensors.
+
+Unsupported dependencies on the original Python module and references to the
+process-local `torch.ops` registry are rejected at export.
+Exporting a kernel does not precompile Triton's device binaries, so a cold Triton
+cache can still require device compilation.
+
+Artifacts are readable Python files with a manifest and digest in the header
+comment. Use `load_artifact` to validate the file and apply the runtime, target
+and input guards. Only load artifacts from a trusted producer. The digest
+detects corruption; it does not authenticate the producer or sandbox the code.
+
 ## Caching and Specialization
 
 Kernels are automatically cached based on:

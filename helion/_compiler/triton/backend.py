@@ -6,15 +6,13 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
-import dis
 import functools
 import inspect
-import itertools
 import math
 import os
+from pathlib import Path
 import sys
 import tempfile
-from types import CodeType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Sequence
@@ -32,6 +30,8 @@ from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
 from ..backend import ldexp_product
 from ..backend import log
+from ..output_code_utils import compiled_scopes
+from ..output_code_utils import global_name_accesses
 from ..output_code_utils import inlined_module_statements
 from ..output_code_utils import private_module_statements
 from .spin_loops import pin_spin_loops_of
@@ -78,23 +78,6 @@ def _triton_jit_supports_do_not_specialize() -> bool:
 
 # Triton options a config asked for that this build lacks, warned once each.
 _warned_unavailable_options: set[str] = set()
-
-
-def _global_module_attrs(source: str, module_name: str) -> set[str]:
-    """Find direct module accesses, excluding parameters, locals and closures."""
-    scopes = [compile(source, "<standalone>", "exec", dont_inherit=True)]
-    attrs: set[str] = set()
-    while scopes:
-        scope = scopes.pop()
-        scopes.extend(k for k in scope.co_consts if isinstance(k, CodeType))
-        for name, attr in itertools.pairwise(dis.get_instructions(scope)):
-            if (
-                name.opname in ("LOAD_GLOBAL", "LOAD_NAME")
-                and name.argval == module_name
-                and attr.opname in ("LOAD_ATTR", "LOAD_METHOD")
-            ):
-                attrs.add(attr.argval)
-    return attrs
 
 
 # Under fast_math Triton also lowers torch.sigmoid with libdevice's fast exp
@@ -828,40 +811,62 @@ class TritonBackend(Backend):
             statements += ast.parse(
                 "helion_tensor_maps = _make_helion_tensor_maps()"
             ).body
-        if "helion_triton_helpers" in body and (
-            names := _global_module_attrs(body, "helion_triton_helpers")
-        ):
-            # The helpers' module imports Triton.  Only a body that names one
-            # of its attributes loads it: a body that spells the module in a
-            # string is exported on a build without Triton as well.
-            from ...runtime.triton import helpers
-
-            if unsupported := names - {"device_error", *helpers.__all__}:
-                raise ValueError(
-                    f"unsupported standalone Triton helpers: {sorted(unsupported)}"
+        if "helion_triton_helpers" in body:
+            accesses = {
+                attr
+                for scope in compiled_scopes(
+                    "from __future__ import annotations\n" + body
                 )
-            if names == {"device_error"}:
-                statements += private_module_statements(
+                for name, attr in global_name_accesses(scope)
+                if name == "helion_triton_helpers"
+            }
+            if accesses:
+                statements += self._device_helper_statements(accesses)
+        return ast.unparse(ast.Module(body=statements, type_ignores=[]))
+
+    @staticmethod
+    def _device_helper_statements(accesses: set[str | None]) -> list[ast.stmt]:
+        # CPU code generation also works on builds without Triton installed.
+        path = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
+        source = path.read_text(encoding="utf-8")
+        helpers = ast.parse(source)
+        if accesses == {"device_error"}:
+            # A precondition alone needs only the builtin, not the JIT helpers.
+            builtin = next(
+                node
+                for node in helpers.body
+                if isinstance(node, ast.FunctionDef) and node.name == "device_error"
+            )
+            return (
+                private_module_statements(
                     "import triton.language as tl\nfrom triton.language.semantic import TritonSemantic\n"
-                    + inspect.getsource(inspect.unwrap(helpers.device_error)),
+                    + ast.unparse(builtin),
                     "_make_helion_triton_helpers",
                     ["device_error"],
                 )
-                statements += ast.parse(
+                + ast.parse(
                     'helion_triton_helpers = types.ModuleType("helion_triton_helpers")\n'
                     "helion_triton_helpers.device_error = _make_helion_triton_helpers().device_error"
                 ).body
-            else:
-                # One of the module's other helpers (``integer_full``, the
-                # NaN-propagating extrema): the whole module, as a module of
-                # its own.  Of its globals a Triton kernel may name a module
-                # and not a namespace object, a helper finds the module's
-                # other functions among its own globals, and ``device_error``
-                # beside it is the builtin that the module defines.
-                statements += inlined_module_statements(
-                    inspect.getsource(helpers), "helion_triton_helpers"
-                )
-        return ast.unparse(ast.Module(body=statements, type_ignores=[]))
+            )
+
+        exports = next(
+            node.value
+            for node in helpers.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "__all__"
+                for target in node.targets
+            )
+        )
+        names = {name for name in accesses if name is not None}
+        if unsupported := names - {"device_error", *ast.literal_eval(exports)}:
+            raise ValueError(
+                f"unsupported standalone Triton helpers: {sorted(unsupported)}"
+            )
+        # A bare module read (None) can pass any helper through an alias.
+        # Give the helpers their own globals, as Triton's interpreter requires.
+        return inlined_module_statements(source, "helion_triton_helpers")
 
     @property
     def dependency_free_launcher_info(self) -> LauncherInfo:
