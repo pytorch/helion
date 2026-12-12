@@ -2,7 +2,8 @@
  "block_sizes": [
   64,
   32,
-  256
+  256,
+  16
  ],
  "range_warp_specializes": [
   null,

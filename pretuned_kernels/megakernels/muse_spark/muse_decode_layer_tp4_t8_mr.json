@@ -2,7 +2,8 @@
  "block_sizes": [
   64,
   32,
-  256
+  256,
+  16
  ],
  "range_warp_specializes": [
   true,
@@ -74,6 +75,8 @@
   "pointer",
   "tensor_descriptor",
   "tensor_descriptor",
+  "pointer",
+  "pointer",
   "pointer",
   "pointer",
   "pointer",
