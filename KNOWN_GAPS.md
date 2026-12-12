@@ -6889,6 +6889,264 @@ these labelled lines.
   `test_a_sum_over_a_fill_of_negative_zero_keeps_its_mask`, hold the
   padded tile's +0.0.
 
+## per-thread-stepped-grid-takes-a-thread-axis
+
+- Area: the per-thread backends' planning of a nested `hl.grid` with a
+  number step other than 1 that has automatic threads: CuTe and Metal,
+  through `plan_per_thread_loop_strategy`
+  (`helion/_compiler/per_thread_planning.py`) and
+  `PerThreadNDTileStrategy` (`helion/_compiler/tile_strategy.py`). Static
+  and dynamic shapes.
+- What is wrong: the block of an `hl.grid` is sized by its step
+  (`GridIndexType.allocate`), the stride between two iterations, and both
+  the planner (`uses_thread_axis_for`, `tile_loop_thread_count`) and the
+  strategy (`_thread_extent_for_axis`) read that size as a number of
+  elements to spread over threads. The grid gets a thread axis of the
+  step's extent, which its plain loop does not index:
+
+  ```python
+  for i in hl.grid(x.size(0)):
+      for j in hl.grid(0, 5, 2):
+          out[i, j] = x[i, j]
+  ```
+
+  CuTe launches `block=(2, 1, 1)` for this kernel, and `(7, 1, 1)` with a
+  step of 7: every thread of a block runs the whole loop and stores every
+  element. Three more things follow from the axis:
+
+  1. Beside a sibling loop the step shares the sibling's axis. Under a
+     root tile, `for j in hl.grid(0, 5, 7)` beside a tile of block 2
+     launches `(8, 7, 1)`. A step below zero is an extent of "-2", which
+     the launch refuses: `for j in hl.grid(4, -1, -2)` beside that tile
+     with `block_sizes=[8, 2]` stops with "launch axis 1 (-2) is sized by
+     a kernel argument and the kernel's strategies share no single launch
+     shape", where the same kernel with `block_sizes=[1024, 2]` compiles
+     and is right.
+  2. A tile nested inside the grid lies one launch axis further out.
+     With `for a in hl.tile(x.size(0))` around `for j in hl.grid(0, 4,
+     2)` around `for u in hl.tile(x.size(2))` and `block_sizes=[8, 16]`
+     the strategies' launch shape is (8, 2, 16) and the inner tile's
+     index reads the third thread component.
+  3. The budget counts the step. For that nest with `block_sizes=[8,
+     128]` the planner counts 8 x 2 x 128 threads, over a block's 1,024,
+     and gives the inner tile one thread and 128 lanes, where the two
+     tiles need 1,024.
+
+  In the kernels that were measured the values are right. CuTe's code of
+  118 kernels with such a grid (beside a tile in both orders, under a
+  root tile of one thread, under a root grid around a copy, a sum carried
+  through memory and an atomic add, around one and two nested tiles, over
+  two dims) was bound on the CPU: the 8 descending grids beside a tile
+  within the budget are refused, and the other 110 were run on a model of
+  CuTe's threads, every tensor a view between guard elements, and
+  compared with Python's loops; `thread_block_dims()` and the launch were
+  read while the code was made. Metal's code of the same kernels was
+  rendered and not evaluated. In a copy the threads of the axis store
+  the same value to the same element. A statement that reads what it
+  writes (`out[i, j] = out[i, j] + 1`, a sum carried through memory) has
+  a `cute.arch.sync_threads()` between its load and its store
+  (`add_thread_barriers`, `helion/_compiler/cute/lane_loops/barriers.py`):
+  every thread of the axis loads before one stores, all store the same
+  value, and on the model the element is incremented once. That is
+  measured in 15 more kernels on the same model, an increment under a
+  root grid and an increment and a carried sum beside a tile, with steps
+  of 2, 7 and -2: the 2 descending grids within the budget are refused,
+  and 13 are right, 6 of them with the barrier, at launches of
+  (2, 1, 1), (7, 1, 1), (8, 2, 1) and (8, 7, 1). An atomic add in the
+  loop is issued by the first thread of the axis. An inline asm that the
+  kernel declares impure runs once a thread of the axis
+  (`cute-impure-asm-repeats-on-threads-of-an-axis-it-does-not-index`).
+  None of these kernels was run on a device.
+- Since: on `main` when the entry was added (reproduced at be339aaf5).
+- Why deferred: without the axis the blocks around the grid move. A
+  strategy that gives such a block an extent of 1 was built and measured
+  on those 118 kernels against `main`. On CuTe 8 kernels that compile
+  today were refused (a tile inside the grid moved onto the launch's
+  third axis with more than its 64 threads, or the nest needed more
+  threads than the planner had counted: `block_sizes=[2, 2, 128]`,
+  `[8, 8, 64]`, `[4, 32, 32]`), the launch changed in 58 and an index
+  read another thread component in 34. The 8 descending grids beside a
+  tile compiled, with a writer a thread of the sibling's axis, as a grid
+  without a step has there. On Metal 14 kernels that are refused today
+  rendered, 6 renders changed, and an index read another `tid` component
+  in 20. The planner's three readers and
+  `_normalize_collective_sibling_threads` count the same axis and have to
+  change with the strategy: another launch layout for every nest with
+  such a grid on two backends, to be judged with timings on a device and,
+  for Metal, on hardware that this work did not have.
+- Pinned by: `test/test_stepped_grid_under_tile.py::test_a_cute_stepped_grid_takes_a_thread_axis_of_its_step`
+  holds the launch of two threads under a root grid and the refusal of
+  the descending grid beside a tile.
+
+## cute-impure-asm-repeats-on-threads-of-an-axis-it-does-not-index
+
+- Area: compiled kernels, CuTe backend: a statement with
+  `hl.inline_asm_elementwise(..., is_pure=False)` that does not index a
+  thread axis of the launch on which a block has several threads. The
+  axis is a nested tile's, where the statement stands in the outer
+  tile's body ahead of that tile or in the body of a nested `hl.grid`
+  beside it, with or without a step; or it is the axis that a nested
+  grid's number step takes
+  (`per-thread-stepped-grid-takes-a-thread-axis`).
+- What is wrong: every thread of a block runs every statement of the
+  nest, and a tile's mask or an atomic's leader predicate guards single
+  accesses (`helion/_compiler/cute/lane_loops/barriers.py`). For a
+  statement that does not index an axis this is right where each thread
+  of the axis stores the same value, where a barrier stands between a
+  load and a store of one element, and where the axis' first thread
+  issues an atomic. An inline asm that the kernel declares impure has no
+  such guard and runs once a thread of the axis:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      for j in hl.grid(0, 128, 1):
+          out[tile, j] = hl.inline_asm_elementwise(
+              "mov.f32 $0, $1;", "=f,f", [x[tile, 0]],
+              dtype=torch.float32, is_pure=False, pack=1,
+          )
+      for k in hl.tile(x.size(1)):
+          out2[tile, k] = x[tile, k]
+  ```
+
+  With tensors of 32 x 128 and `block_sizes=[32, 2]` the launch is
+  `block=(32, 2, 1)`, both threads of the second axis run the grid's
+  loop, and the asm runs 8,192 times for the loop's 4,096. Measured on
+  the CPU: the code is bound there and run on a model of CuTe's threads
+  with the `mov` as a function that returns its operand and counts its
+  calls. Not run on a device. On `main` be339aaf5 and at the commit that
+  added this entry:
+
+  1. No grid: `out[tile, 0] = ...` with that asm, in the tile's body
+     ahead of the nested tile, runs it 64 times for 32, with
+     `block_sizes=[32, 2]` and with `[8, 2]`.
+  2. A grid beside the tile, the kernel above: 8,192 calls for 4,096
+     with a step of 1, and 4,096 for 2,048 with a step of 2.
+  3. The step's own axis: `hl.grid(0, 128, 64)` with
+     `block_sizes=[8, 2]` launches `block=(8, 64, 1)`, and the asm runs
+     4,096 times for 64.
+
+  At the commit that added this entry it is also reached where a grid
+  with a number step above 1 has one thread and the nested tile keeps
+  its threads: `hl.grid(0, 128, 64)` with `block_sizes=[32, 2]` and
+  `num_threads=[32, 2]` launches `block=(32, 2, 1)` and runs the asm 128
+  times for 64. On `main` be339aaf5 that grid's block walks its step as
+  lanes: 4,032 elements are stored that the loop does not visit, and the
+  asm runs 8,192 times.
+
+  The values that these kernels store are Python's: the threads of the
+  axis store the same value. A copy, an increment and an atomic add in
+  the grid's body beside the tile are right on that model at the commit
+  that added this entry (27 kernels: steps of 64, 1 and 2 under the
+  three configs above), each atomic issued once.
+- Since: on `main` when the entry was added (reproduced at be339aaf5).
+- Why deferred: the fix is one owner for such a statement on every axis
+  that it does not index, and that is no guard in one place. The asm's
+  value is read by the statements behind it, which every thread runs:
+  with the asm on the axis' first thread alone the other threads have no
+  value to store, so the store and each statement between the two need
+  the same owner, and no barrier may come to stand where a thread can
+  skip it (`add_thread_barriers` places the barriers of a nest in which
+  every thread runs every statement list). That changes the generated
+  code of the kernels with a statement outside a nested tile, whose
+  stores, sums and atomics are right today, and takes a table over the
+  statement kinds and timings on a device. Refusing the statement where
+  a block has several threads on such an axis is a new refusal of
+  kernels that compile on `main` (forms 1 to 3), with a table of its own
+  over the places where a statement can stand and the launch shapes.
+  For the step's own axis the owner is the launch without that axis,
+  which `per-thread-stepped-grid-takes-a-thread-axis` measures.
+- Pinned by: none.
+
+## cute-conversions-of-fp8-tensors
+
+- Area: an integer, float16, bfloat16 or float32 tensor converted to
+  `float8_e5m2` on the CuTe backend, with `x.to(dtype)` or by a store
+  into a tensor of the dtype; and a scan of `float8_e4m3fn` elements
+  there.
+- What is wrong: in `for tile in hl.tile(out.size(0)):`, both
+  `out[tile] = x[tile].to(out.dtype)` and `out[tile] = x[tile]`, against
+  eager's `x.to(out.dtype)` on a B200:
+
+  1. A value of 61440 or more in magnitude that the kernel loads or
+     computes and converts to `float8_e5m2` is 57344, the dtype's
+     largest finite value, and so is an infinity that it loads (a
+     float32 -inf is -57344.0). Eager rounds such a value to the
+     infinity: 61440 is halfway between 57344 and 65536, the value that
+     the next exponent would hold. The DSL's conversion is the PTX
+     instruction `cvt.rn.satfinite.e5m2x2.f32`, which saturates at the
+     largest finite value. From float16, bfloat16 and float32, and from
+     int32, int64, uint32 and uint64 where the conversion is the
+     pointwise lowering's (`.to`, a store, `hl.full`, a computed
+     fragment); of every float16 and bfloat16 value, 258 and 28,706. A
+     float64 value has the infinity, which the backend selects beside
+     its rounding of a float64 source; so has an integer that a
+     register program converts (`out[row, :, :] = x[row, :, :].to(
+     torch.float8_e5m2)` in a grid loop), whose conversion has the
+     same select, and a number that the kernel writes (`hl.full([tile],
+     1000000.0, dtype=torch.float32).to(torch.float8_e5m2)`), which is
+     emitted as a constant and converted with that select as well.
+
+  And on a B200:
+
+  2. A scan over `float8_e4m3fn` elements does not compile:
+     `hl.associative_scan(larger, x[tile_r, tile_c], dim=0)` with
+     `larger(left, right)` returning `torch.where(left.float() >
+     right.float(), left, right)` ends in `CompilerDiagnosticError:
+     NVVM backend compilation failed` ("missing
+     `LLVMTranslationDialectInterface` registration for dialect for op:
+     arith.uitofp"). The backend makes the scan's stream of the loaded
+     byte with `cutlass.Float8E4M3FN(<byte>)`, an integer-to-float
+     conversion of the byte. With `float8_e5m2` elements, which a
+     thread loads as values of the dtype, it compiles. A select of
+     `float8_e4m3fn` elements, `out[tile] = torch.where(mask[tile],
+     x[tile], 0)`, compiles and is eager's into a tensor of the dtype, a
+     float32 and an int32 one (0 of 4096 elements differ in each): the
+     select bitcasts the loaded byte to the dtype ("[cutedsl] Add
+     affine byte-stride coalesced transpose-copy and FP8 vectorized
+     packet stores", #5388), and a conversion of its value to another
+     dtype takes the value's fp32.
+
+  Right in every value measured: a bool and an integer converted to
+  `float8_e4m3fn` (every 8-bit and int16 value; -70000 to 70000, the
+  powers of two with their neighbours and the extremes of the wider
+  ones), a bool, int8, int16 and uint8 to `float8_e5m2`, float16,
+  bfloat16 and float32 to `float8_e4m3fn`, float64 to both dtypes (a
+  float64 value is rounded once: the backend rounds it to odd in fp32
+  first), every value below 61440 in magnitude from the other dtypes to
+  `float8_e5m2`, and every byte of both dtypes
+  to every other dtype where eager defines the conversion: a NaN is a
+  NaN with other bits, and a `float8_e5m2` value that an int8 or an
+  int16 does not hold, for which eager's C cast is not defined, is the
+  DSL's (4 and 9 of the 256 elements differ from eager on the device).
+  A uint16 tensor is declined by name.
+- Since: on `main` when this entry was added: the CuTe backend converts
+  to `float8_e5m2` with the same instruction at `9f249f95a`, and its
+  scan of `float8_e4m3fn` elements is the same statement there and at
+  `0e2971df2`.
+- Why deferred: form 1's conversion is written in two places:
+  `dtypes.cute_cast_text`, for one value, and the packed store of a
+  row's lanes (`vec_utils._store_fp8_vec`, which
+  `persistent_branch_vec` places), which converts the lanes with one
+  vector truncation, the same saturating instruction, and recognizes
+  the scalar conversion by its text, `cutlass.Float8E5M2(<value>)`. A
+  select beside the first, the infinity's byte for a value of 61440 or
+  more, takes the packet from every kernel that stores `float8_e5m2`
+  rows, and the packed store still saturates at 57344: with the select
+  in `cute_cast_text` for every source,
+  `test/test_cute_fp8_vector_store.py::test_persistent_row_store_is_one_fp8_packet`
+  fails for 2, 4, 8 and 16 lanes of `float8_e5m2` (the CuTe CPU lane of
+  that module and of the five others whose generated code holds an fp8
+  conversion: 221 passed, 4 failed, these four). The fix is the select in
+  vector form inside the packet helper and the pass that places it:
+  the generated code and the timing of every fp8 packet store, which
+  take CuTe device runs of their own.
+  Form 2 is the question of `compares-and-float-tests-of-fp8-tensors`,
+  whether a `float8_e4m3fn` element is a value of its dtype from the
+  load on: a scan retypes the byte where it needs a value (a select and
+  a store into the dtype bitcast it), and the loads, stores and packets
+  of every `float8_e4m3fn` kernel hold bytes.
+- Pinned by: none.
+
 ## triton-explicit-range-scans-lose-the-logical-lane-domain
 
 - Area: Triton scans over a load indexed by a non-power-of-two

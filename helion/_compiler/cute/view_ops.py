@@ -1030,11 +1030,14 @@ def _cast_reread(
 ) -> ast.AST:
     """``inner``, a re-read of ``source``, cast to ``dtype`` as the chain's
     cast does: an integer or a bool to a float through
-    ``integer_to_float_expr``, and to an unsigned dtype by what the element
+    ``integer_to_float_expr``, and any other conversion by what the element
     is (``conversion_by_source_expr``: an int8 that holds -5 is 2**32 - 5 as
-    a uint32, where the direct cast zero-extends it to 251).  A float target
-    is converted by the first and an unsigned one by the second: no element
-    takes both."""
+    a uint32, where the direct cast zero-extends it to 251; an fp8 element
+    through its fp32 value; a float to uint8 through int64; a float64 to an
+    fp8 dtype as eager rounds it).  An integer that becomes a float is converted
+    by the first and everything else by the second: no element takes both.
+    The re-read of a ``float8_e4m3fn`` element is its byte, as the load's
+    is."""
     from .handler_ops import conversion_by_source_expr
     from .handler_ops import integer_to_float_expr
 
@@ -1042,7 +1045,7 @@ def _cast_reread(
     src_dtype = src.dtype if isinstance(src, torch.Tensor) else None
     converted = integer_to_float_expr(inner, dtype, src_dtype, ctx.cg.device_function)
     if converted is None:
-        converted = conversion_by_source_expr(inner, dtype, src_dtype)
+        converted = conversion_by_source_expr(inner, dtype, src_dtype, byte=True)
     if converted is not None:
         return converted
     return CompileEnvironment.current().backend.cast_ast(inner, dtype)

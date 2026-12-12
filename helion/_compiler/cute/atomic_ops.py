@@ -380,10 +380,12 @@ def _codegen_cute_atomic_rmw(
         # Each operand converted to the target's dtype by what it converts
         # (``dtypes.cute_cast_text``): a signed integer that is narrower than
         # an unsigned target through the signed type of the target's width,
-        # where the DSL would zero-extend it.
+        # where the DSL would zero-extend it, and a ``float8_e4m3fn`` value,
+        # which can be the byte of a loaded element here, through its fp32
+        # value.
         dtype = scalar_value_dtype(state.proxy_arg(position))
         return expr_from_string(
-            cute_cast_text("{value}", target_dtype, dtype),
+            cute_cast_text("{value}", target_dtype, dtype, byte=True),
             value=unsigned_word_numeric_expr(value, dtype, state.device_function),
         )
 

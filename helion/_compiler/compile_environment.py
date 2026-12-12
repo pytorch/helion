@@ -5599,6 +5599,9 @@ class FixedBlockSizeSource(BlockSizeSource):
     # static integer logical tile (e.g. a 128-row or 32-col logical tile
     # executed on a wider physical MMA tile without AST source rewriting).
     factor_config_key: str | None = dataclasses.field(default=None, compare=False)
+    # Whether ``value`` is the step of an ``hl.grid``: the stride between two
+    # iterations of its loop, and no number of elements of a tile.
+    grid_step: bool = dataclasses.field(default=False, compare=False)
 
     def from_config(
         self, config: Config, block_size_info: BlockSizeInfo
