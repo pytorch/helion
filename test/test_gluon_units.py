@@ -3311,6 +3311,101 @@ class TestOpaqueWrites(TestCase):
             self.assertEqual(puts, gated, code)
 
 
+def _plan(rows: int, block: int) -> int:
+    """Python that the host code cannot see into."""
+    return max(1, rows // block)
+
+
+@helion.kernel(static_shapes=False, backend="gluon")
+def _planned_rows_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``rows @ w.T`` of a host view ``rows`` of ``x``, scaled by a number
+    that the host code gets from an opaque call (``_plan``)."""
+    hl.specialize(x.size())
+    hl.specialize(x.stride())
+    hl.specialize(w.size())
+    hl.specialize(w.stride())
+    rows = x.view(x.size(0), x.size(1))
+    scale = _plan(256, 128)
+    out = torch.empty([rows.size(0), w.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([rows.size(0), w.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(rows.size(1)):
+            acc = hl.dot(rows[tile_m, tile_k], w[tile_n, tile_k].T, acc=acc)
+        out[tile_m, tile_n] = acc * scale
+    return out
+
+
+@helion.kernel(static_shapes=False, backend="gluon")
+def _scaled_rows_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``_planned_rows_mm`` with the number computed in the host code."""
+    hl.specialize(x.size())
+    hl.specialize(x.stride())
+    hl.specialize(w.size())
+    hl.specialize(w.stride())
+    rows = x.view(x.size(0), x.size(1))
+    scale = max(1, 256 // 128)
+    out = torch.empty([rows.size(0), w.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([rows.size(0), w.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(rows.size(1)):
+            acc = hl.dot(rows[tile_m, tile_k], w[tile_n, tile_k].T, acc=acc)
+        out[tile_m, tile_n] = acc * scale
+    return out
+
+
+class TestOpaqueHostCalls(TestCase):
+    @skipIfRefEager("checks generated code")
+    def test_a_call_that_drops_a_descriptor_warns(self) -> None:
+        """An opaque host call voids the layout facts of every tensor that
+        the host code holds: the view ``rows`` loses the alignment proof of
+        its tensor descriptor and is loaded by pointer, and one warning names
+        the call and ``rows`` across configs. Computed in the host code, the
+        number keeps the descriptor and nothing warns."""
+        x = torch.empty([256, 512], dtype=torch.bfloat16)
+        w = torch.empty([256, 512], dtype=torch.bfloat16)
+        configs = [
+            helion.Config(
+                block_sizes=[128, 128, 64],
+                indexing=["tensor_descriptor"] * 3,
+                num_stages=stages,
+                num_warps=4,
+            )
+            for stages in (2, 3)
+        ]
+        call = next(
+            line
+            for line, source in enumerate(
+                Path(__file__).read_text().splitlines(), start=1
+            )
+            if source.strip() == "scale = _plan(256, 128)"
+        )
+        for kernel, warns in ((_planned_rows_mm, True), (_scaled_rows_mm, False)):
+            with (
+                self.subTest(kernel=kernel.name),
+                gluon_cpu_codegen(),
+                contextlib.redirect_stderr(io.StringIO()) as logs,
+            ):
+                bound = kernel.bind((x, w))
+                for config in configs:
+                    code = bound.to_triton_code(config)
+                    self.assertEqual("rows_ring_desc" in code, not warns, code)
+            warnings = [
+                line
+                for line in logs.getvalue().splitlines()
+                if "HostCallDropsTensorDescriptors" in line
+            ]
+            if warns:
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertIn(f"{Path(__file__).name}:{call} ", warnings[0])
+                self.assertIn(" so rows cannot use a tensor descriptor", warnings[0])
+                self.assertIn(
+                    "Move the call to the caller, or pass its result as an argument.",
+                    warnings[0],
+                )
+            else:
+                self.assertEqual(warnings, [])
+
+
 class TestBodyPipeline(TestCase):
     @skipIfRefEager("checks generated code")
     def test_range_num_stages_beside_tensor_descriptors(self) -> None:
