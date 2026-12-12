@@ -2870,6 +2870,32 @@ class TestPacedFill(TestCase):
         # No put (a claimer): unchanged.
         self.assertEqual(run("w = 0"), ["w = 0"])
 
+    def test_a_channel_without_a_paced_put_owes_nothing(self) -> None:
+        """A channel whose puts all follow the kept wait (or that only skips in
+        the paced run) gets no flush and no counters: its pace barrier, which
+        nothing would then wait on or arrive at, is not declared.  Declared, its
+        one use was its init: Triton's allocator gave those bytes, an mbarrier
+        never invalidated, to slot 0 of a ring buffer, whose row 0 then read
+        back as barrier words (the ring row-0 NaN)."""
+
+        def put(c: int) -> str:
+            return f"_helion_ring.ring_put(r, _helion_ring_full{c}, e, s, 2, d, c, True, 8, b)"
+
+        skip1 = "_helion_ring.ring_skip(_helion_ring_full1, e, s, 2, 8)"
+        body = ast.parse(
+            f"{put(0)}\nfor j in y:\n    {skip1}\n{put(0)}\nw = 0\n{put(1)}"
+        ).body
+        out = gluon_ring._paced_fill(body, [0, 1], 1, {"w"}, ast.Constant(True))
+        code = "\n".join(ast.unparse(st) for st in out)
+        self.assertEqual(code.count("ring_put_paced("), 2)
+        self.assertIn("_helion_ring_full0, _helion_ring_pace0", code)
+        for name in ("_helion_ring_pace1", "_helion_ring_paced1", "_helion_ring_run1"):
+            self.assertNotIn(name, code)
+        # The skip stays (a flush of channel 0 ahead of it would forward a step);
+        # the plain put after the wait is channel 1's only put.
+        self.assertIn(f"for j in y:\n    {skip1}", code)
+        self.assertTrue(code.endswith(f"w = 0\n{put(1)}"))
+
 
 class TestLayoutSemantic(TestCase):
     def test_an_op_consumes_its_operands_once(self) -> None:
