@@ -66,6 +66,7 @@ from ..cross_loop_codegen import _effect_kind
 from ..cross_loop_codegen import _free_reads
 from ..cross_loop_codegen import _is_load
 from ..cross_loop_codegen import _is_tl_call
+from ..cross_loop_codegen import _is_volatile
 from ..cross_loop_codegen import _launch_writes
 from ..cross_loop_codegen import _may_write
 from ..cross_loop_codegen import _stored_names
@@ -3370,8 +3371,15 @@ class RingLowering:
         pace = int(_UNGATED in group_puts and _GATED in group_puts)
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
+        # Every partition but the body slices one order of the MMA side (C5).
+        rotated = _rotated_body(
+            body.body,
+            mma,
+            df.sync_names("wait"),
+            {_link(s.dot, s.group, "bytes"): s.dot for s in self.sites.values()},
+        )
         for suffix, body_slice in slices:
-            partition_body, read = _partition(body.body, body_slice)
+            partition_body, read = _partition(rotated, body_slice)
             if body_slice.gated or read:
                 # A partition reading what other roots write keeps the waits
                 # ordering its reads.
@@ -3379,7 +3387,7 @@ class RingLowering:
                 storage = _argument_allocations(df)
                 body_slice.reads = frozenset(storage[n] for n in names if n in storage)
                 body_slice.gated = True
-                partition_body, read = _partition(body.body, body_slice)
+                partition_body, read = _partition(rotated, body_slice)
             if read:
                 raise RingFallback(
                     f"the ring: a ring partition reads {sorted(read)}, "
@@ -4381,6 +4389,344 @@ def _ring_call(node: ast.AST, attribute: str) -> ast.Call | None:
     return next(iter(_ring_calls(node, attribute)), None)
 
 
+def _step_of(statement: ast.stmt) -> str | None:
+    """The counter ``statement`` steps (``c = c + 1``), else None."""
+    if (
+        isinstance(statement, ast.Assign)
+        and isinstance(target := statement.targets[0], ast.Name)
+        and isinstance(value := statement.value, ast.BinOp)
+        and isinstance(value.op, ast.Add)
+        and isinstance(value.left, ast.Name)
+        and value.left.id == target.id
+        and isinstance(value.right, ast.Constant)
+    ):
+        return target.id
+    return None
+
+
+def _substituted(statement: ast.stmt, name: str, value: ast.expr) -> ast.stmt:
+    """A copy of ``statement`` reading ``value`` for the name ``name``."""
+
+    class Substitute(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id == name and isinstance(node.ctx, ast.Load):
+                return cast("ast.AST", clone_ast(value))
+            return node
+
+    return cast("ast.stmt", Substitute().visit(cast("ast.AST", clone_ast(statement))))
+
+
+def _rotated_body(
+    body: list[ast.stmt],
+    mma: set[str],
+    waits: set[str],
+    bytes_dot: dict[str, int],
+) -> list[ast.stmt]:
+    """mmaloop C5: ``body`` with every loop ``_rotate_loop`` rotates, for the
+    partitions other than the body to slice: one rotated order for all of
+    them (the producers, gated ones and pollers too, their skips and puts
+    replaying it), while the body's own statements keep theirs.  The rest of
+    ``body`` is shared, not copied.  ``bytes_dot``: the dot of each step's
+    bytes (``_link``)."""
+    names = _all_names(body)
+
+    def block(statements: list[ast.stmt]) -> list[ast.stmt]:
+        out: list[ast.stmt] = []
+        for statement in statements:
+            new = statement
+            if isinstance(statement, ast.For | ast.While | ast.If):
+                inner, orelse = block(statement.body), block(statement.orelse)
+                if inner is not statement.body or orelse is not statement.orelse:
+                    new = _with_body(statement, inner, orelse)
+            rotated = (
+                _rotate_loop(new, mma, waits, names, bytes_dot)
+                if isinstance(new, ast.For)
+                else None
+            )
+            out.extend(rotated or [new])
+        changed = len(out) != len(statements) or any(
+            a is not b for a, b in zip(out, statements, strict=True)
+        )
+        return out if changed else statements
+
+    return block(body)
+
+
+def _with_body(
+    statement: ast.For | ast.While | ast.If,
+    body: list[ast.stmt],
+    orelse: list[ast.stmt] | None = None,
+) -> ast.stmt:
+    """A shallow copy of ``statement`` with ``body`` (and ``orelse``)."""
+    fields = {f: getattr(statement, f) for f in statement._fields}
+    fields.update(body=body, orelse=statement.orelse if orelse is None else orelse)
+    kind = next(k for k in (ast.For, ast.While, ast.If) if isinstance(statement, k))
+    return create(kind, **fields)
+
+
+def _rotate_loop(
+    loop: ast.For,
+    mma: set[str],
+    waits: set[str],
+    names: set[str],
+    bytes_dot: dict[str, int],
+) -> list[ast.stmt] | None:
+    """``loop`` rotated, or None: when its MMA side issues INDEPENDENT dots (on
+    accumulator rings claimed in the step, ``acc_claim``) beside DEPENDENT
+    ones (``carry_claim``, a back-edge wait: ``gluon_ops.WaitRecord``), the
+    next step's independent dots pass the step's wait, the first step's issue
+    ahead of the loop.  What moves is their MMA side: the slot
+    acquires and the skips of their steps, the claims, MMAs and commits, and
+    the steps of the counters they read last.  It goes right before the step's
+    first remaining statement on their channels (or its first dependent
+    claim), once the body took the step's fresh results (their rings then have
+    room, their counters are the next step's), with the scalars it reads
+    recomputed for the next step under names of their own: pure values and
+    plain loads of the loop variable, loop invariants and each other.  Else
+    the loop keeps its order (logged, naming the channels and why).  Timeline
+    stamps go with the statements they stamp (``gluon_ops.Stamp``): a profiled
+    loop takes the same order."""
+    stamps: dict[int, tuple[list[ast.stmt], list[ast.stmt]]] = {}
+    statements: list[ast.stmt] = []
+    pending: list[ast.stmt] = []
+    for st in loop.body:
+        if not isinstance(anchor := getattr(st, "_plan", None), gluon_ops.Stamp):
+            stamps.setdefault(id(st), ([], []))[0].extend(pending)
+            statements.append(st)
+            pending = []
+        elif anchor.before:
+            pending.append(st)
+        else:
+            stamps.setdefault(id(statements[-1]), ([], []))[1].append(st)
+
+    def stamped(sts: Iterable[ast.stmt]) -> list[ast.stmt]:
+        """``sts``, each with its stamps."""
+        out = []
+        for st in sts:
+            before, after = stamps.get(id(st), ([], []))
+            out += [*before, st, *after]
+        return out
+
+    def crossed(st: ast.stmt) -> bool:
+        return any(
+            (r := gluon_ops.wait_record(c)) is not None and r.back_edge
+            for c in ast.walk(st)
+        )
+
+    if not isinstance(loop.target, ast.Name) or not any(map(crossed, statements)):
+        return None
+    var = loop.target.id
+
+    def stored_call(st: ast.stmt, attribute: str) -> str | None:
+        if isinstance(st, ast.Assign) and _ring_call(st.value, attribute) is st.value:
+            return cast("ast.Name", st.targets[0]).id
+        return None
+
+    def arg(st: ast.stmt, attribute: str, name: str) -> set[str]:
+        call = _ring_call(st, attribute)
+        return set() if call is None else _names(_arg(call, name))
+
+    def dot_step(names: set[str]) -> set[int]:
+        return {bytes_dot[n] for n in names if n in bytes_dot}
+
+    claims = {n: st for st in statements if (n := stored_call(st, "acc_claim"))}
+    slots = {n: st for st in statements if (n := stored_call(st, "ring_acquire"))}
+    dots = [
+        st
+        for st in statements
+        if (dot := _ring_call(st, "tmem_dot")) is not None
+        and _names(_arg(dot, "tm")) & claims.keys()
+        and (_names(dot.args[0]) | _names(dot.args[1])) & slots.keys()
+    ]
+    if not dots:
+        return None
+    read = set().union(*(_read_names(st) for st in dots))
+    acquires = [st for n, st in slots.items() if n in read]
+    mine = [st for n, st in claims.items() if n in read]
+    rings = set().union(*(arg(st, "acc_claim", "buffers") for st in mine))
+    # A ring's claims, commits and takes step one tile counter.
+    tiles = set().union(*(arg(st, "acc_claim", "tile") for st in mine))
+    commits = [
+        st
+        for st in statements
+        if arg(st, "acc_commit", "tile") & tiles
+        and any(statements.index(d) < statements.index(st) for d in dots)
+    ]
+    steps = set().union(
+        *(dot_step(arg(st, "ring_acquire", "NBYTES")) for st in acquires)
+    )
+    skips = [
+        st for st in statements if dot_step(arg(st, "ring_skip", "NBYTES")) & steps
+    ]
+    channels = set().union(
+        *(
+            arg(st, "ring_acquire", n)
+            for st in acquires
+            for n in ("full", "empty", "step")
+        )
+    )
+    ahead = {id(st) for st in (*acquires, *mine, *dots, *commits, *skips)}
+    # Each counter step goes with its last reader.
+    counters = {c for st in statements if (c := _step_of(st)) is not None}
+    last: dict[str, int] = {}
+    for st in statements:
+        if (counter := _step_of(st)) is not None:
+            if last.get(counter) in ahead:
+                ahead.add(id(st))
+        else:
+            last |= dict.fromkeys(_read_names(st) & counters, id(st))
+    moved = [st for st in statements if id(st) in ahead]
+    rest = [st for st in statements if id(st) not in ahead]
+    at = next(
+        (i for i, st in enumerate(rest) if _names(st) & channels or crossed(st)),
+        len(rest),
+    )
+    stored = _stored_names(statements)
+    needed = (_free_names(moved) & stored) - {var} - counters
+    # Their definitions: each the step's only one, ahead of every moved read.
+    at_index = {id(st): i for i, st in enumerate(statements)}
+    defined: dict[str, list[int]] = {}
+    for i, st in enumerate(statements):
+        for n in _stored_names([st]):
+            defined.setdefault(n, []).append(i)
+    deps = _slice(
+        [st for st in statements[: at_index[id(moved[-1])]] if id(st) not in ahead],
+        set(needed),
+    )
+    redefined = any(
+        len(defined[n]) > 1
+        or any(defined[n][0] > at_index[id(m)] for m in moved if n in _read_names(m))
+        for n in _stored_names(deps)
+    )
+    call = loop.iter
+    refusal = (
+        "its MMA side sits in a nested block"
+        if any(
+            not isinstance(st, ast.Assign | ast.Expr) and _mma_side(st, mma)
+            for st in statements
+        )
+        else "its range is not range([begin,] end[, step])"
+        if not (isinstance(call, ast.Call) and 1 <= len(call.args) <= 3)
+        else "the body steps their channels, in the order it keeps"
+        if any(
+            _names(st) & channels
+            and not _mma_side(st, mma)
+            and not _ring_call(st, "ring_skip")
+            and _step_of(st) is None
+            for st in rest
+        )
+        else "it waits on other roots' writes, which a step ahead would overtake"
+        if any(isinstance(n, ast.stmt) and _is_wait(n, waits) for n in ast.walk(loop))
+        else "a fresh dot it does not move shares their accumulator ring"
+        if any(
+            arg(st, "acc_claim", "buffers") & rings and id(st) not in ahead
+            for st in statements
+        )
+        else "the step reads what the moved statements store"
+        if any(_read_names(st) & (_stored_names(moved) - counters) for st in rest)
+        else "the body takes the step's fresh results after its dependent dots"
+        if any(arg(st, "acc_take", "tile") & tiles for st in rest[at:])
+        else "the next step's operands read what the loop carries, or effects"
+        if redefined
+        or needed - _stored_names(deps)
+        or (_free_names(deps) - {var}) & stored
+        or not all(
+            isinstance(st, ast.Assign)
+            and all(
+                _effect_kind(c) == "pure"
+                or (_is_tl_call(c, frozenset(["load"])) and not _is_volatile(c))
+                for c in ast.walk(st.value)
+                if isinstance(c, ast.Call)
+            )
+            for st in deps
+        )
+        else None
+    )
+    if refusal is not None:
+        log.info(
+            "the ring: loop %s keeps its issue order (C5), channels %s: %s",
+            var,
+            ", ".join(sorted(c for c in channels if "_full" in c)),
+            refusal,
+        )
+        return None
+
+    def fresh(n: str, suffix: str) -> str:
+        new = f"{n}{suffix}"
+        while new in names:
+            new += "_"
+        names.add(new)
+        return new
+
+    renames = {n: fresh(n, "_next") for n in sorted(_stored_names(deps))}
+    # The first step's copy (ahead of the loop) stores under names of its own,
+    # which the loop does not carry.
+    first_renames = {
+        n: fresh(n, "_first") for n in sorted(_stored_names([*deps, *moved]) - counters)
+    }
+    args = cast("ast.Call", call).args
+    zero, one = (cast("ast.expr", create(ast.Constant, value=v)) for v in (0, 1))
+    lo, hi, step = (
+        (zero, args[0], one)
+        if len(args) == 1
+        else (args[0], args[1], one)
+        if len(args) == 2
+        else (args[0], args[1], args[2])
+    )
+
+    def copy(node: ast.expr) -> ast.expr:
+        return cast("ast.expr", clone_ast(node))
+
+    bound: list[ast.stmt] = []
+    if not isinstance(hi, ast.Name | ast.Constant):
+        # The guards' bound, once ahead of the loop (as its range reads it).
+        end = fresh(f"{var}_end", "")
+        bound.append(statement_from_string(f"{end} = {{hi}}", hi=copy(hi)))
+        hi = _name(end)
+    # The k-th moved claim (and commit) of a ring takes its tile k past the
+    # counter, which the body's takes of the step advanced (theirs follow them).
+    offsets: dict[int, tuple[str, int]] = {}
+    for kind in ("acc_claim", "acc_commit"):
+        seen: dict[str, int] = {}
+        for st in moved:
+            for tile in arg(st, kind, "tile"):
+                offsets[id(st)] = (tile, seen.get(tile, 0))
+                seen[tile] = seen.get(tile, 0) + 1
+
+    def issued(index: ast.expr, own: dict[str, str]) -> list[ast.stmt]:
+        out = []
+        for st in (*deps, *stamped(moved)):
+            new = cast("ast.stmt", clone_ast(st))
+            new = _substituted(ast_rename(ast_rename(new, renames), own), var, index)
+            if (offset := offsets.get(id(st), ("", 0)))[1]:
+                tile, k = offset
+                plus = cast("ast.expr", expr_from_string(f"{tile} + {k}"))
+                new = _substituted(new, tile, plus)
+            out.append(new)
+        return out
+
+    following = cast(
+        "ast.expr", expr_from_string("{v} + {s}", v=_name(var), s=copy(step))
+    )
+    guard = create(
+        ast.If,
+        test=expr_from_string("{f} < {h}", f=following, h=copy(hi)),
+        body=issued(copy(following), {}),
+        orelse=[],
+    )
+    first = create(
+        ast.If,
+        test=expr_from_string("{l} < {h}", l=copy(lo), h=copy(hi)),
+        body=issued(copy(lo), {renames.get(n, n): f for n, f in first_renames.items()}),
+        orelse=[],
+    )
+    return [
+        *bound,
+        first,
+        _with_body(loop, [*stamped(rest[:at]), guard, *stamped(rest[at:])]),
+    ]
+
+
 class _Slice:
     """Keeps the statements a partition's seeds depend on, plus their control flow.
     Seeds: a producer's acquires (``puts``), the MMA side (``puts`` None), the
@@ -4772,8 +5118,9 @@ def _stamp_ring(
     and the accumulator hand-offs, after the release syncs and atomics, and
     after each ticket take, written at the claimed task's head; at each task
     mark, the channels' step counts.  The task words of a role in ``shared``
-    have several writers (``Timeline.part``).  Returns each role's stamps
-    (``producer<g>``, ``mma``, ``claimer``, ``body``)."""
+    have several writers (``Timeline.part``); each stamp's statement says
+    which statement it stamps (``gluon_ops.Stamp``).  Returns each role's
+    stamps (``producer<g>``, ``mma``, ``claimer``, ``body``)."""
     tags: dict[str, set[str]] = collections.defaultdict(set)
     consumer = {c: "mma" if issued else "body" for issued, c in channels.items()}
     step_channel = {_channel("step", c): c for c in channels.values()}

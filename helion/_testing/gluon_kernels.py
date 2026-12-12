@@ -924,3 +924,83 @@ def running_max_dots(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch
             run_max = new_max
         out[tile_b.begin, :, :] = acc
     return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def gated_state(
+    x: torch.Tensor, u: torch.Tensor, w: torch.Tensor, v: torch.Tensor, g: torch.Tensor
+) -> torch.Tensor:
+    """Per task a gated linear recurrence ``S = g[t] * S + x[:, t] @ (v[t] *
+    sigmoid(u[t] @ w))`` over the steps ``t``: a gate fresh at each step from a
+    dot of the step's inputs and a weight loaded once (a held operand), and a
+    carried state onto which a dot of the gated values adds."""
+    b, m, t = x.size()
+    e = v.size(2)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=x.device)
+    for tile_b in hl.tile(b, block_size=1):
+        wb = w[:, :]
+        state = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            gate = hl.dot(u[tile_b.begin, tile_t, :], wb, out_dtype=torch.float32)
+            gated = (v[tile_b.begin, tile_t, :] * torch.sigmoid(gate)).to(v.dtype)
+            decay = g[tile_b.begin, tile_t.begin]
+            state = hl.dot(x[tile_b.begin, :, tile_t], gated, acc=state * decay)
+        out[tile_b.begin, :, :] = state
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def gated_pair_state(
+    x: torch.Tensor, u: torch.Tensor, w: torch.Tensor, v: torch.Tensor, g: torch.Tensor
+) -> torch.Tensor:
+    """``gated_state`` of two gates a step (dots of the step's two input
+    halves and two held weights, one accumulator ring for both), the gated
+    values loaded ahead of them."""
+    b, m, t = x.size()
+    e = v.size(2)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=x.device)
+    for tile_b in hl.tile(b, block_size=1):
+        wa = w[0, :, :]
+        wb = w[1, :, :]
+        state = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            values = v[tile_b.begin, tile_t, :]
+            gate = hl.dot(u[tile_b.begin, 0, tile_t, :], wa, out_dtype=torch.float32)
+            gate = gate + hl.dot(
+                u[tile_b.begin, 1, tile_t, :], wb, out_dtype=torch.float32
+            )
+            gated = (values * torch.sigmoid(gate)).to(v.dtype)
+            decay = g[tile_b.begin, tile_t.begin]
+            state = hl.dot(x[tile_b.begin, :, tile_t], gated, acc=state * decay)
+        out[tile_b.begin, :, :] = state
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def gated_state_total(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+) -> torch.Tensor:
+    """``gated_state`` plus a sum of dots of an operand the body computes
+    (``relu(y[:, t]) @ z[t]``), whose slots the body fills in its own order."""
+    b, m, t = x.size()
+    e = v.size(2)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=x.device)
+    for tile_b in hl.tile(b, block_size=1):
+        wb = w[:, :]
+        state = hl.zeros([m, e], dtype=torch.float32)
+        total = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            gate = hl.dot(u[tile_b.begin, tile_t, :], wb, out_dtype=torch.float32)
+            gated = (v[tile_b.begin, tile_t, :] * torch.sigmoid(gate)).to(v.dtype)
+            decay = g[tile_b.begin, tile_t.begin]
+            state = hl.dot(x[tile_b.begin, :, tile_t], gated, acc=state * decay)
+            relu = torch.relu(y[tile_b.begin, :, tile_t].float()).to(y.dtype)
+            total = hl.dot(relu, z[tile_b.begin, tile_t, :], acc=total)
+        out[tile_b.begin, :, :] = state + total
+    return out

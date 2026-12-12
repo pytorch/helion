@@ -41,6 +41,8 @@ from helion._testing.gluon_kernels import chained_state
 from helion._testing.gluon_kernels import crossed_parts
 from helion._testing.gluon_kernels import decayed_state
 from helion._testing.gluon_kernels import dot_mm
+from helion._testing.gluon_kernels import gated_state
+from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gated_wy_beside_scaled_vx
 from helion._testing.gluon_kernels import gated_wy_then_scaled_vx
 from helion._testing.gluon_kernels import gathered_attention
@@ -3977,6 +3979,29 @@ class TestBodyGroups(TestCase):
             refuse_body_groups(None, refused)
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _decayed_gated_state(
+    x: torch.Tensor, u: torch.Tensor, w: torch.Tensor, v: torch.Tensor, g: torch.Tensor
+) -> torch.Tensor:
+    """``gated_state`` behind a root halving its decays: a megakernel."""
+    b, m, t = x.size()
+    e = v.size(2)
+    decays = torch.empty_like(g)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(g.size(0)):
+        decays[tile, :] = g[tile, :] * 0.5
+    for tile_b in hl.tile(b, block_size=1):
+        wb = w[:, :]
+        state = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            gate = hl.dot(u[tile_b.begin, tile_t, :], wb, out_dtype=torch.float32)
+            gated = (v[tile_b.begin, tile_t, :] * torch.sigmoid(gate)).to(v.dtype)
+            decay = decays[tile_b.begin, tile_t.begin]
+            state = hl.dot(x[tile_b.begin, :, tile_t], gated, acc=state * decay)
+        out[tile_b.begin, :, :] = state
+    return out
+
+
 class TestMmaLoop(TestCase):
     """The dots a second body group moves to the MMA partition: one rule per
     accumulator class (``RingLowering._issue_class``)."""
@@ -4122,6 +4147,124 @@ class TestMmaLoop(TestCase):
         )
         self.assertIn("acc_put(_helion_carry_operand0, ", parts["body"])
         self.assertIn("tmem_dot(_helion_carry_operand0, ", parts["mma"])
+
+    @skipIfRefEager("checks generated code")
+    def test_rotation_ignores_stamps(self) -> None:
+        """Timeline stamps go with the statements they stamp
+        (megakernel_timeline_steps): a profiled loop rotates as the served one
+        (the next step's fresh dot under its guard), and dropping the
+        timeline's statements leaves the served code."""
+        args = tuple(
+            torch.empty(shape, dtype=dtype)
+            for shape, dtype in (
+                ([64, 128, 512], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 64], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 512], torch.float32),
+            )
+        )
+        codes = []
+        for steps in (0, 4):
+            kernel = helion.kernel(
+                _decayed_gated_state.fn,
+                static_shapes=True,
+                backend="gluon",
+                megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+                megakernel_timeline_steps=steps,
+            )
+            with gluon_cpu_codegen():
+                bound = kernel.bind(args)
+                slots = len(bound.config_spec.range_warp_specialize)
+                config = {
+                    **_RING,
+                    "block_sizes": [16, 64],
+                    "range_warp_specializes": [None] * (slots - 1) + [True],
+                    "cross_loop_pipeline": "dynamic",
+                    "cross_loop_body_groups": [1, 2],
+                }
+                codes.append(bound.to_triton_code(helion.Config(**config)))
+        off, on = codes
+        self.assertIn("stamp_dot(", on)
+
+        def served(text: str) -> list[str]:
+            return [
+                line
+                for line in text.splitlines()
+                if "timeline" not in line and not line.lstrip().startswith("#")
+            ]
+
+        self.assertEqual(served(on), served(off))
+        self.assertIn("if offset_4 + _BLOCK_SIZE_4 < 512:", off)
+
+    @skipIfRefEager("checks generated code")
+    def test_rotated_issue_order(self) -> None:
+        """A loop whose MMA side issues a dot fresh at each step (its operands
+        slots or held) beside one onto a carried accumulator issues the next
+        step's fresh dot ahead of the step's carried one, the first step's
+        ahead of the loop, in the MMA partition and in the producer whose puts
+        it takes, after the step's puts the body reads (``_rotate_loop``): a
+        gated linear recurrence, dots exponentiated against a running max, and
+        flash attention over a pair of pages a step (an ``hl.grid`` range)."""
+        x = torch.empty([64, 128, 512], dtype=torch.bfloat16)
+        u = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        w = torch.empty([64, 64], dtype=torch.bfloat16)
+        v = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        g = torch.empty([64, 512], dtype=torch.float32)
+        q = torch.empty([64, 64, 64], dtype=torch.bfloat16)
+        k = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        pages = torch.empty([5, 2, 64, 64], dtype=torch.bfloat16)
+        tiled = {"block_sizes": [64], "range_warp_specializes": [True]}
+        for kernel, args, config in (
+            (gated_state, (x, u, w, v, g), tiled),
+            (running_max_dots, (q, k, k), tiled),
+            (paired_attention, (q[0], pages, pages), {"block_sizes": []}),
+        ):
+            parts = self._partitions(kernel, args, **config)
+            with self.subTest(kernel=kernel.name):
+                found = re.search(r"\n        for (\w+) in tl\.range", parts["mma"])
+                assert found is not None
+                var = found.group(1)
+                head, loop = parts["mma"].split(f"for {var} in", 1)
+                guard = head.rsplit("\n        if ", 1)[1]
+                self.assertIn("acc_claim(", guard)
+                self.assertNotIn("carry_claim(", guard)
+                claims = re.findall(r"(acc_claim|carry_claim)\(", loop)
+                self.assertEqual(
+                    set(claims[: claims.index("carry_claim")]), {"acc_claim"}
+                )
+                self.assertIn(f"if {var} + ", loop.split("acc_claim(")[0])
+                # The producer puts the next step's fresh-dot operands under the
+                # same guard, after the step's operands the body reads.
+                puts = parts["producer0"].split(f"for {var} in", 1)[1]
+                ahead = puts.split(f"if {var} + ", 1)[1]
+                self.assertIn("ring_put(", ahead.split("\n            _helion")[0])
+                if kernel is gated_state:
+                    self.assertLess(
+                        puts.index("v_ring_desc"), puts.index(f"if {var} + ")
+                    )
+
+    @skipIfRefEager("checks generated code")
+    def test_rotation_refusal(self) -> None:
+        """A loop whose body fills a slot of the channels the next step's
+        fresh dot would take ahead keeps its issue order (logged): the body
+        steps them in the order it keeps."""
+        x = torch.empty([64, 64, 512], dtype=torch.bfloat16)
+        u = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        w = torch.empty([64, 64], dtype=torch.bfloat16)
+        v = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        g = torch.empty([64, 512], dtype=torch.float32)
+        with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
+            parts = self._partitions(
+                gated_state_total,
+                (x, u, w, v, g, x, v),
+                block_sizes=[64],
+                range_warp_specializes=[None, True],
+            )
+        self.assertIn("carry_claim(", parts["mma"])
+        self.assertTrue(
+            any("the body steps their channels" in line for line in logs.output)
+        )
 
 
 class TestBodyPipeline(TestCase):

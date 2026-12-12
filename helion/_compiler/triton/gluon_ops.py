@@ -1857,11 +1857,14 @@ class WaitRecord:
     statement's result or the call's arguments, might write ``copied`` (a
     copy's source: kernel arguments), or (``blocking``: it frees what they wait
     for) might wait.  The step of argument ``counter`` (the next statement)
-    moves with it."""
+    moves with it.  ``back_edge``: the MMA side's wait for the body's step,
+    which the next step's independent MMAs pass across the loop's back edge
+    instead (mmaloop C5, ``gluon_ring._rotate_loop``)."""
 
     blocking: bool = False
     counter: int | None = None
     copied: frozenset[int] | None = None
+    back_edge: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1869,7 +1872,9 @@ class Stamp:
     """A timeline stamp's statement (``ExtendedAST._plan``): it stamps the
     statement right after it (``before``) or right before it.  No stamp stops
     a wait, and a wait moves with the stamps after it
-    (``gluon_pipeline.sink_waits``): a profiled kernel runs the served order."""
+    (``gluon_pipeline.sink_waits``); a rotated loop's statements move with
+    their stamps (``gluon_ring._rotate_loop``): a profiled kernel runs the
+    served order."""
 
     before: bool
 
@@ -2495,11 +2500,7 @@ def codegen_tmem_dot(
         statements = [
             *([] if onto else [f"{ALIAS}.acc_put({tm}, {view('{acc}')})"]),
             *([f"{ALIAS}.carry_ready({ready})"] if last else []),
-            *(
-                []
-                if onto
-                else [f"{claimed} = {ALIAS}.carry_claim({tm}, {ready}, {steps})"]
-            ),
+            *([] if onto else [f"{claimed} = {{claim}}"]),
             f"{ALIAS}.tmem_dot({{a}}, {{b}}, {claimed}, 0, {done}, {count}, {depth}, False)",
             f"{count} = {count} + 1",
         ]
@@ -2511,7 +2512,14 @@ def codegen_tmem_dot(
                 f"{steps} = {steps} + 1",
                 f"{name} = {view(f'{ALIAS}.carry_take({tm}, {finished}, {steps})', 1)}",
             ]
-        values = {"a": operand_asts[a_pos], "b": operand_asts[b_pos]}
+        values = {
+            "a": operand_asts[a_pos],
+            "b": operand_asts[b_pos],
+            "claim": waiting(
+                f"{ALIAS}.carry_claim({tm}, {ready}, {steps})",
+                WaitRecord(back_edge=True),
+            ),
+        }
         if not onto:
             values["acc"] = cast(
                 "ast.AST", interp.env[cast("torch.fx.Node", _accumulator(node))]

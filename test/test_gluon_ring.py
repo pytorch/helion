@@ -36,6 +36,9 @@ from helion._testing.gluon_kernels import decayed_state
 from helion._testing.gluon_kernels import filled_after_a_lagging_body
 from helion._testing.gluon_kernels import filled_beside_two_dots
 from helion._testing.gluon_kernels import gate_up_wx
+from helion._testing.gluon_kernels import gated_pair_state
+from helion._testing.gluon_kernels import gated_state
+from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gather_rms_norm
 from helion._testing.gluon_kernels import gathered_attention
 from helion._testing.gluon_kernels import live_barrier_chain
@@ -3341,6 +3344,16 @@ class TestGluonRing(TestCase):
             g = torch.rand([b, 448], device=DEVICE, dtype=torch.float32)
             x = torch.randn([b, 128, 448], device=DEVICE, dtype=torch.bfloat16)
             k2, v2 = k[:, :384].contiguous(), v[:, :384].contiguous()  # (3 steps)
+            u = torch.randn([b, 448, 64], device=DEVICE, dtype=torch.bfloat16) / 8
+            w = torch.randn([64, 64], device=DEVICE, dtype=torch.bfloat16)
+            gated = (v * torch.sigmoid(u.float() @ w.float())).bfloat16()
+            u2 = torch.randn([b, 2, 448, 64], device=DEVICE, dtype=torch.bfloat16) / 8
+            w2 = torch.randn([2, 64, 64], device=DEVICE, dtype=torch.bfloat16)
+            gate2 = u2[:, 0].float() @ w2[0].float() + u2[:, 1].float() @ w2[1].float()
+            gated2 = (v * torch.sigmoid(gate2)).bfloat16()
+            x1, u1, v1, g1 = (a[..., :64].contiguous() for a in (x, u.mT, v.mT, g))
+            u1, v1 = u1.mT.contiguous(), v1.mT.contiguous()
+            x64, y = x[:, :64].contiguous(), torch.randn_like(x[:, :64])
             cases = (
                 (
                     decayed_state,
@@ -3366,11 +3379,48 @@ class TestGluonRing(TestCase):
                     ),
                     {**config, "block_sizes": []},
                 ),
+                # Beside a fresh gate each step, issued a step ahead (C5).
+                (
+                    gated_state,
+                    (x, u, w, v, g),
+                    recurrence(x, gated, lambda t, g=g: g[:, t, None, None]),
+                    config,
+                ),
+                # One step: the first step's gate alone, ahead of the loop.
+                (
+                    gated_state,
+                    (x1, u1, w, v1, g1),
+                    recurrence(x1, gated[:, :64], lambda t, g=g1: g[:, t, None, None]),
+                    config,
+                ),
+                # Beside dots of an operand the body computes into slots of the
+                # gate's channels: in the body's order, none ahead.
+                (
+                    gated_state_total,
+                    (x64, u, w, v, g, y, v),
+                    recurrence(x64, gated, lambda t, g=g: g[:, t, None, None])
+                    + torch.relu(y.float()).bfloat16().float() @ v.float(),
+                    config,
+                ),
+                # Two gates, the gated values loaded ahead of them: the next
+                # step's puts follow the step's (no producer runs ahead of the
+                # body's loads).
+                (
+                    gated_pair_state,
+                    (x, u2, w2, v, g),
+                    recurrence(x, gated2, lambda t, g=g: g[:, t, None, None]),
+                    config,
+                ),
             )
             for kernel, args, expected, kernel_config in cases:
                 code, outs = self._groups_alike(kernel, args, kernel_config)
                 with self.subTest(b=b, kernel=kernel.name):
                     self.assertIn("carry_claim(", code)
+                    ahead = r"if offset_\d+ \+ _BLOCK_SIZE_\d+ < "
+                    if kernel in (gated_state, gated_pair_state):
+                        self.assertRegex(code, ahead)
+                    if kernel is gated_state_total:
+                        self.assertNotRegex(code, ahead)
                     self.assertTrue(torch.equal(outs[0], outs[1]))
                     torch.testing.assert_close(outs[1], expected, atol=1e-1, rtol=1e-2)
             for rows in (64, 128):
