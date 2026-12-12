@@ -1512,6 +1512,157 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             grad_shape=(64,),
         )
 
+    def test_compare_against_whole_loaded_input(self):
+        @helion.kernel(autotune_effort="none")
+        def x_first(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[None, :]).sum(1) * x[tile]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def t_first(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (t[None, :] < x[tile].unsqueeze(1)).sum(1) * x[tile]
+            return out
+
+        # Each count spans all of t, also when t is exactly as long as x, and
+        # the loop follows x even when the forward loads t first. x_first
+        # covers both n values; t_first only needs the n == len(x) edge
+        # case, since the ordering effect doesn't depend on n.
+        for kernel, ns in ((x_first, (5, 64)), (t_first, (64,))):
+            for n in ns:
+                with self.subTest(kernel=kernel.fn.__name__, n=n):
+                    torch.manual_seed(0)
+                    x = torch.randn(64, device=DEVICE)
+                    t = torch.randn(n, device=DEVICE)
+                    grad_out = torch.randn_like(x)
+                    kernel(x, t)
+                    grad_x, grad_t = helion.experimental.backward(
+                        kernel, grad_out, x, t
+                    )
+                    x_ref = x.clone().requires_grad_(True)
+                    ((x_ref.unsqueeze(1) > t[None, :]).sum(1) * x_ref).backward(
+                        grad_out
+                    )
+                    torch.testing.assert_close(grad_x, x_ref.grad)
+                    torch.testing.assert_close(grad_t, torch.zeros_like(t))
+
+    def test_grid_indexed_input(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for i in hl.grid(x.size(0)):
+                out[i] = x[i] * 2
+            return out
+
+        self._check_backward(kernel, lambda x: x * 2, n_inputs=1, shape=(64,))
+
+    def test_gradient_of_whole_loaded_input_is_rejected(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) * w[None, :]).sum(1)
+            return out
+
+        x = torch.randn(64, device=DEVICE)
+        w = torch.randn(5, device=DEVICE)
+        kernel(x, w)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "which the forward loads whole"
+        ):
+            helion.experimental.backward(kernel, torch.ones_like(x), x, w)
+
+    def test_2d_whole_loaded_input_is_rejected(self):
+        @helion.kernel(autotune_effort="none")
+        def broadcast_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.shape):
+                out[tile_m, tile_n] = (
+                    x[tile_m, tile_n].unsqueeze(2) > t[None, None, :]
+                ).sum(2) * x[tile_m, tile_n]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def same_rank_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = (x[tile_m, :].unsqueeze(2) > t[None, :, :]).sum(2) * x[
+                    tile_m, :
+                ]
+            return out
+
+        x = torch.randn(16, 32, device=DEVICE)
+        t_1d = torch.randn(32, device=DEVICE)
+        broadcast_kernel(x, t_1d)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "which the forward loads whole"
+        ):
+            helion.experimental.backward(broadcast_kernel, torch.ones_like(x), x, t_1d)
+
+        t_2d = torch.randn(32, 5, device=DEVICE)
+        same_rank_kernel(x, t_2d)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "which the forward loads whole"
+        ):
+            helion.experimental.backward(same_rank_kernel, torch.ones_like(x), x, t_2d)
+
+    def test_2d_iteration_axis_full_slice_input(self):
+        @helion.kernel(autotune_effort="none")
+        def mul_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_mask(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * mask[:]
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randn(16, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        grad_out = torch.randn_like(x)
+        mul_weight(x, w)
+        grad_x, grad_w = helion.experimental.backward(mul_weight, grad_out, x, w)
+        x_ref = x.clone().requires_grad_(True)
+        w_ref = w.clone().requires_grad_(True)
+        (x_ref * w_ref).backward(grad_out)
+        torch.testing.assert_close(grad_x, x_ref.grad)
+        torch.testing.assert_close(grad_w, w_ref.grad)
+
+        mask = torch.randint(0, 2, (32,), dtype=torch.int32, device=DEVICE)
+        mul_mask(x, mask)
+        grad_x_m, grad_mask = helion.experimental.backward(mul_mask, grad_out, x, mask)
+        x_ref_m = x.clone().requires_grad_(True)
+        (x_ref_m * mask).backward(grad_out)
+        torch.testing.assert_close(grad_x_m, x_ref_m.grad)
+        torch.testing.assert_close(grad_mask, torch.zeros_like(mask))
+
+    def test_unassigned_tiled_input_grad_is_zero(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile] > y[tile]) * x[tile]
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randn(64, device=DEVICE)
+        y = torch.randn(64, device=DEVICE)
+        grad_out = torch.randn_like(x)
+        kernel(x, y)
+        grad_x, grad_y = helion.experimental.backward(kernel, grad_out, x, y)
+        x_ref = x.clone().requires_grad_(True)
+        ((x_ref > y) * x_ref).backward(grad_out)
+        torch.testing.assert_close(grad_x, x_ref.grad)
+        torch.testing.assert_close(grad_y, torch.zeros_like(y))
+
     def test_softmax_3d_last_dim(self):
         @helion.kernel(autotune_effort="none")
         def kernel(x: torch.Tensor) -> torch.Tensor:
