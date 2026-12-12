@@ -1209,7 +1209,24 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         )
         o_ch, r_ch = all_reduce_norm(p_ch, x["residual"], norm_weight, NORM_EPS)
         ok &= report(rows, "chain attention", attn, a_ch, 5e-2)
-        ok &= report(rows, "chain partial", partial, p_ch, 5e-2)
+        # The partial is judged against the exact chain (the same gate, FP8 input and
+        # o_proj on the exact attention of the chain's q): within 1.5x the SGLang
+        # chain's error, the margin of "attention vs exact" (both chains' FP8 input
+        # rounding dominates it: B=1 rows reach 1.08x). The two chains' difference
+        # sums their errors (~0.05 at 128K), so it keeps only a sanity bound.
+        a_x = s.exact_attention(q_ch, sch).to(a_ch.dtype)
+        p_x = s.torch_o_proj(
+            sglang_quant(s.sglang_gate(a_x, g_ch), layer["o_input_scale"]), layer
+        )
+        ok &= report(rows, "chain partial", partial, p_ch, 1e-1)
+        _, rel_p = errors(partial, p_x)
+        _, rel_rp = errors(p_ch, p_x)
+        good = rel_p < max(1.5 * rel_rp, 1e-2)
+        rows.append(
+            f"  {'chain partial vs exact':<22} rel-rms {rel_p:.3g} (SGLang {rel_rp:.3g})"
+            + ("" if good else "  <-- FAIL")
+        )
+        ok &= good
         if not LOCAL:
             ok &= report(rows, "chain residual_out", residual_out, r_ch, 2e-2)
             ok &= report(rows, "chain normed output", output, o_ch, 2e-2)
