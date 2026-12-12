@@ -689,7 +689,6 @@ def q38_qsa_front(
                     )
                     _topk.radix_count0_rows(  # (the top-512's first digit level)
                         torch.where(lg_ok, lg_v.view(torch.int32), -1),
-                        lg_cols[None, :],
                         lg_rows[:, None],
                         tk_cnt_1,
                         4 * 64,
@@ -715,7 +714,7 @@ def q38_qsa_front(
                     t1_cols = t1_c + hl.arange(tk_chunk)
                     t1_key = t1_next
                     t1_next = _topk.keys(logits, t1_row, t1_cols + tkl * tk_chunk, t1_n)
-                    _topk.radix_count(t1_key, t1_cols, t1_pfx, t1_row, 1, tk_cnt)
+                    _topk.radix_count(t1_key, t1_pfx, t1_row, 1, tk_cnt)
     for t2_l, t2_t in hl.tile([tkl, tokens], block_size=[1, 1]):
         if not decode:
             t2_row = t2_t.begin
@@ -731,7 +730,7 @@ def q38_qsa_front(
                     t2_cols = t2_c + hl.arange(tk_chunk)
                     t2_key = t2_next
                     t2_next = _topk.keys(logits, t2_row, t2_cols + tkl * tk_chunk, t2_n)
-                    _topk.radix_count(t2_key, t2_cols, t2_pfx, t2_row, 2, tk_cnt)
+                    _topk.radix_count(t2_key, t2_pfx, t2_row, 2, tk_cnt)
     for ts_l, ts_t in hl.tile([tkl, tokens], block_size=[1, 1]):
         if not decode:
             ts_row = ts_t.begin
