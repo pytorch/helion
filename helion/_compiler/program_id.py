@@ -147,6 +147,14 @@ NUM_XCD_VAR = "_NUM_XCDS"
 BODY_GROUP_VAR = "_helion_body_group"
 
 
+def one_cta_a_sm(device_function: DeviceFunction, what: str) -> None:
+    """InvalidConfig if ``what`` (body groups, phase regions: a CTA's task
+    streams, or its regions in turn, take the whole SM's register file and
+    shared memory) meets ``num_sm_multiplier`` > 1."""
+    if device_function.config.get("num_sm_multiplier", 1) != 1:
+        raise exc.InvalidConfig(f"{what} with num_sm_multiplier > 1: one CTA a SM only")
+
+
 def body_groups(device_function: DeviceFunction, root: int | None = None) -> int:
     """``cross_loop_body_groups``: how many body warpgroups run top-level root
     ``root``'s persistent task loop (None: the most of any root's, which share
@@ -165,11 +173,7 @@ def body_groups(device_function: DeviceFunction, root: int | None = None) -> int
             f"cross_loop_body_groups {groups}: one entry per top-level root, "
             f"this kernel has {roots}"
         )
-    if device_function.config.get("num_sm_multiplier", 1) != 1:
-        raise exc.InvalidConfig(
-            "cross_loop_body_groups and num_sm_multiplier > 1 both share a SM "
-            "between task streams: set one"
-        )
+    one_cta_a_sm(device_function, "cross_loop_body_groups")
     # (One entry a root, ``ConfigSpec.normalize``; no key: the MMA side.)
     issue = cast(
         "list[str]", device_function.config.get(_MMA_ISSUE) or ["mma"] * len(groups)

@@ -97,6 +97,7 @@ from ..program_id import BODY_GROUP_VAR
 from ..program_id import BodyGroupFacts
 from ..program_id import body_groups
 from ..program_id import mma_issue
+from ..program_id import one_cta_a_sm
 from ..program_id import refuse_body_groups
 from ..tile_dependency import TILE_ACCESS_META
 from . import gluon_ops
@@ -2994,10 +2995,8 @@ class RingLowering:
         pre_wait = _lift_pre_wait(body, df)
         launch_state = _launch_state(body, df)
         phases = _phases(body.body)
-        if len(phases) > 1 and df.config.num_sm_multiplier > 1:
-            raise exc.InvalidConfig(
-                "phase regions with num_sm_multiplier > 1: one CTA a SM only"
-            )
+        if len(phases) > 1:
+            one_cta_a_sm(df, "phase regions")
         launch_names = [] if launch_state is None else launch_state[3]
         ins = _crossing(phases, launch_names, self._counters())
         regions: list[_Region] = []
