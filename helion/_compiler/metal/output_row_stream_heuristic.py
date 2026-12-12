@@ -24,16 +24,22 @@ if TYPE_CHECKING:
 
 
 class MetalOutputRowStreamHeuristic(MetalRowReductionHeuristic):
-    """Try one element per thread when only the final pass streams.
+    """One element per thread when only the final pass streams, by default.
 
     The packed row seeds give each thread multiple serial elements. For a
-    long, contiguous output pass with few auxiliary accesses, also measure
-    one element per thread without the full threadgroup's occupancy cost.
-    The earlier pass must use only row-invariant scalar inputs: this leaves
-    multi-pass input streams to the existing streaming and strict scan seeds.
+    long, contiguous output pass with few auxiliary accesses, one element per
+    thread without the full threadgroup's occupancy cost is the default, and
+    a seed the search measures first: cross-entropy's backward over 256,008
+    bf16 logits a row (4096 rows, its first pass a sum over each row's label
+    alone) ran in 15 ms at it against 44 ms at the 16-element tiles of the
+    generic default (M4 Max).  Where ``MetalStreamingReductionHeuristic``
+    matches too, its later promotion takes the default.  The earlier pass
+    must use only row-invariant scalar inputs: this leaves multi-pass input
+    streams to the existing streaming and strict scan seeds.
     """
 
     name = "metal_output_row_stream"
+    promote_seed_to_default = True
 
     @classmethod
     def get_seed_configs(
