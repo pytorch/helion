@@ -90,6 +90,21 @@ def decayed_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def copied_decay_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            prev = acc
+            r = 1.0 / (torch.sum(torch.abs(acc), dim=1) * 0.001 + 1.0)
+            acc = torch.addmm(prev * r[:, None], x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def jagged_add(x: torch.Tensor, offsets: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.zeros_like(y)
     for tile in hl.tile(y.size(0)):
@@ -1001,6 +1016,14 @@ class TestGluon(TestCase):
         expected = torch.zeros(128, 64, device=DEVICE)
         for k in range(0, 256, 64):
             expected = expected * 0.5 + x[:, k : k + 64].float() @ y[k : k + 64].float()
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        # Not when a copy of it made ahead of its first read feeds the rescale
+        # (the copy would keep the loop's first value).
+        code, out = code_and_output(copied_decay_mm, (x, y), block_sizes=[128, 64, 64])
+        expected = torch.zeros(128, 64, device=DEVICE)
+        for k in range(0, 256, 64):
+            r = 1.0 / (expected.abs().sum(1, keepdim=True) * 0.001 + 1.0)
+            expected = expected * r + x[:, k : k + 64].float() @ y[k : k + 64].float()
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
     def test_invariant_copies_ahead_of_the_loop(self) -> None:
