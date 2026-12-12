@@ -31,6 +31,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch.fx.node import Node
 
 from ...language import _tracing_ops
 from ...language.creation_ops import full
@@ -42,6 +43,8 @@ from ..inductor_lowering import ReductionLowering
 from .affine_fold import Affine
 from .affine_fold import Fact
 from .affine_fold import fold
+from .factored_dims import factored_size
+from .factored_dims import merged_block
 from .free_arange import live_graphs
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
@@ -63,8 +66,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
-
-    from torch.fx.node import Node
 
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
@@ -96,12 +97,62 @@ class OperandRecomputable(Recomputable):
         return self._operand_blocks
 
     def _compute(self, node: Node, val: object) -> bool:
+        merged = merged_stack_parts(node)
+        if merged is not None:
+            # A K held as parts (``factored_dims.merged_stack``): an element
+            # at K position ``c * k + r`` recomputes part ``r`` at ``k``
+            # (``fragment_mma.fragment_run``), so each part must be
+            # recomputable over the K block.
+            stack, parts, block, factor = merged
+            ok = (block, factor) == (self.group.k_block, self.group.k_factor) and all(
+                map(self, parts)
+            )
+            # ``nodes`` walks the stack to the parts' loads.
+            self.memo[stack] = ok
+            return ok
         if node.target not in _ELEMENT_MOVES:
             return super()._compute(node, val)
         return all(map(self, node.all_input_nodes)) and (
             not isinstance(val, torch.Tensor)
-            or all(s == 1 or block_id_of(s) in self.blocks() for s in val.size())
+            or all(
+                s == 1 or block_id_of(s) in self.blocks() or self._factored_k(s)
+                for s in val.size()
+            )
         )
+
+    def _factored_k(self, size: object) -> bool:
+        """Whether ``size`` is the group's K held as parts, ``k_factor`` times
+        its K block (a mask fill of such a value: ``_mask_to``)."""
+        return self.group.k_factor != 1 and factored_size(size) == (
+            self.group.k_block,
+            self.group.k_factor,
+        )
+
+
+_VIEWS = (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
+
+
+def merged_stack_parts(node: Node) -> tuple[Node, list[Node], int, int] | None:
+    """``(stack, parts, block, factor)`` of ``view(stack(parts, dim=d))``
+    merging the stacked dim into the block dim right before it, the form
+    ``factored_dims.merged_stack`` holds as ``factor`` per-thread parts
+    (``factored_dims.merged_block``), or None for any other node."""
+    if node.target not in _VIEWS or not isinstance(node.args[0], Node):
+        return None
+    stack = node.args[0]
+    if stack.target is not torch.ops.aten.stack.default:
+        return None
+    parts = stack.args[0]
+    if not isinstance(parts, (list, tuple)) or not all(
+        isinstance(p, Node) for p in parts
+    ):
+        return None
+    dim = stack.args[1] if len(stack.args) > 1 else stack.kwargs.get("dim", 0)
+    assert isinstance(dim, int)
+    block = merged_block(node, dim % stack.meta["val"].ndim, len(parts))
+    if block is None:
+        return None
+    return stack, cast("list[Node]", list(parts)), block, len(parts)
 
 
 #: A kernel whose SIMD groups split its K loops (fragment runs' and MPP's
