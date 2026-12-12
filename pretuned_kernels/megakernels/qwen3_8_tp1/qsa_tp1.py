@@ -24,7 +24,7 @@ model and the reference):
   13-16. top-512 groups per row (SGLang's ``fast_topk``): ``_topk``'s radix form,
       the next two digit levels, each chunk's counts at the threshold, each chunk's
       picks (all groups when a row has at most 512, without reading its logits);
-  17. sparse splits per (row, KV head, split of 128 or 256 entries): the row's expanded
+  17. sparse splits per (row, KV head, split of 128, 256 or 320 entries): the row's expanded
       selection (its groups' tokens + its uncompressed tail) gathered from the pool
       by slot, the row's 12 heads as a 16-row query tile.
 
@@ -97,8 +97,9 @@ def _gkc(tokens: int, decode: bool = False) -> int:
 
 def _sparse_entries(tokens: int) -> int:
     """Selected entries a sparse attention task takes: 128 for one request's window, 256 from two
-    requests (or five draft decode rows) on, where the root has tasks to spare (fewer, longer tasks)."""
-    return 128 if tokens <= 4 else 256
+    requests (or five draft decode rows) on, 320 beyond four requests (7 splits a row: the root's tasks
+    in 3 waves), where the root has tasks to spare (fewer, longer tasks)."""
+    return 128 if tokens <= 4 else (256 if tokens <= 16 else 320)
 
 
 def _sparse_splits(tokens: int) -> int:
@@ -106,9 +107,20 @@ def _sparse_splits(tokens: int) -> int:
     return -(-(2048 + 3 + 4) // _sparse_entries(tokens))
 
 
-LOGIT_LANES = 16  # logits tasks per row (compressed pages round-robin)
+LOGIT_LANES = 128  # logits page lanes a request at most (compressed pages round-robin)
 TOPK_CHUNK = 1024  # the top-512's logits a task an iteration (the front's tk_chunk)
 LOG2E = 1.4426950408889634
+
+
+@functools.cache
+def _sms(device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _logit_lanes(device, batch: int) -> int:
+    """Logits page lanes a request: one wave of logits tasks (batch x lanes within the SMs), at most
+    LOGIT_LANES (a wider lane count at one request loses)."""
+    return max(1, min(LOGIT_LANES, _sms(device) // batch))
 
 
 def _tokb(tokens: int) -> int:
@@ -172,6 +184,7 @@ def q38_qsa_front(
     sp_lse,  # [T, 2, S, 16] fp32 out
     o_sum,  # [T, 2560] fp32: the o_proj sums of the out MK's fold (zeroed here by the rope root)
     sel_len,  # decode: [R] int32, the MTP shared state's captured lengths by request slot (else unused)
+    lg_lanes: hl.constexpr = LOGIT_LANES,  # logits page lanes a request (front_args: _logit_lanes)
     fold: hl.constexpr = False,  # on: the out MK sums o_proj by FP32 atomics into o_sum (no reduce root)
     decode: hl.constexpr = False,  # an MTP draft decode step (below)
     tail_w: hl.constexpr = 0,  # decode: the shared state's tail width (the positions drafted since the capture)
@@ -200,7 +213,7 @@ def q38_qsa_front(
     gkc, gk = xg.size(1), xg.size(2)
     tokb = 16 if tokens <= 16 else 32  # (the projections' MMA M: mma.sync from 16 rows)
     tkl = (
-        32 if tokens <= 4 else (16 if tokens <= 8 else 8)
+        32 if tokens <= 4 else (16 if tokens <= 8 else (8 if tokens <= 16 else 4))
     )  # top-512 tasks a row (~128 a radix root)
     assert tokens == w * batch and tokens <= 32
     assert (
@@ -625,9 +638,10 @@ def q38_qsa_front(
                     )
 
     # root: logits per (request, page lane): the request's rows when one has more than 512 groups
-    # (after compress); 128 lanes, 4 pages an iteration (their page ids, then their 64 keys: independent
-    # loads), the W rows x 4 index heads as one [64 keys, 16] dot, each page read once for the W rows
-    for lg_l, lg_b in hl.tile([128, batch], block_size=[1, 1]):
+    # (after compress); lg_lanes lanes (one wave of tasks), 4 pages an iteration (their page ids, then
+    # their 64 keys: independent loads), the W rows x 4 index heads as one [64 keys, 16] dot, each page
+    # read once for the W rows
+    for lg_l, lg_b in hl.tile([lg_lanes, batch], block_size=[1, 1]):
         if not decode:
             lg_rows = lg_b.begin * w + hl.arange(4)
             lg_ns = hl.load(comp_lens, [lg_rows])
@@ -645,18 +659,18 @@ def q38_qsa_front(
                 )
                 lg_kr1 = (lg_pg1[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
                 lg_keys1 = hl.load(comp, [lg_kr1[:, None], hl.arange(idim)[None, :]])
-                lg_pv2 = lg_pv1 + 512
+                lg_pv2 = lg_pv1 + lg_lanes * 4
                 lg_pg2 = hl.load(
                     page_table, [lg_last, lg_pv2], extra_mask=lg_pv2 < lg_pages
                 )
-                for lg_p0 in hl.grid(lg_l.begin * 4, lg_pages, 512):
+                for lg_p0 in hl.grid(lg_l.begin * 4, lg_pages, lg_lanes * 4):
                     lg_pv = lg_p0 + hl.arange(4)
                     lg_keys = lg_keys1
                     lg_kr1 = (lg_pg2[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
                     lg_keys1 = hl.load(
                         comp, [lg_kr1[:, None], hl.arange(idim)[None, :]]
                     )
-                    lg_pv2 = lg_pv + 1024
+                    lg_pv2 = lg_pv + lg_lanes * 8
                     lg_pg2 = hl.load(
                         page_table, [lg_last, lg_pv2], extra_mask=lg_pv2 < lg_pages
                     )
@@ -1439,6 +1453,7 @@ def front_args(
         sc["sp_lse"],
         sc["o_sum"],
         _no_sel(x.device) if sel_len is None else sel_len,
+        _logit_lanes(x.device, sc["q_attn"].shape[0]),
         FOLD if fold is None else bool(fold),
         *((True, int(tail_w)) if decode else ()),
     )
