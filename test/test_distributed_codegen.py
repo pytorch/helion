@@ -369,6 +369,27 @@ def unit_row_polls_kernel(
     return out
 
 
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def wide_row_polls_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    block: hl.constexpr,
+) -> torch.Tensor:
+    """The ranks' rows summed in tiles of one row and ``block`` columns, past
+    the row's end: the tile's last run of words is masked short."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(x)
+    for rows, cols in hl.tile(x.size(), block_size=[1, 32]):
+        symm[rows, cols] = x[rows, cols]
+    for rows, cols in hl.tile(x.size(), block_size=[1, block]):
+        acc = hl.zeros([rows, cols], dtype=torch.float32)
+        for peer in peers:
+            acc = acc + peer[rows, cols].to(torch.float32)
+        out[rows, cols] = acc.to(x.dtype)
+    return out
+
+
 @helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
 def gluon_allreduce_kernel(
     symm: torch.Tensor,
@@ -905,6 +926,30 @@ class TestInbandCodegen(TestCase):
         )
         zeros = words - (1 << 64) if words >> 63 else words
         self.assertIn(f", {zeros}, volatile=True)", code)
+        # The tiles' runs, 1024 and the last 928 elements, are whole words: a
+        # thread polls and unpacks whole words (no lane polls the word of its
+        # element and shifts it out).
+        self.assertNotIn(">> tl.cast(inband_offset", code)
+        self.assertIn("tl.join(", code)
+
+    @parametrize("transport", ("tagged", "lamport"))
+    def test_polls_of_a_tile_past_the_row_take_whole_words(
+        self, transport: str
+    ) -> None:
+        """A tile of one row and 128 columns over rows of 96 bf16 elements:
+        each run of the row (96 elements) is whole words, the mask holding
+        whole words too, so a thread polls whole words, masked past the row."""
+        group = fake_world(4)
+        symm, x = torch.zeros(2, 4, 96, dtype=torch.bfloat16)
+        with cuda_metadata_trace():
+            bound = cpu_bind(wide_row_polls_kernel, (symm, x, group, 128))
+            config = bound.config_spec.default_config().config
+            code = bound.to_triton_code(
+                helion.Config(**{**config, "cross_loop_transport": [transport]})
+            )
+        self.assertNotIn(">> tl.cast(inband_offset", code)
+        self.assertIn("tl.join(", code)
+        self.assertIn("inband_mask", code)
 
     def test_inband_lamport_needs_full_polls(self) -> None:
         world, n = 4, 4096

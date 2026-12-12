@@ -9192,14 +9192,16 @@ def _inband_row(
     block_size: Callable[[int], int],
 ) -> int:
     """``TileDependencyGraph.inband_row``: one element unless the value's last
-    axis takes the last dimension's indices lane after lane."""
+    axis takes the last dimension's indices lane after lane.  A tile that does
+    not divide the dimension (its last one masked short, or past its end)
+    still covers aligned runs of the elements both counts divide."""
     dim = len(store.tensor_shape) - 1
     if store.lane_axes[dim:] != (-1,):
         return 1
     row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
     extent = _inband_extent(store, dim, block_size) or 1
     stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
-    return extent if stride == 1 and row % extent == 0 else 1
+    return math.gcd(extent, row) if stride == 1 else 1
 
 
 def _lamport_failure(

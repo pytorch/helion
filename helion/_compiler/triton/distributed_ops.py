@@ -848,13 +848,19 @@ def _group_start(
     """A per-dim index or mask ``term`` at every ``count``-th last-axis element.
 
     Splitting only the last axis' vector skips the layout conversions Triton
-    emits when it splits a full tile. None when ``term``'s shape is unknown.
+    emits when it splits a full tile; a 1-D tile's term is that vector (or a
+    scalar, broadcast to it). None when ``term``'s shape is unknown.
     """
     tile_strategy = state.tile_strategy
     dims = tile_strategy.shape_dims(output_size)
     last = tile_strategy.expand_str(output_size, len(output_size) - 1)
-    if len(dims) != len(output_size) or len(dims) < 2:
+    if len(dims) != len(output_size) or not dims:
         return None
+    if len(dims) == 1:
+        vector = CompileEnvironment.current().backend.broadcast_to_expr(
+            f"({term})", f"[{dims[0]}]"
+        )
+        return _interleaved(state, vector, dims, count)[0]
     if term.endswith("None]"):
         return term
     if not term.endswith(last):
@@ -869,7 +875,10 @@ def _start_offset(
     output_size: list[int | torch.SymInt],
     count: int,
 ) -> str | None:
-    """The offset of every ``count``-th last-axis element, or None."""
+    """The offset of every ``count``-th last-axis element, or None (a 1-D
+    tile's: its whole offset is that vector)."""
+    if len(output_size) < 2:
+        return None
     terms = []
     for dim, (term, block) in enumerate(
         zip(indexing.dim_index_exprs, indexing.block_dims, strict=True)
@@ -1389,6 +1398,9 @@ def _record_scatter(
     env = CompileEnvironment.current()
     scatter = peer.scatters[access.allocation_id]
     root = peer.scatter_roots[scatter.root]
+    if group > 1 and len(output_size) < 2:
+        # A rank-1 tile has no row to key its words' groups by.
+        raise exc.CrossLoopSchedulingError("because an inband scatter tile is ragged")
     terms = [
         _group_start(state, term, output_size, group) if block and group > 1 else term
         for term, block in zip(

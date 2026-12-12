@@ -849,17 +849,20 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     @skipIfNotCUDA()
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
-    def test_matrix_exchange_masked_rows(self) -> None:
+    @parametrize("width", (256, 100))
+    def test_matrix_exchange_masked_rows(self, width: int) -> None:
         self._init_process()
         group = dist.group.WORLD
-        # 20 rows in 8-row tiles: the last tile masks rows, pairs pack columns.
-        symm = symm_mem.empty(20, 256, device=self.device, dtype=torch.bfloat16)
+        # 20 rows in 8-row tiles: the last tile masks rows, pairs pack columns
+        # (100 columns: the last 64-column tile masks 28, the pairs still pack).
+        symm = symm_mem.empty(20, width, device=self.device, dtype=torch.bfloat16)
         symm_mem.rendezvous(symm, group=group)
-        x = torch.empty(20, 256, device=self.device, dtype=torch.bfloat16)
+        x = torch.empty(20, width, device=self.device, dtype=torch.bfloat16)
         bound = matrix_exchange_kernel.bind((symm, x, group.group_name))
         config = bound.config_spec.default_config().config
         bound.set_config(helion.Config(**{**config, "block_sizes": [8, 64, 8, 64]}))
-        lane = torch.arange(20 * 256, device=self.device).view(20, 256) % 16
+        self.assertIn("st.relaxed.sys.global.v2.u64", bound.to_triton_code())
+        lane = torch.arange(20 * width, device=self.device).view(20, width) % 16
         for step in range(4):
             torch.cuda._sleep(100_000 * ((self.rank + step) % self.world_size))
             x.copy_(lane + 4 * step + self.rank)
@@ -2097,7 +2100,9 @@ class TestDistributedTileDependencies(TestCase):
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     @parametrize("world", (2, 4, 8))
     def test_inband_pushes_and_polls_data(self, world: int) -> None:
-        symm, x = torch.zeros(2, 4000, device=DEVICE, dtype=torch.bfloat16)
+        # An odd row shares no factor with a tile: a word per element.
+        n = 4001
+        symm, x = torch.zeros(2, n, device=DEVICE, dtype=torch.bfloat16)
         group = fake_world(world)
         bound = pipelined_allreduce_kernel.bind((symm, x, group, "inband", world))
         config = bound.config_spec.default_config().config
@@ -2122,8 +2127,10 @@ class TestDistributedTileDependencies(TestCase):
             self.assertIn(f"bar.red.or.pred q, 0, {32 * num_warps}, p;", code)
             words = ", ".join(["tl.uint64"] * world)
             self.assertIn(f"dtype=({words}), is_pure=False, pack={pack})", code)
-            # Two parities of a word per rank and element, the done and launch slots.
-            self.assertIn(f"(x, {2 * world * 4000 + 1}, torch.uint64, True)", code)
+            # Two parities of a word per rank and element (padded to 16 words),
+            # the done and launch slots.
+            slots = -(-2 * world * n // 16) * 16 + 1
+            self.assertIn(f"(x, {slots}, torch.uint64, True)", code)
             self.assertNotIn("_wait_at_least", code)
             self.assertNotIn("_add_on_every_rank", code)
         # Under dynamic tickets the poller waits only in band, yet still warms
@@ -2157,6 +2164,15 @@ class TestDistributedTileDependencies(TestCase):
         self.assertIn("tl.reshape(tl.join(tl.cast(tl.cast(inband_word", code)
         self.assertNotIn("% 2, tl.uint64) * 16", code)
         self.assertIn(f"(x, {2 * world * 2048 + 1}, torch.uint64, True)", code)
+        # So do tiles that do not divide their row (4000 = 3 * 1024 + 928) but
+        # share its factor 4: no pair straddles the row's end.
+        symm, x = torch.zeros(2, 4000, device=DEVICE, dtype=torch.bfloat16)
+        bound = pipelined_allreduce_kernel.bind((symm, x, group, "inband", world))
+        config = bound.config_spec.default_config().config
+        code = bound.to_triton_code({**config, "block_sizes": [1024, 1024]})
+        self.assertEqual(code.count("st.relaxed.sys.global.v2.u64"), world)
+        self.assertNotIn("st.relaxed.sys.global.u64", code)
+        self.assertIn(f"(x, {2 * world * 2000 + 1}, torch.uint64, True)", code)
 
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     @parametrize("world", (2, 4, 8))
