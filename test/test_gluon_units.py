@@ -2928,6 +2928,20 @@ class TestLayoutSemantic(TestCase):
             self.assertIsNot(consume([other])[0], other)
         self.assertEqual(copies, [own, other])
 
+    def test_product_with_zero_is_constant(self) -> None:
+        """As Triton's axis info (``MulIOp``'s constant value), a product with a
+        zero is the constant 0 over its whole shape: ``h + cols[None, :] * 0`` (a
+        scalar index spread over a row) stays constant along the row, so an
+        address adding ``cols`` keeps the row's contiguous run."""
+        ai, binary = gluon_layout._AI, gluon_layout._binary_ai
+        shape = [1, 256]
+        cols = ai((1, 256), (1, 1 << 62), (1, 1))  # cols[None, :]
+        spread = binary("mul", cols, ai.constant(0, shape), 1, shape)
+        self.assertEqual(spread, ai.constant(0, shape))
+        index = binary("add", spread, ai.unknown([]).splat(shape), 1, shape)
+        self.assertEqual(index.const, (1, 256))
+        self.assertEqual(binary("add", index, cols, 1, shape).contig, (1, 256))
+
     def test_reduction_takes_lane_rows_into_registers(self) -> None:
         """A [128, 16] tensor-memory tile (a row per thread, warps along the
         rows) reduced over its rows: four row lane bases trade places with the
