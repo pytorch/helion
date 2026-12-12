@@ -105,6 +105,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import numpy as np
+import torch
 
 from ..ast_extension import statement_from_string
 from ._ast_pass_utils import _is_proven_relocatable_call
@@ -145,8 +146,6 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
-
-    import torch
 
     from ..compile_environment import CompileEnvironment
     from ..device_ir import DeviceIR
@@ -198,6 +197,7 @@ class _LoadInterpreter(_Interpreter):
         terms: Mapping[int, tuple[tuple[ast.expr, int], ...]],
         site_tests: Mapping[int, ast.expr | None],
         stores: Mapping[int, tuple[str, int, int]],
+        load_calls: Mapping[int, tuple[str, ast.expr, int, int]] | None = None,
         strides: Mapping[tuple[str, int], int],
         constexpr_values: Mapping[str, int],
         thread_block_dims: tuple[int, int, int],
@@ -212,9 +212,11 @@ class _LoadInterpreter(_Interpreter):
         self.site_terms = terms
         self.site_tests = site_tests
         self.store_calls = stores
+        self.load_calls = {} if load_calls is None else dict(load_calls)
         self.loads: list[_Load] = []
         self.stores: list[_Store] = []
         self.masked_stores: list[_Store] = []
+        self.observed_loads: list[_Store] = []
 
     def _record_site(
         self, statement: ast.Assign | ast.Expr, mask: _Mask | None
@@ -245,6 +247,15 @@ class _LoadInterpreter(_Interpreter):
                 mask = evaluated
             self._record_site(statement, mask)
             self.bind(target.id, None)
+            return
+        if isinstance(statement, ast.Assign) and id(statement) in self.load_calls:
+            name, pointer, itemsize, width = self.load_calls[id(statement)]
+            self.record_pointer_access(
+                pointer, name, itemsize, width, self.observed_loads
+            )
+            target = statement.targets[0]
+            if isinstance(target, ast.Name):
+                self.bind(target.id, None)
             return
         if isinstance(statement, ast.Expr) and id(statement) in self.sites:
             self._record_site(statement, None)
@@ -299,14 +310,19 @@ class _LoadInterpreter(_Interpreter):
         # under no mask.
         raise _Decline
 
-    def record_store(
-        self, call: ast.Call, store: tuple[str, int, int], *, masked: bool = False
+    def record_pointer_access(
+        self,
+        pointer: ast.expr,
+        name: str,
+        itemsize: int,
+        width: int,
+        target: list[_Store],
     ) -> None:
-        """A store of another tensor, for the warp layout choice only: an
-        address the proof cannot follow just leaves it out of the count."""
-        name, itemsize, width = store
-        pointer = store_pointer(call)
-        terms = None if pointer is None else _pointer_terms(pointer, name)
+        """Record an unstaged global access offset for warp-layout selection:
+        an address the proof cannot follow just leaves it out of the count."""
+        if isinstance(pointer, ast.IfExp):
+            pointer = pointer.body
+        terms = _pointer_terms(pointer, name)
         if terms is None:
             return
         offset = _Affine(0)
@@ -315,8 +331,24 @@ class _LoadInterpreter(_Interpreter):
             if not isinstance(value, _Affine):
                 return
             offset = offset.plus(value)
-        target = self.masked_stores if masked else self.stores
         target.append(_Store(offset, itemsize, width))
+
+    def record_store(
+        self, call: ast.Call, store: tuple[str, int, int], *, masked: bool = False
+    ) -> None:
+        """A store of another tensor, for the warp layout choice only: an
+        address the proof cannot follow just leaves it out of the count."""
+        name, itemsize, width = store
+        pointer = store_pointer(call)
+        if pointer is None:
+            return
+        self.record_pointer_access(
+            pointer,
+            name,
+            itemsize,
+            width,
+            self.masked_stores if masked else self.stores,
+        )
 
 
 def _root_tensor(pointer: ast.expr) -> str | None:
@@ -370,12 +402,14 @@ def _sites(
     dict[int, tuple[tuple[ast.expr, int], ...]],
     dict[int, ast.expr | None],
     dict[int, tuple[str, int, int]],
+    dict[int, tuple[str, ast.expr, int, int]],
     set[str],
     set[str],
 ]:
     """Per tensor, its load statements and scalar store statements of the
     staged form; their terms; optional load mask tests; all stores (call,
-    tensor, itemsize, packet width); the tensors read; the tensors written.
+    tensor, itemsize, packet width); all observed load assigns (for store_mode
+    warp-layout and CTA-order selection); the tensors read; the tensors written.
     ``_Decline`` when the body's effects allow no staging."""
     loads: dict[str, list[ast.Assign]] = {}
     scalar_stores: dict[str, list[ast.Expr]] = {}
@@ -387,6 +421,7 @@ def _sites(
     site_calls: set[int] = set()
     store_site_calls: set[int] = set()
     stores: dict[int, tuple[str, int, int]] = {}
+    load_assigns: dict[int, tuple[str, ast.expr, int, int]] = {}
     written: set[str] = set()
     for node in ast.walk(ast.Module(body=list(body), type_ignores=[])):
         if isinstance(
@@ -398,23 +433,42 @@ def _sites(
             if extracted is not None:
                 load_call, test = extracted
                 access = match_packet_access(load_call)
-                if access is not None and access.kind == "load":
-                    name = _root_tensor(access.pointer)
+                if access is not None and access.is_load:
+                    base_ptr = (
+                        access.pointer.body
+                        if isinstance(access.pointer, ast.IfExp)
+                        else access.pointer
+                    )
+                    name = _root_tensor(base_ptr)
                     if name is not None:
                         read_tensors.add(name)
-                    pointer_terms = (
-                        None if name is None else _pointer_terms(access.pointer, name)
-                    )
-                    if name in tensors and pointer_terms is not None:
-                        parts = [_term_parts(term, strides) for term in pointer_terms]
-                        if all(part is not None for part in parts):
-                            loads.setdefault(name, []).append(node)
-                            terms[id(node)] = tuple(
-                                cast("tuple[ast.expr, int]", part) for part in parts
-                            )
-                            site_tests[id(node)] = test
-                            site_calls.add(id(load_call))
-                            continue
+                    if name in tensors:
+                        load_assigns[id(node)] = (
+                            name,
+                            base_ptr,
+                            tensors[name].dtype.itemsize,
+                            access.width or 1,
+                        )
+                    if access.kind == "load" and not isinstance(
+                        access.pointer, ast.IfExp
+                    ):
+                        pointer_terms = (
+                            None
+                            if name is None
+                            else _pointer_terms(access.pointer, name)
+                        )
+                        if name in tensors and pointer_terms is not None:
+                            parts = [
+                                _term_parts(term, strides) for term in pointer_terms
+                            ]
+                            if all(part is not None for part in parts):
+                                loads.setdefault(name, []).append(node)
+                                terms[id(node)] = tuple(
+                                    cast("tuple[ast.expr, int]", part) for part in parts
+                                )
+                                site_tests[id(node)] = test
+                                site_calls.add(id(load_call))
+                                continue
         if (
             isinstance(node, ast.Expr)
             and isinstance(node.value, ast.Call)
@@ -466,7 +520,16 @@ def _sites(
         loads.pop(name, None)
     for name in other_stores | read_tensors:
         scalar_stores.pop(name, None)
-    return loads, scalar_stores, terms, site_tests, stores, read_tensors, written
+    return (
+        loads,
+        scalar_stores,
+        terms,
+        site_tests,
+        stores,
+        load_assigns,
+        read_tensors,
+        written,
+    )
 
 
 def _effects_allow(
@@ -945,6 +1008,7 @@ def _prove(
     loop_info: tuple[int, ast.For, str, int] | None = None,
     store_mode: bool = False,
     fixed_axis_order: tuple[int, ...] | None = None,
+    load_calls: Mapping[int, tuple[str, ast.expr, int, int]] | None = None,
 ) -> _Plan:
     interpreter = _LoadInterpreter(
         tensor=tensor,
@@ -952,6 +1016,7 @@ def _prove(
         terms=terms,
         site_tests=site_tests,
         stores=stores,
+        load_calls=load_calls if store_mode else None,
         strides=strides,
         constexpr_values=constexpr_values,
         thread_block_dims=thread_block_dims,
@@ -1040,6 +1105,28 @@ def _prove(
     if elements.size % length:
         raise _Decline
     rows = elements.size // length
+    if store_mode and rows == 1:
+        # When a full contiguous inner axis is tiled in one CTA (e.g.
+        # ``block_y == stride(tile_x) == 64``), the 2D transposed tile forms
+        # one contiguous 1D span ``[0, R*L)``; recover its 2D ``(rows, length)``
+        # from the smallest non-uniform row stride so XOR swizzling and 2D
+        # transposition checks still apply.
+        non_uniform_strides = sorted(
+            {
+                ts
+                for load in loads
+                for (_, ts), val in zip(load.terms, load.values, strict=True)
+                if 1 < ts < length
+                and length % ts == 0
+                and np.asarray(val.const).ndim > 0
+                and not bool(
+                    np.all(np.asarray(val.const) == np.asarray(val.const).flat[0])
+                )
+            }
+        )
+        if non_uniform_strides:
+            length = non_uniform_strides[0]
+            rows = elements.size // length
     if store_mode and rows <= 1:
         raise _Decline
     stride = int(elements[length]) - lo if rows > 1 else length
@@ -1207,13 +1294,21 @@ def _prove(
     if rows * smem_stride * itemsize > smem_budget:
         raise _Decline
 
-    # The thread axis order: the one whose warps' stores touch the fewest
-    # lines (the order as generated wins ties).  Masked stores inform layout
-    # selection on masked 2D+ boxes where every store is under the tile mask.
+    # The thread axis order: the one whose warps' unstaged global accesses
+    # touch the fewest 128-byte lines (the order as generated wins ties).
+    # For staged loads, the unstaged global accesses are the stores; for staged
+    # stores, the unstaged global accesses are the loads.  Masked stores inform
+    # layout selection on masked 2D+ boxes where every store is under the tile
+    # mask.
     observed_stores = (
         [*interpreter.stores, *interpreter.masked_stores]
         if (rows > 1 and any(load.mask is not None for load in loads))
         else interpreter.stores
+    )
+    order_accesses: Sequence[_Store] = (
+        [*interpreter.observed_loads, *observed_stores]
+        if (store_mode and interpreter.observed_loads)
+        else observed_stores
     )
     if fixed_axis_order is not None:
         best_order = fixed_axis_order
@@ -1230,7 +1325,7 @@ def _prove(
         best_lines = None
         for order in orders:
             warps = _linear_ids(interpreter, order) // _WARP
-            lines = _store_lines(observed_stores, warps, shape)
+            lines = _store_lines(order_accesses, warps, shape)
             if best_lines is None or lines < best_lines:
                 best_order, best_lines = order, lines
     warps = _linear_ids(interpreter, best_order) // _WARP
@@ -1306,7 +1401,7 @@ def _prove(
                     break
 
     cta_radices, cta_order = _cta_order(
-        interpreter, cta_grid, block_grid_dims, observed_stores
+        interpreter, cta_grid, block_grid_dims, order_accesses
     )
 
     staged = {id(site) for site in sites}
@@ -1480,9 +1575,16 @@ def stage_cta_loads(
     if not 0 < int(np.prod(block_grid_dims)) <= _MAX_BLOCKS:
         return False
     try:
-        loads, scalar_stores, terms, site_tests, stores, read_tensors, written = _sites(
-            body, tensors, proven_tensor_stride_values
-        )
+        (
+            loads,
+            scalar_stores,
+            terms,
+            site_tests,
+            stores,
+            load_assigns,
+            read_tensors,
+            written,
+        ) = _sites(body, tensors, proven_tensor_stride_values)
     except _Decline:
         return False
     plans: list[tuple[str, _Plan]] = []
@@ -1603,6 +1705,7 @@ def stage_cta_loads(
                     loop_info=cand_loop,
                     store_mode=True,
                     fixed_axis_order=fixed_order,
+                    load_calls=load_assigns,
                 )
                 matched_s_loop = cand_loop
                 break
@@ -2102,10 +2205,19 @@ def transposed_load_sites(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     the tiles on the dims of stride 1 of the load and of the store (size-1
     dims included, whose stride may be 1 or not) are not the same set, so no
     thread layout need make both sides packets and ``cute_staged_load`` is
-    tunable.  A dim of size 1 changes neither set's meaning across shapes: a
-    copy keeps equal sets at every shape, and a transposing kernel unequal
-    ones unless every dim but one has size 1, so the search space stays the
-    same for the shapes a kernel runs at.  Only static strides are read; a
+    tunable.  Also matches non-reduction kernels where a gathered/windowed load
+    has bare-tile subscripts that are a strict subset of a pure-tile store's
+    tiles while the load's result spans all of that store's tiles (checked
+    purely from the subscripts and result tile symbols, without reading strides
+    or extents, so the offer stays invariant across all shapes including size-1
+    dims).  Because this gathered branch checks no layout strides, it also
+    offers ``cute_staged_load`` on non-transposing gathered pointwise kernels
+    (such as embedding lookups); where the store is already coalesced,
+    ``stage_cta_loads`` declines store-mode staging and leaves the code as it
+    is.  For direct loads, a dim of size 1 changes neither set's meaning across
+    shapes: a copy keeps equal sets at every shape, and a transposing kernel
+    unequal ones unless every dim but one has size 1, so the search space stays
+    the same for the shapes a kernel runs at.  Only static strides are read; a
     symbolic one is left alone (comparing it would add a guard)."""
     from ...language import memory_ops
     from .analysis.match_common import node_tensor
@@ -2130,18 +2242,56 @@ def transposed_load_sites(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         if len(items) != tensor.ndim or tensor.ndim < 2:
             return None
         blocks = [_block_id_of_size(env, _scalar(item)) for item in items]
-        if None in blocks or len(set(blocks)) != len(blocks):
+        if None in blocks or len(set(blocks)) != tensor.ndim:
             return None
-        units = frozenset(
-            cast("int", blocks[dim])
-            for dim in range(tensor.ndim)
-            if tensor.stride(dim) == 1
+        unit_dims = [dim for dim in range(tensor.ndim) if tensor.stride(dim) == 1]
+        if not unit_dims:
+            return None
+        return frozenset(cast("int", blocks[dim]) for dim in unit_dims)
+
+    def structural_blocks(
+        subscript: object, tensor: torch.Tensor, *, gathered: bool
+    ) -> frozenset[int] | None:
+        """Purely structural (stride- and extent-free) tile block IDs of a
+        rank >= 2 subscript: requires at least one non-tile dim and one bare
+        tile dim when ``gathered=True``, or all bare distinct tile dims when
+        ``gathered=False``."""
+        if not isinstance(subscript, (list, tuple)) or tensor.ndim < 2:
+            return None
+        items = [item for item in subscript if item is not None]
+        if len(items) != tensor.ndim:
+            return None
+        blocks = [_block_id_of_size(env, _scalar(item)) for item in items]
+        if gathered:
+            if None not in blocks:
+                return None
+            non_none = [b for b in blocks if b is not None]
+            if not non_none or len(set(non_none)) != len(non_none):
+                return None
+            return frozenset(non_none)
+        if None in blocks or len(set(blocks)) != tensor.ndim:
+            return None
+        return frozenset(cast("int", b) for b in blocks)
+
+    def result_blocks(node: torch.fx.Node) -> frozenset[int]:
+        val = node.meta.get("val")
+        if not isinstance(val, torch.Tensor):
+            return frozenset()
+        syms = {
+            s
+            for d in val.shape
+            if isinstance(d, torch.SymInt)
+            for s in d._sympy_().free_symbols
+        }
+        return frozenset(
+            block.block_id for block in env.block_sizes if block.symbol() in syms
         )
-        return units or None
 
     for graph_info in device_ir.graphs:
         loads: set[frozenset[int]] = set()
         stores: set[frozenset[int]] = set()
+        gathered_loads: set[tuple[frozenset[int], frozenset[int]]] = set()
+        pure_stores: set[frozenset[int]] = set()
         for node in graph_info.graph.nodes:
             if node.op != "call_function" or node.target not in (
                 memory_ops.load,
@@ -2151,14 +2301,32 @@ def transposed_load_sites(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
             tensor = node_tensor(node.args[0])
             if tensor is None:
                 continue
-            units = unit_blocks(node.args[1], tensor)
-            if units is None:
-                continue
             if node.target is memory_ops.store:
-                stores.add(units)
+                units = unit_blocks(node.args[1], tensor)
+                if units is not None:
+                    stores.add(units)
+                s_blocks = structural_blocks(node.args[1], tensor, gathered=False)
+                if s_blocks is not None:
+                    pure_stores.add(s_blocks)
             elif tensor.dtype in _CUTE_VECTOR_UNROLL_CARRIER:
-                loads.add(units)
+                units = unit_blocks(node.args[1], tensor)
+                if units is not None:
+                    loads.add(units)
+                else:
+                    g_blocks = structural_blocks(node.args[1], tensor, gathered=True)
+                    if g_blocks is not None:
+                        gathered_loads.add((g_blocks, result_blocks(node)))
         if any(load != store for load in loads for store in stores):
+            return True
+        if (
+            not env.config_spec.reduction_loops
+            and not env.config_spec.reduction_block_ids
+            and any(
+                load_tiles < store_blocks and store_blocks <= load_res_blocks
+                for load_tiles, load_res_blocks in gathered_loads
+                for store_blocks in pure_stores
+            )
+        ):
             return True
     return False
 
