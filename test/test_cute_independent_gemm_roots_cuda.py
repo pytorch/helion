@@ -1075,3 +1075,94 @@ def test_merged_barrier_multiwave_concurrent_streams_and_3phase_cuda() -> None:
         out_3 = fn_3(x, w1, w2, w3)
         torch.cuda.synchronize()
         torch.testing.assert_close(out_3.float(), y_ref, atol=3e-2, rtol=3e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _lora_one_launch_barrier(
+    x: torch.Tensor, w: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float
+) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(0)
+    r = a.size(0)
+    t = torch.empty([m, r], dtype=x.dtype, device=x.device)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tr in hl.tile([m, r]):
+        acc = hl.zeros([tm, tr], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], a[tr, tk].T)
+        t[tm, tr] = (acc.to(x.dtype).to(torch.float32) * scale).to(x.dtype)
+    hl.barrier()
+    for tm2, tn in hl.tile([m, n]):
+        acc2 = hl.zeros([tm2, tn], dtype=torch.float32)
+        for tk2 in hl.tile(k):
+            acc2 = torch.addmm(acc2, x[tm2, tk2], w[tn, tk2].T)
+        for tq in hl.tile(r):
+            acc2 = torch.addmm(acc2, t[tm2, tq], b[tn, tq].T)
+        y[tm2, tn] = acc2.to(x.dtype)
+    return y
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_barrier_lora_dep_part_and_swap_ab_cuda() -> None:
+    # LoRA 1-launch (dep_part=1): 2-CTA TMA store (M=512, r=64), 1-CTA SIMT
+    # store (M=64, r=16), and skinny-M swap_ab 1-CTA (M=16, r=16) + CUDA graph
+    # replay across distinct inputs to verify self-resetting sync counters.
+    generator = torch.Generator().manual_seed(2036)
+    scale = 2.0
+    for m, k, n, r, want_cm, test_graph in (
+        (512, 512, 512, 64, 2, False),
+        (64, 512, 512, 16, 1, False),
+        (16, 512, 512, 16, 1, True),
+    ):
+        batches = [
+            (
+                (torch.randn((m, k), generator=generator) / k**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+                (torch.randn((n, k), generator=generator) / k**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+                (torch.randn((r, k), generator=generator) / k**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+                (torch.randn((n, r), generator=generator) / r**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+            )
+            for _ in range(3)
+        ]
+        refs = [
+            xl.float() @ wl.float().T
+            + ((xl.float() @ al.float().T).to(torch.bfloat16).float() * scale)
+            .to(torch.bfloat16)
+            .float()
+            @ bl.float().T
+            for xl, wl, al, bl in batches
+        ]
+        bound = _lora_one_launch_barrier._bind_isolated((*batches[0], scale))
+        assert bound.config_spec._cute_tcgen05_config.region_phase_deps == ((0, 1, 1),)
+        with bound.env:
+            seeds = CuteMaterializedMmaHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        chosen = next(
+            seed
+            for seed in seeds
+            if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+            and seed.config.get("tcgen05_cluster_m") == want_cm
+        )
+        fn = bound.compile_config(chosen, allow_print=False)
+        outs = [fn(*args, scale) for args in batches]
+        torch.cuda.synchronize()
+        for actual, ref in zip(outs, refs, strict=True):
+            torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)
+        if test_graph:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                g_outs = [fn(*args, scale) for args in batches]
+            for _ in range(4):
+                graph.replay()
+            torch.cuda.synchronize()
+            for actual, ref in zip(g_outs, refs, strict=True):
+                torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)

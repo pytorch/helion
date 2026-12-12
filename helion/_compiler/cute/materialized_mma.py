@@ -67,6 +67,7 @@ def _plain_gemm_region_loops(
     stores: set[torch.fx.Node],
     *,
     admitted: frozenset[torch.fx.Node] = frozenset(),
+    extra_matmuls: frozenset[torch.fx.Node] = frozenset(),
 ) -> int | None:
     """Count the loops of a region holding nothing beside one GEMM's work.
 
@@ -114,7 +115,11 @@ def _plain_gemm_region_loops(
     loops = 0
     for info in graphs:
         for other in info.graph.nodes:
-            if other.op in ("placeholder", "output") or other is node:
+            if (
+                other.op in ("placeholder", "output")
+                or other is node
+                or other in extra_matmuls
+            ):
                 continue
             if other.op != "call_function":
                 return None
@@ -197,6 +202,7 @@ def _region_output_tma_legal(
     graphs: Sequence[GraphInfo],
     *,
     output_column_major: bool = False,
+    transposed: bool = False,
 ) -> bool:
     """Whether every store of the launch's accumulator may take the TMA store:
     a TensorMap over each destination matching the launch's output major
@@ -209,7 +215,10 @@ def _region_output_tma_legal(
     stores = _trace_mma_to_stores(node, list(graphs))
     return stores is not None and all(
         _tcgen05_tma_destination_is_legal(
-            env, store, output_column_major=output_column_major
+            env,
+            store,
+            output_column_major=output_column_major,
+            transposed=transposed,
         )
         for store in stores
     )
@@ -245,6 +254,7 @@ def _place_region_candidates(
     candidates: Sequence[tuple[_CuteMmaNode, torch.Tensor, CuteTcgen05SearchPlan]],
     *,
     allow_batched: bool = False,
+    allow_k_parts: bool = False,
 ) -> tuple[_Placed, set[int]] | None:
     """Assign each proved candidate to the one separately launched root it lives in.
 
@@ -264,7 +274,16 @@ def _place_region_candidates(
     occupied: set[int] = set()
     for candidate, lhs, plan in candidates:
         operands = candidate.operands
-        axes = (operands.m_block_id, operands.n_block_id, operands.k_block_id)
+        k_parts = candidate.k_parts
+        k_block_id = (
+            k_parts.primary_k_block_id if k_parts is not None else operands.k_block_id
+        )
+        all_k_ids = (
+            tuple(part.k_block_id for part in k_parts.parts)
+            if k_parts is not None
+            else (k_block_id,)
+        )
+        axes = (operands.m_block_id, operands.n_block_id, *all_k_ids)
         graph_id = graph_ids.get(id(candidate.lhs.graph))
         owners = [i for i, region in enumerate(regions) if graph_id in region]
         # A batched GEMM's leading batch axis (one batch per tile, its block
@@ -274,6 +293,11 @@ def _place_region_candidates(
             if operands.has_leading_passthrough
             else None
         )
+        expected_grid = (
+            (*operands.output_block_ids[:-2], operands.n_block_id, operands.m_block_id)
+            if operands.swapped
+            else operands.output_block_ids
+        )
         if (
             len(owners) != 1
             or owners[0] in placed
@@ -282,10 +306,11 @@ def _place_region_candidates(
                 operands.has_leading_passthrough
                 and (batch is None or not allow_batched)
             )
+            or (k_parts is not None and (not allow_k_parts or batch is not None))
             or operands.lhs.source_fake.dtype not in (torch.float16, torch.bfloat16)
             or operands.rhs.source_fake.dtype != operands.lhs.source_fake.dtype
-            or tuple(device_ir.grid_block_ids[owners[0]]) != operands.output_block_ids
-            or len(set(axes)) != 3
+            or tuple(device_ir.grid_block_ids[owners[0]]) != expected_grid
+            or len(set(axes)) != len(axes)
             or occupied.intersection(axes)
             or plan.is_small_n
             or any(
@@ -315,7 +340,9 @@ def _register_region_dense_facts(
 
     state = env.config_spec._cute_tcgen05_config
     state.materialized_dense_gemm_facts = tuple(
-        prove_dense_gemm_facts(
+        None
+        if placed[index][0].k_parts is not None
+        else prove_dense_gemm_facts(
             analyze_region_native_gemm(
                 env,
                 device_ir,
@@ -389,6 +416,19 @@ def _register_region_mma_search(
         candidate.operands.leading_passthrough_block_id is not None
         for candidate, _plan in (placed[i] for i in indices)
     )
+    state.materialized_matmul_k_parts = tuple(
+        len(candidate.k_parts.parts) if candidate.k_parts is not None else 1
+        for candidate, _plan in (placed[i] for i in indices)
+    )
+    state.materialized_matmul_k_part_sizes = tuple(
+        tuple(part.k_size for part in candidate.k_parts.parts)
+        if candidate.k_parts is not None
+        else (cast("int", plan.static_k),)
+        for candidate, plan in (placed[i] for i in indices)
+    )
+    state.materialized_matmul_k_totals = tuple(
+        sum(sizes) for sizes in state.materialized_matmul_k_part_sizes
+    )
     # Preserve ordinary single-output facts; complete shared-fanout validation
     # later accounts for its second ring from the typed paired-store proof.
     facts = []
@@ -435,6 +475,7 @@ def _register_region_mma_search(
                 mma_nodes[id(candidate)],
                 region_graphs,
                 output_column_major=candidate.output_column_major,
+                transposed=candidate.operands.swapped,
             )
         )
         row_operands.append(
@@ -450,7 +491,9 @@ def _register_region_mma_search(
         (
             candidate.operands.m_block_id,
             candidate.operands.n_block_id,
-            candidate.operands.k_block_id,
+            candidate.k_parts.primary_k_block_id
+            if candidate.k_parts is not None
+            else candidate.operands.k_block_id,
         )
         for candidate, _plan in (placed[index] for index in indices)
     )
@@ -464,10 +507,15 @@ def _register_region_mma_search(
     )
     for candidate, plan in placed.values():
         operands = candidate.operands
+        primary_k_id = (
+            candidate.k_parts.primary_k_block_id
+            if candidate.k_parts is not None
+            else operands.k_block_id
+        )
         for block_id, minimum, maximum in (
             (operands.m_block_id, plan.min_search_m, min(plan.max_search_m, 256)),
             (operands.n_block_id, plan.min_search_n, plan.max_search_n),
-            (operands.k_block_id, plan.mma_k, plan.max_search_k),
+            (primary_k_id, plan.mma_k, plan.max_search_k),
         ):
             env.block_sizes[block_id].update_min_block(minimum, allow_flattened=True)
             env.block_sizes[block_id].update_max_block(maximum)
@@ -633,14 +681,20 @@ def _analyze_region_phase_deps(
         if candidate.member_chains or candidate.operands.has_leading_passthrough:
             return None
         region_graphs = [info for info in device_ir.graphs if info.graph_id in region]
-        mma_load_part = {
-            candidate.operands.lhs.load: 0,
-            candidate.operands.rhs.load: 0,
-        }
+        mma_load_part: dict[torch.fx.Node, int] = {}
+        if candidate.k_parts is not None:
+            for p, part in enumerate(candidate.k_parts.parts):
+                mma_load_part[part.operands.lhs.load] = p
+                mma_load_part[part.operands.rhs.load] = p
+            num_parts = len(candidate.k_parts.parts)
+        else:
+            mma_load_part[candidate.operands.lhs.load] = 0
+            mma_load_part[candidate.operands.rhs.load] = 0
+            num_parts = 1
         effects = _region_store_and_load_tensors(
             region_graphs,
             mma_load_part_by_node=mma_load_part,
-            num_parts=1,
+            num_parts=num_parts,
         )
         if effects is None:
             return None
@@ -741,7 +795,7 @@ def enable_phase_mma_search(
         _region_graph_ids(device_ir.graphs, root_id) for root_id in device_ir.root_ids
     ]
     placement = _place_region_candidates(
-        env, device_ir, regions, candidates, allow_batched=True
+        env, device_ir, regions, candidates, allow_batched=True, allow_k_parts=True
     )
     if placement is None:
         return False
@@ -772,10 +826,29 @@ def enable_phase_mma_search(
             candidate, _plan = placed[index]
             operands = candidate.operands
             mma_node = mma_nodes[id(candidate)]
-            axes = {operands.m_block_id, operands.n_block_id, operands.k_block_id}
-            if operands.leading_passthrough_block_id is not None:
-                axes.add(operands.leading_passthrough_block_id)
-            if matmuls != [mma_node] or active not in (
+            k_parts = candidate.k_parts
+            if k_parts is not None:
+                axes = {
+                    operands.m_block_id,
+                    operands.n_block_id,
+                    *(part.k_block_id for part in k_parts.parts),
+                }
+                expected_matmuls = [part.dot_node for part in k_parts.parts]
+                matmuls_ok = len(matmuls) == len(expected_matmuls) and set(
+                    matmuls
+                ) == set(expected_matmuls)
+                admitted_nodes: frozenset[torch.fx.Node] = frozenset().union(
+                    *(_mma_operand_cone(part.dot_node) for part in k_parts.parts)
+                )
+                extra_matmuls = k_parts.absorbed_dots
+            else:
+                axes = {operands.m_block_id, operands.n_block_id, operands.k_block_id}
+                if operands.leading_passthrough_block_id is not None:
+                    axes.add(operands.leading_passthrough_block_id)
+                matmuls_ok = matmuls == [mma_node]
+                admitted_nodes = _mma_operand_cone(mma_node)
+                extra_matmuls = frozenset()
+            if not matmuls_ok or active not in (
                 axes,
                 axes - {operands.leading_passthrough_block_id},
             ):
@@ -793,7 +866,8 @@ def enable_phase_mma_search(
                     region_graphs,
                     mma_node,
                     {store for store, _chain in chains},
-                    admitted=_mma_operand_cone(mma_node),
+                    admitted=admitted_nodes,
+                    extra_matmuls=extra_matmuls,
                 )
                 is None
             ):

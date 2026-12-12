@@ -210,13 +210,24 @@ class CuteTcgen05Config:
         # them as one persistent launch (``merged_roots``).
         self.region_merge_search_enabled: bool = False
         # Proved ``(producer_region, consumer_region, dep_part)`` edges for an
-        # all-GEMM ``hl.barrier()`` chain (empty for independent roots).
+        # all-GEMM ``hl.barrier()`` chain (empty for independent roots):
+        # consumer ``s`` waits for producer ``d`` before K-part ``dep_part``
+        # (``0`` for non-K-parts or part 0; ``p > 0`` when parts ``0..p-1`` do
+        # not alias any tensor written by ``d``).
         self.region_phase_deps: tuple[tuple[int, int, int], ...] = ()
         # The batch of each GEMM launch of a materialized chain (1 for a
         # matrix, 0 when it is not static), beside
         # ``materialized_matmul_shapes``.
         self.materialized_matmul_batches: tuple[int, ...] = ()
         self.materialized_matmul_has_leading_passthrough: tuple[bool, ...] = ()
+        # Sequential K-parts facts per GEMM launch of a materialized/ordered
+        # chain (``tcgen05/k_parts.py``): part count (>1 for a K-parts root),
+        # per-part K extents (for exact per-part K-block costing in ``seeds``),
+        # and summed total K extent (for longest-K-first ordering in
+        # ``merged_roots`` and ``seeds``).
+        self.materialized_matmul_k_parts: tuple[int, ...] = ()
+        self.materialized_matmul_k_part_sizes: tuple[tuple[int, ...], ...] = ()
+        self.materialized_matmul_k_totals: tuple[int, ...] = ()
         # The planner's ceiling of each M / N block of independent GEMM roots
         # that ``enable_phase_mma_search`` let overshoot its extent for the
         # persistent region pipeline; a flat launch keeps it.
@@ -274,6 +285,9 @@ class CuteTcgen05Config:
         self.dual_b_preact_dtype_bytes: int = 0
         self.dual_b_interleaved_only: bool = False
         self.dual_b_allowed_stores: tuple[object, ...] | None = None
+        # Sequential K-loop accumulation (``tcgen05/k_parts.py``): number of
+        # sequential K-loops fused into one tcgen05 accumulator (>1 when active).
+        self.k_parts_count: int = 1
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)
@@ -687,6 +701,14 @@ class CuteTcgen05Config:
     @materialized_matmul_region_indices.setter
     def materialized_matmul_region_indices(self, value: tuple[int, ...]) -> None:
         self._materialized_matmul_region_indices = tuple(value)
+
+    def region_is_k_parts(self, region: int) -> bool:
+        """Whether materialized/ordered GEMM launch ``region`` accumulates
+        multiple sequential K-parts."""
+        return (
+            region < len(self.materialized_matmul_k_parts)
+            and self.materialized_matmul_k_parts[region] > 1
+        )
 
 
 __all__ = [

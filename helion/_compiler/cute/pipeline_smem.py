@@ -317,7 +317,12 @@ def analyze_pipeline_smem_facts(
         or not operands.lhs_tma_major_supported
         or operands.rhs.matrix_major not in ("row", "col")
         or candidate.output_store_analysis is None
-        or candidate.requires_accumulator_seed
+        or (
+            candidate.requires_accumulator_seed
+            and not (
+                candidate.k_parts is not None and node is candidate.k_parts.anchor_dot
+            )
+        )
     ):
         return None
     stores = analyze_tcgen05_matmul_store_chains(graphs, node)
