@@ -10,7 +10,7 @@ kernel cites its generator as ``path:line`` at the pin.
 ``NIGHTLY_KERNELS`` is the nightly's set; ``LLM_KERNELS`` adds operators of
 LLM inference (quantized matmuls, fused norms, RoPE, decode attention) at
 Llama 3 8B's sizes, whose Helion kernels live in ``ops/_llm_kernels.py``
-(qmm_affine4's in ``ops/_affine_qmm_rounded.py``).
+(qmm_affine4's and qmv_affine4's in ``ops/_affine_qmm_rounded.py``).
 
 Loading this module needs neither Triton nor TritonBench.  Changing anything
 here is a new ``VERSION``; results from different versions are never mixed.
@@ -29,7 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4+mlx-compile+llm-1"
+VERSION = "nightly-17-v4+mlx-compile+llm-2"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
 PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
@@ -317,7 +317,8 @@ NIGHTLY_KERNELS: tuple[Kernel, ...] = (
 # KV heads of 128, vocabulary 128256; qk_norm_rope's per-head norm is
 # Qwen3 8B's at the same sizes), plus Llama 3 70B's hidden 8192 for the
 # norms, whose cost grows with the row.  Their Helion kernels are in
-# ops/_llm_kernels.py, qmm_affine4's in ops/_affine_qmm_rounded.py.
+# ops/_llm_kernels.py, qmm_affine4's and qmv_affine4's in
+# ops/_affine_qmm_rounded.py.
 _DECODE_ROWS = (1, 8, 16, 64, 512)
 LLM_KERNELS: tuple[Kernel, ...] = (
     Kernel(
@@ -343,7 +344,8 @@ LLM_KERNELS: tuple[Kernel, ...] = (
     Kernel(
         name="qmv_affine4",
         module="qmv_affine4",
-        source="qmm_affine4's matrices at 1 and 4 rows on a matrix-vector kernel",
+        source="qmm_affine4's matrices at 1 and 4 rows, each provider on its "
+        "library's kernel for the shape",
         available=6,
         num_inputs=20,
         rows=tuple(
@@ -352,6 +354,8 @@ LLM_KERNELS: tuple[Kernel, ...] = (
             for m in (1, 4)
         ),
         dtype="float16",
+        # qmm_affine4's: from 4 rows both providers round the weight to fp16
+        # on an M5.
         tolerance={"float16": (1e-2, 2e-2)},
     ),
     Kernel(

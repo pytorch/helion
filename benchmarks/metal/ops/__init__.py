@@ -13,8 +13,8 @@ positionally in the order ``inputs`` returns them:
   ``torch_compile`` compiles.
 - ``helion(*inputs)``: for a nightly kernel, the Helion example the
   dashboard runs (int4_gemm's copy of it in ``_int4_gemm_metal.py``); for
-  an LLM operator, kernels of ``_llm_kernels.py`` (qmm_affine4's of
-  ``_affine_qmm_rounded.py``).
+  an LLM operator, kernels of ``_llm_kernels.py`` (qmm_affine4's and
+  qmv_affine4's of ``_affine_qmm_rounded.py``).
 - ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
   provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
@@ -42,8 +42,11 @@ input built outside timing (see ``grouped_gemm.py``); qmm_affine4's runs
 ``_affine_qmm_rounded`` rather than the LLM study's ``affine_qmm``, so that
 its cells of 4 rows or more multiply fp16 operands as MLX's do on an M5 and
 its 1-row cells take a mat-vec form as MLX's do (see its docstring);
-and int4_gemm's runs ``_int4_gemm_metal``, the example's kernel without the
-zero fill of its output.
+qmv_affine4's runs that kernel too rather than the LLM study's
+``affine_qmv``, so that its 4-row cells leave the mat-vec form as MLX's
+dispatch does (see ``qmv_affine4.py``); and int4_gemm's runs
+``_int4_gemm_metal``, the example's kernel without the zero fill of its
+output.
 """
 
 from __future__ import annotations

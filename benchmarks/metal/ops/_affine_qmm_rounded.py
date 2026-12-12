@@ -1,4 +1,5 @@
-"""The Metal benchmark's Helion kernel for qmm_affine4 (see qmm_affine4.py)."""
+"""The Metal benchmark's Helion kernel for qmm_affine4 and qmv_affine4 (see
+qmm_affine4.py and qmv_affine4.py)."""
 
 from __future__ import annotations
 

@@ -1,31 +1,30 @@
 """qmv_affine4: qmm_affine4's weights and matrix sizes at one and four rows,
-on a matrix-vector Helion kernel.
+each provider on the kernel its library dispatches for the shape.
 
-``affine_qmv`` reads the same MLX affine 4-bit weights as ``affine_qmm``
-but uses no matrix units: each thread accumulates over its share of K for
-every row, a weight code is unpacked once for all the rows, and the threads
-sharing a tile of N finish with one reduction over K.  It decodes with MLX's
-qdot trick (each nibble masked in place, the activations pre-scaled by the
-matching power of two, the group's bias applied once through sum(x)), as
-``mx.quantized_matmul``'s matrix-vector kernel does.  The inputs, reference
-and baselines are qmm_affine4's.
+``mx.quantized_matmul`` runs its matrix-vector kernel at one row
+(``affine_qmv_fast``) and its neural-accelerator kernel from 4 rows
+(``affine_qmv_nax`` on an M5), which rounds the dequantized weight to x's
+dtype.  Helion runs qmm_affine4's kernel, ``affine_qmm_rounded``, which
+takes the same forms at the same rows: at one row the LLM study's
+``affine_qmv`` loop, without matrix units (each thread accumulates over its
+share of K for every row, a weight code is unpacked once for all the rows,
+the threads sharing a tile of N finish with one reduction over K, and the
+codes decode with MLX's qdot trick: each nibble masked in place, the
+activations pre-scaled by the matching power of two, the group's bias
+applied once through sum(x)); from 4 rows its product form with the weight
+rounded once to x's dtype.  On an M5 both providers compute MLX 0.32.5's
+numerics, each through its own library's dispatch (on an M4, MLX's 4-row
+kernel, ``affine_qmv_mma``, keeps the weight in float).  The inputs,
+reference and baselines are qmm_affine4's.
 """
 
 from __future__ import annotations
 
-import torch
-
-from ._llm_kernels import affine_qmv
+from .qmm_affine4 import HELION_KERNELS  # noqa: F401
 from .qmm_affine4 import eager  # noqa: F401
+from .qmm_affine4 import helion  # noqa: F401
 from .qmm_affine4 import inputs  # noqa: F401
 from .qmm_affine4 import mlx  # noqa: F401
 from .qmm_affine4 import reference  # noqa: F401
 
 MODE = "fwd"
-HELION_KERNELS = (affine_qmv,)
-
-
-def helion(
-    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor
-) -> torch.Tensor:
-    return affine_qmv(x, w.view(torch.int16), scales, biases)

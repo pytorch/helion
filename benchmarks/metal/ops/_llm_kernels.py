@@ -1,4 +1,6 @@
-"""Helion kernels for the benchmark's LLM-inference operators.
+"""Helion kernels for the benchmark's LLM-inference operators (qmm_affine4 and
+qmv_affine4 run ``_affine_qmm_rounded``, which copies ``affine_qmm``'s decode
+and ``affine_qmv``'s loop).
 
 They come from a study of LLM decoding on Apple GPUs, where they replaced
 nodes of an ExecuTorch (MLX backend) program: quantized matmuls straight from

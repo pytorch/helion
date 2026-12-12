@@ -803,7 +803,9 @@ _TINY_ROWS = {
     ],
     # Both of affine_qmm_rounded's operand types: fp32 below 4 rows, fp16 from 4.
     "qmm_affine4": [{"M": 2, "N": 64, "K": 128}, {"M": 8, "N": 64, "K": 128}],
-    "qmv_affine4": [{"M": 1, "N": 64, "K": 128}],
+    # Both forms of the provider's kernel (qmm_affine4's): the mat-vec one at
+    # 1 row, the product one from 4.
+    "qmv_affine4": [{"M": 1, "N": 64, "K": 128}, {"M": 4, "N": 64, "K": 128}],
     # Two super-blocks per row; one row runs llama.cpp's mat-vec kernel.
     "q6k_matmul": [{"M": 2, "N": 32, "K": 512}, {"M": 1, "N": 32, "K": 512}],
     "rms_norm_add_rms_norm": [{"M": 4, "H": 64}],
