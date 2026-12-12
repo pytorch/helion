@@ -1595,15 +1595,31 @@ class TestAutotunerHeuristic(TestCase):
                     out[tile] = x[tile]
                 return out
 
+            # A binding that ranks its seeds when they are asked for keys the
+            # facts of the heuristics eligible for it; one that ranks them at
+            # bind (exact input metadata under dynamic shapes) keys those that
+            # fired.  Here only ``heuristic_name`` is eligible, and it fires.
+            def eligible(
+                heuristic: type[AutotunerHeuristic], _env: object, _device_ir: object
+            ) -> bool:
+                return heuristic.name == heuristic_name
+
             def seed_configs(env: MagicMock, _device_ir: object) -> list[helion.Config]:
                 env.config_spec.autotuner_heuristics = [heuristic_name]
                 return []
 
             bounds = []
-            with patch(
-                "helion.runtime.kernel.compiler_seed_configs",
-                side_effect=seed_configs,
-            ):
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch(
+                        "helion.runtime.kernel.compiler_seed_configs",
+                        side_effect=seed_configs,
+                    )
+                )
+                for heuristic in heuristics:
+                    stack.enter_context(
+                        patch.object(heuristic, "is_eligible", classmethod(eligible))
+                    )
                 for args, num_sm in cases:
                     current_num_sm = num_sm
                     bounds.append(identity.bind(args))

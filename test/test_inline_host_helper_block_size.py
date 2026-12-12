@@ -738,11 +738,12 @@ def test_seed_heuristics_read_a_tunable_block_size(
 ) -> None:
     # The seed heuristics read fixed block sizes outside code generation,
     # with no current host function: a block size a host variable names
-    # stays symbolic for them to resolve.
-    with cpu_render_target():
+    # stays symbolic for them to resolve.  (On the modelled device, which
+    # the seeds read where they are ranked.)
+    with cpu_render_target(capability=(10, 0), num_sm=148):
         spec = cpu_bind(kernel, args).config_spec
-    assert heuristic in spec.autotuner_heuristics
-    assert spec.compiler_seed_configs
+        assert heuristic in spec.autotuner_heuristics
+        assert spec.compiler_seed_configs
 
 
 @helion.kernel(
