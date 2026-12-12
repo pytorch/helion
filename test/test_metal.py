@@ -13301,6 +13301,18 @@ def row_pass_int_sum(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def row_pass_float_sum(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm], dtype=torch.float32)
+        for tn in hl.tile(n):
+            acc = acc + x[tm, tn].to(torch.float32).sum(-1)
+        out[tm] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def row_pass_narrow_pass(x: torch.Tensor) -> torch.Tensor:
     m, n = x.size()
     out = torch.empty_like(x)
@@ -13521,7 +13533,7 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         ``MetalRowCarryHeuristic``'s seed follows the heuristic's."""
         bound = kernel.bind(args)
         seeds = _heuristic_seeds(bound)
-        self.assertLessEqual(len(seeds), 2)
+        self.assertLessEqual(len(seeds), 3)
         spec = bound.config_spec
         carry = heuristic_seeds(MetalRowCarryHeuristic, bound) if row_carry else []
         self.assertEqual(len(carry), int(row_carry))
@@ -13826,6 +13838,13 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
             y64 = y.double()
             expected = (y64 - y64.mean(-1, keepdim=True)).float()
             self._assert_seeds_match(kernel, (y,), expected, 1e-4)
+        # The long pass's seed walks a row in steps of 8192 fp32 (16384 bf16,
+        # two 16-byte loads a thread) with a tail.
+        for dtype, n in ((torch.float32, 16300), (torch.bfloat16, 32700)):
+            y = _row_pass_input(64, n, dtype)
+            self._assert_seeds_match(
+                row_pass_float_sum, (y,), y.double().sum(-1).float(), 1e-4
+            )
         z = _row_pass_input(37, 1024, torch.float32)
         z64 = z.double()
         expected = (z64 - z64.sum(-1, keepdim=True)).float()

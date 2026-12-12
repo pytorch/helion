@@ -25,6 +25,15 @@ threads, each thread taking up to 64 lanes so a tile covers the row in few
 steps: every pass re-reads the row, which then stays in cache where packed
 rows would overflow it.
 
+A row grid with one pass loop that reduces, at least 16 times as long as
+the V-lane seeds' widest tile, over at least 64 rows, whose pass has the
+whole threadgroup (no reduction dim reserves threads), is also seeded,
+ahead of the V-lane seeds, with one row per threadgroup on all 1024
+threads, each thread taking two 16-byte loads a step: few steps cover the
+row, and the grid fills the GPU where its rows are few.  A cap on the pass
+block clamps that tile as it clamps every seed's; the seed stays only
+while its tile is wider than the V-lane seeds'.
+
 A pass reduced after its loop needs one element per thread
 (``MetalBlockReductionStrategy._needs_loop_carried_accumulator``), so it is
 seeded at ``V = 1`` across the whole thread budget instead, its row block at
@@ -76,8 +85,20 @@ _REREAD_MAX_LANES = 64
 # blocks.
 _STREAM_THREADS = MAX_THREADS_PER_THREADGROUP
 _STREAM_LANES = 4
-# Rows a re-read seed needs, one threadgroup each, to occupy the GPU.
-_REREAD_MIN_ROWS = 64
+# Rows a one-row seed (re-read or long pass) needs, one threadgroup each,
+# to occupy the GPU.
+_ONE_ROW_MIN_ROWS = 64
+# A row grid's one pass loop that reduces, at least this many times as long
+# as the widest V-lane seed's tile, is seeded first with one row per
+# threadgroup at the full threadgroup, each thread taking this many 16-byte
+# loads a step: few steps cover the row, so few of its per-step combines
+# run, and the grid's threadgroups fill the GPU where its rows are few.
+# BatchNorm statistics over rows of 100352 bf16 values (256 rows, one pass)
+# ran their kernel in 168-201 us at 1024 threads of 16 lanes against 414-441
+# us at the V-lane seed's 128 threads of 8 (M4 Max); 4, 8, 32 and 64 lanes
+# ran 273-306, 225-232, 191-229 and 231-273 us.
+_LONG_PASS_STEPS = 16
+_LONG_PASS_LOADS = 2
 # A stash seed's thread reads this many bytes of contiguous lanes a trip
 # (``_stash_seed``): four fp16 lanes.  On an M4 Max, softmax over 4096 rows of
 # 2176 fp16 values, stashed, ran in 34 us at four lanes a thread (17 trips of
@@ -176,6 +197,15 @@ def _counted_scan_bounds(
     return True
 
 
+def _pass_reduces(env: CompileEnvironment, pass_block_ids: tuple[int, ...]) -> bool:
+    """Whether a reduction runs over a pass block (the kernel's recorded
+    reductions)."""
+    fact = env.config_spec.reduction_kernel_fact
+    return fact is not None and any(
+        reduction.block_id in pass_block_ids for reduction in fact.reductions
+    )
+
+
 def _pass_load_itemsize(
     env: CompileEnvironment, pass_block_ids: tuple[int, ...]
 ) -> int:
@@ -262,19 +292,22 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                 (min(max(floor, group // threads), row_fragment.high), threads, lanes)
                 for threads in (g * SIMD_WIDTH for g in _SIMD_GROUPS_PER_ROW)
             ]
-            if (
-                reread
-                and _pass_loop_count(device_ir, pass_block_ids) > 1
-                and row_fragment.low == 1
-                and blocks[row_block_id].size_hint >= _REREAD_MIN_ROWS
-            ):
+            extent = max(blocks[b].size_hint for b in pass_block_ids)
+            passes = _pass_loop_count(device_ir, pass_block_ids)
+            # Enough rows for one threadgroup each to occupy the GPU.
+            one_row_fits = (
+                row_fragment.low == 1
+                and blocks[row_block_id].size_hint >= _ONE_ROW_MIN_ROWS
+            )
+            # The widest V-lane tile, which the long-pass seed must outgrow.
+            packed_width = max(t * v for _, t, v in shapes)
+            if reread and passes > 1 and one_row_fits:
                 # Each pass re-reads the row.  Packed rows keep several rows
                 # in flight per threadgroup, a working set that overflows the
                 # cache on wide rows, so every pass reads memory; with one
                 # row per threadgroup the later passes find it in cache
                 # (1.8x on 30522-wide bf16 cross-entropy rows on an M4 Pro).
                 # First: a bounded search measures only the leading seeds.
-                extent = max(blocks[b].size_hint for b in pass_block_ids)
                 one_row = []
                 for threads in _REREAD_THREADS:
                     per_thread = -(-extent // threads)
@@ -286,6 +319,23 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                     if steps_fit_int(device_ir, dict.fromkeys(pass_block_ids, width)):
                         one_row.append(shape)
                 shapes = one_row + shapes
+            elif (
+                passes == 1
+                and one_row_fits
+                and budget == MAX_THREADS_PER_THREADGROUP
+                and _pass_reduces(env, pass_block_ids)
+                and extent >= _LONG_PASS_STEPS * packed_width
+            ):
+                # A long pass that reduces: one row per threadgroup, first
+                # (``_LONG_PASS_STEPS``), where its tile is wider than the
+                # V-lane seeds' (a cap on the pass block can clamp it to
+                # theirs), with the same INT_MAX guard.
+                long_pass = (1, budget, _LONG_PASS_LOADS * lanes)
+                width = min(budget * long_pass[2], pass_high)
+                if width > packed_width and steps_fit_int(
+                    device_ir, dict.fromkeys(pass_block_ids, width)
+                ):
+                    shapes = [long_pass, *shapes]
         # Where the row fits a thread's registers, the seed of a row on four
         # SIMD groups, where it applies, gives way to one whose later passes
         # read the first pass's loads from them (``_stash_seed``): as many

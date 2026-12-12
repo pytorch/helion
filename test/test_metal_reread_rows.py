@@ -1,4 +1,5 @@
-"""CPU tests for the one-row-per-threadgroup seeds of re-read row passes."""
+"""CPU tests for the one-row-per-threadgroup seeds of re-read row passes
+and of long single row passes."""
 
 from __future__ import annotations
 
@@ -98,6 +99,98 @@ def test_other_rows_get_no_reread_seed(kernel: helion.Kernel, rows: int) -> None
     bound = kernel.bind((_rows(rows),))
     assert heuristic_seeds(MetalRowReductionHeuristic, bound)
     assert not _reread(bound)
+
+
+def _shapes(bound: BoundKernel) -> list[tuple[list[int], list[int]]]:
+    return [
+        (s.block_sizes, s.num_threads)
+        for s in heuristic_seeds(MetalRowReductionHeuristic, bound)
+    ]
+
+
+def test_long_pass_over_many_rows_leads_with_one_full_row() -> None:
+    # One pass of 30522 bf16 columns, at least 16 times the widest V-lane
+    # tile (128 threads of 8 lanes), over 256 rows: first one row per
+    # threadgroup of 1024 threads, two 16-byte loads each a step.
+    bound = row_sum.bind((_rows(256, 30522),))
+    assert _shapes(bound) == [
+        ([1, 16384], [0, 1024]),
+        ([4, 256], [0, 32]),
+        ([1, 1024], [0, 128]),
+    ]
+    assert not _reread(bound)
+    # fp32: 128 threads of 4 lanes, so 8192 columns and 8 lanes a thread.
+    x = torch.empty(64, 8192)
+    assert _shapes(row_sum.bind((x,)))[0] == ([1, 8192], [0, 1024])
+    # A shorter pass, or fewer rows, keep the V-lane seeds alone.
+    for shape in ((64, 8191), (63, 8192)):
+        assert _shapes(row_sum.bind((torch.empty(*shape),))) == [
+            ([4, 128], [0, 32]),
+            ([1, 512], [0, 128]),
+        ]
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_copy(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    out = torch.empty_like(x)
+    for rows in hl.tile(m):
+        for cols in hl.tile(n):
+            out[rows, cols] = x[rows, cols] * 2
+    return out
+
+
+def test_long_pass_seed_needs_a_reduction_and_a_full_threadgroup() -> None:
+    packed = [([4, 128], [0, 32]), ([1, 512], [0, 128])]
+    # A pass that only copies combines nothing across its threadgroup.
+    assert _shapes(row_copy.bind((_rows(),))) == packed
+    # The threads of an inner reduction leave the pass less than a
+    # threadgroup.
+    x = torch.empty(1, 1, 1).expand(256, 30522, 8)
+    assert _shapes(inner_dim_row_sum.bind((x,))) == packed
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def inner_dim_row_sum(x: torch.Tensor) -> torch.Tensor:
+    m, n, _ = x.shape
+    out = torch.empty(m, dtype=torch.float32, device=x.device)
+    for rows in hl.tile(m):
+        acc = hl.zeros([rows], dtype=torch.float32)
+        for cols in hl.tile(n):
+            acc = acc + x[rows, cols, :].float().sum(-1).sum(-1)
+        out[rows] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def capped_row_sum(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    out = torch.empty(m, dtype=torch.float32, device=x.device)
+    block = hl.register_block_size(1, 2048)
+    for rows in hl.tile(m):
+        acc = hl.zeros([rows], dtype=torch.float32)
+        for cols in hl.tile(n, block_size=block):
+            acc = acc + x[rows, cols].float().sum(-1)
+        out[rows] = acc
+    return out
+
+
+def test_long_pass_seed_needs_a_tile_wider_than_the_packed_ones() -> None:
+    # int8 lanes: the packed 128-thread tile is 2048 wide, the pass block's
+    # cap, which clamps the long pass's 32768-wide tile to the same width.
+    # (The registered pass block comes first in block_sizes.)
+    x = torch.empty(1, 1, dtype=torch.int8).expand(64, 32768)
+    assert _shapes(capped_row_sum.bind((x,))) == [
+        ([512, 4], [32, 0]),
+        ([2048, 1], [128, 0]),
+    ]
+
+
+def test_long_pass_tile_never_steps_a_pass_counter_past_int_max() -> None:
+    # 8192-wide fp32 tiles would start the last step at 2**31 - 8192 and
+    # step past INT_MAX; the packed 128- and 512-wide tiles divide it.
+    x = torch.empty(1, 1).expand(64, 2**31 - 512)
+    assert _shapes(row_sum.bind((x,))) == [([4, 128], [0, 32]), ([1, 512], [0, 128])]
 
 
 @helion.kernel(backend="metal", static_shapes=True)
