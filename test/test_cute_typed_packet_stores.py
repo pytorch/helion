@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from unittest.mock import PropertyMock
 from unittest.mock import patch
 
@@ -309,6 +310,68 @@ def test_flattened_transposed_non_trailing_stride1_stays_scalar() -> None:
         code = bound.to_code(cfg)
     assert "_cute_load_v16b_if(" not in code
     assert "cute.arch.load(x.iterator" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_padded_masked_copy(x: torch.Tensor, out: torch.Tensor) -> None:
+    for t0, t1, t2, t3 in hl.tile(out.size()):
+        mask = t3.index < x.size(3)
+        val = hl.load(x, [t0, t1, t2, t3], extra_mask=mask)
+        out[t0, t1, t2, t3] = torch.where(mask, val, 0.0).to(out.dtype)
+
+
+def test_flattened_masked_load_full_cta_aligned_seed_and_loop_order() -> None:
+    # Non-pow2 inner extent (40) padding a narrower stride/extent (36, gcd=4):
+    # primary N-D tile is an under-filled 8-thread CTA at vw=8, so the
+    # heuristic seeds full-CTA (128-thread) flattened guarded strided tiles at
+    # vw=4, and config normalization must preserve identity loop_orders on
+    # flattened loop groups so both the masked load and the store vectorize.
+    x = torch.empty_strided(
+        (512, 4, 256, 36), (110592, 36, 432, 1), dtype=torch.bfloat16
+    )
+    out = torch.empty_strided(
+        (512, 4, 256, 40), (40960, 10240, 40, 1), dtype=torch.bfloat16
+    )
+    with cpu_render_target(capability=(10, 3)):
+        bound = cpu_bind(
+            _flat_padded_masked_copy, (x, out), capability=(10, 3), num_sm=160
+        )
+        cg = bound.config_spec.create_config_generation()
+        seeds = [cfg for _, cfg in cg.seed_flat_config_pairs()]
+    aligned_flat = [
+        cfg
+        for cfg in seeds
+        if cfg.config.get("flatten_loops") == [True]
+        and cfg.config.get("cute_guarded_lanes") is True
+        and cfg.config.get("cute_vector_widths") == [1, 1, 1, 4]
+        and math.prod(cfg.config.get("num_threads") or [1]) == 128
+    ]
+    assert aligned_flat
+    for cfg in aligned_flat:
+        assert cfg.config.get("loop_orders") == [[0, 1, 2, 3]]
+    code = bound.to_code(aligned_flat[0])
+    assert "_cute_load_v8b_if(" in code
+    assert "_cute_store_u16_vec(" in code
+
+
+@pytest.mark.cuda
+def test_flattened_masked_load_full_cta_aligned_gpu_numerics() -> None:
+    x = torch.randn(32, 4, 32, 36, device=DEVICE, dtype=torch.bfloat16)
+    out = torch.empty(32, 4, 32, 40, device=DEVICE, dtype=torch.bfloat16)
+    b = _flat_padded_masked_copy.bind((x, out))
+    cfg = helion.Config(
+        block_sizes=[4, 1, 16, 8],
+        flatten_loops=[True],
+        loop_orders=[[0, 1, 2, 3]],
+        num_threads=[1, 1, 16, 8],
+        cute_vector_widths=[1, 1, 1, 4],
+        cute_lane_layouts=["blocked", "blocked", "blocked", "strided"],
+        cute_guarded_lanes=True,
+        cute_proven_bounds=True,
+    )
+    b.compile_config(cfg)(x, out)
+    expected = torch.nn.functional.pad(x, (0, 4))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def test_looped_int32_reduction_store_stays_scalar() -> None:

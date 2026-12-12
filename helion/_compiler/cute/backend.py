@@ -85,6 +85,7 @@ from .math_templates import argreduce_candidate_expr
 from .math_templates import nan_extremum_expr
 from .packet_flush_names import streaming_store_rendered
 from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
+from .pdl_release import CUTE_PDL_SPREAD_KEY
 from .pdl_release import generic_release_rendered
 from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
@@ -1690,20 +1691,26 @@ class CuteBackend(Backend):
         (``pdl_searched``) and ``config`` leaves it off, at the release
         placement ``auto`` (``CUTE_PDL_RELEASE_DEFAULT``; an inert placement
         the knob-off config names, such as ``none``, would release nothing),
-        which releases a kernel without its own wait and release at entry or
-        from its last wave (``finalist_preference`` reads which off the
-        rendered module)."""
+        and with any inert ``cute_pdl_spread=True`` cleared to ``False`` so
+        turning ``cute_pdl`` on does not unexpectedly inject a shared-memory
+        occupancy pad.  ``auto`` releases a kernel without its own wait and
+        release at entry or from its last wave (``finalist_preference`` reads
+        which off the rendered module)."""
         if config.config.get("cute_pdl") is True or not cls.names_releasing_twins(
             config_spec
         ):
             return None
-        return type(config).from_dict(
-            {
-                **config.config,
-                "cute_pdl": True,
-                "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
-            }
-        )
+        overrides: dict[str, object] = {
+            "cute_pdl": True,
+            "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
+        }
+        # ``cute_pdl_spread`` is inert while ``cute_pdl`` is off; a knob-off
+        # config may carry ``cute_pdl_spread=True`` by chance, which would
+        # suddenly inject a shared-memory occupancy pad once ``cute_pdl`` turns
+        # on and distort the twin's timing.
+        if config.config.get(CUTE_PDL_SPREAD_KEY):
+            overrides[CUTE_PDL_SPREAD_KEY] = False
+        return type(config).from_dict({**config.config, **overrides})
 
     @classmethod
     def finalist_preference(cls, config: Config, source: Callable[[], str]) -> int:

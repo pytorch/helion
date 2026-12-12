@@ -6266,7 +6266,11 @@ def _lead_threads_with_the_packet_axis(
     config_spec: ConfigSpec, config: dict[str, object]
 ) -> None:
     """Under ``cute_guarded_lanes``, keep the packet threads of an N-D packet
-    tile on thread x in the configs the search generates.
+    tile on thread x in the configs the search generates.  Flattened loop
+    groups (``flatten_loops``) are skipped: flattened decoding takes the last
+    entry of ``loop_orders`` as the stride-1 inner axis, so moving the packet
+    block ahead of earlier threaded blocks would take it out of that position
+    and break flattened vectorization.
 
     A tile's threaded blocks take the thread axes in loop order
     (``_thread_axis_map``).  Once the lanes run under their stores' guard a
@@ -6308,11 +6312,23 @@ def _lead_threads_with_the_packet_axis(
     vector_widths = config.get("cute_vector_widths")
     if not isinstance(loop_orders, list) or not isinstance(vector_widths, list):
         return
+    flatten_loops = config.get("flatten_loops")
+    flattened_block_ids: set[int] = set()
+    if isinstance(flatten_loops, list):
+        for flag, fspec in zip(flatten_loops, config_spec.flatten_loops, strict=False):
+            if flag:
+                flattened_block_ids.update(fspec.block_ids)
     contiguous = set(config_spec.pointwise_facts[0].contig_block_ids)
     threaded = _tile_axis_threads(
         config_spec, config, _reduction_axis_block_ids(config_spec)
     )
     for index, order_spec in enumerate(config_spec.loop_orders):
+        # A flattened loop group uses a 1-D thread index and decodes the LAST
+        # entry of ``loop_orders`` as the stride-1 inner axis; moving the
+        # packet block ahead of earlier threaded blocks would take it out of
+        # that position and break flattened inner-row vectorization.
+        if any(block_id in flattened_block_ids for block_id in order_spec.block_ids):
+            continue
         order = loop_orders[index]
         if not isinstance(order, list):
             continue
