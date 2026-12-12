@@ -21,7 +21,6 @@ from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
 from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import base_aligned_for_seed
 from ...jam_grid_lanes import MAX_PRIVATE_CACHE_ELEMENTS
-from ...staged_stores import _MAX_BLOCKS
 from ...staged_stores import PACKET_BYTES
 from ...staged_stores import grid_admitted
 from ...staged_stores import span_layout
@@ -556,11 +555,12 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         # minimum if the grid would exceed ``staged_loads``'s CTA ceiling.
         if packet_bytes not in (4, 8) or (
             pure_batch_ids
-            and math.prod(
-                -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
-                for b in blocks
+            and not grid_admitted(
+                math.prod(
+                    -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
+                    for b in blocks
+                )
             )
-            > _MAX_BLOCKS
         ):
             for block_id in pure_batch_ids:
                 sizes[block_id] = cls._block_size(spec, block_id, 1)
@@ -1041,13 +1041,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     1, spec.block_sizes.block_id_lookup(block_id).min_size
                 )
                 threads[block_id] = 1
-            if (
-                store.batch
-                and math.prod(
+            if store.batch and not grid_admitted(
+                math.prod(
                     -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
                     for b in blocks
                 )
-                > _MAX_BLOCKS
             ):
                 for block_id in store.batch:
                     sizes[block_id] = cls._block_size(spec, block_id, 1)
