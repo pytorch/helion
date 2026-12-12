@@ -5,7 +5,6 @@ import dataclasses
 import logging
 import math
 from typing import TYPE_CHECKING
-from typing import Any
 from typing import TypeGuard
 from typing import cast
 
@@ -20,8 +19,6 @@ from .. import _compat
 from .. import exc
 from .._dist_utils import _resolve_process_group
 from .._utils import indexing_uses_tensor_descriptor
-from ..language import memory_ops
-from ..language.atomic_ops import ATOMIC_OPS
 from .ast_extension import ExtendedAST
 from .ast_extension import create
 from .ast_extension import expr_from_string
@@ -49,7 +46,6 @@ from .device_function import SyncRole
 from .device_function import TensorArg
 from .device_function import TensorDescriptorArg
 from .host_function import HostFunction
-from .loop_dependency_checker import reaches_through_pointers
 from .program_id import _clone_ast_value
 from .program_id import _clone_stmt
 from .program_id import typed_program_id
@@ -60,13 +56,14 @@ from .tile_dependency import CoordinateDomain
 from .tile_dependency import CoordinateRelation
 from .tile_dependency import DenseTaskOrder
 from .tile_dependency import TileDependencyKind
-from .tile_dependency import _access_interval_expression
 from .tile_dependency import _concrete_integer
+from .tile_dependency import _entry_position
 from .tile_dependency import _logical_expression_bounds
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import instantiate_coordinate_domains
 from .tile_dependency import nested_logical_axes
 from .tile_dependency import scatter_operands
+from .tile_dependency import task_interval
 from .tile_dependency import tile_dependency_site_id
 from .tile_strategy import L2GroupingProgramIDs
 from .tile_strategy import TileStrategy
@@ -743,65 +740,75 @@ def _allocation(tensor: torch.Tensor) -> int:
 
 
 def _access_allocations() -> dict[int, int]:
-    """The allocation (``_allocation``) of each tile access of the device IR."""
+    """The allocation (``_allocation``) of each tile access of the device IR
+    that names a tensor (``tile_access_effect``)."""
+    from .device_ir_analysis import tile_access_effect
+    from .loop_dependency_checker import target_tensor
+
     return {
-        access_id: _allocation(node.args[0].meta["val"])
+        access_id: _allocation(tensor)
         for info in HostFunction.current().device_ir.graphs
         for node in info.graph.nodes
         for access_id in node.meta.get(TILE_ACCESS_META, ())
+        if (tensor := target_tensor(tile_access_effect(node, access_id).target))
+        is not None
     }
 
 
-def _written_targets() -> list[Any]:
-    """The targets of this kernel's stores and atomic updates, on any rank,
-    from the device IR (so also in roots the codegen outlines): a tensor's
-    node, or a stack tensor (``reaches_through_pointers``)."""
-    return [
-        node.args[0]
-        for info in HostFunction.current().device_ir.graphs
-        for node in info.graph.nodes
-        if node.target is memory_ops.store or node.target in ATOMIC_OPS
-    ]
+def _launch_writes() -> frozenset[int] | None:
+    """The allocations (``_allocation``) the launch may write or atomically
+    update, on any rank: the write accesses of the barrier walk
+    (``loop_dependency_checker.graph_accesses``: stores, atomics and every
+    tensor an opaque op is given, such as an ``hl.inline_triton`` snippet's)
+    in every graph of the device IR, so also in roots the codegen outlines.
+    None when a write may reach any allocation: through device pointers (a
+    stack tensor's store, an opaque op given a pointer) or to a tensor behind
+    an ambiguous SSA join."""
+    from .loop_dependency_checker import _THROUGH_POINTERS
+    from .loop_dependency_checker import graph_accesses
 
-
-def _written_allocations() -> set[int]:
-    """The allocations this kernel stores to or atomically updates
-    (``_written_targets``)."""
-    return {_allocation(target.meta["val"]) for target in _written_targets()}
+    host = HostFunction.current()
+    graphs = host.device_ir.graphs
+    tensors: dict[int, torch.Tensor] = {}
+    storages = {
+        access.storage
+        for graph_id in range(len(graphs))
+        for access in graph_accesses(graphs, graph_id, tensors=tensors).accesses
+        if access.kind != "read"
+    }
+    written = [tensors[s] for s in storages if s != _THROUGH_POINTERS]
+    if _THROUGH_POINTERS in storages or any(
+        host.compiler_state.ssa_source(tensor) is None for tensor in written
+    ):
+        return None
+    return frozenset(map(_allocation, written))
 
 
 def _read_only_allocations() -> frozenset[int]:
-    """The allocations no access of the launch writes, so no in-kernel wait
-    orders a load of one: the barrier walk's accesses
-    (``loop_dependency_checker.graph_accesses``) only read them, and they are
-    not symmetric memory, which peers' kernels write unordered by this
-    launch.  Empty when a write reaches through pointers (a stack tensor's
-    store, an opaque op given a pointer) or the backend does not order
-    overlapping arguments as one allocation."""
+    """The allocations the launch reads (the barrier walk's accesses,
+    ``loop_dependency_checker.graph_accesses``) and does not write
+    (``_launch_writes``), so no in-kernel wait orders a load of one, and that
+    are not symmetric memory, which peers' kernels write unordered by this
+    launch.  Empty when a write may reach any allocation or the backend does
+    not order overlapping arguments as one allocation."""
     from .loop_dependency_checker import _THROUGH_POINTERS
     from .loop_dependency_checker import graph_accesses
 
     env, host = CompileEnvironment.current(), HostFunction.current()
-    if not env.backend.orders_overlapping_inputs:
+    if (
+        not env.backend.orders_overlapping_inputs
+        or (writes := _launch_writes()) is None
+    ):
         return frozenset()
     tensors: dict[int, torch.Tensor] = {}
-    accesses = [
-        access
+    reads = {
+        _allocation(tensors[access.storage])
         for root in host.device_ir.root_ids
         for access in graph_accesses(
             host.device_ir.graphs, root, tensors=tensors
         ).accesses
-    ]
-    if any(a.storage == _THROUGH_POINTERS and a.kind != "read" for a in accesses):
-        return frozenset()
-    reads, writes = (
-        {
-            _allocation(tensors[a.storage])
-            for a in accesses
-            if (a.kind == "read") == read and a.storage != _THROUGH_POINTERS
-        }
-        for read in (True, False)
-    )
+        if access.kind == "read" and access.storage != _THROUGH_POINTERS
+    }
     state = host.compiler_state
     symmetric = {
         env.input_storage_aliases.get(id(storage), id(storage))
@@ -1117,10 +1124,10 @@ def _token_waits(
         syncs = [s for s in run if "bar.warp.sync" in _asm_text(s)]
         if not syncs or not any(isinstance(s, ast.While) for s in run):
             return None
-        covers = [roles[name].covers for name in _stored_names(syncs)]
-        if None in covers:
-            return None
-        covered = frozenset().union(*cast("list[frozenset[int]]", covers))
+        # Each candidate is a covering wait's (``_covering``).
+        covered = frozenset().union(
+            *(cast("frozenset[int]", roles[n].covers) for n in _stored_names(syncs))
+        )
         if not _threadable(covered, rest, allocations, descriptors):
             return None
         (token,) = _stored_names(syncs[-1:])
@@ -2316,46 +2323,33 @@ def _pushed_share(
         _concrete_integer(extent, description="tagged shape")
         for extent in store.tensor_shape
     ]
-    spans = store.subscript_dense_spans or (None,) * len(store.subscript_dims)
     bounds: list[tuple[int, int]] = []
-    for dim, size in enumerate(shape):
-        if dim not in store.subscript_dims:
-            bounds.append((0, size))
-            continue
-        position = store.subscript_dims.index(dim)
-        block_id = store.subscript_affine_block_ids[position]
-        offset = store.subscript_offsets[position]
-        if store.subscript_is_full_slice[position]:
-            bounds.append((0, size))
-            continue
-        # Whole tiles of the axis: tile c covers [c, c + 1) * block * scale.
-        span = spans[position]
-        if span is None and block_id is not None and offset is not None:
-            span = (
-                (block_id, 1, offset)
-                if store.subscript_index_scales[position] == 1
-                and not store.subscript_is_scalar[position]
-                else None
-            )
-        if span is not None:
-            axis = family.axis(span[0])
-            extent = axis.extent if axis is not None else None
-            if not (
-                axis is not None
-                and axis.canonical_origin
-                and isinstance(extent, int | sympy.Integer)
-                and int(extent) % block_size(span[0]) == 0
-            ):
-                return None
-            bounds.append((span[2], span[2] + int(extent) * span[1]))
-            continue
-        # A static index or vector, e.g. ``start + hl.arange(n)``.
-        static = store.subscript_static_extents[position] or (
-            1 if store.subscript_is_scalar[position] else None
-        )
-        if block_id is not None or offset is None or static is None:
+    for span in store.spans:
+        elements = None if span is None else span.elements(block_size)
+        offset = None if span is None else sympy.sympify(span.offset)
+        if elements is None or offset is None or not offset.is_Integer:
             return None
-        bounds.append((offset, offset + static))
+        # pyrefly: ignore [missing-attribute]
+        if span.axis is None:
+            # The same run in every task: the whole dimension, or a static
+            # index or vector, e.g. ``start + hl.arange(n)``.
+            bounds.append((int(offset), int(offset) + elements))
+            continue
+        # Whole tiles of a root axis: tile c covers offset + [c, c + 1) * elements.
+        # pyrefly: ignore [bad-argument-type]
+        axis = family.axis(span.axis)
+        extent = axis.extent if axis is not None else None
+        if not (
+            axis is not None
+            and axis.canonical_origin
+            and isinstance(extent, int | sympy.Integer)
+            # pyrefly: ignore [bad-argument-type]
+            and int(extent) % block_size(span.axis) == 0
+        ):
+            return None
+        # pyrefly: ignore [bad-argument-type]
+        count = int(extent) // block_size(span.axis)
+        bounds.append((int(offset), int(offset) + count * elements))
     shares = [dim for dim, size in enumerate(shape) if bounds[dim] != (0, size)]
     if len(shares) != 1:
         return None
@@ -2387,8 +2381,10 @@ def _presence_layout(
         len(shape) >= 2
         and 0 < rows <= 32
         and rows & (rows - 1) == 0
-        and store.subscript_dims == tuple(range(len(shape)))
-        and store.subscript_is_full_slice[-2]
+        and (span := store.spans[-2]) is not None
+        and span.whole(rows)
+        # Presence bits name the rows of the value's second-to-last axis.
+        and store.lane_axes[-2:] == (-2, -1)
         and all(
             graph.inband_extent(store, dim, block_size) == 1
             for dim in range(len(shape) - 2)
@@ -2449,7 +2445,8 @@ def _scatter_layout(
     for allocation_id, store in stores.items():
         position = graph.scatter_position(allocation_id)
         assert position is not None
-        index = scatter_operands(device_ir, store)[0][position]
+        subscript = scatter_operands(device_ir, store)[0]
+        index = subscript[_entry_position(subscript, position)]
         assert isinstance(index, torch.fx.Node)
         rows = index.meta["val"]
         assert rows.ndim <= 1, "R10"
@@ -3958,9 +3955,9 @@ def emit_cross_loop_schedule(
         )
         peer_key_ptrs = device_function.triton_persistent_state_args[-1]
 
-    writes_through_pointers = any(
-        reaches_through_pointers(target) for target in _written_targets()
-    )
+    # A write that may reach any allocation (``_launch_writes``) may reach a
+    # covered one no name threads.
+    writes_anywhere = _launch_writes() is None
 
     def descriptors() -> dict[str, int]:
         """Each tensor descriptor's name to the allocation it reaches."""
@@ -3969,14 +3966,18 @@ def emit_cross_loop_schedule(
             for key, arg in device_function._tensor_descriptor_args.items()
         }
 
-    def publishes_to_peers(root: int) -> bool:
-        """Whether ``root`` publishes to other ranks (a peer edge, the done
-        slot or a keyed peer counter)."""
-        return bool(peer_publications(root)) or any(
-            producer.producer_root == root
-            for plan in peer_counter_plans
-            for producer in plan.producers
-        )
+    # The roots that publish to other ranks (a peer edge, the done slot or a
+    # keyed peer counter: peer state exists whenever one does), and every root
+    # a peer edge, the done slot or a keyed peer counter touches.
+    peer_publishers = {
+        *done_roots,
+        *(producer for producer, _consumer in peer_edges),
+        *(p.producer_root for plan in peer_counter_plans for p in plan.producers),
+    }
+    peer_roots = peer_publishers | {
+        *(consumer for _producer, consumer in peer_edges),
+        *(c.consumer_root for plan in peer_counter_plans for c in plan.consumers),
+    }
 
     def peer_key_word(plan: ReadinessCounterPlan, key: str) -> str:
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
@@ -4416,11 +4417,6 @@ def emit_cross_loop_schedule(
                 readiness_consumer.consumer_root, []
             ).append((plan, readiness_consumer))
     # A skipped task must not owe a per-task publication or reorder body PIDs.
-    written_allocations = {
-        access.allocation_id
-        for access in dependency_graph.accesses
-        if access.kind == "store"
-    }
     dependency_kinds = {
         dependency.dependency_id: dependency.kind
         for edge in dependency_graph.edges
@@ -4437,17 +4433,6 @@ def emit_cross_loop_schedule(
     # The allocation of each access (the device IR's view), and of each tensor
     # argument, for placing waits by what statements touch.
     access_allocations = _access_allocations()
-    # The allocations the kernel's host tensors' accesses touch, by whether any
-    # access writes them.
-    accessed_allocations = {
-        written: frozenset(
-            allocation
-            for access_id, allocation in access_allocations.items()
-            if (access := dependency_graph.accesses[access_id]).tensor_name is not None
-            and (access.allocation_id in written_allocations) == written
-        )
-        for written in (False, True)
-    }
     # The allocations each root accesses in order with another root (its side of
     # every dependency it produces): its completion must follow those accesses.
     ordered_allocations: dict[int, set[int]] = {}
@@ -4607,8 +4592,7 @@ def emit_cross_loop_schedule(
             block_size=block_sizes[axis_order[-1]],
             inner_tasks=math.prod(cast("list[int]", inner_counts)),
             variant_names=frozenset({owner.shared_pid_var, strategy.virtual_pid_var}),
-            read_only=accessed_allocations[False] - accessed_allocations[True]
-            | settled_allocations(root),
+            read_only=read_only | settled_allocations(root),
             allocations=argument_allocations,
             # A replicated slab is every CTA's: a task may skip or hoist its
             # receives.
@@ -4679,18 +4663,6 @@ def emit_cross_loop_schedule(
         for access in dependency_graph.accesses
         if dependency_graph.is_inband(access) and access.kind != "store"
     }
-    # Claim groups (``_claim_groups``) among consecutive guarded roots of
-    # claimed dispatch that only synchronize on this rank, each group one claim
-    # counter (its first root's, which claims its tasks itself): a single-wave
-    # root may join a group behind a claimed one.
-    peer_counter_roots = {
-        endpoint
-        for plan in peer_counter_plans
-        for endpoint in (
-            *(producer.producer_root for producer in plan.producers),
-            *(consumer.consumer_root for consumer in plan.consumers),
-        )
-    }
     # A trigger between loops (``hl.pdl_launch_dependents()``) runs at the
     # block of its root (or the first resident one after it), a code prefetch
     # (``hl.prefetch_code()``) at its root's.
@@ -4707,6 +4679,10 @@ def emit_cross_loop_schedule(
         pdl_trigger_root,
         *CompileEnvironment.current().prefetch_code_sites,
     }
+    # Claim groups (``_claim_groups``) among consecutive guarded roots of
+    # claimed dispatch that only synchronize on this rank, each group one claim
+    # counter (its first root's, which claims its tasks itself): a single-wave
+    # root may join a group behind a claimed one.
     claim_runs: list[list[int]] = [[]]
     for root in static_pipeline_plan.resident_roots:
         if root in between_roots and claim_runs[-1]:
@@ -4716,9 +4692,7 @@ def emit_cross_loop_schedule(
             dispatch_mode == "claimed"
             and root in guarded_extents
             and root not in deferred_releases
-            and not any(root in edge for edge in peer_edges)
-            and root not in done_roots
-            and root not in peer_counter_roots
+            and root not in peer_roots
             and root not in inband_consumer_roots
             and (peer is None or root not in peer.scatter_roots)
         ):
@@ -5701,7 +5675,7 @@ def emit_cross_loop_schedule(
                 ]
                 if (
                     covered
-                    and not writes_through_pointers
+                    and not writes_anywhere
                     and _threadable(
                         covered, root_body, argument_allocations, descriptors()
                     )
@@ -5821,7 +5795,7 @@ def emit_cross_loop_schedule(
         write_guard = _write_guard(tile_body)
         transitive = (
             root in superseding_roots
-            or publishes_to_peers(root)
+            or root in peer_publishers
             or any(
                 plan.continuation_consumer is not None
                 for plan, _consumer in (
@@ -6181,10 +6155,8 @@ def emit_cross_loop_schedule(
         """The row presence word of the tile a task (``coordinates``) of the
         store's root pushes into the mirror (T1: one tile per task)."""
         first: sympy.Expr = sympy.Integer(0)
-        for position, dim in enumerate(store.subscript_dims):
-            interval = _access_interval_expression(
-                store, position=position, domain=root_domains[store.root]
-            )
+        for dim in range(len(store.tensor_shape)):
+            interval = task_interval(store, dim, root_domains[store.root])
             if interval is None:
                 raise TaggedPeerFallback(
                     f"T4: {store.tensor_name}: a skipped task's tile is unknown"
@@ -6320,11 +6292,10 @@ def emit_cross_loop_schedule(
     ) -> bool:
         """Whether one vector can render the producer's arrivals: a total
         single-piece key map over a single-piece task order."""
-        keys = readiness_producer.incidence.keys_by_item
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
         execution = static_pipeline_plan.execution_orders[root].tasks_by_ordinal
         return (
-            keys is not None
-            and len(keys.pieces) == 1
+            len(keys.pieces) == 1
             and len(execution.pieces) == 1
             and keys.is_total_function()
         )
@@ -6339,13 +6310,12 @@ def emit_cross_loop_schedule(
         inner = guarded_extents[root].inner_tasks
         execution = static_pipeline_plan.execution_orders[root]
         task_count = execution.task_count
-        count = readiness_producer.incidence.count_by_key
-        bounds = None if count is None else count.value_bounds()
-        keys = readiness_producer.incidence.keys_by_item
+        count = cast("CoordinateRelation", readiness_producer.incidence.count_by_key)
+        bounds = count.value_bounds()
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
         if (
             bounds is None
             or bounds[0] != bounds[1]
-            or keys is None
             or task_count % inner
             or not isinstance(keys.target_domain.size, int)
         ):
@@ -6380,7 +6350,9 @@ def emit_cross_loop_schedule(
     ) -> list[ast.stmt]:
         """One vector add of the root's guard-skipped arrivals on the plan's
         keys: per key in closed form by one worker (lane 0, after its waits),
-        else over each worker's skipped tasks in chunks of up to 128."""
+        else over each worker's skipped tasks in chunks of up to 128.  Every
+        cluster's workers arrive: a guarded root is no replicated producer (C2)."""
+        assert root not in replicated_producers
         segment_begin = static_pipeline_plan.static_base(root)
         keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
         # A skipped task writes nothing: its arrivals release only where the
@@ -6395,7 +6367,7 @@ def emit_cross_loop_schedule(
                     ast.If,
                     test=expr_from_string(
                         _both(
-                            _both(f"({root_lane(root)}) == 0", first_cluster(root)),
+                            f"({root_lane(root)}) == 0",
                             f"({per_key}) > 0",
                         )
                     ),
@@ -6423,8 +6395,6 @@ def emit_cross_loop_schedule(
             trusted_total_point_map=True,
         )
         mask = f"{tasks} < {segment_end}"
-        if first_cluster(root) != "True":
-            mask = f"({mask}) & ({first_cluster(root)})"
         return [
             create(
                 ast.For,
@@ -6505,16 +6475,10 @@ def emit_cross_loop_schedule(
         ] = []
         lanes = 0
         for plan, producer in counters:
-            try:
-                size = plan.readiness_key_domain.size
-            except ValueError:
-                return None
+            # Every counter's size is concrete (its state offset is).
+            size = plan.readiness_key_domain.size
             last = producer.incidence.items_by_key.last_ordinal_by_source(order)
-            if (
-                plan.continuation_consumer is not None
-                or not isinstance(size, int)
-                or last is None
-            ):
+            if plan.continuation_consumer is not None or last is None:
                 return None
             held.append((plan, producer, lanes, last))
             lanes += size
@@ -6557,9 +6521,7 @@ def emit_cross_loop_schedule(
         positions past it: the largest lag last(key(p)) - p over the root's
         task order, bounded symbolically (``n // d`` rewritten as
         ``(n - n mod d) / d`` so the ordinal cancels)."""
-        keys = producer.incidence.keys_by_item
-        if keys is None:
-            return False
+        keys = cast("CoordinateRelation", producer.incidence.keys_by_item)
         execution = static_pipeline_plan.execution_orders[root]
         by_ordinal = execution.tasks_by_ordinal.then(keys)
         lasts = None if by_ordinal is None else by_ordinal.then(last)
@@ -7017,21 +6979,15 @@ def emit_cross_loop_schedule(
         # Its per-task waits become token waits where one issued ahead of the
         # tasks before it cannot deadlock (DESIGN_waitform 3.3): no counter
         # shared with other ranks (deferred releases are WS or peer roots).
-        # Claimed loops keep their code (never pipelined).  A write through
-        # device pointers may reach a covered allocation no name threads.
+        # Claimed loops keep their code (never pipelined), nor do kernels
+        # whose writes may reach any allocation (``writes_anywhere``).
         token_form = (
             task_loop_pipelined
-            and not writes_through_pointers
+            and not writes_anywhere
             and not claimed
             and root not in claim_group_of
             and root not in ws_roots
-            and not publishes_to_peers(root)
-            and not any(consumer == root for _producer, consumer in peer_edges)
-            and not any(
-                root == consumer.consumer_root
-                for plan in peer_counter_plans
-                for consumer in plan.consumers
-            )
+            and root not in peer_roots
         )
 
         def before_task_loop(covered: frozenset[int] | None) -> bool:

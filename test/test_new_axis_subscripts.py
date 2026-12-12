@@ -147,15 +147,15 @@ def _doubled_then_bias_new_axes(x: torch.Tensor, bias: torch.Tensor) -> torch.Te
 
 
 def _dims(access: TileAccess) -> tuple[object, ...]:
+    """What ``access`` indexes along each dim of its tensor: its span, and the
+    dims that a datum or a scalar indexes (``memory_op_spans`` /
+    ``memory_op_lanes``); not the axes of its value, which new axes move."""
     return (
         access.kind,
         access.tensor_name,
-        access.subscript_dims,
-        access.subscript_affine_block_ids,
-        access.subscript_index_scales,
-        access.subscript_offsets,
-        access.subscript_is_scalar,
-        access.subscript_is_full_slice,
+        access.spans,
+        access.data_dims,
+        access.point_dims,
     )
 
 
@@ -164,7 +164,7 @@ def test_accesses_under_new_axes_name_the_dims_they_index() -> None:
     """Every access of the kernel with new axes in its subscripts is the
     access of the kernel without them: each tile on the dim it indexes."""
     args = (torch.empty(4, 16, 64), torch.empty(64))
-    accesses = []
+    accesses, lanes = [], []
     for fn in (_doubled_then_bias, _doubled_then_bias_new_axes):
         bound = cpu_bind(
             helion.kernel(fn, static_shapes=True, autotune_effort="none"), args
@@ -172,19 +172,25 @@ def test_accesses_under_new_axes_name_the_dims_they_index() -> None:
         graph = bound.host_function.device_ir.tile_dependency_graph
         assert graph is not None
         accesses.append([_dims(access) for access in graph.accesses])
+        lanes.append([access.lane_axes for access in graph.accesses])
     plain, new_axes = accesses
     assert new_axes == plain
     batch, rows, columns = range(3)
-    assert plain[1] == (
+    kind, name, spans, data_dims, point_dims = plain[1]
+    assert (kind, name, data_dims, point_dims) == (
         "store",
         "tmp",
-        (0, 1, 2),
-        (batch, rows, columns),
-        (1, 1, 1),
-        (0, 0, 0),
-        (False, False, False),
-        (False, False, False),
+        frozenset(),
+        frozenset(),
     )
+    assert [
+        span is not None and span.is_tile(axis)
+        for span, axis in zip(spans, (batch, rows, columns), strict=True)
+    ] == [True] * 3
+    # Each dim's lanes run along its own axis of the value, which the new axes
+    # move: ``tmp[tile_b, None, tile_m, tile_n, None]`` (the load of tmp).
+    assert lanes[0][2] == (-3, -2, -1)
+    assert lanes[1][2] == (-5, -3, -2)
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
@@ -267,7 +273,6 @@ def test_a_scatter_under_a_new_axis_keeps_its_peer_counters(fake_group: str) -> 
         found.append(
             (
                 _dims(store),
-                store.subscript_dense_spans,
                 graph.is_inband(store),
                 graph.scatter_position(store.allocation_id),
                 [
@@ -282,13 +287,13 @@ def test_a_scatter_under_a_new_axis_keeps_its_peer_counters(fake_group: str) -> 
             )
         )
     plain, leading, trailing = found
-    assert plain[2:4] == (True, 0)
+    assert plain[1:3] == (True, 0)
     for new_axis in (leading, trailing):
         # The same access, on another transport.
-        assert new_axis[:2] == plain[:2]
-        assert new_axis[2:4] == (False, None)
-        assert set(new_axis[4]) == {"counter", "peer_counter"}
-        assert new_axis[5:] == (0, 0, 0)
+        assert new_axis[0] == plain[0]
+        assert new_axis[1:3] == (False, None)
+        assert set(new_axis[3]) == {"counter", "peer_counter"}
+        assert new_axis[4:] == (0, 0, 0)
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)

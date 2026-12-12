@@ -34,6 +34,7 @@ from helion._testing import TestCase
 from helion._testing import skipIfRefEager
 from helion._testing.distributed_kernels import TAGGED_RING
 from helion._testing.distributed_kernels import fake_group as fake_group
+from helion._testing.distributed_kernels import remote_views
 from helion._testing.distributed_kernels import scatter_ring_kernel
 from helion._testing.distributed_kernels import tagged_ring_exchange_kernel
 from helion._testing.gluon_kernels import crossed_parts
@@ -645,6 +646,53 @@ def _row_gather(x: torch.Tensor, gathered: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _rotated_row_gather(
+    x: torch.Tensor, gathered: torch.Tensor, rotate: hl.constexpr
+) -> torch.Tensor:
+    """``_row_gather`` in parts of 256 whose producer's lanes take its part's
+    columns rotated by one (``rotate``): the same elements a task, in another
+    lane order."""
+    rows, hidden = x.size()
+    out = torch.empty_like(x)
+    for tile_t, tile_n in hl.tile([rows, hidden], block_size=[1, 256]):
+        if rotate:
+            cols = tile_n.begin + (hl.arange(256) + 1) % 256
+            gathered[tile_t.begin, cols] = x[tile_t.begin, cols] * 2.0
+        else:
+            gathered[tile_t.begin, tile_n] = x[tile_t.begin, tile_n] * 2.0
+    for tile_t, tile_n in hl.tile([rows, hidden], block_size=[1, 256]):
+        row = gathered[tile_t.begin, :]
+        out[tile_t.begin, tile_n] = x[tile_t.begin, tile_n] * torch.sum(row)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _split_k_parts_every_other(
+    x: torch.Tensor, w4: torch.Tensor, part: torch.Tensor
+) -> torch.Tensor:
+    """``split_k_parts`` whose reducing root sums every other block's parts
+    (at the first block of each tile of two): a scalar index two blocks a
+    task."""
+    t, k = x.size()
+    blocks, steps, rows, block_k = w4.size()
+    splits = part.size(0)
+    out = torch.zeros([t, blocks * rows], dtype=torch.float32, device=x.device)
+    out3 = out.view(t, blocks, rows)
+    part4 = part.view(splits, t, blocks, rows)
+    x3 = x.view(t, steps, block_k)
+    k_len = k // splits
+    for tile_s, tile_b in hl.tile([splits, blocks], block_size=[1, 1]):
+        acc = hl.zeros([rows, t], dtype=torch.float32)
+        for tile_k in hl.tile(k_len, block_size=block_k):
+            kb = (tile_s.begin * k_len + tile_k.begin) // block_k
+            acc = hl.dot(w4[tile_b.begin, kb, :, :], x3[:, kb, :].T, acc=acc)
+        part4[tile_s.begin, :, tile_b.begin, :] = acc.T
+    for tile_c in hl.tile(blocks, block_size=2):
+        out3[:, tile_c.begin, :] = torch.sum(part4[:, :, tile_c.begin, :], dim=0)
+    return out
+
+
 def _split_k_inputs(
     t: int = 16, splits: int = 2, part_dtype: torch.dtype = torch.float32
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1041,6 +1089,36 @@ class TestDsmem(TestCase):
             )
         self.assertRegex(code, r"(?m)cluster_send\(.*, 2, 0, 1\)$")
         self.assertRegex(code, r"(?m)cluster_recv\(.*, 4\)$")
+
+    def test_a_send_packs_only_lanes_in_order(self) -> None:
+        """A producer whose lanes take its tile's columns out of order sends
+        one element a thread (a wider send packs neighboring lanes at the
+        first one's offset); in order, two."""
+        x = torch.empty([32, 1024])
+        config = {
+            "pid_type": "persistent_blocked",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+            "cross_loop_pipeline": "static",
+            "cross_loop_dsmem": [True],
+        }
+        for rotate, vec in ((True, 1), (False, 2)):
+            _rotated_row_gather.reset()
+            with gluon_cpu_codegen():
+                bound = _rotated_row_gather.bind((x, torch.empty_like(x), rotate))
+                code = bound.to_triton_code(helion.Config(**config))
+            self.assertRegex(code, rf"(?m)cluster_send\(.*, 8, {vec}, 0, 1\)$")
+
+    def test_a_scalar_index_is_one_element(self) -> None:
+        """A scalar index is one element of its dimension whatever its value
+        (a tile's begin two blocks a task): the slab normalize evaluates is
+        ``split_k_parts``' (C1 reads no position of a single element)."""
+        args = _split_k_inputs()
+        with gluon_cpu_codegen():
+            slabs = _split_k_parts_every_other.bind(args).config_spec
+            expected = split_k_parts.bind(args).config_spec
+        self.assertIsNotNone(slabs.cross_loop_dsmem_slabs[0])
+        self.assertEqual(slabs.cross_loop_dsmem_slabs, expected.cross_loop_dsmem_slabs)
 
     def test_kernel_keys_its_compile(self) -> None:
         """Triton keys each compile by the kernel's code and the functions it
@@ -1805,6 +1883,108 @@ class TestRingTimeline(TestCase):
         lines = [line for line in code.splitlines() if "# src[" not in line]
         (ready,) = [i for i, line in enumerate(lines) if "* 4 + 2)" in line]
         self.assertRegex(lines[ready - 1], r"inband_word\w*, .* = tl\.inline_asm")
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
+def _tagged_literal_runs_kernel(
+    z: torch.Tensor,
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    s: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    rank: hl.constexpr,
+    rotate: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``tagged_ring_exchange_kernel`` whose consumer reads its K steps as
+    runs of a literal 64 from each tile's begin (its block a config's); with
+    ``rotate``, the push to rank 1 takes the same columns in another lane
+    order."""
+    z_peers = remote_views(z, group_name)
+    peers = remote_views(symm, group_name)
+    out = torch.empty([z.size(0), w.size(1)], dtype=torch.float32, device=z.device)
+    total = torch.empty_like(s)
+    k = x.size(1)
+    for tile_m in hl.tile(x.size(0)):
+        rows = x[tile_m, :]
+        for peer, z_peer in enumerate(z_peers):
+            if rotate and peer == 1:
+                cols = (hl.arange(k) + 1) % k
+                # pyrefly: ignore [unsupported-operation]
+                z_peer[tile_m, rank * k + cols] = x[tile_m, cols]
+            else:
+                # pyrefly: ignore [unsupported-operation]
+                z_peer[tile_m, rank * k + hl.arange(k)] = rows
+    for tile in hl.tile(s.size(0)):
+        symm[tile] = s[tile]
+    for tile in hl.tile(s.size(0)):
+        acc = hl.zeros([tile], dtype=s.dtype)
+        for peer in peers:
+            acc = acc + peer[tile]
+        total[tile] = acc
+    for tile_m, tile_n in hl.tile([z.size(0), w.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(z.size(1)):
+            run = z[tile_m, tile_k.begin + hl.arange(64)]
+            acc = hl.dot(run, w[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc
+    return out, total
+
+
+@pytest.mark.usefixtures("fake_group")
+class TestTaggedRuns(TestCase):
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_run_tiles_its_dim_at_the_config_block(self) -> None:
+        """T6 reads each task's runs at the config's block sizes: runs of 64
+        from tile begins 64 apart tile z's columns, so the consumer polls its
+        copy of z through the ring (two tagged loads)."""
+        world, m, k, n = 4, 128, 64, 128
+        bf16 = torch.bfloat16
+        args = (
+            torch.zeros(m, world * k, dtype=bf16),
+            torch.zeros(256),
+            torch.ones(m, k, dtype=bf16),
+            torch.ones(world * k, n, dtype=bf16),
+            torch.zeros(256),
+            dist.group.WORLD.group_name,
+            0,
+            False,
+        )
+        _tagged_literal_runs_kernel.reset()
+        with gluon_cpu_codegen():
+            bound = _tagged_literal_runs_kernel.bind(args)
+            config = bound.config_spec.default_config().config
+            config.pop("range_warp_specializes", None)
+            ring = {**config, **TAGGED_RING}
+            ring["block_sizes"] = TAGGED_RING["block_sizes"][
+                : len(config["block_sizes"])
+            ]
+            code = bound.to_triton_code(helion.Config(**ring))
+        self.assertEqual(code.count("_helion_ring.tagged_load("), 2)
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_every_push_takes_one_lane_order(self) -> None:
+        """Mirror words pack the lanes of rank 0's push (T7): a push to
+        another rank whose lanes take the same columns in another order is no
+        push of the same tile (T1)."""
+        world, m, k, n = 4, 128, 64, 128
+        bf16 = torch.bfloat16
+        for rotate, tagged in ((False, 1), (True, 0)):
+            args = (
+                torch.zeros(m, world * k, dtype=bf16),
+                torch.zeros(256),
+                torch.ones(m, k, dtype=bf16),
+                torch.ones(world * k, n, dtype=bf16),
+                torch.zeros(256),
+                dist.group.WORLD.group_name,
+                0,
+                rotate,
+            )
+            _tagged_literal_runs_kernel.reset()
+            with self.subTest(rotate=rotate), gluon_cpu_codegen():
+                bound = _tagged_literal_runs_kernel.bind(args)
+                graph = bound.host_function.device_ir.tile_dependency_graph
+                self.assertEqual(len(graph.tagged_candidate_ids), tagged)
 
 
 class TestPartitionStamps(TestCase):
@@ -3022,6 +3202,113 @@ class TestReadOnlyPrologues(TestCase):
             wait = root.index("while tile_dependency_")
             fill = root.index("_helion_gluon.pipe_alloc(ids")
             self.assertEqual(fill > wait, written, code)
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _snippet_then_mm(
+    x: torch.Tensor, w: torch.Tensor, write: hl.constexpr
+) -> torch.Tensor:
+    """With ``write``, an ``hl.inline_triton`` snippet stores into ``w`` (given
+    its pointer) ahead of the K loop whose dot reads ``w``."""
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        if write:
+            hl.inline_triton(
+                "tl.store({0} + {1}, {2})",
+                args=(w, tile_n.index, x[tile_m.begin, tile_n]),
+                output_like=None,
+            )
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _snippet_in_root(
+    x: torch.Tensor, w: torch.Tensor, v: torch.Tensor, writer: hl.constexpr
+) -> torch.Tensor:
+    """Two roots of K-loop dots, the second's over ``w``; the root ``writer``
+    (0 or 1, else neither) first stores into ``w`` by an ``hl.inline_triton``
+    snippet given its pointer."""
+    m, k = x.size()
+    n = w.size(1)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        if writer == 0:
+            hl.inline_triton(
+                "tl.store({0} + {1}, {2})",
+                args=(w, tile_n.index, x[tile_m.begin, tile_n]),
+                output_like=None,
+            )
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], v[tile_k, tile_n], acc=acc)
+        y[tile_m, tile_n] = acc.to(x.dtype)
+    for tile_m, tile_n in hl.tile([m, n]):
+        if writer == 1:
+            hl.inline_triton(
+                "tl.store({0} + {1}, {2})",
+                args=(w, tile_n.index, x[tile_m.begin, tile_n]),
+                output_like=None,
+            )
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc + y[tile_m, tile_n]
+    return out
+
+
+class TestOpaqueWrites(TestCase):
+    @skipIfRefEager("checks generated code")
+    def test_a_snippet_write_keeps_its_tensor_off_the_ungated_ring(self) -> None:
+        """A snippet may write every tensor it is given
+        (``opaque_access_target``): a ring producer streaming ``w`` ungated
+        would race the body's store into it, so ``w`` stays a plain load
+        (``_launch_writes``) behind a proxy fence; unwritten, it streams on
+        the ring."""
+        x = torch.empty([256, 1024], dtype=torch.bfloat16)
+        w = torch.empty([1024, 256], dtype=torch.bfloat16)
+        config = helion.Config(**_RING, block_sizes=[128, 128, 64], num_warps=4)
+        for write in (False, True):
+            with gluon_cpu_codegen():
+                code = _snippet_then_mm.bind((x, w, write)).to_triton_code(config)
+            self.assertIn("ring_put(", code)
+            self.assertEqual("w_ring_desc" in code, not write, code)
+            self.assertEqual("fence.proxy.async.global" in code, write, code)
+
+    @skipIfRefEager("checks generated code")
+    def test_a_snippet_write_orders_the_roots_streaming_its_tensor(self) -> None:
+        """A snippet's tensors are tile accesses of its root, read and written
+        anywhere (``memory_effects``): written by the other root, ``w``
+        streams on a gated ring (behind the dependency waits); written by its
+        own root, it is a plain load; unwritten, an ungated ring."""
+        x = torch.empty([256, 1024], dtype=torch.bfloat16)
+        w = torch.empty([1024, 128], dtype=torch.bfloat16)
+        for writer, gated in ((None, [False]), (0, [True]), (1, [])):
+            with gluon_cpu_codegen():
+                bound = _snippet_in_root.bind((x, w, w, writer))
+                slots = len(bound.config_spec.range_warp_specialize)
+                code = bound.to_triton_code(
+                    helion.Config(
+                        **_RING,
+                        block_sizes=[128, 128, 64, 128, 128, 64],
+                        num_warps=4,
+                        range_warp_specializes=[True] * slots,
+                        cross_loop_pipeline="static",
+                    )
+                )
+            # Whether each producer streaming w spins on a counter first.
+            puts = [
+                "ld.acquire" in body[: body.index("w_ring_desc, (")]
+                for body in _bodies(code).values()
+                if "w_ring_desc, (" in body
+            ]
+            self.assertEqual(puts, gated, code)
 
 
 class TestBodyPipeline(TestCase):
