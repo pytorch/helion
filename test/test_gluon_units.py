@@ -42,6 +42,7 @@ from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import gated_wy_beside_scaled_vx
 from helion._testing.gluon_kernels import gated_wy_then_scaled_vx
 from helion._testing.gluon_kernels import gathered_attention
+from helion._testing.gluon_kernels import live_barrier_chain
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
@@ -61,6 +62,7 @@ from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as _RING
 from helion._testing.triton_codegen import gluon_cpu_codegen
 from helion._testing.triton_codegen import gluon_tail_ring_config
+from helion._testing.triton_codegen import phase_starts
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -69,6 +71,7 @@ if _get_backend() != "triton" or not gluon_api_available():
         "the gluon backend's units run in the triton lane on Triton >= 3.8"
     )
 
+from helion._compiler import cross_loop_codegen
 from helion._compiler import cross_loop_dsmem
 from helion._compiler import loop_dependency_checker
 from helion._compiler.cross_loop_codegen import _allocation
@@ -2513,7 +2516,7 @@ class TestWorkerRegisters(TestCase):
 
     def test_tagged_pollers_take_only_what_the_body_leaves(self) -> None:
         """Tagged pollers start at their floor; the ring keeps them only beside
-        a body they leave its cap (``RingLowering.emit``)."""
+        a body they leave its cap (``_Region.registers``)."""
 
         # Two pollers (the gated producer and one added) beside the weights
         # producer and the MMA side; a 4-warp body stays at the cap.
@@ -2641,10 +2644,12 @@ class TestWorkerRegisters(TestCase):
         self.assertEqual(list(_worker_budgets(code).values()), [(4, 128), (1, 120)])
         self.assertEqual(list(_worker_budgets(manual).values()), [(4, 88), (1, 24)])
 
-    def test_pins_pack_for_the_body(self) -> None:
+    def test_pins_pack_for_the_body_and_bodies_share_one_budget(self) -> None:
         """Pinned budgets keep their values and pack, within each warp count,
-        in the order that leaves the body the most; warpgroups without pins
-        still grow."""
+        in the order that leaves the body the most; idle-only warpgroups still
+        grow.  Several bodies (body groups' workers, the default partition idle)
+        take one budget, the most beside which the default keeps setmaxnreg's
+        minimum."""
 
         ring = [(2, False), (2, False), (2, False), (4, True)]
         # Given in this order the pins would leave the body 16 (below
@@ -2659,11 +2664,23 @@ class TestWorkerRegisters(TestCase):
         claimed = [*ring, (1, False)]
         pins = [24, 24, 48, 216, 240]
         self.assertEqual(gluon_ring._allocate(4, claimed, pins, [True] * 5)[2], 32)
-        # A warpgroup without pins beside pinned ones grows into the surplus.
+        # An idle warpgroup beside pinned ones grows into the surplus.
         _, regs, body = gluon_ring._allocate(
             4, [*ring, (4, False)], [40, 40, 40, 48, 24], [True] * 4 + [False]
         )
         self.assertEqual((regs, body), ([48, 96, 40, 40, 40], 256))
+        # Two body groups: each a 4-warp body worker, at one budget, the most
+        # beside which the idle default partition keeps 24 (168 would not).
+        groups = [(4, False), (2, False), (4, True), (4, False), (2, False), (4, True)]
+        self.assertEqual(
+            gluon_ring._allocate(
+                4, groups, [24, 40, 48, 24, 40, 48], [False] * 6, 1, None, (0, 3)
+            ),
+            ([0, 1, 2, 3, 4, 5], [160, 40, 48, 160, 40, 48], 160),
+        )
+        for bodies, default in ((160, 24), (168, 8)):
+            regs = [bodies, 40, 48, bodies, 40, 48]
+            self.assertEqual(gluon_ring._body_registers(4, groups, regs), default)
 
     def test_a_step_waits_once_per_block(self) -> None:
         """Every operand of a step shares the slot's full barrier: only the
@@ -3739,6 +3756,328 @@ class TestBodyPipeline(TestCase):
                     r"pipe_alloc\(.*, (\d+), (?:True|False), True\)", code
                 )
                 self.assertEqual(depths, [str(stages or 4)] * 2, msg=f"stages={stages}")
+
+
+def _regions(code: str) -> list[tuple[list[str], list[int], list[int]]]:
+    """Each ``gl.warp_specialize`` call's functions (the body first), worker
+    warps and budgets, in the order the kernel runs them."""
+    calls = sorted(
+        (
+            node
+            for node in ast.walk(ast.parse(code))
+            if isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "gl.warp_specialize"
+        ),
+        key=lambda node: node.lineno,
+    )
+    return [
+        (
+            [
+                ast.unparse(cast("ast.Tuple", task).elts[0])
+                for task in cast("ast.List", call.args[0]).elts
+            ],
+            ast.literal_eval(call.args[1]),
+            ast.literal_eval(call.args[2]),
+        )
+        for call in calls
+    ]
+
+
+def _phase_code(bound: BoundKernel, config: dict[str, Any], cut: set[int]) -> str:
+    """``bound``'s code under ``config``, a phase region starting at each root of
+    ``cut``."""
+    with gluon_cpu_codegen(), phase_starts(cut):
+        return bound.to_triton_code(helion.Config(**config))
+
+
+def _mm_then_mm_ring() -> tuple[BoundKernel, dict[str, Any]]:
+    args = (
+        torch.empty([128, 8192], dtype=torch.bfloat16),
+        torch.empty([8192, 128], dtype=torch.bfloat16),
+        torch.empty([128, 128], dtype=torch.bfloat16),
+    )
+    with gluon_cpu_codegen():
+        bound = mm_then_mm.bind(args)
+    slots = len(bound.config_spec.range_warp_specialize)
+    return bound, {
+        **_RING,
+        "block_sizes": [128, 128, 64, 128, 64, 64],
+        "num_warps": 4,
+        "range_warp_specializes": [True] * slots,
+    }
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _two_nvfp4_mm(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    c: torch.Tensor,
+    c_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A copy of ``b``, then two NVFP4 dots of it (``a`` and ``c`` on the left),
+    on one channel kind: their block scales share its slots' kind."""
+    n, m = a.size(0), b.size(1)
+    out = torch.empty([n, m], dtype=torch.float32, device=a.device)
+    out2 = torch.empty([n, m], dtype=torch.float32, device=a.device)
+    bb = torch.empty_like(b)
+    for tile_r, tile_c in hl.tile(b.size()):
+        bb[tile_r, tile_c] = b[tile_r, tile_c]
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for kk in hl.grid(b.size(0) // 128):
+            acc = hl.dot_scaled(
+                a[tile_n, hl.arange(128) + kk * 128],
+                a_scale[tile_n, hl.arange(16) + kk * 16],
+                "e2m1",
+                bb[hl.arange(128) + kk * 128, tile_m],
+                b_scale[tile_m, hl.arange(16) + kk * 16],
+                "e2m1",
+                acc=acc,
+            )
+        out[tile_n, tile_m] = acc
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for kk in hl.grid(b.size(0) // 128):
+            acc = hl.dot_scaled(
+                c[tile_n, hl.arange(128) + kk * 128],
+                c_scale[tile_n, hl.arange(16) + kk * 16],
+                "e2m1",
+                bb[hl.arange(128) + kk * 128, tile_m],
+                b_scale[tile_m, hl.arange(16) + kk * 16],
+                "e2m1",
+                acc=acc,
+            )
+        out2[tile_n, tile_m] = acc
+    return out, out2
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+class TestPhaseRegions(TestCase):
+    def test_regions_run_in_order(self) -> None:
+        """A phase region starting at the second root: the kernel runs two
+        warp-specialized regions in order.  Every partition of the first drains
+        the channels it steps, then fences its asynchronous work; the kernel
+        retires the first region's barriers; every partition of the second
+        starts after the join's fence.  The second region's channels, buffers
+        and accumulators are named after the first's, and each region fills to
+        the widest one's warpgroups with idle partitions, which take registers
+        the body cannot (here above setmaxnreg's minimum, at which ptxas would
+        spill the values every partition keeps from the kernel's entry).  The
+        first region reads the launch state (its body returns it), the second
+        takes it, and the kernel finishes it after both."""
+        bound, ring = _mm_then_mm_ring()
+        code = _phase_code(bound, {**ring, "cross_loop_pipeline": "dynamic"}, {1})
+        (first, warps0, regs0), (second, warps1, regs1) = _regions(code)
+        self.assertEqual(first[0], "_helion_mm_then_mm_body")
+        self.assertEqual(second[0], "_helion_mm_then_mm_p1_body")
+        self.assertEqual(sum(warps0), sum(warps1))
+        self.assertEqual(sum(warps0) % 4, 0)
+        for names, regs in ((first, regs0), (second, regs1)):
+            idle = [r for n, r in zip(names[1:], regs, strict=True) if "idle" in n]
+            self.assertGreater(min(idle, default=64), 24)
+        bodies = _bodies(code)
+        drain = "_helion_ring.ring_drain(_helion_ring_empty0, _helion_ring_step0"
+        for name in first:
+            if "idle" in name:
+                continue
+            body = bodies[name]
+            self.assertIn("_helion_ring.phase_exit()", body)
+            if name.endswith(("producer0", "mma")):
+                self.assertLess(body.index(drain), body.index("phase_exit()"))
+        for name in second:
+            if "idle" not in name:
+                self.assertTrue(
+                    bodies[name].startswith("_helion_ring.phase_entry()"), name
+                )
+        shell = bodies["_helion_mm_then_mm"]
+        specialize, retire, finish = (
+            shell.index(s)
+            for s in (
+                "tile_dependency_epoch, = gl.warp_specialize(",
+                "_helion_ring.ring_retire(_helion_ring_full0, _helion_ring_S0)",
+                "_helion_mm_then_mm_finish(",
+            )
+        )
+        later = shell.index("gl.warp_specialize(", retire)
+        self.assertLess(specialize, retire)
+        self.assertLess(later, finish)
+        self.assertIn("_helion_ring_full1 = _helion_ring.ring_barriers(", shell)
+        # The second region's accumulator ring has names of its own; its
+        # barriers initialize at the kernel's entry, the first region's beside.
+        self.assertIn("_helion_acc1_p1 = _helion_gluon.acc_buffers(", shell)
+        self.assertLess(shell.index("_helion_acc_full1_p1 = "), specialize)
+        self.assertIn("_helion_ring_S1 = tl.constexpr(2)", code)
+        self.assertIn("tile_dependency_epoch)", shell[later:finish])
+        # One region: the cut's statements leave no trace.
+        with gluon_cpu_codegen():
+            plain = bound.to_triton_code(helion.Config(**ring))
+        self.assertEqual(len(_regions(plain)), 1)
+        self.assertNotIn("phase_", plain)
+        self.assertNotIn("ring_retire", plain)
+
+    def test_later_regions_are_pipelined(self) -> None:
+        """A later region's body takes the pipelining pass the kernel's body
+        (the first region's) takes."""
+        bound, ring = _mm_then_mm_ring()
+        pipeline = GluonBackend.pipeline_loops
+        heads: list[str] = []
+
+        def recording(
+            backend: GluonBackend, body: list[ast.stmt], device_function: object
+        ) -> list[ast.stmt]:
+            heads.extend(ast.unparse(body[0]) for _ in body[:1])
+            return pipeline(backend, body, device_function)  # pyrefly: ignore [bad-argument-type]
+
+        with patch.object(GluonBackend, "pipeline_loops", recording):
+            _phase_code(bound, {**ring, "cross_loop_pipeline": "dynamic"}, {1})
+        self.assertIn("_helion_ring.phase_entry()", heads)
+
+    def test_partition_records_in_later_regions(self) -> None:
+        """With partition records, a region's partitions mark a record before
+        stamping one: a later region starts at the worker's own, as the first
+        does (the root barrier's publication after the middle root's tasks
+        stamps it on a worker that ran none)."""
+        args = (
+            torch.empty([64, 64], dtype=torch.float32),
+            torch.empty([64, 64], dtype=torch.bfloat16),
+            torch.empty([1], dtype=torch.int32),
+        )
+        kernel = helion.kernel(
+            live_barrier_chain.fn,
+            static_shapes=True,
+            backend="gluon",
+            megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+            megakernel_timeline_steps=4,
+        )
+        with gluon_cpu_codegen():
+            bound = kernel.bind(args)
+        config = {**_RING, "block_sizes": [32] * 4, "cross_loop_pipeline": "static"}
+        functions = [
+            node
+            for node in ast.parse(_phase_code(bound, config, {1})).body
+            if isinstance(node, ast.FunctionDef)
+        ]
+        self.assertTrue(any(f.name.endswith("_p1_body") for f in functions))
+        for function in functions:
+            free = cross_loop_codegen._free_reads(function.body)
+            self.assertNotIn("tile_dependency_timeline_task", free, function.name)
+
+    def test_worker_registers_per_region(self) -> None:
+        """``worker_registers`` gives a list of budgets per phase region (an
+        empty one the rule's), each in the order its region's ring makes its
+        workers (one warpgroup here: at its highest, the highest first); a list
+        of budgets is one region's."""
+        bound, ring = _mm_then_mm_ring()
+        ring = {**ring, "cross_loop_pipeline": "static"}
+        rule = _regions(_phase_code(bound, ring, {1}))
+        code = _phase_code(bound, {**ring, "worker_registers": [[], [56, 64, 72]]}, {1})
+        (first, *_), (second, _, regs) = regions = _regions(code)
+        self.assertEqual(regions[0], rule[0])
+        prefix = "_helion_mm_then_mm_p1_"
+        self.assertEqual(
+            second[1:4], [prefix + n for n in ("mma", "producer1", "producer0")]
+        )
+        self.assertEqual(set(regs), {72})
+        for manual, lists in (([56, 64], 1), ([[56, 64], [56, 64, 72], []], 3)):
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig,
+                rf"gives {lists} regions' budgets for 2 phase regions",
+            ):
+                _phase_code(bound, {**ring, "worker_registers": manual}, {1})
+        spec = ConfigSpec(backend=GluonBackend())
+        config = {"worker_registers": ([], (56, 64))}
+        spec.normalize(config)
+        self.assertEqual(config["worker_registers"], [[], [56, 64]])
+        for wrong in ([[20]], [[56], 64], [56, [64]]):
+            with (
+                self.subTest(worker_registers=wrong),
+                self.assertRaises(helion.exc.InvalidConfig),
+            ):
+                spec.normalize({"worker_registers": wrong})
+
+    def test_claims_in_later_regions(self) -> None:
+        """Claimed roots in three regions, one each: each region claims its own
+        root's tasks on a task channel of its own.  Claim groups interleave
+        their roots' claims, so a region cannot start at a later member."""
+        bound, ring = _claimed_live_mm_scale_mm()
+        code = _phase_code(bound, ring, {1, 2})
+        bodies = _bodies(code)
+        for (names, _, _), suffix in zip(
+            _regions(code), ("", "_p1", "_p2"), strict=True
+        ):
+            issuers = [n for n in names if "task_put(" in bodies.get(n, "")]
+            self.assertEqual(len(issuers), 1, names)
+            self.assertIn(f"_helion_tasks{suffix}", bodies[issuers[0]])
+            if suffix:
+                self.assertIn(f"_helion_task_S{suffix} = tl.constexpr(", code)
+        with self.assertRaisesRegex(
+            helion.exc.InvalidConfig, "a phase region cannot start at root 1"
+        ):
+            _phase_code(bound, {**ring, "cross_loop_claim_groups": True}, {1})
+
+    def test_tails_and_scale_slots_in_later_regions(self) -> None:
+        """A later region keeps its K loop's tensor-memory tail (its fill step a
+        site named after every region's), and each region allocates the block
+        scales of its own channel."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        w = torch.empty([256, 1024], dtype=torch.bfloat16)
+        with gluon_cpu_codegen():
+            bound = scale_then_wx.bind((x, w))
+        tail = gluon_tail_ring_config(bound, cross_loop_tmem_prefetch=[15])
+        code = _phase_code(bound, tail, {1})
+        self.assertEqual(len(_regions(code)), 2)
+        self.assertEqual(code.count("tail_fill("), 1)
+        shell = _bodies(code)["_helion_scale_then_wx"]
+        self.assertGreater(
+            shell.index("tail_buffers(w_ring_desc, 15, 128, 64)"),
+            shell.index("gl.warp_specialize("),
+        )
+        boxes = re.findall(r"^(_helion_ring_site\d+)_box = ", code, re.MULTILINE)
+        self.assertEqual(len(boxes), len(set(boxes)))
+        u8, e4m3 = torch.uint8, torch.float8_e4m3fn
+        args = (
+            torch.empty([256, 256], dtype=u8),
+            torch.empty([256, 32], dtype=e4m3),
+            torch.empty([256, 32], dtype=u8),
+            torch.empty([32, 32], dtype=e4m3),
+            torch.empty([256, 256], dtype=u8),
+            torch.empty([256, 32], dtype=e4m3),
+        )
+        with gluon_cpu_codegen():
+            bound = _two_nvfp4_mm.bind(args)
+        scaled = gluon_tail_ring_config(
+            bound,
+            block_sizes=[32, 32, 128, 32, 128, 32],
+            range_warp_specializes=[True]
+            * len(bound.config_spec.range_warp_specialize),
+        )
+        code = _phase_code(bound, scaled, {2})
+        self.assertEqual(len(_regions(code)), 2)
+        self.assertEqual(
+            re.findall(r"slot_scales\(.*, (_helion_ring_S\d+)\)", code),
+            ["_helion_ring_S1"] * 2 + ["_helion_ring_S2"] * 2,
+        )
+
+    def test_phase_cut_refusals(self) -> None:
+        """A phase region cannot start under barrier mode (the body's grid
+        barrier orders the roots), and a kernel of phase regions runs one CTA a
+        SM."""
+        bound, ring = _mm_then_mm_ring()
+        with self.assertRaisesRegex(
+            helion.exc.InvalidConfig, "phase regions under barrier mode"
+        ):
+            _phase_code(bound, {**ring, "cross_loop_pipeline": "barrier"}, {1})
+        two = {
+            **ring,
+            "block_sizes": [128, 64, 64, 128, 64, 64],
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 2,
+        }
+        self.assertEqual(len(_regions(_phase_code(bound, two, set()))), 1)
+        with self.assertRaisesRegex(helion.exc.InvalidConfig, "one CTA a SM"):
+            _phase_code(bound, two, {1})
 
 
 if __name__ == "__main__":

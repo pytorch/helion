@@ -3950,20 +3950,30 @@ class ConfigSpec:
             config["advanced_controls_file"] = value
 
         if "worker_registers" in config:
+            # One list of budgets, or one per phase region (an empty one: the
+            # rule's budgets, as for the whole kernel).
             regs = config["worker_registers"]
+
+            def budgets(value: object) -> bool:
+                return isinstance(value, (list, tuple)) and all(
+                    type(r) is int
+                    and MIN_REGISTERS <= r <= MAX_REGISTERS
+                    and r % 8 == 0
+                    for r in value
+                )
+
             if regs is None or (isinstance(regs, (list, tuple)) and not regs):
                 config.pop("worker_registers")
-            elif not isinstance(regs, (list, tuple)) or not all(
-                type(r) is int and MIN_REGISTERS <= r <= MAX_REGISTERS and r % 8 == 0
-                for r in regs
-            ):
+            elif budgets(regs):
+                config["worker_registers"] = list(cast("list[int]", regs))
+            elif isinstance(regs, (list, tuple)) and all(map(budgets, regs)):
+                config["worker_registers"] = [list(cast("list[int]", r)) for r in regs]
+            else:
                 raise InvalidConfig(
                     "worker_registers must be a list of multiples of 8 in "
-                    f"[{MIN_REGISTERS}, {MAX_REGISTERS}] (setmaxnreg's range), "
-                    f"got {regs!r}"
+                    f"[{MIN_REGISTERS}, {MAX_REGISTERS}] (setmaxnreg's range), or "
+                    f"one such list per phase region, got {regs!r}"
                 )
-            else:
-                config["worker_registers"] = list(regs)
 
         if "epilogue_subtile" in config:
             val = config["epilogue_subtile"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import contextvars
 import dataclasses
 import logging
 import math
@@ -577,6 +578,13 @@ class _Held:
 
 # No position: past every task of a root.
 _NO_POSITION = 2**31 - 1
+# Phase regions of a Gluon ring kernel: the roots each of which starts one
+# (``gluon_ring.RingLowering.emit``).  Set only through the test-only
+# ``helion._testing.triton_codegen.phase_starts``, until a config or a liveness
+# rule implies the cuts.
+PHASE_STARTS: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
+    "helion_phase_starts", default=frozenset()
+)
 
 
 def _both(first: str, second: str) -> str:
@@ -3495,6 +3503,11 @@ def emit_cross_loop_schedule(
     if dependency_graph.crosses_ranks() and pipeline == "barrier":
         raise AssertionError("cross-rank tile dependencies cannot use 'barrier'")
     if pipeline == "barrier":
+        if device_function.ring is not None and PHASE_STARTS.get() - {0}:
+            raise exc.InvalidConfig(
+                "phase regions under barrier mode: its grid barrier, which only the "
+                "body runs, orders the roots"
+            )
         device_function.has_barrier = True
         return owner._emit_phase_loops(strategy, device_function, total_expr)
     if pipeline not in ("static", "dynamic"):
@@ -7442,6 +7455,16 @@ def emit_cross_loop_schedule(
                 statement_from_string(env.backend.pdl_instruction("launch_dependents")),
             )
             device_function.pdl_trigger_placed = True
+        # A phase starts with a root's block, everything in it (its code
+        # prefetch, trigger) included.  (A ring kernel has no continuations.)
+        roots = set(range(len(root_domains))) if device_function.ring else set()
+        for root in sorted(PHASE_STARTS.get() & roots - {resident_roots[0]}):
+            if root not in blocks or root != claim_group_of.get(root, (root,))[0]:
+                raise exc.InvalidConfig(
+                    f"a phase region cannot start at root {root}: a pre-wait root "
+                    "or a claim group's later member"
+                )
+            blocks[root].insert(0, statement_from_string("_helion_ring.phase_cut()"))
         result.extend(statement for block in blocks.values() for statement in block)
         _reuse_guard_values(result, guard_statements)
         writes: list[ast.stmt] = [

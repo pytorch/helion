@@ -133,10 +133,15 @@ class Timeline:
     # words), and the name holding the record word of the task running.
     steps: int = 0
     mark: str = ""
+    # The worker expression ``setup`` stamped with.
+    worker: str = ""
     # Channel -> the name holding its step count at the running task's start;
     # ``held`` names.
     firsts: dict[int, str] = dataclasses.field(default_factory=dict)
     holds: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Channel -> its place in a record: a task's channels are its region's,
+    # numbered from 0 there (``gluon_ring``); one past CHANNELS stamps no steps.
+    slots: dict[int, int] = dataclasses.field(default_factory=dict)
 
     @staticmethod
     def create(
@@ -209,15 +214,22 @@ class Timeline:
         ``clock``)."""
         index = f"tl.cast({epoch}, tl.int64)"
         word = f"{worker} * {WORKER_WORDS + self._record}"
+        self.worker = worker
         return [
             statement_from_string(
                 f"{self.base} = {self.buffer} + {index} % {EPOCHS} * {self.meta['section']}"
             ),
             self._write(word, f"({index} << 32) | {_SMID}"),
             self._write(f"{word} + 1", self.released),
-            # Until its first task, the worker's own partition record.
-            *([self._mark(f"{word} + {WORKER_WORDS}")] if self.steps else []),
+            *([self.own_record()] if self.steps else []),
         ]
+
+    def own_record(self) -> ast.stmt:
+        """Mark the worker's own partition record: until its first task, at
+        entry (``setup``) and in each later phase region (``gluon_ring``)."""
+        return self._mark(
+            f"{self.worker} * {WORKER_WORDS + self._record} + {WORKER_WORDS}"
+        )
 
     def exit(self, worker: str) -> list[ast.stmt]:
         return [self._write(f"{worker} * {WORKER_WORDS + self._record} + 2", _NOW)]
@@ -324,7 +336,8 @@ class Timeline:
 
     def step_word(self, channel: int, step: str, name: str) -> str:
         index = f"({step} - {self.first(channel)})"
-        offset = len(PART_NAMES) + channel * self.steps * len(STEP_WORDS)
+        slot = min(self.slots.get(channel, channel), CHANNELS - 1)
+        offset = len(PART_NAMES) + slot * self.steps * len(STEP_WORDS)
         return (
             f"{self.mark} + {offset + STEP_WORDS.index(name)} + "
             f"{index} * {len(STEP_WORDS)}"
@@ -335,6 +348,8 @@ class Timeline:
         return statement_from_string(f"{self._stamp_name()} = {value}")
 
     def capped(self, channel: int, step: str) -> str:
+        if self.slots.get(channel, channel) >= CHANNELS:
+            return "False"
         return f"{step} - {self.first(channel)} < {self.steps}"
 
     def held(self, key: str) -> str:

@@ -637,6 +637,32 @@ def split_k_gemv(x: torch.Tensor, w: torch.Tensor, part: torch.Tensor) -> torch.
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def live_barrier_chain(
+    x: torch.Tensor, w: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``x + 1``, the first ``rows`` rows of ``w`` times all of it, then ``x +
+    1`` plus the product's total: root barriers chain the roots, the last one's
+    read of ``x + 1`` relying on the middle one's barrier, which it publishes
+    after waiting on the first one's."""
+    m, n = x.size()
+    r, _ = w.size()
+    act = torch.empty_like(x)
+    out = torch.zeros([r, n], dtype=torch.float32, device=x.device)
+    res = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile([m, n]):
+        act[tile_m, tile_n] = x[tile_m, tile_n] + 1
+    for tile_r in hl.tile(r, block_size=16):
+        if tile_r.begin < rows[0]:
+            weight = w[tile_r, :]
+            out[tile_r, :] = hl.dot(
+                weight, act[:, :].to(torch.bfloat16), out_dtype=torch.float32
+            )
+    for tile_m, tile_n in hl.tile([m, n]):
+        res[tile_m, tile_n] = act[tile_m, tile_n] + torch.sum(out[:, :], dim=[0, 1])
+    return act, out, res
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def live_mm_scale_mm(
     x: torch.Tensor, y: torch.Tensor, w: torch.Tensor, rows: torch.Tensor
 ) -> torch.Tensor:

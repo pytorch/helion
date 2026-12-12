@@ -161,7 +161,8 @@ class TestPrefetchCode(TestCase):
         self.assertIn("ld.global.cg.L2::cache_hint.u32", ptx)
         # The readers (the call's rank selects them) split the lines: a reader's
         # lanes start at its index's share and stride by every reader's lanes.
-        prefetch = ptx[ptx.index(f"{prefetch_code._signature(1)}\n{{") :]
+        callee = prefetch_code._callee(1, 0)
+        prefetch = ptx[ptx.index(f"{prefetch_code._signature(callee)}\n{{") :]
         self.assertIn("div.u32 %pcnw, %pcnw, 16;", prefetch)
         self.assertIn("mad.lo.u32 %pcw, %pcc, 32, %pcw;", prefetch)
         # The prefetch is a function the call site calls: inline, its loop costs
@@ -244,10 +245,12 @@ class TestPrefetchCode(TestCase):
     def test_every_call_copy_calls_the_prefetch(self) -> None:
         """The call site is the call: every copy LLVM makes of it (jump threading
         duplicates inline asm onto each incoming path) calls the one function the
-        PTX stage declares ahead of the code and defines once per width, with
-        the call site's rank, which both selects the readers and numbers them."""
+        PTX stage declares ahead of the code and defines once per width and
+        phase region, with the call site's rank, which both selects the readers
+        and numbers them."""
         body = prefetch_code._call_asm(1, first_warp=True).replace("$1", "%r1")
         part = prefetch_code._call_asm(4, first_warp=False).replace("$1", "%r1")
+        later = prefetch_code._call_asm(4, False, region=1).replace("$1", "%r1")
         ptx = (
             ".version 8.7\n.target sm_100a\n.address_size 64\n"
             ".func helper()\n{\n\tret;\n}\n"
@@ -258,15 +261,22 @@ class TestPrefetchCode(TestCase):
             "\t// end inline asm\n\tst.global.u32 [%rd1], %r1;\n"
             f"\t// begin inline asm\n\t{body.replace('$0', '%r3')}\n"
             f"\t// end inline asm\n\t{part.replace('$0', '%r3')}\n"
+            f"\t{later.replace('$0', '%r3')}\n"
             "\tst.global.u32 [%rd1], %r2;\n\tret;\n}\n"
         )
         out = prefetch_code.prefetch_code_ptx(ptx)
-        one, four = prefetch_code._signature(1), prefetch_code._signature(4)
-        # The call sites are untouched; one definition per width.
+        one, four, four1 = (
+            prefetch_code._signature(prefetch_code._callee(w, r))
+            for w, r in ((1, 0), (4, 0), (4, 1))
+        )
+        # The call sites are untouched; one definition per width and region.
         self.assertEqual(out.count("call.uni helion_prefetch_code_fn_1, (%pcrank);"), 2)
         self.assertEqual(out.count("call.uni helion_prefetch_code_fn_4, (%pcrank);"), 1)
-        self.assertEqual(out.count(f"{one}\n{{"), 1)
-        self.assertEqual(out.count(f"{four}\n{{"), 1)
+        self.assertEqual(
+            out.count("call.uni helion_prefetch_code_fn_4_p1, (%pcrank);"), 1
+        )
+        for signature in (one, four, four1):
+            self.assertEqual(out.count(f"{signature}\n{{"), 1)
         # Declared before the first function, defined after the kernel.
         self.assertLess(out.index(f"{one};"), out.index(".func helper()"))
         self.assertLess(out.index(".visible .entry k("), out.index(f"{one}\n{{"))
