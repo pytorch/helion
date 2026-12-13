@@ -818,10 +818,33 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     rhs_slot_rank: int | None = (
         ctx.plan_int("rhs_slot_rank") if rhs_slot_axis is not None else None
     )
+    # Sequential K-parts (``tcgen05/k_parts.py``): one full-tile A atom and one
+    # full-tile B atom per K-part, all sharing the same (sA, sB) ring.
+    k_parts = bool(plan.get("k_parts"))
     tma_atom_b2 = ""
     tma_tensor_b2 = ""
     rhs2_idx: int | None = None
-    if member_idxs is not None:
+    if k_parts:
+        if (
+            lhs_member_idxs is None
+            or member_idxs is None
+            or len(lhs_member_idxs) != len(member_idxs)
+            or len(lhs_member_idxs) < 2
+            or a_cp_async
+            or swapped_nm
+            or row_profile is not None
+            or len(kernel_args) != 4 * len(lhs_member_idxs)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "k-parts descriptors require matching A/B part lists on the plain TMA plan",
+            )
+        tma_atom_a, tma_tensor_a = kernel_args[0], kernel_args[1]
+        tma_atom_b, tma_tensor_b = (
+            kernel_args[2 * len(lhs_member_idxs)],
+            kernel_args[2 * len(lhs_member_idxs) + 1],
+        )
+    elif member_idxs is not None:
         if (
             a_cp_async
             or swapped_nm
@@ -1281,7 +1304,52 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         ctx.append_flat_matrix_coordinates(tma_tensor_a, lhs_tma_flat)
     if rhs_tma_flat is not None:
         ctx.append_flat_matrix_coordinates(tma_tensor_b, rhs_tma_flat)
-    if member_idxs is not None:
+    if k_parts:
+        assert lhs_member_idxs is not None and member_idxs is not None
+        part_count = len(lhs_member_idxs)
+        for p, idx in enumerate(lhs_member_idxs):
+            atom, tensor = kernel_args[2 * p], kernel_args[2 * p + 1]
+            lhs = f"arg{idx}"
+            if lhs_tma_order is not None:
+                lhs = f"{atom}_lhs_tma"
+                ctx.append_permuted_cute_tensor_view(lhs, idx, lhs_tma_order)
+            ctx.body.append(
+                f"    {atom}, {tensor} = cute.nvgpu.make_tiled_tma_atom_A("
+                "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_A("
+                f"{cluster_shape}, {tiled_mma}.thr_id), {lhs}, "
+                f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
+                f"({bm}, {bn}, {bk}), {tiled_mma}"
+                + (f", {cluster_layout_vmnk}.shape" if cluster_n > 1 else "")
+                + f"{tma_internal_type_arg})"
+            )
+        b_stage_expr = tcgen05_smem_stage_expr(
+            smem_b_layout,
+            select=bool(plan.get("b_stage_select")),
+        )
+        for p, idx in enumerate(member_idxs):
+            atom = kernel_args[2 * part_count + 2 * p]
+            tensor = kernel_args[2 * part_count + 2 * p + 1]
+            rhs = f"arg{idx}"
+            if rhs_tma_order is not None:
+                rhs = f"{atom}_rhs_tma"
+                ctx.append_permuted_cute_tensor_view(rhs, idx, rhs_tma_order)
+            elif not b_k_major:
+                rhs = f"{atom}_rhs_tma"
+                ctx.body.append(
+                    f"    {rhs} = cute.make_tensor(arg{idx}.iterator, "
+                    f"layout=cute.make_layout("
+                    f"(arg{idx}_shape1, arg{idx}_shape0), "
+                    f"stride=(arg{idx}_stride1, arg{idx}_stride0)))"
+                )
+            ctx.body.append(
+                f"    {atom}, {tensor} = cute.nvgpu.make_tiled_tma_atom_B("
+                "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+                f"{cluster_shape}, {tiled_mma}.thr_id), {rhs}, "
+                f"{b_stage_expr}, "
+                f"({bm}, {bn}, {bk}), {tiled_mma}, {cluster_layout_vmnk}.shape"
+                f"{tma_internal_type_arg})"
+            )
+    elif member_idxs is not None:
         _emit_member_b_atoms(
             ctx,
             member_idxs=member_idxs,
@@ -1310,7 +1378,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             rhs_slot_axis=rhs_slot_axis,
             rhs_slot_rank=rhs_slot_rank,
         )
-    if lhs_member_idxs is not None:
+    if lhs_member_idxs is not None and not k_parts:
         # Member-major tiles over the members' own A: each member's
         # ``(bm, bk)`` box through the plain tiled MMA and A stage.
         for g, idx in enumerate(lhs_member_idxs):

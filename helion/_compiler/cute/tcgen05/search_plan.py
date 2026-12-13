@@ -229,6 +229,7 @@ def tcgen05_shape_rejected(
     static_n: bool = True,
     batch: int | None = None,
     small_n_supported: bool = False,
+    allow_small_m_sibling: bool = False,
 ) -> bool:
     """Whether the planner leaves an ``m x n x k`` dot of ``dtype`` operands
     off the tcgen05 search for its shape alone (``m`` / ``n`` / ``k`` are the
@@ -254,6 +255,7 @@ def tcgen05_shape_rejected(
             or (
                 m < 64
                 and (n < 128 or k < 128)
+                and not (allow_small_m_sibling and m >= 8 and k >= 128)
                 # A batch of such matrices runs one zero-filled tile each
                 # and fills the machine (window attention's 32768 x
                 # 56x56x32: 14.0 ms on the SIMT lowering, 0.23 ms on the
@@ -1749,6 +1751,7 @@ def _plan_cute_tcgen05_search_candidate(
     contraction_under_device_if: bool = False,
     dual_b_count: int = 1,
     override_static_n: int | None = None,
+    allow_small_m_sibling: bool = False,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1877,6 +1880,7 @@ def _plan_cute_tcgen05_search_candidate(
                 or supports_small_n_scalar_fallback
                 or batched_unit_n
             ),
+            allow_small_m_sibling=allow_small_m_sibling,
         )
     ):
         return reject()

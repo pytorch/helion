@@ -600,6 +600,11 @@ class CuteTcgen05State:
     # addmm FX node map and matched dual-B epilogue plans keyed by primary dot.
     dual_b_primary: dict[Node, Node] = dataclasses.field(default_factory=dict)
     dual_b_matches: dict[Node, DualBMatch] = dataclasses.field(default_factory=dict)
+    # Sequential K-loop accumulation (``tcgen05/k_parts.py``): outer ``_for_loop``
+    # FX nodes of earlier K-parts absorbed into the chain's final K-part pipeline,
+    # and the anchor dot FX nodes whose earlier K-parts were absorbed.
+    k_parts_absorbed_loops: set[Node] = dataclasses.field(default_factory=set)
+    k_parts_active_anchors: set[Node] = dataclasses.field(default_factory=set)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``

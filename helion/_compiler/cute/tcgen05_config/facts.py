@@ -83,10 +83,12 @@ from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_K_PARTS_FIXED_COORDS
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
@@ -862,8 +864,10 @@ def region_launch_config(
     (``TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION``; its CTA group and
     cluster stay the config's, two-CTA or one-CTA), a ``persistent_clc``
     launch the CLC pipeline's over them
-    (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``), while an ``inherit``
-    launch sheds the cluster; a non-zero ``tcgen05_region_ab_stages`` /
+    (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``), a sequential K-parts launch
+    additionally pins ``TCGEN05_K_PARTS_FIXED_COORDS`` (no split-K, no
+    cp.async A, single A/B-load warp), while an
+    ``inherit`` launch sheds the cluster and any fallback cluster; a non-zero ``tcgen05_region_ab_stages`` /
     ``tcgen05_region_c_stages`` entry replaces the shared ring depth; a
     ``tcgen05_region_split_k`` entry above 1 becomes the launch's
     ``tcgen05_split_k`` (its persistent split units); a
@@ -884,10 +888,14 @@ def region_launch_config(
             launch.update(TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION)
             if pid_type == TCGEN05_REGION_PID_TYPE_CLC:
                 launch.update(TCGEN05_REGION_CLC_LAUNCH_PROJECTION)
+            if state.region_is_k_parts(region):
+                launch.update(TCGEN05_K_PARTS_FIXED_COORDS)
         else:
             launch["tcgen05_cluster_m"] = 1
             launch["tcgen05_cluster_n"] = 1
             launch[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+            if TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY in launch:
+                launch[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = False
     for kind in ("ab", "c"):
         stages = launch.pop(f"tcgen05_region_{kind}_stages", None)
         if isinstance(stages, list) and region < len(stages):
