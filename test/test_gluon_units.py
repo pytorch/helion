@@ -41,6 +41,7 @@ from helion._testing.gluon_kernels import chained_state
 from helion._testing.gluon_kernels import crossed_parts
 from helion._testing.gluon_kernels import decayed_state
 from helion._testing.gluon_kernels import dot_mm
+from helion._testing.gluon_kernels import filled_mm_then_paired_attention
 from helion._testing.gluon_kernels import gated_state
 from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gated_wy_beside_scaled_vx
@@ -67,6 +68,7 @@ from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_mm
 from helion._testing.gluon_kernels import split_k_parts
 from helion._testing.gluon_kernels import step_scaled_mm
+from helion._testing.gluon_kernels import summed_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wide_mm_then_paired_attention
 from helion._testing.gluon_kernels import wide_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wx_then_scaled_vx
@@ -4615,6 +4617,149 @@ class TestMmaLoop(TestCase):
             r"ring_put\([^\n]*?, (True|False), _helion_ring_bytes_", puts
         )
         self.assertEqual(firsts, ["True", "False", "False", "False"])
+
+    @skipIfRefEager("checks generated code")
+    def test_packed_loop_static_groups(self) -> None:
+        """An iteration wider than a slot packs its equal steps ``slot // a
+        step's bytes`` a slot where that divides them (``_pack_loops``), on
+        either issuing side: the attention step's four 8 KB page boxes, two a
+        16 KB slot (the matmul step's two 8 KB boxes), each pair's second in
+        the slot's other lane at a static box (no ``J`` at run time).  A pair
+        is one step of the counter: its first put waits for the slot and
+        expects both boxes, its first MMA keeps the slot (from the body,
+        arriving on its own barrier alone), its second frees it.  An
+        iteration as wide as a slot is one such group (128-row page boxes: two
+        to each 32 KB lane of the matmul's 64 KB slot)."""
+        x = torch.empty([128, 512], dtype=torch.bfloat16)
+        w = torch.empty([256, 512], dtype=torch.bfloat16)
+        q = torch.empty([128, 64], dtype=torch.bfloat16)
+        pages = torch.empty([8, 2, 64, 64], dtype=torch.bfloat16)
+        bounds = torch.empty([2], dtype=torch.int32)
+        prefix = "_helion_summed_mm_then_ranged_attention"
+        for issue in ("body", "mma"):
+            config = helion.Config(
+                **_RING,
+                block_sizes=[64, 64, 64],
+                range_warp_specializes=[None, True, None, True],
+                cross_loop_mma_issue=[issue, issue],
+            )
+            with (
+                gluon_cpu_codegen(),
+                self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs,
+            ):
+                bound = summed_mm_then_ranged_attention.bind(
+                    (x, w, q, pages, pages, bounds)
+                )
+                code = bound.to_triton_code(config)
+            functions = _bodies(code)
+            loop = functions[f"{prefix}_{issue}"].split("for offset_5 in")[-1]
+            producer = functions[f"{prefix}_producer0"]
+            puts = producer.split("for offset_5 in")[1].split("_helion_ring_step0 = ")[
+                0
+            ]
+            first = re.search(
+                r"ring_put\([^\n]*?, True, (_helion_ring_bytes_\w+), ", puts
+            )
+            with self.subTest(issue=issue):
+                self.assertTrue(
+                    any("packs 2 of its 4 steps a slot" in m for m in logs.output)
+                )
+                self.assertNotIn("PACK=", code)
+                self.assertEqual(
+                    len(
+                        re.findall(
+                            r"ring_view\(_helion_ring_buf1, [kv]_ring_desc, _helion_ring_S0 \* 1\)",
+                            code,
+                        )
+                    ),
+                    2,
+                )
+                self.assertEqual(loop.count("KEEP=True"), 2)
+                self.assertEqual(loop.count("WAIT=False"), 2)
+                self.assertIn("_helion_ring_step0 + pack_n * 2 + 1", loop)
+                if issue == "body":
+                    self.assertRegex(loop, r"tmem_done_\d+, KEEP=True\)")
+                firsts = re.findall(
+                    r"ring_put\([^\n]*?, (True|False), _helion_ring_bytes_", puts
+                )
+                self.assertEqual(firsts, ["True", "False", "True", "False"])
+                assert first is not None
+                self.assertIn(f"{first[1]} = tl.constexpr(16384)", code)
+                self.assertRegex(
+                    producer,
+                    r"_helion_ring_step0 = _helion_ring_step0 \+ "
+                    r"tl\.cast\(tl\.maximum\(.*\) \* 2, tl\.int32\)",
+                )
+        wide = torch.empty([5, 2, 128, 64], dtype=torch.bfloat16)
+        config = helion.Config(
+            **_RING,
+            block_sizes=[128, 128, 128],
+            range_warp_specializes=[None, True, None, True],
+            cross_loop_mma_issue=["body", "mma"],
+        )
+        with (
+            gluon_cpu_codegen(),
+            self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs,
+        ):
+            bound = wide_mm_then_paired_attention.bind((x, w, q, wide, wide))
+            code = bound.to_triton_code(config)
+        self.assertTrue(
+            any("packs 1 iteration(s) of 4 step(s) a slot" in m for m in logs.output)
+        )
+        self.assertNotIn("PACK=", code)
+        for buf in (0, 1):
+            self.assertEqual(
+                len(
+                    re.findall(
+                        rf"ring_view\(_helion_ring_buf{buf}, [kv]_ring_desc, _helion_ring_S0 \* 2\)",
+                        code,
+                    )
+                ),
+                2,
+            )
+        loop = _bodies(code)["_helion_wide_mm_then_paired_attention_mma"]
+        self.assertEqual(loop.split("for offset_5 in")[-1].count("KEEP=True"), 3)
+
+    @skipIfRefEager("checks generated code")
+    def test_packed_loop_stand_in_skips(self) -> None:
+        """A packed loop's steps where a producer arrives for a group without
+        producer (a filled operand's, ``filled_mm_then_paired_attention``):
+        that stand-in skip, under the producer's own byte count, stays once a
+        group (``_pack_rewrite`` keys it on the group it arrives for), beside
+        the producer's own puts."""
+        config = helion.Config(
+            **{
+                **_RING,
+                "indexing": ["tensor_descriptor"] * 3
+                + ["pointer"]
+                + ["tensor_descriptor"] * 8,
+            },
+            block_sizes=[64] * 6,
+            range_warp_specializes=[None, True, None, True, None, True],
+            cross_loop_mma_issue=["body", "body", "mma"],
+            cross_loop_pipeline="dynamic",
+        )
+        args = (
+            torch.empty([128, 512], dtype=torch.bfloat16),
+            torch.empty([512, 128], dtype=torch.bfloat16),
+            torch.empty([128, 64], dtype=torch.bfloat16),
+            torch.empty([128, 64], dtype=torch.bfloat16),
+            torch.empty([5, 2, 64, 64], dtype=torch.bfloat16),
+            torch.empty([5, 2, 64, 64], dtype=torch.bfloat16),
+        )
+        with (
+            gluon_cpu_codegen(),
+            self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs,
+        ):
+            code = filled_mm_then_paired_attention.bind(args).to_triton_code(config)
+        self.assertTrue(any("packs 2 of its 4 steps a slot" in m for m in logs.output))
+        producer = _bodies(code)["_helion_filled_mm_then_paired_attention_producer0"]
+        loop = producer.split("for offset_8 in")[1].split("_helion_ring_step0 = ")[0]
+        self.assertEqual(
+            re.findall(r"ring_skip\([^\n]*?(\+ pack_n \* 2(?: \+ 1)?),", loop),
+            ["+ pack_n * 2", "+ pack_n * 2 + 1"],
+        )
+        self.assertEqual(loop.count("ring_put("), 4)
 
     @skipIfRefEager("checks generated code")
     def test_rotation_refusal(self) -> None:

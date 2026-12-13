@@ -192,10 +192,13 @@ def ring_index(ring, s, S: gl.constexpr, BOX: gl.constexpr):
     return ring.index(s * (ring.shape[0] // S) + BOX)
 
 
-# A packed loop (``_pack_loops``) holds ``PACK`` iterations a slot, iteration
-# ``J`` of the group at boxes ``BOX + J * STRIDE``; the group (``N``
-# iterations, the last group's fewer) is one step, which only its first
-# iteration waits for, expects (``NBYTES`` an iteration) or skips.
+# A packed loop (``_pack_loops``) fills each slot with a group of its steps,
+# one step of the channel, which only the group's first acquire waits for and
+# its first operand of each producer group expects (or a group without
+# operands skips).  Where a slot holds ``PACK`` iterations, iteration ``J`` of
+# the group lands at boxes ``BOX + J * STRIDE`` (``N`` iterations, the last
+# group's fewer; ``NBYTES`` an iteration); a group of an iteration's steps
+# takes the slot's lanes at static boxes (``PACK`` 1, ``J`` 0).
 
 
 @gluon.jit
@@ -3489,66 +3492,105 @@ class RingLowering:
         rename: dict[str, str],
         expects: dict[tuple[int, int], int],
     ) -> dict[int, dict[str, int]]:
-        """Rewrites the loops whose ring steps share slots of the MMA side's
-        channel (``_pack_plan``), whose slot is then one buffer its lanes view:
-        returns its sites' boxes there (``_lanes``), at byte offsets each a
-        multiple of the site's box, which divides the slot."""
-        mma = channels.get(True)
-        if mma is None:
-            return {}
+        """Rewrites the loops whose ring steps share slots of their channel, on
+        either issuing side (``_pack_plan``).  An iteration of one slot or more
+        (static groups) gives each group's steps the slot's lanes as one step's
+        sites take them (``steps`` merged), where the slot stays as wide.  A
+        channel with loops of several iterations a slot takes its slot as one
+        buffer its lanes view: returns its sites' boxes there (``_lanes``), at
+        byte offsets each a multiple of the site's box, which divides the
+        slot."""
         sites = {s.name: s for s in self.sites.values()}
-        dry: dict[str, str] = {}
-        lanes, views, box = self._lanes(
-            channels.values(), steps, dry, self.tailed_sites
-        )
-        lane_at: dict[str, int] = {}
-        slot = 0
-        for lane, *_, channel, nbytes in lanes:
-            if channel == mma:
-                lane_at[lane], slot = slot, slot + nbytes
-        lane_of = {view: lane for view, lane, *_ in views}
-        offsets = {
-            name: lane_at[lane] + box[f"{name}_box"] * site.nbytes
-            for name, site in sites.items()
-            if (lane := lane_of.get(dry.get(name, ""), dry.get(name))) in lane_at
-        }
         loops = {id(n): n for n in ast.walk(body) if isinstance(n, ast.For)}
-        plans = [
-            plan
-            for loop in loops.values()
-            if (plan := self._pack_plan(loop, sites, mma, rename, slot)) is not None
-        ]
-        for plan in plans:
-            offsets |= plan[3]
-        if not plans or any(
-            sites[name].descriptor is None
-            or offset % sites[name].nbytes
-            or slot % sites[name].nbytes
-            for name, offset in offsets.items()
-        ):
-            return {}
-        for plan in plans:
-            self._pack_rewrite(body, *plan, sites, expects)
-        return {mma: {name: o // sites[name].nbytes for name, o in offsets.items()}}
+        packed: dict[int, dict[str, int]] = {}
+        # Memory an MMA reads in place, which makes it synchronous
+        # (``gluon_ops.read_in_place``); a packed group's MMAs cannot be (all but
+        # its last arrive on no ring barrier).
+        loaded = {
+            name
+            for st in ast.walk(body)
+            if isinstance(st, ast.stmt) and gluon_ops.read_in_place(st) is not None
+            for name in _stored_names([st])
+        }
+
+        def lanes(
+            channel: int, steps: dict[tuple[int, int], list[_Site]]
+        ) -> tuple[dict[str, int], int]:
+            """The channel's sites' byte offsets in its slot and the slot's
+            bytes."""
+            dry: dict[str, str] = {}
+            found, views, box = self._lanes([channel], steps, dry, self.tailed_sites)
+            lane_at: dict[str, int] = {}
+            slot = 0
+            for lane, *_, nbytes in found:
+                lane_at[lane], slot = slot, slot + nbytes
+            lane_of = {view: lane for view, lane, *_ in views}
+            offsets = {
+                name: lane_at[lane] + box[f"{name}_box"] * site.nbytes
+                for name, site in sites.items()
+                if (lane := lane_of.get(dry.get(name, ""), dry.get(name))) in lane_at
+            }
+            return offsets, slot
+
+        for channel in channels.values():
+            slot = lanes(channel, steps)[1]
+            plans = [
+                plan
+                for loop in loops.values()
+                if (plan := self._pack_plan(loop, sites, channel, rename, slot, loaded))
+            ]
+            for plan in (p for p in plans if p[1] <= len(p[4])):
+                grouped = _grouped_steps(steps, channel, plan[1], plan[4], sites)
+                if lanes(channel, grouped)[1] != slot:
+                    log.info(
+                        "the ring: loop %s keeps its steps: grouped, they widen "
+                        "the slot",
+                        cast("ast.Name", plan[0].target).id,
+                    )
+                    continue
+                steps.clear()
+                steps.update(grouped)
+                self._pack_rewrite(body, *plan, sites, expects)
+            if not (runtime := [p for p in plans if p[1] > len(p[4])]):
+                continue
+            offsets = lanes(channel, steps)[0]
+            for plan in runtime:
+                offsets |= plan[3]
+            if any(
+                sites[name].descriptor is None
+                or offset % sites[name].nbytes
+                or slot % sites[name].nbytes
+                for name, offset in offsets.items()
+            ):
+                continue
+            for plan in runtime:
+                self._pack_rewrite(body, *plan, sites, expects)
+            packed[channel] = {n: o // sites[n].nbytes for n, o in offsets.items()}
+        return packed
 
     def _pack_plan(
         self,
         loop: ast.For,
         sites: dict[str, _Site],
-        mma: int,
+        channel: int,
         rename: dict[str, str],
         slot: int,
+        loaded: set[str],
     ) -> tuple[ast.For, int, int, dict[str, int], list[list[ast.stmt]]] | None:
-        """A loop waiting for no dependency whose ring statements are all the MMA
-        side's (acquires, skips, tcgen05 MMAs and counter steps), each step's
-        one MMA reading its acquires' plain swizzled TMA slots alone, packs ``k
-        = slot // an iteration's bytes`` iterations a slot when that packs two
-        steps or more: returns it, ``k``, those bytes, its sites' offsets in an
-        iteration (each step's widest first) and its statements by step."""
+        """A loop waiting for no dependency whose ring statements are all one
+        channel's (acquires, skips, tcgen05 MMAs and counter steps), each step's
+        one MMA reading its acquires' plain swizzled TMA slots alone (and
+        nothing ``loaded``, memory it would read in place), packs its steps in
+        order ``m`` a slot when that is two or more: ``slot // an iteration's
+        bytes`` iterations (``m`` a multiple of its ``s`` steps; several, at
+        whole boxes of each site), else, its steps' bytes all one size,
+        ``slot // a step's bytes`` steps where that divides ``s``.  Returns it,
+        ``m``, an iteration's bytes, its sites' offsets in an iteration (each
+        step's widest first) and its statements by step."""
         if not isinstance(loop.target, ast.Name) or _range_args(loop.iter) is None:
             return None
         links = {n for n in rename if n.startswith("_helion_ring_")}
-        mine = {_channel(c, mma) for c in ("full", "empty", "step", _DEPTH_NAME)}
+        mine = {_channel(c, channel) for c in ("full", "empty", "step", _DEPTH_NAME)}
         waits = self.device_function.sync_names("wait")
         steps: list[list[ast.stmt]] = [[]]
         for st in loop.body:
@@ -3562,7 +3604,9 @@ class RingLowering:
             if {rename[n] for n in named} - mine or not (
                 _step_of(st) in links
                 or isinstance(st, ast.Assign)
-                and _ring_call(st, "ring_acquire") is value
+                and any(
+                    _ring_call(st, c) is value for c in ("ring_acquire", "tmem_dot")
+                )
                 or isinstance(st, ast.Expr)
                 and any(_ring_call(st, c) is value for c in ("ring_skip", "tmem_dot"))
             ):
@@ -3573,8 +3617,11 @@ class RingLowering:
         if steps.pop() or not steps:
             return None
         offsets: dict[str, int] = {}
+        sizes: set[int] = set()  # the steps' bytes
+        aligned = True  # each site at whole boxes of its own
         at = 0
         for statements in steps:
+            start = at
             dots = [d for st in statements if (d := _ring_call(st, "tmem_dot"))]
             acquires = [
                 cast("ast.Assign", st)
@@ -3585,7 +3632,11 @@ class RingLowering:
                 return None
             dot = dots[0]
             sync = _arg(dot, "SYNC")
-            if dot.keywords or not (isinstance(sync, ast.Constant) and not sync.value):
+            if (
+                dot.keywords
+                or not (isinstance(sync, ast.Constant) and not sync.value)
+                or (_names(dot.args[0]) | _names(dot.args[1])) & loaded
+            ):
                 return None
             mine_sites = []
             for st in acquires:
@@ -3608,32 +3659,45 @@ class RingLowering:
                     return None
                 mine_sites.append(site)
             for site in sorted(mine_sites, key=lambda s: -math.lcm(s.nbytes, 128)):
-                if at % (size := math.lcm(site.nbytes, 128)):
-                    return None
+                size = math.lcm(site.nbytes, 128)
+                aligned = aligned and at % size == 0
                 offsets[site.name], at = at, at + size
-        k = slot // at
-        if k * len(steps) < 2 or any(
-            at % math.lcm(sites[n].nbytes, 128) for n in offsets
-        ):
+            sizes.add(at - start)
+        s, k = len(steps), slot // at
+        if k > 1:  # (one buffer: each iteration at whole boxes of every site)
+            if not aligned or any(at % math.lcm(sites[n].nbytes, 128) for n in offsets):
+                return None
+            m = k * s
+        elif k == 1:
+            m = s
+        elif len(sizes) == 1:
+            m = slot // sizes.pop()
+            if m < 2 or s % m:
+                return None
+        else:
             return None
-        return loop, k, at, offsets, steps
+        return (loop, m, at, offsets, steps) if m >= 2 else None
 
     def _pack_rewrite(
         self,
         body: ast.FunctionDef,
         loop: ast.For,
-        k: int,
+        m: int,
         footprint: int,
         offsets: dict[str, int],
         steps: list[list[ast.stmt]],
         sites: dict[str, _Site],
         expects: dict[tuple[int, int], int],
     ) -> None:
-        """Rewrite a packed loop (pre-rename): a group of ``k`` iterations is the
-        step ``counter + n // k``, the counter stepping past the groups after
-        the loop; a producer group's first operand of an iteration waits and
-        expects the group's bytes (a group without operands skips once); every
-        MMA but the iteration's last keeps the slot, the last frees it."""
+        """Rewrite a packed loop (pre-rename): its steps in order, ``m`` a slot,
+        are each slot's group, one step of the counter, which steps past the
+        groups after the loop.  ``k = m // s`` iterations a slot (``s`` steps
+        an iteration) are the step ``counter + n // k``, an iteration's place in
+        its group ``J`` at run time; an iteration of ``q = s // m`` slots takes
+        the steps ``counter + n * q + i // m`` (step ``i`` of it).  A producer
+        group's first operand of a group waits and expects the group's bytes (a
+        group without operands skips once); every MMA but the group's last
+        keeps the slot, the last frees it."""
         df = self.device_function
         var = cast("ast.Name", loop.target).id
         lo, hi, st = map(
@@ -3643,6 +3707,7 @@ class RingLowering:
         n, j, g, count, last = (
             df.new_var(f"pack_{x}") for x in ("n", "j", "g", "count", "last")
         )
+        k, q = max(m // len(steps), 1), max(len(steps) // m, 1)
         # (Step arithmetic stays int32 beside the ring counters in a kernel of
         # int64 indices, whose loop variables and bounds are int64.)
         head = [f"{n} = tl.cast(({var} - {lo}) // {st}, tl.int32)"]
@@ -3654,54 +3719,77 @@ class RingLowering:
                 f"{last} = ({j} == {k - 1}) | ({var} + {st} >= {hi})",
             ]
         trips = f"tl.maximum(({hi} - {lo} + {st} - 1) // {st}, 0)"
-        groups = trips if k == 1 else f"({trips} + {k - 1}) // {k}"
-        step = f"{counter} + {n if k == 1 else g}"
-        ring = {id(s) for statements in steps for s in statements}
-        dots = [
-            d for s in loop.body if id(s) in ring and (d := _ring_call(s, "tmem_dot"))
-        ]
-        nbytes: dict[int, int] = {}  # each producer group's bytes an iteration
-        for name in offsets:
-            group = sites[name].group
-            nbytes[group] = nbytes.get(group, 0) + sites[name].nbytes
+        groups = (
+            f"({trips} + {k - 1}) // {k}"
+            if k > 1
+            else trips
+            if q == 1
+            else f"{trips} * {q}"
+        )
+
+        def step(i: int) -> str:
+            """The step of an iteration's step ``i``."""
+            if k > 1:
+                return f"{counter} + {g}"
+            slot = n if q == 1 else f"{n} * {q}"
+            return f"{counter} + {slot}" + (f" + {i // m}" if i // m else "")
+
+        index = {id(s): i for i, statements in enumerate(steps) for s in statements}
+        lasts = {  # each group's last MMA
+            index[id(s)] // m: d
+            for s in loop.body
+            if id(s) in index and (d := _ring_call(s, "tmem_dot"))
+        }
+        nbytes: dict[tuple[int, int], int] = {}  # a group's bytes, by producer group
+        for i, statements in enumerate(steps):
+            for s in statements:
+                if (call := _ring_call(s, "ring_acquire")) is not None:
+                    site = sites[cast("ast.Name", call.args[0]).id]
+                    key = (i // m, site.group)
+                    nbytes[key] = nbytes.get(key, 0) + site.nbytes
         kept: list[ast.stmt] = []
-        skips: dict[int, ast.stmt] = {}
-        firsts: set[int] = set()
-        waited = False
-        at: int | None = None
+        skips: dict[tuple[int, int], ast.stmt] = {}
+        firsts: set[tuple[int, int]] = set()
+        waited: set[int] = set()
+        at: dict[int, int] = {}  # each group's first ring statement's place
         for statement in loop.body:
-            if id(statement) not in ring or _step_of(statement) is not None:
-                if id(statement) not in ring:
+            if id(statement) not in index or _step_of(statement) is not None:
+                if id(statement) not in index:
                     kept.append(statement)
                 continue
-            at = len(kept) if at is None else at
+            i = index[id(statement)]
+            at.setdefault(i // m, len(kept))
             call = cast("ast.Call", cast("ast.Expr", statement).value)
             keys: dict[str, str] = {"J": j, "N": count, "PACK": str(k)}
             if _ring_call(statement, "ring_skip") is call:
-                group = int(cast("ast.Name", _arg(call, "NBYTES")).id.rsplit("_", 1)[1])
-                if group in nbytes or group in skips:
+                # (The group it arrives for, by its links: a stand-in skip of a
+                # group without producer counts its bytes under its owner's.)
+                group = int(cast("ast.Name", _arg(call, "full")).id.rsplit("_", 1)[1])
+                if (key := (i // m, group)) in nbytes or key in skips:
                     continue
-                skips[group] = statement
+                skips[key] = statement
                 del keys["N"]
-            elif call in dots:
-                keys = {"LAST": last} if call is dots[-1] else {}
-                if call is not dots[-1]:
+            elif _ring_call(statement, "tmem_dot") is call:
+                keys = {"LAST": last} if call is lasts[i // m] else {}
+                if call is not lasts[i // m]:
                     call.keywords.append(ast.keyword("KEEP", ast.Constant(True)))
             else:
                 site = sites[cast("ast.Name", call.args[0]).id]
-                first = site.group not in firsts
+                first = (key := (i // m, site.group)) not in firsts
                 if first:
-                    firsts.add(site.group)
-                    expects[(site.dot, site.group)] = nbytes[site.group]
+                    firsts.add(key)
+                    expects[(site.dot, site.group)] = nbytes[key]
                     link = _link(site.dot, site.group, "bytes")
                     call.args[_arg_index(call, "NBYTES")] = _name(link)
                 call.args[_arg_index(call, "FIRST")] = ast.Constant(first)
                 keys["STRIDE"] = str(footprint // site.nbytes)
-                if waited:  # (the group's step: its iteration's first acquire's)
+                if i // m in waited:  # (the group's step: its first acquire's)
                     call.keywords.append(ast.keyword("WAIT", ast.Constant(False)))
-                waited = True
-            name = "count" if call in dots else "step"
-            call.args[_arg_index(call, name)] = cast("ast.expr", expr_from_string(step))
+                waited.add(i // m)
+            name = "count" if _ring_call(statement, "tmem_dot") is call else "step"
+            call.args[_arg_index(call, name)] = cast(
+                "ast.expr", expr_from_string(step(i))
+            )
             if k > 1:
                 call.keywords += [
                     ast.keyword(key, cast("ast.expr", expr_from_string(value)))
@@ -3709,7 +3797,10 @@ class RingLowering:
                 ]
             if statement not in skips.values():
                 kept.append(statement)
-        kept[cast("int", at) : cast("int", at)] = list(skips.values())
+        for group in sorted(at, reverse=True):
+            kept[at[group] : at[group]] = [
+                s for (mine, _), s in skips.items() if mine == group
+            ]
         loop.body = [*map(statement_from_string, head), *kept]
         loop._packed = True  # pyrefly: ignore [missing-attribute]
         block = next(b for b in _blocks(body) if any(s is loop for s in b))
@@ -3720,13 +3811,22 @@ class RingLowering:
                 f"{counter} = {counter} + tl.cast({groups}, tl.int32)"
             ),
         )
-        log.info(
-            "the ring: loop %s packs %d iteration(s) of %d step(s) a slot (%d bytes)",
-            var,
-            k,
-            len(steps),
-            k * footprint,
-        )
+        if q == 1:
+            log.info(
+                "the ring: loop %s packs %d iteration(s) of %d step(s) a slot (%d bytes)",
+                var,
+                k,
+                len(steps),
+                k * footprint,
+            )
+        else:
+            log.info(
+                "the ring: loop %s packs %d of its %d steps a slot (%d bytes a step)",
+                var,
+                m,
+                len(steps),
+                footprint // len(steps),
+            )
 
     @staticmethod
     def _lanes(
@@ -4460,6 +4560,31 @@ def _skip(acquire: ast.Call) -> ast.Call:
 
 # A packed acquire's keywords its producer's put takes (``_pack_loops``).
 _PACKED = ("J", "N", "PACK", "STRIDE")
+
+
+def _grouped_steps(
+    steps: dict[tuple[int, int], list[_Site]],
+    channel: int,
+    m: int,
+    statements: list[list[ast.stmt]],
+    sites: dict[str, _Site],
+) -> dict[tuple[int, int], list[_Site]]:
+    """``steps`` (``RingLowering._lanes``'s) with each ``m`` consecutive steps
+    of a loop (its ``statements`` by step, ``_pack_plan``) one step, the
+    group's sites in order under its first."""
+    grouped = {key: list(found) for key, found in steps.items()}
+    dots = [  # each step's dot
+        next(
+            sites[cast("ast.Name", call.args[0]).id].dot
+            for s in found
+            if (call := _ring_call(s, "ring_acquire")) is not None
+        )
+        for found in statements
+    ]
+    for i, dot in enumerate(dots):
+        if (lead := dots[i - i % m]) != dot and (channel, dot) in grouped:
+            grouped[(channel, lead)] += grouped.pop((channel, dot))
+    return grouped
 
 
 def _range_args(call: ast.expr) -> tuple[ast.expr, ast.expr, ast.expr] | None:

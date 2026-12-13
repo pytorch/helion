@@ -908,6 +908,134 @@ def wide_mm_then_ranged_attention(
     return y, out
 
 
+@helion.kernel(
+    static_shapes=True,
+    backend="gluon",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def summed_mm_then_ranged_attention(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bounds: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``wide_mm_then_ranged_attention`` with the matmul's K steps summed in
+    registers, a fresh product a step: either root's dots may issue from the
+    body (``cross_loop_mma_issue``), on one channel whose slot is a matmul
+    step's two boxes.  An attention step's page box is half a slot, so its
+    four steps take two slots (``gluon_ring._pack_loops``)."""
+    m, kk = x.size()
+    n = w.size(0)
+    rows, d = q.size()
+    y = torch.empty([n, m], dtype=torch.float32, device=x.device)
+    out = torch.empty([rows, d], dtype=torch.float32, device=q.device)
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(kk):
+            acc = acc + hl.dot(
+                w[tile_n, tile_k], x[tile_m, tile_k].T, out_dtype=torch.float32
+            )
+        y[tile_n, tile_m] = acc
+    for tile_r in hl.tile(rows, block_size=64):
+        q_tile = q[tile_r, :]
+        run_max = hl.full([tile_r], float("-inf"), dtype=torch.float32)
+        run_sum = hl.zeros([tile_r], dtype=torch.float32)
+        o = hl.zeros([tile_r, d], dtype=torch.float32)
+        for pair in hl.grid(bounds[0], bounds[1]):
+            s_a = hl.dot(q_tile, k[pair, 0, :, :].T, out_dtype=torch.float32)
+            s_b = hl.dot(q_tile, k[pair, 1, :, :].T, out_dtype=torch.float32)
+            new_max = torch.maximum(
+                run_max, torch.maximum(torch.amax(s_a, dim=1), torch.amax(s_b, dim=1))
+            )
+            correction = torch.exp2(run_max - new_max)
+            p_a = torch.exp2(s_a - new_max[:, None])
+            p_b = torch.exp2(s_b - new_max[:, None])
+            o = hl.dot(
+                p_a.to(q.dtype),
+                v[pair, 0, :, :],
+                acc=o * correction[:, None],
+                out_dtype=torch.float32,
+            )
+            o = hl.dot(
+                p_b.to(q.dtype), v[pair, 1, :, :], acc=o, out_dtype=torch.float32
+            )
+            run_sum = (
+                run_sum * correction + torch.sum(p_a, dim=1) + torch.sum(p_b, dim=1)
+            )
+            run_max = new_max
+        out[tile_r, :] = o / run_sum[:, None]
+    return y, out
+
+
+@helion.kernel(
+    static_shapes=True,
+    backend="gluon",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def filled_mm_then_paired_attention(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    vv: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``mm_then_scaled_mm``, then ``paired_attention``, on one channel: with
+    ``y`` read through pointers (``indexing``), the filled operand's group has
+    no producer, so in the attention's steps another group's producer arrives
+    for it (a stand-in skip under its own byte count), once a group where the
+    attention packs (``gluon_ring._pack_loops``)."""
+    m, kk = x.size()
+    _, n = w.size()
+    _, n2 = v.size()
+    rows, d = q.size()
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    z = torch.empty([m, n2], dtype=torch.float32, device=x.device)
+    out = torch.empty([rows, d], dtype=torch.float32, device=q.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(kk):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        y[tile_m, tile_n] = acc.to(x.dtype)
+    for tile_p, tile_q in hl.tile([m, n2]):
+        acc2 = hl.zeros([tile_p, tile_q], dtype=torch.float32)
+        for tile_j in hl.tile(n):
+            a = (y[tile_p, tile_j].to(torch.float32) * 2).to(x.dtype)
+            acc2 = hl.dot(a, v[tile_j, tile_q], acc=acc2)
+        z[tile_p, tile_q] = acc2
+    for tile_r in hl.tile(rows, block_size=64):
+        q_tile = q[tile_r, :]
+        run_max = hl.full([tile_r], float("-inf"), dtype=torch.float32)
+        run_sum = hl.zeros([tile_r], dtype=torch.float32)
+        o = hl.zeros([tile_r, d], dtype=torch.float32)
+        for pair in hl.grid(k.size(0)):
+            s_a = hl.dot(q_tile, k[pair, 0, :, :].T, out_dtype=torch.float32)
+            s_b = hl.dot(q_tile, k[pair, 1, :, :].T, out_dtype=torch.float32)
+            new_max = torch.maximum(
+                run_max, torch.maximum(torch.amax(s_a, dim=1), torch.amax(s_b, dim=1))
+            )
+            correction = torch.exp2(run_max - new_max)
+            p_a = torch.exp2(s_a - new_max[:, None])
+            p_b = torch.exp2(s_b - new_max[:, None])
+            o = hl.dot(
+                p_a.to(q.dtype),
+                vv[pair, 0, :, :],
+                acc=o * correction[:, None],
+                out_dtype=torch.float32,
+            )
+            o = hl.dot(
+                p_b.to(q.dtype), vv[pair, 1, :, :], acc=o, out_dtype=torch.float32
+            )
+            run_sum = (
+                run_sum * correction + torch.sum(p_a, dim=1) + torch.sum(p_b, dim=1)
+            )
+            run_max = new_max
+        out[tile_r, :] = o / run_sum[:, None]
+    return z, out
+
+
 @helion.kernel(static_shapes=True, backend="gluon")
 def panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Each N step's dot of the task's row panel, scaled in the step (the same
