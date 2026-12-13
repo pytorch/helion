@@ -642,15 +642,15 @@ def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
 
 
 # The GLM-5.3 kernels (``glm5_3_tp4/``) bound at their served windows at TP4 and
-# TP8: the target's verify window (EAGLE 5/1/6; the attention also at 8 requests),
-# the MTP draft's decode step (one row: the attention, eh and LM head kernels) and
-# its extend (6 rows). Each derives its config at bind (``mk_config``): the ring
+# TP8: the target's verify window (EAGLE 5/1/6; also at 8 requests' 48 rows), the
+# MTP draft's decode step (one row: the attention, eh and LM head kernels) and its
+# extend (6 rows). Each derives its config at bind (``mk_config``): the ring
 # kernels' descriptor loads must be ``RING_LOADS``, the MoE's pointer accesses
 # must all still bind (``POINTER_ACCESSES``) and its DSMEM transports move the
-# norm's tensors.
+# norm's tensors (up to 16 lanes; none past).
 _GLM5_3_HIDDEN = 6144
 _GLM5_3_KERNELS = {
-    "glm5_3_moe_tp4": (6,),
+    "glm5_3_moe_tp4": (6, 48),
     "glm5_3_attn_front_tp4": (6, 1, 48),
     "glm5_3_attn_out_tp4": (6, 1, 48),
     "glm5_3_indexer_tp4": (6, 48),
@@ -679,6 +679,7 @@ def _glm5_3_args(
     from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
     from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_lm_head_tp4 as lm_head
     from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_out_tp4 import SCALE_LOG2
+    from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_moe_tp4 import lanes
 
     bf16, e4m3, H = torch.bfloat16, torch.float8_e4m3fn, _GLM5_3_HIDDEN
 
@@ -716,9 +717,9 @@ def _glm5_3_args(
             empty(tokens, H, dtype=bf16),
             empty(tokens, H // 2, dtype=torch.uint8),
             empty(tokens, H // 16, dtype=e4m3),
-            empty(8, m.top_k, dtype=torch.int32),
-            empty(8, m.top_k),
-            empty(8, E // 32, dtype=torch.int32),
+            empty(lanes(tokens), m.top_k, dtype=torch.int32),
+            empty(lanes(tokens), m.top_k),
+            empty(lanes(tokens), E // 32, dtype=torch.int32),
             *_setup.moe_kernel_weight_args(weights, m),
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
@@ -848,7 +849,7 @@ def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
             )
             if on
         ]
-        assert dsmem == ["norm_partial", "norm_input"]
+        assert dsmem == (["norm_partial", "norm_input"] if tokens <= 16 else [])
     else:
         ring = {
             f.tensor_name

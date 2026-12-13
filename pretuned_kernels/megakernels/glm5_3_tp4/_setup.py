@@ -227,18 +227,25 @@ def moe_input_nvfp4(x: torch.Tensor, global_scale: float):
     return (code[..., 0] | code[..., 1] << 4).to(torch.uint8), scales
 
 
-def moe_picks(logits: torch.Tensor, bias: torch.Tensor, shape: MoeShape = MOE_SHAPE):
+def moe_picks(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    shape: MoeShape = MOE_SHAPE,
+    table_rows: int = 8,
+):
     """The MoE kernel's routing inputs from FP32 router logits [T, E] and the
-    correction bias (``route_reference``'s rule): ``topk_ids`` [8, top_k] int32
-    in pick order (rows past T: E, none), ``topk_weights`` [8, top_k] FP32 (rows
-    past T: 0) and ``token_experts`` [8, E // 32] int32, the picks as a bitmap
-    (bit b of word w: expert 32 w + b; rows past T: 0)."""
-    T, E, K = logits.size(0), shape.num_experts, shape.top_k
+    correction bias (``route_reference``'s rule), in tables of ``table_rows >= T``
+    rows: ``topk_ids`` [R, top_k] int32 in pick order (rows past T: E, none),
+    ``topk_weights`` [R, top_k] FP32 (rows past T: 0) and ``token_experts``
+    [R, E // 32] int32, the picks as a bitmap (bit b of word w: expert 32 w + b;
+    rows past T: 0)."""
+    T, E, K, R = logits.size(0), shape.num_experts, shape.top_k, table_rows
+    assert T <= R, (T, R)
     ids, wts = _route_picks(logits.float(), bias, shape)
-    topk_ids = torch.full((8, K), E, dtype=torch.int32, device=logits.device)
-    topk_weights = torch.zeros((8, K), dtype=torch.float32, device=logits.device)
+    topk_ids = torch.full((R, K), E, dtype=torch.int32, device=logits.device)
+    topk_weights = torch.zeros((R, K), dtype=torch.float32, device=logits.device)
     topk_ids[:T], topk_weights[:T] = ids.int(), wts
-    bits = torch.zeros((8, E // 32), dtype=torch.int64, device=logits.device)
+    bits = torch.zeros((R, E // 32), dtype=torch.int64, device=logits.device)
     bits[:T].scatter_add_(1, ids // 32, 1 << (ids % 32))
     token_experts = torch.where(bits >= 2**31, bits - 2**32, bits).int()
     return topk_ids, topk_weights, token_experts
@@ -268,7 +275,7 @@ def window_router(
     ``distinct`` experts in all (at most top_k * T), like a served window with
     that many: token t picks top_k consecutive experts of a random pool of
     ``distinct``, from t * top_k on (wrapping). The target logits (picks near 3,
-    the rest near -3) are solved for exactly through ``x`` (T <= 8 rows of
+    the rest near -3) are solved for exactly through ``x`` (T <= 64 rows of
     6144: x x^T is invertible), so the margins dwarf the BF16 rounding."""
     T, E, K = x.size(0), shape.num_experts, shape.top_k
     distinct = min(distinct, K * T)
