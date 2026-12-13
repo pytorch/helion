@@ -1408,6 +1408,9 @@ TCGEN05_A_SOURCE_CHOICES: tuple[str, ...] = (
 )
 TCGEN05_TMEM_A_STAGES = 4
 TCGEN05_MAX_TMEM_COLS = 512
+# TMEM columns reserved for accumulators when 2 CTAs/SM share Blackwell's 512
+# TMEM columns (256 cols/CTA: 64 acc + 192 TMEM-A ring).
+TCGEN05_TMEM_A_TWO_CTA_ACC_COLS = 64
 # Upper M bound for bind-time swap-AB on decode operand prologues (1 <= M <= 32).
 TCGEN05_PROLOGUE_SWAP_AB_MAX_M = 32
 # The splits a one-CTA K-split cluster takes: power-of-two cluster sizes up to

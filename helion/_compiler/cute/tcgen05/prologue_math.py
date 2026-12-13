@@ -52,13 +52,16 @@ def _vec_type(shape: list[int], elem: object) -> object:
 
 
 def _i32_words_to_bf16_ssa(
-    words: list[object], n: int, *, loc: object = None, ip: object = None
+    words: list[object], shape: int | object, *, loc: object = None, ip: object = None
 ) -> cute.TensorSSA:
     i32 = T.i32()
-    vec = vector.from_elements(_vec_type([len(words)], i32), words, loc=loc, ip=ip)
-    bf_vec = llvm.bitcast(_vec_type([n], T.bf16()), vec, loc=loc, ip=ip)
+    n_words = len(words)
+    n_elems = 2 * n_words
+    vec = vector.from_elements(_vec_type([n_words], i32), words, loc=loc, ip=ip)
+    bf_vec = llvm.bitcast(_vec_type([n_elems], T.bf16()), vec, loc=loc, ip=ip)
+    out_shape = (shape,) if isinstance(shape, int) else shape
     # pyrefly: ignore [unexpected-keyword]
-    return cute.TensorSSA(bf_vec, (n,), dtype=BFloat16, loc=loc, ip=ip)
+    return cute.TensorSSA(bf_vec, out_shape, dtype=BFloat16, loc=loc, ip=ip)
 
 
 def _tensorssa_to_i32_words(
@@ -104,13 +107,9 @@ def _i8_to_bf16_ssa(
                     ip=ip,
                 )
             )
-    n_elems = 4 * num_words
-    if not preserve_shape:
-        return _i32_words_to_bf16_ssa(outs, n_elems, loc=loc, ip=ip)
-    vec = vector.from_elements(_vec_type([len(outs)], i32), outs, loc=loc, ip=ip)
-    bf_vec = llvm.bitcast(_vec_type([n_elems], T.bf16()), vec, loc=loc, ip=ip)
-    # pyrefly: ignore [unexpected-keyword]
-    return cute.TensorSSA(bf_vec, x_ssa.shape, dtype=BFloat16, loc=loc, ip=ip)
+    return _i32_words_to_bf16_ssa(
+        outs, x_ssa.shape if preserve_shape else 4 * num_words, loc=loc, ip=ip
+    )
 
 
 @dsl_user_op
@@ -136,15 +135,11 @@ def i8x16_to_bf16x16(
     return _i8_to_bf16_ssa(x, 4, preserve_shape=True, loc=loc, ip=ip)
 
 
-@dsl_user_op
-def u4sym_x8_to_bf16x8(
-    w_in: object,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> cute.TensorSSA:
-    """Unpack one ``Uint32`` holding 8 unsigned 4-bit nibbles (low nibble first)
-    into an 8-element ``BFloat16`` ``TensorSSA`` holding exact ``(nibble - 8)``
+def _u4sym_i32_words(
+    w_in: object, *, loc: object = None, ip: object = None
+) -> list[object]:
+    """Unpack one ``Uint32`` (8 unsigned 4-bit nibbles, low nibble first) into
+    4 packed ``i32`` words holding 8 exact ``BFloat16`` values ``(nibble - 8)``
     via SM100 ``s2f6x2`` (scale 2^2 = 4)."""
     i32 = T.i32()
     w = Uint32(cast("int", w_in)).ir_value(loc=loc, ip=ip)
@@ -186,19 +181,14 @@ def u4sym_x8_to_bf16x8(
                     ip=ip,
                 )
             )
-    return _i32_words_to_bf16_ssa(outs, 8, loc=loc, ip=ip)
+    return outs
 
 
-@dsl_user_op
-def u4_x8_to_bf16x8_bias128(
-    w_in: object,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> cute.TensorSSA:
-    """Unpack one ``Uint32`` holding 8 unsigned 4-bit nibbles (low nibble first)
-    into an 8-element ``BFloat16`` ``TensorSSA`` holding exact ``(128.0 + nibble)``
-    (``0x4300 | nibble``)."""
+def _u4_bias128_i32_words(
+    w_in: object, *, loc: object = None, ip: object = None
+) -> list[object]:
+    """Unpack one ``Uint32`` (8 unsigned 4-bit nibbles, low nibble first) into
+    4 packed ``i32`` words holding 8 exact ``BFloat16`` values ``(128.0 + nibble)``."""
     i32 = T.i32()
     w = Uint32(cast("int", w_in)).ir_value(loc=loc, ip=ip)
     t: list[object] = []
@@ -232,7 +222,69 @@ def u4_x8_to_bf16x8_bias128(
     o3 = _ptx_asm(
         i32, [t[2], t[3]], "prmt.b32 $0, $1, $2, 0x7632;", "=r,r,r", loc=loc, ip=ip
     )
-    return _i32_words_to_bf16_ssa([o0, o1, o2, o3], 8, loc=loc, ip=ip)
+    return [o0, o1, o2, o3]
+
+
+@dsl_user_op
+def u4sym_x8_to_bf16x8(
+    w_in: object,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> cute.TensorSSA:
+    """Unpack one ``Uint32`` holding 8 unsigned 4-bit nibbles (low nibble first)
+    into an 8-element ``BFloat16`` ``TensorSSA`` holding exact ``(nibble - 8)``."""
+    return _i32_words_to_bf16_ssa(
+        _u4sym_i32_words(w_in, loc=loc, ip=ip), 8, loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def u4sym_x16_to_bf16x16(
+    w_lo: object,
+    w_hi: object,
+    shape: object,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> cute.TensorSSA:
+    """Unpack two ``Uint32`` words (16 contiguous 4-bit nibbles) into a
+    ``shape``-shaped 16-element ``BFloat16`` ``TensorSSA`` of exact ``(nibble - 8)``."""
+    words = _u4sym_i32_words(w_lo, loc=loc, ip=ip) + _u4sym_i32_words(
+        w_hi, loc=loc, ip=ip
+    )
+    return _i32_words_to_bf16_ssa(words, shape, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def u4_x8_to_bf16x8_bias128(
+    w_in: object,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> cute.TensorSSA:
+    """Unpack one ``Uint32`` holding 8 unsigned 4-bit nibbles (low nibble first)
+    into an 8-element ``BFloat16`` ``TensorSSA`` holding exact ``(128.0 + nibble)``."""
+    return _i32_words_to_bf16_ssa(
+        _u4_bias128_i32_words(w_in, loc=loc, ip=ip), 8, loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def u4_x16_to_bf16x16_bias128(
+    w_lo: object,
+    w_hi: object,
+    shape: object,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> cute.TensorSSA:
+    """Unpack two ``Uint32`` words (16 contiguous 4-bit nibbles) into a
+    ``shape``-shaped 16-element ``BFloat16`` ``TensorSSA`` of exact ``(128.0 + nibble)``."""
+    words = _u4_bias128_i32_words(w_lo, loc=loc, ip=ip) + _u4_bias128_i32_words(
+        w_hi, loc=loc, ip=ip
+    )
+    return _i32_words_to_bf16_ssa(words, shape, loc=loc, ip=ip)
 
 
 def _e4m3_word_to_f32_vals(

@@ -146,7 +146,9 @@ def prologue_effective_bk(prologue: OperandPrologueMatch | None, raw_bk: int) ->
 
     Fixed-K group loops (``for tk in hl.tile(k, block_size=g)`` with
     ``g in {64, 128, 256}``, or packed 4-bit ``g // 2``) subtile directly
-    to ``bk = 64`` at the FX/pipeline layer with zero AST rewriting.
+    to ``prologue.effective_fixed_bk`` (``64`` by default, or ``128`` for
+    swapped decode packed int4 with ``g >= 128`` on TMEM-A) at the
+    FX/pipeline layer with zero AST rewriting.
     Paired-K contractions (``half_k in {32, 64}``) merge both K halves into a
     single ``2 * half_k`` tile when ``raw_bk`` covers the full half.
     """
@@ -154,7 +156,7 @@ def prologue_effective_bk(prologue: OperandPrologueMatch | None, raw_bk: int) ->
         half_k = prologue.paired_k.half_k
         return 2 * half_k if raw_bk == half_k else raw_bk
     if prologue is not None and prologue.fixed_k_block_size is not None:
-        return 64
+        return prologue.effective_fixed_bk
     return raw_bk
 
 
@@ -443,6 +445,23 @@ class OperandPrologueMatch:
     side_store: PrologueSideStore | None = None
     tma_shifted: TmaShiftedSpec | None = None
     primary_tma_aligned: bool = True
+    # MMA K-tile width for fixed-K group loops: 64 by default; 128 on swapped
+    # decode (M <= 128) views for bf16 K-major packed int4 with group_k >= 128
+    # (applies to both TMEM-A and SMEM-A paths).
+    effective_fixed_bk: int = 64
+
+    @property
+    def is_i4_tmem_compact(self) -> bool:
+        """Whether this prologue uses the bf16 K-major packed-int4 compact_tma
+        TMEM-A path (0.5B/elem raw sA staging + 16-elem nibble unpack)."""
+        return (
+            self.raw_mode == "compact_tma"
+            and self.is_packed_int4
+            and not self.is_mn_major
+            and not self.side_2d
+            and self.mma_dtype is torch.bfloat16
+            and not self.k_vecs
+        )
 
     @property
     def raw_dtype(self) -> torch.dtype:
@@ -500,11 +519,15 @@ class OperandPrologueMatch:
         """Whether the TMA warp issues a TensorMap load for this operand."""
         return self.raw_mode not in ("ldg", "row_gather")
 
-    def swapped(self) -> OperandPrologueMatch:
+    def swapped(self, *, effective_fixed_bk: int | None = None) -> OperandPrologueMatch:
         """Return this prologue re-targeted to the opposite MMA operand side
         (``"A" <-> "B"``) for ``tcgen05_swap_ab``."""
         new_side: PrologueSide = "B" if self.side == "A" else "A"
-        return dataclasses.replace(self, side=new_side)
+        if effective_fixed_bk is None:
+            return dataclasses.replace(self, side=new_side)
+        return dataclasses.replace(
+            self, side=new_side, effective_fixed_bk=effective_fixed_bk
+        )
 
     def can_coop_n2(self) -> bool:
         """Whether a 2-CTA ``cluster_n=2`` side-A prologue can split A-transform

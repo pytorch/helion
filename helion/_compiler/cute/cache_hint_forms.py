@@ -38,3 +38,7 @@ L2_POLICY_FORMS: dict[str, tuple[str, str]] = {
     "l1_l2_last": (".L1::evict_last", "evict_last"),
     "nc_l2_first": (".nc", "evict_first"),
 }
+
+# Fixed 64-bit L2::evict_first policy descriptor for streaming TMA loads
+# (``createpolicy.fractional.L2::evict_first`` hardware encoding).
+L2_EVICT_FIRST_POLICY: int = 0x12F0000000000000

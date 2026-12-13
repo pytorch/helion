@@ -2585,6 +2585,7 @@ def enable_cute_tcgen05_search(
     fixed_n_width: int | None = None,
     prologue_side: str | None = None,
     prologue_fixed_k: bool = False,
+    prologue_fixed_bk: int = 64,
     prologue_paired_k: bool = False,
     prologue_paired_half_k: int = 0,
     prologue_raw_mode: str = "inplace",
@@ -2646,7 +2647,9 @@ def enable_cute_tcgen05_search(
             (
                 _fixed_matmul_block_size(m_block_id),
                 _fixed_matmul_block_size(n_block_id),
-                64 if prologue_fixed_k else _fixed_matmul_block_size(k_block_id),
+                prologue_fixed_bk
+                if prologue_fixed_k
+                else _fixed_matmul_block_size(k_block_id),
             )
             if (
                 has_leading_passthrough

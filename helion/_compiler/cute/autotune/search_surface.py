@@ -8510,7 +8510,15 @@ def cute_flat_fields(
             (key, EnumFragment(choices=choices))
             for key, choices in BF16_KV_ATTENTION_CHOICES.items()
         )
-    if config_spec.cute_matmul_min_blocks_search_enabled:
+    if (
+        config_spec.supports_config_key("cute_min_blocks_per_mp")
+        and config_spec.tcgen05.search_enabled
+        and config_spec.tcgen05.prologue_active
+        and config_spec.tcgen05.swap_ab
+        and surface.tmem_a_state_eligible(config_spec.tcgen05)
+    ):
+        fields["cute_min_blocks_per_mp"] = EnumFragment(choices=(0, 1, 2))
+    elif config_spec.cute_matmul_min_blocks_search_enabled:
         fields["cute_min_blocks_per_mp"] = EnumFragment(choices=(0, 1))
     if (
         config_spec.supports_config_key("pid_type")
@@ -8681,7 +8689,14 @@ def trim_reference_config(config_spec: ConfigSpec, config: Config) -> None:
         # Keep the ordinary public default and seed payloads unchanged.
         for key in RADIX_CONFIG_KEYS:
             config.config.pop(key, None)
-    if config_spec.cute_matmul_min_blocks_search_enabled:
+    if (
+        config_spec.cute_matmul_min_blocks_search_enabled
+        or (
+            config_spec.tcgen05.search_enabled
+            and config_spec.tcgen05.prologue_active
+            and config_spec.tcgen05.swap_ab
+        )
+    ) and config.get("cute_min_blocks_per_mp", 0) == 0:
         # This optional matmul coordinate has no old default Config key.
         # Keep the public default exact; flat search still represents zero.
         config.config.pop("cute_min_blocks_per_mp", None)
