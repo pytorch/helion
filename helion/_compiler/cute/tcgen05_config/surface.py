@@ -429,9 +429,11 @@ def widen_prologue_n_pair_search(state: CuteTcgen05Config) -> bool:
         or ext is None
         or not isinstance(ext[0], int)
         or not isinstance(ext[1], int)
+        or not isinstance(ext[2], int)
         or ext[0] % TCGEN05_TWO_CTA_BLOCK_M != 0
         or ext[1] < pair_bn
         or ext[1] % TCGEN05_TWO_CTA_BLOCK_N != 0
+        or (state.prologue_raw_mode != "tma_shifted" and ext[2] % 64 != 0)
     ):
         return False
     if facts._config_block_index(state, mb[1]) is None:
@@ -1785,6 +1787,11 @@ def narrow_autotune_to_validated_configs(
     )
 
 
+def _tma_shifted_prologue(state: CuteTcgen05Config) -> bool:
+    """Whether ``state`` is a ``tma_shifted`` unaligned-A operand prologue."""
+    return state.prologue_active and state.prologue_raw_mode == "tma_shifted"
+
+
 def optional_fragments(
     state: CuteTcgen05Config, *, for_search: bool = False
 ) -> dict[str, ConfigSpecFragment]:
@@ -2010,8 +2017,14 @@ def optional_fragments(
         # (``tcgen05_cluster_split_k_one_cta``).
         fragments[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.prologue_active:
+        xw_search_choices = (
+            (4,)
+            if for_search and state.prologue_raw_mode in ("row_gather", "tma_shifted")
+            else None
+        )
         fragments[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = EnumFragment(
-            TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
+            TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES,
+            search_choices=xw_search_choices,
         )
     if not for_search or state.member_major_offered:
         # A members loop that stacks its members into one MMA may run
@@ -2435,7 +2448,9 @@ def optional_fragments(
                     ),
                 }
             )
-    elif for_search and _grouped_epi32_seed_eligible(state):
+    elif for_search and (
+        _grouped_epi32_seed_eligible(state) or _tma_shifted_prologue(state)
+    ):
         fragments.update(
             {
                 TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY: EnumFragment(
@@ -2781,7 +2796,9 @@ def strategy_autotune_fragments(
     # so no passing target can pick it before it is characterized per-family.
     store_warps_choices: tuple[int, ...] = (0,)
     explicit_epi_seed_eligible = (
-        direct_entry_seed_eligible or _grouped_epi32_seed_eligible(state)
+        direct_entry_seed_eligible
+        or _grouped_epi32_seed_eligible(state)
+        or _tma_shifted_prologue(state)
     )
     if explicit_epi_seed_eligible:
         layout_choices = (

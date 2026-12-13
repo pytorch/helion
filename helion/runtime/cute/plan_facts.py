@@ -496,9 +496,14 @@ def tcgen05_static_tensor_maps(
         prologue_side = plan.get("prologue_side")
         prologue_raw_mode = plan.get("prologue_raw_mode") or "inplace"
         skip_a = bool(plan.get("a_cp_async")) or (
-            prologue_side == "A" and prologue_raw_mode in ("ldg", "row_gather")
+            prologue_side == "A"
+            and prologue_raw_mode in ("ldg", "row_gather", "tma_shifted")
         )
-        skip_b = prologue_side == "B" and prologue_raw_mode in ("ldg", "row_gather")
+        skip_b = prologue_side == "B" and prologue_raw_mode in (
+            "ldg",
+            "row_gather",
+            "tma_shifted",
+        )
         operands = (
             *(
                 ()
@@ -655,7 +660,7 @@ def tcgen05_static_tensor_maps(
             for index in cast("Sequence[int]", plan.get("lhs_member_idxs") or ())
         )
         if prologue_side in ("A", "B", "AB"):
-            if prologue_raw_mode not in ("ldg", "row_gather"):
+            if prologue_raw_mode not in ("ldg", "row_gather", "tma_shifted"):
                 raw_idx = _plan_argument(plan, "prologue_raw_arg_idx")
                 if raw_idx is not None:
                     raw_order = _plan_order(plan, "prologue_raw_tma_order") or (0, 1)

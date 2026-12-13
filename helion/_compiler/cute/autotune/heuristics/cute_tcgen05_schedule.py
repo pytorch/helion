@@ -82,7 +82,7 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
     ) -> list[Config] | None:
         state = env.config_spec._cute_tcgen05_config
         if state.prologue_active:
-            pro_seeds = seeds._prologue_seed_configs(state)
+            pro_seeds = seeds.prologue_seed_configs(state)
             if pro_seeds:
                 return pro_seeds
         return [

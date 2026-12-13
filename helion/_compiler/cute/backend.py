@@ -4309,6 +4309,7 @@ class CuteBackend(Backend):
             "_cute_sts_v4_b32": "from helion._compiler.cute._warp_mma_runtime import sts_v4_b32 as _cute_sts_v4_b32",
             "_cute_mask_bool_zero_true_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_bool_zero_true_u4_b16 as _cute_mask_bool_zero_true_u4_b16",
             "_cute_mask_bool_zero_false_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_bool_zero_false_u4_b16 as _cute_mask_bool_zero_false_u4_b16",
+            "_cute_mask_range_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_range_u4_b16 as _cute_mask_range_u4_b16",
             "_cute_grouped_reduce_shared_tree": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_tree",
             "_cute_grouped_reduce_shared_two_stage": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_two_stage",
             "_cute_grouped_reduce_shared_two_stage_fragment": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_two_stage_fragment",

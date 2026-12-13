@@ -316,6 +316,18 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f"layout=cute.make_layout((arg{d_idx}_shape0, arg{d_idx}_shape1 * 2), "
                 f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
             )
+    elif (d_rg := plan.get("d_row_group")) is not None:
+        # Row-grouped destination (tma_shifted): view [M, N] as
+        # (M // g, N, g) with stride (g * N, 1, N) so each M-tile writes
+        # sub-row j = 0..g-1 via 3-D TMA store.
+        d_rg_int = int(cast("int", d_rg))
+        d_tensor_name = f"{kernel_args[0]}_d_rg"
+        ctx.body.append(
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
+            "layout=cute.make_layout("
+            f"(arg{d_idx}_shape0 // {d_rg_int}, arg{d_idx}_shape1, {d_rg_int}), "
+            f"stride=(arg{d_idx}_stride0 * {d_rg_int}, arg{d_idx}_stride1, arg{d_idx}_stride0)))"
+        )
     elif bool(plan.get("d_leading_passthrough")):
         d_tensor_name = f"{kernel_args[0]}_d_tma"
         d_lp_count = int(cast("int", plan.get("d_leading_passthrough_count", 1)))
@@ -625,6 +637,7 @@ def _build_prologue_tma_lines(
     coop_n: int = 1,
     coop_slice_layout: str = "",
     merge_k_dims: tuple[int, int] | None = None,
+    src_override: str = "",
 ) -> tuple[str, ...]:
     """Emit unified host-wrapper TensorMap lines for one operand-A or operand-B
     prologue tensor (primary raw or side-2D) across ``inplace``/``sw128`` and
@@ -636,7 +649,9 @@ def _build_prologue_tma_lines(
         else f"arg{arg_idx}.iterator"
     )
     setup: list[str] = []
-    if is_bool or tma_order is not None or merge_k_dims is not None:
+    if src_override:
+        src = src_override
+    elif is_bool or tma_order is not None or merge_k_dims is not None:
         src = f"{atom_name}_src"
         order = tma_order if tma_order is not None else [0, 1]
         shapes, strides = permuted_layout_shape_stride(
@@ -1392,6 +1407,31 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                     f"stride=(arg{rhs2_idx}_stride1, arg{rhs2_idx}_stride0)))"
                 ),
             )
+    lhs_shifted_tma_setup: tuple[str, ...] = ()
+    if prologue_side == "A" and prologue_raw_mode == "tma_shifted":
+        tma_shift_rg = ctx.plan_int("prologue_tma_row_group")
+        tma_shift_base = ctx.plan_int("prologue_tma_base_shift")
+        if tma_shift_rg == 1:
+            lhs_shifted_tma_setup = (
+                (
+                    f"    {lhs_tma} = cute.make_tensor("
+                    f"cute.make_ptr({input_dtype}, "
+                    f"arg{lhs_idx}.iterator.toint() - cutlass.Int64({2 * tma_shift_base}), "
+                    "cute.AddressSpace.gmem, assumed_align=16), "
+                    f"layout=cute.make_layout((arg{lhs_idx}_shape0, "
+                    f"arg{lhs_idx}_shape1 + {tma_shift_base}), "
+                    f"stride=(arg{lhs_idx}_stride0, arg{lhs_idx}_stride1)))"
+                ),
+            )
+        else:
+            lhs_shifted_tma_setup = (
+                (
+                    f"    {lhs_tma} = cute.make_tensor(arg{lhs_idx}.iterator, "
+                    f"layout=cute.make_layout((arg{lhs_idx}_shape0 // {tma_shift_rg}, "
+                    f"arg{lhs_idx}_shape1 * {tma_shift_rg}), "
+                    f"stride=(arg{lhs_idx}_shape1 * {tma_shift_rg}, 1)))"
+                ),
+            )
     if lhs_tma_flat is not None:
         ctx.append_flat_matrix_view(lhs_tma, lhs_idx, lhs_tma_flat)
     if rhs_tma_flat is not None and rhs_flat_view is None:
@@ -1481,6 +1521,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         a_tma_lines = coop_slice_lines
     elif prologue_side in ("A", "AB"):
         a_tma_lines = (
+            *(lhs_shifted_tma_setup if prologue_raw_mode == "tma_shifted" else ()),
             *coop_slice_lines,
             *_build_prologue_tma_lines(
                 atom_name=tma_atom_a,
@@ -1503,6 +1544,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 coop_n=prologue_coop_n,
                 coop_slice_layout=coop_slice_layout,
                 merge_k_dims=prologue_raw_merge_k_dims,
+                src_override=(lhs_tma if prologue_raw_mode == "tma_shifted" else ""),
             ),
         )
     else:

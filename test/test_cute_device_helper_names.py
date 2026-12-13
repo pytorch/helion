@@ -649,6 +649,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "lds_v4_b32",
         "mask_bool_zero_false_u4_b16",
         "mask_bool_zero_true_u4_b16",
+        "mask_range_u4_b16",
         "mma_e4m3",
         "mma_tf32",
         "round_bf16_f32",
@@ -1241,6 +1242,32 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
             "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
             "and.b32 $0, $4, k0; and.b32 $1, $5, k1; "
             "and.b32 $2, $6, k2; and.b32 $3, $7, k3; }"
+        ),
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32", "i32", "i32"),
+        _I32_QUAD,
+        ("Uint32", "Uint32", "Uint32", "Uint32"),
+    ),
+    "mask_range_u4_b16": (
+        (
+            "{ .reg .pred p0, p1, q0, q1; .reg .b32 m0, m1; "
+            "setp.le.s32 p0, $8, 0; setp.gt.s32 q0, $9, 0; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 1; setp.gt.s32 q1, $9, 1; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $0, $4, m0; "
+            "setp.le.s32 p0, $8, 2; setp.gt.s32 q0, $9, 2; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 3; setp.gt.s32 q1, $9, 3; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $1, $5, m0; "
+            "setp.le.s32 p0, $8, 4; setp.gt.s32 q0, $9, 4; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 5; setp.gt.s32 q1, $9, 5; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $2, $6, m0; "
+            "setp.le.s32 p0, $8, 6; setp.gt.s32 q0, $9, 6; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 7; setp.gt.s32 q1, $9, 7; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $3, $7, m0; }"
         ),
         "=r,=r,=r,=r,r,r,r,r,r,r",
         False,

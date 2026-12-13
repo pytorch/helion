@@ -4156,10 +4156,26 @@ def _fix_cluster_m2_search_config(
             # deepest stage count that still fits next to the TMA-store
             # epilogue's C ring (the measured winner; bf16 5000^3 runs
             # 948 TFLOP/s at ab=5 vs 815 for the legacy bk=128/ab=2
-            # projection below). Other knobs keep their sampled values —
-            # the legacy placement overrides were calibrated for the
-            # shallow bk=128 pipeline and measure neutral here.
-            config["tcgen05_ab_stages"] = seeds._plain_edge_deep_ab_stages(state, bk)
+            # projection below). When a ``tma_shifted`` prologue narrows the
+            # epilogue subtile to (128, 32) at c_stages == 2, keep its deeper
+            # ring (up to 6, bounded by K tiles).
+            ab_cur = config.get("tcgen05_ab_stages")
+            ext_e = state.matmul_compile_time_static_extents
+            k_tiles_e = (
+                -(-ext_e[2] // bk)
+                if ext_e is not None and type(ext_e[2]) is int and ext_e[2] > 0
+                else 6
+            )
+            if not (
+                surface._tma_shifted_prologue(state)
+                and _is_explicit_epi_tile_128x32(config)
+                and config.get("tcgen05_c_stages", 2) == 2
+                and type(ab_cur) is int
+                and 2 <= ab_cur <= min(6, max(2, k_tiles_e))
+            ):
+                config["tcgen05_ab_stages"] = seeds._plain_edge_deep_ab_stages(
+                    state, bk
+                )
             return
         # This family is pinned to measured production stage/pipeline
         # values after search projection.
@@ -9915,13 +9931,25 @@ def _fix_cluster_m1_flat_block_m_search_config(
         block_sizes[m_index] = TCGEN05_ONE_CTA_MAX_BLOCK_M
 
 
+def _is_explicit_epi_tile_128x32(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` selects the ``(128, 32)`` explicit epilogue subtile."""
+    return (
+        config.get(TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY)
+        == Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY) == 128
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY) == 32
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY) == 32
+    )
+
+
 def _fix_target1_tvm_ffi_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
     # The generalized direct-entry seed projects FFI-requesting search
     # candidates onto the validated CtaGroup.TWO envelope for ANY eligible
     # shape (returns None for ineligible shapes, in which case the
-    # promotion surface is stripped back to the DEFAULT layout below).
+    # promotion surface is stripped back to the DEFAULT layout below, except
+    # for validated ``tma_shifted`` (128, 32) explicit epilogue subtile seeds).
     seed = seeds.full_tile_direct_entry_seed_config(
         state, l2_groupings=cast("list[object] | None", config.get("l2_groupings"))
     )
@@ -9933,6 +9961,25 @@ def _fix_target1_tvm_ffi_search_config(
         and surface.is_grouped_epi32_tile(config)
     ):
         return
+    # Preserve validated 2-CTA 256x256x64 ``tma_shifted`` (128, 32) explicit
+    # epilogue subtile configs (no FFI/flat-role requested).
+    if (
+        surface._tma_shifted_prologue(state)
+        and config.get(TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY) is not True
+        and config.get(TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY) is not True
+        and config.get("tcgen05_cluster_m") == 2
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and _is_explicit_epi_tile_128x32(config)
+    ):
+        view_ts = facts._matmul_config_view(state, config)
+        if view_ts is not None:
+            bs_ts, mi_ts, ni_ts, ki_ts = view_ts
+            if (
+                bs_ts[mi_ts] == TCGEN05_TWO_CTA_BLOCK_M
+                and bs_ts[ni_ts] == TCGEN05_TWO_CTA_BLOCK_N
+                and bs_ts[ki_ts] == 64
+            ):
+                return
     if seed is None:
         config[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY] = False
         config[TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY] = False
@@ -10913,7 +10960,7 @@ def _prologue_wide_n_allowed(
         and isinstance(ext[1], int)
         and isinstance(ext[2], int)
         and ext[0] % TCGEN05_TWO_CTA_BLOCK_M == 0
-        and ext[2] % 64 == 0
+        and (state.prologue_raw_mode == "tma_shifted" or ext[2] % 64 == 0)
     ):
         return False
     if cn == 2:
@@ -10951,7 +10998,11 @@ def _normalize_prologue_config(
     prologue path.
     """
     effective_pid = config.get("pid_type", state.allowed_pid_types[0])
-    if not state.prologue_active or effective_pid in ("flat", "xyz"):
+    if (
+        not state.prologue_active
+        or effective_pid in ("flat", "xyz")
+        or config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA
+    ):
         return
 
     view = facts._matmul_config_view(state, config)
@@ -11147,13 +11198,21 @@ def _normalize_prologue_config(
                             f"per-CTA tile extent divisible by 16 (got {cta_mn})"
                         )
             if not state.prologue_fixed_k and not state.prologue_paired_k:
-                k_div_ok = v_k_dim is None or v_k_dim % v_bk == 0
+                k_div_ok = (
+                    state.prologue_raw_mode == "tma_shifted"
+                    or v_k_dim is None
+                    or v_k_dim % v_bk == 0
+                )
                 if v_bk not in (64, 128) or not k_div_ok:
                     if fix_invalid:
                         cand_bks = (64, 128) if v_bk <= 64 else (128, 64)
                         repaired_bk = False
                         for cand_bk in cand_bks:
-                            if v_k_dim is not None and v_k_dim % cand_bk != 0:
+                            if (
+                                state.prologue_raw_mode != "tma_shifted"
+                                and v_k_dim is not None
+                                and v_k_dim % cand_bk != 0
+                            ):
                                 continue
                             if _set_block(2, cand_bk):
                                 v_bk = cand_bk
@@ -11189,7 +11248,7 @@ def _normalize_prologue_config(
         config.get("tcgen05_cluster_m", 1) == 2
         and config.get(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY) is not True
         and not state.prologue_paired_k
-        and state.prologue_raw_mode != "row_gather"
+        and state.prologue_raw_mode not in ("row_gather", "tma_shifted")
         and view is not None
         and state.matmul_compile_time_static_extents is not None
     ):
@@ -11229,7 +11288,7 @@ def _normalize_prologue_config(
                 )
     xw_choices = (
         (4,)
-        if state.prologue_raw_mode == "row_gather"
+        if state.prologue_raw_mode in ("row_gather", "tma_shifted")
         else TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
     )
     xw = config.get(TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY)

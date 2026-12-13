@@ -430,9 +430,34 @@ def test_misaligned_bound_base_is_staged_and_cache_separated() -> None:
     assert a_aligned.shape == a_misaligned.shape
     assert a_aligned.stride() == a_misaligned.stride()
 
-    bound_mis = _bind(_ordinary_gemm, a_misaligned, b)
+    # Misaligned-base K-major A beside N-major B is handled directly in
+    # hardware by the boundary-masked ``tma_shifted`` prologue (no DRAM copy)
+    # while remaining cache-separated from the aligned view in either order.
+    bound_mis_a = _bind(_ordinary_gemm, a_misaligned, b)
+    assert _staging_statements(bound_mis_a) == []
+    assert bound_mis_a.config_spec.tcgen05.prologue_raw_mode == "tma_shifted"
+    ka1 = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+    ba1_al = ka1.bind((a_aligned, b))
+    ba1_mis = ka1.bind((a_misaligned, b))
+    assert ba1_al is not ba1_mis
+    assert ba1_al.config_spec.tcgen05.prologue_active is False
+    assert ba1_mis.config_spec.tcgen05.prologue_raw_mode == "tma_shifted"
+
+    # Misaligned-base B has no shifted-TMA path: staging activates for the
+    # misaligned view, stays off for the aligned view of identical shape/strides,
+    # and separates both bindings in the kernel cache in either call order.
+    a_al = torch.empty((256, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b_storage = torch.empty((1024, 264), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b_aligned = b_storage[:, :256]
+    b_misaligned = b_storage[:, 1:257]
+    assert b_aligned.data_ptr() % 16 == 0
+    assert b_misaligned.data_ptr() % 16 == 2
+    assert b_aligned.shape == b_misaligned.shape
+    assert b_aligned.stride() == b_misaligned.stride()
+
+    bound_mis = _bind(_ordinary_gemm, a_al, b_misaligned)
     assert _staging_statements(bound_mis) == [
-        "a = torch.constant_pad_nd(a, [0, 64])[:, :1024]"
+        "b = torch.constant_pad_nd(b, [0, 64])[:, :256]"
     ]
     code_mis = bound_mis.to_code(bound_mis.config_spec.default_config())
     assert "_helion_stage_copy_0_" in code_mis
@@ -441,20 +466,20 @@ def test_misaligned_bound_base_is_staged_and_cache_separated() -> None:
 
     # Both binding orders on the same kernel must produce distinct bindings.
     k1 = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
-    b1_al = k1.bind((a_aligned, b))
-    b1_mis = k1.bind((a_misaligned, b))
+    b1_al = k1.bind((a_al, b_aligned))
+    b1_mis = k1.bind((a_al, b_misaligned))
     assert b1_al is not b1_mis
     assert _staging_statements(b1_al) == []
     assert _staging_statements(b1_mis) == [
-        "a = torch.constant_pad_nd(a, [0, 64])[:, :1024]"
+        "b = torch.constant_pad_nd(b, [0, 64])[:, :256]"
     ]
 
     k2 = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
-    b2_mis = k2.bind((a_misaligned, b))
-    b2_al = k2.bind((a_aligned, b))
+    b2_mis = k2.bind((a_al, b_misaligned))
+    b2_al = k2.bind((a_al, b_aligned))
     assert b2_mis is not b2_al
     assert _staging_statements(b2_mis) == [
-        "a = torch.constant_pad_nd(a, [0, 64])[:, :1024]"
+        "b = torch.constant_pad_nd(b, [0, 64])[:, :256]"
     ]
     assert _staging_statements(b2_al) == []
 
@@ -837,11 +862,16 @@ def test_global_attr_cycle_and_unchecked_host_calls_disable_staging() -> None:
 
     # Reading unhashable pure-data global containers (list / dict) in host
     # code must bind and stage cleanly without TypeError: unhashable type.
+    # Use a misaligned-base B (no shifted-TMA path) so host staging runs.
+    a_al_gd = torch.empty((256, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b_mis_gd = torch.empty((1024, 264), dtype=torch.bfloat16, device=CPU_DEVICE)[
+        :, 1:257
+    ]
     k_gdata = helion.kernel(
         _gemm_reading_global_list_and_dict, backend="cute", static_shapes=True
     )
-    assert _staging_statements(k_gdata.bind((a, b))) == [
-        "x = torch.constant_pad_nd(x, [0, 64])[:, :1024]"
+    assert _staging_statements(k_gdata.bind((a_al_gd, b_mis_gd))) == [
+        "y = torch.constant_pad_nd(y, [0, 64])[:, :256]"
     ]
 
     # Scalar (SymInt/int) and torch.dtype parameters read in host code must
@@ -1570,17 +1600,43 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
         torch.manual_seed(0)
         bf = torch.bfloat16
         storage = torch.randn(512, 1032, device=DEVICE, dtype=bf)
+        a_al = torch.randn(512, 1024, device=DEVICE, dtype=bf)
+        b_storage = torch.randn(1024, 520, device=DEVICE, dtype=bf)
         wide3 = torch.randn(512, 3072, device=DEVICE, dtype=bf)
         wide4 = torch.randn(512, 4096, device=DEVICE, dtype=bf)
         b = torch.randn(1024, 512, device=DEVICE, dtype=bf)
         k = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
-        for a, rhs in (
+        # Misaligned-base A beside N-major B uses the zero-copy tma_shifted
+        # prologue directly on SM100 without host staging.
+        for a_mis, rhs_al in (
             (storage[:, 1:1025], b),
-            (wide3[:, ::3], b),
-            (wide4[:, ::4], b),
             (
                 torch.randn(512, 1032, device=DEVICE, dtype=torch.float16)[:, 1:1025],
                 torch.randn(1024, 512, device=DEVICE, dtype=torch.float16),
+            ),
+        ):
+            bound_ts = k.bind((a_mis, rhs_al))
+            cfg_ts = bound_ts.config_spec.default_config()
+            code_ts = bound_ts.to_code(cfg_ts)
+            if torch.cuda.get_device_capability()[0] == 10:
+                self.assertEqual(
+                    bound_ts.config_spec.tcgen05.prologue_raw_mode, "tma_shifted"
+                )
+                self.assertNotIn("_helion_stage_copy_0_", code_ts)
+            bound_ts.set_config(cfg_ts)
+            out_ts = bound_ts(a_mis, rhs_al)
+            torch.testing.assert_close(
+                out_ts.float(), a_mis.float() @ rhs_al.float(), rtol=2e-2, atol=5e-2
+            )
+        # Misaligned-base B and small-stride A views stage through the copy
+        # kernel (no constant_pad_nd).
+        for a, rhs in (
+            (a_al, b_storage[:, 1:513]),
+            (wide3[:, ::3], b),
+            (wide4[:, ::4], b),
+            (
+                torch.randn(512, 1024, device=DEVICE, dtype=torch.float16),
+                torch.randn(1024, 520, device=DEVICE, dtype=torch.float16)[:, 1:513],
             ),
         ):
             bound = k.bind((a, rhs))
@@ -1610,8 +1666,9 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
         )
 
         # Unaligned graph input whose slice restores 16-byte alignment: Dynamo
-        # capture and Inductor lowering must still agree on staging, and a
-        # subsequent eager call on a misaligned slice still stages cleanly.
+        # capture and Inductor lowering must still agree on staging (never
+        # baking a shifted-TMA base_shift from a synthetic graph input), and a
+        # subsequent eager call on a misaligned B slice still stages cleanly.
         unaligned_inp = x[:, 1:]
         compiled_realigned = torch.compile(
             lambda inp, w: gemm(inp[:, 7:1031], w), fullgraph=True
@@ -1623,7 +1680,8 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
             rtol=2e-2,
             atol=1.0,
         )
-        eager_bound = gemm.bind((x[:, 1:1025], b))
+        b_mis = torch.randn((1024, 520), device=DEVICE, dtype=bf)[:, 1:513]
+        eager_bound = gemm.bind((x[:, :1024], b_mis))
         self.assertIn(
             "_helion_stage_copy_0_",
             eager_bound.to_code(eager_bound.config_spec.default_config()),

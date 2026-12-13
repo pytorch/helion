@@ -4950,6 +4950,20 @@ def _codegen_cute_store_tcgen05_tile(
     hybrid_tma_store_tensor32 = (
         df.new_var("tcgen05_tma_store_tensor32") if use_col_major_hybrid_32_16 else ""
     )
+    if tcgen05_value.tma_shifted_row_group > 1 and not (
+        tcgen05_value.use_tma_store_epilogue
+        and not d_tma_uses_rank3_mnl_tensor
+        and not tcgen05_value.output_column_major
+        and not leading_passthrough_output
+        and gemm_extents is None
+        and tensor.ndim == 2
+        and tensor.stride(1) == 1
+        and int(tensor.shape[0]) == tcgen05_value.tma_shifted_m_size
+    ):
+        raise exc.InvalidConfig(
+            "tma_shifted row_group requires a plain 2-D row-major TMA "
+            "store matching the GEMM row extent"
+        )
     if tcgen05_value.use_tma_store_epilogue:
         _check_tcgen05_tma_store_destination(
             tensor,
@@ -5074,6 +5088,8 @@ def _codegen_cute_store_tcgen05_tile(
                 d_tma_plan["d_leading_passthrough_count"] = leading_passthrough_count
             if d_batch_dim == 1:
                 d_tma_plan["d_batch_dim"] = 1
+        if tcgen05_value.tma_shifted_row_group > 1:
+            d_tma_plan["d_row_group"] = tcgen05_value.tma_shifted_row_group
         if gemm_extents is not None:
             d_tma_plan["d_extents"] = list(gemm_extents)
         if tcgen05_value.output_column_major:
@@ -5492,6 +5508,26 @@ def _codegen_cute_store_tcgen05_tile(
                         f"{tcgc_base} = {tcgen05_thr_mma}.partition_C({gmem_tile})",
                     ]
                 )
+            return static_setup, tile_setup
+        if tma_store and tcgen05_value.tma_shifted_row_group > 1:
+            rg_g = tcgen05_value.tma_shifted_row_group
+            rg_n_gb = (int(tensor.shape[0]) // rg_g) // store_bm
+            gmem_tile_3d = df.new_var("tcgen05_gC_rg3d")
+            rg_rj = df.new_var("tcgen05_d_rg_j")
+            rg_gb = df.new_var("tcgen05_d_rg_gb")
+            tile_setup.extend(
+                [
+                    f"{rg_rj} = ({tile_coord_m}) // cutlass.Int32({rg_n_gb})",
+                    f"{rg_gb} = ({tile_coord_m}) - {rg_rj} * cutlass.Int32({rg_n_gb})",
+                    (
+                        f"{gmem_tile_3d} = cute.local_tile("
+                        f"{gmem_tensor}, ({store_bm}, {store_bn}, 1), "
+                        f"({rg_gb}, {tile_coord_n}, {rg_rj}))"
+                    ),
+                    f"{gmem_tile} = {gmem_tile_3d}[(None, None, 0)]",
+                    f"{tcgc_base} = {tcgen05_thr_mma}.partition_C({gmem_tile})",
+                ]
+            )
             return static_setup, tile_setup
         if leading_passthrough_output and not static_view_built:
             assert leading_indices

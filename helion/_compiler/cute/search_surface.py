@@ -77,8 +77,24 @@ def _cute_tcgen05_operands_tma_aligned(
     if not stores:
         return False
     operands = candidate.operands
+    prologue = operands.prologue
+    a_no_tma = (
+        prologue is not None
+        and prologue.side == "A"
+        and prologue.skips_standard_tma_proof
+    )
+    b_no_tma = (
+        prologue is not None
+        and prologue.side == "B"
+        and prologue.skips_standard_tma_proof
+    )
     tensors: list[torch.Tensor] = []
-    for source_fake in (operands.lhs.source_fake, operands.rhs.source_fake):
+    for skip, source_fake in (
+        (a_no_tma, operands.lhs.source_fake),
+        (b_no_tma, operands.rhs.source_fake),
+    ):
+        if skip:
+            continue
         if not isinstance(source_fake, torch.Tensor):
             return False
         tensors.append(source_fake)
@@ -1353,7 +1369,16 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
                 warp_mma_plain_kernel=(
-                    gemm_body and not is_dual_b and not is_k_parts and not is_prologue
+                    gemm_body
+                    and not is_dual_b
+                    and not is_k_parts
+                    and (
+                        not is_prologue
+                        or (
+                            candidate.operands.prologue is not None
+                            and candidate.operands.prologue.raw_mode == "tma_shifted"
+                        )
+                    )
                 ),
                 dense_swap_ab_plain_kernel=(
                     dense_swap_ab_plain_kernel

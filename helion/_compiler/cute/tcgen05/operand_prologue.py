@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from itertools import starmap
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Literal
@@ -64,7 +65,7 @@ if TYPE_CHECKING:
     from ...device_ir import GraphInfo
 
 PrologueSide = Literal["A", "B"]
-PrologueRawMode = Literal["inplace", "compact_tma", "ldg", "row_gather"]
+PrologueRawMode = Literal["inplace", "compact_tma", "ldg", "row_gather", "tma_shifted"]
 PrologueSideMode = Literal["sw128", "compact_tma", "ldg"]
 NibbleFastKind = Literal["none", "sym8_bf16", "u4_bias128_bf16"]
 
@@ -292,6 +293,42 @@ class NibbleUnpackSpec:
 
 
 @dataclasses.dataclass(frozen=True)
+class TmaShiftedSpec:
+    """IEEE-754-exact boundary-masked shifted-TMA specification for an unaligned
+    2-D K-major 16-bit operand A beside an N-major TMA-aligned operand B.
+
+    - ``row_group == 1``: misaligned base with 16B-aligned row stride (e.g.
+      ``slice_mm`` ``x[:, off:off+K]``); host backs A's pointer up by
+      ``base_shift = (data_ptr % 16) // 2`` elements and shifts B's K by
+      ``-base_shift``.
+    - ``row_group > 1``: contiguous odd-K tensor (e.g. ``pad_k_mm``); host
+      views A as ``(M // g, g * K)`` and D as ``(M // g, N, g)`` so each M-tile
+      shares one sub-row ``j`` and shift ``d = (j * K) % 8``.
+
+    On K-tile 0 and trailing K-tiles ``>= K // bk``, the 4 prologue warps
+    bitwise zero-mask out-of-range lanes (``< d`` or ``>= K + d``) in SW128
+    SMEM before ``tcgen05`` reads ``sA``, eliminating the ``0 * inf = NaN``
+    hazard while interior K-tiles execute zero SMEM work at full TMA speed.
+    """
+
+    row_group: int
+    k_extent: int
+    base_shift: int
+
+    @property
+    def max_shift(self) -> int:
+        if self.row_group == 1:
+            return self.base_shift
+        return 8 - math.gcd(self.k_extent, 8)
+
+    def total_k_tiles(self, bk: int) -> int:
+        return (self.k_extent + self.max_shift + bk - 1) // bk
+
+    def effective_k_total_size(self, bk: int) -> int:
+        return self.total_k_tiles(bk) * bk
+
+
+@dataclasses.dataclass(frozen=True)
 class RowGatherSpec:
     """Verified 2-D row-gathered operand ``x[idx[tile_mn], tile_k]`` loaded by
     4 dedicated ``cp.async`` warps straight into SW128 SMEM without a TensorMap."""
@@ -403,6 +440,7 @@ class OperandPrologueMatch:
     row_gather: RowGatherSpec | None = None
     paired_k: PairedKSlotSpec | None = None
     side_store: PrologueSideStore | None = None
+    tma_shifted: TmaShiftedSpec | None = None
 
     @property
     def raw_dtype(self) -> torch.dtype:
@@ -445,7 +483,20 @@ class OperandPrologueMatch:
             and self.row_gather is None
             and self.paired_k is None
             and self.side_store is None
+            and self.raw_mode != "tma_shifted"
         )
+
+    @property
+    def skips_standard_tma_proof(self) -> bool:
+        """Whether this prologue replaces the standard 16-byte TMA operand
+        alignment proof on its side (``tma_shifted`` handles misaligned-base
+        and odd-K A directly via shifted TMA + boundary masking)."""
+        return self.raw_mode == "tma_shifted"
+
+    @property
+    def uses_tma_load(self) -> bool:
+        """Whether the TMA warp issues a TensorMap load for this operand."""
+        return self.raw_mode not in ("ldg", "row_gather")
 
     def swapped(self) -> OperandPrologueMatch:
         """Return this prologue re-targeted to the opposite MMA operand side
@@ -1915,6 +1966,160 @@ def _collect_escaping_inner_users(
             if user not in allowed:
                 escaping.add(user)
     return frozenset(escaping)
+
+
+def tma_shifted_spec_for_shape(
+    m_size: int,
+    n_size: int,
+    k_size: int,
+    *,
+    stride0: int,
+    base_ptr_mod16: int,
+    plain_row_major_tma_output: bool,
+) -> TmaShiftedSpec | None:
+    """Return a :class:`TmaShiftedSpec` when ``(m_size, n_size, k_size)`` is
+    guaranteed to be planned by the default ``tma_shifted`` seed (even if
+    2-CTA normalization demotes to 1-CTA on small grids), or ``None`` so the
+    host pass keeps staging instead of dropping to scalar SIMT:
+
+    - Case A (``row_group=1``): misaligned base (even ``base_ptr_mod16 != 0``)
+      with a 16-byte-aligned row stride, ``M == 64`` or ``M % 128 == 0``, and
+      ``N == 128`` or ``N % 256 == 0``.
+    - Case B (``row_group > 1``): 16-byte-aligned contiguous odd-K
+      (``stride0 == k_size``) with ``M % (g * 256) == 0``, ``N % 256 == 0``,
+      and a plain 2-D row-major TMA output.
+    """
+    if m_size < 64 or k_size < 64 or n_size < 128 or stride0 < k_size:
+        return None
+    whole_default_n = n_size == 128 or n_size % 256 == 0
+    if (
+        (stride0 * 2) % 16 == 0
+        and base_ptr_mod16 != 0
+        and base_ptr_mod16 % 2 == 0
+        and (m_size == 64 or m_size % 128 == 0)
+        and whole_default_n
+    ):
+        return TmaShiftedSpec(
+            row_group=1,
+            k_extent=k_size,
+            base_shift=base_ptr_mod16 // 2,
+        )
+    if (
+        stride0 == k_size
+        and (stride0 * 2) % 16 != 0
+        and base_ptr_mod16 == 0
+        and n_size % 256 == 0
+        and plain_row_major_tma_output
+    ):
+        g = 8 // math.gcd(k_size, 8)
+        if g > 1 and m_size % (g * 256) == 0:
+            return TmaShiftedSpec(
+                row_group=g,
+                k_extent=k_size,
+                base_shift=0,
+            )
+    return None
+
+
+def match_tma_shifted_prologue(
+    *,
+    load_node: Node,
+    terminal_node: Node,
+    mma_node: Node,
+    tensor: torch.Tensor,
+    tensor_name: str,
+    mma_dtype: torch.dtype,
+    mn_block_id: int,
+    k_block_id: int,
+    mn_size: int,
+    k_size: int,
+    n_size: int,
+    b_is_n_major: bool = False,
+    base_ptr_mod16: int | None = None,
+    plain_row_major_tma_output: bool = False,
+) -> OperandPrologueMatch | None:
+    """Build an ``OperandPrologueMatch`` (``raw_mode="tma_shifted"``) for an
+    unaligned 2-D K-major 16-bit operand-A tensor beside an N-major TMA-aligned
+    operand B when :func:`tma_shifted_spec_for_shape` admits the problem shape.
+
+    Returns ``None`` when shift migration does not apply (including unknown
+    ``base_ptr_mod16``, non-contiguous odd stride, K-major B, or shapes without
+    a planned default ``tma_shifted`` seed) so those shapes keep their existing
+    staging or lowering path.
+    """
+    if (
+        not b_is_n_major
+        or base_ptr_mod16 is None
+        or tensor.ndim != 2
+        or mma_dtype not in _MMA_PROLOGUE_OUT_DTYPES
+        or tensor.dtype is not mma_dtype
+        or tensor.stride(1) != 1
+        or type(tensor.stride(0)) is not int
+    ):
+        return None
+    tma_shifted_spec = tma_shifted_spec_for_shape(
+        mn_size,
+        n_size,
+        k_size,
+        stride0=int(tensor.stride(0)),
+        base_ptr_mod16=base_ptr_mod16,
+        plain_row_major_tma_output=plain_row_major_tma_output,
+    )
+    if tma_shifted_spec is None:
+        return None
+    owned: set[Node] = {load_node}
+    cur = terminal_node
+    while cur is not load_node and cur.op == "call_function":
+        owned.add(cur)
+        if cur.args and isinstance(cur.args[0], Node):
+            cur = cur.args[0]
+        else:
+            break
+    if cur is not load_node:
+        return None
+    if not _verify_no_escaping_users(terminal_node, frozenset(owned), mma_node):
+        return None
+    primary = Prologue2DLeaf(
+        load_node=load_node,
+        tensor=tensor,
+        tensor_name=tensor_name,
+        raw_dtype=mma_dtype,
+        raw_major="k",
+        shape_mn_first=True,
+        is_batched=False,
+        batch_block_ids=(),
+        batch_sizes=(),
+        batch_dim_indices=(),
+        mode="sw128",
+        k_stride_factor=1,
+    )
+    return OperandPrologueMatch(
+        side="A",
+        root_node=terminal_node,
+        dag_root=load_node,
+        mma_dtype=mma_dtype,
+        raw_mode="tma_shifted",
+        primary_2d=primary,
+        side_2d=(),
+        mn_vecs=(),
+        k_vecs=(),
+        group_vecs=(),
+        scalars=(),
+        dag=None,
+        hoisted_mn_dag=None,
+        hoisted_mn_bindings=(),
+        nibble_unpack=None,
+        fixed_k_block_size=None,
+        owned_inner_nodes=frozenset(owned),
+        owned_outer_nodes=frozenset(),
+        mn_block_id=mn_block_id,
+        k_block_id=k_block_id,
+        mn_size=mn_size,
+        k_size=k_size,
+        batch_block_ids=(),
+        batch_sizes=(),
+        tma_shifted=tma_shifted_spec,
+    )
 
 
 def match_operand_prologue(
@@ -4556,9 +4761,13 @@ def build_operand_prologue_role_stmts(
     dual A+B ``inplace`` prologues across ``compact_tma``, ``ldg``, MN-major,
     batched 3-D/4-D, K-contiguous packed 4-bit, ``coop_n=2``, and split-K."""
     assert cta_mn in (8, 16, 32, 64, 128, 256) and bk in (64, 128)
-    assert k_size % bk == 0
-    k_tiles = k_size // bk
-    groups = xform_groups(xform_warps)
+    assert match.raw_mode == "tma_shifted" or k_size % bk == 0
+    k_tiles = (
+        match.tma_shifted.total_k_tiles(bk)
+        if match.tma_shifted is not None
+        else (k_size + bk - 1) // bk
+    )
+    groups = 1 if match.raw_mode == "tma_shifted" else xform_groups(xform_warps)
     threads_per_group = 32 * xform_warps // groups
     pfx = "_ap" if match.side == "A" else "_bp"
     mma_dt_str = dtype_str(match.mma_dtype)
@@ -4623,7 +4832,8 @@ def build_operand_prologue_role_stmts(
         )
 
     rg = match.row_gather
-    if rg is None or not rg.identity_only:
+    is_tma_shifted = match.raw_mode == "tma_shifted"
+    if not is_tma_shifted and (rg is None or not rg.identity_only):
         lines.append(
             f"{s_dst_flat_var} = cute.make_tensor("
             f"cute.recast_ptr({s_dst_var}, dtype={mma_dt_str}), "
@@ -4647,6 +4857,112 @@ def build_operand_prologue_role_stmts(
     )
     if need_mn_base:
         lines.append(f"{mn_base_var} = {base_expr}")
+
+    if is_tma_shifted:
+        ts = match.tma_shifted
+        assert ts is not None and groups == 1 and coop_n == 1
+        full_step = threads_per_group // 8
+        assert slice_rows >= full_step and slice_rows % full_step == 0
+        step = full_step
+        mn_slots = slice_rows // step
+        bm_full = cta_mn * (2 if is_two_cta else 1)
+        stage_bytes = stage_elems * 2
+        chunk_bytes = cta_mn * 128
+        r_base_ts = df.new_var("_ts_rbase")
+        l_chk_ts = df.new_var("_ts_lchk")
+        pos_ts = df.new_var("_ts_pos")
+        s_base_ts = df.new_var("_ts_sA_base")
+        dsh_ts = df.new_var("_ts_dsh")
+        kend_ts = df.new_var("_ts_kend")
+        lines.extend(
+            (
+                f"{r_base_ts} = {xt_var} // cutlass.Int32(8)",
+                f"{l_chk_ts} = {xt_var} % cutlass.Int32(8)",
+                f"{pos_ts} = {l_chk_ts} ^ ({r_base_ts} % cutlass.Int32(8))",
+                (
+                    f"{s_base_ts} = cutlass.Int32(cute.recast_ptr({s_dst_var}, dtype=cutlass.Uint8).toint()) "
+                    f"+ {r_base_ts} * cutlass.Int32(128) + {pos_ts} * cutlass.Int32(16)"
+                ),
+            )
+        )
+        if ts.row_group == 1:
+            lines.append(f"{dsh_ts} = cutlass.Int32({ts.base_shift})")
+        else:
+            n_gb = (mn_size // ts.row_group) // bm_full
+            rj_ts = df.new_var("_ts_rj")
+            lines.extend(
+                (
+                    f"{rj_ts} = (({mn_tile_origin_expr}) // cutlass.Int32({bm_full})) // cutlass.Int32({n_gb})",
+                    f"{dsh_ts} = ({rj_ts} * cutlass.Int32({ts.k_extent})) % cutlass.Int32(8)",
+                )
+            )
+        lines.append(f"{kend_ts} = cutlass.Int32({ts.k_extent}) + {dsh_ts}")
+        k_lo = k_tile_begin_expr or "cutlass.Int32(0)"
+        k_hi = k_tile_end_expr or f"cutlass.Int32({k_tiles})"
+        last_full_k = ts.k_extent // bk
+        arrive_ts = (
+            f"cute.arch.mbarrier_arrive({ready_mbar} + {s_var}, {leader_rank_var})"
+            if is_two_cta
+            else f"cute.arch.mbarrier_arrive({ready_mbar} + {s_var})"
+        )
+        lines.extend(
+            (
+                f"for {k_idx_var} in cutlass.range({k_lo}, {k_hi}, 1, unroll=1):",
+                f"    {s_var} = {xform_cons_state}.index",
+                f"    cute.arch.mbarrier_wait({raw_full_mbar} + {s_var}, {xform_cons_state}.phase)",
+                # Zero-cost on interior K-tiles: only K-tile 0 (leading < dsh)
+                # and trailing K-tiles >= K // bk (trailing >= K + dsh) can hold
+                # adjacent rows' / parent columns' inf/NaN bits.
+                f"    if {k_idx_var} == cutlass.Int32(0) or {k_idx_var} >= cutlass.Int32({last_full_k}):",
+            )
+        )
+        dst_ts = df.new_var("_ts_dst")
+        lines.append(
+            f"        {dst_ts} = {s_base_ts} + {s_var} * cutlass.Int32({stage_bytes})"
+        )
+        for c in range(n_k_blks):
+            ke_ts = df.new_var(f"_ts_ke_{c}")
+            lines.extend(
+                (
+                    (
+                        f"        {ke_ts} = {k_idx_var} * cutlass.Int32({bk}) "
+                        f"+ cutlass.Int32({c * 64}) + {l_chk_ts} * cutlass.Int32(8)"
+                    ),
+                    f"        if {ke_ts} < {dsh_ts} or {ke_ts} + cutlass.Int32(8) > {kend_ts}:",
+                )
+            )
+            lo_ts = df.new_var(f"_ts_lo_{c}")
+            hi_ts = df.new_var(f"_ts_hi_{c}")
+            lines.extend(
+                (
+                    f"            {lo_ts} = {dsh_ts} - {ke_ts}",
+                    f"            {hi_ts} = {kend_ts} - {ke_ts}",
+                )
+            )
+            for ms in range(mn_slots):
+                off_b = c * chunk_bytes + ms * step * 128
+                dst_e = f"{dst_ts} + cutlass.Int32({off_b})" if off_b > 0 else dst_ts
+                w0, w1, w2, w3 = (df.new_var(f"_ts_w{j}_{c}_{ms}") for j in range(4))
+                lines.extend(
+                    (
+                        f"            {w0}, {w1}, {w2}, {w3} = _cute_lds_v4_b32({dst_e})",
+                        (
+                            f"            {w0}, {w1}, {w2}, {w3} = _cute_mask_range_u4_b16("
+                            f"{w0}, {w1}, {w2}, {w3}, {lo_ts}, {hi_ts})"
+                        ),
+                        f"            _cute_sts_v4_b32({dst_e}, {w0}, {w1}, {w2}, {w3})",
+                    )
+                )
+        lines.extend(
+            (
+                '        cute.arch.fence_proxy("async.shared", space="cta")',
+                "        cute.arch.sync_warp()",
+                f"    if {lane_var} == cutlass.Int32(0):",
+                f"        {arrive_ts}",
+                f"    {xform_cons_state}.advance()",
+            )
+        )
+        return ast.parse("\n".join(lines)).body
 
     if match.is_mn_major and match.raw_mode == "inplace":
         _emit_operand_mn_major_inplace_role_stmts(

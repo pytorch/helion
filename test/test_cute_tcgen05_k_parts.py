@@ -25,8 +25,11 @@ from helion._compiler.cute.autotune.heuristics.cute_materialized import (
 )
 from helion._compiler.cute.tcgen05_config import seeds as tc_seeds
 from helion._compiler.cute.tcgen05_config import smem as tc_smem
+from helion._compiler.cute.tcgen05_schedule_facts import analyze_native_gemm
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import stage_sources
 from helion._testing.cute_dense_tcgen05 import gb300_target
@@ -1656,3 +1659,18 @@ def test_k_parts_l2_merged_sm100() -> None:
         atol=5e-2,
         rtol=2e-2,
     )
+
+
+@pytest.mark.cpu_only
+def test_k_parts_analyze_native_gemm_shape() -> None:
+    """``analyze_native_gemm`` collapses a sequential K-parts chain onto its
+    anchor dot and reports the combined ``(M, N, sum(K_p))`` shape."""
+    with cpu_target(), forbid_cuda_work():
+        a0 = torch.empty((512, 192), dtype=torch.bfloat16)
+        b0 = torch.empty((256, 192), dtype=torch.bfloat16)
+        a1 = torch.empty((512, 160), dtype=torch.bfloat16)
+        b1 = torch.empty((256, 160), dtype=torch.bfloat16)
+        bk = cpu_bind(_ksum2_nk, (a0, b0, a1, b1))
+        gemm = analyze_native_gemm(bk._env, bk.host_function.device_ir)
+        assert gemm is not None
+        assert gemm.shape == (512, 256, 352)

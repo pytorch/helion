@@ -1364,6 +1364,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         if decode_pro:
             return Config(**_promoted_values(decode_pro[0]))
         if state.prologue_active and state.prologue_raw_mode in (
+            "tma_shifted",
             "compact_tma",
             "ldg",
         ):
