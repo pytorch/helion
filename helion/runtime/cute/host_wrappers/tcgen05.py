@@ -638,6 +638,7 @@ def _build_prologue_tma_lines(
     coop_slice_layout: str = "",
     merge_k_dims: tuple[int, int] | None = None,
     src_override: str = "",
+    tmem_a_mcast_cluster_vmnk: str = "",
 ) -> tuple[str, ...]:
     """Emit unified host-wrapper TensorMap lines for one operand-A or operand-B
     prologue tensor (primary raw or side-2D) across ``inplace``/``sw128`` and
@@ -697,12 +698,23 @@ def _build_prologue_tma_lines(
                 f"{src}, {coop_slice_layout}, ({cta_mn}, {bk}))"
             )
         else:
+            copy_op = (
+                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SMulticastOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+                if tmem_a_mcast_cluster_vmnk
+                else "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+            )
+            cluster_arg = (
+                f", {tmem_a_mcast_cluster_vmnk}.shape"
+                if tmem_a_mcast_cluster_vmnk
+                else ""
+            )
             setup.append(
                 f"    {atom_name}, {tensor_name} = cute.nvgpu.make_tiled_tma_atom_A("
-                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
-                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+                f"{copy_op}"
                 f"{src}, cute.slice_({smem_layout}, (None, None, None, 0)), "
-                f"({bm}, {bn}, {bk}), {tiled_mma}{tma_internal_type_arg})"
+                f"({bm}, {bn}, {bk}), {tiled_mma}{cluster_arg}{tma_internal_type_arg})"
             )
     else:
         setup.append(
@@ -1000,19 +1012,32 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     )
     prologue_is_packed_int4 = bool(plan.get("prologue_is_packed_int4"))
     prologue_coop_n = int(cast("int", plan.get("prologue_coop_n") or 1))
+    a_source_tmem = bool(plan.get("a_source_tmem"))
     prologue_side_2d = cast(
         "list[dict[str, object]]", plan.get("prologue_side_2d") or []
     )
+    prologue_a_kvecs = cast(
+        "list[dict[str, object]]", plan.get("prologue_a_kvecs") or []
+    )
+    a_tmem_tma_raw = (
+        a_source_tmem
+        and prologue_side == "A"
+        and prologue_raw_mode in ("ldg", "compact_tma")
+        and prologue_raw_major != "mn"
+        and not prologue_is_packed_int4
+    )
     a_no_tma = a_cp_async or (
-        prologue_side == "A" and prologue_raw_mode in ("ldg", "row_gather")
+        prologue_side == "A"
+        and prologue_raw_mode in ("ldg", "row_gather")
+        and not a_tmem_tma_raw
     )
     b_no_tma = prologue_side == "B" and prologue_raw_mode in ("ldg", "row_gather")
     tma_atom_b2 = ""
     tma_tensor_b2 = ""
     rhs2_idx: int | None = None
-    n_side_args = 2 * len(prologue_side_2d)
+    n_extra_args = 2 * len(prologue_side_2d) + 2 * len(prologue_a_kvecs)
     base_kernel_args = (
-        kernel_args[: len(kernel_args) - n_side_args] if n_side_args else kernel_args
+        kernel_args[: len(kernel_args) - n_extra_args] if n_extra_args else kernel_args
     )
     # Sequential K-parts (``tcgen05/k_parts.py``): one full-tile A atom and one
     # full-tile B atom per K-part, all sharing the same (sA, sB) ring.
@@ -1286,7 +1311,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         bm=bm,
         bn=bn,
         bk=bk,
-        dtype_str=input_dtype,
+        dtype_str=(prologue_raw_dtype if a_tmem_tma_raw else input_dtype),
         num_stages=ab_stage_count,
         operand="a",
         swizzle_override=smem_swizzle_a,
@@ -1477,7 +1502,11 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 + f"{acc_dtype}, "
                 f"{cta_group}, "
                 f"({bm}, {bn}), "
-                "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                + (
+                    "cute.nvgpu.tcgen05.OperandSource.TMEM)"
+                    if a_source_tmem
+                    else "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                )
             ),
             (
                 f"    {cluster_layout_vmnk} = cute.tiled_divide("
@@ -1516,6 +1545,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             ),
         )
     prologue_bk_raw = bk // 2 if prologue_is_packed_int4 else bk
+    tmem_a_mcast_vmnk = cluster_layout_vmnk if (a_source_tmem and cluster_n > 1) else ""
     a_tma_lines: tuple[str, ...]
     if a_no_tma or lhs_member_idxs is not None:
         a_tma_lines = coop_slice_lines
@@ -1528,7 +1558,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 tensor_name=tma_tensor_a,
                 arg_idx=prologue_raw_arg_idx,
                 side="A",
-                mode=prologue_raw_mode,
+                mode=("inplace" if a_tmem_tma_raw else prologue_raw_mode),
                 raw_dtype=prologue_raw_dtype,
                 tma_order=prologue_raw_tma_order,
                 mn_major=(prologue_raw_major == "mn"),
@@ -1545,6 +1575,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 coop_slice_layout=coop_slice_layout,
                 merge_k_dims=prologue_raw_merge_k_dims,
                 src_override=(lhs_tma if prologue_raw_mode == "tma_shifted" else ""),
+                tmem_a_mcast_cluster_vmnk=tmem_a_mcast_vmnk,
             ),
         )
     else:
@@ -1734,8 +1765,30 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                     tma_internal_type_arg=tma_internal_type_arg,
                     coop_n=prologue_coop_n if entry_side == "A" else 1,
                     coop_slice_layout=coop_slice_layout,
+                    tmem_a_mcast_cluster_vmnk=(
+                        tmem_a_mcast_vmnk if prologue_side == "A" else ""
+                    ),
                 )
             )
+        if prologue_a_kvecs:
+            if not a_source_tmem or prologue_side != "A":
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "TMA-staged prologue k-vectors require TMEM-A (a_source_tmem)",
+                )
+            for kv_entry in prologue_a_kvecs:
+                kv_atom = str(kv_entry["atom_name"])
+                kv_tensor = str(kv_entry["tensor_name"])
+                kv_idx = int(cast("int", kv_entry["arg_idx"]))
+                side_tma_lines.append(
+                    f"    {kv_atom}, {kv_tensor} = "
+                    "cute.nvgpu.cpasync.make_tiled_tma_atom("
+                    "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), "
+                    f"cute.make_tensor(arg{kv_idx}.iterator, "
+                    f"cute.make_layout((arg{kv_idx}.shape[0], cutlass.Int32(1)), "
+                    f"stride=(1, {bk}))), "
+                    f"cute.make_layout(({bk}, 1)), ({bk}, 1))"
+                )
     ctx.body.extend((*a_tma_lines, *b_tma_lines, *side_tma_lines))
     if lhs_tma_flat is not None:
         ctx.append_flat_matrix_coordinates(tma_tensor_a, lhs_tma_flat)

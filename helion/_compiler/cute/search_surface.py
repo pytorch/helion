@@ -45,6 +45,7 @@ from .tcgen05.row_reduction import sink_uses_col_exchange
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from .tcgen05.tile_factor import analyze_tcgen05_tile_factor
 from .tcgen05.tile_factor import bind_tile_factor_to_block_source
+from .tcgen05.tmem_a_xform import tmem_a_kvec_tma_eligible_count
 from .tcgen05_config import facts
 
 if TYPE_CHECKING:
@@ -1348,6 +1349,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                         )
             prologue = candidate.operands.prologue
             is_prologue = prologue is not None
+            prologue_tma_store_available = True
+            if is_prologue:
+                from .cute_mma import tcgen05_sinks_only
+
+                prologue_tma_store_available = not tcgen05_sinks_only(
+                    device_ir.graphs, mma_node
+                )
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1481,12 +1489,30 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 prologue_side_2d_sides=tuple(
                     p.side for p in candidate.operands.all_prologues for _s in p.side_2d
                 ),
+                a_prologue_k_vec_count=(
+                    tmem_a_kvec_tma_eligible_count(
+                        env,
+                        prologue,
+                        input_dtype=candidate.operands.lhs.mma_dtype,
+                        k_total_size=(
+                            candidate.operands.rhs.matrix_rows
+                            if isinstance(candidate.operands.rhs.matrix_rows, int)
+                            else None
+                        ),
+                    )
+                    if prologue is not None
+                    else 0
+                ),
                 prologue_has_group_vecs=(
                     bool(prologue.group_vecs) if prologue is not None else False
                 ),
                 prologue_has_side_store=(
                     prologue.side_store is not None if prologue is not None else False
                 ),
+                prologue_primary_tma_aligned=(
+                    prologue.primary_tma_aligned if prologue is not None else True
+                ),
+                prologue_tma_store_available=prologue_tma_store_available,
             )
             if config_spec.tcgen05.dense_swap_ab_eligible:
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name

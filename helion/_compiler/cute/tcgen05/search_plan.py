@@ -2599,6 +2599,9 @@ def enable_cute_tcgen05_search(
     prologue_side_2d_sides: tuple[str, ...] = (),
     prologue_has_group_vecs: bool = False,
     prologue_has_side_store: bool = False,
+    prologue_primary_tma_aligned: bool = True,
+    prologue_tma_store_available: bool = True,
+    a_prologue_k_vec_count: int = 0,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2725,6 +2728,9 @@ def enable_cute_tcgen05_search(
         spec.tcgen05.prologue_side_2d_sides = prologue_side_2d_sides
         spec.tcgen05.prologue_has_group_vecs = prologue_has_group_vecs
         spec.tcgen05.prologue_has_side_store = prologue_has_side_store
+        spec.tcgen05.prologue_primary_tma_aligned = prologue_primary_tma_aligned
+        spec.tcgen05.prologue_tma_store_available = prologue_tma_store_available
+        spec.tcgen05.a_prologue_k_vec_count = a_prologue_k_vec_count
     if prologue_side is not None:
         # Unified operand prologues lower at bm in (64, 128, 256) and
         # effective bk in (64, 128); M-paired bm=512 and bk=256 tiles are

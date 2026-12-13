@@ -148,6 +148,7 @@ from .cute_warp_mma_gemm import _swizzled_chunk
 from .matmul_utils import strip_new_vars
 from .mma_support import cute_fp32_dot_uses_3xtf32
 from .state import cute_codegen_state
+from .tcgen05_constants import TCGEN05_MAX_TMEM_COLS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -181,7 +182,7 @@ PASS_BARRIER_ID = 2
 TCGEN05_M_CHOICES: tuple[int, ...] = (64, 128)
 TCGEN05_MAX_N = 256
 TCGEN05_MAX_ROWS = 256
-TCGEN05_MAX_TMEM_COLS = 512
+
 # fp32 columns per thread a derived value may hold in registers (its input
 # rows and its own) while it is evaluated.
 TCGEN05_MAX_DERIVED_COLS = 192

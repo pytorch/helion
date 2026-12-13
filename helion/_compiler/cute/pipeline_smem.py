@@ -20,6 +20,7 @@ from .tcgen05_constants import TCGEN05_AUX_LOAD_MODES_STAGED
 from .tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from .tcgen05_constants import TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES
 from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
+from .tcgen05_constants import TCGEN05_TMEM_A_STAGES
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import Tcgen05RowvecAuxRow
@@ -167,6 +168,7 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     prologue_side_2d_modes: tuple[str, ...] = ()
     prologue_side_2d_itemsizes: tuple[int, ...] = ()
     prologue_side_2d_sides: tuple[str, ...] = ()
+    a_prologue_k_vec_count: int = 0
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -667,6 +669,9 @@ def analyze_pipeline_smem_facts(
         if sec_prologue is not None
         else ()
     )
+    from ..compile_environment import CompileEnvironment
+    from .tcgen05.tmem_a_xform import tmem_a_kvec_tma_eligible_count
+
     return Tcgen05PipelineSmemFacts(
         operands.lhs.mma_dtype.itemsize,
         output.dtype.itemsize,
@@ -709,6 +714,20 @@ def analyze_pipeline_smem_facts(
         prologue_side_2d_modes=tuple(s.mode for _sd, s in all_side_2d),
         prologue_side_2d_itemsizes=tuple(
             s.raw_dtype.itemsize for _sd, s in all_side_2d
+        ),
+        a_prologue_k_vec_count=(
+            tmem_a_kvec_tma_eligible_count(
+                CompileEnvironment.current(),
+                prologue,
+                input_dtype=operands.lhs.mma_dtype,
+                k_total_size=(
+                    operands.rhs.matrix_rows
+                    if isinstance(operands.rhs.matrix_rows, int)
+                    else None
+                ),
+            )
+            if prologue is not None
+            else 0
         ),
         prologue_side_2d_sides=tuple(sd for sd, _s in all_side_2d),
     )
@@ -863,6 +882,8 @@ def prologue_stage_and_align_smem_bytes(
     cluster_m: int,
     coop_n: int = 1,
     prologue_side_2d_sides: Sequence[str] = (),
+    a_source_tmem: bool = False,
+    a_prologue_k_vec_count: int = 0,
 ) -> tuple[int, int]:
     """Return ``(extra_bytes_per_stage, sw128_align_slack_bytes)`` per CTA for
     a unified operand-A, operand-B, or dual A+B prologue."""
@@ -871,9 +892,23 @@ def prologue_stage_and_align_smem_bytes(
     cta_m = bm // 2 if cluster_m == 2 else bm
     cta_n = bn // 2 if cluster_m == 2 else bn
     cta_mn = cta_m if prologue_side == "A" else cta_n
-    eff_side_mn = cta_mn // coop_n if (prologue_side == "A" and coop_n > 1) else cta_mn
+    eff_side_mn = (
+        cta_mn // coop_n
+        if (prologue_side == "A" and coop_n > 1 and not a_source_tmem)
+        else cta_mn
+    )
     stage_bytes = 0
-    if prologue_raw_mode == "compact_tma":
+    if (
+        a_source_tmem
+        and prologue_raw_mode in ("ldg", "compact_tma")
+        and not prologue_is_packed_int4
+        and prologue_side == "A"
+    ):
+        # TMA raw -> SMEM -> TMEM-A stages raw K-major A (e.g. 4B fp32 or 1B
+        # int8/fp8) directly in sA instead of 2B MMA A (no separate
+        # compact_tma buffer).
+        stage_bytes += cta_m * bk * (prologue_raw_itemsize - input_dtype_bytes)
+    elif prologue_raw_mode == "compact_tma":
         if prologue_is_packed_int4:
             stage_bytes += cta_mn * (bk // 2)
         else:
@@ -897,14 +932,20 @@ def prologue_stage_and_align_smem_bytes(
             sw128_align_slack += 1024
         elif smode == "compact_tma":
             stage_bytes += eff_side_mn * bk * sbytes
+    if a_source_tmem and a_prologue_k_vec_count > 0:
+        stage_bytes += a_prologue_k_vec_count * bk * input_dtype_bytes
+        sw128_align_slack += 128 * a_prologue_k_vec_count
     return stage_bytes, sw128_align_slack
 
 
-def prologue_mbar_smem_bytes(ab_stages: int, *, coop_n: int = 1) -> int:
+def prologue_mbar_smem_bytes(
+    ab_stages: int, *, coop_n: int = 1, a_source_tmem: bool = False
+) -> int:
     """128-byte aligned SMEM size of prologue mbarriers (2 per stage, or 3 with
-    ``coop_n == 2``)."""
-    mbars_per_stage = 3 if coop_n > 1 else 2
-    return ((ab_stages * mbars_per_stage * 8) + 127) // 128 * 128
+    ``coop_n == 2``, plus ``t_pipe`` barriers on TMEM-A)."""
+    mbars_per_stage = 3 if (coop_n > 1 and not a_source_tmem) else 2
+    tmem_t_pipe_bytes = 16 * TCGEN05_TMEM_A_STAGES if a_source_tmem else 0
+    return ((ab_stages * mbars_per_stage * 8) + tmem_t_pipe_bytes + 127) // 128 * 128
 
 
 def prologue_extra_smem_bytes(
@@ -916,9 +957,11 @@ def prologue_extra_smem_bytes(
     ab_stages: int,
     cluster_m: int,
     coop_n: int = 1,
+    a_source_tmem: bool = False,
 ) -> int:
-    """Extra SMEM bytes per CTA for a unified operand-A or operand-B prologue
-    (raw compact-TMA ring + side-2D rings + mbarriers + SW128 slack)."""
+    """Extra SMEM bytes per CTA for a unified operand-A/B prologue (raw
+    compact-TMA ring + side-2D rings + TMEM-A staged ``k_vec`` rings +
+    mbarriers + SW128 slack)."""
     stage_bytes, align_slack = prologue_stage_and_align_smem_bytes(
         prologue_active=facts.prologue_active,
         prologue_side=facts.prologue_side,
@@ -934,12 +977,16 @@ def prologue_extra_smem_bytes(
         bk=bk,
         cluster_m=cluster_m,
         coop_n=coop_n,
+        a_source_tmem=a_source_tmem,
+        a_prologue_k_vec_count=facts.a_prologue_k_vec_count,
     )
     if not facts.prologue_active:
         return 0
     return (
         stage_bytes * ab_stages
-        + prologue_mbar_smem_bytes(ab_stages, coop_n=coop_n)
+        + prologue_mbar_smem_bytes(
+            ab_stages, coop_n=coop_n, a_source_tmem=a_source_tmem
+        )
         + align_slack
     )
 
@@ -963,6 +1010,7 @@ def pipeline_smem_bytes(
     plain_layout: bool = False,
     epilogue_layout: str = "normal",
     cluster_n: int = 1,
+    a_source_tmem: bool = False,
 ) -> int:
     """Upper-bound the allocations for the static CtaGroup.TWO schedule.
 
@@ -1092,7 +1140,7 @@ def pipeline_smem_bytes(
         else 0
     )
     coop_n = prologue_coop_n_for_shape(
-        can_coop_n2=facts.prologue_can_coop_n2,
+        can_coop_n2=(facts.prologue_can_coop_n2 and not a_source_tmem),
         is_two_cta=True,
         cluster_m=2,
         cluster_n=cluster_n,
@@ -1102,7 +1150,14 @@ def pipeline_smem_bytes(
         fixed_k=facts.prologue_fixed_k,
     )
     prologue_bytes = prologue_extra_smem_bytes(
-        facts, bm=bm, bn=bn, bk=bk, ab_stages=ab_stages, cluster_m=2, coop_n=coop_n
+        facts,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        ab_stages=ab_stages,
+        cluster_m=2,
+        coop_n=coop_n,
+        a_source_tmem=a_source_tmem,
     )
     if plain_layout and not prologue_bytes:
         # bf16 256x224x64 pair, seven AB stages, two (128, 32) C stages:
@@ -1175,6 +1230,7 @@ def one_cta_pipeline_smem_bytes(
     epi_warp_groups: int = 1,
     epi_subtile_n: int | None = None,
     epilogue_layout: str = "normal",
+    a_source_tmem: bool = False,
 ) -> int:
     """Conservative AB + actual-width DEFAULT D + bookkeeping bound.
 
@@ -1257,7 +1313,13 @@ def one_cta_pipeline_smem_bytes(
         else 0
     )
     prologue_bytes = prologue_extra_smem_bytes(
-        facts, bm=bm, bn=bn, bk=bk, ab_stages=ab_stages, cluster_m=1
+        facts,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        ab_stages=ab_stages,
+        cluster_m=1,
+        a_source_tmem=a_source_tmem,
     )
     return (
         tcgen05_ab_smem_bytes_per_cta(
@@ -1316,6 +1378,7 @@ class SmemArena:
         exchange_bytes: int = 0,
         epilogue_layout: str = "normal",
         cluster_n: int = 1,
+        a_source_tmem: bool = False,
     ) -> int:
         """Bytes of the launch's rings under this arena's byte model, plus
         ``exchange_bytes`` of allocations beside them (a K-split cluster's
@@ -1334,6 +1397,7 @@ class SmemArena:
                 epi_warp_groups=epi_warp_groups,
                 epi_subtile_n=epi_subtile_n,
                 epilogue_layout=epilogue_layout,
+                a_source_tmem=a_source_tmem,
             )
         return exchange_bytes + pipeline_smem_bytes(
             self.facts,
@@ -1352,6 +1416,7 @@ class SmemArena:
             epi_subtile_n=epi_subtile_n,
             epilogue_layout=epilogue_layout,
             cluster_n=cluster_n,
+            a_source_tmem=a_source_tmem,
         )
 
     def deepest_ab_stages(
@@ -1373,6 +1438,7 @@ class SmemArena:
         exchange_bytes: int = 0,
         epilogue_layout: str = "normal",
         cluster_n: int = 1,
+        a_source_tmem: bool = False,
     ) -> int:
         """Deepest AB ring in ``1..max_stages`` that fits the capacity, else 0.
 
@@ -1397,6 +1463,7 @@ class SmemArena:
                 exchange_bytes=exchange_bytes,
                 epilogue_layout=epilogue_layout,
                 cluster_n=cluster_n,
+                a_source_tmem=a_source_tmem,
             ),
             self.facts.capacity_bytes,
             max_stages=max_stages,
@@ -1423,6 +1490,7 @@ def max_pipeline_ab_stages(
     epi_subtile_n: int | None = None,
     exchange_bytes: int = 0,
     epilogue_layout: str = "normal",
+    a_source_tmem: bool = False,
 ) -> int:
     """Fill shared memory without changing the epilogue or accumulator ring.
 
@@ -1446,6 +1514,7 @@ def max_pipeline_ab_stages(
         exchange_bytes=exchange_bytes,
         epilogue_layout=epilogue_layout,
         cluster_n=cluster_n,
+        a_source_tmem=a_source_tmem,
     )
 
 

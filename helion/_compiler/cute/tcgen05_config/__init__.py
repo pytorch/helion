@@ -321,6 +321,9 @@ class CuteTcgen05Config:
         self.prologue_side_2d_sides: tuple[str, ...] = ()
         self.prologue_has_group_vecs: bool = False
         self.prologue_has_side_store: bool = False
+        self.prologue_primary_tma_aligned: bool = True
+        self.prologue_tma_store_available: bool = True
+        self.a_prologue_k_vec_count: int = 0
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)

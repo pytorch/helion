@@ -143,7 +143,13 @@ class TestCuteTcgen05PrologueSchedules(TestCase):
                     )
                     code = bk.to_code(decode_seeds[0])
                     ast.parse(code)
-                    self.assertIn("tcgen05_prologue_ready_mbar", code, name)
+                    if name == "chan_nk_m1":
+                        self.assertEqual(
+                            decode_seeds[0].config.get("tcgen05_a_source"), "tmem", name
+                        )
+                        self.assertIn("tcgen05_tmem_a_pipe", code, name)
+                    else:
+                        self.assertIn("tcgen05_prologue_ready_mbar", code, name)
                     self.assertIn("tcgen05_split_k_tile_begin", code, name)
                     self.assertIn("tcgen05_split_k_tile_end", code, name)
 
