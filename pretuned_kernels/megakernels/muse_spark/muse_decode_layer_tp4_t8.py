@@ -249,9 +249,16 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
     tile_shift = key_tile.bit_length() - 1
     k_tiles = k_cache.view(k_cache.size(0) // (page_size * kv_width), page_size // key_tile, key_tile, num_kv_heads, head_dim)
     v_tiles = v_cache.view(v_cache.size(0) // (page_size * kv_width), page_size // key_tile, key_tile, num_kv_heads, head_dim)
-    # MERGE tiles: 2 heads up to two requests (at one, one to one onto the O tiles), 4 from four (half the tasks: a
-    # task's fixed cost dominates its 2-head merge; at two requests the halved task count costs more).
-    merge_heads = 2 if requests <= 2 else 4
+    # MERGE tiles: the most heads a task, h of 8, 4 or 2 (of a KV head's), that leaves at least a quarter as many MERGE
+    # tasks (merge_rows / h) as attention tasks (request x KV head, split). A task's fixed cost dominates a few heads'
+    # merge, so fewer, wider tasks win until each merges too many splits' partials (TP4: 4 at one request, 8 above).
+    merge_rows = num_kv_heads * tokens * heads_per_kv
+    att_tasks = att_heads * num_splits
+    merge_heads = (
+        8 if heads_per_kv % 8 == 0 and 4 * merge_rows >= 8 * att_tasks
+        else 4 if heads_per_kv % 4 == 0 and 4 * merge_rows >= 4 * att_tasks
+        else 2
+    )
     # Router logit tiles (the logit sums' inband pushes): 64 experts, 16 from 8 requests (16 tasks instead of 4 on the
     # router chain).
     r2_blk = 64 if requests < 8 else 16
@@ -499,10 +506,11 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
         if not entry:
             mg = m_g.begin
             mt = m_t.begin
-            # The MERGE tasks map one to one onto the O tiles (each its own worker's next task). Before its wait, each
-            # sends its O tile's weight K steps past the ring to L2: the ring (the configs' num_stages, 4) holds the
-            # first 4 of the 8 (16 q heads x 128 / 256), streamed from launch entry; the O tile then reads the other 4
-            # from L2 instead of HBM after the merge. (Literal bounds: hl.static_range needs constants.)
+            # Each MERGE task's first head pair is an O tile (its worker's next task). Before its wait, the task sends
+            # that O tile's weight K steps past the ring to L2: the ring (the configs' num_stages, 4) holds the first 4
+            # of the 8 (16 q heads x 128 / 256), streamed from launch entry; the O tile then reads the other 4 from L2
+            # instead of HBM after the merge (every head pair's O tile: +0.2..1.4 us at one request, 4-head tasks).
+            # (Literal bounds: hl.static_range needs constants.)
             o_tile = mg + num_kv_heads * (mt + tokens * (m_h.begin // 2))
             if requests == 1:  # (above one request the MERGE tasks outnumber the O tiles)
                 for o_step in hl.static_range(4, 8):
