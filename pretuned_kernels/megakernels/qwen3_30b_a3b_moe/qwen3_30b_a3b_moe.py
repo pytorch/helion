@@ -1,6 +1,6 @@
 # ruff: noqa: ANN001, ANN002, ANN201, ANN202
 # pyrefly: ignore-errors
-"""Qwen3-30B-A3B batch-one MoE block megakernel, pretuned for NVIDIA B200.
+"""Qwen3-30B-A3B batch-one MoE block megakernel, pretuned for NVIDIA B200 and AMD MI350X.
 
 The single Helion function's four top-level tile loops implement the
 post-attention RMSNorm and router projection; the experts' gate/up projection
@@ -190,9 +190,18 @@ def has_vllm() -> bool:
     return True
 
 
-def _require_sm100() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-        raise RuntimeError("qwen3_30b_a3b_moe is pretuned only for NVIDIA SM100")
+def _require_pretuned_hardware() -> None:
+    """Gate on the GPUs with checked-in pretuned configs (B200, MI350X)."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("qwen3_30b_a3b_moe requires a CUDA or ROCm GPU")
+    capability = torch.cuda.get_device_capability()
+    pretuned = capability == (10, 0) or (
+        torch.version.hip is not None and capability == (9, 5)
+    )
+    if not pretuned:
+        raise RuntimeError(
+            "qwen3_30b_a3b_moe is pretuned only for NVIDIA SM100 and AMD gfx950"
+        )
 
 
 def _make_inputs(seed: int = 0) -> dict[str, torch.Tensor]:
@@ -460,7 +469,7 @@ def _check_routing(helion_ids: torch.Tensor, tensors: dict[str, torch.Tensor]) -
 @torch.inference_mode()
 def correctness_check() -> None:
     """Check every routing case against the FP32 reference."""
-    _require_sm100()
+    _require_pretuned_hardware()
     tensors = _make_inputs()
     for label, residual in _make_routing_cases():
         tensors["residual"].copy_(residual)
@@ -473,7 +482,7 @@ def correctness_check() -> None:
 @torch.inference_mode()
 def main(verbose: bool = True) -> dict:
     """Benchmark the megakernel and vLLM with cold-L2 CUDA-graph replay."""
-    _require_sm100()
+    _require_pretuned_hardware()
     if not has_vllm():
         raise RuntimeError("vLLM is required for the Qwen3 MoE comparison")
 
