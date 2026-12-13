@@ -72,7 +72,7 @@ cannot branch on a tensor value: such an ``if`` stays in the kernel body.)
 
 Several requests (the one split planner): W workers per lane (plan_splits) are dealt to the requests by
 proportional_plan(request_steps(seq_lens, R, window, page), W): request r gets the contiguous workers from
-r + (W - R) x (steps before r) // (steps of the batch), one at least, the rest in proportion to its steps. A worker
+r + round((W - R) x (steps before r) / (steps of the batch)), one at least, the rest in proportion to its steps. A worker
 takes (req, split, splits) = proportional_split(worker, first, count), then its pages with split_pages(split, splits,
 n_pages, 2) as for one request; partials at slot req x slots + split (slots >= W - R + 1); the merge of request req
 runs over active_splits(proportional_count(req, count), n_pages, 2). No worker crosses a request (merged splits
@@ -266,18 +266,24 @@ def proportional_plan(
     steps: list[torch.Tensor], workers: int
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """(first, count) per request: request r takes the contiguous workers [first_r, first_r + count_r) of the lane,
-    first_r = r + (W - R) x (steps before r) // (steps of the batch), the last ending at W: one worker each, the other
-    W - R in proportion to the requests' steps (cumulative rounding). No worker crosses a request: a worker runs one
+    first_r = r + round((W - R) x (steps before r) / (steps of the batch)) (to nearest, halves up), the last ending at
+    W: one worker each, the other W - R in proportion to the requests' steps (cumulative rounding). Rounding down
+    instead gives a batch of near-equal requests' first request one worker too few and its last one too many (B=8,
+    128K: 18 and 20 of 152, the first request's splits 5% longer, its last split end the step's).
+    No worker crosses a request: a worker runs one
     split of one request (proportional_split), and a request's splits are numbered 0 .. count_r - 1, so the caller
     lays its partials out as it did per request (slot req x slots + split, slots >= W - R + 1, the most one request
     can hold) and its merge runs per request over proportional_count's splits. Uniform batches reduce to the per-request
     even split. Against the balanced split (whose spans cross requests, a second segment on the critical path): the
     slowest worker's steps +6% at W = 36 and +1.7% at W = 152 on random batches of 2..8 requests (attnroot host
-    simulation; the min-max contiguous allocation is +3.4% / +1.0%).
+    simulation of the rounded-down plan; the min-max contiguous allocation is +3.4% / +1.0%). Rounding to nearest,
+    the slowest worker's steps over the ideal (total / W), mean of random batches: 1.092 vs 1.110 rounded down at
+    W = 36, 1.040 vs 1.044 at W = 152; near-equal requests 1.035 vs 1.080 and 1.043 vs 1.052.
 
     ``steps``: request_steps. Scalar math only (R is a build constant): one float32 reciprocal of the batch's steps,
-    then per request a multiply and a +-1 integer fix-up, so first_r is the exact quotient (W x steps < 2^24). The
-    FP64 references mirror it with integer division."""
+    then per request a multiply and a +-1 integer fix-up, so first_r is the exact quotient of (W - R) x (steps before
+    r) + (steps of the batch) // 2 by the batch's steps (W x steps < 2^24), the rounded share. The FP64 references
+    mirror it with integer division."""
     n_req = len(steps)
     if n_req == 1:  # (R is a build constant: one request takes every worker)
         return [0], [workers]
@@ -286,10 +292,11 @@ def proportional_plan(
         batch = batch + s
     batch = torch.clamp_min(batch, 1)
     inv = 1.0 / batch.to(torch.float32)
+    half = batch >> 1  # (to nearest: floor((x + batch // 2) / batch) rounds halves up)
     first = []
     before = batch * 0
     for r, s in enumerate(steps):
-        x = before * (workers - n_req)
+        x = before * (workers - n_req) + half
         q = (x.to(torch.float32) * inv).to(torch.int32)
         q = (
             q
