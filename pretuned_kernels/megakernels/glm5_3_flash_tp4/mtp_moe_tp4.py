@@ -124,7 +124,7 @@ RING_LOADS = frozenset(
         "w2",
         "act_blocks_a",
         "act_blocks_b",
-        "act_blocks",  # glmf_mtp_moe_rows_tp4
+        # (glmf_mtp_moe_rows_tp4's: ROWS_RING_LOADS, below the kernels)
     ]
 )
 
@@ -713,15 +713,22 @@ def glmf_mtp_moe_rows_tp4(
         ).to(torch.bfloat16)
 
 
+# glmf_mtp_moe_rows_tp4's ring loads: its routed activations in one view of the
+# distinct-expert slots (the one-row kernel's: the two pick halves')
+ROWS_RING_LOADS = RING_LOADS - {"act_blocks_a", "act_blocks_b"} | {"act_blocks"}
+
+
 def mk_config(bound) -> helion.Config:
-    """The dot operands of ``RING_LOADS`` through the TMA ring, every other
-    access by pointer; one persistent CTA per SM claiming tasks root by root;
-    the ring roots and their loops warp-specialized (``ring_config_fields``'
-    ``"root_loops"``); the all-reduce in band (Lamport)."""
+    """The dot operands of ``RING_LOADS`` (the rows kernel: ``ROWS_RING_LOADS``)
+    through the TMA ring, every other access by pointer; one persistent CTA per SM
+    claiming tasks root by root; the ring roots and their loops warp-specialized
+    (``ring_config_fields``' ``"root_loops"``); the all-reduce in band (Lamport)."""
     # (Imported here, below the kernel: its source lines stay put.)
     from pretuned_kernels.megakernels._ring_config import lamport_transports
 
-    fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
+    rows = bound.kernel is glmf_mtp_moe_rows_tp4
+    loads = ROWS_RING_LOADS if rows else RING_LOADS
+    fields = ring_config_fields(bound, loads, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",

@@ -1073,6 +1073,27 @@ def test_glm5_3_flash_ring_loads(name: str, tokens: int, raw: bool) -> None:
     assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
 
 
+@_needs_gluon
+@pytest.mark.parametrize("tokens", [2, 8])
+def test_glm5_3_flash_mtp_moe_rows_ring_loads(tokens: int) -> None:
+    """The draft MoE's rows kernel (several requests' rows) loads
+    ``ROWS_RING_LOADS`` through the ring."""
+    from pretuned_kernels.megakernels.glm5_3_flash_tp4 import mtp_moe_tp4 as module
+
+    assert module.kernel_for(tokens) is module.glmf_mtp_moe_rows_tp4
+    with _modelled_ranks(4) as group:
+        args = _glm5_3_flash_args(module, group.group_name, tokens, False)
+        bound = module.glmf_mtp_moe_rows_tp4.bind(args)
+        config = module.mk_config(bound)
+    ring = {
+        fact.tensor_name
+        for fact in bound.config_spec.memory_op_facts
+        if fact.kind == "load"
+        and config["indexing"][fact.indexing_index] == "tensor_descriptor"
+    }
+    assert ring == set(module.ROWS_RING_LOADS), ring ^ set(module.ROWS_RING_LOADS)
+
+
 @skipUnlessCudaBuilt()
 @_needs_gluon
 @pytest.mark.parametrize("tokens", [6, 1])
