@@ -263,6 +263,7 @@ def load_config(
     final_norm: bool = False,
     entry: bool = False,
     variant: str = "",
+    requests: int = 1,
 ) -> dict:
     name = family.config_name(
         global_attn=global_attn,
@@ -272,7 +273,11 @@ def load_config(
     )
     if variant:  # (muse4b probe) a multi-request build's loads differ: its own positional indexing list
         v_name = name.removesuffix(".json") + variant + ".json"
-        if os.path.exists(os.path.join(os.path.dirname(__file__), v_name)):
+        # A build size's own config first (<config><variant>_r<requests>.json: its z transport, 12-13 F21 A/Bs).
+        r_name = v_name.removesuffix(".json") + f"_r{requests}.json"
+        if os.path.exists(os.path.join(os.path.dirname(__file__), r_name)):
+            name = r_name
+        elif os.path.exists(os.path.join(os.path.dirname(__file__), v_name)):
             name = v_name
         elif os.environ.get("MUSE_MR_OS_FALLBACK") != "1":
             raise FileNotFoundError(
@@ -809,6 +814,7 @@ class LayerVerifyMegakernel:
             final_norm,
             entry,
             variant="" if requests == 1 else "_os" if self._one_stream else "_mr",
+            requests=requests,
         )
         if requests > 1:
             config = _requests_config(config, requests)
