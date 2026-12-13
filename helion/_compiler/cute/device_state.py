@@ -462,9 +462,11 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # read; empty without a persistent split.
     split_k_addend: str = ""
     # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): two contractions
-    # sharing A lowered into one ``2 * dual_b_source_bn``-wide UMMA.
+    # sharing A lowered into one ``2 * dual_b_source_bn``-wide UMMA, or
+    # swapped 1-CTA dual-A (``dual_b_swapped=True``) sharing B.
     dual_b: bool = False
     dual_b_source_bn: int = 0
+    dual_b_swapped: bool = False
 
     @property
     def d_store_layout(self) -> str:
@@ -532,6 +534,8 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # with the MMA and epilogue roles after PID remapping.
     output_offsets: tuple[str, str] | None = None
     ab_load_warp_count: int = 1
+    # Operand element size in bytes (1 for FP8, 2 for FP16/BF16, 4 for TF32).
+    input_dtype_bytes: int = 2
     # The K tiles the role-local pair runs (``tcgen05_two_cta_max_k_tiles`` of
     # the operand dtype).
     max_two_cta_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES

@@ -3177,8 +3177,8 @@ def _cluster_split_k_refusal(
     judged from the config keys and the bind-time facts ``cute_mma``'s
     envelope reads, or ``None``: the role-local persistent pipeline on the
     static scheduler with one A/B-load warp and one 4-warp epilogue group,
-    over a plain unbatched GEMM of whole tiles whose K splits into ``split``
-    whole slices of ``block_k``."""
+    over a plain unbatched single-accumulator (non-dual-B) GEMM of whole
+    tiles whose K splits into ``split`` whole slices of ``block_k``."""
     view = facts._matmul_config_view(state, config)
     extents = state.matmul_compile_time_static_extents
     is_one_cta = tcgen05_cluster_split_k_one_cta(config)
@@ -3188,6 +3188,13 @@ def _cluster_split_k_refusal(
         if is_one_cta
         else f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on a tcgen05_cluster_n=2 cluster needs "
     )
+    if state.dual_b_count > 1:
+        # Dual-B epilogues hold two accumulators per tile and do not go through
+        # store_epilogue's cluster split-K exchange (only flat split-K reduces).
+        return (
+            reason
+            + "a single-accumulator GEMM (dual-B supports pid_type='flat' split-K only)"
+        )
     if (
         config.get("pid_type") not in ("persistent_blocked", "persistent_interleaved")
         or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent")
@@ -3296,10 +3303,18 @@ def _persistent_split_k_refusal(
     envelope reads, or ``None``: the role-local persistent pipeline (one-CTA
     or the CtaGroup.TWO pair, ``tcgen05_cluster_n=1``) on the static
     scheduler of co-resident CTAs with one epilogue warp group storing
-    through the TMA-store epilogue, over a plain unbatched GEMM of whole
-    tiles with at least ``split`` K tiles.  Each split is a unit of the
-    persistent scheduler (``CuteTcgen05MatmulPlan.persistent_split_k``)."""
+    through the TMA-store epilogue, over a plain unbatched single-accumulator
+    (non-dual-B) GEMM of whole tiles with at least ``split`` K tiles.  Each
+    split is a unit of the persistent scheduler
+    (``CuteTcgen05MatmulPlan.persistent_split_k``)."""
     reason = f"{TCGEN05_SPLIT_K_CONFIG_KEY}={split} on a persistent pid type needs "
+    if state.dual_b_count > 1:
+        # Dual-B epilogues hold two accumulators per tile and do not implement
+        # the persistent split-K slab exchange (only flat split-K is supported).
+        return (
+            reason
+            + "a single-accumulator GEMM (dual-B supports pid_type='flat' split-K only)"
+        )
     if (
         config.get("pid_type") not in ("persistent_blocked", "persistent_interleaved")
         or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent")
@@ -6333,6 +6348,37 @@ def _normalize_grouped_static_reserved_sms(
         config.pop(reserved_sms_key, None)
 
 
+def _dual_b_deep_c_stages_supported(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether ``tcgen05_c_stages == 4`` fits on a dual-B kernel."""
+    if state.dual_b_has_preact or state.swap_ab:
+        return False
+    config_view = facts._matmul_config_view(state, config)
+    if config_view is None:
+        return False
+    block_sizes, m_index, n_index, k_index = config_view
+    cluster_m = cast("int", config.get("tcgen05_cluster_m", 1))
+    bm = cast("int", block_sizes[m_index])
+    bn = cast("int", block_sizes[n_index])
+    bk = cast("int", block_sizes[k_index])
+    if bm < 128 or (cluster_m == 2 and bm == 128):
+        return False
+    ab_stages = _projected_ab_stages(
+        state, config, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+    )
+    return smem.c_stages_fits(
+        state,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=cluster_m,
+        ab_stages=ab_stages,
+        c_stages=TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES,
+        has_source_c=False,
+    )
+
+
 def _fix_c_stages_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -6361,10 +6407,11 @@ def _fix_c_stages_search_config(
     if config.get("tcgen05_c_stages") != TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES:
         return
     if state.dual_b_count > 1:
-        # Dual-B SMEM pricing (``smem.max_ab_stages_that_fit``) budgets two C
-        # stages across sD / sPre / sPre1; demote c_stages=4 so search samples
-        # stay within the per-CTA SMEM budget.
-        config["tcgen05_c_stages"] = 2
+        # Dual-B with pre-activation stores budgets two C stages across
+        # sD / sPre / sPre1; pure-combined dual-B keeps c_stages=4 when the
+        # SMEM model proves it fits beside the projected AB ring.
+        if not _dual_b_deep_c_stages_supported(state, config):
+            config["tcgen05_c_stages"] = 2
         return
     if _fix_m_pair_column_major_c_stages_search_config(state, config):
         return
@@ -9657,7 +9704,14 @@ def _normalize_swap_ab_clusters(
         fixes["tcgen05_cluster_n"] = 1
     view = facts._matmul_config_view(state, config)
     mma_bm = view[0][view[1]] if view is not None else None
-    if config.get("tcgen05_cluster_m", 1) != 1 and not (
+    if state.dual_b_count > 1:
+        # Swapped dual-B decode runs 1-CTA only (two A rings per CTA, no
+        # two-CTA cluster): keep cluster_m=1 and reset cta_group="two" to "auto".
+        if config.get("tcgen05_cluster_m", 1) != 1:
+            fixes["tcgen05_cluster_m"] = 1
+        if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two":
+            fixes[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+    elif config.get("tcgen05_cluster_m", 1) != 1 and not (
         config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
         or mma_bm in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
     ):
@@ -9665,6 +9719,13 @@ def _normalize_swap_ab_clusters(
     if not fixes:
         return
     if not fix_invalid:
+        if state.dual_b_count > 1:
+            raise InvalidConfig(
+                "a swapped dual-B GEMM runs 1-CTA only (two A rings per CTA): "
+                "tcgen05_cluster_m=1, tcgen05_cluster_n=1, and "
+                "tcgen05_cta_group!='two'; "
+                f"the config differs in {sorted(fixes)}"
+            )
         raise InvalidConfig(
             "a swapped GEMM (its few rows of A on the MMA's N side) runs no "
             "cluster whose CTAs share an operand tile: tcgen05_cluster_n=1, "
@@ -10129,13 +10190,18 @@ def normalize_pre_pid_type(
         if state.dual_b_count > 1:
             c_stages_val = config.get("tcgen05_c_stages")
             if type(c_stages_val) is int and c_stages_val > 2:
-                if fix_invalid:
-                    config["tcgen05_c_stages"] = 2
-                else:
-                    raise InvalidConfig(
-                        "tcgen05_c_stages > 2 is not supported with dual-B epilogues "
-                        "(SMEM pricing budgets 2 C stages)"
-                    )
+                if (
+                    c_stages_val != TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES
+                    or not _dual_b_deep_c_stages_supported(state, config)
+                ):
+                    if fix_invalid:
+                        config["tcgen05_c_stages"] = 2
+                    else:
+                        raise InvalidConfig(
+                            "tcgen05_c_stages > 2 is not supported for this dual-B "
+                            "config (pre-activation stores, swap_ab, bm < 128, "
+                            "2-CTA bm=128, or exceeding the SMEM budget)"
+                        )
         _normalize_region_launches(state, config, fix_invalid=fix_invalid)
         _check_region_merge(state, config, fix_invalid=fix_invalid)
         _normalize_region_split_k(state, config, fix_invalid=fix_invalid)

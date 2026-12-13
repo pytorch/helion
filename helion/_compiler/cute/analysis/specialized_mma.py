@@ -344,7 +344,9 @@ def _analyzed_specialized_mma_plan(
         bm=_tcgen05_cp_async_a_mma_bm(
             env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
         ),
-        bn=2 * bn if candidate.dual_b is not None else bn,
+        bn=2 * bn
+        if (candidate.dual_b is not None and not candidate.operands.swapped)
+        else bn,
         bk=bk,
         config=config,
         input_device=lhs_val.device,

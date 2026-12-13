@@ -123,6 +123,17 @@ class CuteTcgen05Config:
         # the root quantizes its gate again (``block_scaled_window_program``),
         # a dense result with one plane of codes; else zero.
         self.gate_window: int = 0
+        # Set by ``expose_scaled_dot`` (2-D whole-K ``hl.dot_scaled``) or by
+        # ``expose_scaled_contractions`` (2-D explicit scaled sum on paired-tile
+        # shapes): opens 2-D direct consumer knobs (two-stage overlapped
+        # accumulators, TMA output, L2 M-group swizzle, deeper direct stages).
+        self.direct_2d_scaled_offered: bool = False
+        # Set by ``expose_scaled_dot`` for a 2-D whole-K ``hl.dot_scaled``:
+        # ``"nvfp4"``, ``"mxfp4"``, or ``"mxfp8"``; None otherwise.
+        self.direct_2d_dot_format: str | None = None
+        # Set when a 2-D block-scaled kernel computes two contractions sharing
+        # one ``(A, scale_a)`` operand (dual-B shared-A pipeline).
+        self.direct_2d_dual_b: bool = False
         # ``register_search_surface`` has planned the search: from then on
         # ``search_enabled`` and ``matmul_block_ids`` name the GEMM it took,
         # and a batched fp32 dot it did not take gets no operand analysis
