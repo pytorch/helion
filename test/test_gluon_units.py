@@ -50,7 +50,6 @@ from helion._testing.gluon_kernels import live_barrier_chain
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
-from helion._testing.gluon_kernels import mm_then_total_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import panel_mm
@@ -3963,64 +3962,13 @@ class TestBodyGroups(TestCase):
             )
 
     @skipIfRefEager("checks generated code")
-    def test_groups_across_roots(self) -> None:
-        """A root at two body groups in a kernel of several runs in a phase
-        region of its own (the cuts it implies), each group an executor of its
-        CTA's alternate tasks: it waits in its own first task, and arrives on
-        its root's barrier with its last, whose waiters count the executors
-        with a task; the other roots keep their code."""
-        x = torch.empty([4096, 512], dtype=torch.bfloat16)
-        w = torch.empty([512, 1536], dtype=torch.bfloat16)
-        v = torch.empty([1536, 1024], dtype=torch.bfloat16)
-        config = {
-            **_RING,
-            "block_sizes": [128, 64, 128, 64, 64],
-            "cross_loop_pipeline": "dynamic",
-        }
-        with gluon_cpu_codegen():
-            bound = mm_then_total_mm.bind((x, w, v))
-            config["range_warp_specializes"] = [True] * len(
-                bound.config_spec.range_warp_specialize
-            )
-            plain = bound.to_triton_code(helion.Config(**config))
-            codes = {
-                tuple(g): bound.to_triton_code(
-                    helion.Config(**config, cross_loop_body_groups=g)
-                )
-                for g in ([2, 1], [1, 2])
-            }
-        self.assertEqual(plain.count("gl.warp_specialize("), 1)
-        loop = r"for virtual_pid in tl\.range\(.*\+ _helion_body_group \* (\d+), (\d+), (\d+)\)"
-        for groups, code in codes.items():
-            with self.subTest(groups=groups):
-                self.assertEqual(code.count("gl.warp_specialize("), 2)
-                # The shared task body, and every other partition of the root's
-                # region and its group 1 copy.
-                headers = re.findall(loop, code)
-                self.assertEqual(len(headers) % 2, 1)
-                self.assertGreater(len(headers), 2)
-                workers = int(headers[0][0])
-                self.assertEqual({int(h[2]) for h in headers}, {2 * workers})
-        # The producer at two: each executor arrives with its last task, the
-        # consumer waits for every executor with a task (768 tasks).
-        producer = codes[(2, 1)]
-        executors = min(768, 2 * workers)
-        self.assertIn(f"if virtual_pid + {2 * workers} >= 768:", producer)
-        self.assertIn(f"* tl.cast({executors}, tl.uint32)", producer)
-        # The consumer at two: each executor waits in its own first task.
-        consumer = codes[(1, 2)]
-        self.assertRegex(
-            consumer, r"if virtual_pid == tl\.program_id\(0\).*\+ _helion_body_group \*"
-        )
-        self.assertIn(f"* tl.cast({workers}, tl.uint32)", consumer)
-
-    @skipIfRefEager("checks generated code")
     def test_refusals(self) -> None:
         """Body groups refuse (InvalidConfig, never silently): values other than
-        1 / 2; other than one entry per top-level root; num_sm_multiplier > 1; a
-        kernel without a ring; a root whose worker does something once, not once
-        a task (``BodyGroupFacts``: a guarded task count's skipped arrivals,
-        claims, tagged peers, a body writing outside its task loop)."""
+        1 / 2; a kernel of several roots (whose scheduler waits, arrivals, held
+        and deferred releases assume one executor a CTA: phase regions first);
+        num_sm_multiplier > 1; a kernel without a ring; a root whose worker does
+        something once, not once a task (``BodyGroupFacts``: claims, tagged
+        peers, a body writing outside its task loop)."""
         spec = ConfigSpec(backend=GluonBackend())
         self.assertNotIn(
             "cross_loop_body_groups", {d.name for d in spec.iter_search_dimensions()}
@@ -4031,24 +3979,12 @@ class TestBodyGroups(TestCase):
         x = torch.empty([1024, 512], dtype=torch.bfloat16)
         y = torch.empty([512, 512], dtype=torch.bfloat16)
         groups = {"cross_loop_body_groups": [2]}
-        rows = torch.empty([2], dtype=torch.int32)
         cases = [
             (
                 mm_then_mm,
                 (x, y, y),
                 {**_RING, "block_sizes": [128, 64, 64, 128, 64, 64]},
-                "one entry per top-level root",
-            ),
-            (
-                live_mm_scale_mm,
-                (x, y, y, rows),
-                {
-                    **_RING,
-                    "block_sizes": [128, 64, 128, 128, 64],
-                    "cross_loop_pipeline": "dynamic",
-                    "cross_loop_body_groups": [2, 1, 1],
-                },
-                "root 0 cannot take two body groups: a guarded task count",
+                "one top-level root",
             ),
             (dot_mm, (x, y), {**self._CONFIG, "num_sm_multiplier": 2}, "num_sm"),
             (dot_mm, (x, y), {**self._CONFIG, "indexing": "pointer"}, "lowers no ring"),
@@ -4060,7 +3996,7 @@ class TestBodyGroups(TestCase):
                     self.subTest(message=message),
                     self.assertRaisesRegex(helion.exc.InvalidConfig, message),
                 ):
-                    bound.to_triton_code(helion.Config(**{**groups, **config}))
+                    bound.to_triton_code(helion.Config(**config, **groups))
         body = ast.parse(
             "def f(p):\n"
             "    for i in tl.range(_helion_body_group, 4, 2):\n"
@@ -4440,7 +4376,7 @@ class TestMmaLoop(TestCase):
                     "block_sizes": [16, 64],
                     "range_warp_specializes": [None] * (slots - 1) + [True],
                     "cross_loop_pipeline": "dynamic",
-                    "cross_loop_body_groups": [1, 2],
+                    "cross_loop_mma_issue": ["body", "mma"],
                 }
                 codes.append(bound.to_triton_code(helion.Config(**config)))
         off, on = codes

@@ -47,12 +47,8 @@ from .device_function import SyncRole
 from .device_function import TensorArg
 from .device_function import TensorDescriptorArg
 from .host_function import HostFunction
-from .program_id import BodyGroupFacts
 from .program_id import _clone_ast_value
 from .program_id import _clone_stmt
-from .program_id import body_group_tasks
-from .program_id import body_groups
-from .program_id import refuse_body_groups
 from .program_id import typed_program_id
 from .tile_dependency import _INBAND_PUSH_BYTES
 from .tile_dependency import TILE_ACCESS_META
@@ -589,21 +585,6 @@ _NO_POSITION = 2**31 - 1
 PHASE_STARTS: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
     "helion_phase_starts", default=frozenset()
 )
-
-
-def _phase_starts(device_function: DeviceFunction) -> frozenset[int]:
-    """The roots starting a phase region: the hook's, and around each root at
-    two body groups (``cross_loop_body_groups``) a region of its own."""
-    roots = len(HostFunction.current().device_ir.root_ids)
-    if body_groups(device_function) == 1:
-        return PHASE_STARTS.get()
-    return PHASE_STARTS.get() | {
-        start
-        for root in range(roots)
-        if body_groups(device_function, root) > 1
-        for start in (root, root + 1)
-        if start < roots
-    }
 
 
 def _both(first: str, second: str) -> str:
@@ -3522,7 +3503,7 @@ def emit_cross_loop_schedule(
     if dependency_graph.crosses_ranks() and pipeline == "barrier":
         raise AssertionError("cross-rank tile dependencies cannot use 'barrier'")
     if pipeline == "barrier":
-        if device_function.ring is not None and _phase_starts(device_function) - {0}:
+        if device_function.ring is not None and PHASE_STARTS.get() - {0}:
             raise exc.InvalidConfig(
                 "phase regions under barrier mode: its grid barrier, which only the "
                 "body runs, orders the roots"
@@ -4223,10 +4204,6 @@ def emit_cross_loop_schedule(
             f"{root_barrier_indices[root] * _CROSS_LOOP_COUNTER_ALIGNMENT_WORDS}"
         )
 
-    def root_groups(root: int) -> int:
-        """The body groups running ``root``'s tasks (a ring kernel's)."""
-        return body_groups(device_function, root) if device_function.ring else 1
-
     def root_barrier_dependency(root: int) -> tuple[str, str]:
         # Every worker publishes a claim group member's barrier after the
         # group's loop, whichever of its tasks it ran (the plan's count,
@@ -4239,11 +4216,6 @@ def emit_cross_loop_schedule(
             if root in replicated_producers
             else static_pipeline_plan.root_barrier_arrival_count(root)
         )
-        if (groups := root_groups(root)) > 1:
-            # Every executor with a task arrives with its last
-            # (``static_root_body``): the CTA's tasks dealt to its groups.
-            tasks = static_pipeline_plan.execution_orders[root].task_count
-            arrivals = min(tasks, groups * launch_worker_count)
         return (
             root_barrier_counter(root),
             f"tl.cast({epoch_var}, tl.uint32) * tl.cast({arrivals}, tl.uint32)",
@@ -5982,9 +5954,7 @@ def emit_cross_loop_schedule(
             # A replicated producer's workers step by the cluster size.
             <= replicated_producers.get(root, launch_worker_count)
         )
-        # (Inlined at two body groups: their task body is already a noinline
-        # function worker partitions call, ``gluon_ring._shared_task``.)
-        scheduled_wrapper_noinline = root_groups(root) == 1 and (
+        scheduled_wrapper_noinline = (
             not is_single_trip_occurrence
             or any(plan.readiness_key_domain.size != 1 for plan, _ in producer_counters)
             or bool(peer_counter_adds)
@@ -7058,25 +7028,7 @@ def emit_cross_loop_schedule(
             hoisted.extend(shared_captures(extent, block_ids))
             segment_stop = f"tl.minimum({segment_begin} + {live}, {segment_end})"
             skipped_marks, skipped_dispatch = skipped_task_dispatch(root, live)
-        # At two body groups each runs the CTA's tasks at alternate positions
-        # (``cross_loop_body_groups``): an executor of its own, which waits in
-        # its first task and publishes its root arrival with its last.
-        groups = root_groups(root)
-        if groups > 1:
-            refuse_body_groups(
-                root,
-                BodyGroupFacts(
-                    claims=claimed or root in claim_group_of,
-                    skipped_arrivals=extent is not None,
-                    deferred_release=root in deferred_last_task
-                    or root in deferred_releases,
-                    peers=root in peer_roots or root in ws_roots,
-                    replicas=root in replicated_producers,
-                ),
-            )
-        first_task, group_step = body_group_tasks(
-            f"((({lane}) - 0) + ({segment_begin}))", task_step, groups
-        )
+        first_task = f"((({lane}) - 0) + ({segment_begin}))"
         has_task = f"{first_task} < {segment_stop}"
         task_arguments = (
             strategy.virtual_pid_var,
@@ -7230,10 +7182,10 @@ def emit_cross_loop_schedule(
         # release atomic instead of a second after the loop (each waits for
         # the previous one's acknowledgment).  Without an extent every member
         # runs a task.
-        last_task = f"({strategy.virtual_pid_var}) + {group_step} >= {segment_stop}"
+        last_task = f"({strategy.virtual_pid_var}) + {task_step} >= {segment_stop}"
         folds_arrival = bool(
             folds_root_arrival(root)
-            and (root_counters_by_producer.get(root) or groups > 1)
+            and root_counters_by_producer.get(root)
             and extent is None
             # Every worker of cluster 0 arrives (``root_barrier_dependency``).
             and root not in replicated_producers
@@ -7241,8 +7193,8 @@ def emit_cross_loop_schedule(
             and root not in deferred_last_task
         )
         # The worker's arrivals held across its tasks (``held_publication``),
-        # its root-barrier arrival among them; each task's own at two groups.
-        held = held_publication(root, task_step, folds_arrival) if groups == 1 else None
+        # its root-barrier arrival among them.
+        held = held_publication(root, task_step, folds_arrival)
         root_arrival = (
             _Arrival(root_barrier_counter(root), membership=last_task)
             if folds_arrival and held is None
@@ -7355,7 +7307,7 @@ def emit_cross_loop_schedule(
                         block_ids,
                         begin=first_task,
                         end=segment_stop,
-                        step=group_step,
+                        step=str(task_step),
                     )
                 ),
                 body=task_body,
@@ -7506,9 +7458,7 @@ def emit_cross_loop_schedule(
         # A phase starts with a root's block, everything in it (its code
         # prefetch, trigger) included.  (A ring kernel has no continuations.)
         roots = set(range(len(root_domains))) if device_function.ring else set()
-        for root in sorted(
-            _phase_starts(device_function) & roots - {resident_roots[0]}
-        ):
+        for root in sorted(PHASE_STARTS.get() & roots - {resident_roots[0]}):
             if root not in blocks or root != claim_group_of.get(root, (root,))[0]:
                 raise exc.InvalidConfig(
                     f"a phase region cannot start at root {root}: a pre-wait root "

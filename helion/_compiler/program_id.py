@@ -155,32 +155,29 @@ def one_cta_a_sm(device_function: DeviceFunction, what: str) -> None:
         raise exc.InvalidConfig(f"{what} with num_sm_multiplier > 1: one CTA a SM only")
 
 
-def body_groups(device_function: DeviceFunction, root: int | None = None) -> int:
-    """``cross_loop_body_groups``: how many body warpgroups run top-level root
-    ``root``'s persistent task loop (None: the most of any root's, which share
-    a CTA's tensor memory), each with its own copy of the ring's workers and
-    all of them on one task body (``gluon_ring._shared_task``), group ``g``
-    the positions ``g, g + groups, ...`` of its CTA's tasks
-    (``body_group_tasks``); 1 without the key."""
+def body_groups(device_function: DeviceFunction) -> int:
+    """``cross_loop_body_groups`` of a kernel of one top-level root: how many
+    body warpgroups run its persistent task loop, each with its own copy of the
+    ring's workers and all of them on one task body
+    (``gluon_ring._shared_task``), group ``g`` the positions
+    ``g, g + groups, ...`` of its CTA's tasks (``body_group_tasks``); 1
+    without the key."""
     groups = cast(
         "list[int]", device_function.config.get("cross_loop_body_groups") or [1]
     )
     if max(groups) == 1:
         return 1
     roots = len(HostFunction.current().device_ir.root_ids)
-    if len(groups) != roots:
+    if roots != 1 or len(groups) != 1:
         raise exc.InvalidConfig(
-            f"cross_loop_body_groups {groups}: one entry per top-level root, "
-            f"this kernel has {roots}"
+            f"cross_loop_body_groups {groups}: body groups need a kernel of one "
+            f"top-level root, this one has {roots}"
         )
     one_cta_a_sm(device_function, "cross_loop_body_groups")
     # (One entry a root, ``ConfigSpec.normalize``; no key: the MMA side.)
-    issue = cast(
-        "list[str]", device_function.config.get(_MMA_ISSUE) or ["mma"] * len(groups)
-    )
-    for r, (g, i) in enumerate(zip(groups, issue, strict=True)):
-        refuse_body_groups(r, BodyGroupFacts(body_issue=g > 1 and i == "body"))
-    return max(groups) if root is None else groups[root]
+    issue = cast("list[str]", device_function.config.get(_MMA_ISSUE) or ["mma"])
+    refuse_body_groups(0, BodyGroupFacts(body_issue=issue[0] == "body"))
+    return groups[0]
 
 
 _MMA_ISSUE = "cross_loop_mma_issue"
@@ -193,7 +190,7 @@ def mma_issue(device_function: DeviceFunction, root: int) -> bool:
     groups (which refuse ``body``) and not at one."""
     issue = cast("list[str] | None", device_function.config.get(_MMA_ISSUE))
     if issue is None:
-        return body_groups(device_function, root) > 1
+        return body_groups(device_function) > 1
     return issue[root] == "mma"
 
 
@@ -209,10 +206,8 @@ class BodyGroupFacts:
     ``refuse_body_groups`` refuses on any."""
 
     claims: bool = _why("its tasks are claimed")
-    skipped_arrivals: bool = _why("a guarded task count (skipped tasks arrive once)")
-    deferred_release: bool = _why("a deferred release")
-    peers: bool = _why("peer counters, tagged peers or a warp-specialized range")
-    replicas: bool = _why("one body a CTA sends (a replicated producer, dsmem)")
+    peers: bool = _why("tagged peers")
+    replicas: bool = _why("one body a CTA sends (dsmem)")
     outside_writes: bool = _why("the body writes memory outside its task loop")
     body_issue: bool = _why("its body issues its dots (cross_loop_mma_issue)")
 
@@ -1857,10 +1852,7 @@ class PersistentProgramIDs(ProgramIDs):
                 "end": self.total_pids_var,
                 "step": self.grid_size_expr,
             }
-        if (
-            len(HostFunction.current().device_ir.root_ids) == 1
-            and (groups := body_groups(device_function)) > 1
-        ):
+        if (groups := body_groups(device_function)) > 1:
             begin, step = body_group_tasks(
                 self.range_kwargs["begin"], self.range_kwargs.get("step", 1), groups
             )
