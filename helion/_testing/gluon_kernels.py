@@ -926,6 +926,37 @@ def running_max_dots(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch
     return out
 
 
+@helion.kernel(
+    static_shapes=True, backend="gluon", ignore_warnings=[helion.exc.FastMathUnused]
+)
+def scaled_keys_running_max(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``running_max_dots`` over keys a first root scales: the scores' key tile
+    (written in the kernel) and the product's value tile stream in different
+    producer groups, each skipping the other's steps."""
+    b, m, _ = q.size()
+    t = k.size(1)
+    e = v.size(2)
+    keys = torch.empty_like(k)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=q.device)
+    for tile_c, tile_u in hl.tile([b, t], block_size=[1, None]):
+        keys[tile_c, tile_u, :] = k[tile_c, tile_u, :] * 2
+    for tile_b in hl.tile(b, block_size=1):
+        qb = q[tile_b.begin, :, :]
+        run_max = hl.full([m], -1e30, dtype=torch.float32)
+        acc = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            s = hl.dot(qb, keys[tile_b.begin, tile_t, :].T, out_dtype=torch.float32)
+            new_max = torch.maximum(run_max, torch.amax(s, dim=1))
+            p = torch.exp2(s - new_max[:, None])
+            rescale = torch.exp2(run_max - new_max)[:, None]
+            acc = hl.dot(p.to(q.dtype), v[tile_b.begin, tile_t, :], acc=acc * rescale)
+            run_max = new_max
+        out[tile_b.begin, :, :] = acc
+    return out
+
+
 @helion.kernel(static_shapes=True, backend="gluon")
 def gated_state(
     x: torch.Tensor, u: torch.Tensor, w: torch.Tensor, v: torch.Tensor, g: torch.Tensor

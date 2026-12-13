@@ -61,6 +61,7 @@ from helion._testing.gluon_kernels import scale_then_two_wx
 from helion._testing.gluon_kernels import scale_then_wx
 from helion._testing.gluon_kernels import scale_then_wx_and_f16_vx
 from helion._testing.gluon_kernels import scale_then_wx_and_nvfp4
+from helion._testing.gluon_kernels import scaled_keys_running_max
 from helion._testing.gluon_kernels import scaled_panel_mm
 from helion._testing.gluon_kernels import scaled_state
 from helion._testing.gluon_kernels import split_k_gemv
@@ -4396,6 +4397,38 @@ class TestMmaLoop(TestCase):
                     self.assertLess(
                         puts.index("v_ring_desc"), puts.index(f"if {var} + ")
                     )
+
+    @skipIfRefEager("checks generated code")
+    def test_rotation_beside_skipping_producers(self) -> None:
+        """A channel whose steps stream in both producer groups (the scores'
+        keys written in the kernel, the product's values not): each group's
+        producer skips the other's steps under its own group's byte count, and
+        the skips of the fresh dot's step go ahead with it (``_rotate_loop``)."""
+        q = torch.empty([64, 64, 64], dtype=torch.bfloat16)
+        k = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        config = helion.Config(
+            **_RING,
+            block_sizes=[64, 64],
+            range_warp_specializes=[None, True],
+            cross_loop_pipeline="dynamic",
+            cross_loop_mma_issue=["body", "mma"],
+        )
+        with gluon_cpu_codegen():
+            code = scaled_keys_running_max.bind((q, k, k)).to_triton_code(config)
+
+        def ahead(role: str) -> str:
+            """The loop's statements for the next step (under its guard)."""
+            loop = code.split(f"def _helion_scaled_keys_running_max_{role}(")[1]
+            loop = loop.split("for offset_4 in", 1)[1].split("\ndef ", 1)[0]
+            found = re.search(r"\n( +)if offset_4 \+ .*:\n((?:\1 .*\n)+)", loop)
+            assert found is not None, role
+            return found.group(2)
+
+        self.assertIn("acc_claim(", ahead("mma"))
+        self.assertNotIn("carry_claim(", ahead("mma"))
+        self.assertIn("ring_put(", ahead("producer1"))
+        self.assertIn("ring_skip(", ahead("producer0"))
+        self.assertNotIn("ring_put(", ahead("producer0"))
 
     @skipIfRefEager("checks generated code")
     def test_rotation_refusal(self) -> None:

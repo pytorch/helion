@@ -3373,11 +3373,17 @@ class RingLowering:
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
         # Every partition but the body slices one order of the MMA side (C5).
+        # A step's bytes name its dot in every group: a group without operands
+        # in the step skips it under its own (or its stand-in's) name.
         rotated = _rotated_body(
             body.body,
             mma,
             df.sync_names("wait"),
-            {_link(s.dot, s.group, "bytes"): s.dot for s in self.sites.values()},
+            {
+                _link(dot, group, "bytes"): dot
+                for dot in dot_groups
+                for group in (_UNGATED, _GATED)
+            },
         )
         for suffix, body_slice in slices:
             partition_body, read = _partition(rotated, body_slice)
