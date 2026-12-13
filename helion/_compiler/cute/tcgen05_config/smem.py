@@ -208,6 +208,9 @@ def _one_cta_pipeline_stage_limit(
             else 0
         ),
         epilogue_layout=epilogue_layout_knob(config),
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
     )
 
 
@@ -931,6 +934,7 @@ def default_layout_smem_bytes(
     sched_stage_count: int = 1,
     epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
     shared_fanout: bool = False,
+    a_source_tmem: bool = False,
 ) -> int | None:
     """Modelled static SMEM arena of a DEFAULT-layout tile, in bytes.
 
@@ -964,7 +968,9 @@ def default_layout_smem_bytes(
     ``partial_output_row_stage_fits``) to the leading stage chunk.
     ``sched_stage_count`` charges the scheduler warp's work-tile mailbox
     stages past the ones the small-allocation allowance covers
-    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``).
+    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``). When ``a_source_tmem`` is True
+    on a prologue kernel, ``ab_bytes`` includes the TMEM-A raw-A stage delta,
+    alignment slack, and prologue mbarriers.
     """
     bn = stacked_bn(state, bn)
     constraints = state.ab_stages_three_search_constraints
@@ -986,6 +992,29 @@ def default_layout_smem_bytes(
         ab_stages=ab_stages,
         cluster_m=cluster_m,
     )
+    if state.prologue_active and a_source_tmem:
+        p_stage_bytes, p_align_slack = prologue_stage_and_align_smem_bytes(
+            prologue_active=True,
+            prologue_side=state.prologue_side or "A",
+            prologue_raw_mode=state.prologue_raw_mode,
+            prologue_raw_itemsize=state.prologue_raw_itemsize,
+            prologue_is_packed_int4=state.prologue_is_packed_int4,
+            prologue_side_2d_modes=state.prologue_side_2d_modes,
+            prologue_side_2d_itemsizes=state.prologue_side_2d_itemsizes,
+            prologue_side_2d_sides=state.prologue_side_2d_sides,
+            input_dtype_bytes=constraints.dtype_bytes,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=cluster_m,
+            a_source_tmem=True,
+            a_prologue_k_vec_count=state.a_prologue_k_vec_count,
+        )
+        ab_bytes += (
+            p_stage_bytes * ab_stages
+            + p_align_slack
+            + prologue_mbar_smem_bytes(ab_stages, a_source_tmem=True)
+        )
     if facts is None:
         output_itemsize = 4
         stage_bytes = 0
@@ -1129,6 +1158,7 @@ def default_layout_smem_fits(
     sched_stage_count: int = 1,
     epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
     shared_fanout: bool = False,
+    a_source_tmem: bool = False,
 ) -> bool:
     """Whether a DEFAULT-layout tile's SMEM plan fits the opt-in capacity.
 
@@ -1158,6 +1188,7 @@ def default_layout_smem_fits(
         sched_stage_count=sched_stage_count,
         epilogue_layout=epilogue_layout,
         shared_fanout=shared_fanout,
+        a_source_tmem=a_source_tmem,
     )
     if arena_bytes is None:
         return False
@@ -2116,6 +2147,9 @@ def _config_arena_fits(
         epilogue_layout=epilogue_layout_knob(config),
         shared_fanout=bool(state.epilogue_fanout_plans)
         and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
     )
 
 

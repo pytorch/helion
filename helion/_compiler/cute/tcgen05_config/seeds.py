@@ -6882,10 +6882,26 @@ def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Confi
     base_tiles = max(1, (m // bm) * max(1, -(-n // bn)))
 
     tmem_a_eligible = surface.tmem_a_state_eligible(state)
+    k8_tmem_eligible = (
+        tmem_a_eligible
+        and state.prologue_raw_mode == "compact_tma"
+        and not state.prologue_is_mn_major
+        and state.prologue_raw_itemsize == 1
+        and not state.prologue_is_packed_int4
+    )
     rasters: tuple[str | None, ...] = (
         ("batch_fastest", "batch_slowest") if state.prologue_is_batched else (None,)
     )
 
+    mn8_tmem_eligible = (
+        tmem_a_eligible
+        and state.prologue_raw_mode == "compact_tma"
+        and state.prologue_is_mn_major
+        and state.prologue_raw_itemsize == 1
+        and not state.prologue_is_packed_int4
+        and not state.prologue_has_k_vecs
+        and state.matmul_input_dtype is torch.bfloat16
+    )
     out: list[Config] = []
     seen: set[str] = set()
     for cand_bk in bk_choices:
@@ -6900,15 +6916,18 @@ def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Confi
             for cand_bm in bm_choices:
                 cluster_opts = (True, False) if sp > 1 else (False,)
                 for sk_cluster in cluster_opts:
+                    cand_mn8_tmem = (
+                        mn8_tmem_eligible and cand_bm == 128 and (sk_cluster or sp == 1)
+                    )
                     cand_k_tmem = (
                         tmem_a_eligible
-                        and cand_bk == 64
+                        and (cand_bk == 64 or (cand_bk == 128 and k8_tmem_eligible))
                         and cand_bm == 128
                         and (sk_cluster or sp == 1)
                     )
                     a_sources: tuple[str, ...] = (
                         (TCGEN05_A_SOURCE_TMEM, TCGEN05_A_SOURCE_SMEM)
-                        if cand_k_tmem
+                        if (cand_mn8_tmem or cand_k_tmem)
                         else (TCGEN05_A_SOURCE_SMEM,)
                     )
                     for a_src in a_sources:
@@ -6924,7 +6943,11 @@ def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Confi
                         )
                         if ab < 2:
                             continue
-                        xw_opts = (4,) if is_tmem else (8, 4)
+                        xw_opts = (
+                            (4, 8)
+                            if (is_tmem and cand_mn8_tmem)
+                            else ((4,) if is_tmem else (8, 4))
+                        )
                         for xw in xw_opts:
                             for raster in rasters:
                                 cfg = dict(base)
@@ -7351,6 +7374,12 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     if sk_key not in seen:
                         seen.add(sk_key)
                         out.append(sk_norm)
+    tmem_is_8bit_compact = (
+        state.prologue_raw_mode == "compact_tma"
+        and state.prologue_raw_itemsize == 1
+        and not state.prologue_is_packed_int4
+    )
+    tmem_bk_ok = bk == 64 or (bk == 128 and tmem_is_8bit_compact)
     if (
         surface.tmem_a_state_eligible(state)
         and state.prologue_tma_store_available
@@ -7360,19 +7389,20 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         and m_dim_t % 256 == 0
         and isinstance(n_dim_t, int)
         and isinstance(k_dim_t, int)
-        and k_dim_t >= 64
-        and k_dim_t % 64 == 0
-        and bk == 64
+        and k_dim_t >= bk
+        and k_dim_t % bk == 0
+        and tmem_bk_ok
         and m_hi >= 256
     ):
         for bn_t in (256, 128):
             if bn_t > n_hi or bn_t < n_lo or n_dim_t % bn_t != 0:
                 continue
+            acc_t = 1 if (bk == 128 and bn_t == 256) else 2
             ab_t = smem.max_ab_stages_that_fit(
                 state,
                 bm=256,
                 bn=bn_t,
-                bk=64,
+                bk=bk,
                 cluster_m=2,
                 cluster_n=1,
                 a_source_tmem=True,
@@ -7385,7 +7415,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             if n_idx is not None:
                 tmem_blocks[n_idx] = bn_t
             if k_idx is not None:
-                tmem_blocks[k_idx] = 64
+                tmem_blocks[k_idx] = bk
             tmem_base = dict(base)
             tmem_base.update(
                 {
@@ -7396,7 +7426,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     "tcgen05_cluster_n": 1,
                     "tcgen05_cta_group": "auto",
                     "tcgen05_ab_stages": ab_t,
-                    "tcgen05_acc_stages": 2,
+                    "tcgen05_acc_stages": acc_t,
                     "tcgen05_c_stages": 2,
                     "tcgen05_flat_role_coordinates": False,
                     "tcgen05_persistence_model": "static_persistent",
@@ -7448,12 +7478,12 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                         * len(state.config_spec.l2_groupings),
                     }
                 )
-            if n_dim_t % (2 * bn_t) == 0:
+            if not state.swap_ab and n_dim_t % (2 * bn_t) == 0:
                 ab_t_cn2 = smem.max_ab_stages_that_fit(
                     state,
                     bm=256,
                     bn=bn_t,
-                    bk=64,
+                    bk=bk,
                     cluster_m=2,
                     cluster_n=2,
                     a_source_tmem=True,

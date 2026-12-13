@@ -1377,7 +1377,8 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
                         (
                             s
                             for s in pro_seeds
-                            if s.config.get("block_sizes") == [256, 256, 64]
+                            if isinstance(bs := s.config.get("block_sizes"), list)
+                            and bs[:2] == [256, 256]
                             and s.config.get(TCGEN05_A_SOURCE_CONFIG_KEY)
                             == TCGEN05_A_SOURCE_TMEM
                             and s.config.get("tcgen05_persistence_model")
@@ -1385,15 +1386,28 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
                         ),
                         None,
                     )
-                    if state.prologue_raw_mode == "compact_tma"
+                    if state.prologue_raw_mode in ("compact_tma", "ldg")
                     else None
                 )
+                if pref is None and state.prologue_raw_mode in ("compact_tma", "ldg"):
+                    pref = next(
+                        (
+                            s
+                            for s in pro_seeds
+                            if isinstance(bs := s.config.get("block_sizes"), list)
+                            and bs[:2] == [256, 256]
+                            and s.config.get(TCGEN05_A_SOURCE_CONFIG_KEY)
+                            == TCGEN05_A_SOURCE_TMEM
+                        ),
+                        None,
+                    )
                 if pref is None:
                     pref = next(
                         (
                             s
                             for s in pro_seeds
-                            if s.config.get("block_sizes") == [256, 256, 64]
+                            if isinstance(bs := s.config.get("block_sizes"), list)
+                            and bs[:2] == [256, 256]
                         ),
                         pro_seeds[0],
                     )

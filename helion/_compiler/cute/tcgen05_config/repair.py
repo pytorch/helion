@@ -11033,6 +11033,7 @@ def _tmem_a_admitted_for_state(
         acc_stages=acc,
         prologue_side=state.prologue_side,
         prologue_raw_mode=state.prologue_raw_mode,
+        prologue_raw_itemsize=state.prologue_raw_itemsize,
         prologue_is_mn_major=state.prologue_is_mn_major,
         has_side_2d=bool(state.prologue_side_2d_modes),
         prologue_is_batched=state.prologue_is_batched,
@@ -11041,6 +11042,8 @@ def _tmem_a_admitted_for_state(
         has_side_store=state.prologue_has_side_store,
         is_packed_int4=state.prologue_is_packed_int4,
         primary_tma_aligned=state.prologue_primary_tma_aligned,
+        input_is_bf16=state.matmul_input_dtype is torch.bfloat16,
+        has_k_vecs=state.prologue_has_k_vecs,
         c_store_mode=config.get(
             TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
         ),
@@ -11352,7 +11355,13 @@ def _normalize_prologue_config(
                     "tcgen05_a_source='tmem' is not admitted for this shape/config"
                 )
         elif (
-            TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY in config
+            not (
+                state.prologue_raw_mode == "compact_tma"
+                and state.prologue_is_mn_major
+                and state.prologue_raw_itemsize == 1
+                and not state.prologue_is_packed_int4
+            )
+            and TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY in config
             and config[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] != 4
         ):
             if fix_invalid:
@@ -11382,6 +11391,13 @@ def _normalize_prologue_config(
         (TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL),
         (TILE_N_KEY, 0),
     ]
+    is_mn8_tmem_a = (
+        use_tmem_a
+        and state.prologue_raw_mode == "compact_tma"
+        and state.prologue_is_mn_major
+        and state.prologue_raw_itemsize == 1
+        and not state.prologue_is_packed_int4
+    )
     tmem_a_cluster_split_k = (
         use_tmem_a
         and state.swap_ab
@@ -11416,7 +11432,11 @@ def _normalize_prologue_config(
         )
     if (
         state.prologue_is_batched
-        or (use_tmem_a and not tmem_a_cluster_split_k)
+        or (
+            use_tmem_a
+            and not tmem_a_cluster_split_k
+            and not (is_mn8_tmem_a and tcgen05_cluster_split_k_one_cta(config))
+        )
         or (config.get("tcgen05_cluster_m", 1) != 1 and not two_cta_split_k_ok)
         or config.get("tcgen05_cluster_n", 1) != 1
         or config.get("tcgen05_strategy", "role_local_monolithic")
