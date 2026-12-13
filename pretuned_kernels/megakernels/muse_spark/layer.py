@@ -900,7 +900,9 @@ class LayerVerifyMegakernel:
             # Global layers are NoPE and attend to the whole context (window_left < 0).
             "use_rope": not self._global,
             "window_left": -1 if self._global else SWA_WINDOW_LEFT,
-            "key_tile": KEY_TILE,
+            "key_tile": PAGE_SIZE
+            if self._global
+            else KEY_TILE,  # (global: one TMA box per page, two a step)
         }
         args = dict(
             self._buffers,
@@ -1288,18 +1290,39 @@ def _split_attention(
     the split's running max (their sum unrounded), the window rows' own partial (the MERGE tasks' window_partial:
     e4m3 probabilities, rounded through bf16), then the lse-weighted merge."""
     scale = SCALARS.attn_scale * LOG2E
-    first_key = max(cache_end - window, 0) if window >= 0 else 0
-    first = first_key & -KEY_TILE
-    num_tiles = -(-(cache_end - first) // KEY_TILE)
-    base, extra = divmod(num_tiles, splits)
+    if window >= 0:
+        first_key = max(cache_end - window, 0)
+        first = first_key & -KEY_TILE
+        num_tiles = -(-(cache_end - first) // KEY_TILE)
+        base, extra = divmod(num_tiles, splits)
+        tile = KEY_TILE
+        ranges = []
+        for split in range(splits):
+            lo = split * base + min(split, extra)
+            ranges.append(
+                (
+                    first + lo * KEY_TILE,
+                    first + (lo + base + (split < extra)) * KEY_TILE,
+                )
+            )
+    else:
+        # Global images: the shared block's split_pages (balanced page runs over the active splits, two pages a
+        # step), each step's probabilities rounded against the split's running max at that step.
+        n_pages = -(-cache_end // PAGE_SIZE)
+        active = max(1, min(splits, -(-n_pages // 2)))
+        base, extra = divmod(n_pages, active)
+        tile = 2 * PAGE_SIZE
+        ranges = []
+        for split in range(active):
+            lo = split * base + min(split, extra)
+            ranges.append((lo * PAGE_SIZE, (lo + base + (split < extra)) * PAGE_SIZE))
     outs, lses = [], []
-    for split in range(splits):
-        lo = split * base + min(split, extra)
-        hi = lo + base + (split < extra)
-        if hi <= lo:
+    for k_lo, k_hi in ranges:
+        if k_hi <= k_lo:
             continue
-        pos = first + torch.arange(lo * KEY_TILE, hi * KEY_TILE, device=q.device)
-        live = pos < cache_end
+        n_tiles = -(-(k_hi - k_lo) // tile)
+        pos = k_lo + torch.arange(n_tiles * tile, device=q.device)
+        live = (pos < cache_end) & (pos < k_hi)
         page = table[torch.where(live, pos, 0) // PAGE_SIZE].long()
         keys = k_cache[page, pos % PAGE_SIZE, cached].to(F64)
         vals = torch.where(
@@ -1310,7 +1333,7 @@ def _split_attention(
             ok &= qpos[:, None] - pos[None, :] <= window
         s = torch.einsum("thd,kd->thk", q, keys) * scale
         s = torch.where(ok[:, None, :], s, float("-inf"))
-        tiles = s.view(*s.shape[:2], hi - lo, KEY_TILE)
+        tiles = s.view(*s.shape[:2], n_tiles, tile)
         run = torch.cummax(
             tiles.amax(-1).clamp_min(-1e30), dim=-1
         ).values  # each tile's running max
@@ -1318,7 +1341,7 @@ def _split_attention(
         p8 = (p * 256.0).to(torch.float8_e4m3fn).to(F64) / 256.0
         rescale = torch.exp2(run - run[..., -1:])
         acc = torch.einsum(
-            "thjk,jkd->thd", p8 * rescale[..., None], vals.view(hi - lo, KEY_TILE, -1)
+            "thjk,jkd->thd", p8 * rescale[..., None], vals.view(n_tiles, tile, -1)
         )
         total = (p.sum(-1) * rescale).sum(-1)
         outs.append(acc / total.clamp_min(1e-300)[..., None])
