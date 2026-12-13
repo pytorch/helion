@@ -11021,7 +11021,18 @@ def _tmem_a_admitted_for_state(
         or not isinstance(aux_pf, int)
     ):
         return False
-    return tcgen05_tmem_a_admitted(
+    m_edge_tmem_ok = (
+        state.output_edge_persistent_admitted
+        and isinstance(k_dim, int)
+        and k_dim % bk == 0
+        and k_dim >= bk
+        and (
+            not state.aux_kernel_detected
+            or config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+            != TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        )
+    )
+    ok = tcgen05_tmem_a_admitted(
         a_source=a_source,
         bm=bm,
         bn=bn,
@@ -11052,10 +11063,21 @@ def _tmem_a_admitted_for_state(
         epilogue_layout=config.get("tcgen05_epilogue_layout", "normal"),
         aux_prefetch_subtiles=aux_pf,
         use_tma_store_epilogue=state.prologue_tma_store_available,
-        static_full_tiles=(isinstance(m_dim, int) and m_dim % bm == 0),
+        static_full_tiles=(
+            (isinstance(m_dim, int) and m_dim % bm == 0) or m_edge_tmem_ok
+        ),
         swapped_prologue=state.swap_ab,
         cluster_split_k=bool(config.get(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY)),
     )
+    if (
+        ok
+        and isinstance(m_dim, int)
+        and m_dim % bm != 0
+        and cn == 2
+        and config.get("tcgen05_l2_swizzle_size", 1) != 1
+    ):
+        return False
+    return ok
 
 
 def _normalize_prologue_config(
@@ -11840,6 +11862,59 @@ def normalize_pre_pid_type(
         _normalize_region_m_pair(state, config, fix_invalid=fix_invalid)
         _validate_cta_group_config(state, config, fix_invalid=fix_invalid)
         _normalize_prologue_config(state, config, fix_invalid=fix_invalid)
+        # Search-only repair matching ``cute_mma.py``: an 8-column K-major B
+        # TMA stage of 32-byte rows cannot fold into a single TMA box, so widen
+        # ``bk`` (or ``bn``) during ``fix_invalid=True`` repair while leaving
+        # explicit ``fix_invalid=False`` configs to ``cute_mma.py``'s exact
+        # TMA-B admission and refusal check (so scalar/universal configs keep
+        # compiling unchanged).
+        if (
+            fix_invalid
+            and config.get(WARP_MMA_FAMILY_KEY) != MATMUL_FAMILY_WARP_MMA
+            and state.matmul_input_dtype is not None
+            and (
+                state.matmul_input_dtype is not torch.float32
+                or config.get("epilogue_subtile") in (None, 1)
+            )
+            and state.matmul_rhs_k_major_tma_b
+            and state.matmul_block_ids is not None
+        ):
+            raw_blocks = config.get("block_sizes")
+            if isinstance(raw_blocks, list):
+                _m_bid, n_bid, k_bid = state.matmul_block_ids
+                _m_fixed, n_fixed, k_fixed = state.matmul_fixed_block_sizes
+                n_idx = facts._config_block_index(state, n_bid)
+                k_idx = facts._config_block_index(state, k_bid)
+                bn_val = (
+                    raw_blocks[n_idx]
+                    if n_idx is not None and n_idx < len(raw_blocks)
+                    else n_fixed
+                )
+                bk_val = (
+                    raw_blocks[k_idx]
+                    if k_idx is not None and k_idx < len(raw_blocks)
+                    else k_fixed
+                )
+                if (
+                    type(bn_val) is int
+                    and bn_val == 8
+                    and type(bk_val) is int
+                    and bk_val * state.matmul_input_dtype.itemsize == 32
+                ):
+                    min_bk = 64 // state.matmul_input_dtype.itemsize
+                    specs = state.config_spec.block_sizes
+                    if (
+                        k_idx is not None
+                        and k_idx < len(raw_blocks)
+                        and min_bk <= specs[k_idx].max_size
+                    ):
+                        raw_blocks[k_idx] = min_bk
+                    elif (
+                        n_idx is not None
+                        and n_idx < len(raw_blocks)
+                        and specs[n_idx].max_size >= 16
+                    ):
+                        raw_blocks[n_idx] = 16
         if state.dual_b_count > 1:
             c_stages_val = config.get("tcgen05_c_stages")
             if type(c_stages_val) is int and c_stages_val > 2:
@@ -12232,6 +12307,8 @@ def normalize_pre_pid_type(
             )
         elif state.member_count > 1:
             other_protocol = "a members loop (stores sharing one C ring)"
+        elif state.row_reduction_aux_rides_required:
+            other_protocol = "an embedded row-reduction rider with auxiliary loads"
         if other_protocol is not None:
             if fix_invalid:
                 config[TCGEN05_C_STORE_MODE_CONFIG_KEY] = TCGEN05_C_STORE_MODE_NORMAL

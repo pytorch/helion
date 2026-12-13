@@ -275,7 +275,11 @@ def tcgen05_tmem_a_admitted(
     )
     if not valid_cluster:
         return False
-    if not (isinstance(m_size, int) and m_size % bm == 0):
+    m_divisible = isinstance(m_size, int) and m_size > 0 and m_size % bm == 0
+    m_edge_two_cta = (
+        isinstance(m_size, int) and m_size > 0 and cluster_m == 2 and bm == 256
+    )
+    if not (m_divisible or m_edge_two_cta):
         return False
     swapped_one_cta = (
         swapped_prologue and cluster_m == 1 and bm == 128 and cluster_n == 1

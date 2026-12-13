@@ -171,6 +171,7 @@ class _AuxStepRecord:
     colvec_scalar_full: str | None = None
     aux_strides: tuple[str, str] | None = None
     aux_ndim: int = 1
+    # Stride along the M axis for compact or strided colvec views (broadcast_axis == 2).
     aux_colvec_stride: int | str | None = None
 
     @property
@@ -2160,7 +2161,16 @@ def _codegen_cute_store_tcgen05_tile(
         and not tcgen05_value.partial_output_tma_store
         and not tcgen05_value.output_column_major
     )
-
+    has_colvec_row_reduce = epilogue_chain is not None and any(
+        lf.colvec_row_reduce is not None for lf in epilogue_chain.auxiliary_tensor_loads
+    )
+    if has_colvec_row_reduce and (
+        bool(tcgen05_value.segment_store_m_offset)
+        or tcgen05_value.row_union is not None
+        or (aux_matmul_plan is not None and aux_matmul_plan.grouped is not None)
+        or tcgen05_value.transposed_output
+    ):
+        return None
     # Correctness of the colvec scalar fast-path rests on the invariant that
     # the T2R atom fills the 128-lane M datapath before packing multiple rows
     # per lane (per-CTA per-thread M-extent is 1 at epi_tile_m=128 for both
@@ -2174,6 +2184,12 @@ def _codegen_cute_store_tcgen05_tile(
         tcgen05_epi_tile_m >= _TCGEN05_TMEM_DATAPATH_M
         and not tcgen05_value.transposed_output
         and not (tcgen05_value.output_column_major and tensor.dtype.itemsize < 4)
+    )
+    tcgen05_colvec_fragment_single_m_row_hoist = (
+        tcgen05_colvec_fragment_single_m_row
+        and tcgen05_value.use_tma_store_epilogue
+        and not tcgen05_value.partial_output_tma_store
+        and not tcgen05_value.output_column_major
     )
     # Widen ``colvec_scalar_full`` beyond ``use_full_tile_bm256_broadcast_aux``
     # only when the chain has a compound pure-colvec subtree to hoist once per
@@ -2216,6 +2232,7 @@ def _codegen_cute_store_tcgen05_tile(
             aux_torch_tensor.ndim == 1
             or (aux_torch_tensor.ndim == 2 and aux_torch_tensor.shape[1] == 1)
             or bool(aux_step.colvec_leading_indices)
+            or aux_step.colvec_row_reduce is not None
         )
         colvec_stride: int | str | None = None
         if aux_step.broadcast_axis == 2:
@@ -2345,6 +2362,10 @@ def _codegen_cute_store_tcgen05_tile(
                         (
                             use_full_tile_bm256_broadcast_aux
                             or can_hoist_colvec_scalar_full
+                            or (
+                                has_colvec_row_reduce
+                                and tcgen05_colvec_fragment_single_m_row_hoist
+                            )
                         )
                         and aux_step.broadcast_axis == 2
                         and aux_step not in colvec_tensor_ssa_leaves
@@ -3735,6 +3756,40 @@ def _codegen_cute_store_tcgen05_tile(
             f"{indent}cute.copy({copy_atom}, {edge_src}, {edge_dst}, pred={edge_pred})\n"
         )
 
+    def _render_colvec_row_reduce_lines(
+        dst_var: str,
+        base_iter_expr: str,
+        op: str,
+        extent: int,
+        indent: str = "",
+    ) -> list[str]:
+        """Emit an in-register per-row reduction loop over ``[0, extent)`` from
+        ``base_iter_expr`` (pointing at ``&aux[row_m, 0]`` with trailing stride 1)."""
+        p_var = f"_{dst_var}_p"
+        v_var = f"_{dst_var}_v"
+        if op == "sum":
+            init = "cutlass.Float32(0.0)"
+            step = f"{dst_var} = {dst_var} + {v_var}"
+        elif op == "amax":
+            init = "cutlass.Float32(-float('inf'))"
+            step = f"{dst_var} = cute.arch.fmax({dst_var}, {v_var}, nan=True)"
+        elif op == "amin":
+            init = "cutlass.Float32(float('inf'))"
+            step = f"{dst_var} = cute.arch.fmin({dst_var}, {v_var}, nan=True)"
+        else:
+            raise AssertionError(f"unsupported colvec_row_reduce op: {op}")
+        loop_hdr = (
+            f"cutlass.range_constexpr({extent})"
+            if extent <= 32
+            else f"range(cutlass.Int32({extent}))"
+        )
+        return [
+            f"{indent}{dst_var} = {init}",
+            f"{indent}for {p_var} in {loop_hdr}:",
+            f"{indent}    {v_var} = cutlass.Float32(({base_iter_expr} + {p_var}).load())",
+            f"{indent}    {step}",
+        ]
+
     def _aux_tile_setup_lines(
         *,
         thr_copy_t2r_var: str,
@@ -3984,10 +4039,11 @@ def _codegen_cute_store_tcgen05_tile(
                     source_for_local_tile = rec.aux_view2d
                 elif rec.broadcast_axis == 2 and rec.aux_view2d is not None:
                     # A rank-1 (``bias[tile_m][:, None]``), static-leading-index
-                    # row slice (``stats[0, tile_m][:, None]``), or rank-2
-                    # unit-col (``scale[tile_m, :]`` over ``(M, 1)``) column
-                    # vector: stride-(s0, 0) view so row m reads element m for
-                    # every column.
+                    # row slice (``stats[0, tile_m][:, None]``), rank-2
+                    # unit-col (``scale[tile_m, :]`` over ``(M, 1)``), or 2-D
+                    # ``[M, P]`` colvec row-reduction source: stride-(s0, 0)
+                    # view over the row slice so row m reads element m (or
+                    # &aux[m, 0]) for every column.
                     if rec.expr.colvec_leading_indices:
                         lead = ", ".join(
                             f"cutlass.Int32({idx})"
@@ -4153,12 +4209,21 @@ def _codegen_cute_store_tcgen05_tile(
                         else []
                     ),
                     *(
-                        [
-                            (
-                                f"{rec.colvec_scalar_full} = "
-                                f"{rec.ttr_aux_grouped}[(0, 0, 0, 0)]"
+                        (
+                            _render_colvec_row_reduce_lines(
+                                rec.colvec_scalar_full,
+                                f"{rec.ttr_aux_grouped}.iterator",
+                                rec.expr.colvec_row_reduce[0],
+                                rec.expr.colvec_row_reduce[1],
                             )
-                        ]
+                            if rec.expr.colvec_row_reduce is not None
+                            else [
+                                (
+                                    f"{rec.colvec_scalar_full} = "
+                                    f"{rec.ttr_aux_grouped}[(0, 0, 0, 0)]"
+                                )
+                            ]
+                        )
                         if rec.colvec_scalar_full is not None and not force_gmem_aux
                         else []
                     ),
@@ -4185,7 +4250,12 @@ def _codegen_cute_store_tcgen05_tile(
         return lines
 
     def _materialize_broadcast_aux_source(
-        indent: str, rec: object, carrier_name: str
+        indent: str,
+        rec: _AuxStepRecord,
+        carrier_name: str,
+        *,
+        coord_layout: str = "ttr",
+        include_coord_setup: bool = True,
     ) -> str:
         """Emit a per-subtile aux load that matches the accumulator carrier's
         register profile.
@@ -4198,20 +4268,74 @@ def _codegen_cute_store_tcgen05_tile(
             cute.autovec_copy(tcgen05_tTR_gAux_subtile_0, tcgen05_aux_rmem_0)
             tcgen05_aux_loaded_0 = tcgen05_aux_rmem_0.load()
         """
+        if rec.expr.colvec_row_reduce is not None:
+            rr_op, rr_ext = rec.expr.colvec_row_reduce
+            rr_idx = f"_{rec.aux_rmem}_i"
+            rr_val = f"_{rec.aux_rmem}_val"
+            rr_ptr = f"_{rec.aux_rmem}_ptr"
+            rr_row = f"_{rec.aux_rmem}_row"
+            rr_r0 = f"_{rec.aux_rmem}_r0"
+            rr_v0 = f"_{rec.aux_rmem}_v0"
+            rr_r1 = f"_{rec.aux_rmem}_r1"
+            rr_v1 = f"_{rec.aux_rmem}_v1"
+            stride0 = (
+                rec.aux_colvec_stride if rec.aux_colvec_stride is not None else rr_ext
+            )
+            coord_setup, coord_subtile = _coord_subtile_source(
+                indent, coord_layout, include_setup=include_coord_setup
+            )
+            rr_body = "\n".join(
+                _render_colvec_row_reduce_lines(
+                    rr_val,
+                    rr_ptr,
+                    rr_op,
+                    rr_ext,
+                    indent + "            ",
+                )
+            )
+            return (
+                f"{coord_setup}"
+                f"{indent}{rec.aux_rmem} = cute.make_rmem_tensor("
+                f"cute.make_layout({carrier_name}.shape), cutlass.Float32)\n"
+                f"{indent}{rec.aux_rmem}.fill(0.0)\n"
+                f"{indent}{rr_r0} = cutlass.Int32(-1)\n"
+                f"{indent}{rr_v0} = cutlass.Float32(0.0)\n"
+                f"{indent}{rr_r1} = cutlass.Int32(-1)\n"
+                f"{indent}{rr_v1} = cutlass.Float32(0.0)\n"
+                f"{indent}for {rr_idx} in cutlass.range_constexpr(cute.size({rec.aux_rmem}.shape)):\n"
+                f"{indent}    _rr_coord = {coord_subtile}[{rr_idx}]\n"
+                f"{indent}    if cute.elem_less(_rr_coord, ({m_size}, {n_size})):\n"
+                f"{indent}        {rr_row} = cutlass.Int32(_rr_coord[0])\n"
+                f"{indent}        if {rr_row} == {rr_r0}:\n"
+                f"{indent}            {rec.aux_rmem}[{rr_idx}] = {rr_v0}\n"
+                f"{indent}        elif {rr_row} == {rr_r1}:\n"
+                f"{indent}            {rec.aux_rmem}[{rr_idx}] = {rr_v1}\n"
+                f"{indent}        else:\n"
+                f"{indent}            {rr_ptr} = {rec.aux_tensor_name}.iterator + "
+                f"{rr_row} * cutlass.Int32({stride0})\n"
+                f"{rr_body}\n"
+                f"{indent}            {rr_r1} = {rr_r0}\n"
+                f"{indent}            {rr_v1} = {rr_v0}\n"
+                f"{indent}            {rr_r0} = {rr_row}\n"
+                f"{indent}            {rr_v0} = {rr_val}\n"
+                f"{indent}            {rec.aux_rmem}[{rr_idx}] = {rr_val}\n"
+                f"{indent}{rec.aux_loaded} = {rec.aux_rmem}.load()\n"
+            )
         return (
-            f"{indent}{rec.aux_rmem} = "  # type: ignore[attr-defined]
+            f"{indent}{rec.aux_rmem} = "
             f"cute.make_rmem_tensor(cute.make_layout({carrier_name}.shape), "
-            f"{rec.edge_rmem_dtype})\n"  # type: ignore[attr-defined]
+            f"{rec.edge_rmem_dtype})\n"
             f"{indent}cute.autovec_copy("
-            f"{rec.ttr_aux_subtile}, {rec.aux_rmem})\n"  # type: ignore[attr-defined]
-            f"{indent}{rec.aux_loaded} = "  # type: ignore[attr-defined]
-            f"{rec.edge_rmem_value}\n"  # type: ignore[attr-defined]
+            f"{rec.ttr_aux_subtile}, {rec.aux_rmem})\n"
+            f"{indent}{rec.aux_loaded} = "
+            f"{rec.edge_rmem_value}\n"
         )
 
     def _aux_subtile_load_source(
         prelude_indent: str,
         carrier_name: str,
         *,
+        coord_layout: str = "ttr",
         force_simt_edge_aux: bool = False,
         safe_direct_aux_with_full_tile: bool = False,
         unconditional_full_tile: bool = False,
@@ -4261,6 +4385,26 @@ def _codegen_cute_store_tcgen05_tile(
             return ""
         lines: list[str] = []
         force_simt_edge_coord_emitted = False
+        emitted_coord_layouts: set[str] = set()
+
+        def _emit_broadcast_aux(rec: _AuxStepRecord) -> str:
+            nonlocal force_simt_edge_coord_emitted
+            if rec.expr.colvec_row_reduce is not None:
+                if force_simt_edge_coord_emitted:
+                    emitted_coord_layouts.add("ttr")
+                include_setup = coord_layout not in emitted_coord_layouts
+                emitted_coord_layouts.add(coord_layout)
+                if coord_layout == "ttr":
+                    force_simt_edge_coord_emitted = True
+                return _materialize_broadcast_aux_source(
+                    prelude_indent,
+                    rec,
+                    carrier_name,
+                    coord_layout=coord_layout,
+                    include_coord_setup=include_setup,
+                )
+            return _materialize_broadcast_aux_source(prelude_indent, rec, carrier_name)
+
         if use_aux_smem_source and not force_simt_edge_aux:
             # C-input warp productive-body gate is open: per-subtile
             # SMEM ring staging. Each subtile iteration waits on
@@ -4386,7 +4530,10 @@ def _codegen_cute_store_tcgen05_tile(
         if (
             force_simt_edge_aux
             and len(aux_step_records) >= 2
-            and all(rec.broadcast_axis is not None for rec in aux_step_records)
+            and all(
+                rec.broadcast_axis is not None and rec.expr.colvec_row_reduce is None
+                for rec in aux_step_records
+            )
         ):
             for rec in aux_step_records:
                 lines.extend(
@@ -4448,6 +4595,9 @@ def _codegen_cute_store_tcgen05_tile(
                 lines.append(_aux_ring_subtile_load_source(prelude_indent, aux_idx))
                 continue
             if force_simt_edge_aux:
+                if rec.expr.colvec_row_reduce is not None:
+                    lines.append(_emit_broadcast_aux(rec))
+                    continue
                 include_coord_setup = not force_simt_edge_coord_emitted
                 force_simt_edge_coord_emitted = True
                 if rec.broadcast_axis is None and not rec.is_boolean_mask:
@@ -4495,11 +4645,16 @@ def _codegen_cute_store_tcgen05_tile(
                             f"{rec.ttr_aux_grouped}"
                             f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
                         ),
-                        _materialize_broadcast_aux_source(
-                            prelude_indent, rec, carrier_name
-                        ),
+                        _emit_broadcast_aux(rec),
                     )
                 )
+                continue
+            if rec.expr.colvec_row_reduce is not None and (
+                unconditional_full_tile
+                or safe_direct_aux_with_full_tile
+                or not tcgen05_aux_use_tma_store_epilogue
+            ):
+                lines.append(_emit_broadcast_aux(rec))
                 continue
             if rowvec_stage is None and unconditional_full_tile:
                 lines.append(
@@ -4598,21 +4753,32 @@ def _codegen_cute_store_tcgen05_tile(
                 ):
                     # A boolean mask's element reads as its byte storage,
                     # which torch reads as ``!= 0``.
-                    scalar = (
-                        rec.colvec_scalar_full
-                        if rec.colvec_scalar_full is not None
-                        else f"{rec.ttr_aux_grouped}"
-                        "[(0, 0, 0, cutlass.Int32(_tcgen05_subtile))]"
-                    )
-                    lines.append(
-                        f"{prelude_indent}{rec.aux_loaded} = {rec.mask_value(scalar)}\n"
-                    )
-                else:
-                    lines.append(
-                        _materialize_broadcast_aux_source(
-                            prelude_indent, rec, carrier_name
+                    if (
+                        rec.colvec_scalar_full is None
+                        and rec.expr.colvec_row_reduce is not None
+                    ):
+                        lines.extend(
+                            f"{ln}\n"
+                            for ln in _render_colvec_row_reduce_lines(
+                                rec.aux_loaded,
+                                f"{rec.ttr_aux_subtile}.iterator",
+                                rec.expr.colvec_row_reduce[0],
+                                rec.expr.colvec_row_reduce[1],
+                                prelude_indent,
+                            )
                         )
-                    )
+                    else:
+                        scalar = (
+                            rec.colvec_scalar_full
+                            if rec.colvec_scalar_full is not None
+                            else f"{rec.ttr_aux_grouped}"
+                            "[(0, 0, 0, cutlass.Int32(_tcgen05_subtile))]"
+                        )
+                        lines.append(
+                            f"{prelude_indent}{rec.aux_loaded} = {rec.mask_value(scalar)}\n"
+                        )
+                else:
+                    lines.append(_emit_broadcast_aux(rec))
                 continue
             if rec.aux_rmem_full is not None:
                 # Pre-wait hoisted fragment (rowvec or exact-shape): the whole
@@ -4633,9 +4799,7 @@ def _codegen_cute_store_tcgen05_tile(
                         f"{prelude_indent}{rec.ttr_aux_subtile} = "
                         f"{rec.aux_rmem_full}"
                         f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
-                        + _materialize_broadcast_aux_source(
-                            prelude_indent, rec, carrier_name
-                        )
+                        + _emit_broadcast_aux(rec)
                     )
                 else:
                     lines.append(
@@ -4658,7 +4822,7 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{prelude_indent}{rec.ttr_aux_subtile} = "
                 f"{rec.ttr_aux_grouped}"
                 f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
-                + _materialize_broadcast_aux_source(prelude_indent, rec, carrier_name)
+                + _emit_broadcast_aux(rec)
             )
         if hoisted_rowvec_records and not force_simt_edge_aux:
             lines.extend(
@@ -4795,6 +4959,7 @@ def _codegen_cute_store_tcgen05_tile(
         early_aux_prelude = _aux_subtile_load_source(
             prelude_indent,
             carrier_name,
+            coord_layout=coord_layout,
             force_simt_edge_aux=force_simt_edge_aux,
             safe_direct_aux_with_full_tile=safe_direct_aux_with_full_tile,
             unconditional_full_tile=unconditional_full_tile,

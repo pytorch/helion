@@ -1819,6 +1819,7 @@ def _one_cta_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
         dense is None
         or bounds is None
         or not state.search_enabled
+        or state.prologue_active
         or not dense_aligned_n_sixteen_bit(dense.input_dtype)
         or dense.output_dtype not in (torch.float16, torch.bfloat16)
         or dense.has_2d_aux

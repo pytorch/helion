@@ -260,6 +260,13 @@ class _AuxiliaryTensorLoadExpr:
     # Static non-negative leading subscripts before ``tile_m`` for a multi-dim
     # row-indexed colvec slice such as ``stats[0, tile_m]``.
     colvec_leading_indices: tuple[int, ...] = ()
+    # Optional trailing-axis reduction over a small contiguous 2-D ``[M, P]``
+    # FP32 auxiliary tensor (e.g. ``torch.sum(part[tile_m, :], dim=-1)``),
+    # stored as ``(op, extent)`` where ``op`` is one of ``"sum"|"amax"|"amin"``.
+    colvec_row_reduce: tuple[str, int] | None = None
+    # The FX reduction node consumed by ``colvec_row_reduce`` (for deactivating
+    # its ``ReductionLowering`` block_index in tcgen05 search/codegen).
+    colvec_row_reduce_node: torch.fx.Node | None = None
 
 
 # Splice-side bindings of chain leaves to pre-bound locals: every auxiliary
@@ -1202,6 +1209,123 @@ def _static_nonneg_int(item: object) -> int | None:
     return None
 
 
+_COLVEC_ROW_REDUCE_MAX_EXTENT = 512
+_COLVEC_ROW_REDUCE_TARGETS: dict[object, str] = {
+    torch.ops.aten.sum.dim_IntList: "sum",
+    torch.ops.aten.amax.default: "amax",
+    torch.ops.aten.amin.default: "amin",
+}
+
+
+def _unwrap_row_reduce_input(node: torch.fx.Node) -> torch.fx.Node:
+    """Strip an optional ``_mask_to(src, identity)`` wrapper emitted around
+    ``amax`` / ``amin`` reduction inputs."""
+    if (
+        node.op == "call_function"
+        and node.target is _tracing_ops._mask_to
+        and not node.kwargs
+        and len(node.args) >= 1
+        and isinstance(node.args[0], torch.fx.Node)
+    ):
+        return node.args[0]
+    return node
+
+
+def _match_colvec_row_reduce_base(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, str] | None:
+    """Shared structural pre-check for trailing-axis ``sum`` / ``amax`` /
+    ``amin`` over a 2-D ``part[tile_m, :]`` load."""
+    if (
+        node.op != "call_function"
+        or node.target not in _COLVEC_ROW_REDUCE_TARGETS
+        or node.kwargs
+        or len(node.args) not in (2, 3)
+        or not isinstance(node.args[0], torch.fx.Node)
+    ):
+        return None
+    dims = node.args[1]
+    if not (isinstance(dims, (list, tuple)) and len(dims) == 1 and dims[0] in (-1, 1)):
+        return None
+    if len(node.args) == 3 and bool(node.args[2]):
+        # keepdim=True produces rank 2, not a 1-D colvec.
+        return None
+    inner = _unwrap_row_reduce_input(node.args[0])
+    load_node, _, _ = _canonical_aux_load_operand(inner)
+    if _unmasked_helion_load_args(load_node) is None:
+        return None
+    subscripts = load_node.args[1]
+    if not (
+        isinstance(subscripts, (list, tuple))
+        and len(subscripts) == 2
+        and subscripts[1] == slice(None, None, None)
+    ):
+        return None
+    return load_node, _COLVEC_ROW_REDUCE_TARGETS[node.target]
+
+
+def _column_vector_row_reduce(
+    node: torch.fx.Node,
+    *,
+    carrier_tile_shape: tuple[object, ...] | None,
+    carrier_tile_index_nodes: tuple[torch.fx.Node, ...] | None,
+    carrier_global_shape: tuple[object, ...] | None,
+) -> tuple[torch.fx.Node, str, int] | None:
+    """Match a trailing-axis ``sum`` / ``amax`` / ``amin`` over a small
+    contiguous 2-D ``[M, P]`` FP32 auxiliary tensor (e.g.
+    ``torch.sum(part[tile_m, :], dim=-1)``) with static
+    ``1 <= P <= _COLVEC_ROW_REDUCE_MAX_EXTENT``.
+
+    Returns ``(load_node, op, extent)`` or ``None``.
+    """
+    base = _match_colvec_row_reduce_base(node)
+    if base is None:
+        return None
+    load_node, op = base
+    if (
+        carrier_tile_shape is None
+        or len(carrier_tile_shape) != 2
+        or carrier_tile_index_nodes is None
+        or len(carrier_tile_index_nodes) != 2
+    ):
+        return None
+    arg_node = node.args[0]
+    assert isinstance(arg_node, torch.fx.Node)
+    arg_val = arg_node.meta.get("val")
+    out_val = node.meta.get("val")
+    if not (
+        isinstance(arg_val, torch.Tensor)
+        and arg_val.ndim == 2
+        and isinstance(out_val, torch.Tensor)
+        and out_val.ndim == 1
+        and out_val.dtype == torch.float32
+    ):
+        return None
+    source, subscripts = load_node.args[0], load_node.args[1]
+    tensor = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.ndim != 2
+        or tensor.dtype != torch.float32
+        or tensor.stride(1) != 1
+        or not isinstance(tensor.shape[1], int)
+        or not (1 <= tensor.shape[1] <= _COLVEC_ROW_REDUCE_MAX_EXTENT)
+        or not isinstance(subscripts, (list, tuple))
+        or subscripts[0] is not carrier_tile_index_nodes[0]
+    ):
+        return None
+    if carrier_global_shape is not None and (
+        len(carrier_global_shape) != 2 or tensor.shape[0] != carrier_global_shape[0]
+    ):
+        return None
+    return load_node, op, int(tensor.shape[1])
+
+
+def _is_colvec_row_reduce_node(node: torch.fx.Node) -> bool:
+    """Structural predicate for ``_is_auxiliary_tensor_expr_node``."""
+    return _match_colvec_row_reduce_base(node) is not None
+
+
 def _column_vector_leaf_load(
     node: torch.fx.Node,
     *,
@@ -1401,9 +1525,12 @@ def _is_auxiliary_tensor_expr_node(node: torch.fx.Node, depth: int = 0) -> bool:
         return True
     # a column-broadcast 1-D expression (``expr[:, None]``, e.g.
     # ``bias[tile_m][:, None]`` or ``torch.rsqrt(ss[tile_m] / d + eps)[:, None]``),
+    # or a small 2-D row reduction (``torch.sum(part[tile_m, :], dim=-1)``),
     # so the carrier walk skips it whichever side of the binary op it is on
     if (col_base := _mask_base_from_broadcast(node, data_axis=0)) is not None:
         return _is_auxiliary_tensor_expr_node(col_base, depth + 1)
+    if _is_colvec_row_reduce_node(node):
+        return True
     if node.op != "call_function" or node.kwargs:
         return False
     if (mask := _boolean_mask_cast(node)) is not None:
@@ -3007,10 +3134,16 @@ def _classify_pointwise_lowering_node(
     val = node.meta.get("val")
     if not isinstance(val, torch.Tensor):
         return None
-    if carrier_tile_shape is not None and not _shape_broadcasts_to(
-        tuple(val.shape), carrier_tile_shape
-    ):
-        return None
+    if carrier_tile_shape is not None:
+        if colvec_mode:
+            if len(carrier_tile_shape) != 2 or tuple(val.shape) not in (
+                (carrier_tile_shape[0],),
+                (1,),
+                (),
+            ):
+                return None
+        elif not _shape_broadcasts_to(tuple(val.shape), carrier_tile_shape):
+            return None
     inp_nodes = lowering.input_nodes(node)
     if len(inp_nodes) != len(lowering.input_names):
         return None
@@ -3102,6 +3235,8 @@ def _classify_auxiliary_tensor_expr_impl(
         memo = {}
     key = (node, colvec_mode)
     if key not in memo:
+        # Sentinel guards against cyclic graphs; ``max_depth`` bounds pure-aux
+        # trees while carrier DAGs allow arbitrary depth.
         memo[key] = None
         memo[key] = _classify_auxiliary_tensor_expr_node(
             node,
@@ -3148,6 +3283,21 @@ def _classify_auxiliary_tensor_expr_node(
                 broadcast_axis=2,
                 template=colvec_template,
                 colvec_leading_indices=colvec_leading,
+            )
+        rr_leaf = _column_vector_row_reduce(
+            node,
+            carrier_tile_shape=carrier_tile_shape,
+            carrier_tile_index_nodes=carrier_tile_index_nodes,
+            carrier_global_shape=carrier_global_shape,
+        )
+        if rr_leaf is not None:
+            rr_load, rr_op, rr_extent = rr_leaf
+            return _AuxiliaryTensorLoadExpr(
+                load_node=rr_load,
+                broadcast_axis=2,
+                template="{aux}",
+                colvec_row_reduce=(rr_op, rr_extent),
+                colvec_row_reduce_node=node,
             )
         load_node, _, _ = _aux_load_operand(node)
         if (

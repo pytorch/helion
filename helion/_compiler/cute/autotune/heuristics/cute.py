@@ -14807,19 +14807,25 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
         bk = cls._select_bk(env)
         if bk is None:
             raise AssertionError(f"{cls.name} get_seed_config called while ineligible")
-        return cls._seed_config_for_bk(env, bk)
+        seed = cls._seed_config_for_bk(env, bk)
+        if seed is None:
+            return None
+        return seeds.size_row_stats_seeds(env.config_spec._cute_tcgen05_config, [seed])[
+            0
+        ]
 
     @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
-        return [
+        out = [
             seed
             for bk in seeds.cluster_m2_seed_bk_choices(
                 env.config_spec._cute_tcgen05_config
             )
             if (seed := cls._seed_config_for_bk(env, bk)) is not None
         ]
+        return seeds.size_row_stats_seeds(env.config_spec._cute_tcgen05_config, out)
 
     @classmethod
     def _seed_config_for_bk(cls, env: CompileEnvironment, bk: int) -> Config | None:
@@ -17527,7 +17533,12 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         # Single source of truth lives on the ConfigSpec/CuteTcgen05Config so the
         # search-projection (``_fix_target1_tvm_ffi_search_config``) and this
         # population seed emit the identical FFI envelope.
-        return seeds.full_tile_direct_entry_seed_config(env.config_spec.tcgen05)
+        seed = seeds.full_tile_direct_entry_seed_config(env.config_spec.tcgen05)
+        if seed is None:
+            return None
+        return seeds.size_row_stats_seeds(env.config_spec._cute_tcgen05_config, [seed])[
+            0
+        ]
 
     @classmethod
     def get_seed_configs(

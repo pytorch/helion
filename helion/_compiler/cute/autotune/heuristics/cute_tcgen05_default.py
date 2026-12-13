@@ -390,7 +390,12 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
     def get_seed_config(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
-        return cls._pick(env, device_ir)
+        picked = cls._pick(env, device_ir)
+        if picked is None:
+            return None
+        return seeds.size_row_stats_seeds(
+            env.config_spec._cute_tcgen05_config, [picked]
+        )[0]
 
     @staticmethod
     def _direct_entry_staged_row(state: CuteTcgen05Config) -> Config | None:
@@ -1590,6 +1595,31 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
                 best_tile = (bm, bn, bk)
         if best is None or (ffi_cost is not None and best[0][0] >= ffi_cost):
             if ffi_cost is None:
+                if bool(state.row_stats_stage_block_sizes) and (
+                    m < 128 or state.swap_ab_nodes or state.prologue_active
+                ):
+                    # A row-stats-fissioned skinny-M wide-N GEMM (m < 128, or
+                    # swapped skinny-M) or Stage-1 operand-prologue GEMM fits
+                    # no plain-GEMM pair tile above; promote its first validated
+                    # seed whose K packet divides k instead of falling back to
+                    # an invalid non-tcgen05 generic tile (e.g. bn=8, bk=16).
+                    prefer_one_cta = m < 128 or bool(state.swap_ab_nodes)
+                    for candidate_seed in (
+                        *seeds.one_cta_aligned_n_seed_configs(state),
+                        *seeds.autotune_seed_configs(state),
+                    ):
+                        if (
+                            prefer_one_cta
+                            and candidate_seed.config.get("tcgen05_cluster_m", 1) != 1
+                        ):
+                            continue
+                        cand_view = _promotable_seed_view(state, candidate_seed.config)
+                        if cand_view is None:
+                            continue
+                        cand_blocks, _cmi, _cni, cki = cand_view
+                        cand_bk = cast("int", cand_blocks[cki])
+                        if k % cand_bk == 0:
+                            return Config(**_promoted_values(candidate_seed))
                 return None
             staged_row = cls._direct_entry_staged_row(state)
             if batch == 1:

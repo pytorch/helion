@@ -6613,8 +6613,15 @@ def normalize_reduction_threads(
     budget = config_spec.max_reduction_threads
     if budget is not None and config_spec.reduction_loops:
         reduction_block_ids = _reduction_axis_block_ids(config_spec)
+        # Under row_stats_fission, Stage 0's full-row reduction runs in its own
+        # flat 1-D launch separate from Stage 1's tcgen05 GEMM launch, so Stage 1's
+        # matmul block axes do not consume Stage 0's CTA thread budget.
+        excluded_block_ids = set(reduction_block_ids)
+        tc_state = config_spec._cute_tcgen05_config
+        if tc_state.row_stats_reduction_seed is not None and tc_state.matmul_block_ids:
+            excluded_block_ids.update(tc_state.matmul_block_ids)
         other_threads = _thread_count(
-            _tile_axis_threads(config_spec, config, reduction_block_ids)
+            _tile_axis_threads(config_spec, config, excluded_block_ids)
         )
         available = max(1, budget // other_threads)
         reduction_loops = config.get("reduction_loops", [])
@@ -6628,6 +6635,30 @@ def normalize_reduction_threads(
             # (``keeps_wide_persistent_reduction``), and a rolled reduction
             # is never rejected: its threads scale down to what the tile
             # leaves.  Nor is a pinned one, which stays persistent.
+            # An epilogue colvec_row_reduce block pinned persistent for tcgen05
+            # skips the thread-budget check only when this config can take
+            # tcgen05; configs routed away from tcgen05 (non-tcgen05 family, or
+            # fp32 with epilogue_subtile not in (None, 1)) lower the reduction
+            # on generic threads and keep thread-budget enforcement (remaining
+            # persistent since the pinned spec has no rolled reduction graph).
+            epi_subtile = config.get("epilogue_subtile")
+            epilogue_rr_not_absorbed = config.get("cute_matmul_family") not in (
+                None,
+                "auto",
+                "tcgen05",
+            ) or (
+                config_spec._cute_tcgen05_config.matmul_input_dtype == torch.float32
+                and (isinstance(epi_subtile, bool) or epi_subtile not in (None, 1))
+            )
+
+            def _skip_inactive_epilogue_rr(spec: ReductionLoopSpec) -> bool:
+                if spec.persistent_reason == "tcgen05 epilogue row reduction":
+                    return not epilogue_rr_not_absorbed
+                return (
+                    spec.persistent_reason is not None
+                    or spec.block_id in config_spec.cute_inactive_tile_block_ids
+                )
+
             persistent = [
                 spec.size_hint
                 for spec, loop in zip(
@@ -6635,8 +6666,14 @@ def normalize_reduction_threads(
                 )
                 if loop is None
                 and spec.size_hint > 1
-                and not spec.pinned
-                and spec.block_id not in config_spec.cute_inactive_tile_block_ids
+                and (
+                    not spec.pinned
+                    or (
+                        epilogue_rr_not_absorbed
+                        and spec.persistent_reason == "tcgen05 epilogue row reduction"
+                    )
+                )
+                and not _skip_inactive_epilogue_rr(spec)
             ]
             if fix_invalid and available < 2 and persistent:
                 # Leave each a warp, or its extent if smaller.
@@ -6653,10 +6690,7 @@ def normalize_reduction_threads(
             for i, spec in enumerate(config_spec.reduction_loops):
                 if i >= len(new_loops):
                     break
-                if (
-                    spec.persistent_reason is not None
-                    or spec.block_id in config_spec.cute_inactive_tile_block_ids
-                ):
+                if _skip_inactive_epilogue_rr(spec):
                     continue
                 if new_loops[i] is None and spec.size_hint > available:
                     # When other_threads consumes the entire CuTe 1024 thread
@@ -6678,6 +6712,12 @@ def normalize_reduction_threads(
                             f"{other_threads} of {budget} threads)."
                             + config_spec.tcgen05.epilogue_decline_note(config)
                         )
+                    # A pinned epilogue-row-reduce spec has no rolled reduction
+                    # graph (``DeviceIR._rolled_reduction_block_ids`` skips
+                    # pinned specs), so once ``available >= 2`` it stays
+                    # persistent rather than writing a rolled chunk.
+                    if spec.pinned:
+                        continue
                     forms_register_tile = (
                         register_tiles
                         and cute_config_forms_register_tile(

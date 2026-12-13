@@ -7708,6 +7708,19 @@ def _analyze_mma_operands(
             if graphs is not None
             else (resolved_dir.graphs if resolved_dir is not None else None)
         )
+        if (
+            resolved_dir is not None
+            and len(resolved_dir.root_ids) > 1
+            and cute_env_state(env).fission_plan is not None
+            and (graphs is None or list(graphs) == list(resolved_dir.graphs))
+        ):
+            from .pipeline_smem import pipeline_region_graphs
+
+            scoped_graphs = pipeline_region_graphs(
+                resolved_dir, mma_node, separately_launched=True
+            )
+            if scoped_graphs is not None:
+                search_graphs = scoped_graphs
         if search_graphs is not None:
             loop_info = next(
                 (
@@ -9539,10 +9552,19 @@ def analyze_cute_mma_node(
     if operands is None:
         return None
     if operands.prologue is not None:
+        # Local import avoids helion.language -> cute._codegen_modules -> device_ir cycle.
+        from .materialized_fission_codegen import is_single_consumer_row_stats_fission
+
+        env_cur = CompileEnvironment.current()
         is_multi_root = (
             len(device_ir.root_ids) > 1
+            and not is_single_consumer_row_stats_fission(
+                device_ir,
+                cute_env_state(env_cur).fission_plan,
+                graph=node.graph,
+            )
             if device_ir is not None
-            else CompileEnvironment.current().config_spec.tcgen05.multi_root_kernel
+            else env_cur.config_spec.tcgen05.multi_root_kernel
         )
         if target.requires_accumulator_seed or is_multi_root:
             return None
@@ -10364,7 +10386,15 @@ def _tcgen05_swap_ab_skinny_admissible(
     ):
         return False
     graph_list = list(graphs)
-    if not graph_list or tcgen05_row_reduction_sinks(graph_list, node):
+    if (
+        not graph_list
+        or tcgen05_row_reduction_sinks(graph_list, node)
+        or any(
+            leaf.colvec_row_reduce is not None
+            for _sn, ch in (analyze_tcgen05_matmul_store_chains(graph_list, node) or ())
+            for leaf in ch.auxiliary_tensor_loads
+        )
+    ):
         return False
     # Every output destination must have exact shape ``(M, N)``: its transposed
     # view is the whole tensor (no out-of-bounds write past M into a taller
@@ -29691,6 +29721,35 @@ def _emit_mma_pipeline(
         if plan.tcgen05_member_count > 1:
             assert isinstance(mma, _CuteMmaNode)
             df.cute_state.tcgen05.matmul_fx_nodes.update(mma.member_chains)
+        # Commit-time suppression for epilogue ``colvec_row_reduce`` leaves
+        # owned by this matmul: ``_colvec_row_reduce_stores_valid`` proves
+        # both ``leaf.load_node`` and ``leaf.colvec_row_reduce_node`` follow
+        # this matmul's ``_for_loop`` in the root graph, so registering them
+        # here guarantees neither load nor reduction is ever suppressed when
+        # ``plan_tcgen05_pipeline`` declines (even with multiple matmuls).
+        if committed_chains := analyze_tcgen05_matmul_store_chains(
+            cg.codegen_graphs, fx_node
+        ):
+            for _sn, ch in committed_chains:
+                for leaf in ch.auxiliary_tensor_loads:
+                    if leaf.colvec_row_reduce_node is None:
+                        continue
+                    rr_node = leaf.colvec_row_reduce_node
+                    df.cute_state.tcgen05.colvec_row_reduce_suppressed_root_nodes.add(
+                        rr_node
+                    )
+                    cur_arg = rr_node.args[0]
+                    while (
+                        isinstance(cur_arg, torch.fx.Node)
+                        and cur_arg is not leaf.load_node
+                        and cur_arg.graph is rr_node.graph
+                        and len(cur_arg.users) == 1
+                    ):
+                        df.cute_state.tcgen05.colvec_row_reduce_suppressed_root_nodes.add(
+                            cur_arg
+                        )
+                        cur_arg = cur_arg.args[0] if cur_arg.args else None
+                    _register_collective_handled_loads(df.cute_state, leaf.load_node)
         # Every output store this accumulator reaches (``None`` when the
         # fanout is untraced, which the store lowering limits to one store),
         # then its row-reduction and row-scatter sinks: epilogue sites without

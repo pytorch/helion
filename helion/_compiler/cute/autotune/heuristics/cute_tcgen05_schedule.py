@@ -84,13 +84,16 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
         if state.prologue_active:
             pro_seeds = seeds.prologue_seed_configs(state)
             if pro_seeds:
-                return pro_seeds
-        return [
-            *seeds.full_tile_schedule_seed_configs(state),
-            *seeds.n_edge_cluster_schedule_seed_configs(state),
-            *seeds.dense_aligned_n_seed_configs(state),
-            *seeds.dense_aligned_n_search_seed_configs(state),
-            *seeds.swapped_dense_aligned_n_seed_configs(state),
-            *seeds.one_cta_aligned_n_seed_configs(state),
-            *seeds.one_cta_pipeline_seed_configs(state),
-        ]
+                return seeds.size_row_stats_seeds(state, pro_seeds)
+        return seeds.size_row_stats_seeds(
+            state,
+            [
+                *seeds.full_tile_schedule_seed_configs(state),
+                *seeds.n_edge_cluster_schedule_seed_configs(state),
+                *seeds.dense_aligned_n_seed_configs(state),
+                *seeds.dense_aligned_n_search_seed_configs(state),
+                *seeds.swapped_dense_aligned_n_seed_configs(state),
+                *seeds.one_cta_aligned_n_seed_configs(state),
+                *seeds.one_cta_pipeline_seed_configs(state),
+            ],
+        )

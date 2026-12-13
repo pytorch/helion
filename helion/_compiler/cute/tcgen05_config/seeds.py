@@ -7535,7 +7535,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         and state.matmul_input_dtype is not None
         and state.matmul_input_dtype.itemsize == 2
         and isinstance(m_dim_t, int)
-        and m_dim_t % 256 == 0
+        and m_dim_t > 0
         and isinstance(n_dim_t, int)
         and isinstance(k_dim_t, int)
         and k_dim_t >= bk
@@ -7585,7 +7585,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY: 4,
                 }
             )
-            if state.aux_loads_on_every_store:
+            if state.aux_loads_on_every_store and m_dim_t % 256 == 0:
                 tmem_base["tcgen05_aux_load_placement"] = "pre_acc_wait"
             clc_ov = {
                 "tcgen05_persistence_model": "clc_persistent",
@@ -7642,9 +7642,10 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                         "tcgen05_cluster_n": 2,
                         "tcgen05_ab_stages": ab_t_cn2,
                     }
+                    cn2_swz = 8 if m_dim_t % 256 == 0 else 1
                     variants.extend(
                         (
-                            tmem_base | cn2_ov | {"tcgen05_l2_swizzle_size": 8},
+                            tmem_base | cn2_ov | {"tcgen05_l2_swizzle_size": cn2_swz},
                             tmem_base
                             | cn2_ov
                             | clc_ov
@@ -8576,6 +8577,71 @@ def _swapped_flat_one_cta_seed_configs(state: CuteTcgen05Config) -> list[Config]
     return seeds
 
 
+def size_row_stats_seeds(
+    state: CuteTcgen05Config, configs: Sequence[Config]
+) -> list[Config]:
+    """Size hoisted 1-D row-stats stage ``block_sizes`` (and vectorized full-row
+    reduction knobs when Stage 0 collapsed to a full-row reduction) on tcgen05
+    seeds."""
+    overrides = state.row_stats_stage_block_sizes
+    red_seed = state.row_stats_reduction_seed
+    if (not overrides and red_seed is None) or not configs:
+        return list(configs)
+    max_idx = max((idx for idx, _val in overrides), default=-1)
+    sized: list[Config] = []
+    for cfg in configs:
+        updated = dict(cfg.config)
+        raw_bs = updated.get("block_sizes")
+        if overrides and isinstance(raw_bs, list) and max_idx < len(raw_bs):
+            new_bs = list(raw_bs)
+            for idx, val in overrides:
+                new_bs[idx] = val
+            updated["block_sizes"] = new_bs
+        if red_seed is not None:
+            (
+                rl_len,
+                rl_idx,
+                nt_len,
+                nt_idx,
+                red_threads,
+                vw_len,
+                vw_idx,
+                red_vec,
+                red_loop,
+            ) = red_seed
+            # Update only Stage 0's exact reduction slot so any other reduction
+            # loop (e.g. an epilogue row reduction) keeps its own settings.
+            if rl_idx >= 0 and rl_len > rl_idx:
+                raw_rl = updated.get("reduction_loops")
+                rl: list[int | None] = (
+                    list(raw_rl)
+                    if isinstance(raw_rl, list) and len(raw_rl) == rl_len
+                    else [None] * rl_len
+                )
+                rl[rl_idx] = red_loop
+                updated["reduction_loops"] = rl
+            if vw_idx >= 0 and vw_len > vw_idx:
+                raw_vw = updated.get("cute_vector_widths")
+                vw = (
+                    list(raw_vw)
+                    if isinstance(raw_vw, list) and len(raw_vw) == vw_len
+                    else [1] * vw_len
+                )
+                vw[vw_idx] = red_vec
+                updated["cute_vector_widths"] = vw
+            if nt_idx >= 0 and nt_len > nt_idx:
+                raw_nt = updated.get("num_threads")
+                nt = (
+                    list(raw_nt)
+                    if isinstance(raw_nt, list) and len(raw_nt) == nt_len
+                    else [0] * nt_len
+                )
+                nt[nt_idx] = red_threads
+                updated["num_threads"] = nt
+        sized.append(Config.from_dict(updated))
+    return sized
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
@@ -8800,6 +8866,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     # search's initial population takes compiler seeds in list order up to
     # its size, so they only fill places no other seed needs.
     seeds.extend(_split_k_seed_configs(state, deepest_one_wave=True))
+    seeds = size_row_stats_seeds(state, seeds)
     # A seed whose CTAs each run one tile keeps its AB ring within the K
     # loop, as the search repair keeps a sample's
     # (``repair.one_tile_ab_stage_cap``): the stages past it only cost the

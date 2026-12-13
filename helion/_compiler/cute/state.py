@@ -625,6 +625,11 @@ class CuteTcgen05State:
     epi_role_edge_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_tile_counter_var: str | None = None
     epi_role_tile_counter_increment_per_tile: bool = True
+    # Root-graph FX nodes of small 2-D auxiliary row reductions lowered inline
+    # inside the tcgen05 epilogue (``_AuxiliaryTensorLoadExpr.colvec_row_reduce``).
+    colvec_row_reduce_suppressed_root_nodes: set[Node] = dataclasses.field(
+        default_factory=set
+    )
     cluster_shape: tuple[int, int, int] | None = None
     # ``tcgen05_fallback_cluster``: the fallback cluster the preferred
     # ``cluster_shape`` launches with, and the ``cutlass.Constexpr`` body

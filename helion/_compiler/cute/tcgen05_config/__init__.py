@@ -257,6 +257,9 @@ class CuteTcgen05Config:
             None,
         )
         self.matmul_input_dtype: torch.dtype | None = None
+        # True when RHS is K-major and codegen admits TMA B loading
+        # (both operands 16B TMA-aligned, or col-major A cp.async with TMA B).
+        self.matmul_rhs_k_major_tma_b: bool = False
         self.matmul_has_leading_passthrough: bool = False
         self.matmul_rhs_is_grouped: bool = False
         # Product of the leading passthrough (batch) extents: the work-tile
@@ -335,6 +338,7 @@ class CuteTcgen05Config:
         # model of the ``pre_acc_wait`` row stages the seeds request.
         self.rowvec_aux_facts: Tcgen05RowvecAuxFacts | None = None
         self.has_col_reduction_sink: bool = False
+        self.row_reduction_aux_rides_required: bool = False
         self.staged_epilogue: bool = False
         self.col_reduction_sink_count: int = 0
         # IR-level tile-factor widening descriptor (``tcgen05/tile_factor.py``).
@@ -637,6 +641,17 @@ class CuteTcgen05Config:
         # launches with their own dependent-launch protocol): ``cute_pdl``
         # is not searched for it.
         self.fission_bundle: bool = False
+        # Preferred ``(block_sizes_index, size)`` overrides for a hoisted 1-D
+        # row-statistics producer launch (``row_stats_fission``): 1 row/CTA and
+        # (for tiled Stage 0) a wide K reduction tile instead of the 16x16 default.
+        self.row_stats_stage_block_sizes: tuple[tuple[int, int], ...] = ()
+        # When Stage 0 collapsed into a full-row ``ReductionLoopGraphInfo``,
+        # store ``(rl_len, rl_idx, nt_len, nt_idx, threads, vw_len, vw_idx,
+        # vec, red_loop)`` so seeds size only Stage 0's exact reduction slot
+        # without clobbering other reduction loops.
+        self.row_stats_reduction_seed: (
+            tuple[int, int, int, int, int, int, int, int, int | None] | None
+        ) = None
         self.tcgen05_min_search_m: int = 64
         self.tcgen05_min_search_n: int = 8
         # A 16-bit output-edge GEMM (ragged M or N, K whole) admitted to the
