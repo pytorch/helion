@@ -23,7 +23,6 @@ from .cute_codegen import load_generated_module
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
-    from collections.abc import Iterable
     from collections.abc import Mapping
     from pathlib import Path
 
@@ -130,21 +129,6 @@ SM100_DEVICE_PROPERTIES: Mapping[str, int] = MappingProxyType(
         "shared_memory_per_block_optin": 232448,
     }
 )
-
-
-@contextmanager
-def phase_starts(roots: Iterable[int]) -> Generator[None, None, None]:
-    """Test-only: Gluon ring kernels generated inside lower a phase region
-    starting at each root of ``roots`` (root indices in the kernel's order;
-    ``cross_loop_codegen.PHASE_STARTS``).  Generated code is not keyed on the
-    cuts: bind a fresh kernel inside."""
-    from .._compiler.cross_loop_codegen import PHASE_STARTS
-
-    token = PHASE_STARTS.set(frozenset(roots))
-    try:
-        yield
-    finally:
-        PHASE_STARTS.reset(token)
 
 
 @contextmanager

@@ -42,36 +42,27 @@ _PC_TAB = "helion_prefetch_code_tab"
 # Every _READER_STRIDE-th CTA of the call site's count reads (a power of two:
 # the call site masks the rank).
 _READER_STRIDE = 16
-_PC_FN = "helion_prefetch_code_fn"  # _<W>[_p<R>](rank): the prefetch by W warps
-_CALL = re.compile(rf"call\.uni\s+({_PC_FN}_(\d+)(?:_p\d+)?),")
+_PC_FN = "helion_prefetch_code_fn"  # _<W>(rank): the prefetch by W warps
+_CALL = re.compile(rf"call\.uni\s+{_PC_FN}_(\d+),")
 
 
-def _callee(warps: int, region: int) -> str:
-    """The prefetch of ``warps`` warps that phase region ``region`` calls: past
-    the first region, a function of its own.  ptxas allocates a function's
-    registers for one setmaxnreg budget of its callers (two fail with C7600),
-    and each region's callers run at the budgets of their own warpgroups."""
-    return f"{_PC_FN}_{warps}" + (f"_p{region}" if region else "")
+def _signature(warps: int) -> str:
+    return f".func {_PC_FN}_{warps}(.param .b32 %pcrank)"
 
 
-def _signature(name: str) -> str:
-    return f".func {name}(.param .b32 %pcrank)"
-
-
-def _call_asm(warps: int, first_warp: bool, region: int = 0) -> str:
+def _call_asm(warps: int, first_warp: bool) -> str:
     """The call site: ``$1`` (the CTA's rank in the call site's count, CTA
     uniform) makes every ``_READER_STRIDE``-th rank a reader and calls the
-    prefetch of ``warps`` warps (``_callee`` in ``region``) with it, only from
-    the CTA's first warp if ``first_warp`` (the body of a kernel not
-    warp-specialized there).  The asm is the call itself: wherever LLVM copies
-    it (jump threading duplicates inline asm onto incoming paths), each copy
-    calls."""
+    prefetch of ``warps`` warps (``_PC_FN``) with it, only from the CTA's first
+    warp if ``first_warp`` (the body of a kernel not warp-specialized there).
+    The asm is the call itself: wherever LLVM copies it (jump threading
+    duplicates inline asm onto incoming paths), each copy calls."""
     lead = "mov.u32 %pcq, %tid.x; setp.lt.and.u32 %pcr, %pcq, 32, %pcr; "
     return (
         "{ .reg .pred %pcr; .reg .b32 %pcq; .param .b32 %pcrank; "
         f"and.b32 %pcq, $1, {_READER_STRIDE - 1}; setp.eq.u32 %pcr, %pcq, 0; "
         f"{lead if first_warp else ''}st.param.b32 [%pcrank], $1; "
-        f"@%pcr call.uni {_callee(warps, region)}, (%pcrank); mov.u32 $0, 0; }}"
+        f"@%pcr call.uni {_PC_FN}_{warps}, (%pcrank); mov.u32 $0, 0; }}"
     )
 
 
@@ -94,14 +85,11 @@ def prefetch_code(rank):  # noqa: ANN001, ANN201
     )
 
 
-def prefetch_code_here(
-    warps: int, rank: str, region: int = 0, first_warp: bool = False
-) -> str:
+def prefetch_code_here(warps: int, rank: str) -> str:
     """Device code prefetching the kernel's text where it sits, by the calling
-    partition's ``warps`` warps (a warp-specialized kernel's idle partition; its
-    first warp if ``first_warp``) of phase region ``region``, on the CTAs the
-    device expression ``rank`` counts as ``prefetch_code``'s does."""
-    asm = _call_asm(warps, first_warp, region)
+    partition's ``warps`` warps (a warp-specialized kernel's idle partition), on
+    the CTAs the device expression ``rank`` counts as ``prefetch_code``'s does."""
+    asm = _call_asm(warps, first_warp=False)
     return (
         f"tl.inline_asm_elementwise({asm!r}, '=r,r', [({rank}).to(tl.int32)], "
         "tl.int32, False, 1)"
@@ -111,10 +99,10 @@ def prefetch_code_here(
 def prefetch_code_ptx(ptx: str) -> str:
     """Declare and define the prefetch functions a kernel's call sites call
     (``_call_asm``): a text-range table (a (base, bytes) pair per function, then
-    a sink word) and, per callee (``_callee``: a partition width W and phase
-    region), its function: the calling warps (lanes ``%tid.x`` mod 32 W) of
-    the reader CTAs load the text's lines with evict_last, the readers
-    splitting them.  (Reading every line in each reader puts a copy in each die's L2 of a two-die GPU, but the readers' first tasks
+    a sink word) and, per partition width W, ``_PC_FN``_W: the calling warps
+    (lanes ``%tid.x`` mod 32 W) of the reader CTAs load the text's lines with
+    evict_last, the readers splitting them.  (Reading every line in each reader
+    puts a copy in each die's L2 of a two-die GPU, but the readers' first tasks
     then wait for the whole text: on GB300 the split ran 0.9-2.6 us faster on
     attention and MoE megakernels.)  The call site's rank (``_call_asm``) both
     selects the readers and numbers them, so the readers it counts first load
@@ -123,19 +111,19 @@ def prefetch_code_ptx(ptx: str) -> str:
     analysis across the whole kernel (every kernel argument then moves to a
     uniform register at each use).  It must not use bar.sync 0: a
     warp-specialized partition calls it."""
-    callees = dict(sorted({(name, int(w)) for name, w in _CALL.findall(ptx)}))
-    if not callees:
+    widths = sorted({int(w) for w in _CALL.findall(ptx)})
+    if not widths:
         return ptx
     head = re.search(r"\.visible \.entry (\w+)\([^)]*\)", ptx, re.DOTALL)
     first = re.search(
         r"^(?:\.(?:visible|weak|extern)\s+)?\.(?:func|entry)\b", ptx, re.MULTILINE
     )
     assert first is not None  # the calls sit in a function
-    declare = "".join(f"{_signature(name)};\n" for name in callees)
+    declare = "".join(f"{_signature(w)};\n" for w in widths)
     if head is None:
         # No table to walk: the functions load nothing.
         _warn_unresolved("no kernel entry in the PTX")
-        empty = "".join(f"{_signature(name)}\n{{\n\tret;\n}}\n" for name in callees)
+        empty = "".join(f"{_signature(w)}\n{{\n\tret;\n}}\n" for w in widths)
         return f"{ptx[: first.start()]}{declare}{ptx[first.start() :]}\n{empty}"
     funcs = re.findall(
         r"^(?:\.(?:visible|weak)\s+)?\.func\s+(?:\([^)]*\)\s*)?([\w$]+)\s*\(",
@@ -145,9 +133,7 @@ def prefetch_code_ptx(ptx: str) -> str:
     names = list(dict.fromkeys([head[1], *funcs]))
     slots = ", ".join(f"{n}, 0" for n in names)
     table = f".global .align 8 .u64 {_PC_TAB}[{2 * len(names) + 1}] = {{{slots}, 0}};"
-    prefetch = "".join(
-        _prefetch_function(name, w, len(names)) for name, w in callees.items()
-    )
+    prefetch = "".join(_prefetch_function(w, len(names)) for w in widths)
     i = head.start()
     if first.start() < i:
         ptx = f"{ptx[: first.start()]}{declare}{ptx[first.start() :]}"
@@ -156,16 +142,16 @@ def prefetch_code_ptx(ptx: str) -> str:
     return f"{ptx[:i]}{declare}{head[0]};\n{table}\n{ptx[i:]}\n{prefetch}"
 
 
-def _prefetch_function(name: str, warps: int, functions: int) -> str:
-    """``name`` (``_callee``): its ``warps`` warps walk the table's ``functions``
-    text ranges, eight 128-byte lines in flight per lane, and fold their words
-    into a store that never happens (it keeps the loads live; their L2 fill is
-    the effect).  Reader i (its rank / ``_READER_STRIDE``) of n (the CTA count
-    / ``_READER_STRIDE``, rounded up) loads the i-th of every n runs of
+def _prefetch_function(warps: int, functions: int) -> str:
+    """``_PC_FN``_``warps``: its warps walk the table's ``functions`` text ranges,
+    eight 128-byte lines in flight per lane, and fold their words into a store
+    that never happens (it keeps the loads live; their L2 fill is the effect).
+    Reader i (its rank / ``_READER_STRIDE``) of n (the CTA count /
+    ``_READER_STRIDE``, rounded up) loads the i-th of every n runs of
     ``32 * warps`` lines."""
     lanes = 32 * warps
     prefetch = f"""\
-{_signature(name)}
+{_signature(warps)}
 {{
 \t{{
 \t.reg .pred %pcp; .reg .b32 %pct, %pcnw, %pcw, %pcn, %pci, %pck, %pcacc, %pcc;

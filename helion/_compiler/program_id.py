@@ -148,9 +148,8 @@ BODY_GROUP_VAR = "_helion_body_group"
 
 
 def one_cta_a_sm(device_function: DeviceFunction, what: str) -> None:
-    """InvalidConfig if ``what`` (body groups, phase regions: a CTA's task
-    streams, or its regions in turn, take the whole SM's register file and
-    shared memory) meets ``num_sm_multiplier`` > 1."""
+    """InvalidConfig if ``what`` (body groups: a CTA's task streams take the
+    whole SM's register file and shared memory) meets ``num_sm_multiplier`` > 1."""
     if device_function.config.get("num_sm_multiplier", 1) != 1:
         raise exc.InvalidConfig(f"{what} with num_sm_multiplier > 1: one CTA a SM only")
 
@@ -213,8 +212,8 @@ class BodyGroupFacts:
 
 
 def refuse_body_groups(root: int | None, facts: BodyGroupFacts) -> None:
-    """InvalidConfig if two body groups would run ``root``'s tasks (None: a
-    phase region's root) despite ``facts``.
+    """InvalidConfig if two body groups would run ``root``'s tasks (None: the
+    kernel's one root) despite ``facts``.
     Thread elections need no fact: warp-specialized code elects by
     ``elect.sync`` (no worker partition holds ``%tid`` 0), the one exception
     being a tagged peer's wait record (``peers``)."""
