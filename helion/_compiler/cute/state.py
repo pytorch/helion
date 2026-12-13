@@ -166,6 +166,13 @@ class CuteEnvState:
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
         default_factory=dict
     )
+    # Unit-M shared-weight batch collapses applied by
+    # ``collapse_unit_m_shared_weight_batch_pass``: maps the original root
+    # ``block_ids`` tuple to ``(b_pos, m_pos)`` so ``hl.tile`` codegen drops
+    # ``b_pos`` and uses its extent as the collapsed M extent.
+    unit_m_batch_collapse: dict[tuple[int, ...], tuple[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
     # The first construct of the host code, as the trace left it, that is
     # not on the list of what the key holds, None where there is none
     # (``host_values.unheld_host_value``), asked once before the first pass
@@ -645,6 +652,13 @@ class CuteTcgen05State:
     grouped_dual_b_owner_results: dict[Node, str] = dataclasses.field(
         default_factory=dict
     )
+    # Hierarchical K-loop contraction: outer ``_for_loop`` FX node mapped to
+    # ``(inner_graph_id, k_total_size)`` so codegen bypasses the outer loop
+    # header and emits one flattened K loop over the hierarchical TMA layout.
+    hier_k_bypassed_outer_loops: dict[Node, tuple[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    hier_k_bypassed_block_ids: set[int] = dataclasses.field(default_factory=set)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``

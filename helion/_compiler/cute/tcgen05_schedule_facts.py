@@ -432,10 +432,17 @@ def _analyze_native_gemm_in(
             # specialization, recorded after seed registration: prove it as
             # the direct-entry seed gate does, over the active runtime
             # arguments.
+            is_store_transposed = (
+                candidate.output_store_analysis is not None
+                and candidate.output_store_analysis.store_transposed
+            )
             with _host_function_tma_proof_scope(env, host):
                 owns_output_ring = all(
                     _tcgen05_tma_destination_is_legal(
-                        env, s, output_column_major=candidate.output_column_major
+                        env,
+                        s,
+                        output_column_major=candidate.output_column_major,
+                        transposed=candidate.operands.swapped or is_store_transposed,
                     )
                     for s, _ in stores
                 )
@@ -443,6 +450,7 @@ def _analyze_native_gemm_in(
                     owns_output_ring
                     and output_count == 1
                     and not candidate.operands.swapped
+                    and not is_store_transposed
                 ):
                     transposed_output_ring = _tcgen05_tma_destination_is_legal(
                         env,

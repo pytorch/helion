@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ...language.constexpr import specialize
 from ..ast_extension import ExtendedAST
 from ..host_function import HostFunction
 from ..type_info import CallableType
@@ -46,17 +47,22 @@ _FACTORIES = frozenset(
         torch.full,
         torch.full_like,
         torch.promote_types,
+        specialize,
     }
 )
 
 
 def _pointer_preserving_views() -> dict[torch.Tensor, torch.Tensor] | None:
-    """Follow known host view operations, declining unknown prefix effects.
+    """Follow known host view and relative-slice operations, declining unknown
+    prefix effects.
 
     Fake input creation can normalize the source storage offset to zero. An
     explicit absolute ``as_strided(storage_offset=...)`` therefore cannot be
-    proved from fake offsets alone. Only operations guaranteed to preserve the
-    source data pointer are followed; any other host call declines the proof.
+    proved from fake offsets alone. Only operations guaranteed either to
+    preserve the source data pointer or to shift it by a static relative slice
+    offset (``ast.Subscript`` without tensor indices) are followed; any other
+    host call declines the proof, and ``input_view_copy_facts`` verifies the
+    16-byte relative byte-offset alignment.
     """
     result: dict[torch.Tensor, torch.Tensor] = {}
     for statement in HostFunction.current().body:
@@ -78,6 +84,38 @@ def _pointer_preserving_views() -> dict[torch.Tensor, torch.Tensor] | None:
         ):
             return None
         for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.ctx, ast.Load)
+                and isinstance(node, ExtendedAST)
+                and isinstance(node._type_info, TensorType)
+                and isinstance(node.value, ExtendedAST)
+                and isinstance(node.value._type_info, TensorType)
+            ):
+                # Pure static tensor slicing (e.g. ``w[k0:k1]`` or ``out[:, n0:n1]``)
+                # shifts the data pointer by a constant relative offset from its base
+                # tensor rather than setting an absolute storage offset. Skip any
+                # tensor-valued or non-static subscript (leaving it unmapped without
+                # invalidating unrelated views).
+                if any(
+                    isinstance(sub, ExtendedAST)
+                    and isinstance(sub._type_info, TensorType)
+                    for sub in ast.walk(node.slice)
+                ):
+                    continue
+                value = node._type_info.proxy()
+                base = node.value._type_info.proxy()
+                if (
+                    value.dtype != base.dtype
+                    or value.untyped_storage()._cdata != base.untyped_storage()._cdata
+                    or type(value.storage_offset()) is not int
+                    or type(base.storage_offset()) is not int
+                    or value.storage_offset() < base.storage_offset()
+                ):
+                    continue
+                if value is not base:
+                    result[value] = base
+                continue
             if not isinstance(node, ast.Call):
                 continue
             if (

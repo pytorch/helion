@@ -768,6 +768,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import dual_b_base_aligned_provable
+        from .cute_mma import hier_k_max_bk
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
@@ -975,6 +976,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 lhs,
                 rhs,
                 has_leading_passthrough=(candidate.operands.has_leading_passthrough),
+                leading_passthrough_block_ids=(
+                    candidate.operands.leading_passthrough_block_ids
+                ),
                 contraction_under_device_if=device_if,
                 supports_small_n_role_local_tma=flags[0],
                 supports_small_n_scalar_fallback=flags[1],
@@ -982,10 +986,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     candidate.operands.rhs.rhs_segment_group is not None
                     or candidate.operands.rhs.rhs_packed_group is not None
                 ),
-                lhs_source=candidate.operands.lhs.source_fake,
+                lhs_source=(
+                    candidate.operands.lhs.logical_fake
+                    if candidate.operands.lhs.hier_k is not None
+                    or candidate.operands.lhs.singleton_zero_view is not None
+                    else candidate.operands.lhs.source_fake
+                ),
                 rhs_source=(
                     candidate.operands.rhs.logical_fake
                     if candidate.operands.rhs.rhs_fixed_n is not None
+                    or candidate.operands.rhs.hier_k is not None
+                    or candidate.operands.rhs.singleton_zero_view is not None
                     else candidate.operands.rhs.source_fake
                 ),
                 rhs_is_grouped=(
@@ -1014,6 +1025,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     else None
                 ),
                 allow_small_m_sibling=multi_phase_swapped,
+                override_static_k=candidate.operands.hier_k_total,
             )
 
         multi_phase_swapped = False
@@ -1111,6 +1123,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     max_search_n=fn.width,
                     max_search_m=max(search_plan.max_search_m, max_m),
                 )
+            if candidate.operands.has_hier_k and search_plan is not None:
+                k_in = candidate.operands.hier_k_inner_size
+                assert k_in is not None
+                max_hier_bk = hier_k_max_bk(
+                    k_in,
+                    candidate.operands.lhs.mma_dtype,
+                    mma_k=search_plan.mma_k,
+                    max_search_k=search_plan.max_search_k,
+                )
+                if max_hier_bk < search_plan.mma_k:
+                    search_plan = None
+                else:
+                    search_plan = dataclasses.replace(
+                        search_plan,
+                        max_search_k=min(search_plan.max_search_k, max_hier_bk),
+                    )
             if search_plan is None or not candidate.supports_tcgen05_search_plan(
                 search_plan
             ):

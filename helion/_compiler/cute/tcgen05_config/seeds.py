@@ -921,6 +921,86 @@ def region_merge_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     {**static_seed.config, "l2_groupings": [4] * len(roots)}
                 )
             )
+        # When a single root's A footprint exceeds ~half of L2 (>48 MiB) and
+        # combined M exceeds N across multi-tile M/N roots (e.g. M-segmented
+        # cat_m_mm with M0=8192, K=4096, N=4096), M-fastest raster streams all
+        # M tiles per N column and evicts A from L2; N-fastest raster
+        # (loop_orders=[1, 0]) keeps each M-band resident across N tiles.
+        mat_shapes = state.materialized_matmul_shapes
+        itemsize = (
+            state.matmul_input_dtype.itemsize
+            if state.matmul_input_dtype is not None
+            else 2
+        )
+        max_root_a_bytes = max(m * k for m, _n, k in mat_shapes) * itemsize
+
+        def _n_fastest_eligible(
+            tile_bm: int,
+            tile_bn: int,
+            *,
+            tile_bk: int = bk,
+            max_a_bytes: int = max_root_a_bytes,
+            shapes: Sequence[tuple[int, int, int]] = mat_shapes,
+        ) -> bool:
+            return (
+                not aux_regions
+                and tile_bk == 64
+                and max_a_bytes > 48 * 1024 * 1024
+                and any(m > tile_bm and n > tile_bn for m, n, _k in shapes)
+                and sum(m for m, _n, _k in shapes) > max(n for _m, n, _k in shapes)
+                and len(spec.loop_orders) == len(roots)
+                and all(len(lo.block_ids) == 2 for lo in spec.loop_orders)
+            )
+
+        if _n_fastest_eligible(bm, bn):
+            seeds.append(
+                Config.from_dict(
+                    {
+                        **static_seed.config,
+                        "loop_orders": [[1, 0] for _ in range(len(roots))],
+                    }
+                )
+            )
+        if bm < 256:
+            # On two-CTA pairs, bm=256 runs full 128-row per-CTA MMAs whereas
+            # bm=128 runs half-height 64-row MMAs; a slightly fuller smaller
+            # tile (e.g. 128x64 at fill=0.97 vs 256x128 at fill=0.73) can still
+            # lose badly on MMA throughput and operand reuse. Also seed the
+            # best well-filled full-height bm=256 candidate when one exists.
+            best_full_m: (
+                tuple[tuple[float, int, float], tuple[int, int, int]] | None
+            ) = None
+            for c_bm, c_bn, c_depth, c_fill, c_inside in candidates:
+                if (
+                    c_bm != 256
+                    or c_fill < 0.5
+                    or best_inside - c_inside >= TCGEN05_MERGED_SEED_PADDING_TOLERANCE
+                ):
+                    continue
+                c_score = (min(c_fill, 0.75), c_bn, c_inside)
+                if best_full_m is None or c_score > best_full_m[0]:
+                    best_full_m = (c_score, (c_bm, c_bn, c_depth))
+            if best_full_m is not None:
+                f_bm, f_bn, f_depth = best_full_m[1]
+                full_m_seed = _region_merge_seed(
+                    fragments,
+                    indices,
+                    (f_bm, f_bn, bk),
+                    f_depth,
+                    len(roots),
+                    placement if aux_regions else None,
+                    TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED,
+                )
+                seeds.append(full_m_seed)
+                if _n_fastest_eligible(f_bm, f_bn):
+                    seeds.append(
+                        Config.from_dict(
+                            {
+                                **full_m_seed.config,
+                                "loop_orders": [[1, 0] for _ in range(len(roots))],
+                            }
+                        )
+                    )
         # The split twin (``tcgen05_region_split_k``): the long-K root's
         # tiles split where the static sweep finishes sooner for it
         # (``_merged_split``).
@@ -2734,8 +2814,112 @@ def _warp_mma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def _batched_flat_deep_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Deep-ring 1-CTA flat and persistent seeds for 16-bit batched GEMMs
+    whose search either admits only ``pid_type="flat"`` or admits the 1-CTA
+    role-local persistent ragged schedule (e.g. ragged M-edge + K-tail
+    narrow-N shapes like ``8 x [8000, 1000] @ [1000, 64]``). Without a
+    deep-ring seed the search starts from ``[64, 64, 64] ab=2``; seeding the
+    full 128-row 1-CTA tile at its deepest SMEM-fitting AB ring (up to 8
+    stages) exposes deep-pipelined flat and 1-CTA persistent configs on
+    generation 0."""
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    dtype = state.matmul_input_dtype
+    if (
+        not state.search_enabled
+        or (
+            state.allowed_pid_types != ("flat",)
+            and not state.batched_one_cta_ragged_persistent
+        )
+        or not state.matmul_has_leading_passthrough
+        or state.matmul_rhs_is_grouped
+        or state.grouped_worklist_smem_facts is not None
+        or state.aux_kernel_detected
+        or state.pipeline_smem_facts is None
+        or extents is None
+        or fragments is None
+        or dtype not in (torch.float16, torch.bfloat16)
+        or any(value is None or value <= 0 for value in extents)
+    ):
+        return []
+    m, n, k = cast("tuple[int, int, int]", extents)
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    bm = 128
+    bk = 64
+    bn = min(bn_fragment.high, 1 << (n.bit_length() - 1))
+    if (
+        m < bm
+        or k < bk * 4
+        or not (bm_fragment.low <= bm <= bm_fragment.high)
+        or not (bn_fragment.low <= bn <= bn_fragment.high)
+        or not (bk_fragment.low <= bk <= bk_fragment.high)
+    ):
+        return []
+    max_depth = min(8, -(-k // bk))
+    ab_stages = next(
+        (
+            depth
+            for depth in range(max_depth, 4, -1)
+            if smem.ab_stages_three_fits(
+                state, bm=bm, bn=bn, bk=bk, cluster_m=1, ab_stages=depth
+            )
+        ),
+        None,
+    )
+    if ab_stages is None:
+        return []
+    block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+    if block_sizes is None:
+        return []
+    out: list[Config] = []
+    if (
+        state.batched_one_cta_ragged_persistent
+        and bn >= 64
+        and n % bn == 0
+        and "persistent_blocked" in state.allowed_pid_types
+    ):
+        for raster, ab_load_warps in (
+            (TCGEN05_BATCH_RASTER_SLOWEST, 1),
+            (TCGEN05_BATCH_RASTER_SLOWEST, 2),
+            (TCGEN05_BATCH_RASTER_FASTEST, 1),
+        ):
+            out.append(
+                Config.from_dict(
+                    {
+                        "block_sizes": block_sizes,
+                        "pid_type": "persistent_blocked",
+                        "tcgen05_persistence_model": "static_persistent",
+                        "tcgen05_cluster_m": 1,
+                        "tcgen05_cluster_n": 1,
+                        "tcgen05_ab_stages": ab_stages,
+                        "tcgen05_acc_stages": 2,
+                        "tcgen05_c_stages": 2,
+                        TCGEN05_BATCH_RASTER_CONFIG_KEY: raster,
+                        "tcgen05_warp_spec_ab_load_warps": ab_load_warps,
+                    }
+                )
+            )
+    if "flat" in state.allowed_pid_types:
+        out.append(
+            Config.from_dict(
+                {
+                    "block_sizes": block_sizes,
+                    "pid_type": "flat",
+                    "tcgen05_cluster_m": 1,
+                    "tcgen05_cluster_n": 1,
+                    "tcgen05_ab_stages": ab_stages,
+                    "tcgen05_acc_stages": 2,
+                    "tcgen05_c_stages": 2,
+                }
+            )
+        )
+    return out
+
+
 def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
-    """Persistent two-CTA seeds for batched GEMMs with several tiles per pair.
+    """Persistent two-CTA seeds for non-grouped batched GEMMs with several tiles
+    per pair.
 
     cuBLAS runs 16 x 512x768x1024 fp16 as ``nvjet 128x256_64x6_2x2_2cta``:
     the 256x256 pair tile in 2x2 clusters with a six-deep 64-wide K ring,
@@ -2748,11 +2932,15 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     DRAM), 16.3 vs 15.0 us at the campaign shape (2x1 pair 16.9).  The
     search's timer cannot tell these structures apart inside its ~2 us
     quantum at this shape, so the recipe arrives as a seed, next to the
-    same ring on the 2x1 pair.  Geometry only: batched 16-bit GEMMs
-    whose 256x256 two-CTA grid fills the machine, K in whole 64-wide
-    steps, over whole M/N tiles with an even N tile count, or over
-    matrices ragged against the pair tile and larger than one pair
-    (``batched_pair_matrix``), which take the 2x1 pair's seed alone.
+    same ring on the 2x1 pair.
+
+    Covers 256x256 2x2 and 2x1 pair tiles (whole or ``batched_pair_matrix``
+    ragged matrices), narrow-N (``N == 128``) 256x128 2x1 pair tiles (up to
+    7 AB stages, plus ``batch_fastest`` ``l2_groupings=[8]`` / ``[4]`` twins
+    at up to 8 AB stages when ``batch >= 8`` and ``m // bm >= 8`` so
+    shared-A batched grids keep A resident in L2 past the ``l2=[2]`` local
+    minimum), and 32-deep K rings when ``bk`` is capped at 32 (up to 8 AB
+    stages).  Grouped RHS / worklist binds are excluded.
     """
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
@@ -2761,6 +2949,8 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if (
         not state.search_enabled
         or not state.matmul_has_leading_passthrough
+        or state.matmul_rhs_is_grouped
+        or state.grouped_worklist_smem_facts is not None
         or state.aux_kernel_detected
         or state.device_sm_count <= 0
         or extents is None
@@ -2775,10 +2965,17 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     m, n, k = cast("tuple[int, int, int]", extents)
     bm_fragment, bn_fragment, bk_fragment = fragments
     batch = state.matmul_leading_work_multiplier
-    bm, bn, bk = (
+    narrow_n = facts.narrow_n_pair_gemm(state) and n == 128
+    bk = (
+        TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
+        if bk_fragment.high >= TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
+        else bk_fragment.high
+        if bk_fragment.high >= 32
+        else TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
+    )
+    bm, bn = (
         TCGEN05_TWO_CTA_BLOCK_M,
-        TCGEN05_TWO_CTA_BLOCK_N,
-        TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+        128 if narrow_n else TCGEN05_TWO_CTA_BLOCK_N,
     )
     # Matrices ragged against the pair tile and larger than one pair, which
     # the planner admits to the persistent pairs (``batched_pair_matrix``):
@@ -2790,9 +2987,10 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         and state.output_edge_persistent_admitted
         and (m > bm or n > bn)
     )
-    cluster_ns = (1,) if ragged else (2, 1)
+    cluster_ns = (1,) if (ragged or narrow_n) else (2, 1)
     if (
-        (not ragged and (m % bm or n % bn or (n // bn) % 2))
+        (not ragged and not narrow_n and (m % bm or n % bn or (n // bn) % 2))
+        or (narrow_n and (m % bm or n % bn))
         or k % bk
         or not (bm_fragment.low <= bm <= bm_fragment.high)
         or not (bn_fragment.low <= bn <= bn_fragment.high)
@@ -2801,10 +2999,13 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         or batch * -(-m // bm) * -(-n // bn) * 2 < state.device_sm_count
     ):
         return []
+    max_depth = (
+        8 if bk < TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K else (7 if narrow_n else 6)
+    )
     ab_stages = next(
         (
             depth
-            for depth in range(6, 2, -1)
+            for depth in range(max_depth, 2, -1)
             if smem.ab_stages_three_fits(
                 state, bm=bm, bn=bn, bk=bk, cluster_m=2, ab_stages=depth
             )
@@ -2816,6 +3017,7 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
     assert block_sizes is not None
     seeds: list[Config] = []
+    pair_seed_config: dict[str, Any] | None = None
     for cluster_n in cluster_ns:
         seed_config: dict[str, Any] = {
             "block_sizes": block_sizes,
@@ -2835,6 +3037,8 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
         }
         seeds.append(Config(**seed_config))
+        if cluster_n == 1:
+            pair_seed_config = seed_config
     if surface._clc_persistence_search_enabled(state):
         # (no aux operand here: the plain CLC family)
         (pair_seed,) = [seed for seed in seeds if seed.config["tcgen05_cluster_n"] == 1]
@@ -2876,6 +3080,35 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                             pass
                         else:
                             seeds.append(Config.from_dict(narrow_clc))
+    if (
+        narrow_n
+        and pair_seed_config is not None
+        and batch >= 8
+        and m // bm >= 8
+        and state.config_spec.supports_config_key("l2_groupings")
+        and len(state.config_spec.l2_groupings) == 1
+    ):
+        deep_ab = next(
+            (
+                depth
+                for depth in range(8, ab_stages - 1, -1)
+                if smem.ab_stages_three_fits(
+                    state, bm=bm, bn=bn, bk=bk, cluster_m=2, ab_stages=depth
+                )
+            ),
+            ab_stages,
+        )
+        for l2_group in (8, 4):
+            seeds.append(
+                Config.from_dict(
+                    {
+                        **pair_seed_config,
+                        "tcgen05_ab_stages": deep_ab,
+                        "l2_groupings": [l2_group],
+                        TCGEN05_BATCH_RASTER_CONFIG_KEY: (TCGEN05_BATCH_RASTER_FASTEST),
+                    }
+                )
+            )
     return seeds
 
 
@@ -3430,8 +3663,12 @@ def batched_unit_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         return []
     m, _n, k = cast("tuple[int, int, int]", extents)
     bm = TCGEN05_ONE_CTA_MAX_BLOCK_M if m >= TCGEN05_ONE_CTA_MAX_BLOCK_M else 64
-    bn = RAGGED_BATCHED_MIN_BLOCK_N
     bm_fragment, bn_fragment, bk_fragment = fragments
+    bn = (
+        RAGGED_BATCHED_MIN_BLOCK_N
+        if bn_fragment.low <= RAGGED_BATCHED_MIN_BLOCK_N <= bn_fragment.high
+        else bn_fragment.low
+    )
     bk = min(64, bk_fragment.high)
     if not (
         bm_fragment.low <= bm <= bm_fragment.high
@@ -3439,27 +3676,42 @@ def batched_unit_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         and bk_fragment.low <= bk
     ):
         return []
-    block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
-    if block_sizes is None:
-        return []
-    seed_config: dict[str, Any] = {
-        "block_sizes": block_sizes,
-        "pid_type": "flat",
-        "tcgen05_cta_group": "auto",
-        "tcgen05_cluster_m": 1,
-        "tcgen05_cluster_n": 1,
-        "tcgen05_ab_stages": min(TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES, -(-k // bk)),
-        "tcgen05_acc_stages": 2,
-        "tcgen05_c_stages": 2,
-        "l2_groupings": [1],
-        TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
-        TCGEN05_BATCH_RASTER_CONFIG_KEY: TCGEN05_BATCH_RASTER_FASTEST,
-        "tcgen05_persistence_model": "non_persistent",
-        "tcgen05_strategy": "role_local_monolithic",
-        "tcgen05_layout_strategy": "default",
-        **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
-    }
-    return [Config(**seed_config)]
+    out: list[Config] = []
+    candidates: list[tuple[int, int, int]] = [(bm, bn, bk)]
+    if (
+        bm_fragment.low <= 64 <= bm_fragment.high
+        and bk_fragment.low <= 128 <= bk_fragment.high
+        and k >= 128
+        and k % 128 == 0
+    ):
+        candidates.append((64, bn, 128))
+    for cand_bm, cand_bn, cand_bk in candidates:
+        block_sizes = facts._matmul_seed_block_sizes(
+            state, bm=cand_bm, bn=cand_bn, bk=cand_bk
+        )
+        if block_sizes is None:
+            continue
+        seed_config: dict[str, Any] = {
+            "block_sizes": block_sizes,
+            "pid_type": "flat",
+            "tcgen05_cta_group": "auto",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": min(
+                TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES, -(-k // cand_bk)
+            ),
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "l2_groupings": [1],
+            TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
+            TCGEN05_BATCH_RASTER_CONFIG_KEY: TCGEN05_BATCH_RASTER_FASTEST,
+            "tcgen05_persistence_model": "non_persistent",
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_layout_strategy": "default",
+            **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+        }
+        out.append(Config(**seed_config))
+    return out
 
 
 def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
@@ -7402,6 +7654,69 @@ def _staged_epilogue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def _swapped_flat_one_cta_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Flat one-CTA seeds for swapped skinny-M GEMMs whose swapped M extent has
+    a partial edge that excludes persistent schedules (``allowed_pid_types ==
+    ('flat',)``).
+
+    Without these seeds, swapped decode shapes whose logical N is not a
+    multiple of 64 (e.g. padded vocabulary N=50264 with M=16) receive zero
+    compiler seeds and fall back to minimal default ``bk=16`` tiles.
+    """
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if (
+        not state.search_enabled
+        or not state.swap_ab
+        or not state.matmul_operands_tma_provable
+        or state.materialized_matmul_block_ids
+        or state.matmul_has_leading_passthrough
+        or facts._preferred_persistent_pid_type(state) is not None
+        or "flat" not in state.allowed_pid_types
+        or extents is None
+        or fragments is None
+    ):
+        return []
+    m, n, k = extents
+    if not (isinstance(m, int) and isinstance(n, int) and isinstance(k, int)):
+        return []
+    bm_frag, bn_frag, bk_frag = fragments
+    bn = 1 << (n - 1).bit_length() if n > 0 else 0
+    bn = max(bn_frag.low, min(bn_frag.high, bn))
+    if not (bn_frag.low <= bn <= bn_frag.high):
+        return []
+    seeds: list[Config] = []
+    for bm, bk in ((64, 128), (128, 128), (128, 64), (64, 64)):
+        if not (
+            bm_frag.low <= bm <= bm_frag.high and bk_frag.low <= bk <= bk_frag.high
+        ):
+            continue
+        if k % bk != 0:
+            continue
+        fit = smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1)
+        if fit <= 0:
+            continue
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        if block_sizes is None:
+            continue
+        stage_choices = (min(5, fit),) if fit <= 5 else (5, fit)
+        for stages in stage_choices:
+            seeds.append(
+                Config.from_dict(
+                    {
+                        "block_sizes": block_sizes,
+                        "pid_type": "flat",
+                        "tcgen05_cluster_m": 1,
+                        "tcgen05_cluster_n": 1,
+                        "tcgen05_ab_stages": stages,
+                        "tcgen05_acc_stages": 2,
+                        "tcgen05_c_stages": 2,
+                    }
+                )
+            )
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
@@ -7430,6 +7745,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     deferred_seeds.extend(_small_grid_seed_configs(state))
     deferred_seeds.extend(_dense_swap_ab_seed_configs(state))
     deferred_seeds.extend(_simt_gemv_seed_configs(state))
+    deferred_seeds.extend(_swapped_flat_one_cta_seed_configs(state))
     deferred_seeds.extend(_one_cta_cluster_split_k_seed_configs(state))
     deferred_seeds.extend(_small_k_seed_configs(state))
     deferred_seeds.extend(_split_k_seed_configs(state))
@@ -7438,6 +7754,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     deferred_seeds.extend(_one_wave_seed_configs(state))
     deferred_seeds.extend(_multi_tile_two_cta_seed_configs(state))
     deferred_seeds.extend(_batched_multi_tile_seed_configs(state))
+    deferred_seeds.extend(_batched_flat_deep_seed_configs(state))
     deferred_seeds.extend(_batched_one_k_tile_seed_configs(state))
     deferred_seeds.extend(_batched_one_row_tile_seed_configs(state))
     deferred_seeds.extend(batched_unit_n_seed_configs(state))
@@ -7685,10 +8002,11 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
     l2=1 at 13.61 / 15.48, ab=6 l2=4 at 13.28 / 15.31 (cuBLASLt 13.95 /
     15.65, QuACK 13.94 / 15.52).
 
-    When a 256-row K-major-B aligned-N search seed spans an even count of at
-    least four N tiles and at least one wave of 2x2 slots (up to
+    When a 256-row aligned-N search or default-seeded width spans an even
+    count of at least four N tiles and at least one wave of 2x2 slots (up to
     ``TCGEN05_CLC_MAX_GRID_CLUSTERS``) on a fallback-cluster eligible GEMM
-    (plain or 1-D broadcast SIMT aux, whole K, whole N or double-edge M+N),
+    (plain or 1-D broadcast SIMT aux, whole K, and whole N, whole M with
+    either B layout, or K-major-B double-edge M+N),
     also emit its ``tcgen05_cluster_n=2`` fallback-cluster CLC twin priced
     under ``TCGEN05_CLC_SCHEDULER_SMEM_BYTES`` (plus a static fallback twin on
     moderate grids up to ``TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES`` waves):
@@ -7734,7 +8052,6 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
             or dense is None
             or dense.batch is not None
             or dense.output_column_major
-            or not dense.rhs_k_major
             or not surface.fallback_cluster_search_enabled(state)
             or state.device_sm_count <= 0
             or dense.shape[2] % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
@@ -7748,7 +8065,7 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
             n_tiles < 4
             or n_tiles % 2 != 0
             or slots < slot_capacity
-            or (n % width != 0 and m % block_m == 0)
+            or (n % width != 0 and m % block_m != 0 and not dense.rhs_k_major)
         ):
             return
         if slots <= TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES * slot_capacity:
@@ -7804,6 +8121,10 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
     ):
         for _cost, width in ranking:
             if width in seeded:
+                for values, _plan in facts._dense_aligned_n_proved_plans(
+                    state, width, block_m=block_m
+                ):
+                    _append_fallback_twins(values, width=width)
                 break
             plans = list(
                 facts._dense_aligned_n_proved_plans(state, width, block_m=block_m)

@@ -78,6 +78,12 @@ PreparedGuardFactory = typing.Callable[
 # CUDA TMA limits each box dimension to 256 elements. Other descriptor
 # backends have their own legality checks and must not inherit this cap.
 CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE = 256
+# Set while Inductor lowering (``lower_helion_kernel``) binds example inputs
+# whose storage offsets reflect Inductor's coarse unaligned-buffer tracking
+# rather than Dynamo capture's outer FakeTensor offsets.
+_IN_INDUCTOR_LOWERING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_in_inductor_lowering", default=False
+)
 
 
 @dataclasses.dataclass(eq=False)
@@ -1069,6 +1075,10 @@ class CompileEnvironment:
         # its hints are the ones that trace chose, recorded here so that code
         # generation refuses them whether or not the FakeTensor is still alive.
         self._binds_outer_trace_inputs = False
+        # Set when bound inside Inductor lowering (``inductor_lowering_context``)
+        # so runtime-only pointer-alignment rewrites stay consistent with Dynamo
+        # capture's host semantic fingerprint.
+        self._binds_inductor_lowering = _IN_INDUCTOR_LOWERING.get()
         # With ``Backend.orders_overlapping_inputs``: the fake storage id of
         # each tensor argument that overlaps an earlier one at runtime, mapped
         # to that one's, for the barrier walks (``_storage_ids``) and the tile
@@ -2972,6 +2982,15 @@ class CompileEnvironment:
             return True
         owner = self.tensor_alignment_owner(tensor)
         return owner is not None and owner[0] not in symbolic
+
+    @staticmethod
+    @contextlib.contextmanager
+    def inductor_lowering_context() -> typing.Iterator[None]:
+        token = _IN_INDUCTOR_LOWERING.set(True)
+        try:
+            yield
+        finally:
+            _IN_INDUCTOR_LOWERING.reset(token)
 
     def exact_input_metadata_holds(self) -> bool:
         """Whether the binding's exact input sizes and strides hold in every

@@ -475,7 +475,13 @@ def _register_region_mma_search(
                 mma_nodes[id(candidate)],
                 region_graphs,
                 output_column_major=candidate.output_column_major,
-                transposed=candidate.operands.swapped,
+                transposed=(
+                    candidate.operands.swapped
+                    or (
+                        candidate.output_store_analysis is not None
+                        and candidate.output_store_analysis.store_transposed
+                    )
+                ),
             )
         )
         row_operands.append(
@@ -758,8 +764,9 @@ def enable_phase_mma_search(
     it gets the per-launch pid types and the plain phases their layout
     knobs, which the standalone single-GEMM surface (a flat-only, cluster-
     less launch of a multi-root kernel) cannot offer.  Independent roots
-    (``ordered_phases.independent_roots``: no barrier, no root touching the
-    storage another root writes) lower the same way, one launch per root,
+    (``ordered_phases.independent_roots``: no barrier, every cross-root access
+    pair involving a write either on distinct storage or on provably disjoint
+    static slices of one storage) lower the same way, one launch per root,
     when every root is a GEMM; beside a matmul-free root they keep the one
     shared launch of the root dispatch.  Anything unproven declines (the
     caller falls back to that standalone surface) and the SIMT lowering

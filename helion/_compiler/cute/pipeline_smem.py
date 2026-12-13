@@ -296,20 +296,30 @@ def analyze_pipeline_smem_facts(
     from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
 
     operands = candidate.operands
-    rank = 3 if operands.has_leading_passthrough else 2
-    allowed_operand_ranks = (2, 3) if operands.has_leading_passthrough else (2,)
+    lhs_smem_fake = (
+        operands.lhs.logical_fake
+        if operands.lhs.hier_k is not None
+        else operands.lhs.source_fake
+    )
+    rhs_smem_fake = (
+        operands.rhs.logical_fake
+        if operands.rhs.hier_k is not None
+        else operands.rhs.source_fake
+    )
+    rank = 2 + operands.leading_passthrough_count
+    allowed_operand_ranks = (2, rank) if operands.has_leading_passthrough else (2,)
     if (
         capacity_bytes <= 0
         or (operands.has_leading_passthrough and not allow_leading_passthrough)
-        or operands.lhs.source_fake.ndim not in allowed_operand_ranks
+        or lhs_smem_fake.ndim not in allowed_operand_ranks
         or (
             operands.rhs.rhs_fixed_n is None
-            and operands.rhs.source_fake.ndim not in allowed_operand_ranks
+            and rhs_smem_fake.ndim not in allowed_operand_ranks
         )
         or (
             operands.has_leading_passthrough
-            and operands.lhs.source_fake.ndim != 3
-            and operands.rhs.source_fake.ndim != 3
+            and lhs_smem_fake.ndim != rank
+            and rhs_smem_fake.ndim != rank
         )
         or operands.lhs.source_fake.dtype
         not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
@@ -580,10 +590,14 @@ def analyze_pipeline_smem_facts(
         # or the column-major one when its rows hold the contiguous run.
         output_major = "col" if radix_layout.column_major else "row"
     elif isinstance(output, torch.Tensor):
-        # (a swapped GEMM stages its tile through the destination's
-        # transposed view, ``CuteTcgen05StoreValue.transposed_output``)
+        # (a swapped GEMM or terminal-transpose store stages its tile through
+        # the destination's transposed view, ``CuteTcgen05StoreValue.transposed_output``)
+        is_transposed_out = candidate.operands.swapped or (
+            candidate.output_store_analysis is not None
+            and candidate.output_store_analysis.store_transposed
+        )
         output_major = _tcgen05_tma_matrix_major(
-            output.mT if candidate.operands.swapped else output
+            output.mT if is_transposed_out else output
         )
     else:
         output_major = None

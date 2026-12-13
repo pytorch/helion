@@ -811,6 +811,12 @@ class Backend(abc.ABC):
         return self.binds_inductor_call_facts
 
     @property
+    def isolates_unaligned_lowering_binds(self) -> bool:
+        """Whether Inductor lowering binds with an unaligned example input
+        must run isolated rather than sharing the kernel's eager bind cache."""
+        return False
+
+    @property
     def supports_inductor_fusion(self) -> bool:
         """Whether generated kernels apply Inductor's prologue/epilogue hooks.
 

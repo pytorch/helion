@@ -4890,12 +4890,14 @@ def mma_dag_seed_configs(
 
 def mma_dag_seed_ladder(axis: AxisFacts) -> list[int]:
     """The seed tiles of a tunable axis: the ladder's divisors of the
-    extent and, for an axis that may run ragged, the smallest ladder tile
-    covering the extent (a 16-row atom over M = 8, 32 over 24: the padded
-    rows cost MMA work the tensor core does not notice at these sizes).  A
-    runtime extent (``AxisFacts.dynamic``) takes the ladder's tiles up to the
-    one covering its size hint: every tile is predicated there, and no
-    divisor of the hint holds for the other sizes."""
+    extent and, for an axis that may run ragged, either the smallest ladder
+    tile covering the extent (a 16-row atom over M = 8, 32 over 24: the padded
+    rows cost MMA work the tensor core does not notice at these sizes) or,
+    when an extent exceeds the ladder with no ladder divisor (e.g. M = 1000),
+    the full ladder so predicated warp seeds are still produced.  A runtime
+    extent (``AxisFacts.dynamic``) takes the ladder's tiles up to the one
+    covering its size hint: every tile is predicated there, and no divisor of
+    the hint holds for the other sizes."""
     if axis.dynamic:
         return [
             tile
@@ -4909,6 +4911,10 @@ def mma_dag_seed_ladder(axis: AxisFacts) -> list[int]:
         )
         if padded is not None and padded not in ladder:
             ladder.append(padded)
+        elif not ladder:
+            # ``padded is None`` implies ``axis.extent > MMA_DAG_TILE_LADDER[-1]``
+            # with no divisor in the ladder; seed the full predicated ladder.
+            ladder = list(MMA_DAG_TILE_LADDER)
     return ladder
 
 

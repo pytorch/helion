@@ -415,8 +415,9 @@ def _drop_unproved_n_edge_cluster_n(
     one (``mn_worklist_n_pair_is_whole``). It keeps the pair codegen runs
     and takes one N cluster where codegen refuses the pair. Only N and the
     tile enter that rule, so a worklist over a dynamic row count is judged
-    too. Every other grouped config is judged like a dense one, which needs
-    a static M and K as well."""
+    too. An aligned-N config proved by ``facts._dense_aligned_n_plan`` is
+    likewise judged on its physical width. Every other grouped config is
+    judged like a dense one, which needs a static M and K as well."""
     pid_type = config.get("pid_type", "flat")
     extents = state.matmul_compile_time_static_extents
     view = facts._matmul_config_view(state, config)
@@ -425,6 +426,11 @@ def _drop_unproved_n_edge_cluster_n(
         or not (isinstance(pid_type, str) and pid_type.startswith("persistent"))
         or extents is None
         or view is None
+    ):
+        return
+    if (
+        config.get(TILE_N_KEY, 0) != 0
+        and facts._dense_aligned_n_plan(state, config) is not None
     ):
         return
     blocks, mi, ni, ki = view
@@ -2149,7 +2155,7 @@ def _m_pair_n_edge_is_valid(state: CuteTcgen05Config, m: int, n: int) -> bool:
     N-edge producer issues that tile's B box whole, zero-filled past N, and
     each subtile's TMA store clips it at N (``cute_mma``'s M-paired
     envelope); a 2x2 sample keeps one pair per cluster there (the partial-N
-    2x2 takes the 256-row pair and K-major operands only). Taken where the
+    2x2 takes the 256-row pair only). Taken where the
     tile's B reuse pays: a grid of more 512x256 tiles than CTA pairs, whose
     padded columns (computed and dropped) are at most
     ``TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION`` of N's tiles; a narrow N
@@ -9579,6 +9585,26 @@ def _fix_cluster_m1_persistent_search_config(
         block_sizes[n_index] = k_tail_n
     bn, bk = block_sizes[n_index], block_sizes[k_index]
     extents = state.matmul_compile_time_static_extents
+    batched_one_cta_ragged_ok = (
+        state.batched_one_cta_ragged_persistent
+        and not state.aux_kernel_detected
+        and not state.matmul_radix_store
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") != "two"
+        and config.get(TCGEN05_STRATEGY_CONFIG_KEY, "role_local_monolithic")
+        in ("role_local_monolithic", "role_local_with_scheduler")
+        and extents is not None
+        and type(extents[0]) is int
+        and type(extents[1]) is int
+        and type(extents[2]) is int
+        and type(bm) is int
+        and type(bn) is int
+        and type(bk) is int
+        and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
+        and bn >= 64
+        and extents[1] % bn == 0
+        and (extents[2] % bk == 0 or extents[2] > bk)
+    )
     if (
         extents is not None
         and type(extents[0]) is int
@@ -9590,6 +9616,7 @@ def _fix_cluster_m1_persistent_search_config(
         and type(bm) is int
         and type(bn) is int
         and type(bk) is int
+        and not batched_one_cta_ragged_ok
         and (
             extents[2] < bk
             or (extents[2] % bk != 0 and (extents[0] % bm != 0 or extents[1] % bn != 0))
@@ -9599,13 +9626,19 @@ def _fix_cluster_m1_persistent_search_config(
                 and state.grouped_worklist_smem_facts is None
                 and state.member_count <= 1
             )
+            or (
+                state.batched_one_cta_ragged_persistent
+                and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
+            )
         )
     ):
-        # 1-CTA persistent TMA requires whole M tiles (``tcgen05_m_edge_only``
-        # is cluster_m=2 only) and, on K tails, whole output tiles with K > bk
-        # (``tcgen05_preserve_tma_for_one_cta_k_tail``); single-K-tile (K < bk),
-        # ragged-M, or ragged-output K-tail samples drop TMA and hit the host
-        # guard, so flatten them to the flat edge path.
+        # 1-CTA persistent TMA requires whole M tiles (except plain ragged
+        # batched GEMMs at bm=128 with whole N >= 64 and K whole or K > bk,
+        # covered by ``tcgen05_one_cta_batched_ragged``) and, on unbatched K
+        # tails, whole output tiles with K > bk
+        # (``tcgen05_preserve_tma_for_one_cta_k_tail``); single-K-tile (K < bk)
+        # or unproved ragged samples drop TMA and hit the host guard, so
+        # flatten them to the flat edge path.
         config["pid_type"] = "flat"
         return
     skinny_lt64_swap = (
@@ -11935,13 +11968,20 @@ def normalize_strategy(
     # The clustered scheduler binds physical M/N dimensions to work-tile
     # coordinates 0/1. Reordering is safe for a single CTA, but clustered
     # scheduling must become block-ID-aware before those coordinates move.
+    # A (2, 1) merged-roots launch is exempt: ``merged_roots`` pairs CTA 0/1
+    # via ``tcgen05_merged_tile = tile_idx[0] >> 1`` before decoding each
+    # root's 1-D ``virtual_pid`` through that root's own ``loop_orders``.
     # Only the clustered launches are bound: an ordered chain's flat
     # launches (its SIMT phases, a GEMM left ``inherit``) keep their
     # raster.  Each clustered launch's entry is found by its (m, n) block
     # ids; a chain whose clustered launches do not all own such an entry
     # falls back to the whole-config rule below.
+    exempt_merged_pair = cluster_shape == (2, 1) and bool(
+        config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY)
+    )
     if (
         cluster_shape != (1, 1)
+        and not exempt_merged_pair
         and state.region_pid_type_search_enabled
         and isinstance(loop_orders, list)
         and len(loop_orders) == len(default_loop_orders)
@@ -11958,7 +11998,11 @@ def normalize_strategy(
                     "non-default loop_orders of a clustered GEMM launch "
                     "require tcgen05 cluster shape (1, 1)"
                 )
-    elif cluster_shape != (1, 1) and loop_orders != default_loop_orders:
+    elif (
+        cluster_shape != (1, 1)
+        and not exempt_merged_pair
+        and loop_orders != default_loop_orders
+    ):
         if fix_invalid:
             config["loop_orders"] = default_loop_orders
         else:

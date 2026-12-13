@@ -432,6 +432,9 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # it through the destination's transposed view, whose (rows, columns)
     # are the MMA's (M, N), the program's (N, M).
     transposed_output: bool = False
+    # Number of leading passthrough (block_size=1) batch axes on the output
+    # store (0 for rank-2, 1 for rank-3, 2 for rank-4 nested [1, 1] batches).
+    leading_passthrough_count: int = 0
     # Hybrid ``(128, 32) x 2 + (128, 16) x 1`` column-major TMA-store epilogue
     # for 16-bit CtaGroup.TWO tiles with ``bn % 32 == 16`` (``bn >= 48``).
     col_major_hybrid_32_16: bool = False

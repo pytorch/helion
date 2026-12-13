@@ -23,17 +23,29 @@ a GEMM that reads the operand once per output tile column.
 
 An argument is staged when it (1) is a tensor of rank 2 or 3 with static
 strides and at least ``STAGING_MIN_ELEMENTS`` elements, (2) fails the
-TensorMap stride rule (the compile environment's fake arguments sit at
-storage offset 0, so a misaligned base is not visible here and keeps the
-scalar producers), (3) is read as a matmul operand -- the bare name or its
+TensorMap stride rule or -- when a concrete bound argument is available outside
+an outer trace or Inductor lowering and its dtype is covered by
+``register_persistent_vec_alignment_specializations`` -- starts off a 16-byte
+base address (``bound.data_ptr() % 16 != 0``; the pointer-alignment
+specialization separates misaligned and aligned bases in the bound-kernel cache
+key), (3) is read as a matmul operand -- the bare name or its
 tile subscript inside a device loop (``x[tile_m, tile_k]``, every index a
 plain name) passed to ``torch.addmm`` / ``baddbmm`` / ``matmul`` / ``mm`` /
-``bmm``, ``hl.dot`` or ``@`` -- and (4) is mentioned nowhere else except
+``bmm``, ``hl.dot`` or ``@`` -- (4) is mentioned nowhere else except
 through such device-loop reads and its logical metadata (``size``,
 ``shape``, ``dtype``, ...): a store, a rebinding, an alias, a view, a host
 subscript (``x[0]`` is a view of the copy), a layout query, a ``return`` or
 any other call would observe the copy as a different tensor or write into
-it instead of the caller's (``_uses_are_benign``). The exception is an
+it instead of the caller's (``_uses_are_benign``), and (5) is distinct from
+and proven storage-disjoint from every tensor leaf of every non-benign host
+argument and every other non-benign input tensor (with
+``register_tensor_alias_specializations`` guarding concrete bindings), and
+``host.body`` references no non-benign global tensor or module-attribute
+global tensor (since globals sit outside ``env.input_sources``) and makes
+no unchecked host calls (callable arguments, global/nested Python helpers,
+or methods on non-tensor objects), so the
+copy inserted at ``host.body[:0]`` cannot hide host-body writes made through
+an alias. The exception is an
 M-contiguous 16-bit A of the kernel's only matmul beside an aligned B at
 most ``CP_ASYNC_MAX_N`` wide, on a 16-byte bound base: the flat one-CTA
 kernel's epilogue warps copy it with ``cp.async`` instead
@@ -43,19 +55,23 @@ kernel's epilogue warps copy it with ``cp.async`` instead
 ``torch.constant_pad_nd`` fills the padded rows and then copies the operand
 into them through PyTorch's generic strided copy: 20 + 65 us for a bf16
 [768, 197, 197] operand on GB300 (394-byte rows), ahead of a 23 us GEMM.
-Where the operand's rows are its unit-stride axis, the generated host code
-instead allocates the padded rows uninitialized and launches a small copy
-kernel emitted into the same module (``lower_host_staged_copies``), which
-writes each row once with 16-byte stores: 23 us there. The pad columns stay
-unwritten: every reader addresses the K-wide slice, whose TensorMap
-zero-fills the K tail itself.
+Where the operand's rows have a small positive last-axis stride (at most 16
+bytes between consecutive elements along the inner axis, so each 32-byte L2
+sector serves at least two elements: strides 1..8 for 16-bit dtypes), the
+generated host code instead allocates the padded rows uninitialized and
+launches a small copy kernel emitted into the same module
+(``lower_host_staged_copies``), which writes each row once with 16-byte
+stores: 23 us there. The pad columns stay unwritten: every reader addresses
+the K-wide slice, whose TensorMap zero-fills the K tail itself.
 """
 
 from __future__ import annotations
 
 import ast
+import builtins
 import dataclasses
 import math
+import types
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -65,6 +81,9 @@ from torch._subclasses.fake_tensor import FakeTensor
 from ..ast_extension import ExtendedAST
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..runtime_tensor_guards import _tensor_alias_sources
+from ..runtime_tensor_guards import register_tensor_alias_specializations
+from ..runtime_tensor_guards import runtime_tensors_have_disjoint_storage
 from ..type_info import TensorType
 from ..zero_fill_kernels import stage_copy_kernel_name
 from . import mma_support
@@ -72,6 +91,7 @@ from .compile_options import compile_options_keyword
 from .cp_async_operand import tcgen05_cp_async_a_strided_layout
 from .full_slice_matmul import _bound_names
 from .full_slice_matmul import _global_value
+from .memory_ops import dtype_has_vec_alignment_specialization
 from .tcgen05_config.knobs import _tcgen05_mma_impl_allowed
 import helion.language as hl
 
@@ -151,14 +171,42 @@ def _tma_aligned(tensor: torch.Tensor) -> bool:
     return unit_strides == 1
 
 
-def _needs_staging(tensor: torch.Tensor) -> int | None:
+def _bound_base_misaligned(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
+    """Whether ``tensor``'s concrete bound argument starts off a 16-byte boundary.
+
+    Skipped for outer-trace bindings (Dynamo / ``make_fx``), Inductor lowering
+    bindings (whose example inputs reflect coarse unaligned-buffer tracking
+    rather than Dynamo capture's storage offsets, so skipping keeps both binds
+    on matching host semantic fingerprints), and tensors whose input source or
+    dtype is not keyed by ``register_persistent_vec_alignment_specializations``
+    (so the bound-kernel cache key always separates misaligned and aligned
+    bases).
+    """
+    if (
+        env._binds_outer_trace_inputs
+        or env._binds_inductor_lowering
+        or env.tensor_input_source(tensor) is None
+        or not dtype_has_vec_alignment_specialization(tensor.dtype)
+    ):
+        return False
+    bound = env.runtime_value_for_tensor(tensor)
+    return (
+        isinstance(bound, torch.Tensor)
+        and not isinstance(bound, FakeTensor)
+        and bound.data_ptr() % _TMA_ALIGNMENT_BYTES != 0
+    )
+
+
+def _needs_staging(
+    tensor: torch.Tensor, *, bound_misaligned: bool = False
+) -> int | None:
     """Pad (in elements of the last axis) when ``tensor`` fails the TMA rule.
 
-    Returns None for tensors the TensorMap proof accepts, whose strides are
-    symbolic, that are not rank 2 or 3, that hold fewer than
-    ``STAGING_MIN_ELEMENTS`` elements, or that broadcast an axis (a stride-0
-    axis: the copy would materialize every repeat). Axes of extent one carry
-    no addressable stride and are ignored.
+    Returns None for tensors the TensorMap proof accepts (including a 16-byte
+    aligned bound base), whose strides are symbolic, that are not rank 2 or 3,
+    that hold fewer than ``STAGING_MIN_ELEMENTS`` elements, or that broadcast
+    an axis (a stride-0 axis: the copy would materialize every repeat). Axes
+    of extent one carry no addressable stride and are ignored.
     """
     # GEMM operands: a matrix or a batch of matrices. Rank-4 attention
     # operands go through the flash matcher, which has its own layout rules.
@@ -175,7 +223,7 @@ def _needs_staging(tensor: torch.Tensor) -> int | None:
         size != 1 and stride == 0 for size, stride in zip(sizes, strides, strict=True)
     ):
         return None
-    if _tma_aligned(tensor):
+    if not bound_misaligned and _tma_aligned(tensor):
         return None
     align_elements = STAGED_ALIGNMENT_BYTES // tensor.element_size()
     # A whole alignment block when the extent is already a multiple: the
@@ -498,6 +546,251 @@ def _cp_async_lhs_names(
     return set()
 
 
+def _collect_tensor_leaves(
+    value: object,
+    out: list[torch.Tensor],
+    visited: set[int] | None = None,
+) -> None:
+    """Collect every ``torch.Tensor`` leaf nested inside a host value."""
+    if isinstance(value, torch.Tensor):
+        out.append(value)
+        return
+    if visited is None:
+        visited = set()
+    obj_id = id(value)
+    if obj_id in visited:
+        return
+    visited.add(obj_id)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _collect_tensor_leaves(item, out, visited)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_tensor_leaves(item, out, visited)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            _collect_tensor_leaves(getattr(value, field.name), out, visited)
+
+
+_SAFE_HOST_BUILTINS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "divmod",
+        "enumerate",
+        "float",
+        "int",
+        "isinstance",
+        "len",
+        "list",
+        "max",
+        "min",
+        "pow",
+        "range",
+        "round",
+        "set",
+        "sorted",
+        "sum",
+        "tuple",
+        "zip",
+    }
+)
+
+
+def _is_tensor_only_container(value: object, visited: set[int] | None = None) -> bool:
+    """Whether ``value`` is a ``torch.Tensor``, safe scalar/metadata value
+    (including symbolic scalars, ``torch.dtype``, ``torch.device``), or a
+    container whose leaves are all such values (no callables or opaque objects)."""
+    if isinstance(
+        value,
+        (
+            torch.Tensor,
+            int,
+            float,
+            bool,
+            str,
+            bytes,
+            type(None),
+            torch.SymInt,
+            torch.SymFloat,
+            torch.SymBool,
+            torch.dtype,
+            torch.device,
+        ),
+    ):
+        return True
+    if visited is None:
+        visited = set()
+    obj_id = id(value)
+    if obj_id in visited:
+        return False
+    visited.add(obj_id)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return all(_is_tensor_only_container(item, visited) for item in value)
+    if isinstance(value, dict):
+        return all(_is_tensor_only_container(item, visited) for item in value.values())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return all(
+            _is_tensor_only_container(getattr(value, f.name), visited)
+            for f in dataclasses.fields(value)
+        )
+    return False
+
+
+def _is_known_safe_module(value: object) -> bool:
+    return isinstance(value, types.ModuleType) and value.__name__.split(".", 1)[0] in (
+        "torch",
+        "helion",
+        "math",
+    )
+
+
+_SAFE_HOST_BUILTIN_IDS = frozenset(
+    id(getattr(builtins, name))
+    for name in _SAFE_HOST_BUILTINS
+    if hasattr(builtins, name)
+)
+
+
+def _is_safe_module_name(value: object) -> bool:
+    mod = getattr(value, "__module__", None)
+    return isinstance(mod, str) and mod.split(".", 1)[0] in (
+        "torch",
+        "helion",
+        "math",
+    )
+
+
+def _is_pure_host_data(value: object, visited: set[int] | None = None) -> bool:
+    """Whether ``value`` is pure non-tensor, non-callable data (primitives,
+    ``torch.dtype``, ``torch.device``, or containers thereof) with cycle guard."""
+    if isinstance(
+        value, (int, float, bool, str, bytes, type(None), torch.dtype, torch.device)
+    ):
+        return True
+    if visited is None:
+        visited = set()
+    obj_id = id(value)
+    if obj_id in visited:
+        return False
+    visited.add(obj_id)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return all(_is_pure_host_data(item, visited) for item in value)
+    if isinstance(value, dict):
+        return all(
+            _is_pure_host_data(k, visited) and _is_pure_host_data(v, visited)
+            for k, v in value.items()
+        )
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return all(
+            _is_pure_host_data(getattr(value, f.name), visited)
+            for f in dataclasses.fields(value)
+        )
+    return False
+
+
+def _has_unchecked_host_call(host: HostFunction, local_names: set[str]) -> bool:
+    """Whether ``host.body`` outside device loops can execute an unchecked
+    callable or read an opaque/callable object into host code.
+
+    By induction over host statements outside ``hl.tile``/``hl.grid`` device
+    loops: if no local function/lambda/class is defined, every loaded parameter
+    holds only tensors or primitives (``_is_tensor_only_container``, covered by
+    the alias proof), and every loaded global resolves to a safe builtin, a
+    ``torch``/``helion``/``math`` module/callable, or pure data
+    (``_is_pure_host_data``), then no unchecked callable or opaque object can
+    enter any local variable, container slot, or call argument before the GEMM.
+
+    Calls inside ``hl.tile``/``hl.grid`` device loops are skipped: device-loop
+    epilogue callables run per tile, where writing to a staged input operand
+    would already race with sibling tiles' reads.
+    """
+    module = ast.Module(body=host.body, type_ignores=[])
+    device_nodes = _device_loop_nodes(module, host, local_names)
+    for node in ast.walk(module):
+        if id(node) in device_nodes:
+            continue
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            return True
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in host.params.arguments:
+                if not _is_tensor_only_container(host.params.arguments[node.id]):
+                    return True
+                continue
+            if node.id in local_names:
+                continue
+            if node.id not in host.fn.__globals__:
+                if node.id in _SAFE_HOST_BUILTINS:
+                    continue
+                bval = getattr(builtins, node.id, None)
+                if bval is not None and _is_pure_host_data(bval):
+                    continue
+                return True
+            val = host.fn.__globals__[node.id]
+            if (
+                id(val) in _SAFE_HOST_BUILTIN_IDS
+                or _is_known_safe_module(val)
+                or _is_safe_module_name(val)
+                or _is_pure_host_data(val)
+            ):
+                continue
+            return True
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                if func.id in local_names:
+                    return True
+                val = _global_value(func, host, local_names)
+                if not (
+                    (val is None and func.id in _SAFE_HOST_BUILTINS)
+                    or id(val) in _SAFE_HOST_BUILTIN_IDS
+                    or _is_safe_module_name(val)
+                ):
+                    return True
+            elif not isinstance(func, ast.Attribute):
+                return True
+    return False
+
+
+def _has_non_benign_global_tensor(host: HostFunction, local_names: set[str]) -> bool:
+    """Whether ``host.body`` references a global tensor (bare name or module
+    attribute chain) that could alias and mutate a staged operand.
+
+    Globals sit outside ``env.input_sources`` (so the bind cache cannot guard
+    them across calls). A bare global tensor is allowed only when all of its
+    uses are benign (``_uses_are_benign``; a read through a non-plain subscript
+    also declines conservatively); any module-attribute chain resolving to a
+    tensor (or a container holding one) declines conservatively.
+    """
+    seen_bare: set[str] = set()
+    for stmt in host.body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name):
+                if node.id in local_names or node.id in seen_bare:
+                    continue
+                seen_bare.add(node.id)
+                gval = _global_value(node, host, local_names)
+                if gval is None:
+                    continue
+                leaves: list[torch.Tensor] = []
+                _collect_tensor_leaves(gval, leaves)
+                if leaves and not _uses_are_benign(host, node.id, local_names):
+                    return True
+            elif isinstance(node, ast.Attribute):
+                gval = _global_value(node, host, local_names)
+                if gval is None:
+                    continue
+                leaves = []
+                _collect_tensor_leaves(gval, leaves)
+                if leaves:
+                    return True
+    return False
+
+
 def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     """Pad TensorMap-unaligned matmul operands on the host; True when rewritten."""
     env = CompileEnvironment.current()
@@ -511,7 +804,12 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     pads = {
         name: pad
         for name, tensor in tensors.items()
-        if (pad := _needs_staging(tensor)) is not None
+        if (
+            pad := _needs_staging(
+                tensor, bound_misaligned=_bound_base_misaligned(env, tensor)
+            )
+        )
+        is not None
     }
     if not pads:
         return False
@@ -519,11 +817,52 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     matmuls = _matmul_operand_roots(host, local_names)
     operands = _matmul_operand_names(matmuls)
     cp_async = _cp_async_lhs_names(env, host, matmuls, tensors, pads)
-    stageable = [
-        name
-        for name in pads
-        if name in operands and _uses_are_benign(host, name, local_names)
-    ]
+    benign_by_name = {
+        name: _uses_are_benign(host, name, local_names) for name in tensors
+    }
+    stageable = [name for name in pads if name in operands and benign_by_name[name]]
+    # A staged copy at ``host.body[:0]`` freezes the operand ahead of every
+    # host statement, so any other tensor referenced non-benignly in the host
+    # body (direct argument, container leaf, or global tensor / module
+    # attribute) that shares storage with ``name`` could have its writes hidden
+    # from the copy. Globals are outside ``env.input_sources`` (so the bind
+    # cache cannot guard them across calls): decline staging whenever the host
+    # body references any non-benign bare global tensor or any module-attribute
+    # global tensor.
+    if stageable and (
+        _has_non_benign_global_tensor(host, local_names)
+        or _has_unchecked_host_call(host, local_names)
+    ):
+        stageable = []
+    checked_disjoint = False
+    if stageable:
+        benign_direct_ids = {
+            id(tensor) for name, tensor in tensors.items() if benign_by_name[name]
+        }
+        non_benign_tensors = [
+            tensor
+            for tensor in env.input_sources
+            if isinstance(tensor, torch.Tensor) and id(tensor) not in benign_direct_ids
+        ]
+        if non_benign_tensors:
+            recordable = _tensor_alias_sources(env)
+            disjoint_stageable: list[str] = []
+            for name in stageable:
+                tensor = tensors[name]
+                if all(
+                    other is not tensor
+                    and tensor.untyped_storage() is not other.untyped_storage()
+                    and (
+                        env._binds_outer_trace_inputs
+                        or runtime_tensors_have_disjoint_storage(
+                            env, tensor, other, recordable
+                        )
+                    )
+                    for other in non_benign_tensors
+                ):
+                    disjoint_stageable.append(name)
+                    checked_disjoint = True
+            stageable = disjoint_stageable
     # A left for the cp.async producer that would have been padded: the
     # producer's envelope is then the only fast one (``validate_cp_async_a_config``).
     env.config_spec.tcgen05.cp_async_a_unstaged = any(
@@ -532,6 +871,8 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     staged = [name for name in stageable if name not in cp_async]
     if not staged:
         return False
+    if checked_disjoint:
+        register_tensor_alias_specializations(env)
     torch_alias = next(
         (
             name
@@ -571,6 +912,11 @@ _STAGE_COPY_THREADS = 256
 _STAGE_COPY_PACKETS = 2
 _STAGE_COPY_CTAS_PER_SM = 8
 _STAGE_COPY_PACKET_BYTES = 16
+# Admit positive inner strides of at most one 16-byte packet between adjacent
+# elements along the inner axis (strides 1..8 for 16-bit dtypes, so each
+# 32-byte L2 cache sector serves >= 2 elements). Larger strides (such as
+# M-major transposed matrices) keep ``constant_pad_nd``'s tiled copy.
+_STAGE_COPY_MAX_INNER_STRIDE_BYTES = _STAGE_COPY_PACKET_BYTES
 # The copy kernel counts packets and element offsets in Int32, with room
 # above the last packet for the grid-stride loop's final step.
 _STAGE_COPY_MAX_OFFSET = 2**30
@@ -627,10 +973,12 @@ def _staging_call(statement: ast.AST) -> tuple[str, ast.Call] | None:
 def _admitted_staged_copy(statement: ast.AST) -> _StagedCopy | None:
     """The staging copy of ``statement`` (a typed host statement the pass
     inserted) when the copy kernel can take it: an operand whose last axis
-    has unit stride (the rows the TensorMap rule failed on), of a dtype the
-    kernel spells, whose packets and element offsets fit Int32. Other
-    staged layouts (an M-major operand re-laid out densely) keep
-    ``constant_pad_nd``."""
+    has a small positive constant stride (at most
+    ``_STAGE_COPY_MAX_INNER_STRIDE_BYTES`` bytes between consecutive elements:
+    misaligned bases, odd row widths, or small-stride slices such as stride 2,
+    3, 4, or 8), of a dtype the kernel spells, whose packets and element
+    offsets fit Int32. Other staged layouts (an M-major operand re-laid out
+    densely) keep ``constant_pad_nd``."""
     if not (
         isinstance(statement, ExtendedAST)
         and statement._compiler_inserted
@@ -662,7 +1010,8 @@ def _admitted_staged_copy(statement: ast.AST) -> _StagedCopy | None:
         leading != 0
         or pad <= 0
         or fake.dtype not in _STAGE_COPY_DTYPES
-        or strides[-1] != 1
+        or strides[-1] < 1
+        or strides[-1] * fake.dtype.itemsize > _STAGE_COPY_MAX_INNER_STRIDE_BYTES
         or any(stride < 0 for stride in strides)
     ):
         return None
@@ -718,6 +1067,22 @@ def stage_copy_kernel_source(name: str, copy: _StagedCopy, *, use_pdl: bool) -> 
         if use_pdl
         else ""
     )
+    col_stride = copy.strides[-1]
+    col_off = "sc_col" if col_stride == 1 else f"sc_col * {col_stride}"
+    j_off = "sc_j" if col_stride == 1 else f"sc_j * {col_stride}"
+    if k % packet == 0:
+        inner_load = (
+            f"                for sc_j in cutlass.range_constexpr({packet}):\n"
+            "                    sc_vals[sc_j, sc_u] = "
+            f"(sc_src.iterator + sc_off + {j_off}).load()\n"
+        )
+    else:
+        inner_load = (
+            f"                for sc_j in cutlass.range_constexpr({packet}):\n"
+            f"                    if sc_col + sc_j < {k}:\n"
+            "                        sc_vals[sc_j, sc_u] = "
+            f"(sc_src.iterator + sc_off + {j_off}).load()\n"
+        )
     return (
         "@cute.kernel\n"
         f"def {name}(sc_src, sc_dst):\n"
@@ -735,11 +1100,8 @@ def stage_copy_kernel_source(name: str, copy: _StagedCopy, *, use_pdl: bool) -> 
         f"            if sc_item < {items}:\n"
         f"                sc_row = sc_item // {packets_per_row}\n"
         f"                sc_col = (sc_item - sc_row * {packets_per_row}) * {packet}\n"
-        f"                sc_off = {row_offset} + sc_col\n"
-        f"                for sc_j in cutlass.range_constexpr({packet}):\n"
-        f"                    if sc_col + sc_j < {k}:\n"
-        "                        sc_vals[sc_j, sc_u] = "
-        "(sc_src.iterator + sc_off + sc_j).load()\n"
+        f"                sc_off = {row_offset} + {col_off}\n"
+        f"{inner_load}"
         f"        for sc_u in {unrolled}:\n"
         f"            sc_item = sc_start + sc_u * {_STAGE_COPY_THREADS}\n"
         f"            if sc_item < {items}:\n"

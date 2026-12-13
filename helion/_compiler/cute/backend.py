@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import TileStrategy
     from ..tile_strategy import VecLaneWrapper
     from .attention_plan import AttentionScorePlan
+    from .cute_mma import _CuteMmaNode
     from .device_state import CuteDeviceFunctionState
     from .lane_loops.statements import LanePlacement
     from .lane_loops.statements import LaneScope
@@ -654,6 +655,26 @@ def _pointwise_grid_thread_dims(
     return dims[0], dims[1], dims[2]
 
 
+def _padded_operand_mma_admitted(fn: DeviceFunction, candidate: _CuteMmaNode) -> bool:
+    """Whether a candidate's resolved ``(bm, bn, bk)`` passes the pure-TMA
+    tcgen05 gate when it requires pure tcgen05 TMA (bounds-padded,
+    hierarchical-K, or singleton-0 operand/output view)."""
+    from .cute_mma import _tcgen05_padded_operand_planned
+
+    if not candidate.operands.requires_pure_tma_tcgen05:
+        return True
+    op = candidate.operands
+    bm = fn.resolved_block_size(op.m_block_id)
+    bn = fn.resolved_block_size(op.n_block_id)
+    bk = fn.resolved_block_size(op.k_block_id)
+    return (
+        isinstance(bm, int)
+        and isinstance(bn, int)
+        and isinstance(bk, int)
+        and _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+    )
+
+
 def _detect_mma_loop(
     fn: DeviceFunction,
     block_ids: list[int],
@@ -714,6 +735,8 @@ def _detect_mma_loop(
                 and candidate.operands.k_block_id in block_ids
                 and (candidate.with_acc or candidate.is_dot)
             ):
+                if not _padded_operand_mma_admitted(fn, candidate):
+                    continue
                 return True
     return False
 
@@ -929,6 +952,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_grouped_dual_b_planned
     from .cute_mma import _tcgen05_k_parts_planned
     from .cute_mma import _tcgen05_member_group_planned
+    from .cute_mma import _tcgen05_padded_operand_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
@@ -1037,7 +1061,7 @@ def _detect_specialized_mma_loop(
     if not isinstance(bk, int):
         return False
     # Ragged batched tiles take the flat one-CTA tcgen05 pipeline (TMA
-    # zero-fill, predicated stores) or the persistent CTA pairs' TMA producer
+    # zero-fill, predicated stores) or a role-local persistent TMA producer
     # (``_ragged_batched_tcgen05_config``); the launch geometry must agree
     # with ``plan_tcgen05_pipeline``'s admission or the MMA warp never exists.
     candidates = [
@@ -1113,6 +1137,20 @@ def _detect_specialized_mma_loop(
             continue
         if candidate.grouped_dual_b_chains and not _tcgen05_grouped_dual_b_planned(
             fn, candidate, bm=bm, bn=bn, bk=cand_bk
+        ):
+            continue
+        if candidate.operands.requires_pure_tma_tcgen05 and (
+            not _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=cand_bk)
+            or (
+                lhs_val.dtype == torch.float32
+                and _tcgen05_fp32_lowering_blocked(
+                    fn.codegen,
+                    node,
+                    lhs_operand=candidate.operands.lhs,
+                    rhs_operand=candidate.operands.rhs,
+                    config=config,
+                )
+            )
         ):
             continue
         if lhs_val.dtype == torch.int8 and (
@@ -1621,6 +1659,8 @@ def _loop_may_use_mma(
             and not candidate.requires_scalar_fallback
             and (candidate.with_acc or candidate.is_dot)
         ):
+            if not _padded_operand_mma_admitted(fn, candidate):
+                continue
             return True
     return False
 
@@ -2202,6 +2242,12 @@ class CuteBackend(Backend):
     def binds_inductor_call_facts(self) -> bool:
         # The layout proofs read base residues, the dispatch guards and the
         # traced strides (``keyed_hint``, ``traced_strides_hold``).
+        return True
+
+    @property
+    def isolates_unaligned_lowering_binds(self) -> bool:
+        # Unaligned lowering examples skip runtime-only bound-base staging
+        # so they match Dynamo capture without polluting eager cache entries.
         return True
 
     def render_checked_static_aot(
@@ -3075,8 +3121,8 @@ class CuteBackend(Backend):
             are independent and compile to a more efficient layout on
             the CuTe backend.
           * ``stage_unaligned_matmul_operands`` pads matmul operands whose
-            strides fail the TensorMap proof through a host copy so the
-            tcgen05 pipeline keeps its TMA producers.
+            strides or bound base pointers fail the TensorMap proof through
+            a host copy so the tcgen05 pipeline keeps its TMA producers.
         """
         from .online_to_3pass import rewrite_online_to_3pass
 
@@ -6510,7 +6556,10 @@ class CuteBackend(Backend):
 
         recorded_tcgen05_block_shape = device_function.cute_state.tcgen05.block_shape
         specialized_root_tcgen05 = recorded_tcgen05_block_shape is not None or (
-            _kernel_specialized_mma_impl(device_function, config=device_function.config)
+            bool(device_function.cute_state.tcgen05.matmul_fx_nodes)
+            and _kernel_specialized_mma_impl(
+                device_function, config=device_function.config
+            )
             == "tcgen05"
             and root_static_dims != (1, 1, 1)
             and root_static_threads <= MAX_THREADS_PER_BLOCK

@@ -308,6 +308,32 @@ def _output_global_shape_from_store(
     return tuple(tensor_val.shape) if tensor_val is not None else None
 
 
+def unwrap_terminal_transpose_2d(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, bool]:
+    """If ``node`` is a 2-D transpose (``aten.permute([1, 0])`` or 2-D
+    ``aten.t``), return ``(inner, True)``; otherwise ``(node, False)``."""
+    if node.op != "call_function":
+        return node, False
+    if (
+        node.target is torch.ops.aten.permute.default
+        and len(node.args) == 2
+        and isinstance(node.args[0], torch.fx.Node)
+        and isinstance(node.args[1], (list, tuple))
+        and list(node.args[1]) == [1, 0]
+    ):
+        return node.args[0], True
+    if (
+        node.target is torch.ops.aten.t.default
+        and len(node.args) == 1
+        and isinstance(node.args[0], torch.fx.Node)
+        and isinstance(node.args[0].meta.get("val"), torch.Tensor)
+        and node.args[0].meta["val"].ndim == 2
+    ):
+        return node.args[0], True
+    return node, False
+
+
 def analyze_tcgen05_matmul_store_chains(
     graphs: Sequence[GraphInfo],
     matmul_fx_node: torch.fx.Node,
@@ -348,9 +374,12 @@ def analyze_tcgen05_matmul_store_chains(
                 inner_outputs_by_graph_id=inner_outputs,
             ):
                 continue
+            unwrapped_store_value, is_store_transposed = unwrap_terminal_transpose_2d(
+                store_value
+            )
             analyzed = analyze_tcgen05_unary_epilogue_chain(
                 None,
-                store_value,
+                unwrapped_store_value,
                 output_global_shape=_output_global_shape_from_store(store_node),
                 store_index_nodes=store_tile_index_nodes(store_node),
                 target_fx_nodes=target_fx_nodes,
@@ -361,6 +390,10 @@ def analyze_tcgen05_matmul_store_chains(
             chain, anchor = analyzed
             if anchor is not matmul_fx_node:
                 return None
+            if is_store_transposed:
+                if chain.auxiliary_tensor_loads:
+                    return None
+                chain = dataclasses.replace(chain, store_transposed=True)
             analyzed_stores.append((store_node, chain))
     if not analyzed_stores:
         return None
