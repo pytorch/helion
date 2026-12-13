@@ -98,6 +98,7 @@ def _run_swap_ab(
     block_sizes: list[int],
     pid_type: str = "persistent_interleaved",
     ab_stages: int = 4,
+    cluster_m: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     bound = kernel._bind_isolated(args)
     cfg = dict(bound.config_spec.default_config().config) | {
@@ -106,6 +107,7 @@ def _run_swap_ab(
         "tcgen05_persistence_model": (
             "non_persistent" if pid_type == "flat" else "static_persistent"
         ),
+        "tcgen05_cluster_m": cluster_m,
         "tcgen05_ab_stages": ab_stages,
         TCGEN05_SWAP_AB_CONFIG_KEY: True,
     }
@@ -423,3 +425,23 @@ def test_swap_ab_fp8_decode_epilogues() -> None:
         torch.bfloat16
     )
     torch.testing.assert_close(got_dot, ref_dot, rtol=1e-2, atol=2e-2)
+
+
+def test_swap_ab_m64_two_cta_whole_and_partial_n() -> None:
+    """M=64 16-bit wide-N swapped 2-CTA 128x64x128 ab=8 (both whole N % 128 == 0
+    and partial-64-row N % 128 == 64 like N=30528)."""
+    torch.manual_seed(9)
+    for n_dim in (8192, 8256):
+        x64 = torch.randn((64, 1024), device=DEVICE, dtype=torch.bfloat16) * 0.1
+        b64 = torch.randn((n_dim, 1024), device=DEVICE, dtype=torch.bfloat16).T * 0.1
+        got64 = _run_swap_ab(
+            _plain_mm,
+            (x64, b64),
+            block_sizes=[64, 128, 128],
+            ab_stages=8,
+            cluster_m=2,
+        )
+        assert isinstance(got64, torch.Tensor)
+        torch.testing.assert_close(
+            got64, (x64.float() @ b64.float()).to(x64.dtype), rtol=2e-2, atol=2e-2
+        )

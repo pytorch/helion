@@ -2957,6 +2957,8 @@ class CuteBackend(Backend):
     ) -> bool:
         # Detect MMA-compatible K-loops: device loops containing addmm/mm
         # with float16/bfloat16 operands.
+        from .cute_simt_gemv import detect_simt_gemv
+        from .cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
         from .cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
         from .cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
         from .cute_warp_mma_gemm import detect_warp_mma_gemm
@@ -2967,6 +2969,8 @@ class CuteBackend(Backend):
             # a kernel that is not the plain GEMM it lowers fails
             # closed with the reason instead of running tcgen05.
             return detect_warp_mma_gemm(fn, block_ids, config=config)
+        if config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_SIMT_GEMV:
+            return detect_simt_gemv(fn, block_ids, config=config)
         if _detect_attention_mma_loop(fn, block_ids, config=config):
             # Fused tcgen05 flash-attention: suppress synthetic lane
             # loops (mma_mode) and run a single 128-thread warpgroup
@@ -6886,12 +6890,17 @@ class CuteBackend(Backend):
             return StagedProjectionProgramIDs(fn)
         if not pid_type.startswith("persistent"):
             return None
+        from .cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
         from .cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
         from .cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 
-        # The register-MMA family owns the whole body (one CTA per tile); the
-        # tcgen05 persistent scheduler would need a tcgen05 plan it never gets.
-        if fn.config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+        # The register-MMA and SIMT-GEMV families own the whole body (one CTA
+        # per tile); the tcgen05 persistent scheduler would need a tcgen05 plan
+        # it never gets.
+        if fn.config.get(WARP_MMA_FAMILY_KEY) in (
+            MATMUL_FAMILY_WARP_MMA,
+            MATMUL_FAMILY_SIMT_GEMV,
+        ):
             return None
         if _kernel_specialized_mma_impl(fn, config=fn.config) != "tcgen05":
             return None

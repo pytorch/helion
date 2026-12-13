@@ -596,6 +596,7 @@ class CuteTcgen05Config:
         # floors, which ``_normalize_warp_mma_family`` clamps back to the
         # recorded tcgen05 floors for tcgen05-family configs.
         self.warp_mma_admitted: bool = False
+        self.simt_gemv_admitted: bool = False
         # The grouped row-union kernel (``static_shapes=False``) has no
         # compile-time extents: the family is admitted on the first binding's
         # (m, n, k) hints, which codegen specializes under shape guards like

@@ -15,6 +15,7 @@ from helion._compiler.cute.tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import mm_acc_stats
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -267,10 +268,89 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
                 )
                 bound.config_spec.normalize(cfg, _fix_invalid=False)
 
-        # Ineligible cases: M >= 64, N/K not divisible by 64, fp32,
-        # column-major A, and batched rank-3.
+        # M=64 16-bit wide-N shapes (N >= 8192, both N % 128 == 0 and partial
+        # 64-row N % 128 == 64 like 30528) admit swapped 2-CTA 128x64x{128,64}
+        # seeds (surviving ConfigGeneration.seed_flat_config_pairs / repair)
+        # while keeping default_config() plain (swap_ab=False, cluster_m=1);
+        # narrower M=64 (N < 8192) stays completely ineligible (zero search
+        # overhead), and M < 64 refuses cluster_m=2 while M=64 refuses cm=1.
+        for n_wide, k_wide in ((28672, 4096), (30528, 768)):
+            b64 = _bind_plain(m=64, n=n_wide, k=k_wide)
+            assert surface.dense_swap_ab_search_enabled(b64.config_spec.tcgen05)
+            dc64 = b64.config_spec.default_config()
+            assert dc64.config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is not True
+            sw64 = [
+                s
+                for s in b64.config_spec.compiler_seed_configs
+                if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is True
+            ]
+            assert sw64 and sw64[0].config["tcgen05_cluster_m"] == 2
+            assert sw64[0].config["block_sizes"] == [64, 128, 128]
+            assert sw64[0].config["tcgen05_ab_stages"] == 8
+            for seed in sw64:
+                cfg64 = dict(dc64.config) | dict(seed.config)
+                b64.config_spec.normalize(dict(cfg64), _fix_invalid=False)
+                b64.config_spec.normalize(cfg64, _fix_invalid=True)
+                assert cfg64[TCGEN05_SWAP_AB_CONFIG_KEY] is True
+                assert cfg64["tcgen05_cluster_m"] == 2
+                assert cfg64["tcgen05_ab_stages"] == seed.config["tcgen05_ab_stages"]
+            # Autotuner seed transfer preserves 2-CTA cluster_m=2 and ab=8.
+            flat_pairs = ConfigGeneration(b64.config_spec).seed_flat_config_pairs()
+            assert any(
+                cfg.config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is True
+                and cfg.config.get("tcgen05_cluster_m") == 2
+                and cfg.config.get("tcgen05_ab_stages") == 8
+                and cfg.config["block_sizes"] == [64, 128, 128]
+                for _flat, cfg in flat_pairs
+            )
+            # Generated code uses role-local CtaGroup.TWO (128, 64, 128) + TMA store.
+            src64 = b64.to_code(sw64[0])
+            assert "CtaGroup.TWO" in src64
+            assert "tcgen05_role_local_0" in src64
+            assert "make_smem_layout_a(tiled_mma, (128, 64, 128)" in src64
+            assert "_helion_tcgen05_persistent_total_tiles" not in src64
+            # Plain cm=2 repairs to cm=1; M=64 swapped cm=1 is strictly refused.
+            plain_cm2 = dict(dc64.config) | {
+                TCGEN05_SWAP_AB_CONFIG_KEY: False,
+                "tcgen05_cluster_m": 2,
+            }
+            b64.config_spec.normalize(plain_cm2, _fix_invalid=True)
+            assert plain_cm2["tcgen05_cluster_m"] == 1
+            with pytest.raises(helion.exc.InvalidConfig, match="2-CTA"):
+                b64.config_spec.normalize(
+                    dict(dc64.config)
+                    | {
+                        "block_sizes": [64, 64, 128],
+                        "pid_type": "persistent_interleaved",
+                        "tcgen05_persistence_model": "static_persistent",
+                        "tcgen05_cluster_m": 1,
+                        TCGEN05_SWAP_AB_CONFIG_KEY: True,
+                    },
+                    _fix_invalid=False,
+                )
+        # Strict validator rejects 2-CTA swapped below M=64 (M=56 > 48 uses dense_swap_ab).
+        b56 = _bind_plain(m=56, n=4096, k=4096)
+        assert surface.dense_swap_ab_search_enabled(b56.config_spec.tcgen05)
+        with pytest.raises(helion.exc.InvalidConfig, match="one-CTA"):
+            b56.config_spec.normalize(
+                dict(b56.config_spec.default_config().config)
+                | {
+                    "block_sizes": [64, 128, 128],
+                    "pid_type": "persistent_interleaved",
+                    "tcgen05_persistence_model": "static_persistent",
+                    "tcgen05_cluster_m": 2,
+                    "tcgen05_split_k": 1,
+                    TCGEN05_SWAP_AB_CONFIG_KEY: True,
+                },
+                _fix_invalid=False,
+            )
+
+        # Ineligible cases: M > 64, narrower M=64 (N < 8192), M=64 FP8, N/K not
+        # divisible by 64, fp32, column-major A, and batched rank-3.
         for kwargs in (
+            {"m": 65, "n": 8192, "k": 4096},
             {"m": 64, "n": 4096, "k": 4096},
+            {"m": 64, "n": 1024, "k": 1024},
             {"m": 128, "n": 4096, "k": 4096},
             {"m": 1, "n": 96, "k": 4096},
             {"m": 1, "n": 4096, "k": 96},
@@ -279,6 +359,17 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
         ):
             bound = _bind_plain(**kwargs)
             assert not surface.dense_swap_ab_search_enabled(bound.config_spec.tcgen05)
+            if kwargs["m"] == 64:
+                assert (
+                    TCGEN05_SWAP_AB_CONFIG_KEY not in bound.config_spec._flat_fields()
+                )
+        fp8_m64 = _fp8_mm._bind_isolated(
+            (
+                torch.empty((64, 4096), dtype=torch.float8_e4m3fn),
+                torch.empty((8192, 4096), dtype=torch.float8_e4m3fn).T,
+            )
+        )
+        assert not surface.dense_swap_ab_search_enabled(fp8_m64.config_spec.tcgen05)
 
         # Accumulating hl.dot(..., acc=acc) is eligible for both 16-bit and
         # K-major FP8 e4m3; non-accumulating hl.dot(a, b) is not.
@@ -830,3 +921,183 @@ def test_dense_swap_ab_refuses_taller_destination_and_device_if() -> None:
         assert branched.config_spec.tcgen05.search_enabled
         assert not branched.config_spec.tcgen05.dense_swap_ab_eligible
         assert not surface.dense_swap_ab_search_enabled(branched.config_spec.tcgen05)
+
+
+def test_dense_swap_ab_caps_bm_when_m_fits_min_tile() -> None:
+    """When M <= min swapped tile (8 for 16-bit, 16 for FP8), larger bm values
+    only pad empty rows and are refused strictly / repaired to min tile."""
+    with gb300_target(), forbid_cuda_work():
+        for m_val in (1, 5):
+            bound = _plain_mm._bind_isolated(
+                (
+                    torch.empty((m_val, 4096), dtype=torch.bfloat16),
+                    torch.empty((6144, 4096), dtype=torch.bfloat16).T,
+                )
+            )
+            seed = next(
+                s
+                for s in bound.config_spec.compiler_seed_configs
+                if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
+            )
+            valid = dict(bound.config_spec.default_config().config) | dict(seed.config)
+            bound.config_spec.normalize(valid, _fix_invalid=False)
+            assert valid["block_sizes"][0] == 8
+            bad = dict(valid) | {
+                "block_sizes": [16, valid["block_sizes"][1], valid["block_sizes"][2]]
+            }
+            assert (
+                repair.dense_swap_ab_refusal(bound.config_spec.tcgen05, bad) is not None
+            )
+            with pytest.raises(exc.InvalidConfig):
+                bound.config_spec.normalize(dict(bad), _fix_invalid=False)
+            repaired = dict(bad)
+            bound.config_spec.normalize(repaired, _fix_invalid=True)
+            assert repaired[TCGEN05_SWAP_AB_CONFIG_KEY] is True
+            assert repaired["block_sizes"][0] == 8
+
+        # M > 8 still admits bm=16.
+        bound_m16 = _plain_mm._bind_isolated(
+            (
+                torch.empty((16, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+            )
+        )
+        seed_m16 = next(
+            s
+            for s in bound_m16.config_spec.compiler_seed_configs
+            if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
+        )
+        ok_m16 = dict(bound_m16.config_spec.default_config().config) | dict(
+            seed_m16.config
+        )
+        ok_m16["block_sizes"] = [16, ok_m16["block_sizes"][1], ok_m16["block_sizes"][2]]
+        bound_m16.config_spec.normalize(ok_m16, _fix_invalid=False)
+        assert ok_m16["block_sizes"][0] == 16
+
+        # FP8 M=16 caps bm to 16 (refuses bm=32 strictly, repairs to 16).
+        bound_fp8 = _fp8_rowwise_mm._bind_isolated(
+            (
+                torch.empty((16, 256), dtype=torch.float8_e4m3fn),
+                torch.empty((256, 256), dtype=torch.float8_e4m3fn).T,
+                torch.empty((16,), dtype=torch.float32),
+                torch.empty((256,), dtype=torch.float32),
+            )
+        )
+        seed_fp8 = next(
+            s
+            for s in bound_fp8.config_spec.compiler_seed_configs
+            if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
+        )
+        valid_fp8 = dict(bound_fp8.config_spec.default_config().config) | dict(
+            seed_fp8.config
+        )
+        bound_fp8.config_spec.normalize(valid_fp8, _fix_invalid=False)
+        bad_fp8 = dict(valid_fp8) | {
+            "block_sizes": [
+                32,
+                valid_fp8["block_sizes"][1],
+                valid_fp8["block_sizes"][2],
+            ]
+        }
+        assert (
+            repair.dense_swap_ab_refusal(bound_fp8.config_spec.tcgen05, bad_fp8)
+            is not None
+        )
+        with pytest.raises(exc.InvalidConfig):
+            bound_fp8.config_spec.normalize(dict(bad_fp8), _fix_invalid=False)
+        repaired_fp8 = dict(bad_fp8)
+        bound_fp8.config_spec.normalize(repaired_fp8, _fix_invalid=True)
+        assert repaired_fp8[TCGEN05_SWAP_AB_CONFIG_KEY] is True
+        assert repaired_fp8["block_sizes"][0] == 16
+
+
+def test_simt_gemv_admission_codegen_and_roundtrip() -> None:
+    """Skinny M<=4 K-major 16-bit plain dense GEMMs admit cute_matmul_family='simt_gemv',
+    round-trip through ConfigGeneration, emit L2::evict_first weight loads and warp
+    reductions, and decline ineligible shapes (M>4, row-major B, small K, aux)."""
+    bf = torch.bfloat16
+    with gb300_target(), forbid_cuda_work():
+        for m_val, k_val, want_bm, want_loop in (
+            (1, 4096, 1, "cutlass.range_constexpr(16)"),
+            (3, 4096, 4, "cutlass.range_constexpr(16)"),
+            (4, 8192, 4, "unroll=4"),
+        ):
+            bound = _plain_mm._bind_isolated(
+                (
+                    torch.empty((m_val, k_val), dtype=bf),
+                    torch.empty((6144, k_val), dtype=bf).T,
+                )
+            )
+            assert bound.config_spec.tcgen05.simt_gemv_admitted
+            gv_seeds = [
+                s
+                for s in bound.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            ]
+            assert len(gv_seeds) == 3
+            assert gv_seeds[0].config["block_sizes"][:2] == [want_bm, 4]
+            src = bound.to_code(gv_seeds[0])
+            assert "_cute_simt_gemv_ld16_evict_first" in src
+            assert "cute.arch.warp_reduction_sum" in src
+            assert "block=(32, 4, 1)" in src
+            assert "cute.arch.griddepcontrol_wait()" in src
+            assert "_helion_cute_use_pdl = True" in src
+            assert "_helion_cute_compiled_dtypes" in src
+            assert "'held_strides':" in src
+            assert "cutlass.Int64(" in src
+            assert want_loop in src
+            gen = ConfigGeneration(bound.config_spec)
+            rt = gen.unflatten(gen.flatten(gv_seeds[0]))
+            assert rt.config["cute_matmul_family"] == "simt_gemv"
+            assert rt.config["block_sizes"] == gv_seeds[0].config["block_sizes"]
+
+        # Strict normalize refuses invalid simt_gemv tile (bn=16) and repairs cleanly.
+        b1 = _plain_mm._bind_isolated(
+            (torch.empty((1, 4096), dtype=bf), torch.empty((6144, 4096), dtype=bf).T)
+        )
+        bad_gv = dict(b1.config_spec.default_config().config) | {
+            "cute_matmul_family": "simt_gemv",
+            "block_sizes": [1, 16, 128],
+            "pid_type": "flat",
+        }
+        with pytest.raises(exc.InvalidConfig):
+            b1.config_spec.normalize(dict(bad_gv), _fix_invalid=False)
+        b1.config_spec.normalize(bad_gv, _fix_invalid=True)
+        assert bad_gv["cute_matmul_family"] == "simt_gemv"
+        assert bad_gv["block_sizes"][:2] == [1, 4]
+
+        # Ineligible cases decline simt_gemv cleanly.
+        assert not _plain_mm._bind_isolated(
+            (torch.empty((8, 4096), dtype=bf), torch.empty((6144, 4096), dtype=bf).T)
+        ).config_spec.tcgen05.simt_gemv_admitted
+        assert not _plain_mm._bind_isolated(
+            (torch.empty((1, 128), dtype=bf), torch.empty((6144, 128), dtype=bf).T)
+        ).config_spec.tcgen05.simt_gemv_admitted
+        assert not _plain_mm._bind_isolated(
+            (torch.empty((1, 4096), dtype=bf), torch.empty((4096, 6144), dtype=bf))
+        ).config_spec.tcgen05.simt_gemv_admitted
+        b_aux = _bias_silu_mm._bind_isolated(
+            (
+                torch.empty((1, 4096), dtype=bf),
+                torch.empty((6144, 4096), dtype=bf).T,
+                torch.empty((6144,), dtype=bf),
+            )
+        )
+        assert not b_aux.config_spec.tcgen05.simt_gemv_admitted
+        # Declined aux kernel must keep untouched tcgen05 M/N floors (never
+        # lowered to simt_gemv's 1 / 2).
+        m_bid, n_bid, _k_bid = b_aux.config_spec.tcgen05.matmul_block_ids
+        assert b_aux.config_spec.block_sizes.block_id_lookup(m_bid).min_size == 8
+        assert (
+            b_aux.config_spec.block_sizes.block_id_lookup(n_bid).min_size
+            == b_aux.config_spec.tcgen05.tcgen05_min_search_n
+        )
+        assert b_aux.config_spec.block_sizes.block_id_lookup(n_bid).min_size >= 8
+        aux_cfg = dict(b_aux.config_spec.default_config().config) | {
+            "block_sizes": [1, 2, 64]
+        }
+        b_aux.config_spec.normalize(aux_cfg, _fix_invalid=True)
+        assert aux_cfg["block_sizes"][0] >= 8
+        assert (
+            aux_cfg["block_sizes"][1] >= b_aux.config_spec.tcgen05.tcgen05_min_search_n
+        )
