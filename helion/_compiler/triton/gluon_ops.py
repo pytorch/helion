@@ -1538,14 +1538,32 @@ def tmem_dot(
     own=None,
     TAIL=None,
     TAIL_INDEX=0,
+    KEEP: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    LAST=None,
 ):
     """``tm += a @ b`` (``=`` while ``fresh``), arriving on ``done[count % S]``
     and on ``own`` (its restages' barrier beside a ring channel's); with
     ``SYNC`` it waits for the MMA.  A tail step (``TAIL_INDEX`` >= 0) reads A
-    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``).  Its
-    operands, for the wait that frees them (``acc_get``)."""
+    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``).  A
+    packed group's MMA (``gluon_ring._pack_loops``) frees its slot only as the
+    group's last (``LAST``), whose commit covers the group's earlier MMAs; those
+    (``KEEP``) arrive on no barrier.  Its operands, for the wait that frees them
+    (``acc_get``)."""
     s = count % S
-    if TAIL is not None:
+    if LAST is not None:
+        gl.static_assert(TAIL is None and own is None and not SYNC)
+        tcgen05_mma(
+            a,
+            b,
+            tm,
+            use_acc=fresh == 0,
+            mbarriers=[done.index(s)],
+            mbarrier_preds=[LAST],
+        )
+    elif KEEP:
+        gl.static_assert(TAIL is None and own is None and not SYNC)
+        tcgen05_mma(a, b, tm, use_acc=fresh == 0)
+    elif TAIL is not None:
         # (A tail's dot issues from the MMA partition: no restage barrier.)
         gl.static_assert(own is None)
         if TAIL_INDEX >= 0:

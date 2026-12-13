@@ -62,6 +62,8 @@ from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
 from helion._testing.gluon_kernels import step_scaled_mm
+from helion._testing.gluon_kernels import wide_mm_then_paired_attention
+from helion._testing.gluon_kernels import wide_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wx_of_scaled_x
 from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.timeline_checks import check_written
@@ -3464,6 +3466,99 @@ class TestGluonRing(TestCase):
         self.assertIn("carry_ready(", code)
         self.assertTrue(torch.equal(outs[0], outs[1]))
         torch.testing.assert_close(outs[1], expected, rtol=2e-2, atol=2e-2)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_packed_loop(self) -> None:
+        """Two attention steps a slot (``gluon_ring._pack_loops``), the last
+        group of an odd count of steps one step: each group's expect counts its
+        steps, and two slots suffice with C5 (the producer fills a group before
+        it opens the next)."""
+        x = torch.randn([128, 512], device=DEVICE, dtype=torch.bfloat16) / 8
+        w = torch.randn([256, 512], device=DEVICE, dtype=torch.bfloat16) / 8
+        q = torch.randn([128, 64], device=DEVICE, dtype=torch.bfloat16)
+        for pairs in (1, 4, 5):
+            k, v = (
+                torch.randn([pairs, 2, 64, 64], device=DEVICE, dtype=torch.bfloat16)
+                for _ in range(2)
+            )
+            code, (y, out) = code_and_output(
+                wide_mm_then_paired_attention,
+                (x, w, q, k, v),
+                block_sizes=[128, 128, 128],
+                range_warp_specializes=[None, True, None, True],
+                cross_loop_mma_issue=["body", "mma"],
+                **RING,
+            )
+            s = q.float() @ k.flatten(0, 2).float().T
+            p = torch.exp2(s - s.amax(1, keepdim=True))
+            expected = (
+                p.bfloat16().float() @ v.flatten(0, 2).float() / p.sum(1)[:, None]
+            )
+            with self.subTest(pairs=pairs):
+                self.assertIn("PACK=2", code)
+                torch.testing.assert_close(
+                    y, w.float() @ x.float().T, atol=1e-2, rtol=1e-2
+                )
+                torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+        # A runtime trip count: pairs ``lo`` to ``hi`` of 8 (none at lo == hi).
+        k, v = (
+            torch.randn([8, 2, 64, 64], device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(2)
+        )
+        for lo, hi in ((0, 1), (1, 6), (2, 6), (0, 8), (3, 3)):
+            bounds = torch.tensor([lo, hi], device=DEVICE, dtype=torch.int32)
+            code, (y, out) = code_and_output(
+                wide_mm_then_ranged_attention,
+                (x, w, q, k, v, bounds),
+                block_sizes=[128, 128, 128],
+                range_warp_specializes=[None, True, None, True],
+                cross_loop_mma_issue=["body", "mma"],
+                **RING,
+            )
+            if lo == hi:  # (no keys: a 0 / 0 softmax)
+                expected = torch.full_like(out, float("nan"))
+            else:
+                s = q.float() @ k[lo:hi].flatten(0, 2).float().T
+                p = torch.exp2(s - s.amax(1, keepdim=True))
+                expected = (
+                    p.bfloat16().float()
+                    @ v[lo:hi].flatten(0, 2).float()
+                    / p.sum(1)[:, None]
+                )
+            with self.subTest(lo=lo, hi=hi):
+                self.assertIn("PACK=2", code)
+                torch.testing.assert_close(
+                    y, w.float() @ x.float().T, atol=1e-2, rtol=1e-2
+                )
+                torch.testing.assert_close(
+                    out, expected, atol=2e-2, rtol=2e-2, equal_nan=lo == hi
+                )
+        # A kernel of int64 indices: its loop variable and bounds are int64.
+        wide = helion.kernel(
+            wide_mm_then_ranged_attention.fn,
+            static_shapes=True,
+            backend="gluon",
+            ignore_warnings=[helion.exc.FastMathUnused],
+            index_dtype=torch.int64,
+        )
+        bounds = torch.tensor([1, 6], device=DEVICE, dtype=torch.int32)
+        code, (y, out) = code_and_output(
+            wide,
+            (x, w, q, k, v, bounds),
+            block_sizes=[128, 128, 128],
+            range_warp_specializes=[None, True, None, True],
+            cross_loop_mma_issue=["body", "mma"],
+            **RING,
+        )
+        s = q.float() @ k[1:6].flatten(0, 2).float().T
+        p = torch.exp2(s - s.amax(1, keepdim=True))
+        expected = (
+            p.bfloat16().float() @ v[1:6].flatten(0, 2).float() / p.sum(1)[:, None]
+        )
+        self.assertIn("PACK=2", code)
+        torch.testing.assert_close(y, w.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

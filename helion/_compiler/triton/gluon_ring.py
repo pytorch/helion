@@ -195,6 +195,22 @@ def ring_index(ring, s, S: gl.constexpr, BOX: gl.constexpr):
     return ring.index(s * (ring.shape[0] // S) + BOX)
 
 
+# A packed loop (``_pack_loops``) holds ``PACK`` iterations a slot, iteration
+# ``J`` of the group at boxes ``BOX + J * STRIDE``; the group (``N``
+# iterations, the last group's fewer) is one step, which only its first
+# iteration waits for, expects (``NBYTES`` an iteration) or skips.
+
+
+@gluon.jit
+def _expect(full, NBYTES: gl.constexpr, PACK: gl.constexpr, J, N):
+    """A step's expect: a packed group's ``N`` iterations at its first."""
+    if PACK == 1:
+        mbarrier.expect(full, NBYTES)
+    else:
+        for n in gl.static_range(1, PACK + 1):
+            mbarrier.expect(full, NBYTES * n, pred=(J == 0) & (n == N))
+
+
 @gluon.jit
 def ring_acquire(
     ring,
@@ -209,13 +225,17 @@ def ring_acquire(
     BOX: gl.constexpr,
     TAGGED=None,
     WAIT: gl.constexpr = True,  # pyrefly: ignore [bad-function-definition]
+    J=0,
+    N=1,
+    PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
+    STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
 ):
     """Consumer side of a ring load (the producer's ``ring_put`` arguments): the
     step's filled slot; only a partition's first acquire of a step waits."""
     s = step % S
     if WAIT:
-        mbarrier.wait(full.index(s), (step // S) & 1)
-    return ring_index(ring, s, S, BOX)  # pyrefly: ignore [bad-argument-count]
+        mbarrier.wait(full.index(s), (step // S) & 1, pred=J == 0)
+    return ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
 
 
 @gluon.jit
@@ -231,6 +251,10 @@ def ring_put(
     NBYTES: gl.constexpr,
     BOX: gl.constexpr,
     HEAD=True,
+    J=0,
+    N=1,
+    PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
+    STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
 ):
     """Producer side: ``FIRST`` (the group's first operand of the step) waits for
     the slot and arrives on the full barrier expecting the group's ``NBYTES``.
@@ -238,13 +262,13 @@ def ring_put(
     only arrives."""
     s = step % S
     if FIRST:
-        mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1)
+        mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1, pred=J == 0)
         if HEAD:
-            mbarrier.expect(full.index(s), NBYTES)
+            _expect(full.index(s), NBYTES, PACK, J, N)  # pyrefly: ignore [bad-argument-count]
         else:
             mbarrier.arrive(full.index(s))
     if HEAD:
-        slot = ring_index(ring, s, S, BOX)  # pyrefly: ignore [bad-argument-count]
+        slot = ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
         tma.async_load(desc, coords, full.index(s), slot)  # pyrefly: ignore [missing-attribute]
 
 
@@ -449,39 +473,48 @@ def ring_put_paced(
     fill,
     K: gl.constexpr,
     HEAD=True,
+    J=0,
+    N=1,
+    PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
+    STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
 ):
     """``ring_put`` of the weight producer's paced first fill beside gated producers
     (``fill``): a step of the run lands on a pace barrier and issues once the step K
     back landed, forwarding that arrival to its full barrier.  A tail step (not
-    ``HEAD``) ends the run.  Returns ``(paced, run)``."""
+    ``HEAD``) ends the run.  Returns ``(paced, run)``.  A packed group
+    (``PACK``) is one step of the run, which its first iteration paces."""
     s = step % S
     lead = (step < S - 1) & fill & HEAD
+    start = J == 0
+    n = paced - 1
     if FIRST:
-        if lead:
-            _pace_forward(full, pace, step, S, paced, run, K, False)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
-        else:
-            _pace_forward(full, pace, step, S, paced, run, K, True)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
-        mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1)
-    slot = ring_index(ring, s, S, BOX)  # pyrefly: ignore [bad-argument-count]
+        if start:
+            if lead:
+                _pace_forward(full, pace, step, S, paced, run, K, False)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
+            else:
+                _pace_forward(full, pace, step, S, paced, run, K, True)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
+            mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1)
+            n = paced
+    slot = ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
     if lead:
-        n = paced if FIRST else paced - 1
         if FIRST:
-            mbarrier.expect(pace.index(n % K), NBYTES)
+            _expect(pace.index(n % K), NBYTES, PACK, J, N)  # pyrefly: ignore [bad-argument-count]
         tma.async_load(desc, coords, pace.index(n % K), slot)  # pyrefly: ignore [missing-attribute]
     else:
         if FIRST:
             if HEAD:
-                mbarrier.expect(full.index(s), NBYTES)
+                _expect(full.index(s), NBYTES, PACK, J, N)  # pyrefly: ignore [bad-argument-count]
             else:
                 mbarrier.arrive(full.index(s))
         if HEAD:
             tma.async_load(desc, coords, full.index(s), slot)  # pyrefly: ignore [missing-attribute]
     if FIRST:
-        if lead:
-            paced = paced + 1
-            run = run + 1
-        else:
-            run = run * 0
+        if start:
+            if lead:
+                paced = paced + 1
+                run = run + 1
+            else:
+                run = run * 0
     return paced, run
 
 
@@ -500,14 +533,17 @@ def ring_skip(
     S: gl.constexpr,
     NBYTES: gl.constexpr,
     ARRIVE: gl.constexpr = True,  # pyrefly: ignore [bad-function-definition]
+    J=0,
+    PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
 ):
     """A producer's step it fills nothing of: it waits for the slot and arrives on
     the full barrier (a producer a phase behind would alias a parity wait); not
-    ``ARRIVE`` (a filled operand's step, the body arrives) it only waits."""
+    ``ARRIVE`` (a filled operand's step, the body arrives) it only waits.  A
+    packed group's step (``PACK``) it skips at the group's first iteration."""
     s = step % S
-    mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1)
+    mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1, pred=J == 0)
     if ARRIVE:
-        mbarrier.arrive(full.index(s))
+        mbarrier.arrive(full.index(s), pred=J == 0)
 
 
 # A filled operand (``RingLowering._fill``): a dot's operand the body computes,
@@ -3292,11 +3328,17 @@ class RingLowering:
                 )
             )
         body.body = _with_skips(body.body, skips)
+        packed = self._pack_loops(body, steps, channels, rename, expects)
         # Every channel streams at num_stages: a ring the CTA's shared memory
         # cannot hold is the config's to fix (Triton rejects it as out of
         # resources).
         buffers, views, box = self._lanes(
-            channels.values(), steps, rename, self.tailed_sites, self.bases[1:3]
+            channels.values(),
+            steps,
+            rename,
+            self.tailed_sites,
+            self.bases[1:3],
+            packed,
         )
         ast_rename(body, rename)
         # The completing put reads each tagged operand's slot (after renames).
@@ -3375,17 +3417,18 @@ class RingLowering:
         # Every partition but the body slices one order of the MMA side (C5).
         # A step's bytes name its dot in every group: a group without operands
         # in the step skips it under its own (or its stand-in's) name.
-        rotated = _rotated_body(
-            body.body,
-            mma,
-            df.sync_names("wait"),
-            {
-                _link(dot, group, "bytes"): dot
-                for dot in dot_groups
-                for group in (_UNGATED, _GATED)
-            },
-        )
+        bytes_dot = {
+            _link(dot, group, "bytes"): dot
+            for dot in dot_groups
+            for group in (_UNGATED, _GATED)
+        }
+        waits = df.sync_names("wait")
+        rotations = {
+            packed: _rotated_body(body.body, mma, waits, bytes_dot, packed)
+            for packed in (True, False)
+        }
         for suffix, body_slice in slices:
+            rotated = rotations[suffix == "mma"]
             partition_body, read = _partition(rotated, body_slice)
             if body_slice.gated or read:
                 # A partition reading what other roots write keeps the waits
@@ -3678,6 +3721,255 @@ class RingLowering:
             renames,
         )
 
+    # -- packed loops: a slot holds several of a loop's steps
+
+    def _pack_loops(
+        self,
+        body: ast.FunctionDef,
+        steps: dict[tuple[int, int], list[_Site]],
+        channels: dict[bool, int],
+        rename: dict[str, str],
+        expects: dict[tuple[int, int], int],
+    ) -> dict[int, dict[str, int]]:
+        """Rewrites the loops whose ring steps share slots of the MMA side's
+        channel (``_pack_plan``), whose slot is then one buffer its lanes view:
+        returns its sites' boxes there (``_lanes``), at byte offsets each a
+        multiple of the site's box, which divides the slot."""
+        mma = channels.get(True)
+        if mma is None:
+            return {}
+        sites = {s.name: s for s in self.sites.values()}
+        dry: dict[str, str] = {}
+        lanes, views, box = self._lanes(
+            channels.values(), steps, dry, self.tailed_sites, self.bases[1:3]
+        )
+        lane_at: dict[str, int] = {}
+        slot = 0
+        for lane, *_, channel, nbytes in lanes:
+            if channel == mma:
+                lane_at[lane], slot = slot, slot + nbytes
+        lane_of = {view: lane for view, lane, *_ in views}
+        offsets = {
+            name: lane_at[lane] + box[f"{name}_box"] * site.nbytes
+            for name, site in sites.items()
+            if (lane := lane_of.get(dry.get(name, ""), dry.get(name))) in lane_at
+        }
+        loops = {id(n): n for n in ast.walk(body) if isinstance(n, ast.For)}
+        plans = [
+            plan
+            for loop in loops.values()
+            if (plan := self._pack_plan(loop, sites, mma, rename, slot)) is not None
+        ]
+        for plan in plans:
+            offsets |= plan[3]
+        if not plans or any(
+            sites[name].descriptor is None
+            or offset % sites[name].nbytes
+            or slot % sites[name].nbytes
+            for name, offset in offsets.items()
+        ):
+            return {}
+        for plan in plans:
+            self._pack_rewrite(body, *plan, sites, expects)
+        return {mma: {name: o // sites[name].nbytes for name, o in offsets.items()}}
+
+    def _pack_plan(
+        self,
+        loop: ast.For,
+        sites: dict[str, _Site],
+        mma: int,
+        rename: dict[str, str],
+        slot: int,
+    ) -> tuple[ast.For, int, int, dict[str, int], list[list[ast.stmt]]] | None:
+        """A loop waiting for no dependency whose ring statements are all the MMA
+        side's (acquires, skips, tcgen05 MMAs and counter steps), each step's
+        one MMA reading its acquires' plain swizzled TMA slots alone, packs ``k
+        = slot // an iteration's bytes`` iterations a slot when that packs two
+        steps or more: returns it, ``k``, those bytes, its sites' offsets in an
+        iteration (each step's widest first) and its statements by step."""
+        if not isinstance(loop.target, ast.Name) or _range_args(loop.iter) is None:
+            return None
+        links = {n for n in rename if n.startswith("_helion_ring_")}
+        mine = {_channel(c, mma) for c in ("full", "empty", "step", _DEPTH_NAME)}
+        waits = self.device_function.sync_names("wait")
+        steps: list[list[ast.stmt]] = [[]]
+        for st in loop.body:
+            if any(
+                isinstance(n, ast.stmt) and _is_wait(n, waits) for n in ast.walk(st)
+            ):
+                return None
+            if not (named := _names(st) & links):
+                continue
+            value = getattr(st, "value", None)
+            if {rename[n] for n in named} - mine or not (
+                _step_of(st) in links
+                or isinstance(st, ast.Assign)
+                and _ring_call(st, "ring_acquire") is value
+                or isinstance(st, ast.Expr)
+                and any(_ring_call(st, c) is value for c in ("ring_skip", "tmem_dot"))
+            ):
+                return None
+            steps[-1].append(st)
+            if _step_of(st) in links:
+                steps.append([])
+        if steps.pop() or not steps:
+            return None
+        offsets: dict[str, int] = {}
+        at = 0
+        for statements in steps:
+            dots = [d for st in statements if (d := _ring_call(st, "tmem_dot"))]
+            acquires = [
+                cast("ast.Assign", st)
+                for st in statements
+                if _ring_call(st, "ring_acquire")
+            ]
+            if len(dots) != 1 or not acquires:
+                return None
+            dot = dots[0]
+            sync = _arg(dot, "SYNC")
+            if dot.keywords or not (isinstance(sync, ast.Constant) and not sync.value):
+                return None
+            mine_sites = []
+            for st in acquires:
+                acquire = cast("ast.Call", st.value)
+                site = sites.get(getattr(acquire.args[0], "id", ""))
+                name = getattr(st.targets[0], "id", "")
+                if (
+                    site is None
+                    or acquire.keywords
+                    or site.tagged is not None
+                    or site.descriptor is None
+                    or not site.slot_type[2]
+                    or name not in _names(dot.args[0]) | _names(dot.args[1])
+                    or any(
+                        name in _read_names(other)
+                        for other in loop.body
+                        if getattr(other, "value", None) is not dot
+                    )
+                ):
+                    return None
+                mine_sites.append(site)
+            for site in sorted(mine_sites, key=lambda s: -math.lcm(s.nbytes, 128)):
+                if at % (size := math.lcm(site.nbytes, 128)):
+                    return None
+                offsets[site.name], at = at, at + size
+        k = slot // at
+        if k * len(steps) < 2 or any(
+            at % math.lcm(sites[n].nbytes, 128) for n in offsets
+        ):
+            return None
+        return loop, k, at, offsets, steps
+
+    def _pack_rewrite(
+        self,
+        body: ast.FunctionDef,
+        loop: ast.For,
+        k: int,
+        footprint: int,
+        offsets: dict[str, int],
+        steps: list[list[ast.stmt]],
+        sites: dict[str, _Site],
+        expects: dict[tuple[int, int], int],
+    ) -> None:
+        """Rewrite a packed loop (pre-rename): a group of ``k`` iterations is the
+        step ``counter + n // k``, the counter stepping past the groups after
+        the loop; a producer group's first operand of an iteration waits and
+        expects the group's bytes (a group without operands skips once); every
+        MMA but the iteration's last keeps the slot, the last frees it."""
+        df = self.device_function
+        var = cast("ast.Name", loop.target).id
+        lo, hi, st = map(
+            ast.unparse, cast("tuple[ast.expr, ...]", _range_args(loop.iter))
+        )
+        counter = cast("str", _step_of(steps[0][-1]))
+        n, j, g, count, last = (
+            df.new_var(f"pack_{x}") for x in ("n", "j", "g", "count", "last")
+        )
+        # (Step arithmetic stays int32 beside the ring counters in a kernel of
+        # int64 indices, whose loop variables and bounds are int64.)
+        head = [f"{n} = tl.cast(({var} - {lo}) // {st}, tl.int32)"]
+        if k > 1:
+            head += [
+                f"{j} = {n} % {k}",
+                f"{g} = {n} // {k}",
+                f"{count} = tl.cast(tl.minimum(({hi} - {var} + {st} - 1) // {st}, {k}), tl.int32)",
+                f"{last} = ({j} == {k - 1}) | ({var} + {st} >= {hi})",
+            ]
+        trips = f"tl.maximum(({hi} - {lo} + {st} - 1) // {st}, 0)"
+        groups = trips if k == 1 else f"({trips} + {k - 1}) // {k}"
+        step = f"{counter} + {n if k == 1 else g}"
+        ring = {id(s) for statements in steps for s in statements}
+        dots = [
+            d for s in loop.body if id(s) in ring and (d := _ring_call(s, "tmem_dot"))
+        ]
+        nbytes: dict[int, int] = {}  # each producer group's bytes an iteration
+        for name in offsets:
+            group = sites[name].group
+            nbytes[group] = nbytes.get(group, 0) + sites[name].nbytes
+        kept: list[ast.stmt] = []
+        skips: dict[int, ast.stmt] = {}
+        firsts: set[int] = set()
+        waited = False
+        at: int | None = None
+        for statement in loop.body:
+            if id(statement) not in ring or _step_of(statement) is not None:
+                if id(statement) not in ring:
+                    kept.append(statement)
+                continue
+            at = len(kept) if at is None else at
+            call = cast("ast.Call", cast("ast.Expr", statement).value)
+            keys: dict[str, str] = {"J": j, "N": count, "PACK": str(k)}
+            if _ring_call(statement, "ring_skip") is call:
+                group = int(cast("ast.Name", _arg(call, "NBYTES")).id.rsplit("_", 1)[1])
+                if group in nbytes or group in skips:
+                    continue
+                skips[group] = statement
+                del keys["N"]
+            elif call in dots:
+                keys = {"LAST": last} if call is dots[-1] else {}
+                if call is not dots[-1]:
+                    call.keywords.append(ast.keyword("KEEP", ast.Constant(True)))
+            else:
+                site = sites[cast("ast.Name", call.args[0]).id]
+                first = site.group not in firsts
+                if first:
+                    firsts.add(site.group)
+                    expects[(site.dot, site.group)] = nbytes[site.group]
+                    link = _link(site.dot, site.group, "bytes")
+                    call.args[_arg_index(call, "NBYTES")] = _name(link)
+                call.args[_arg_index(call, "FIRST")] = ast.Constant(first)
+                keys["STRIDE"] = str(footprint // site.nbytes)
+                if waited:  # (the group's step: its iteration's first acquire's)
+                    call.keywords.append(ast.keyword("WAIT", ast.Constant(False)))
+                waited = True
+            name = "count" if call in dots else "step"
+            call.args[_arg_index(call, name)] = cast("ast.expr", expr_from_string(step))
+            if k > 1:
+                call.keywords += [
+                    ast.keyword(key, cast("ast.expr", expr_from_string(value)))
+                    for key, value in keys.items()
+                ]
+            if statement not in skips.values():
+                kept.append(statement)
+        kept[cast("int", at) : cast("int", at)] = list(skips.values())
+        loop.body = [*map(statement_from_string, head), *kept]
+        loop._packed = True  # pyrefly: ignore [missing-attribute]
+        block = next(b for b in _blocks(body) if any(s is loop for s in b))
+        i = next(i for i, s in enumerate(block) if s is loop)
+        block.insert(
+            i + 1,
+            statement_from_string(
+                f"{counter} = {counter} + tl.cast({groups}, tl.int32)"
+            ),
+        )
+        log.info(
+            "the ring: loop %s packs %d iteration(s) of %d step(s) a slot (%d bytes)",
+            var,
+            k,
+            len(steps),
+            k * footprint,
+        )
+
     @staticmethod
     def _lanes(
         channels: Iterable[int],
@@ -3685,6 +3977,7 @@ class RingLowering:
         rename: dict[str, str],
         tailed: Mapping[str, str],
         base: tuple[int, ...] = (0, 0),
+        packed_boxes: Mapping[int, Mapping[str, int]] = {},
     ) -> tuple[
         list[tuple[str, tuple[str, str], int, int, int]],
         list[tuple[str, str, tuple[str, str], int, int]],
@@ -3700,6 +3993,9 @@ class RingLowering:
         their fills' slots, which they never read; else the channel keeps its
         packing.  That relies on the site's one put, in the loop ``_emit_tail``
         rewrote (``HEAD`` false at every step): no other put may name it.
+        A channel in ``packed_boxes`` (``_pack_loops``: its sites') takes its slot
+        as one buffer, its first lane's, which its other lanes and views view
+        whole.
         Returns the lanes (with their boxes per slot, channel and bytes per
         slot), views (with their channel) and boxes; renames sites."""
         buffers: list[tuple[str, tuple[str, str], int, int, int]] = []
@@ -3776,6 +4072,26 @@ class RingLowering:
                 if sum(b[4] for b in slim[0]) < sum(b[4] for b in packed[0]):
                     packed = slim
             lanes, aliases, boxes, names = packed
+            if channel in packed_boxes:
+                lane_bytes = {lane[0]: lane[4] for lane in lanes}
+                slot = sum(lane_bytes.values())
+                first, *others = lanes
+                # The views, and the other lanes as views: of the first lane's
+                # buffer, whole.
+                aliases = [
+                    (view, first[0], kind, slot * count // lane_bytes[lane], channel)
+                    for view, lane, kind, count, _ in aliases
+                ]
+                for lane in others:
+                    view = f"_helion_ring_view{base[1] + len(views) + len(aliases)}"
+                    names = {s: view if b == lane[0] else b for s, b in names.items()}
+                    aliases.append(
+                        (view, first[0], lane[1], slot * lane[2] // lane[4], channel)
+                    )
+                lanes = [
+                    (first[0], first[1], slot * first[2] // first[4], channel, slot)
+                ]
+                boxes |= {f"{s}_box": b for s, b in packed_boxes[channel].items()}
             buffers += lanes
             views += aliases
             box.update(boxes)
@@ -4107,7 +4423,7 @@ def _first_waits(body: list[ast.stmt]) -> None:
                 ast.unparse(_arg(acquire, "full")),
                 ast.unparse(_arg(acquire, "step")),
             )
-            if key in waited:
+            if key in waited and _given(acquire, "WAIT") is None:
                 acquire.keywords.append(
                     ast.keyword(arg="WAIT", value=ast.Constant(False))
                 )
@@ -4426,9 +4742,31 @@ def _given(call: ast.Call, name: str) -> ast.expr | None:
 
 
 def _skip(acquire: ast.Call) -> ast.Call:
-    """The ``ring_skip`` of an acquire's step (from its same-named arguments)."""
-    names = [n for n in ring_skip.arg_names if n != "ARRIVE"]  # pyrefly: ignore [missing-attribute]
-    return _call("ring_skip", [_arg(acquire, n) for n in names])
+    """The ``ring_skip`` of an acquire's step (from its same-named arguments and
+    a packed group's keywords)."""
+    names = ring_skip.arg_names[: ring_skip.arg_names.index("ARRIVE")]  # pyrefly: ignore [missing-attribute]
+    skip = _call("ring_skip", [_arg(acquire, n) for n in names])
+    skip.keywords = _keywords(acquire, "J", "PACK")
+    return skip
+
+
+# A packed acquire's keywords its producer's put takes (``_pack_loops``).
+_PACKED = ("J", "N", "PACK", "STRIDE")
+
+
+def _range_args(call: ast.expr) -> tuple[ast.expr, ast.expr, ast.expr] | None:
+    """A ``range([begin,] end[, step])`` call's begin, end and step, else None."""
+    if not (isinstance(call, ast.Call) and 1 <= len(call.args) <= 3):
+        return None
+    zero, one = (cast("ast.expr", create(ast.Constant, value=v)) for v in (0, 1))
+    args = call.args
+    return (
+        (zero, args[0], one)
+        if len(args) == 1
+        else (args[0], args[1], one)
+        if len(args) == 2
+        else (args[0], args[1], args[2])
+    )
 
 
 def _ring_call(node: ast.AST, attribute: str) -> ast.Call | None:
@@ -4467,13 +4805,15 @@ def _rotated_body(
     mma: set[str],
     waits: set[str],
     bytes_dot: dict[str, int],
+    packed: bool = True,
 ) -> list[ast.stmt]:
     """mmaloop C5: ``body`` with every loop ``_rotate_loop`` rotates, for the
     partitions other than the body to slice: one rotated order for all of
     them (the producers, gated ones and pollers too, their skips and puts
     replaying it), while the body's own statements keep theirs.  The rest of
     ``body`` is shared, not copied.  ``bytes_dot``: the dot of each step's
-    bytes (``_link``)."""
+    bytes (``_link``).  A packed loop (``_pack_loops``) rotates for the MMA side
+    alone (``packed``): its steps are groups, which the producers fill in turn."""
     names = _all_names(body)
 
     def block(statements: list[ast.stmt]) -> list[ast.stmt]:
@@ -4487,6 +4827,7 @@ def _rotated_body(
             rotated = (
                 _rotate_loop(new, mma, waits, names, bytes_dot)
                 if isinstance(new, ast.For)
+                and (packed or not getattr(new, "_packed", False))
                 else None
             )
             out.extend(rotated or [new])
@@ -4604,16 +4945,18 @@ def _rotate_loop(
     skips = [
         st for st in statements if dot_step(arg(st, "ring_skip", "NBYTES")) & steps
     ]
+    counters = {c for st in statements if (c := _step_of(st)) is not None}
+    # Their channels' barriers and counters: a packed loop's step is its group's
+    # (``_pack_loops``), a value of the loop variable each step computes.
     channels = set().union(
         *(
             arg(st, "ring_acquire", n)
             for st in acquires
             for n in ("full", "empty", "step")
         )
-    )
+    ) - (_stored_names(statements) - counters)
     ahead = {id(st) for st in (*acquires, *mine, *dots, *commits, *skips)}
     # Each counter step goes with its last reader.
-    counters = {c for st in statements if (c := _step_of(st)) is not None}
     last: dict[str, int] = {}
     for st in statements:
         if (counter := _step_of(st)) is not None:
@@ -4652,7 +4995,7 @@ def _rotate_loop(
             for st in statements
         )
         else "its range is not range([begin,] end[, step])"
-        if not (isinstance(call, ast.Call) and 1 <= len(call.args) <= 3)
+        if _range_args(call) is None
         else "the body steps their channels, in the order it keeps"
         if any(
             _names(st) & channels
@@ -4710,15 +5053,7 @@ def _rotate_loop(
     first_renames = {
         n: fresh(n, "_first") for n in sorted(_stored_names([*deps, *moved]) - counters)
     }
-    args = cast("ast.Call", call).args
-    zero, one = (cast("ast.expr", create(ast.Constant, value=v)) for v in (0, 1))
-    lo, hi, step = (
-        (zero, args[0], one)
-        if len(args) == 1
-        else (args[0], args[1], one)
-        if len(args) == 2
-        else (args[0], args[1], args[2])
-    )
+    lo, hi, step = cast("tuple[ast.expr, ast.expr, ast.expr]", _range_args(call))
 
     def copy(node: ast.expr) -> ast.expr:
         return cast("ast.expr", clone_ast(node))
@@ -5063,8 +5398,8 @@ class _Slice:
                     )
                 return result
             ring_put_call = _call("ring_put", acquire.args)
-            # A tail's (``RingLowering._emit_tail``).
-            ring_put_call.keywords = _keywords(acquire, "HEAD")
+            # A tail's (``RingLowering._emit_tail``), a packed group's.
+            ring_put_call.keywords = _keywords(acquire, "HEAD", *_PACKED)
             return create(ast.Expr, value=ring_put_call)
         if not targets & live:
             return None
@@ -5158,7 +5493,7 @@ def _stamp_ring(
     shared: set[str],
 ) -> dict[str, set[str]]:
     """Insert the partitions' stamps into the body: around a step's first put of
-    each producer, after a step's first acquire (its consumer), each dot (a
+    each producer (a packed group's: its first iteration's), after a step's first acquire (its consumer), each dot (a
     scaled dot's block scales from within; a step without a dot word, a
     register read or dot's release or a tail fill, takes its full wait's end)
     and the accumulator hand-offs, after the release syncs and atomics, and
@@ -5181,6 +5516,12 @@ def _stamp_ring(
 
     def part(role: str, name: str, *value: str) -> ast.stmt:
         return tag(role, timeline.part(name, *value, shared=role in shared))
+
+    def channel_of(call: ast.Call, name: str) -> int | None:
+        """The channel whose step counter argument ``name`` of ``call`` counts
+        on (a packed group's step adds its group to it, ``_pack_rewrite``)."""
+        counters = sorted(_names(_arg(call, name)) & step_channel.keys())
+        return step_channel[counters[0]] if counters else None
 
     def first_put(node: ast.AST, group: int) -> bool:
         return any(
@@ -5234,14 +5575,19 @@ def _stamp_ring(
                     after.append(part("claimer", "posted", posted))
             elif attr == "ring_acquire" and call is not None:
                 step = _arg_name(call, "step")
-                c = step_channel[step]
+                c = cast("int", channel_of(call, "step"))
                 group = group_of.get(_arg_name(call, "NBYTES"))
                 if _first(call) and group is not None:
                     role = f"producer{group}"
+                    mask = timeline.capped(c, step)
+                    if (j := _given(call, "J")) is not None:
+                        # A packed group's put is its first iteration's, which
+                        # waits for the slot (``_pack_rewrite``).
+                        mask = f"({mask}) & ({ast.unparse(j)} == 0)"
                     put = (
                         f"{gluon_ops.ALIAS}.stamp_put({timeline.base} + "
                         f"({timeline.step_word(c, step, f'put{group}')}), "
-                        f"{timeline.capped(c, step)}, {timeline.held(f'ready{group}')})"
+                        f"{mask}, {timeline.held(f'ready{group}')})"
                     )
                     before.append(tag(role, timeline.hold(f"ready{group}")))
                     after.append(tag(role, timeline.stamped(put)))
@@ -5254,10 +5600,9 @@ def _stamp_ring(
                 attr in ("tmem_dot", "tmem_dot_scaled")
                 and call is not None
                 # (A dot on its own counter, off the ring's channels, has no steps.)
-                and _arg_name(call, "count") in step_channel
+                and (c := channel_of(call, "count")) is not None
             ):
                 step = _arg_name(call, "count")
-                c = step_channel[step]
                 role = "mma" if _mma_side(statement, mma) else "body"
                 stamp = (
                     f"{timeline.base} + ({timeline.step_word(c, step, 'dot')}), "
@@ -5282,10 +5627,9 @@ def _stamp_ring(
                     # A register dot's release, a tail's fill step: no dot word.
                     or attr in ("ring_release", "tail_fill")
                 )
-                and _arg_name(call, "step") in step_channel
+                and (c := channel_of(call, "step")) is not None
             ):
                 step = _arg_name(call, "step")
-                c = step_channel[step]
                 full = timeline.held(f"full{c}")
                 after.append(tag(consumer[c], timeline.step(c, step, "full", full)))
             elif attr == "acc_commit":
@@ -5558,7 +5902,7 @@ def _paced_fill(
                         ast.Constant(K),
                     ],
                 )
-                paced_put.keywords = _keywords(put, "HEAD")
+                paced_put.keywords = _keywords(put, "HEAD", *_PACKED)
                 cast("ast.Assign", st).value = paced_put
             elif skip := _ring_call(st, "ring_skip"):
                 out.append(flush(channel(skip)))
