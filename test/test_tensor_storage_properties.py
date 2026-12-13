@@ -1,8 +1,8 @@
 """Where a tensor argument lies in its storage, read by a kernel.
 
-The two tests hold what happens today for the reads that ``KNOWN_GAPS.md``
-lists under tensor-storage-property-taken-at-trace-time; the fix of that gap
-has to turn them around.
+The first two tests hold what happens today for the reads that
+``KNOWN_GAPS.md`` lists under tensor-storage-property-taken-at-trace-time; the
+fix of that gap has to turn them around.
 
 With static shapes a kernel is traced with a tensor that starts its storage,
 whatever view it is called with, so ``x.storage_offset()`` is 0 in the trace
@@ -14,6 +14,9 @@ With dynamic shapes ``x.is_contiguous()`` is the answer of the tensor a trace
 was made with, and under ``torch.compile(dynamic=True)`` Inductor's lowering
 traces with strides of 1: for a dense matrix the read answers True at the
 capture and False at the lowering, and the fusion path refuses the pair.
+
+With dynamic shapes the storage offset is a symbol, 0 too: a trace with a
+tensor that starts its storage serves a view at offset 2 with code that adds 2.
 """
 
 from __future__ import annotations
@@ -75,6 +78,26 @@ def test_static_shapes_compute_with_a_storage_offset_of_zero(
     )
     # The gap: the code adds the offset of the tensor it was traced with.
     torch.testing.assert_close(actual, y + 0)
+
+
+@pytest.mark.skipif(not triton_is_available(), reason="Triton is required")
+@skipUnlessBackends(["triton"])
+def test_dynamic_shapes_compute_with_the_calls_storage_offset(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The binding keys no storage offset: the one a trace at offset 0 makes
+    # serves the view at offset 2. PyTorch's nightlies since 2.17.0.dev20261212
+    # make a zero offset static; the ShapeEnv keeps it a symbol.
+    x = torch.arange(24.0)
+    y = torch.arange(16.0) / 4
+    kernel = helion.kernel(
+        offset_read_ahead_of_the_loop, static_shapes=False, autotune_effort="none"
+    )
+    bound = kernel._bind_isolated((x[:16].reshape(4, 4), y))
+    code = bound.to_code(bound.config_spec.default_config())
+    view = x[2:18].reshape(4, 4)
+    actual = run_on_cpu("triton", code, (view, y), tmp_path, monkeypatch)
+    torch.testing.assert_close(actual, y + 2)
 
 
 @skipUnlessBackends(["triton"])

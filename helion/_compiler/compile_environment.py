@@ -532,6 +532,7 @@ if TYPE_CHECKING:
 
     from torch._guards import Source
     from torch.fx.experimental.symbolic_shapes import ShapeGuard
+    from torch.fx.experimental.symbolic_shapes import SymbolicContext
 
     from .. import Config
     from ..autotuner.config_fragment import ConfigSpecFragment
@@ -768,6 +769,59 @@ class _GuardedShapeEnv(ShapeEnv):
     def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:  # noqa: ANN401
         super().__init__(*args, **kwargs)
         self.axioms = _GuardAxioms(self)
+
+    def _create_symbolic_sizes_strides_storage_offset(
+        self,
+        ex_size: Sequence[int | SymInt],
+        ex_stride: Sequence[int | SymInt],
+        ex_storage_offset: int | SymInt,
+        is_dim_dynamic: Sequence[bool],
+        source: Source,
+        *,
+        symbolic_context: SymbolicContext | None = None,
+        hint_overrides: dict[int, int] | None = None,
+    ) -> tuple[tuple[int | SymInt, ...], tuple[int | SymInt, ...], int | SymInt]:
+        """A tensor with a dynamic size gets a storage offset symbol at any
+        offset, 0 too, unless zero and one specialize (static shapes).
+        PyTorch's nightlies since 2.17.0.dev20261212 make a zero offset static
+        whatever ``specialize_zero_one`` says (for Inductor's alignment
+        proof).  The bound kernel keys no storage offset, so a trace that took
+        it as 0 would serve a call at another offset with code built for 0:
+        a view the trace placed a constant distance past the input's storage
+        base would lie elsewhere."""
+        sizes, strides, offset = super()._create_symbolic_sizes_strides_storage_offset(
+            ex_size,
+            ex_stride,
+            ex_storage_offset,
+            is_dim_dynamic,
+            source,
+            symbolic_context=symbolic_context,
+            hint_overrides=hint_overrides,
+        )
+        dynamic_sizes = (
+            [DimDynamic.DUCK] * len(ex_size)
+            if symbolic_context is None
+            else getattr(symbolic_context, "dynamic_sizes", ())
+        )
+        if (
+            self.specialize_zero_one
+            or isinstance(offset, SymInt)
+            or offset != 0
+            or all(dim == DimDynamic.STATIC for dim in dynamic_sizes)
+        ):
+            return sizes, strides, offset
+        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+        symbol = self.create_symbol(
+            0,
+            offset_source,
+            dynamic_dim=DimDynamic.DYNAMIC,
+            symbolic_context=symbolic_context,
+        )
+        return (
+            sizes,
+            strides,
+            self.create_symintnode(symbol, hint=0, source=offset_source),
+        )
 
 
 class CompileEnvironment:
