@@ -2604,6 +2604,10 @@ def enable_cute_tcgen05_search(
     prologue_tma_store_available: bool = True,
     prologue_has_k_vecs: bool = False,
     a_prologue_k_vec_count: int = 0,
+    a_side_k_reduction: bool = False,
+    a_side_k_reduction_with_prologue: bool = False,
+    a_side_k_reduction_term_count: int = 0,
+    a_side_k_reduction_post_count: int = 0,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2736,7 +2740,21 @@ def enable_cute_tcgen05_search(
         spec.tcgen05.prologue_tma_store_available = prologue_tma_store_available
         spec.tcgen05.prologue_has_k_vecs = prologue_has_k_vecs
         spec.tcgen05.a_prologue_k_vec_count = a_prologue_k_vec_count
-    if prologue_side is not None:
+    if a_side_k_reduction:
+        spec.tcgen05.prologue_active = True
+        spec.tcgen05.prologue_side = "A"
+        spec.tcgen05.prologue_can_coop_n2 = False
+        spec.tcgen05.a_side_k_reduction = True
+        spec.tcgen05.a_side_k_reduction_with_prologue = a_side_k_reduction_with_prologue
+        spec.tcgen05.a_side_k_reduction_term_count = a_side_k_reduction_term_count
+        spec.tcgen05.a_side_k_reduction_post_count = a_side_k_reduction_post_count
+        if static_m is not None and static_m < 256 and static_m != 128:
+            max_search_m = max(max_search_m, 256)
+            with contextlib.suppress(KeyError):
+                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+                m_block_spec.allow_overshoot(256)
+                m_block_spec.pads_unit_extent = True
+    if prologue_side is not None or a_side_k_reduction:
         # Unified operand prologues lower at bm in (64, 128, 256) and
         # effective bk in (64, 128); M-paired bm=512 and bk=256 tiles are
         # plain-GEMM only and otherwise fall back to slow scalar SIMT loops

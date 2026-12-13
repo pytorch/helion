@@ -7426,7 +7426,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             and not plan_for_order.tmem_a_two_cta_per_sm
         ):
             xform_reg_budget = prologue_register_budget(
-                plan_for_order.prologue_xform_warp_count
+                plan_for_order.prologue_xform_warp_count,
+                is_side_k=plan_for_order.has_side_k_reduction,
             )
         for i, predicate in enumerate(ordered_predicates):
             stmts = merged[predicate]

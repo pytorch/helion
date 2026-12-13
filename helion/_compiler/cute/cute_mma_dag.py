@@ -9427,7 +9427,11 @@ class _Matcher:
             for node in graph.graph.nodes:
                 if _is_dot(node):
                     cand = analyze_cute_mma_node(node, graphs=graphs)
-                    if cand is not None and cand.operands.prologue is None:
+                    if (
+                        cand is not None
+                        and cand.operands.prologue is None
+                        and cand.side_k_reduction is None
+                    ):
                         raise _NotMine
         if len(device_ir.grid_block_ids) != 1:
             raise _NotMine

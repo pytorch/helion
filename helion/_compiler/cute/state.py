@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
+    from .tcgen05.side_k_reduction import SideKReductionEpilogueHandles
     from .warp_row_unroll import WarpRowUnroll
 
 
@@ -619,6 +620,14 @@ class CuteTcgen05State:
     prologue_xform_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_suppressed_nodes: set[Node] = dataclasses.field(default_factory=set)
+    # Verified side K-reduction handoff and suppressed root/loop nodes
+    # (``tcgen05/side_k_reduction.py``).
+    side_k_reduction_epilogue: SideKReductionEpilogueHandles | None = None
+    side_k_reduction_absorbed_loops: set[Node] = dataclasses.field(default_factory=set)
+    side_k_reduction_suppressed_root_nodes: set[Node] = dataclasses.field(
+        default_factory=set
+    )
+    side_k_reduction_active_anchors: set[Node] = dataclasses.field(default_factory=set)
     epi_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_prelude_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_full_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)

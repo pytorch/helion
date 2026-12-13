@@ -328,6 +328,11 @@ class CuteTcgen05Config:
         self.prologue_tma_store_available: bool = True
         self.prologue_has_k_vecs: bool = False
         self.a_prologue_k_vec_count: int = 0
+        # Side K-reduction facts (``tcgen05/side_k_reduction.py``).
+        self.a_side_k_reduction: bool = False
+        self.a_side_k_reduction_with_prologue: bool = False
+        self.a_side_k_reduction_term_count: int = 0
+        self.a_side_k_reduction_post_count: int = 0
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)

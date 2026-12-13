@@ -466,8 +466,13 @@ def analyze_tcgen05_matmul_store_chains(
     Only the tcgen05 store epilogue lowers an adopted store; the other
     lowerings decline it, and a family priced for one output sees a second.
     """
+    from .tcgen05.side_k_reduction import matched_side_k_reduction_post_terminals
+
     inner_outputs = build_inner_outputs_index_from_graphs(graphs)
     target_fx_nodes = {matmul_fx_node}
+    allowed_device_colvecs = matched_side_k_reduction_post_terminals(
+        graphs, matmul_fx_node
+    )
     # Row-reduction and row-scatter sinks store no tile.
     sink_stores = {
         sink.store for sink in tcgen05_row_reduction_sinks(graphs, matmul_fx_node)
@@ -493,6 +498,7 @@ def analyze_tcgen05_matmul_store_chains(
                 store_index_nodes=store_tile_index_nodes(store_node),
                 target_fx_nodes=target_fx_nodes,
                 inner_outputs_by_graph_id=inner_outputs,
+                allowed_device_colvec_nodes=allowed_device_colvecs,
             )
             if analyzed is None:
                 return None

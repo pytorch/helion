@@ -744,6 +744,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         state = env.config_spec._cute_tcgen05_config
         if (
             not surface.split_k_admissible_choices(state)
+            or state.a_side_k_reduction
             or state.matmul_input_dtype not in (torch.float16, torch.bfloat16)
             or state.exact_shape_aux_kernel_detected
         ):

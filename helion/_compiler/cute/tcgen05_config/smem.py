@@ -22,12 +22,16 @@ from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
 from ..grouped_ab_k import physical_grouped_ab_k
 from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
 from ..pipeline_smem import max_pipeline_ab_stages
+from ..pipeline_smem import one_cta_pipeline_smem_bytes
 from ..pipeline_smem import one_cta_pipeline_tile_modeled
 from ..pipeline_smem import paired_pipeline_max_ab_stages
+from ..pipeline_smem import paired_pipeline_tile_modeled
 from ..pipeline_smem import pipeline_smem_bytes
 from ..pipeline_smem import prologue_coop_n_for_shape
 from ..pipeline_smem import prologue_mbar_smem_bytes
 from ..pipeline_smem import prologue_stage_and_align_smem_bytes
+from ..pipeline_smem import side_k_extra_smem_bytes
+from ..pipeline_smem import tcgen05_priced_epilogue_tile
 from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
@@ -82,6 +86,7 @@ from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
+from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
@@ -2780,6 +2785,8 @@ def max_ab_stages_that_fit(
     a_source_tmem: bool = False,
     c_stages: int = 2,
     ctas_per_sm: int = 1,
+    configured_epi_subtile_n: int | None = None,
+    epi_layout_override: bool = False,
 ) -> int:
     """Compute maximum ab_stages that fits in per-CTA SMEM budget.
 
@@ -2856,9 +2863,13 @@ def max_ab_stages_that_fit(
             splits=split_k_cluster_splits,
             one_cta=(cluster_m == 1),
         )
-    if state.prologue_active:
+    if state.prologue_active or state.a_side_k_reduction:
         coop_n = prologue_coop_n_for_shape(
-            can_coop_n2=state.prologue_can_coop_n2 and not a_source_tmem,
+            can_coop_n2=(
+                state.prologue_can_coop_n2
+                and not a_source_tmem
+                and not state.a_side_k_reduction
+            ),
             is_two_cta=cluster_m == 2,
             cluster_m=cluster_m,
             cluster_n=cluster_n,
@@ -2869,7 +2880,7 @@ def max_ab_stages_that_fit(
         )
         extra_per_stage, align_slack = prologue_stage_and_align_smem_bytes(
             prologue_active=True,
-            prologue_side=state.prologue_side,
+            prologue_side=state.prologue_side or "A",
             prologue_raw_mode=state.prologue_raw_mode,
             prologue_raw_itemsize=state.prologue_raw_itemsize,
             prologue_is_packed_int4=state.prologue_is_packed_int4,
@@ -2886,9 +2897,21 @@ def max_ab_stages_that_fit(
             a_prologue_k_vec_count=state.a_prologue_k_vec_count,
         )
         bytes_per_stage += extra_per_stage
-        # Reserve alignment slack + prologue/TMEM-A mbarriers up to max stage count (16).
-        budget_bytes -= align_slack + prologue_mbar_smem_bytes(
-            16, coop_n=coop_n, a_source_tmem=a_source_tmem
+        # Reserve alignment slack + prologue/TMEM-A mbarriers up to max stage
+        # count (16) + side K-reduction sStats / mbarriers when active.
+        budget_bytes -= (
+            align_slack
+            + prologue_mbar_smem_bytes(16, coop_n=coop_n, a_source_tmem=a_source_tmem)
+            + side_k_extra_smem_bytes(
+                a_side_k_reduction=state.a_side_k_reduction,
+                a_side_k_reduction_with_prologue=state.a_side_k_reduction_with_prologue,
+                term_count=state.a_side_k_reduction_term_count,
+                post_count=state.a_side_k_reduction_post_count,
+                bm=bm,
+                cluster_m=cluster_m,
+                acc_stages=2,
+                a_source_tmem=a_source_tmem,
+            )
         )
     if state.dual_b_count > 1:
         epi_m = bm // 2 if cluster_m == 2 else bm
@@ -2931,19 +2954,73 @@ def max_ab_stages_that_fit(
         hard_cap = _get_dtype_ab_stages_hard_cap(constraints.dtype_bytes)
 
     # Return clamped value: at least 1, at most hard_cap or budget limit.
-    # For TMEM-A (which adds staged k_vecs and epilogue rowvecs beside
-    # 1024-byte-aligned sD), cross-check against the exact pipeline SMEM model.
+    # For TMEM-A / side K-reductions (which add staged k_vecs / sStats and
+    # epilogue rowvecs beside 1024-byte-aligned sD), cross-check against the
+    # exact pipeline SMEM model.
     cap = max(1, min(max_from_budget, hard_cap))
-    if a_source_tmem and state.pipeline_smem_facts is not None:
-        from ..pipeline_smem import one_cta_pipeline_smem_bytes
-        from ..pipeline_smem import one_cta_pipeline_tile_modeled
-        from ..pipeline_smem import paired_pipeline_tile_modeled
-        from ..pipeline_smem import pipeline_smem_bytes
-
+    if (
+        a_source_tmem or state.a_side_k_reduction
+    ) and state.pipeline_smem_facts is not None:
         facts = state.pipeline_smem_facts
+        # ``paired_pipeline_tile_modeled`` / ``one_cta_pipeline_tile_modeled``
+        # model ``c_stages in (2, 4)``: price ``c_stages=3`` conservatively as
+        # 4 (never under-pricing a 3rd stage) and ``c_stages=1`` as 2 (never
+        # skipping the exact cross-check).
+        priced_c_stages = 4 if c_stages > 2 else 2
         if cluster_m == 2 and paired_pipeline_tile_modeled(
-            bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
+            bm=bm, bn=bn, bk=bk, c_stages=priced_c_stages, acc_stages=2
         ):
+            ext_s = state.matmul_compile_time_static_extents
+            whole_k = (
+                ext_s is not None and isinstance(ext_s[2], int) and ext_s[2] % bk == 0
+            )
+            whole_n = (
+                ext_s is not None and isinstance(ext_s[1], int) and ext_s[1] % bn == 0
+            )
+            whole_m = (
+                ext_s is not None and isinstance(ext_s[0], int) and ext_s[0] % bm == 0
+            )
+            n_aux_total = len(facts.rows) + len(facts.exact_aux_itemsizes)
+            plain_narrow_ok = (
+                not facts.has_auxiliary_loads
+                and facts.output_count == 1
+                and whole_k
+                and whole_n
+                and bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
+            )
+            multi_aux_narrow_ok = (
+                n_aux_total >= 2
+                and not facts.ring_aux_itemsizes
+                and whole_m
+                and whole_n
+                and bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
+            )
+            inferred_epi_subtile_n = (
+                TCGEN05_PLAIN_NARROW_SUBTILE_N
+                if (
+                    bm == 256
+                    and not facts.output_column_major
+                    and facts.input_dtype_bytes == 2
+                    and facts.output_dtype_bytes == 2
+                    and (plain_narrow_ok or multi_aux_narrow_ok)
+                )
+                else None
+            )
+            if epi_layout_override:
+                epi_subtile_n: int | None = None
+            elif configured_epi_subtile_n is not None:
+                if inferred_epi_subtile_n is not None:
+                    default_epi_n = inferred_epi_subtile_n
+                else:
+                    _, default_epi_n = tcgen05_priced_epilogue_tile(
+                        bm=bm,
+                        bn=bn // 2 if bn > 256 else bn,
+                        output_dtype_bytes=facts.output_dtype_bytes,
+                        output_column_major=facts.output_column_major,
+                    )
+                epi_subtile_n = max(configured_epi_subtile_n, default_epi_n)
+            else:
+                epi_subtile_n = inferred_epi_subtile_n
             while (
                 cap > 1
                 and pipeline_smem_bytes(
@@ -2952,8 +3029,9 @@ def max_ab_stages_that_fit(
                     bn=bn,
                     bk=bk,
                     ab_stages=cap,
-                    c_stages=2,
+                    c_stages=priced_c_stages,
                     acc_stages=2,
+                    epi_subtile_n=epi_subtile_n,
                     cluster_n=cluster_n,
                     a_source_tmem=a_source_tmem,
                 )
@@ -2961,7 +3039,7 @@ def max_ab_stages_that_fit(
             ):
                 cap -= 1
         elif cluster_m == 1 and one_cta_pipeline_tile_modeled(
-            bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
+            bm=bm, bn=bn, bk=bk, c_stages=priced_c_stages, acc_stages=2
         ):
             one_cta_cap = (
                 (facts.capacity_bytes - (ctas_per_sm - 1) * 1024) // ctas_per_sm
@@ -2976,7 +3054,7 @@ def max_ab_stages_that_fit(
                     bn=bn,
                     bk=bk,
                     ab_stages=cap,
-                    c_stages=2,
+                    c_stages=priced_c_stages,
                     acc_stages=2,
                     a_source_tmem=a_source_tmem,
                 )

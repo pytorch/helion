@@ -165,14 +165,21 @@ def xform_groups(xform_warps: int) -> int:
     return max(1, xform_warps // 4)
 
 
-def prologue_register_budget(xform_warps: int) -> tuple[int, int, int]:
+def prologue_register_budget(
+    xform_warps: int, *, is_side_k: bool = False
+) -> tuple[int, int, int]:
     """Per-thread ``setmaxregister`` budgets ``(epi_regs, ctrl_regs, xform_regs)``.
 
     All budgets are multiples of 8 (PTX ``setmaxnreg`` granularity) and satisfy
     ``4 * epi + 4 * ctrl + xform_warps * xform <= 2048`` (65,536 regs/CTA).
+    Ordinary 4-warp operand prologues keep ``(200, 56, 232)``; 4-warp side-K
+    reductions use ``(192, 96, 208)`` so TMA/MMA control warps hold 96 regs
+    for ``mbarrier_test_wait`` and ``2x2`` A-multicast without spilling.
     """
     if xform_warps == 8:
         return (152, 40, 160)
+    if is_side_k:
+        return (192, 96, 208)
     return (200, 56, 232)
 
 
@@ -463,6 +470,10 @@ class OperandPrologueMatch:
             and not self.k_vecs
         )
 
+    # Inner K-loop users outside this prologue + ``mma_node`` allowed only when
+    # claimed by a co-matched side K-reduction (validated in ``cute_mma.py``).
+    escaping_inner_users: frozenset[Node] = frozenset()
+
     @property
     def raw_dtype(self) -> torch.dtype:
         return self.primary_2d.raw_dtype
@@ -505,6 +516,7 @@ class OperandPrologueMatch:
             and self.paired_k is None
             and self.side_store is None
             and self.raw_mode != "tma_shifted"
+            and not self.escaping_inner_users
         )
 
     @property
@@ -539,6 +551,7 @@ class OperandPrologueMatch:
             and not self.is_packed_int4
             and self.paired_k is None
             and self.side_store is None
+            and not self.escaping_inner_users
             and self.raw_mode in ("inplace", "ldg")
             and all(leaf.mode in ("sw128", "compact_tma") for leaf in self.side_2d)
         )
@@ -2779,7 +2792,14 @@ def match_operand_prologue(
                 owned_inner.update(matched_ss.condition_nodes)
                 escaping_users = frozenset()
     if escaping_users:
-        return None
+        from .side_k_reduction import is_side_k_reduction_loop_graph
+
+        if (
+            side != "A"
+            or any(u.graph is not mma_node.graph for u in escaping_users)
+            or not is_side_k_reduction_loop_graph(mma_node.graph)
+        ):
+            return None
 
     # Only suppress outer MN nodes that have no consumers outside owned_outer
     # and the enclosing K-loop call (so an MN vector also read by an epilogue
@@ -2907,6 +2927,7 @@ def match_operand_prologue(
         row_gather=rg_spec_opt,
         side_store=side_store,
         primary_tma_aligned=_tensor_is_16b_aligned(env, primary.tensor),
+        escaping_inner_users=escaping_users,
     )
 
 
