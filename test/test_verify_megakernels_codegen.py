@@ -589,11 +589,13 @@ def _qwen3_5_args(name: str, group_name: str) -> tuple[object, ...]:
     )
     if name == "qwen3_5_moe_tp4":
         return moe_args
-    moe_named = dict(zip(qwen3_5_moe_tp4.signature.parameters, moe_args, strict=True))
-    mixer_named = dict(
-        zip(qwen3_5_gdn_mixer_tp4.signature.parameters, mixer, strict=True)
-    )
-    return tuple(merged_args(moe_named, mixer_named))
+    # By name through each kernel's signature, so its trailing parameters left
+    # to their defaults (``local_partial``) take them.
+    moe_named = qwen3_5_moe_tp4.signature.bind(*moe_args)
+    mixer_named = qwen3_5_gdn_mixer_tp4.signature.bind(*mixer)
+    moe_named.apply_defaults()
+    mixer_named.apply_defaults()
+    return tuple(merged_args(moe_named.arguments, mixer_named.arguments))
 
 
 @_needs_gluon
