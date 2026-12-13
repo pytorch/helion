@@ -14,12 +14,14 @@ with them the ring, for every host tensor of the kernel; builtins and helion.run
 
 Device side (straight-line helpers on loaded tiles; they issue no memory ops, so a kernel's
 memory-op list and positional ``indexing`` do not change when it adopts them):
-  active_splits    the active split count of a request (at most one per pages_per_step pages)
-  split_pages      a split's balanced, contiguous page range
+  window_first     a sliding window's first page (the oldest query row's first key; 0 for full attention)
+  active_splits    the active split count of a request (at most one per pages_per_step pages of [first, n_pages))
+  split_pages      a split's balanced, contiguous page range of [first, n_pages)
   request_steps / proportional_plan / proportional_split / proportional_count
                    several requests: each request's contiguous run of the workers, in proportion to its steps
   interior_step    True when a step's pages need no mask (only the last step of a split can)
   interior_end     the end of a split's mask-free steps (peel: an unmasked loop, then a masked one)
+  interior_begin   the start of a split's steps past every row's window start (a sliding window's head)
   step_scores      a step's raw QK tiles (attend_step's QKs)
   masked           a raw score tile with keys outside ``valid`` at -inf
   exp2_approx      2^x as one MUFU.EX2 (fused_step's exponentials)
@@ -32,6 +34,7 @@ memory-op list and positional ``indexing`` do not change when it adopts them):
   split_finish     the split's normalized partial and its lse (log2)
   merge_group      the single-pass grouped merge step (online max over the active groups)
   merge_max / merge_add / merge_finish   the two-pass form
+  merge_lse        the merged rows' lse (natural log): a sink's scale sigmoid(lse - sink) after the merge
   window_partial   a window kept out of the splits (Qwen3.5's form), merged with merge_add_one
 
 Kernel recipe (the Qwen3.5 form): this step's window tokens stay out of the splits, so the split
@@ -119,6 +122,7 @@ import helion.language as hl
 # P = e4m3(p * P_SCALE) keeps p in [0, 1] inside e4m3's normal range; the partial divides it out.
 P_SCALE_FP8 = 256.0
 LOG2_P_SCALE_FP8 = 8.0  # fused_step folds P_SCALE into the exponent
+LN2 = 0.6931471805599453
 
 
 # ----------------------------------------------------------------------------------------------
@@ -210,13 +214,22 @@ def split_workspace(
 # ----------------------------------------------------------------------------------------------
 
 
+def _no_offset(first: int | torch.Tensor) -> bool:
+    return isinstance(first, int) and first == 0
+
+
 def active_splits(
-    splits: int, n_pages: torch.Tensor, pages_per_step: int = 2
+    splits: int,
+    n_pages: torch.Tensor,
+    pages_per_step: int = 2,
+    first: int | torch.Tensor = 0,
 ) -> torch.Tensor:
-    """min(splits, ceil(n_pages / pages_per_step)), at least 1 (int32 tensor): the merge's count."""
+    """min(splits, ceil((n_pages - first) / pages_per_step)), at least 1 (int32 tensor): the merge's
+    count over the pages [first, n_pages) (``first``: window_first's page, 0 for the whole cache)."""
     zero = n_pages * 0
+    span = n_pages if _no_offset(first) else n_pages - first
     return torch.maximum(
-        torch.minimum(zero + splits, (n_pages + pages_per_step - 1) // pages_per_step),
+        torch.minimum(zero + splits, (span + pages_per_step - 1) // pages_per_step),
         zero + 1,
     )
 
@@ -226,22 +239,54 @@ def split_pages(
     splits: int,
     n_pages: torch.Tensor,
     pages_per_step: int = 2,
+    first: int | torch.Tensor = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """(lo, hi, active): split ``split`` of ``splits`` takes pages [lo, hi). ``active`` =
-    min(splits, ceil(n_pages / pages_per_step)), at least 1; the active splits take balanced,
-    contiguous runs (the first ``n_pages % active`` one page more); inactive splits get lo = hi.
-    ``n_pages`` is an int32 tensor (a request's committed pages)."""
+    """(lo, hi, active): split ``split`` of ``splits`` takes pages [lo, hi) of [first, n_pages).
+    ``active`` = min(splits, ceil((n_pages - first) / pages_per_step)), at least 1; the active
+    splits take balanced, contiguous runs (the first (n_pages - first) % active one page more);
+    inactive splits get lo = hi = n_pages. ``n_pages`` is an int32 tensor (a request's committed
+    pages); ``first`` the window's first page (window_first; 0, the default, for the whole cache).
+    lo / hi are page indices of the request (first included), so the interior_* helpers and the
+    page table take them as they are. A split count of splits - 1 leaves the last split empty (a
+    layout whose last split owns the window rows and no cache pages)."""
     zero = n_pages * 0
-    active = active_splits(splits, n_pages, pages_per_step)
-    base = n_pages // active
-    extra = n_pages - base * active
-    lo = torch.where(
-        split < active, split * base + torch.minimum(zero + split, extra), n_pages
-    )
+    active = active_splits(splits, n_pages, pages_per_step, first)
+    span = n_pages if _no_offset(first) else n_pages - first
+    if pages_per_step == 1:
+        # One page a step: below `splits` pages every active split takes one page, so only a full
+        # plan divides, by the build's constant split count (no division by the runtime count).
+        full = span >= splits
+        base = torch.where(full, span // splits, torch.minimum(span, zero + 1))
+        extra = torch.where(full, span - base * splits, zero)
+    else:
+        base = span // active
+        extra = span - base * active
+    in_run = split < active
+    run = split * base + torch.minimum(zero + split, extra)
+    lo = torch.where(in_run, run if _no_offset(first) else first + run, n_pages)
     hi = torch.where(
         split < active, lo + base + (split < extra).to(torch.int32), n_pages
     )
     return lo, hi, active
+
+
+def window_first(
+    cache_end: torch.Tensor, window_left: int | torch.Tensor, page: int
+) -> torch.Tensor:
+    """The first page holding a key the oldest query row sees under a sliding window of
+    ``window_left`` keys behind each row: (cache_end - window_left) // page, at least 0 (the
+    oldest row sits at cache_end, the first position past the committed cache); window_left < 0
+    is full attention, page 0. ``window_left``: an int (a build constant) or an int32 tensor (one
+    image for both kinds of layers). split_pages / active_splits take it as ``first``; the keys
+    of that page before the row's window start are the caller's mask (interior_begin)."""
+    if isinstance(window_left, int):
+        if window_left < 0:
+            return cache_end * 0
+        return torch.clamp_min(cache_end - window_left, 0) // page
+    return (
+        torch.where(window_left >= 0, torch.clamp_min(cache_end - window_left, 0), 0)
+        // page
+    )
 
 
 def request_steps(
@@ -368,6 +413,23 @@ def interior_end(
     or the page holding the cache end) and most splits have none."""
     full = torch.minimum(hi, seen_by_all // page) - lo
     return lo + torch.clamp_min(full, 0) // pages_per_step * pages_per_step
+
+
+def interior_begin(
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    seen_from: torch.Tensor,
+    page: int,
+    pages_per_step: int = 2,
+) -> torch.Tensor:
+    """The start of a split's steps that need no window mask: the steps from it on hold only keys
+    at or past ``seen_from`` (the first key every query row sees: the newest row's window start;
+    0 for full attention, where it is ``lo``). The steps from ``lo`` up to it (a sliding window's
+    first page or two) take the rows' lower-bound mask, the kernel body's
+    ``if (blk < begin) | (blk + pages_per_step > end):`` with interior_end's end."""
+    span = page * pages_per_step
+    need = torch.clamp_min(seen_from - lo * page, 0)
+    return torch.minimum(lo + (need + span - 1) // span * pages_per_step, hi)
 
 
 def step_scores(
@@ -704,3 +766,14 @@ def window_partial(
 def merge_finish(m_den: torch.Tensor, m_num: torch.Tensor) -> torch.Tensor:
     """The merged output tile (rows with no key at all give 0)."""
     return m_num / torch.where(m_den > 0.0, m_den, 1.0)[:, None]
+
+
+def merge_lse(m_max: torch.Tensor, m_den: torch.Tensor) -> torch.Tensor:
+    """The merged rows' lse in natural log (the merge runs in log2 units): ln of the softmax
+    denominator D, -inf for a row with no key. A sink (one more key with a logit and no value:
+    GPT-OSS's attention sinks, Inkling's gate-sink) scales the merged output by D / (D + e^sink)
+    = sigmoid(lse - sink), the sink in the scores' natural units (the softmax scale applied)."""
+    seen = m_den > 0.0
+    return torch.where(
+        seen, (m_max + torch.log2(torch.where(seen, m_den, 1.0))) * LN2, float("-inf")
+    )
