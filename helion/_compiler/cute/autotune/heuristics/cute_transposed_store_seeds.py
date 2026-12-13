@@ -355,6 +355,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     seed = cls._staged_load_packet_seed(env, device_ir, batched)
                     if seed is not None and seed not in seeds:
                         seeds.append(seed)
+                    for seed in cls._batched_staged_store_seeds(
+                        env, device_ir, batched
+                    ):
+                        if seed not in seeds:
+                            seeds.append(seed)
                     for seed in cls._register_transpose_seeds(env, device_ir, batched):
                         if seed not in seeds:
                             seeds.append(seed)
@@ -833,6 +838,186 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         }
         return Config.from_dict(values)
 
+    # Tile shapes ``(store_block, load_block)`` for ``_batched_staged_store_seeds``,
+    # staging a transposed output through SMEM while keeping masked loads and
+    # any same-orientation output vectorized along ``store.other``.
+    BATCHED_STAGED_STORE_SHAPES = ((32, 64), (16, 128))
+
+    @classmethod
+    def _staged_store_flush_width(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: BatchedLayoutStore | GatheredTransposedStore,
+    ) -> int | None:
+        """Largest 16B or 8B aligned flush packet width for ``store.tensor``."""
+        store_itemsize = store.tensor.dtype.itemsize
+        for cand_bytes in (16, 8):
+            w = cand_bytes // store_itemsize
+            if (
+                w >= 2
+                and root_tile_begins_at_multiple(env, device_ir, store.contiguous, w)
+                and _packet_layout_aligned(env, store.tensor, store.lane_dim, w)
+            ):
+                return w
+        return None
+
+    @classmethod
+    def _staged_store_seed_values(
+        cls,
+        spec: ConfigSpec,
+        store: BatchedLayoutStore | GatheredTransposedStore,
+        blocks: set[int],
+        store_block: int,
+        load_block: int,
+        load_packet: int,
+        orders: dict[int, list[int]],
+    ) -> tuple[dict[int, int], dict[str, object]] | None:
+        """Build ``(sizes, values)`` for a store-staging ``cute_staged_load``
+        seed vectorized along ``store.other``, or ``None`` if CTA/SMEM bounds
+        reject the tile shape."""
+        store_itemsize = store.tensor.dtype.itemsize
+        load_threads = load_block // load_packet
+        store_threads = min(store_block, 32)
+        cta_threads = store_threads * load_threads
+        if (
+            cta_threads < 32
+            or cta_threads > cls.SEED_CTA_THREADS
+            or store_block * load_block * store_itemsize > static_smem_budget()
+        ):
+            return None
+        sizes = cls._default_block_sizes(spec)
+        sizes.update({store.contiguous: store_block, store.other: load_block})
+        threads: dict[int, int] = {
+            store.contiguous: store_threads,
+            store.other: load_threads,
+        }
+        for block_id in store.batch:
+            sizes[block_id] = max(
+                1, spec.block_sizes.block_id_lookup(block_id).min_size
+            )
+            threads[block_id] = 1
+        if store.batch and not grid_admitted(
+            math.prod(
+                -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
+                for b in blocks
+            )
+        ):
+            for block_id in store.batch:
+                sizes[block_id] = cls._block_size(spec, block_id, 1)
+        values: dict[str, object] = {
+            "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+            "num_threads": _seq_config_list(spec.num_threads, threads),
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths,
+                dict.fromkeys(blocks, 1) | {store.other: load_packet},
+            ),
+            "cute_lane_layouts": _seq_config_list(
+                spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+            ),
+            "cute_staged_load": True,
+        }
+        if orders:
+            values["loop_orders"] = _seq_config_list(spec.loop_orders, orders)
+        return sizes, values
+
+    @classmethod
+    def _batched_staged_store_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
+    ) -> list[Config]:
+        """Seed ``cute_staged_load=True`` store-staging configs vectorized along
+        ``store.other`` for a batched layout change whose load is masked or
+        shares the kernel with a competing store contiguous on ``store.other``.
+
+        In a dual-output or masked-load kernel (e.g. rotary embedding writing
+        both ``[S, H, D]`` and ``[H, D, S]`` with masked ``in0``), staging the
+        loads via ``_staged_load_seed`` leaves the masked loads scalar, whereas
+        vectorizing along ``store.other`` takes 128-bit packets on the loads and
+        the contiguous output while ``stage_cta_loads`` stages the transposed
+        output through swizzled shared memory."""
+        spec = env.config_spec
+        if (
+            not spec.supports_config_key("cute_staged_load")
+            or not spec.cute_transposed_load_sites
+            or store.flat_row_shift_gcd is not None
+        ):
+            return []
+        has_competing_other_store = any(
+            op.kind == "store"
+            and len(op.subscript_block_ids) == len(op.subscript_strides)
+            and any(
+                bid == store.other and stride == 1
+                for bid, stride in zip(
+                    op.subscript_block_ids, op.subscript_strides, strict=True
+                )
+            )
+            for op in spec.memory_op_facts
+        )
+        if not store.load_masked and not has_competing_other_store:
+            return []
+        if store.tensor.dtype not in _CUTE_VECTOR_DTYPES:
+            return []
+        store_extent = env.block_sizes[store.contiguous].size
+        load_extent = env.block_sizes[store.other].size
+        if not isinstance(store_extent, int) or not isinstance(load_extent, int):
+            return []
+        flush_width = cls._staged_store_flush_width(env, device_ir, store)
+        if flush_width is None:
+            return []
+        load_packet: int | None = None
+        for cand_bytes in (16, 8):
+            # Pass masked=False because a masked load whose mask is uniform
+            # over each packet (``_cute_lane_uniform_mask``, e.g.
+            # ``tile.index < n`` with ``n % V == 0``) still vectorizes through
+            # predicated packet loads along ``store.other`` when the tensor's
+            # layout and tile alignment hold.
+            pkt = cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                store.other,
+                cand_bytes,
+                False,
+                store.load_shifted,
+            )
+            if pkt is not None and pkt >= 2:
+                load_packet = pkt
+                break
+        if load_packet is None:
+            return []
+        blocks = {store.other, store.contiguous, *store.batch}
+        orders: dict[int, list[int]] = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks and item.block_ids[-1] != store.other:
+                ordered_blocks = [*store.batch, store.contiguous, store.other]
+                orders[item.block_id] = [
+                    item.block_ids.index(b) for b in ordered_blocks
+                ]
+        results: list[Config] = []
+        for want_store_block, want_load_block in cls.BATCHED_STAGED_STORE_SHAPES:
+            if want_store_block > store_extent or want_load_block > load_extent:
+                continue
+            store_block = cls._block_size(spec, store.contiguous, want_store_block)
+            load_block = cls._block_size(spec, store.other, want_load_block)
+            if (
+                store_block > store_extent
+                or load_block > load_extent
+                or store_block % flush_width
+                or load_block % load_packet
+            ):
+                continue
+            planned = cls._staged_store_seed_values(
+                spec, store, blocks, store_block, load_block, load_packet, orders
+            )
+            if planned is None:
+                continue
+            _, values = planned
+            cfg = Config.from_dict(values)
+            if cfg not in results:
+                results.append(cfg)
+        return results
+
     @staticmethod
     def _stores(env: CompileEnvironment, device_ir: DeviceIR) -> list[TransposedStore]:
         """The transposed stores whose two blocks the config tiles, threads
@@ -1280,16 +1465,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         store_itemsize = store_dtype.itemsize
         if not isinstance(store_extent, int) or store_extent < 16:
             return []
-        flush_width: int | None = None
-        for cand_bytes in (16, 8):
-            w = cand_bytes // store_itemsize
-            if (
-                w >= 2
-                and root_tile_begins_at_multiple(env, device_ir, store.contiguous, w)
-                and _packet_layout_aligned(env, store.tensor, store.lane_dim, w)
-            ):
-                flush_width = w
-                break
+        flush_width = cls._staged_store_flush_width(env, device_ir, store)
         if flush_width is None:
             return []
         load_packets: dict[int, int] = {}
@@ -1337,52 +1513,53 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             )
             if load_block % load_packet:
                 continue
-            load_threads = load_block // load_packet
-            store_threads = min(store_block, 32)
-            cta_threads = store_threads * load_threads
-            if (
-                load_threads < 1
-                or cta_threads < 32
-                or cta_threads > cls.SEED_CTA_THREADS
-                or store_block * load_block * store_itemsize > static_smem_budget()
-            ):
+            planned = cls._staged_store_seed_values(
+                spec, store, blocks, store_block, load_block, load_packet, orders
+            )
+            if planned is None:
                 continue
-            sizes = cls._default_block_sizes(spec)
-            sizes.update({store.contiguous: store_block, store.other: load_block})
-            threads: dict[int, int] = {
-                store.contiguous: store_threads,
-                store.other: load_threads,
-            }
-            for block_id in store.batch:
-                sizes[block_id] = max(
-                    1, spec.block_sizes.block_id_lookup(block_id).min_size
-                )
-                threads[block_id] = 1
-            if store.batch and not grid_admitted(
-                math.prod(
-                    -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
-                    for b in blocks
-                )
-            ):
-                for block_id in store.batch:
-                    sizes[block_id] = cls._block_size(spec, block_id, 1)
-            values: dict[str, object] = {
-                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
-                "num_threads": _seq_config_list(spec.num_threads, threads),
-                "cute_vector_widths": _seq_config_list(
-                    spec.cute_vector_widths,
-                    dict.fromkeys(blocks, 1) | {store.other: load_packet},
-                ),
-                "cute_lane_layouts": _seq_config_list(
-                    spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
-                ),
-                "cute_staged_load": True,
-            }
-            if orders:
-                values["loop_orders"] = _seq_config_list(spec.loop_orders, orders)
+            sizes, values = planned
             cfg = Config.from_dict(values)
             if cfg not in results:
                 results.append(cfg)
+            # When the single-batch SMEM image is small (<= 4 KiB, e.g. 64x16
+            # bf16 = 2 KiB = one packet per thread), also seed multi-batch CTAs
+            # that loop over 4 or 8 batch slices in one larger SMEM image with
+            # a single barrier, avoiding tiny-CTA sync overhead while keeping
+            # the grid >= 2 waves across SMs.
+            single_smem = store_block * load_block * store_itemsize
+            if store.batch and single_smem <= 4096:
+                inner_batch = store.batch[-1]
+                batch_spec = spec.block_sizes.block_id_lookup(inner_batch)
+                batch_frag = batch_spec._fragment(spec)
+                batch_extent = batch_spec.size_hint
+                min_grid = num_compute_units() * 2
+                for want_batch in (4, 8):
+                    if (
+                        want_batch <= sizes[inner_batch]
+                        or want_batch > batch_extent
+                        or batch_extent % want_batch != 0
+                        or not max(1, batch_spec.min_size)
+                        <= want_batch
+                        <= batch_frag.high
+                        or single_smem * want_batch > static_smem_budget() // 2
+                    ):
+                        continue
+                    mb_sizes = dict(sizes)
+                    mb_sizes[inner_batch] = want_batch
+                    mb_grid = math.prod(
+                        -(-spec.block_sizes.block_id_lookup(b).size_hint // mb_sizes[b])
+                        for b in blocks
+                    )
+                    if mb_grid < min_grid or not grid_admitted(mb_grid):
+                        continue
+                    mb_values = dict(values)
+                    mb_values["block_sizes"] = _seq_config_list(
+                        spec.block_sizes, mb_sizes
+                    )
+                    mb_cfg = Config.from_dict(mb_values)
+                    if mb_cfg not in results:
+                        results.append(mb_cfg)
         return results
 
     @classmethod
