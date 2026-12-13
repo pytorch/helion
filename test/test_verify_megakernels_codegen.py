@@ -642,7 +642,7 @@ def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
 
 
 # The GLM-5.3 kernels (``glm5_3_tp4/``) bound at their served windows at TP4 and
-# TP8: the target's verify window (EAGLE 5/1/6; the indexer also at 8 requests),
+# TP8: the target's verify window (EAGLE 5/1/6; the attention also at 8 requests),
 # the MTP draft's decode step (one row: the attention, eh and LM head kernels) and
 # its extend (6 rows). Each derives its config at bind (``mk_config``): the ring
 # kernels' descriptor loads must be ``RING_LOADS``, the MoE's pointer accesses
@@ -651,8 +651,8 @@ def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
 _GLM5_3_HIDDEN = 6144
 _GLM5_3_KERNELS = {
     "glm5_3_moe_tp4": (6,),
-    "glm5_3_attn_front_tp4": (6, 1),
-    "glm5_3_attn_out_tp4": (6, 1),
+    "glm5_3_attn_front_tp4": (6, 1, 48),
+    "glm5_3_attn_out_tp4": (6, 1, 48),
     "glm5_3_indexer_tp4": (6, 48),
     "glm5_3_draft_eh_tp4": (1, 6),
     "glm5_3_lm_head_tp4": (1,),
@@ -749,6 +749,8 @@ def _glm5_3_args(
         )
     if name == "glm5_3_attn_out_tp4":
         experts = _setup.MOE_SHAPE.num_experts
+        # the next MoE's pick tables: T's next power of two rows, at least 8
+        picks = max(8, 1 << (tokens - 1).bit_length())
         return (
             empty(tokens, heads, a.kv_lora + a.rope, dtype=e4m3),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
@@ -765,9 +767,9 @@ def _glm5_3_args(
             # the next MoE's routing (bias, scale, picks) and NVFP4 input
             empty(experts),
             2.5,
-            empty(8, 8, dtype=torch.int32),
-            empty(8, 8),
-            empty(8, experts // 32, dtype=torch.int32),
+            empty(picks, 8, dtype=torch.int32),
+            empty(picks, 8),
+            empty(picks, experts // 32, dtype=torch.int32),
             empty(1),
             empty(tokens, H // 2, dtype=torch.uint8),
             empty(tokens, H // 16, dtype=e4m3),
