@@ -202,11 +202,17 @@ def paged_page(
     for j in hl.static_range(step_pages):
         scales.append(hl.load(cache_scales, [ids[j], slice(32 * page, 33 * page)]))
         keys.append(hl.load(cache_keys, [ids[j], slice(None, page), slice(None)]))
-    for g in hl.static_range(len(rows)):
-        s = [
+    # every row group's MMAs ahead of the step's first epilogue (a group's epilogues
+    # ahead of the next group's MMAs leave the tensor core idle under them)
+    dots = [
+        [
             hl.dot(keys[j], queries[g].T, out_dtype=torch.float32)
             for j in hl.static_range(step_pages)
         ]
+        for g in hl.static_range(len(rows))
+    ]
+    for g in hl.static_range(len(rows)):
+        s = dots[g]
         for j in hl.static_range(step_pages):
             pos = (pg + j) * page + hl.arange(page)
             r = (s[j] + torch.abs(s[j])).reshape(page, group, 8, 4)
