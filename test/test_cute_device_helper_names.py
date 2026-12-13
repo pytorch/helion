@@ -645,7 +645,10 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "lds_bf16_as_f32",
         "lds_f16_as_f32",
         "lds_s32",
+        "lds_v2_b32",
         "lds_v4_b32",
+        "mask_bool_zero_false_u4_b16",
+        "mask_bool_zero_true_u4_b16",
         "mma_e4m3",
         "mma_tf32",
         "round_bf16_f32",
@@ -1197,6 +1200,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         _F32_PAIR,
         ("Float32", "Float32"),
     ),
+    "lds_v2_b32": (
+        "ld.shared.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,r,~{memory}",
+        True,
+        ("i32",),
+        _I32_PAIR,
+        ("Uint32", "Uint32"),
+    ),
     "lds_v4_b32": (
         "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,r,~{memory}",
@@ -1220,6 +1231,38 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("f32", "i32", "i32"),
         "f32",
         "Float32",
+    ),
+    "mask_bool_zero_false_u4_b16": (
+        (
+            "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+            "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+            "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+            "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+            "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+            "and.b32 $0, $4, k0; and.b32 $1, $5, k1; "
+            "and.b32 $2, $6, k2; and.b32 $3, $7, k3; }"
+        ),
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32", "i32", "i32"),
+        _I32_QUAD,
+        ("Uint32", "Uint32", "Uint32", "Uint32"),
+    ),
+    "mask_bool_zero_true_u4_b16": (
+        (
+            "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+            "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+            "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+            "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+            "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+            "lop3.b32 $0, $4, k0, 0, 0x30; lop3.b32 $1, $5, k1, 0, 0x30; "
+            "lop3.b32 $2, $6, k2, 0, 0x30; lop3.b32 $3, $7, k3, 0, 0x30; }"
+        ),
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32", "i32", "i32"),
+        _I32_QUAD,
+        ("Uint32", "Uint32", "Uint32", "Uint32"),
     ),
     "mma_e4m3": (
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",

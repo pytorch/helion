@@ -238,7 +238,7 @@ _BASE_VALID_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
@@ -457,7 +457,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
@@ -751,7 +751,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster

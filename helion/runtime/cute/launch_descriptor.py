@@ -436,7 +436,24 @@ def _compiled_dtypes(
                 operands = "cutlass.Float32"
             lhs_dtype = plan.get("a_source_dtype") or operands
             rhs_dtype = plan.get("b_source_dtype") or operands
-            named = [(plan.get("lhs_idx"), lhs_dtype), (plan.get("rhs_idx"), rhs_dtype)]
+            named = []
+            prologue_side = plan.get("prologue_side")
+            if prologue_side not in ("A", "AB"):
+                named.append((plan.get("lhs_idx"), lhs_dtype))
+            if prologue_side not in ("B", "AB"):
+                named.append((plan.get("rhs_idx"), rhs_dtype))
+            if prologue_side in ("A", "B", "AB"):
+                raw_dt = plan.get("prologue_raw_dtype") or operands
+                named.append((plan.get("prologue_raw_arg_idx"), raw_dt))
+                if prologue_side == "AB":
+                    b_raw_dt = plan.get("prologue_b_raw_dtype") or operands
+                    named.append((plan.get("prologue_b_raw_arg_idx"), b_raw_dt))
+                for s_entry in cast(
+                    "Sequence[dict[str, object]]", plan.get("prologue_side_2d") or ()
+                ):
+                    named.append(
+                        (s_entry.get("arg_idx"), s_entry.get("raw_dtype") or operands)
+                    )
             # a members loop's own operands: its B tensors
             # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``),
             # plus 2-CTA dual-B's second B tensor (``rhs2_idx``).

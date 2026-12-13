@@ -107,6 +107,8 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
+from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
@@ -115,6 +117,7 @@ from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
@@ -4446,7 +4449,7 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
     # A non-tcgen05-native matmul operand (e.g. an int16 tensor cast to
     # bf16) forces the dot through the non-tcgen05 fallback, where the
     # flat-role / FFI seed config is rejected.
-    if state.matmul_has_non_tcgen05_operand:
+    if state.matmul_has_non_tcgen05_operand or state.prologue_active:
         return False
     # The pair's two CTAs share each tile, where codegen refuses an atomic
     # (``reject_atomics_beside_warp_roles``).
@@ -6812,6 +6815,362 @@ def _batched_epi_tma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Persistent one-CTA (and split-K when unbatched) seeds for swapped
+    operand-A / operand-B prologues (``swap_ab`` over original ``1 <= M <= 32``,
+    original ``M in (64, 128)`` for wide B-side widening prologues, or
+    single-batch skinny-M inplace prologues), ordered by SM occupancy."""
+    extents = state.matmul_compile_time_static_extents
+    bounds = facts._matmul_search_bounds(state)
+    if (
+        not state.search_enabled
+        or not state.prologue_active
+        or not state.swap_ab
+        or state.matmul_block_ids is None
+        or bounds is None
+        or extents is None
+        or any(not isinstance(v, int) or v <= 0 for v in extents)
+    ):
+        return []
+    pref_pid = facts._preferred_persistent_pid_type(state)
+    if pref_pid is None:
+        return []
+    m, n, k = cast("tuple[int, int, int]", extents)
+    (m_lo, m_hi), (n_lo, n_hi), (k_lo, k_hi) = bounds
+    min_bn = state.prologue_min_bn
+    bn_choices: list[int] = []
+    if n <= 16:
+        for cand_bn in (8, 16) if n <= 8 else (16, 8):
+            if (
+                cand_bn >= min_bn
+                and n_lo <= cand_bn <= n_hi
+                and (n % cand_bn == 0 or n < cand_bn)
+            ):
+                bn_choices.append(cand_bn)
+    elif (
+        n <= TCGEN05_PROLOGUE_SWAP_AB_MAX_M
+        and max(TCGEN05_PROLOGUE_SWAP_AB_MAX_M, min_bn) <= n_hi
+        and n_lo <= TCGEN05_PROLOGUE_SWAP_AB_MAX_M
+    ):
+        bn_choices.append(TCGEN05_PROLOGUE_SWAP_AB_MAX_M)
+    elif n in (64, 128) and n >= min_bn and n_lo <= n <= n_hi:
+        bn_choices.append(n)
+    if not bn_choices:
+        return []
+    bk_choices = [
+        cand_bk for cand_bk in (64, 128) if k_lo <= cand_bk <= k_hi and k % cand_bk == 0
+    ]
+    if not bk_choices:
+        return []
+    bm_choices = [
+        cand_bm for cand_bm in (128, 64) if m_lo <= cand_bm <= m_hi and m % cand_bm == 0
+    ]
+    if not bm_choices:
+        return []
+    base = dict(state.config_spec.default_config().config)
+    base_blocks = list(cast("list[int]", base.get("block_sizes", [])))
+    axes = state.matmul_block_ids
+    m_idx = facts._config_block_index(state, axes[0])
+    n_idx = facts._config_block_index(state, axes[1])
+    k_idx = facts._config_block_index(state, axes[2])
+    sm_count = max(1, state.device_sm_count)
+    bn = bn_choices[0]
+    bm = bm_choices[0]
+    base_tiles = max(1, (m // bm) * max(1, -(-n // bn)))
+
+    rasters: tuple[str | None, ...] = (
+        ("batch_fastest", "batch_slowest") if state.prologue_is_batched else (None,)
+    )
+
+    out: list[Config] = []
+    seen: set[str] = set()
+    for cand_bk in bk_choices:
+        k_tiles = k // cand_bk
+        if state.prologue_is_batched:
+            valid_splits = [1]
+        else:
+            valid_splits = [sp for sp in (1, 2, 4, 8) if sp <= k_tiles]
+            valid_splits.sort(key=lambda sp: abs(base_tiles * sp - sm_count))
+            valid_splits = valid_splits[:2]
+        for sp in valid_splits:
+            for cand_bm in bm_choices:
+                cluster_opts = (True, False) if sp > 1 else (False,)
+                for sk_cluster in cluster_opts:
+                    ab = smem.max_ab_stages_that_fit(
+                        state,
+                        bm=cand_bm,
+                        bn=bn,
+                        bk=cand_bk,
+                        cluster_m=1,
+                        split_k_cluster_splits=(sp if sk_cluster else 1),
+                    )
+                    if ab < 2:
+                        continue
+                    for raster in rasters:
+                        for xw in (8, 4):
+                            cfg = dict(base)
+                            blocks = list(base_blocks)
+                            if m_idx is not None:
+                                blocks[m_idx] = cand_bm
+                            if n_idx is not None:
+                                blocks[n_idx] = bn
+                            if k_idx is not None:
+                                blocks[k_idx] = cand_bk
+                            cfg["block_sizes"] = blocks
+                            cfg["pid_type"] = pref_pid
+                            cfg["tcgen05_strategy"] = "role_local_monolithic"
+                            cfg["tcgen05_persistence_model"] = "static_persistent"
+                            cfg["tcgen05_flat_role_coordinates"] = False
+                            cfg["tcgen05_cluster_m"] = 1
+                            cfg["tcgen05_cluster_n"] = 1
+                            cfg["tcgen05_ab_stages"] = ab
+                            cfg["tcgen05_c_stages"] = 2
+                            cfg[TCGEN05_SPLIT_K_CONFIG_KEY] = sp
+                            cfg[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = sk_cluster
+                            cfg[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = xw
+                            if raster is not None:
+                                cfg[TCGEN05_BATCH_RASTER_CONFIG_KEY] = raster
+                            try:
+                                state.config_spec.normalize(cfg)
+                                if cfg.get("pid_type") == "flat":
+                                    continue
+                                norm = Config.from_dict(cfg)
+                            except InvalidConfig:
+                                continue
+                            key = repr(norm)
+                            if key not in seen:
+                                seen.add(key)
+                                out.append(norm)
+    return out
+
+
+def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Compiler seeds for unified operand-A / operand-B tcgen05 prologues."""
+    if state.swap_ab:
+        decode_seeds = swapped_decode_prologue_seed_configs(state)
+        if decode_seeds:
+            return decode_seeds
+    bounds = facts._matmul_search_bounds(state)
+    if bounds is None or state.matmul_block_ids is None:
+        return []
+    (m_lo, m_hi), (n_lo, n_hi), (k_lo, k_hi) = bounds
+    base = dict(state.config_spec.default_config().config)
+    base_blocks = list(cast("list[int]", base.get("block_sizes", [])))
+    axes = state.matmul_block_ids
+    m_idx = facts._config_block_index(state, axes[0])
+    n_idx = facts._config_block_index(state, axes[1])
+    k_idx = facts._config_block_index(state, axes[2])
+    bk = min(max(64, k_lo), k_hi)
+    out: list[Config] = []
+    seen: set[str] = set()
+    candidates: list[tuple[int, int, int, int, str, int]] = []
+    if (
+        state.prologue_side == "A"
+        and state.prologue_raw_mode != "row_gather"
+        and n_hi >= 512
+        and not state.prologue_is_batched
+    ):
+        # Prefer N-paired wide_n=2 (block_n=512) and coop_n=2 (2x2 cluster when
+        # eligible) so A-transform work is halved.
+        ext = state.matmul_compile_time_static_extents
+        whole_k = ext is not None and isinstance(ext[2], int) and ext[2] % bk == 0
+        if ext is not None and isinstance(ext[1], int) and ext[1] % 512 != 0:
+            candidates.extend(
+                (
+                    (256, 512, 2, 1, "persistent_blocked", 8),
+                    (256, 512, 2, 1, "persistent_blocked", 4),
+                )
+            )
+        else:
+            if (
+                state.prologue_can_coop_n2
+                and whole_k
+                and ext is not None
+                and isinstance(ext[1], int)
+                and ext[1] >= 1024
+                and ext[1] % 1024 == 0
+            ):
+                candidates.extend(
+                    (
+                        (256, 512, 2, 2, "persistent_blocked", 4),
+                        (256, 512, 2, 2, "persistent_blocked", 8),
+                    )
+                )
+            if state.prologue_can_coop_n2:
+                candidates.append((256, 256, 2, 2, "persistent_blocked", 8))
+            candidates.extend(
+                (
+                    (256, 512, 2, 1, "persistent_blocked", 8),
+                    (256, 512, 2, 1, "persistent_blocked", 4),
+                )
+            )
+    candidates.extend(
+        (
+            (256, 256, 2, 1, "persistent_blocked", 4),
+            (256, 256, 2, 1, "persistent_blocked", 8),
+            (256, 256, 2, 2, "persistent_blocked", 8),
+            (256, 128, 2, 1, "persistent_blocked", 4),
+            (256, 128, 2, 1, "persistent_blocked", 8),
+            (128, 256, 1, 1, "persistent_blocked", 4),
+            (128, 256, 1, 1, "persistent_blocked", 8),
+            (128, 128, 1, 1, "persistent_blocked", 4),
+            (128, 128, 1, 1, "persistent_blocked", 8),
+            (64, 128, 1, 1, "persistent_blocked", 4),
+        )
+    )
+    # Paired-K prologues merge two half_k halves into one hardware bk = 2 * bk
+    # tile; all other prologues keep their existing raw bk stage pricing.
+    eff_bk = 2 * bk if state.prologue_paired_k else bk
+    rasters: tuple[str | None, ...] = (
+        ("batch_fastest", "batch_slowest") if state.prologue_is_batched else (None,)
+    )
+    for bm_req, bn_req, cm, cn, pid, xw in candidates:
+        if state.prologue_raw_mode == "row_gather":
+            xw = 4
+            if cn > 1 and state.prologue_side_2d_modes:
+                continue
+        if state.prologue_side == "AB" and cn > 1:
+            continue
+        if state.prologue_paired_k and cn > 1:
+            continue
+        bm = min(max(bm_req, m_lo), m_hi)
+        bn = min(max(bn_req, n_lo), n_hi)
+        if cm == 2 and bm < 256:
+            cm, cn = 1, 1
+        ab = smem.max_ab_stages_that_fit(
+            state, bm=bm, bn=bn, bk=eff_bk, cluster_m=cm, cluster_n=cn
+        )
+        if ab < 2:
+            continue
+        for raster in rasters:
+            cfg = dict(base)
+            blocks = list(base_blocks)
+            if m_idx is not None:
+                blocks[m_idx] = bm
+            if n_idx is not None:
+                blocks[n_idx] = bn
+            if k_idx is not None:
+                blocks[k_idx] = bk
+            cfg["block_sizes"] = blocks
+            cfg["pid_type"] = pid
+            cfg["tcgen05_strategy"] = "role_local_monolithic"
+            cfg["tcgen05_persistence_model"] = "static_persistent"
+            cfg["tcgen05_warp_spec_scheduler_warps"] = 0
+            cfg["tcgen05_flat_role_coordinates"] = False
+            cfg["tcgen05_cluster_m"] = cm
+            cfg["tcgen05_cluster_n"] = cn
+            cfg["tcgen05_cta_group"] = "auto"
+            cfg["tcgen05_ab_stages"] = ab
+            cfg["tcgen05_c_stages"] = 2
+            if raster is not None:
+                cfg["tcgen05_batch_raster"] = raster
+            if bn == 512:
+                cfg["tcgen05_acc_stages"] = 2
+            cfg[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = xw
+            try:
+                state.config_spec.normalize(cfg)
+                if cfg.get("pid_type") == "flat":
+                    continue
+                norm = Config.from_dict(cfg)
+            except InvalidConfig:
+                continue
+            key = repr(norm)
+            if key not in seen:
+                seen.add(key)
+                out.append(norm)
+    ext_t = state.matmul_compile_time_static_extents
+    m_dim_t = ext_t[0] if ext_t is not None else None
+    n_dim_t = ext_t[1] if ext_t is not None else None
+    k_dim_t = ext_t[2] if ext_t is not None else None
+    # For small-grid tall-K unbatched prologues (e.g. wgrad [2048, 512, 8192])
+    # where 2-CTA [256, 256] leaves SMs idle, seed 2-CTA workspace split-K
+    # tiles ([128, 256] cta_group="two" and [256, 256]) to saturate the GPU.
+    if (
+        not state.prologue_is_batched
+        and not state.prologue_paired_k
+        and state.prologue_raw_mode != "row_gather"
+        and isinstance(m_dim_t, int)
+        and isinstance(n_dim_t, int)
+        and isinstance(k_dim_t, int)
+        and k_dim_t >= 2048
+    ):
+        sm_count_p = state.config_spec.num_sm
+        two_cta_ctas = 2 * max(1, m_dim_t // 256) * max(1, n_dim_t // 256)
+        if two_cta_ctas < sm_count_p:
+            sk_candidates: list[tuple[int, int, int, str, int, int]] = []
+            for sk_bk in (64, 128):
+                if not (k_lo <= sk_bk <= k_hi and k_dim_t % sk_bk == 0):
+                    continue
+                if (
+                    m_lo <= 128 <= m_hi
+                    and n_lo <= 256 <= n_hi
+                    and m_dim_t % 128 == 0
+                    and n_dim_t % 256 == 0
+                ):
+                    base_ctas = 2 * (m_dim_t // 128) * (n_dim_t // 256)
+                    for sp in (2, 4):
+                        if k_dim_t // sk_bk >= sp and base_ctas * sp <= sm_count_p * 2:
+                            for xw_sk in (4, 8):
+                                sk_candidates.append(
+                                    (128, 256, sk_bk, "two", sp, xw_sk)
+                                )
+                if (
+                    sk_bk == 64
+                    and m_lo <= 256 <= m_hi
+                    and n_lo <= 256 <= n_hi
+                    and m_dim_t % 256 == 0
+                    and n_dim_t % 256 == 0
+                ):
+                    base_ctas = 2 * (m_dim_t // 256) * (n_dim_t // 256)
+                    for sp in (2, 4):
+                        if k_dim_t // sk_bk >= sp and base_ctas * sp <= sm_count_p * 2:
+                            sk_candidates.append((256, 256, sk_bk, "auto", sp, 4))
+            for sk_bm, sk_bn, sk_bk, sk_cg, sp, xw_sk in sk_candidates:
+                ab_sk = smem.max_ab_stages_that_fit(
+                    state, bm=sk_bm, bn=sk_bn, bk=sk_bk, cluster_m=2, cluster_n=1
+                )
+                if ab_sk < 2:
+                    continue
+                ab_sk_opts = (
+                    (ab_sk - 1, ab_sk) if (ab_sk >= 7 and xw_sk == 4) else (ab_sk,)
+                )
+                for ab_cur in ab_sk_opts:
+                    sk_cfg = dict(base)
+                    sk_blocks = list(base_blocks)
+                    if m_idx is not None:
+                        sk_blocks[m_idx] = sk_bm
+                    if n_idx is not None:
+                        sk_blocks[n_idx] = sk_bn
+                    if k_idx is not None:
+                        sk_blocks[k_idx] = sk_bk
+                    sk_cfg["block_sizes"] = sk_blocks
+                    sk_cfg["pid_type"] = "persistent_blocked"
+                    sk_cfg["tcgen05_strategy"] = "role_local_monolithic"
+                    sk_cfg["tcgen05_persistence_model"] = "static_persistent"
+                    sk_cfg["tcgen05_warp_spec_scheduler_warps"] = 0
+                    sk_cfg["tcgen05_flat_role_coordinates"] = False
+                    sk_cfg["tcgen05_cluster_m"] = 2
+                    sk_cfg["tcgen05_cluster_n"] = 1
+                    sk_cfg["tcgen05_cta_group"] = sk_cg
+                    sk_cfg["tcgen05_ab_stages"] = ab_cur
+                    sk_cfg["tcgen05_c_stages"] = 2
+                    sk_cfg[TCGEN05_SPLIT_K_CONFIG_KEY] = sp
+                    sk_cfg[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = False
+                    sk_cfg[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = xw_sk
+                    try:
+                        state.config_spec.normalize(sk_cfg)
+                        if sk_cfg.get("pid_type") == "flat":
+                            continue
+                        sk_norm = Config.from_dict(sk_cfg)
+                    except InvalidConfig:
+                        continue
+                    sk_key = repr(sk_norm)
+                    if sk_key not in seen:
+                        seen.add(sk_key)
+                        out.append(sk_norm)
+    return out
+
+
 def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Compiler seeds for dual-accumulator stacked-B tcgen05 matmuls
     (``tcgen05/dual_b.py``): swapped 1-CTA ``[64/128, pow2_ceil(M), bk]`` decode
@@ -7725,6 +8084,8 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     staged_seeds = _staged_epilogue_seed_configs(state) if state.staged_epilogue else []
     if state.has_col_reduction_sink:
         return [*tf_seeds, *_col_reduction_seed_configs(state)]
+    if state.prologue_active:
+        return _prologue_seed_configs(state)
     if state.dual_b_count > 1:
         seeds = _dual_b_seed_configs(state)
         if surface._pdl_searched(state):

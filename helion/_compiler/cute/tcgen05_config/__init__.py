@@ -300,6 +300,27 @@ class CuteTcgen05Config:
         # Sequential K-loop accumulation (``tcgen05/k_parts.py``): number of
         # sequential K-loops fused into one tcgen05 accumulator (>1 when active).
         self.k_parts_count: int = 1
+        # Unified operand-A / operand-B pointwise & dequant prologue facts
+        # (``tcgen05/operand_prologue.py``).
+        self.prologue_active: bool = False
+        self.multi_root_kernel: bool = False
+        self.prologue_side: str | None = None
+        self.prologue_raw_mode: str = "inplace"
+        self.prologue_raw_itemsize: int = 2
+        self.prologue_is_packed_int4: bool = False
+        self.prologue_is_mn_major: bool = False
+        self.prologue_is_batched: bool = False
+        self.prologue_can_coop_n2: bool = False
+        self.prologue_fixed_k: bool = False
+        self.prologue_paired_k: bool = False
+        self.prologue_paired_half_k: int = 0
+        self.contraction_under_device_if: bool = False
+        self.prologue_min_bn: int = 8
+        self.prologue_side_2d_modes: tuple[str, ...] = ()
+        self.prologue_side_2d_itemsizes: tuple[int, ...] = ()
+        self.prologue_side_2d_sides: tuple[str, ...] = ()
+        self.prologue_has_group_vecs: bool = False
+        self.prologue_has_side_store: bool = False
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)

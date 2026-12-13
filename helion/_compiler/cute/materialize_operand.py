@@ -1434,7 +1434,10 @@ def plan_operand_materialization(
                 _require(
                     not (
                         owning_env.settings.static_shapes
-                        and _fused_register_mma_admitted(env)
+                        and (
+                            _fused_register_mma_admitted(env)
+                            or env.config_spec.tcgen05.prologue_active
+                        )
                     ),
                     "the fused GEMM is admitted to the register-MMA family, "
                     "which converts the operand in registers in one launch",

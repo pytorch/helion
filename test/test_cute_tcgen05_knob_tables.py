@@ -112,6 +112,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_merge_roots",
         "tcgen05_num_epi_warps",
         "tcgen05_persistent_grid_cap",
+        "tcgen05_prologue_xform_warps",
         "tcgen05_region_ab_stages",
         "tcgen05_region_c_stages",
         "tcgen05_region_split_k",

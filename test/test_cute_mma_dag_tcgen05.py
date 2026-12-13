@@ -12311,7 +12311,9 @@ def test_same_batch_exchange_ragged_seeds_and_no_invalid_register_chain() -> Non
     #    must get distinct SMEM exchange addresses under tcgen05 exchange,
     #    and must emit zero cute_register_chain=True seeds.
     q = torch.empty((1, 256, 4, 128), dtype=bf)
-    cos = torch.empty((256, 64), dtype=bf)
+    # Column-major cos keeps this test on cute_mma_dag now that K-major
+    # rope_pair_qk lowers through tcgen05 paired-K operand_prologue.
+    cos = torch.empty((64, 256), dtype=bf).t()
     sin = torch.empty((256, 64), dtype=bf)
     kt = torch.empty((4, 128, 256), dtype=bf)
     bk = helion.kernel(rope_pair_qk, backend="cute", static_shapes=True)._bind_isolated(
@@ -12336,7 +12338,7 @@ def test_same_batch_exchange_ragged_seeds_and_no_invalid_register_chain() -> Non
     # 2. Ragged extent > 128 with no divisor in {16, 32, 64, 128} (e.g. 200)
     #    still seeds legal cute_mma_dag="warp" configs and zero register-chain seeds.
     qr = torch.empty((1, 200, 4, 64), dtype=bf)
-    cos_r = torch.empty((200, 32), dtype=bf)
+    cos_r = torch.empty((32, 200), dtype=bf).t()
     sin_r = torch.empty((200, 32), dtype=bf)
     kt_r = torch.empty((4, 64, 200), dtype=bf)
     bk_r = helion.kernel(
@@ -12409,7 +12411,9 @@ def test_mma_dag_tcgen05_zero_init_skip_and_wide_n_seed() -> None:
     and fragment-seeded carries decline the single-loop tcgen05 renderer."""
     bf = torch.bfloat16
     q = torch.empty((16, 512, 8, 64), dtype=bf)
-    k = torch.empty((16, 512, 8, 64), dtype=bf)
+    # Non-K-major k keeps this test on cute_mma_dag now that K-major
+    # scale_qk_bmm lowers through tcgen05 dual-AB operand_prologue.
+    k = torch.empty((16, 8, 64, 512), dtype=bf).permute(0, 3, 1, 2)
     bk = helion.kernel(scale_qk_bmm, backend="cute", static_shapes=True)._bind_isolated(
         (q, k)
     )
@@ -12427,7 +12431,7 @@ def test_mma_dag_tcgen05_zero_init_skip_and_wide_n_seed() -> None:
 
     # Multi-step K loop (d=128 with bk=64 -> trip_static=2) keeps TMEM zero init.
     q2 = torch.empty((16, 512, 8, 128), dtype=bf)
-    k2 = torch.empty((16, 512, 8, 128), dtype=bf)
+    k2 = torch.empty((16, 8, 128, 512), dtype=bf).permute(0, 3, 1, 2)
     bk2 = helion.kernel(
         scale_qk_bmm, backend="cute", static_shapes=True
     )._bind_isolated((q2, k2))

@@ -33,6 +33,7 @@ from torch._inductor.virtualized import OpsValue
 from torch._inductor.virtualized import V
 
 from .... import exc
+from ....language import _gelu_tanh_approx as _gelu_ops
 from ....language import _tracing_ops
 from ....language import memory_ops
 from ....language import view_ops
@@ -1090,6 +1091,7 @@ def lower_where_to_tensorssa(
     input_specs: Sequence[PointwiseInputSpec],
     *,
     narrow_bounded_int64: bool = False,
+    skip_narrow_roundtrip: bool = False,
 ) -> LoweredPointwiseProgram | None:
     """Lower a scalar or ``cute.TensorSSA`` ``aten.where.self`` FX node (which
     Helion registers as an ``AtenLowering`` rather than an Inductor
@@ -1150,11 +1152,21 @@ def lower_where_to_tensorssa(
     c_expr = _arg_expr(c_spec, torch.bool)
     t_expr = _arg_expr(t_spec, act_dt)
     f_expr = _arg_expr(f_spec, act_dt)
+    both_already_res_dt = (
+        res_dt in _LOW_PRECISION_FLOAT_DTYPES
+        and t_spec.fx_dtype == res_dt
+        and f_spec.fx_dtype == res_dt
+    )
+    need_narrow_roundtrip = (
+        res_dt in _LOW_PRECISION_FLOAT_DTYPES
+        and not skip_narrow_roundtrip
+        and not both_already_res_dt
+    )
     if not any_tensor:
         stmts.append(
             ("_t0", f"{dt_name}(cutlass.select_({c_expr}, {t_expr}, {f_expr}))")
         )
-        if res_dt in _LOW_PRECISION_FLOAT_DTYPES:
+        if need_narrow_roundtrip:
             res_name = _TENSORSSA_DTYPE_STR[res_dt]
             stmts.append(("_t1", f"cutlass.Float32({res_name}({{_t0}}))"))
             res_expr = "{_t1}"
@@ -1181,7 +1193,7 @@ def lower_where_to_tensorssa(
         stmts.append(("_tt", f"cute.full({ref}.shape, {t_expr}, {dt_name})"))
         t_expr = "{_tt}"
     stmts.append(("_t0", f"cute.where({c_expr}, {t_expr}, {f_expr})"))
-    if res_dt in _LOW_PRECISION_FLOAT_DTYPES:
+    if need_narrow_roundtrip:
         res_name = _TENSORSSA_DTYPE_STR[res_dt]
         stmts.append(("_t1", f"({{_t0}}).to({res_name}).to(cutlass.Float32)"))
         res_expr = "{_t1}"
@@ -1443,6 +1455,48 @@ def _is_transparent_broadcast_subscript(node: torch.fx.Node) -> bool:
     )
 
 
+def _make_unary_f32_helper_program(
+    node: torch.fx.Node,
+    arg_spec: PointwiseInputSpec,
+    call_template: str,
+    *,
+    transcendental_count: int = 1,
+) -> LoweredPointwiseProgram | None:
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor) or val.dtype not in _FLOAT_COMPUTE_DTYPES:
+        return None
+    src_expr = "{arg0}"
+    if arg_spec.actual_dtype != torch.float32:
+        src_expr = (
+            f"{src_expr}.to(cutlass.Float32)"
+            if arg_spec.is_tensor
+            else f"cutlass.Float32({src_expr})"
+        )
+    expr = call_template.format(x=src_expr)
+    if val.dtype in _LOW_PRECISION_FLOAT_DTYPES:
+        round_dt = _TENSORSSA_DTYPE_STR[val.dtype]
+        round_expr = (
+            f"{{v0}}.to({round_dt}).to(cutlass.Float32)"
+            if arg_spec.is_tensor
+            else f"cutlass.Float32({round_dt}({{v0}}))"
+        )
+        program: tuple[tuple[str, str], ...] = (("v0", expr), ("v1", round_expr))
+        result_expr = "{v1}"
+    else:
+        program = (("v0", expr),)
+        result_expr = "{v0}"
+    return LoweredPointwiseProgram(
+        op_name=node.name,
+        program=program,
+        result_expr=result_expr,
+        result_dtype=val.dtype,
+        actual_dtype=torch.float32,
+        is_tensor_ssa=arg_spec.is_tensor,
+        transcendental_count=transcendental_count,
+        uses_tensor_only_ops=arg_spec.is_tensor,
+    )
+
+
 def lower_fx_dag_to_tensorssa(
     roots: Sequence[torch.fx.Node],
     leaf_specs: dict[torch.fx.Node, PointwiseInputSpec],
@@ -1451,16 +1505,23 @@ def lower_fx_dag_to_tensorssa(
     narrow_int64_nodes: frozenset[torch.fx.Node] = frozenset(),
     node_aliases: Mapping[torch.fx.Node, torch.fx.Node] | None = None,
     keep_root_output_dtype: bool = False,
+    packed_math: bool = False,
+    elide_root_narrow_roundtrip: bool = False,
 ) -> LoweredFxDag | None:
     """Lower a multi-root FX pointwise subgraph directly onto
     :class:`LoweredPointwiseProgram` steps using topological FX-node CSE.
 
-    ``leaf_specs`` supplies the pre-bound epilogue inputs (accumulator
+    ``leaf_specs`` supplies the pre-bound inputs (accumulator or operand
     fragment, auxiliary tensor loads, reduction scalars, runtime scalars,
     tile indices). Every reachable non-leaf FX node must be a transparent
     view/broadcast wrapper, a 0-D constant (``scalar_tensor`` / ``full`` /
-    ``full_like``), ``aten.where.self``, or a ``PointwiseLowering`` node.
+    ``full_like``), ``aten.where.self``, a Helion GELU API helper
+    (``_gelu_erf`` / ``_gelu_tanh_approx``), or a ``PointwiseLowering`` node.
+    When ``packed_math=True``, ``TensorSSA`` ``erf``/``exp``/``tanh`` and
+    Inductor's ``F.silu`` decomposition lower onto packed ``f32x2`` helpers.
     """
+    env = CompileEnvironment.current()
+    fast_math = env.settings.fast_math
     specs: dict[torch.fx.Node, PointwiseInputSpec] = dict(leaf_specs)
     aliases: dict[torch.fx.Node, torch.fx.Node] = {}
     root_set = set(roots)
@@ -1529,6 +1590,27 @@ def lower_fx_dag_to_tensorssa(
                         )
                         specs[node] = out_spec
                         return out_spec
+                if isinstance(sval, (float, torch.SymFloat)):
+                    fval: float | None = None
+                    if isinstance(sval, float):
+                        fval = sval
+                    else:
+                        fexpr = sval.node.expr
+                        if isinstance(fexpr, sympy.Number):
+                            fval = float(fexpr)
+                    if fval is not None:
+                        lit = _format_const(fval, torch.float32)
+                        steps.append(FxDagStep(node, (), None, lit, torch.float32))
+                        out_spec = PointwiseInputSpec(
+                            name=node.name,
+                            fx_dtype=torch.float32,
+                            actual_dtype=torch.float32,
+                            is_tensor=False,
+                            operand_index=None,
+                            constant_value=fval,
+                        )
+                        specs[node] = out_spec
+                        return out_spec
                 return None
 
             # Materialized scalar constants (0-D ``scalar_tensor`` or ``full`` /
@@ -1585,12 +1667,12 @@ def lower_fx_dag_to_tensorssa(
                 specs[node] = out_spec
                 return out_spec
 
-            # Lower ``_gelu_erf`` / ``_gelu_tanh_approx`` APIFuncLowering ops
-            # using the same exact / fast-math templates as ``cute_epilogue.py``,
-            # preserving low-precision (bf16/fp16) result rounding when the FX
-            # node returns a 16-bit floating dtype.
+            # Lower ``_gelu_erf`` / ``_gelu_tanh_approx`` APIFuncLowering ops:
+            # packed_math uses packed f32x2 prologue helpers; epilogues keep
+            # cute_epilogue's exact / fast-math templates.
             if (
-                tgt in (_gelu_erf, _gelu_tanh_approx)
+                not packed_math
+                and tgt in (_gelu_erf, _gelu_tanh_approx)
                 and len(node.args) >= 1
                 and not node.kwargs
                 and isinstance(node.args[0], torch.fx.Node)
@@ -1642,17 +1724,40 @@ def lower_fx_dag_to_tensorssa(
                 )
                 specs[node] = out_spec
                 return out_spec
-
             # Lower ``aten.where.self`` directly (scalar or TensorSSA).
             if (
                 tgt is torch.ops.aten.where.self
                 and len(node.args) == 3
                 and not node.kwargs
             ):
+                w_val = node.meta.get("val")
+                w_res_dt = w_val.dtype if isinstance(w_val, torch.Tensor) else None
+                elide_narrow = (
+                    elide_root_narrow_roundtrip
+                    and node in roots
+                    and w_res_dt in _LOW_PRECISION_FLOAT_DTYPES
+                )
                 in_nodes: list[torch.fx.Node] = []
                 w_specs: list[PointwiseInputSpec] = []
                 for idx, a in enumerate(node.args):
                     if isinstance(a, torch.fx.Node):
+                        # When a root ``where`` outputs ``bf16``/``fp16`` and the
+                        # caller rounds the root once to ``w_res_dt``, an input
+                        # ``convert_element_type(x_f32, w_res_dt)`` would round
+                        # ``f32 -> bf16 -> f32 -> bf16``; bypassing it keeps
+                        # bitwise-identical rounding (``bf16(bf16(x)) == bf16(x)``).
+                        if (
+                            elide_narrow
+                            and idx in (1, 2)
+                            and a.op == "call_function"
+                            and a.target is torch.ops.prims.convert_element_type.default
+                            and len(a.args) == 2
+                            and a.args[1] is w_res_dt
+                            and isinstance(a.args[0], torch.fx.Node)
+                            and isinstance(a.args[0].meta.get("val"), torch.Tensor)
+                            and a.args[0].meta["val"].dtype is torch.float32
+                        ):
+                            a = a.args[0]
                         cs = _visit(a)
                         if cs is None:
                             return None
@@ -1697,7 +1802,10 @@ def lower_fx_dag_to_tensorssa(
                     else:
                         return None
                 prog = lower_where_to_tensorssa(
-                    node, w_specs, narrow_bounded_int64=node_narrow
+                    node,
+                    w_specs,
+                    narrow_bounded_int64=node_narrow,
+                    skip_narrow_roundtrip=elide_narrow,
                 )
                 if prog is None:
                     return None
@@ -1740,6 +1848,82 @@ def lower_fx_dag_to_tensorssa(
                     specs[node] = out_spec
                     return out_spec
 
+            # Helion GELU API helpers (``_gelu_erf`` / ``_gelu_tanh_approx``)
+            # and optional packed ``f32x2`` math helpers for ``TensorSSA``
+            # ``erf`` / ``exp`` / ``tanh`` and Inductor's ``F.silu`` pattern.
+            if (
+                tgt in (_gelu_ops._gelu_erf, _gelu_ops._gelu_tanh_approx)
+                and len(node.args) == 1
+                and isinstance(node.args[0], torch.fx.Node)
+            ):
+                src = node.args[0]
+                cs = _visit(src)
+                if cs is None or not cs.is_tensor:
+                    return None
+                helper = (
+                    "_cute_gelu_erf_exact_f32x2"
+                    if tgt is _gelu_ops._gelu_erf
+                    else "_cute_gelu_tanh_exact_f32x2"
+                )
+                fm_arg = ", fastmath=True" if fast_math else ""
+                prog = _make_unary_f32_helper_program(
+                    node, cs, f"{helper}({{x}}{fm_arg})"
+                )
+                if prog is None:
+                    return None
+                transcendentals += prog.transcendental_count
+                steps.append(FxDagStep(node, (aliases.get(src, src),), prog))
+                out_spec = PointwiseInputSpec(
+                    name=node.name,
+                    fx_dtype=prog.result_dtype,
+                    actual_dtype=prog.actual_dtype,
+                    is_tensor=prog.is_tensor_ssa,
+                    operand_index=None,
+                )
+                specs[node] = out_spec
+                return out_spec
+
+            if packed_math:
+                if (
+                    not fast_math
+                    and tgt
+                    in (
+                        torch.ops.aten.erf.default,
+                        torch.ops.aten.exp.default,
+                        torch.ops.aten.tanh.default,
+                    )
+                    and len(node.args) == 1
+                    and isinstance(node.args[0], torch.fx.Node)
+                ):
+                    src = node.args[0]
+                    cs = _visit(src)
+                    if cs is not None and cs.is_tensor:
+                        helper = (
+                            "_cute_erf_exact_f32x2"
+                            if tgt is torch.ops.aten.erf.default
+                            else (
+                                "_cute_exp_exact_f32x2"
+                                if tgt is torch.ops.aten.exp.default
+                                else "_cute_tanh_exact_f32x2"
+                            )
+                        )
+                        prog = _make_unary_f32_helper_program(
+                            node, cs, f"{helper}({{x}})"
+                        )
+                        if prog is not None:
+                            transcendentals += prog.transcendental_count
+                            steps.append(
+                                FxDagStep(node, (aliases.get(src, src),), prog)
+                            )
+                            out_spec = PointwiseInputSpec(
+                                name=node.name,
+                                fx_dtype=prog.result_dtype,
+                                actual_dtype=prog.actual_dtype,
+                                is_tensor=prog.is_tensor_ssa,
+                                operand_index=None,
+                            )
+                            specs[node] = out_spec
+                            return out_spec
             # General Inductor PointwiseLowering node.
             lowering = node.meta.get("lowering")
             if not isinstance(lowering, PointwiseLowering):
