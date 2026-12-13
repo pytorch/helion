@@ -1086,6 +1086,7 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "cross_loop_claim_groups",
         "cross_loop_body_groups",
         "cross_loop_mma_issue",
+        "cross_loop_async_release",
         "load_cache_modifiers",
         "store_cache_modifiers",
         "host_tensor_descriptors",
@@ -1782,6 +1783,10 @@ class ConfigSpec:
         self.cross_loop_mma_issue = ListOfChoices(
             EnumFragment(choices=MMA_ISSUERS), length=0
         )
+        # Whether the kernel has a cross-rank dependency, whose keyed peer
+        # releases a Gluon ring's publisher partition may issue
+        # (``cross_loop_async_release``).
+        self.async_release_candidate: bool = False
         # Set when a later write overlaps a load of a prefetch-only root that
         # it no longer waits for: if that leaves no dependency (no
         # cross_loop_pipeline), a config saved before still loads (normalize
@@ -3724,6 +3729,27 @@ class ConfigSpec:
                 config.pop("cross_loop_mma_issue")
             else:
                 config["cross_loop_mma_issue"] = list(issue)
+        # ``cross_loop_async_release``: a Gluon ring's body posts its keyed
+        # peer releases to a one-warp publisher partition, which issues them,
+        # batched (``gluon_ring.publish_releases``).  The publisher runs on the
+        # CTA's padding warp, else the gated producer's second warp, else the
+        # config is invalid (``gluon_ring._publisher_warp``).  Off is no entry,
+        # and so is any entry without a ring (as claim groups).
+        released = config.get("cross_loop_async_release", False)
+        if not isinstance(released, bool):
+            if not _fix_invalid:
+                raise InvalidConfig(
+                    f"cross_loop_async_release must be a bool, got {released!r}"
+                )
+            released = False
+        if released and not self.async_release_candidate:
+            if not _fix_invalid:
+                raise InvalidConfig(
+                    "cross_loop_async_release: this kernel has no cross-rank dependency"
+                )
+            released = False
+        if not released or not ring_depth(config, self.backend_name):
+            config.pop("cross_loop_async_release", None)
         surface.normalize_recurrence_families(self, config, fix_invalid=_fix_invalid)
         surface.normalize_pre_pid_type(self, config, fix_invalid=_fix_invalid)
         indirect_modes = (
@@ -4865,6 +4891,11 @@ class ConfigSpec:
             and self.cross_loop_mma_issue.length > 0
         ):
             fields["cross_loop_mma_issue"] = self.cross_loop_mma_issue
+        if (
+            self.supports_config_key("cross_loop_async_release")
+            and self.async_release_candidate
+        ):
+            fields["cross_loop_async_release"] = BooleanFragment()
         if self.supports_config_key("num_threads"):
             fields["num_threads"] = self.num_threads
         if is_tileir:
@@ -5198,6 +5229,7 @@ class ConfigSpec:
             "store_cache_modifiers",
             "cross_loop_transport",
             "cross_loop_mma_issue",
+            "cross_loop_async_release",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",

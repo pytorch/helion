@@ -911,6 +911,57 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     @skipIfNotCUDA()
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
+    def test_async_release_publishes_keyed_counters(self) -> None:
+        """``cross_loop_async_release``: the ring body posts its dot tiles' keyed
+        peer releases to the publisher partition, which issues them in batches
+        (most workers run two tasks, on a ring of two posts: it wraps and the
+        body waits for slots); every rank's tiles land exactly across skewed
+        launches."""
+        if not supports_gluon():
+            self.skipTest(f"the gluon kernels need {GLUON_REQUIREMENT}")
+        from helion._compiler.triton import gluon_ring
+
+        self._init_process()
+        group = dist.group.WORLD
+        m, k, n = 4096, 64, 256
+        symm = symm_mem.empty(m, n, device=self.device, dtype=torch.bfloat16)
+        symm_mem.rendezvous(symm, group=group)
+        x = torch.empty(m, k, device=self.device, dtype=torch.bfloat16)
+        w = torch.arange(k * n, device=self.device) % 3 - 1
+        w = w.to(torch.bfloat16).view(k, n)
+        args = (symm, x, w, group.group_name)
+        bound = dot_exchange_kernel.bind(args)
+        config = {
+            **bound.config_spec.default_config().config,
+            "block_sizes": [64, 64, 64, 64, 64],
+            "indexing": "tensor_descriptor",
+            "num_warps": 4,
+            "num_stages": 2,
+            "cross_loop_transport": ["counter"],
+            "cross_loop_async_release": True,
+        }
+        bound.set_config(helion.Config(**config))
+        with patch.object(gluon_ring, "_RELEASE_DEPTH", 2):
+            code = bound.to_triton_code()
+            self.assertIn("_helion_release_S = tl.constexpr(2)", code)
+            self.assertIn("_helion_ring.publish_releases(", code)
+            for step in range(4):
+                torch.cuda._sleep(100_000 * ((self.rank + step) % self.world_size))
+                values = (
+                    torch.arange(m * k, device=self.device) + 3 * step + 11 * self.rank
+                )
+                # Partial sums within +-64 and their totals stay exact in bf16.
+                x.copy_((values % 3 - 1).to(torch.bfloat16).view(m, k))
+                out = bound(*args)
+                gathered = [torch.empty_like(x) for _ in range(self.world_size)]
+                dist.all_gather(gathered, x)
+                expected = sum(local.float() @ w.float() for local in gathered)
+                torch.testing.assert_close(out.float(), expected, rtol=0, atol=0)
+        self._cleanup_process()
+
+    @skipIfNotCUDA()
+    @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
+    @skip_if_lt_x_gpu(4)
     @parametrize("dtype", (torch.bfloat16, torch.float32))
     def test_inband_scatter_reads_unwritten_rows(self, dtype: torch.dtype) -> None:
         self._check_inband_scatter_reads_unwritten_rows(scatter_exchange_kernel, dtype)

@@ -2599,16 +2599,17 @@ class TestClaimGroups(TestCase):
 class TestWorkerRegisters(TestCase):
     def test_floors_then_the_lowest_warpgroup_takes_the_surplus(self) -> None:
         """Every warpgroup starts at its workers' highest floor; while the body
-        keeps the cap, the lowest-budget warpgroup grows by 8."""
+        keeps the cap, the lowest-budget warpgroup grows by 8.  (A worker of
+        two warps or more holds tensors, by the warp rule.)"""
 
         def rule(body_warps: int, workers: list, ctas: int = 1) -> tuple:
-            floors = [gluon_ring._floor(w, stores, False) for w, stores in workers]
+            floors = [gluon_ring._floor(s, False, w > 1) for w, s in workers]
             n = len(workers)
             return gluon_ring._allocate(body_warps, workers, floors, [False] * n, ctas)
 
         ring = [(2, False), (2, False), (4, True)]
         self.assertEqual(
-            [gluon_ring._floor(w, s, False) for w, s in ring], [40, 40, 48]
+            [gluon_ring._floor(s, False, w > 1) for w, s in ring], [40, 40, 48]
         )
         # A 4-warp body past the cap: the warpgroups grow, lowest first.
         self.assertEqual(rule(4, ring), ([2, 0, 1], [128, 120, 120], 256))
@@ -2621,7 +2622,7 @@ class TestWorkerRegisters(TestCase):
         # Two CTAs a SM halve each one's register file: 152 left.
         self.assertEqual(rule(4, ring, 2), ([2, 0, 1], [48, 40, 40], 152))
         # Scalar (one-warp) partitions start at 24.
-        scalar = [(1, False), (1, False), (1, True)]
+        scalar = [(1, False), (1, False), (1, False)]
         self.assertEqual(rule(8, scalar), ([0, 1, 2], [24, 24, 24], 240))
 
     def test_unswizzled_slot_keeps_whole_rows(self) -> None:
@@ -2644,7 +2645,8 @@ class TestWorkerRegisters(TestCase):
         ring = [(2, False), (2, False), (2, False), (4, True)]
         polls = [False, True, True, False]
         floors = [
-            gluon_ring._floor(w, s, p) for (w, s), p in zip(ring, polls, strict=True)
+            gluon_ring._floor(s, p, w > 1)
+            for (w, s), p in zip(ring, polls, strict=True)
         ]
         self.assertEqual(floors, [40, 104, 104, 48])
         self.assertEqual(

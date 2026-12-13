@@ -3969,6 +3969,16 @@ def emit_cross_loop_schedule(
     def peer_key_word(plan: ReadinessCounterPlan, key: str) -> str:
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
 
+    # ``cross_loop_async_release``: a Gluon ring's body posts each keyed peer
+    # release to a publisher partition, which issues it (the ring's
+    # ``release_post``); without a ring the key refuses the config
+    # (``finalize_ring``).
+    publisher = (
+        device_function.ring
+        if device_function.config.get("cross_loop_async_release")
+        else None
+    )
+
     def peer_counter_publications(
         root: int,
         coordinates: dict[int, str],
@@ -3991,11 +4001,22 @@ def emit_cross_loop_schedule(
                 trusted_single_valued=True,
                 trusted_total_point_map=publication.is_total_function(),
             )
-            # Scalar ptrs table only: outlined noinline tasks take no vectors.
-            add = statement_from_string(
-                f"helion_dist_utils._add_on_every_rank({peer_key_ptrs}, "
-                f"{peer_key_word(plan, key)}, {world_size}, {lanes}, '{sem}')"
-            )
+            if publisher is not None and sem == "release":
+                if root not in kernel_scope_roots:
+                    raise exc.InvalidConfig(
+                        f"cross_loop_async_release: root {root} releases its keyed "
+                        "peer counters from an outlined task, which posts to no "
+                        "publisher"
+                    )
+                add = publisher.release_post(
+                    peer_key_word(plan, key), peer_key_ptrs, world_size, lanes
+                )
+            else:
+                # Scalar ptrs table only: outlined noinline tasks take no vectors.
+                add = statement_from_string(
+                    f"helion_dist_utils._add_on_every_rank({peer_key_ptrs}, "
+                    f"{peer_key_word(plan, key)}, {world_size}, {lanes}, '{sem}')"
+                )
             result.append(
                 add
                 if membership == "True"
@@ -4490,8 +4511,13 @@ def emit_cross_loop_schedule(
     # Each worker's last keyed peer release of a root moves into the next
     # resident root's first task (StaticPipelinePlan.deferred_peer_releases):
     # the source root keeps the worker's last task id at kernel scope (-1 for
-    # none) and the next root issues that release.
-    deferred_releases = static_pipeline_plan.deferred_peer_releases(ws_roots)
+    # none) and the next root issues that release.  A publisher partition
+    # (``cross_loop_async_release``) overlaps every release: none moves.
+    deferred_releases = (
+        {}
+        if publisher is not None
+        else static_pipeline_plan.deferred_peer_releases(ws_roots)
+    )
 
     def invariant_wait(
         root: int, plan: ReadinessCounterPlan, consumer: ReadinessConsumer

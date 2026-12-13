@@ -209,6 +209,9 @@ class BodyGroupFacts:
     replicas: bool = _why("one body a CTA sends (dsmem)")
     outside_writes: bool = _why("the body writes memory outside its task loop")
     body_issue: bool = _why("its body issues its dots (cross_loop_mma_issue)")
+    releases: bool = _why(
+        "its body posts keyed peer releases to one publisher (cross_loop_async_release)"
+    )
 
 
 def refuse_body_groups(root: int | None, facts: BodyGroupFacts) -> None:
