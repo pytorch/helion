@@ -78,6 +78,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
+from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import hidden_order
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_tile
 from pretuned_kernels.megakernels.qwen3_5_moe_tp4 import _setup
@@ -650,20 +651,15 @@ def qwen3_5_moe_tp4(
                         extra_mask=q_used[:, None],
                     )
                 else:
-                    # (several requests) the values in hidden order in registers
-                    # ([T, 8 blocks, 4 c, 8 m] -> [T, 8, m, c]): contiguous columns,
-                    # 16-byte row stores rather than a 2-byte store per (token, row)
-                    # (flash-mr f4f83b598)
-                    q_tokens = q_values.size(0)
+                    # (several requests) the values in hidden order in registers:
+                    # contiguous columns (``hidden_order``)
                     hl.store(
                         routed_rows,
                         [
                             (q_t.index * pick_lanes_n + q_where)[:, None],
                             (q_row_tile * 256 + q_phys)[None, :],
                         ],
-                        q_values.reshape(q_tokens, 8, 4, 8)
-                        .permute(0, 1, 3, 2)
-                        .reshape(q_tokens, 256),
+                        hidden_order(q_values),
                         extra_mask=q_used[:, None],
                     )
 
