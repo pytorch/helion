@@ -446,7 +446,6 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
                 cache_end = torch.clamp_min(seq_len - win, 0)
             else:
                 cache_end = seq_len - win
-            first, lo, hi = _cache_tiles(cache_end, split, key_tile, num_splits, window_left)
             keys = hl.arange(key_tile)
             q_tok, q_tile = _att_queries(qkv_flat, positions, cos_sin_flat, req, g, win, att_rows, heads_per_kv, head_dim, qkv_width, eps, use_rope)
             run_max = hl.full([att_rows], -1e+30, dtype=torch.float32)
@@ -456,9 +455,12 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             if window_left >= 0:
                 # Sliding-window images: the cache's key tiles as TMA boxes (k_tiles / v_tiles): the ring's producer reads each tile's page id
                 # and streams its K / V boxes ahead of the MMAs (the window's rows are the WINDOW root's partial and the
-                # cache write the last root, so nothing in the launch gates these reads).
+                # cache write the last root, so nothing in the launch gates these reads). The split's tiles: the shared
+                # block's balanced run of the window's tiles (window_first's tile on: the first key the oldest row sees).
+                n_tiles = (cache_end + key_tile - 1) >> tile_shift
+                lo, hi, _ = _fd.split_pages(split, num_splits, n_tiles, 1, _fd.window_first(cache_end, window_left, key_tile))
                 for tile in hl.grid(lo, hi):
-                    t_begin = (first + tile * key_tile).to(torch.int32)
+                    t_begin = (cache_end * 0 + tile * key_tile).to(torch.int32)
                     if requests > 1:
                         t_page = table_flat[(t_begin >> page_shift) + req * table_w]
                     else:

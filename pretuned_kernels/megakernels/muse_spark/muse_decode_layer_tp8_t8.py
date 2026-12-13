@@ -2,8 +2,8 @@
 with T = 8): attention, the O-projection and its all-reduce, the attention boundary, the expert input, the expert-TP
 NVFP4 MoE, the unpooler shard and its all-gather, the FFN boundary and the next layer's QKV, one launch. Its device
 helpers and host-side shapes come from _decode_layer (attention .. expert input, where this design's attention
-splits use ``_cache_tiles_nr0``: the last split owns the new rows; and the MoE .. next QKV), as the TP4 design's
-do, and the body reads their names unqualified. Every per-rank shape comes from the operands and ``world``.
+splits leave the last one no cache tiles, the shared block's split_pages over num_splits - 1: the last split owns the
+new rows; and the MoE .. next QKV), as the TP4 design's do, and the body reads their names unqualified. Every per-rank shape comes from the operands and ``world``.
 
 The PF roots (EPF2) prefetch into L2 the bank of the first ``pf_hot_experts(world)`` = 7 * world / 4 experts of
 pf_list (14 at TP8: 47.25 MiB per rank), in three waves of up to PF_SLOTS 32 KiB boxes per worker. pf_list is the
@@ -29,6 +29,8 @@ import torch.distributed._symmetric_memory as symm_mem  # noqa: F401
 
 # The layer helpers (attention .. expert input, and the MoE .. next QKV).
 from pretuned_kernels.megakernels.muse_spark import _decode_layer as _A
+# The shared split-decode block (the attention splits' tile runs).
+from pretuned_kernels.megakernels import _flash_decode as _fd
 
 # The body reads the helpers' names unqualified.
 globals().update({k: v for k, v in vars(_A).items() if not k.startswith("__")})
@@ -275,7 +277,7 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             hh = a_h.begin
             seq_len = seq_lens[0]
             cache_end = seq_len - tokens
-            first, lo, hi = _cache_tiles_nr0(cache_end, split, key_tile, num_splits, window_left)
+            lo, hi, _ = _fd.split_pages(split, num_splits - 1, (cache_end + key_tile - 1) >> (key_tile.bit_length() - 1), 1, _fd.window_first(cache_end, window_left, key_tile))
             rows = hl.arange(att_rows)
             cols = hl.arange(head_dim)
             keys = hl.arange(key_tile)
@@ -286,7 +288,7 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             if use_rope:
                 half = hl.arange(head_dim // 2)[None, :]
                 q_pos = positions[q_tok][:, None] * head_dim
-            tile0 = first + lo * key_tile
+            tile0 = lo * key_tile
             page0 = hl.load(table_flat, [(tile0 >> page_shift) + hl.arange(1)], extra_mask=lo + hl.arange(1) < hi)
             if use_rope:
                 q_cos = cos_sin_flat[q_pos + half]
@@ -347,7 +349,7 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             if lo + 1 < hi:
                 run_max, run_sum, acc = _softmax_step(q_tile, key1, _e4m3_to_f16(value1), valid1, run_max, run_sum, acc, scaled_log2)
             for tile in hl.grid(lo + 2, hi):
-                tile_begin = first + tile * key_tile
+                tile_begin = cache_end * 0 + tile * key_tile
                 token = tile_begin + keys
                 page = hl.load(table_flat, [(tile_begin >> page_shift) + hl.arange(1)])
                 in_page = (((tile_begin & page_size - 1) + keys) * kv_width + g * head_dim)[:, None] + cols[None, :]

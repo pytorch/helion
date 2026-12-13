@@ -1286,9 +1286,9 @@ def _split_attention(
     splits: int,
 ) -> torch.Tensor:
     """One KV head's attention [T, hpk, 64] the way a window_split kernel rounds it: ``splits`` partials over
-    KEY_TILE-key cache tiles (the kernel's _cache_tiles split), each tile's probabilities x 256 rounded to e4m3 against
-    the split's running max (their sum unrounded), the window rows' own partial (the MERGE tasks' window_partial:
-    e4m3 probabilities, rounded through bf16), then the lse-weighted merge."""
+    KEY_TILE-key cache tiles (the kernel's split: the shared block's split_pages), each tile's probabilities x 256
+    rounded to e4m3 against the split's running max (their sum unrounded), the window rows' own partial (the MERGE
+    tasks' window_partial: e4m3 probabilities, rounded through bf16), then the lse-weighted merge."""
     scale = SCALARS.attn_scale * LOG2E
     if window >= 0:
         first_key = max(cache_end - window, 0)

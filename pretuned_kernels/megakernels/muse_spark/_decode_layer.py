@@ -113,55 +113,6 @@ def _qk_prep(
     return _fp8_clamp(values)
 
 
-def _cache_tiles(
-    cache_end: torch.Tensor,
-    split: int,
-    key_tile: int,
-    num_splits: int,
-    window_left: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """(first, lo, hi): split's 64-key cache tiles, counted from the tile holding
-    the first cached key the oldest query sees. Low splits take the extras."""
-
-    if window_left < 0:
-        first_key = cache_end * 0
-    else:
-        first_key = torch.clamp_min(cache_end - window_left, 0)
-    first = first_key & -key_tile
-    num_tiles = (cache_end - first + key_tile - 1) >> (key_tile.bit_length() - 1)
-    base = num_tiles // num_splits
-    extra = num_tiles - base * num_splits
-    split = cache_end * 0 + split
-    lo = split * base + torch.minimum(split, extra)
-    return first, lo, lo + base + (split < extra).to(torch.int32)
-
-
-def _cache_tiles_nr0(
-    cache_end: torch.Tensor,
-    split: int,
-    key_tile: int,
-    num_splits: int,
-    window_left: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``_cache_tiles`` when the last split owns the new rows and no cache
-    tiles (the TP8 kernel's attention)."""
-
-    if window_left < 0:
-        first_key = cache_end * 0
-    else:
-        first_key = torch.clamp_min(cache_end - window_left, 0)
-    first = first_key & -key_tile
-    num_tiles = (cache_end - first + key_tile - 1) >> (key_tile.bit_length() - 1)
-    # nr0: the last split owns the new rows and no cache tiles.
-    cache_splits = num_splits - 1
-    base = num_tiles // cache_splits
-    extra = num_tiles - base * cache_splits
-    split = cache_end * 0 + split
-    lo = split * base + torch.minimum(split, extra)
-    hi = lo + base + (split < extra).to(torch.int32)
-    return first, lo, torch.where(split < cache_splits, hi, lo)
-
-
 def _softmax_step(
     q_tile: torch.Tensor,
     key: torch.Tensor,
@@ -311,8 +262,6 @@ __all__ = [
     "U_BM",
     "State",
     "_butterfly",
-    "_cache_tiles",
-    "_cache_tiles_nr0",
     "_chain_sq",
     "_columns",
     "_cvt_rn_satfinite_bf16",
