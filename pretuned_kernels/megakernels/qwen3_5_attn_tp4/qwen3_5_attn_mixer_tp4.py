@@ -35,8 +35,9 @@ target-verify path (trtllm_mha backend, SM100):
   per row, in groups of ``per_box`` slots (one 16 KB box each). The merge per (head,
   ``merge_cols`` columns, request), one wave of tasks: first the window's own keys
   (causal) for the head's 8 query rows, which wait only for the q / kv prep (so they
-  run while the splits finish), then the active groups' lse max, then each group's
-  weights and weighted partials (fixed order: group, then slot), the output gate
+  run while the splits finish), then the active groups in one pass (each group's lse
+  and weighted partials into running sums that rescale as the max grows; fixed order:
+  group, then slot), the output gate
   (``fused_sigmoid_mul``: ``bf16(attn * sigmoid(gate))``) and o_proj's static FP8
   input quant. The KV pool comes as int64 words ([2, slots, 32]; the kernel reads
   its FP8 view through TMA page boxes and the cache write copies words): a served
@@ -213,7 +214,7 @@ def _rope_rows(cos_sin, positions, axis_map, rows, head_dim):
 # subscripts, so they stay as they are.
 # Callers pass the KV pool as int64 words ([2, slots, head_dim // 8]); see the kernel's note.
 KV_WORDS = True
-_MEMORY_OPS = 99
+_MEMORY_OPS = 98
 _POINTER_OPS = {
     3: "store q_parts",  # q projection partials
     13: "store kv_parts",  # k | v projection partials
@@ -236,13 +237,13 @@ _POINTER_OPS = {
     71: "load q8",  # merge: the window's q rows, keys and V
     72: "load k_win",
     73: "load v_win",
-    83: "store op_partials",  # o_proj partials
-    86: "store symmetric_partial",  # publish
-    87: "load residual",  # all-reduce
-    92: "store residual_output",
-    96: "load norm_partial",  # norm
-    97: "load norm_input",
-    98: "store output",
+    82: "store op_partials",  # o_proj partials
+    85: "store symmetric_partial",  # publish
+    86: "load residual",  # all-reduce
+    91: "store residual_output",
+    95: "load norm_partial",  # norm
+    96: "load norm_input",
+    97: "store output",
 }
 
 
@@ -274,7 +275,7 @@ def _indexing():
         cross_loop_pipeline="dynamic",
         num_sm_multiplier=1,
         num_stages=4,
-        range_warp_specializes=[True] * 18,
+        range_warp_specializes=[True] * 17,
         indexing=_indexing(),
     ),
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
@@ -769,10 +770,9 @@ def qwen3_5_attn_mixer_tp4(
             extra_mask=wr_live[:, None],
         )
 
-    # Merge, per (head, 32 columns): the window's partial, then the active splits'
-    # (those past the committed pages hold nothing) in a fixed order (each of 16
-    # slots summed over the groups of 16 splits, then the 16 slots as one sum);
-    # the output gate; o_proj's static FP8 input.
+    # Merge, per (head, merge_cols columns): the window's partial, then the active
+    # splits' (those past the committed pages hold nothing) in a fixed order (by group
+    # of per_box splits, then by slot); the output gate; o_proj's static FP8 input.
     # (several requests: per (head, 32 columns, request), its 8 lanes)
     for mg_j, mg_h, mg_cb, mg_t in hl.tile(
         [op_chunks, 2, head_dim, lanes_n if reqs == 1 else pad_rows],
@@ -830,41 +830,25 @@ def qwen3_5_attn_mixer_tp4(
             (mg_cache_end + page - 1) // page,
             2,
         )
-        # The active groups' lse, their max with the window's (a loop over the groups,
-        # as many as the request's splits fill: 1 to r_groups).
+        # One pass over the active groups (as many as the request's splits fill: 1 to
+        # r_groups) of merge_n splits, [split, token, cols] boxes: each group's lse and
+        # partials into the running max, weight sum and weighted sum, which start at the
+        # window's partial and are rescaled when the max grows (fixed order: by group,
+        # then by slot). Splits past the active ones hold anything (NaN included):
+        # selected away, not multiplied by 0. (The two-pass form, the groups' lse max
+        # first, waits for one more serial walk over the groups: B=8 128K +0.3..0.5 us.)
         mg_ids = hl.arange(merge_n)
         mg_groups = (mg_active + merge_n - 1) // merge_n
-        mg_mx = hl.full(
-            [lanes_n] if reqs == 1 else [mg_t], float("-inf"), dtype=torch.float32
-        )
-        for mg_g in hl.grid(mg_groups):
-            mg_ok = mg_g * merge_n + mg_ids < mg_active
-            mg_mx = fd.merge_max(
-                mg_mx,
-                hl.load(
-                    lse_ws,
-                    [
-                        (mg_req * r_slots + mg_g * merge_n + mg_ids)[:, None],
-                        (mg_head * lanes_n + mg_lanes)[None, :],
-                    ],
-                    extra_mask=mg_ok[:, None],
-                ),
-                mg_ok,
-            )
-        mg_max = torch.maximum(mg_lse_new, mg_mx)
+        mg_max = mg_lse_new
         mg_den, mg_num = fd.merge_add_one(
             mg_max * 0.0, mg_new * 0.0, mg_max, mg_lse_new, mg_new
         )
-        # Groups of merge_n splits: [split, token, cols] boxes, each group's weights and
-        # weighted partials summed into the running sums (fixed order: by group, then
-        # by slot). Splits past the active ones hold anything (NaN included): selected
-        # away, not multiplied by 0.
         for mg_g in hl.grid(mg_groups):
             mg_use = mg_g * merge_n + mg_ids < mg_active
-            mg_den, mg_num = fd.merge_add(
+            mg_max, mg_den, mg_num = fd.merge_group(
+                mg_max,
                 mg_den,
                 mg_num,
-                mg_max,
                 hl.load(
                     lse_ws,
                     [
@@ -1037,9 +1021,9 @@ def mk_config(bound) -> helion.Config:
     """The config for ``bound``'s requests: one request's is the kernel's own, the
     served B=1 image. Several requests' rows: the q, k | v, gate and o_proj token
     tiles at every row (each weight tile streams once a step); the q rows' K step
-    128 (their 128-row weight box and the BF16 input box fit 4 ring stages: K step
-    256 is out of shared memory from 32 lanes; 3 stages of it +0.4 us at B=3,
-    3148424); the partial's in-band words Lamport words (as the GDN mixer's); over
+    128 (their 128-row weight box and the BF16 input box: K step 256 is out of
+    shared memory from 32 lanes; 3 stages of it +0.4 us at B=3, 3148424); 5 ring
+    stages; the partial's in-band words Lamport words (as the GDN mixer's); over
     2 requests up to 32 rows the norm's row sums and input over DSMEM (the
     all-reduce's 2 tasks a token one wave, clusters of 2: B=3 -0.7 us; at 2
     requests its 8 tasks a token would make clusters of 8, +8.3 us, 3150787)."""
@@ -1067,6 +1051,11 @@ def mk_config(bound) -> helion.Config:
     # Lamport words for every transport entry that can take them (none with
     # ``local_partial``).
     config["cross_loop_transport"] = lamport_transports(bound)
+    # The ring 5 deep: its slot is the projections' two 16 KB lanes and each of the
+    # cache splits' K / V page boxes takes a step of its own, so 4 stages hold one
+    # page pair of the split loop; the fifth lets the producer stream a box further
+    # ahead (B=8 local 128K 118.0 -> 114.4 us, 3187847).
+    config["num_stages"] = 5
     if os.environ.get("Q35_ATTN_STAGES"):  # (probe)
         config["num_stages"] = int(os.environ["Q35_ATTN_STAGES"])
     # The ring's two one-warp producers recompute the proportional plan: 40 registers
