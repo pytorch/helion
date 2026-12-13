@@ -114,6 +114,23 @@ class RingFallback(exc.Base):
         return f"gluon ring fallback: {self}"
 
 
+class AccRingsShort(exc.Base):
+    """The gluon ring's accumulator rings overfill tensor memory: regenerate the
+    kernel with them merged as ``plan`` says (``RingLowering._acc_plan``), or
+    without a plan, with its per-step dots issued from the body."""
+
+    def __init__(self, plan: dict[object, tuple[object, str, str]] | None) -> None:
+        super().__init__(
+            "accumulator rings merged per row class"
+            if plan is not None
+            else "per-step dots issue from the body"
+        )
+        self.plan = plan
+
+    def report(self) -> str:
+        return f"gluon ring: {self}"
+
+
 class RingFillFallback(exc.Base):
     """The gluon ring cannot take this kernel's computed dot operands as body
     fills (``RingLowering._fill``): regenerate it with the ring but no fills,

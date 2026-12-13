@@ -217,6 +217,26 @@ def _w13x(
     return out1, out3
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _resident_and_step(
+    x: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A K loop's resident accumulator beside a dot of the same shape fresh at
+    each step (stored per step): the two accumulators are live together."""
+    m, k = x.size()
+    n = w1.size(0)
+    out1 = torch.empty([n, m], dtype=torch.float32, device=x.device)
+    side = torch.empty([k // 64, n, m], dtype=torch.float32, device=x.device)
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc1 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=64):
+            s = hl.dot(w3[tile_n, tile_k], x[tile_m, tile_k].T, out_dtype=torch.float32)
+            side[tile_k.id, tile_n, tile_m] = s
+            acc1 = hl.dot(w1[tile_n, tile_k], x[tile_m, tile_k].T, acc=acc1)
+        out1[tile_n, tile_m] = acc1
+    return out1, side
+
+
 @helion.kernel(
     static_shapes=True,
     backend="gluon",
@@ -346,9 +366,9 @@ class TestAccumulatorRings(TestCase):
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_a_dot_takes_a_ring_without_a_live_accumulator(self) -> None:
         """Two K loops of a task, one after the other, with two same-shape dots
-        each, when tensor memory holds only two rings: the first loop's dots
-        take one each; in the second, the first dot shares the first ring and
-        the second, live with it, takes the other (not the first again)."""
+        each, when tensor memory holds only two rings: the rings merge into one
+        (``_acc_plan``), each loop's second dot, live with its first, claiming
+        the tile after the first's."""
         x = torch.empty([256, 1024], dtype=torch.bfloat16)
         w1 = torch.empty([256, 1024], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
@@ -361,17 +381,16 @@ class TestAccumulatorRings(TestCase):
                 )
             )
         self.assertIn("warp_specialize", code)
-        self.assertEqual(code.count("= _helion_gluon.acc_buffers("), 2)
-        claims = re.findall(r"acc_claim\((_helion_acc\d)", code)
-        self.assertEqual(
-            claims, ["_helion_acc0", "_helion_acc1", "_helion_acc0", "_helion_acc1"]
-        )
+        self.assertEqual(code.count("= _helion_gluon.acc_buffers(128, 128, 2)"), 1)
+        claims = re.findall(r"acc_claim\(_helion_acc0, \w+, ([^)]*)\)", code)
+        tile = "_helion_acc_tile0"
+        self.assertEqual(claims, [tile, f"{tile} + 1", tile, f"{tile} + 1"])
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_dots_of_one_loop_share_no_accumulator_ring(self) -> None:
         """Two dots of one K loop whose accumulator rings tensor memory cannot
-        both hold do not share one (both accumulators are live through the
-        loop): the ring falls back."""
+        both hold take the two tiles of one merged ring in turn (both
+        accumulators are live through the loop)."""
         x = torch.empty([256, 1024], dtype=torch.bfloat16)
         w1 = torch.empty([256, 1024], dtype=torch.bfloat16)
         config = helion.Config(
@@ -384,8 +403,38 @@ class TestAccumulatorRings(TestCase):
             bound = _w13x.bind((x, w1, torch.empty_like(w1)))
             with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
                 code = bound.to_triton_code(config)
-        self.assertIn("holds an accumulator live with this one", "\n".join(logs.output))
-        self.assertNotIn("warp_specialize", code)
+        self.assertIn("accumulator rings merged per row class", "\n".join(logs.output))
+        self.assertEqual(code.count("= _helion_gluon.acc_buffers(128, 256, 2)"), 1)
+        self.assertIn(
+            "acc_claim(_helion_acc0, _helion_acc_empty0, _helion_acc_tile0 + 1)", code
+        )
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_step_dot_live_in_a_resident_loop(self) -> None:
+        """A per-step dot inside the loop of a resident accumulator of its
+        shape, when tensor memory holds one of their rings: the two are live
+        together, so they take no turns on a merged ring.  The per-step dot
+        moves to the body, whose tensor memory with the resident ring's still
+        overfills: the ring falls back (refused under cross_loop_mma_issue)."""
+        x = torch.empty([256, 1024], dtype=torch.bfloat16)
+        w = torch.empty([256, 1024], dtype=torch.bfloat16)
+        config = {
+            **_RING,
+            "block_sizes": [128, 256],
+            "range_warp_specializes": [True, None],
+        }
+        with gluon_cpu_codegen():
+            bound = _resident_and_step.bind((x, w, torch.empty_like(w)))
+            with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
+                code = bound.to_triton_code(helion.Config(**config))
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "no tensor memory for its accumulator rings"
+            ):
+                bound.to_triton_code(
+                    helion.Config(**config, cross_loop_mma_issue=["mma"])
+                )
+        self.assertIn("gluon ring disabled", "\n".join(logs.output))
+        self.assertNotIn("acc_claim(", code)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_single_task_root_takes_one_accumulator(self) -> None:

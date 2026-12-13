@@ -1473,27 +1473,57 @@ def acc_buffers(M: gl.constexpr, N: gl.constexpr, B: gl.constexpr):
     return allocate_tensor_memory(gl.float32, [B, M, N], acc_layout(M, N))
 
 
+# A ring several rings merged into when tensor memory ran short (``gluon_ring``'s
+# ``_acc_plan``): a narrower accumulator is the first ``N`` columns of its tile,
+# a wider one all ``TILES`` of the ring's (as many tiles of its counter).
+
+
 @gluon.jit
-def acc_claim(buffers, empty, tile):
+def _acc_slot(buffers, tile, N: gl.constexpr, TILES: gl.constexpr):
+    """Accumulator ``tile`` of a ring (``N`` and ``TILES``: a merged ring's)."""
+    B: gl.constexpr = buffers.shape[0]
+    M: gl.constexpr = buffers.shape[1]
+    W: gl.constexpr = buffers.shape[2]
+    if TILES > 1:
+        gl.static_assert(TILES == B)
+        slot = reinterpret(
+            buffers, gl.float32, [1, M, B * W], acc_layout(M, B * W)
+        ).index(0)  # pyrefly: ignore [bad-argument-count]
+    elif N > 0:
+        K: gl.constexpr = W // max(N, 1)  # pyrefly: ignore [bad-assignment]
+        slot = reinterpret(
+            buffers.index(tile % B), gl.float32, [K, M, N], acc_layout(M, N)
+        ).index(0)  # pyrefly: ignore [bad-argument-count]
+    else:
+        slot = buffers.index(tile % B)
+    return slot
+
+
+@gluon.jit
+def acc_claim(buffers, empty, tile, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """MMA side: accumulator ``tile``, once its reader released it."""
     B: gl.constexpr = buffers.shape[0]
-    mbarrier.wait(empty.index(tile % B), ((tile // B) & 1) ^ 1)
-    return buffers.index(tile % B)
+    for t in gl.static_range(TILES):
+        mbarrier.wait(empty.index((tile + t) % B), (((tile + t) // B) & 1) ^ 1)
+    return _acc_slot(buffers, tile, N, TILES)  # pyrefly: ignore [bad-argument-count]
 
 
 @gluon.jit
-def acc_commit(full, tile):
+def acc_commit(full, tile, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """MMA side: accumulator ``tile`` is ready once this thread's MMAs complete."""
-    tcgen05_commit(full.index(tile % full.shape[0]))
+    for t in gl.static_range(TILES):
+        tcgen05_commit(full.index((tile + t) % full.shape[0]))
 
 
 @gluon.jit
-def acc_take(buffers, full, empty, tile):
+def acc_take(buffers, full, empty, tile, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """Reader side: accumulator ``tile``, read into the body, then released."""
     B: gl.constexpr = buffers.shape[0]
-    mbarrier.wait(full.index(tile % B), (tile // B) & 1)
-    acc = acc_get(buffers.index(tile % B))
-    mbarrier.arrive(empty.index(tile % B))
+    for t in gl.static_range(TILES):
+        mbarrier.wait(full.index((tile + t) % B), ((tile + t) // B) & 1)
+    acc = acc_get(_acc_slot(buffers, tile, N, TILES))  # pyrefly: ignore [bad-argument-count]
+    for t in gl.static_range(TILES):
+        mbarrier.arrive(empty.index((tile + t) % B))
     return acc
 
 
@@ -2571,23 +2601,28 @@ def codegen_tmem_dot(
     tm = onto.tm if onto else device_function.new_var("tmem_acc")
     name = device_function.new_var(node.name)
     if ring is not None:
-        buffers, full_barriers, empty, tile = ring
-        prefix.append(f"{tm} = {ALIAS}.acc_claim({buffers}, {empty}, {tile})")
+        # (A merged ring's: its view's arguments, the tiles a dot live with this
+        # one claimed ahead of it and the tiles it takes, ``_acc_plan``.)
+        buffers, full_barriers, empty, tile, *merged = ring
+        args, ahead, tiles = merged or ("", "0", "1")
+        claimed = tile if ahead == "0" else f"{tile} + {ahead}"
+        prefix.append(f"{tm} = {ALIAS}.acc_claim({buffers}, {empty}, {claimed}{args})")
         # Set until the dot's first MMA (of each loop) issues.
         fresh = "1" if step else device_function.new_var("tmem_fresh", dce=True)
         if not step:
             prefix.append(f"{fresh} = 1")
         take = waiting(
-            f"{ALIAS}.acc_take({buffers}, {full_barriers}, {empty}, {tile})",
+            f"{ALIAS}.acc_take({buffers}, {full_barriers}, {empty}, {tile}{args})",
             WaitRecord(blocking=True, counter=3),
         )
         result = view("{take}", 1)
+        commit = "" if tiles == "1" else f", TILES={tiles}"
         suffix = [
-            f"{ALIAS}.acc_commit({full_barriers}, {tile})",
+            f"{ALIAS}.acc_commit({full_barriers}, {tile}{commit})",
             statement_from_string(
                 f"{name} = {typed(result) if step else result}", take=take
             ),
-            f"{tile} = {tile} + 1",
+            f"{tile} = {tile} + {tiles}",
         ]
     elif in_place:
         # ``name`` joins the loop-carried accumulator's rename group, so before

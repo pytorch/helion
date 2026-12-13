@@ -76,6 +76,7 @@ from ..cross_loop_dsmem import cluster_entry
 from ..cross_loop_dsmem import cluster_exit
 from ..cross_loop_dsmem import config_refusal
 from ..cross_loop_dsmem import dsmem_transports
+from ..device_function import AccRingsShort
 from ..device_function import DeviceFunction
 from ..device_function import RingFallback
 from ..device_function import RingFillFallback
@@ -1602,6 +1603,8 @@ class RingLowering:
         # then a ring another dot may still share counts at _ACC_DEPTH
         # (``_acc_depth``), so sharing never grows one past the ledger.
         self.acc_keyed = False
+        # A merged ring's dots' view arguments and tiles a claim takes.
+        self.acc_views: dict[torch.fx.Node, tuple[str, str]] = {}
         # The sites of tails taking every step of their loop, each to its fill's
         # site (``_emit_tails``): their steps load nothing, so they may take no
         # slot bytes (``_lanes``).
@@ -1973,7 +1976,6 @@ class RingLowering:
             or self._issue_class(interp, node) != _RESIDENT
             or not gluon_ops.tmem_dot_supported(df, node)
             or gluon_ops.padded_k(node) is not None
-            or self._acc_key(interp, node, peek=True) is None
         ):
             return {}
         # The slot holds the value before its transposes (as a TMA slot its box).
@@ -2185,19 +2187,20 @@ class RingLowering:
         if not self._mma_issue(node):
             return None
         if gluon_ops.per_step(df, node):
-            # (Else the body issues it, in the tensor memory a ring would lack.)
-            return _PER_STEP if self._acc_key(interp, node, peek=True) else None
+            # (Without the tensor memory for its ring the body issues it, in
+            # tensor memory of its own: ``emit``'s check.)
+            return None if CompileEnvironment.current().acc_steps_body else _PER_STEP
         if _carried_chain(df, node) and self._carry_key(node) in self._carry_tiles:
             return _CARRIED
         return None
 
     def _acc_key(
-        self, interp: GraphInterpreter, node: torch.fx.Node, peek: bool = False
-    ) -> tuple[tuple[int, ...], int] | None:
+        self, interp: GraphInterpreter, node: torch.fx.Node
+    ) -> tuple[tuple[int, ...], int]:
         """An MMA-partition dot's accumulator ring key: one ring per dot of a task
-        (root), so the MMA stays up to ``_acc_depth`` tasks ahead of the body;
-        without tensor memory for another, one of the shape's it shares
-        (``_shared_ring``).  ``peek``: None where that raises."""
+        (root), so the MMA stays up to ``_acc_depth`` tasks ahead of the body; in
+        a regeneration whose rings overfilled tensor memory, its merged ring
+        (``_acc_plan``).  Whether the rings fit is ``emit``'s one check."""
         root = self.tmem_root(cast("GenerateAST", interp.cg))
         shape = tuple(concrete_extents(node.meta["val"].shape)[-2:])
         peers = [
@@ -2210,13 +2213,10 @@ class RingLowering:
         ]
         shapes = [tuple(concrete_extents(n.meta["val"].shape)[-2:]) for n in peers]
         key = (shape, shapes.count(shape) + 1)
-        if key not in self.acc_rings and self._tmem_left(key[0]) < 0:
-            try:
-                return self._shared_ring(node, shape)
-            except RingFallback:
-                if peek:
-                    return None
-                raise
+        merged = CompileEnvironment.current().acc_merged
+        if merged is not None and key in merged:
+            self.acc_views[node] = cast("tuple[str, str]", merged[key][1:])
+            key = cast("tuple[tuple[int, ...], int]", merged[key][0])
         return key
 
     def _ring_dot(
@@ -2242,9 +2242,11 @@ class RingLowering:
         elif self.mma[node]:
             if kind == _PER_STEP:
                 self.per_step.add(node)
-            key = cast("tuple[tuple[int, ...], int]", self._acc_key(interp, node))
-            self.acc_keys[node] = key
+            key = self._acc_key(interp, node)
             ring = _acc(self.acc_rings.setdefault(key, len(self.acc_rings)))
+            if (view := self.acc_views.get(node)) is not None:
+                ring = (*ring, view[0], str(self._ahead(node, key)), view[1])
+            self.acc_keys[node] = key
             if node.target is dot_scaled and not all(
                 gluon_ops.copied_scale(node, i) for i in gluon_ops._SCALES[dot_scaled]
             ):
@@ -2459,34 +2461,74 @@ class RingLowering:
         lhs = position == matmul_operand_positions()[dot.target][0]
         return f"{m}, {n}, {wk}, {lhs}, {transposed}"
 
-    def _shared_ring(
-        self, node: torch.fx.Node, shape: tuple[int, ...]
-    ) -> tuple[tuple[int, ...], int]:
-        """The first accumulator ring of ``shape`` with no dot whose accumulator
-        is live with ``node``'s: one dot's loop (a ring dot's own graph,
-        ``gluon_ops.resident``) is, or holds, the other's; but two ``per_step``
-        dots' never are (each claims, commits and is taken at its statement,
-        in the same order on either side).  RingFallback when no ring of the
-        shape exists, or each holds a live accumulator."""
-        rings = sorted(key for key in self.acc_rings if key[0] == shape)
-        if not rings:
-            raise RingFallback("the ring: no tensor memory for an accumulator ring")
-        mine = self._chain(node)
-        live = {
-            key
-            for dot, key in self.acc_keys.items()
-            if key[0] == shape
-            and not (
-                dot in self.per_step and gluon_ops.per_step(self.device_function, node)
-            )
-            and (mine[0] in (theirs := self._chain(dot)) or theirs[0] in mine)
-        }
-        for key in rings:
-            if key not in live:
-                return key
-        raise RingFallback(
-            "the ring: every accumulator ring of the shape holds an accumulator"
-            " live with this one"
+    def _acc_plan(self) -> dict[object, tuple[object, str, str]] | None:
+        """The accumulator rings, which overfill tensor memory, merged per row
+        class into one ring of _ACC_DEPTH tiles as wide as its multi-buffer
+        rings' widest (any ring's without one).  One rule places a dot: it
+        takes ceil(n / width) consecutive tiles at its offset, the first ``N``
+        columns of one tile (``N`` dividing it: a view Triton reinterprets) or,
+        as wide as the whole ring, all of its tiles (``TILES``).  Its offset is the tiles of the dots claimed before it
+        whose accumulators are live with its own (``_ahead``), which only
+        resident dots of one loop may be, within the ring's tiles.  None where
+        a ring takes another width or the dots break that: no merge holds the
+        rings.  Each ring's merged key, view arguments and tiles
+        (``acc_claim``)."""
+        plan: dict[object, tuple[object, str, str]] = {}
+        for rows in sorted({key[0][0] for key in self.acc_rings}):
+            rings = {
+                k: (k[0][1], self._acc_depth(k))
+                for k in self.acc_rings
+                if k[0][0] == rows
+            }
+            if len(rings) < 2:
+                continue
+            multi = [n for n, depth in rings.values() if depth > 1]
+            width = max(multi or [n for n, _ in rings.values()])
+            merged = ((rows, width), 0)
+            for key, (n, _) in rings.items():
+                tiles = -(-n // width)
+                if tiles == 1 and width % n == 0:
+                    plan[key] = (merged, f", N={n}" if n < width else "", "1")
+                elif n == tiles * width == _ACC_DEPTH * width:
+                    plan[key] = (merged, f", TILES={tiles}", str(tiles))
+                else:
+                    return None
+        dots = [(dot, key) for dot, key in self.acc_keys.items() if key in plan]
+        held: dict[tuple[object, int], int] = {}
+        for i, (dot, key) in enumerate(dots):
+            loop = self._chain(dot)[0]
+            for other, k in dots[:i]:
+                if plan[k][0] == plan[key][0] and self._live(dot, other):
+                    if {dot, other} & self.per_step or self._chain(other)[0] != loop:
+                        return None
+            if dot not in self.per_step:
+                group = (plan[key][0], loop)
+                held[group] = held.get(group, 0) + int(plan[key][2])
+                if held[group] > _ACC_DEPTH:
+                    return None
+        return plan
+
+    def _live(self, a: torch.fx.Node, b: torch.fx.Node) -> bool:
+        """Whether dots ``a`` and ``b``'s accumulators are live together: one
+        dot's loop (a ring dot's own graph, ``gluon_ops.resident``) is, or
+        holds, the other's, but two ``per_step`` dots' never are (each claims,
+        commits and is taken at its statement, in the same order on either
+        side)."""
+        if a in self.per_step and b in self.per_step:
+            return False
+        mine, theirs = self._chain(a), self._chain(b)
+        return mine[0] in theirs or theirs[0] in mine
+
+    def _ahead(self, node: torch.fx.Node, key: object) -> int:
+        """The tiles of ``node``'s merged ring that dots claimed before it hold
+        while its accumulator is live: resident dots of its loop
+        (``_acc_plan``).  Their claims sit ahead of the loop, their commits and
+        takes after it in claim order, each stepping the counter by its tiles,
+        so each finds the counter at the tile it claimed."""
+        return sum(
+            int(self.acc_views.get(dot, ("", "1"))[1])
+            for dot, k in self.acc_keys.items()
+            if k == key and dot is not node and self._live(node, dot)
         )
 
     def _tail(
@@ -3185,6 +3227,17 @@ class RingLowering:
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
         self.acc_keyed = True
+        if self._tmem_left() < 0:
+            # The one check whether the rings fit: each at its depth, beside the
+            # rest of the CTA's tensor memory.  Short, they merge per row class;
+            # still short (or no merge holds them), the per-step dots issue from
+            # the body and the rest merge again; then the ring falls back.
+            env = CompileEnvironment.current()
+            if env.acc_merged is None and (plan := self._acc_plan()):
+                raise AccRingsShort(plan)
+            if not env.acc_steps_body and self.per_step:
+                raise AccRingsShort(None)
+            raise RingFallback("the ring: no tensor memory for its accumulator rings")
         self._emit_scale_buffers()
         tails = self._emit_tails(body)
         # A channel carries the steps of one issuing partition; a group without
@@ -6209,13 +6262,19 @@ class GluonRegeneration(RetryPolicy):
       ``cross_loop_transport``), become keyed peer counters
       (``env.tagged_mirrors_refused``, read by ``ConfigSpec.transport_picks``).
       A spelled ``cross_loop_transport`` is no repair: the config is invalid.
+    - Accumulator rings that overfill tensor memory (``AccRingsShort``) merge
+      per row class (``env.acc_merged``); still short, or where no merge holds
+      them, the per-step dots issue from the body (``env.acc_steps_body``) and
+      the rest merge again.
 
     Each fires at most once per ``generate_ast`` call (its repair switches off
-    what raised it).  (A dsmem entry a rule rejects is no repair: the config
-    is invalid, ``DsmemRefusal``.)
+    what raised it), ``AccRingsShort`` at most three times (merge, per-step
+    dots to the body, merge).  (A dsmem entry a rule rejects is no repair:
+    the config is invalid, ``DsmemRefusal``.)
     """
 
     signals: tuple[type[BaseException], ...] = (
+        AccRingsShort,
         RingFallback,
         RingFillFallback,
         TaggedRefusal,
@@ -6224,7 +6283,13 @@ class GluonRegeneration(RetryPolicy):
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
         env = CompileEnvironment.current()
-        saved = env.ring_disabled, env.ring_fills_disabled, env.tagged_mirrors_refused
+        saved = (
+            env.ring_disabled,
+            env.ring_fills_disabled,
+            env.tagged_mirrors_refused,
+            env.acc_merged,
+            env.acc_steps_body,
+        )
         try:
             yield
         finally:
@@ -6232,12 +6297,21 @@ class GluonRegeneration(RetryPolicy):
                 env.ring_disabled,
                 env.ring_fills_disabled,
                 env.tagged_mirrors_refused,
+                env.acc_merged,
+                env.acc_steps_body,
             ) = saved
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
     ) -> Config | None:
         env = CompileEnvironment.current()
+        if isinstance(signal, AccRingsShort):
+            log.info("gluon ring: %s", signal)
+            if signal.plan is None:
+                env.acc_merged, env.acc_steps_body = None, True
+            else:
+                env.acc_merged = signal.plan
+            return config
         if isinstance(signal, TaggedRefusal):
             if (
                 config.get("cross_loop_transport") is not None

@@ -219,6 +219,38 @@ def gate_up_wx(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def gate_up_then_wide_mm(
+    x: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``gate_up_wx`` keeping its gate half in bf16 too, then ``v``'s rows over
+    that half in tiles twice as wide: of one task, the second root's
+    accumulator ring takes a single buffer (a worker runs one of its tasks)."""
+    t, k = x.size()
+    n = w1.size(0)
+    r = v.size(0)
+    out1 = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    out3 = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    hidden = torch.empty([t, n], dtype=torch.bfloat16, device=x.device)
+    out4 = torch.empty([r, t], dtype=torch.float32, device=x.device)
+    for tile_n, tile_t in hl.tile([n, t]):
+        acc1 = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        acc3 = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = x[tile_t, tile_k]
+            acc1 = hl.dot(w1[tile_n, tile_k], a.T, acc=acc1)
+            acc3 = hl.dot(w3[tile_n, tile_k], a.T, acc=acc3)
+        out1[tile_n, tile_t] = acc1
+        out3[tile_n, tile_t] = acc3
+        hidden[tile_t, tile_n] = acc1.T.to(torch.bfloat16)
+    for tile_r, tile_u in hl.tile([r, t]):
+        acc4 = hl.zeros([tile_r, tile_u], dtype=torch.float32)
+        for tile_j in hl.tile(n):
+            acc4 = hl.dot(v[tile_r, tile_j], hidden[tile_u, tile_j].T, acc=acc4)
+        out4[tile_r, tile_u] = acc4
+    return out1, out3, out4
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def wx_then_scaled_vx(
     x: torch.Tensor, w: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:
