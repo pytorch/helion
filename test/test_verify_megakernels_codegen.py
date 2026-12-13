@@ -528,6 +528,9 @@ def _qwen3_5_args(name: str, group_name: str) -> tuple[object, ...]:
     from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_layer_tp4 import (
         merged_args,
     )
+    from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_layer_tp4 import (
+        named_args,
+    )
     from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_moe_tp4 import (
         qwen3_5_moe_tp4,
     )
@@ -589,13 +592,8 @@ def _qwen3_5_args(name: str, group_name: str) -> tuple[object, ...]:
     )
     if name == "qwen3_5_moe_tp4":
         return moe_args
-    # By name through each kernel's signature, so its trailing parameters left
-    # to their defaults (``local_partial``) take them.
-    moe_named = qwen3_5_moe_tp4.signature.bind(*moe_args)
-    mixer_named = qwen3_5_gdn_mixer_tp4.signature.bind(*mixer)
-    moe_named.apply_defaults()
-    mixer_named.apply_defaults()
-    return tuple(merged_args(moe_named.arguments, mixer_named.arguments))
+    moe_named = named_args(qwen3_5_moe_tp4, moe_args)
+    return tuple(merged_args(moe_named, named_args(qwen3_5_gdn_mixer_tp4, mixer)))
 
 
 @_needs_gluon

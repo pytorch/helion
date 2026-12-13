@@ -1345,6 +1345,15 @@ def qwen3_5_layer_tp4(
     )
 
 
+def named_args(kernel: helion.Kernel, args: tuple | list) -> dict[str, object]:
+    """A standalone kernel's positional ``args`` by parameter name, with the
+    trailing parameters they leave out (``local_partial``) at their defaults:
+    the form ``merged_args`` takes."""
+    bound = kernel.signature.bind(*args)
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
 def merged_args(moe_args: dict[str, object], mixer_args: dict[str, object]) -> list:
     """The merged kernel's positional arguments from the standalone MoE's and
     mixer's by name: the mixer's hidden_states and residual are dropped (the
@@ -1421,9 +1430,7 @@ class _Layers:
             self.mixer_partials[i % 2],
             self.group_name,
         )
-        args = dict(
-            zip(qwen3_5_gdn_mixer_tp4.signature.parameters, values, strict=True)
-        )
+        args = named_args(qwen3_5_gdn_mixer_tp4, values)
         if hidden is not None:
             args["hidden_states"], args["residual"] = hidden, residual
         return args
@@ -1437,7 +1444,7 @@ class _Layers:
             self.moe_partials[i % 2],
             self.group_name,
         )
-        return dict(zip(qwen3_5_moe_tp4.signature.parameters, values, strict=True))
+        return named_args(qwen3_5_moe_tp4, values)
 
     def separate(self, i: int) -> tuple[tuple, tuple]:
         """MoE(i) on the layer input, then mixer(i) on the MoE's output."""
