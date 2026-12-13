@@ -556,6 +556,21 @@ def _clone(a: dict) -> dict:
     return out
 
 
+def reference_gap() -> str | None:
+    """None when SGLang's commit (the check's reference) can serve, else why not: the
+    check's cursors are strided views of one entry tensor (MambaPool's layout), which
+    SGLang's commit kernels take as ``STRIDE_WP`` / ``STRIDE_CB`` / ``STRIDE_FL``; an
+    SGLang without them reads other elements as cursors."""
+    from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as m
+
+    if any("STRIDE_WP" in getattr(k, "arg_names", ()) for k in vars(m).values()):
+        return None
+    return (
+        "SGLang's commit_gdn_replayssm_after_verify takes no cursor strides (STRIDE_WP):"
+        " the check needs an SGLang that reads MambaPool's strided cursors"
+    )
+
+
 def _sglang_commit(a: dict) -> None:
     from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as m
 
@@ -673,6 +688,8 @@ def benchmark(
 
 
 def main(check_only: bool = False) -> None:
+    if (gap := reference_gap()) is not None:
+        raise SystemExit(f"q38_gdn_commit check not run: {gap}")
     if not correctness_check():
         raise AssertionError("q38_gdn_commit differs from SGLang's commit")
     if not check_only:
