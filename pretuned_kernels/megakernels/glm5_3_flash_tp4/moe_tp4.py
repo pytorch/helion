@@ -176,6 +176,7 @@ def glmf_moe_tp4(
     group_name: hl.ProcessGroupName,
     comb_in_raw: hl.constexpr,  # comb holds the previous boundary's logits: Sinkhorn them here
     comb_out_raw: hl.constexpr,  # comb_out gets this boundary's logits (the next MK takes them raw)
+    head: hl.constexpr,  # the model's last layer: li gets the hidden states (_mhc.finalize's head)
 ) -> None:
     tokens, hidden = x.shape
     experts = w13.size(0)
@@ -582,25 +583,27 @@ def glmf_moe_tp4(
             base_pre,
             li,
             mix_t=mix_t,
+            head=head,
         )
     for ts in hl.tile(tokens, block_size=2 if tokens <= 8 else 8):
-        c = _mhc.comb_logits(
-            ts,
-            hidden,
-            mix_part,
-            sq_part,
-            hc_scale,
-            base_post,
-            base_comb,
-            post_out,
-            mix_t=mix_t,
-        )
-        if not comb_out_raw:
-            c = _mhc.sinkhorn_init(c)
-            # ITERS - 1 (a literal: a module int reaches the kernel as a runtime scalar)
-            for _it in hl.tile(19, block_size=1):
-                c = _mhc.sinkhorn_step(c)
-        comb_out[ts, :, :] = c
+        if not head:  # the last layer: no next boundary (empty tasks)
+            c = _mhc.comb_logits(
+                ts,
+                hidden,
+                mix_part,
+                sq_part,
+                hc_scale,
+                base_post,
+                base_comb,
+                post_out,
+                mix_t=mix_t,
+            )
+            if not comb_out_raw:
+                c = _mhc.sinkhorn_init(c)
+                # ITERS - 1 (a literal: a module int reaches the kernel as a runtime scalar)
+                for _it in hl.tile(19, block_size=1):
+                    c = _mhc.sinkhorn_step(c)
+            comb_out[ts, :, :] = c
 
 
 # The dot operands streamed through the TMA ring; every other access is a
@@ -698,6 +701,7 @@ def kernel_args(
     group_name,
     comb_in_raw=False,
     comb_out_raw=False,
+    head=False,
 ) -> tuple:
     """``glmf_moe_tp4``'s arguments: the input ``x`` [T, 4096] (contiguous BF16, T
     <= 8; two views), the prepared weights ``pw`` (``prepared_weights``), the
@@ -706,7 +710,10 @@ def kernel_args(
     post_out, comb_out) (``_mhc.new_outputs``). ``comb_in_raw``: mhc's comb
     holds the previous boundary's logits (``_mhc.comb_logits``), else the final
     comb; ``comb_out_raw``: comb_out gets this boundary's logits, else the final
-    comb (each mode pair compiles a kernel of its own). The scratch (this
+    comb (each mode pair compiles a kernel of its own). ``head``: the model's last
+    layer, li gets the hidden states (the final norm of the streams' mean; ``mhc``'s
+    norm weight the final norm's, its hc fn / scale / base unread; post_out and
+    comb_out not written). The scratch (this
     module's and ``_mhc``'s, cached per device and T) may hold anything at
     entry: no other input."""
     tokens, hidden = x.shape
@@ -738,6 +745,7 @@ def kernel_args(
         group_name,
         bool(comb_in_raw),
         bool(comb_out_raw),
+        bool(head),
     )
 
 
@@ -849,7 +857,8 @@ def _live_scratch(sc: dict) -> dict:
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     """Every rank its own weights (``_setup.moe_weights``) and windows routed to
     the served distinct-expert counts (``DISTINCT``), one with 30x the GEMM1
-    alphas (it drives the SwiGLU clamps) and one with raw combs in and out:
+    alphas (it drives the SwiGLU clamps), one as the model's last layer (``head``:
+    the hidden states against ``_setup.hc_head``) and one with raw combs in and out:
     against ``_setup.moe_reference`` (each GEMM on the kernel's NVFP4 copies) the
     top-8 ids as sets, the NVFP4 copies, the shared output, each pick's W2 row and
     this rank's partial; li, R', post', comb' against the boundary of the ranks'
@@ -863,14 +872,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     t = _setup.boundary_inputs(seed=11, device=device)
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     d31 = _distinct(31)
-    cases = [(f"D={_distinct(d)}", _distinct(d), 1.0, False) for d in DISTINCT]
+    cases = [(f"D={_distinct(d)}", _distinct(d), 1.0, False, False) for d in DISTINCT]
     cases += [
-        (f"D={d31}, GEMM1 alphas x30", d31, 30.0, False),
-        (f"D={d31}, raw combs", d31, 1.0, True),
+        (f"D={d31}, GEMM1 alphas x30", d31, 30.0, False, False),
+        (f"D={d31}, last layer (head)", d31, 1.0, False, True),
+        (f"D={d31}, raw combs", d31, 1.0, True, False),
     ]
     weights = _setup.moe_weights(seed=100 + rank, device=device)
     launches, ok = [], True
-    for i, (name, distinct, factor, raw) in enumerate(cases):
+    for i, (name, distinct, factor, raw, head) in enumerate(cases):
         if raw:  # the comb as logits
             t = dict(t, comb=_setup.comb_logits(seed=5, device=device))
         x, router = _window(distinct, 10 * i + rank, device)
@@ -880,7 +890,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         out = _mhc.new_outputs(t["r"])
         mhc = _mhc.boundary_operands(t)
         args = kernel_args(
-            x, prepared_weights(w), partial, mhc, out, group.group_name, raw, raw
+            x, prepared_weights(w), partial, mhc, out, group.group_name, raw, raw, head
         )
         kernel = compile_kernel(args)
         kernel(*args)
@@ -909,7 +919,10 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         expected = y.gather(1, ids.argsort(-1)[..., None].expand(-1, -1, H))
         ok &= report(rows, "routed rows", routed.gather(1, order), expected, 1e-2)
         ok &= report(rows, "partial", partial, reference, 2e-2)
-        ok &= _setup.report_boundary(rows, out, reference, t, group, raw)
+        if head:
+            ok &= _setup.report_head(rows, out, reference, t, group)
+        else:
+            ok &= _setup.report_boundary(rows, out, reference, t, group, raw)
         launches.append((functools.partial(kernel, *args), out))
         if verbose or not ok:
             say(f"rank{rank} {name}\n" + "\n".join(rows))

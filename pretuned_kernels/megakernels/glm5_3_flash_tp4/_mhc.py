@@ -171,6 +171,7 @@ def finalize(
     li,
     *,
     mix_t,
+    head=False,
 ):
     """Root body for the tile (tokens ``tb``, hidden chunk ``tn``): the next
     sublayer's input li = bf16(bf16(y) * rsqrt(sum(y^2) / H + eps) * w), y = sum_i
@@ -178,9 +179,26 @@ def finalize(
     The 15 split sums run along the contiguous split axis of token-major [8, S]
     tiles (``mix_t``, ``gram_part``, ``sq_part``), warp-local reductions (split-major
     [S, 8] tiles reduce across warps through shared memory: 4.5 vs 2.0 us a task,
-    GB300)."""
+    GB300). ``head``: the model's last boundary, the hidden states instead (SGLang's
+    ``norm(hc_contract(R'))``): y the streams' mean (every pre_i 1/4, no mixes),
+    ``norm_w`` the final norm's weight."""
     # every load first: a reduction's CTA barrier would hold the loads after it
     ik10 = (0, 1, 2, 3, 5, 6, 7, 10, 11, 15)
+    if head:
+        g_l = [gram_part[tb, ik // 4, ik % 4, :] for ik in ik10]
+        rr = [r_new[tb, i, tn] for i in range(4)]
+        wn = norm_w[tn].to(torch.float32)
+        g = [torch.sum(x, dim=1) for x in g_l]
+        rr = [x.to(torch.float32) for x in rr]
+        # sum(y^2) = (sum over every (i, k) of G_ik) / 16
+        # g: (0,0) (0,1) (0,2) (0,3) (1,1) (1,2) (1,3) (2,2) (2,3) (3,3)
+        var = (
+            g[0] + g[4] + g[7] + g[9] + 2.0 * (g[1] + g[2] + g[3] + g[5] + g[6] + g[8])
+        ) / (16 * hidden)
+        y = (rr[0] + rr[1] + rr[2] + rr[3]) * 0.25
+        yb = y.to(torch.bfloat16).to(torch.float32)
+        li[tb, tn] = (yb * torch.rsqrt(var + NORM_EPS)[:, None] * wn).to(torch.bfloat16)
+        return
     sq_l = sq_part[tb, :]
     g_l = [gram_part[tb, ik // 4, ik % 4, :] for ik in ik10]
     p_l = [mix_t[tb, i, :] for i in range(4)]

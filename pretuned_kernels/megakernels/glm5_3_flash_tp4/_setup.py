@@ -235,6 +235,25 @@ def report_boundary(rows, out, partial, t: dict, group, raw=False, tol=None) -> 
     return ok
 
 
+def hc_head(r_new, norm_w):
+    """The model's last boundary (SGLang's ``model.norm(hc_contract(R'))``): the
+    streams' mean in BF16, then the final RMSNorm (FP32 math, BF16 out)."""
+    y = r_new.float().mean(dim=1).to(torch.bfloat16).float()
+    norm = torch.rsqrt(y.square().mean(-1, keepdim=True) + NORM_EPS)
+    return (y * norm * norm_w.float()).to(torch.bfloat16)
+
+
+def report_head(rows, out, partial, t: dict, group, tol=2e-2) -> bool:
+    """A last layer's tail (``head``): R' against ``hc_post`` of the all-reduce of
+    every rank's reference ``partial`` and the hidden states (li) against
+    ``hc_head`` of the kernel's R'."""
+    r_new = hc_post(
+        all_reduce(partial, group).to(torch.bfloat16), t["r"], t["post"], t["comb"]
+    )
+    ok = report(rows, "hidden (head)", out[0], hc_head(out[1], t["norm_w"]), tol)
+    return ok & report(rows, "r_new", out[1], r_new, tol)
+
+
 # -------------------------------------------------------------------------- KDA
 
 KDA_HEADS = 16  # per rank (TP4 of 64)
