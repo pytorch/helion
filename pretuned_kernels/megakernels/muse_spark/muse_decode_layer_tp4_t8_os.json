@@ -292,8 +292,8 @@
   "lamport",
   "tagged",
   "tagged",
-  "tagged",
-  "tagged",
+  "counter",
+  "counter",
   "tagged",
   "tagged",
   "tagged",
@@ -302,7 +302,8 @@
  "worker_registers": [
   72,
   96,
-  152,
-  80
- ]
+  80,
+  96
+ ],
+ "cross_loop_async_release": true
 }
