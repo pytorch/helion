@@ -642,17 +642,18 @@ def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
 
 
 # The GLM-5.3 kernels (``glm5_3_tp4/``) bound at their served windows at TP4 and
-# TP8: the target's verify window (EAGLE 5/1/6), the MTP draft's decode step (one
-# row: the attention, eh and LM head kernels) and its extend (6 rows). Each
-# derives its config at bind (``mk_config``): the ring kernels' descriptor loads
-# must be ``RING_LOADS``, the MoE's pointer accesses must all still bind
-# (``POINTER_ACCESSES``) and its DSMEM transports move the norm's tensors.
+# TP8: the target's verify window (EAGLE 5/1/6; the indexer also at 8 requests),
+# the MTP draft's decode step (one row: the attention, eh and LM head kernels) and
+# its extend (6 rows). Each derives its config at bind (``mk_config``): the ring
+# kernels' descriptor loads must be ``RING_LOADS``, the MoE's pointer accesses
+# must all still bind (``POINTER_ACCESSES``) and its DSMEM transports move the
+# norm's tensors.
 _GLM5_3_HIDDEN = 6144
 _GLM5_3_KERNELS = {
     "glm5_3_moe_tp4": (6,),
     "glm5_3_attn_front_tp4": (6, 1),
     "glm5_3_attn_out_tp4": (6, 1),
-    "glm5_3_indexer_tp4": (6,),
+    "glm5_3_indexer_tp4": (6, 48),
     "glm5_3_draft_eh_tp4": (1, 6),
     "glm5_3_lm_head_tp4": (1,),
 }
@@ -783,7 +784,8 @@ def _glm5_3_args(
             empty(32768, i.rope),
             empty(tokens, dtype=torch.int64),
             *_setup.cache_views(empty(4096, 132 * i.page, dtype=torch.uint8)),
-            empty(3170, dtype=torch.int32),
+            # every request's pages (6-row windows)
+            empty(tokens // 6, 3170, dtype=torch.int32),
             empty(tokens, dtype=torch.int32),
             _setup.INDEXER_WEIGHT_SCALE,
         )
