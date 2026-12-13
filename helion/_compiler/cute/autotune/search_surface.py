@@ -32,6 +32,7 @@ from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from ....autotuner.config_spec import ReductionLoopSpec
 from ....autotuner.config_spec import _as_sequence
+from ....autotuner.config_spec import fit_thread_count
 from ....autotuner.config_spec import generic_block_size_default
 from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
@@ -8984,6 +8985,48 @@ def _inner_loop_shares(config_spec: ConfigSpec, default: int) -> dict[int, int]:
     return shares
 
 
+def reconcile_overridden_num_threads(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Fit non-overridden ``num_threads`` entries to overridden ``block_sizes``."""
+    if "block_sizes" not in overrides or "num_threads" in overrides:
+        return
+    raw_block_sizes = config.get("block_sizes")
+    raw_num_threads = config.get("num_threads")
+    if raw_block_sizes is None or raw_num_threads is None:
+        return
+    block_sizes = flattened_entries(raw_block_sizes)
+    fitted = flattened_entries(raw_num_threads)
+    if not block_sizes or not fitted:
+        return
+    from ..search_surface import RegisterRunThreadsSpec
+
+    block_size_by_id: dict[int, int] = {}
+    for i, spec in enumerate(config_spec.block_sizes):
+        if i >= len(block_sizes):
+            break
+        size = block_sizes[i]
+        if type(size) is int and size > 0:
+            block_size_by_id[spec.block_id] = size
+    changed = False
+    for i, spec in enumerate(config_spec.num_threads):
+        if i >= len(fitted):
+            break
+        if isinstance(spec, RegisterRunThreadsSpec):
+            continue
+        nt = fitted[i]
+        bs = block_size_by_id.get(spec.block_id)
+        if type(nt) is int and nt > 0 and bs is not None:
+            new_nt = fit_thread_count(nt, bs)
+            if new_nt != nt:
+                fitted[i] = new_nt
+                changed = True
+    if changed:
+        config["num_threads"] = fitted
+
+
 class CuteSearchSurface(BackendSearchSurface):
     """The CuTe backend's search surface (``CuteBackend.config_spec_extension``).
 
@@ -9228,6 +9271,7 @@ class CuteSearchSurface(BackendSearchSurface):
         )
         _keep_overridden_capture_policy(config_spec, config, overrides)
         rederive_overridden_key_clip(config_spec, config, overrides)
+        reconcile_overridden_num_threads(config_spec, config, overrides)
 
     def overrides_without_search(
         self,
@@ -9298,6 +9342,14 @@ class CuteSearchSurface(BackendSearchSurface):
             )
             and block_id not in config_spec.cute_pointwise_region_block_ids
         )
+
+    def min_search_threads(self, config_spec: ConfigSpec, block_id: int) -> int:
+        from ..search_surface import single_axis_pure_pointwise_warp_block
+
+        block = single_axis_pure_pointwise_warp_block(config_spec)
+        if block is not None and block.block_id == block_id:
+            return WARP_THREADS
+        return 1
 
     def eviction_policies(self) -> tuple[str, ...]:
         return CUTE_EVICTION_POLICIES

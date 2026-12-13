@@ -5227,6 +5227,18 @@ class NumThreadsSpec(_PowerOfTwoBlockIdItem):
             return EnumFragment((0,))
         max_threads = min(max(self.size_hint, 1), 1024)
         default = next_power_of_2(max_threads)
+        low = base.search_surface.min_search_threads(base, self.block_id)
+        if low > 1 and low <= default:
+            assert_integer_power_of_two(low)
+            all_choices: tuple[object, ...] = (
+                0,
+                *(1 << e for e in range(default.bit_length())),
+            )
+            search_choices: tuple[object, ...] = (
+                0,
+                *(1 << e for e in range(low.bit_length() - 1, default.bit_length())),
+            )
+            return EnumFragment(all_choices, search_choices=search_choices)
         return NumThreadsFragment(default)
 
     def _fill_missing(self) -> int:

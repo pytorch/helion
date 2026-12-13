@@ -376,6 +376,12 @@ class BackendSearchSurface:
         whose proved pointwise region owns the other blocks."""
         return False
 
+    def min_search_threads(self, config_spec: ConfigSpec, block_id: int) -> int:
+        """Smallest positive ``num_threads`` value the search explores for
+        ``block_id`` (a power of two; ``1`` searches every power of two up to
+        the axis ceiling)."""
+        return 1
+
     def eviction_policies(self) -> tuple[str, ...]:
         """The ``load_eviction_policies`` values this backend's loads accept
         (``""`` is the unhinted load every backend has)."""
