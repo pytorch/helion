@@ -1744,6 +1744,7 @@ def _normalize_warp_mma_family(
         config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_WARP_MMA
         family = MATMUL_FAMILY_WARP_MMA
     view = facts._matmul_config_view(state, config, writable=True)
+    demoted_simt_gemv = False
     if family == MATMUL_FAMILY_SIMT_GEMV:
         extents = state.matmul_compile_time_static_extents
         if (
@@ -1758,9 +1759,12 @@ def _normalize_warp_mma_family(
                 )
             config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
             family = MATMUL_FAMILY_TCGEN05
+            demoted_simt_gemv = True
         else:
-            m_s, n_s, k_s = cast("tuple[int, int, int]", extents)
-            block_sizes, m_index, n_index, k_index = view
+            e0, e1, k_s = cast("tuple[int, int, int]", extents)
+            m_s, n_s = (e1, e0) if state.swap_ab else (e0, e1)
+            block_sizes, idx0, idx1, k_index = view
+            m_index, n_index = (idx1, idx0) if state.swap_ab else (idx0, idx1)
             bm_s, bn_s, bk_s = (
                 block_sizes[m_index],
                 block_sizes[n_index],
@@ -1779,6 +1783,7 @@ def _normalize_warp_mma_family(
                 if not legal_bns or "flat" not in state.allowed_pid_types:
                     config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
                     family = MATMUL_FAMILY_TCGEN05
+                    demoted_simt_gemv = True
                 else:
                     block_sizes[m_index] = want_bm
                     if type(bn_s) is int and bn_s in legal_bns:
@@ -1804,6 +1809,7 @@ def _normalize_warp_mma_family(
                         )
                     config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
                     family = MATMUL_FAMILY_TCGEN05
+                    demoted_simt_gemv = True
                 else:
                     if fix_invalid:
                         # Canonicalize inert K block size so equal simt_gemv
@@ -1948,6 +1954,8 @@ def _normalize_warp_mma_family(
             block_sizes[index] = floor
     if fix_invalid and WARP_MMA_WARPS_KEY in config:
         config[WARP_MMA_WARPS_KEY] = WARP_MMA_DEFAULT_WARPS
+    if demoted_simt_gemv and fix_invalid and state.prologue_active:
+        _normalize_prologue_config(state, config, fix_invalid=True)
 
 
 def _one_wave_two_cta_tile_is_valid(
@@ -11094,10 +11102,14 @@ def _normalize_prologue_config(
     """Enforce the persistent warp-specialized envelope for unified operand
     prologues (A or B).
 
-    Non-persistent (``pid_type`` in ``('flat', 'xyz')``) configs are left alone
-    so shapes that allow non-persistent grids fall back cleanly outside the
-    prologue path; explicit ``tcgen05_a_source='tmem'`` is still rejected
-    whenever no persistent operand-A prologue runs.
+    Explicit non-persistent (``pid_type`` in ``('flat', 'xyz')``) configs in
+    strict mode are left alone so shapes that allow non-persistent grids or
+    callers opting into the non-persistent fallback keep working; explicit
+    ``tcgen05_a_source='tmem'`` is still rejected whenever no persistent
+    operand-A prologue runs. When ``simt_gemv`` keeps ``flat`` in
+    ``allowed_pid_types``, omitted ``pid_type`` defaults to persistent and
+    ``fix_invalid`` repairs sampled ``tcgen05`` ``flat`` configs to persistent
+    so the search stays off slow scalar fallbacks.
     """
 
     def _reject_stats_cache() -> None:
@@ -11110,12 +11122,7 @@ def _normalize_prologue_config(
                     "persistent read-only SMEM side K-reduction"
                 )
 
-    effective_pid = config.get("pid_type", state.allowed_pid_types[0])
-    if (
-        not state.prologue_active
-        or effective_pid in ("flat", "xyz")
-        or config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA
-    ):
+    def _reject_non_persistent_tmem_a() -> None:
         raw_a_src = config.get(TCGEN05_A_SOURCE_CONFIG_KEY)
         if raw_a_src is not None and raw_a_src != TCGEN05_A_SOURCE_SMEM:
             if fix_invalid:
@@ -11125,10 +11132,67 @@ def _normalize_prologue_config(
                     "tcgen05_a_source='tmem' requires a persistent operand-A prologue"
                 )
         _reject_stats_cache()
+
+    if (
+        not state.prologue_active
+        or config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA
+    ):
+        _reject_non_persistent_tmem_a()
         return
+    if (
+        state.simt_gemv_admitted
+        and config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+        == MATMUL_FAMILY_SIMT_GEMV
+    ):
+        _reject_non_persistent_tmem_a()
+        return
+    pid_omitted = "pid_type" not in config
+    effective_pid = config.get("pid_type", state.allowed_pid_types[0])
+    if effective_pid == "xyz":
+        _reject_non_persistent_tmem_a()
+        return
+    if effective_pid == "flat":
+        if (
+            (fix_invalid or pid_omitted)
+            and state.simt_gemv_admitted
+            and facts.prologue_tile_bounds_admit_persistent(state)
+        ):
+            pers_pid = next(
+                (p for p in state.allowed_pid_types if p.startswith("persistent")),
+                None,
+            )
+            if pers_pid is not None:
+                config["pid_type"] = pers_pid
+            else:
+                _reject_non_persistent_tmem_a()
+                return
+        else:
+            _reject_non_persistent_tmem_a()
+            return
 
     view = facts._matmul_config_view(state, config)
     specs = facts._matmul_axis_specs(state)
+    # When simt_gemv widened the M/N block floors, restore tcgen05's floors
+    # before prologue tile and SMEM-stage checks run so random tcgen05 samples
+    # never pass SMEM checks with sub-tcgen05 tile extents.
+    if state.simt_gemv_admitted and view is not None:
+        raw_bs_floor = config.get("block_sizes")
+        if isinstance(raw_bs_floor, list):
+            _, m_idx_f, n_idx_f, _ = view
+            bs_floor = list(raw_bs_floor)
+            changed_floor = False
+            for idx_f, floor_f in (
+                (m_idx_f, state.tcgen05_min_search_m),
+                (n_idx_f, state.tcgen05_min_search_n),
+            ):
+                if idx_f < len(bs_floor):
+                    val_f = bs_floor[idx_f]
+                    if type(val_f) is int and val_f < floor_f:
+                        bs_floor[idx_f] = floor_f
+                        changed_floor = True
+            if changed_floor:
+                config["block_sizes"] = bs_floor
+                view = facts._matmul_config_view(state, config)
 
     def _axis_tunable(axis_pos: int) -> bool:
         raw_bs = config.get("block_sizes")

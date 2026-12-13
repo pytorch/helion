@@ -6215,7 +6215,8 @@ def _small_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
 
 
 def _simt_gemv_seed_configs(state: CuteTcgen05Config) -> list[Config]:
-    """Warp-per-column SIMT GEMV seeds for skinny M<=4 K-major dense GEMMs."""
+    """SIMT GEMV seeds (warp-per-column or cooperative multi-warp for M=1
+    FP32 weight casts) for skinny M<=4 K-major dense or pure B-cast GEMMs."""
     if not state.search_enabled or not state.simt_gemv_admitted:
         return []
     if "flat" not in state.allowed_pid_types:
@@ -6224,10 +6225,12 @@ def _simt_gemv_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     fragments = facts._matmul_block_fragments(state)
     if extents is None or fragments is None:
         return []
-    m, n, k = extents
-    if not (isinstance(m, int) and isinstance(n, int) and isinstance(k, int)):
+    e0, e1, k = extents
+    if not (isinstance(e0, int) and isinstance(e1, int) and isinstance(k, int)):
         return []
-    bm_frag, bn_frag, bk_frag = fragments
+    m, n = (e1, e0) if state.swap_ab else (e0, e1)
+    f0, f1, bk_frag = fragments
+    bm_frag, bn_frag = (f1, f0) if state.swap_ab else (f0, f1)
     bm = simt_gemv_bm_for_m(m)
     bk = min(k, bk_frag.high)
     if not (bm_frag.low <= bm <= bm_frag.high and bk_frag.low <= bk <= bk_frag.high):
@@ -6239,7 +6242,10 @@ def _simt_gemv_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     for bn in (4, 8, 2):
         if not (bn_frag.low <= bn <= bn_frag.high) or n % bn != 0:
             continue
-        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        seed_bm, seed_bn = (bn, bm) if state.swap_ab else (bm, bn)
+        block_sizes = facts._matmul_seed_block_sizes(
+            state, bm=seed_bm, bn=seed_bn, bk=bk
+        )
         if block_sizes is None:
             continue
         out.append(
@@ -8823,7 +8829,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.has_col_reduction_sink:
         return [*tf_seeds, *_col_reduction_seed_configs(state)]
     if state.prologue_active:
-        return prologue_seed_configs(state)
+        return [*prologue_seed_configs(state), *_simt_gemv_seed_configs(state)]
     if state.dual_b_count > 1:
         seeds = _dual_b_seed_configs(state)
         if surface._pdl_searched(state):

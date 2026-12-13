@@ -39,6 +39,7 @@ from ..inductor_lowering import ReductionLowering
 from . import target_facts
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
+from .cute_simt_gemv import simt_gemv_prologue_b_cast_facts
 from .reduction_lanes import WARP_THREADS
 from .state import CuteSearchFacts
 from .state import cute_env_state
@@ -1091,6 +1092,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     candidate.operands.swapped
                     and candidate.operands.prologue is not None
                 ),
+                has_prologue=candidate.operands.prologue is not None,
+                simt_gemv_b_cast=simt_gemv_prologue_b_cast_facts(candidate.operands),
             )
 
         multi_phase_swapped = False
@@ -1603,6 +1606,26 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     and not is_dual_b
                     and not is_k_parts
                     and not is_prologue
+                ),
+                simt_gemv_plain_kernel=(
+                    not is_dual_b
+                    and not is_k_parts
+                    and (
+                        (dense_swap_ab_plain_kernel and not is_prologue)
+                        or (
+                            is_prologue
+                            and len(mma_candidates) == 1
+                            and not cast_candidates
+                            and not (
+                                config_spec.reduction_block_ids
+                                - {candidate.operands.k_block_id}
+                            )
+                            and not device_ir.has_atomic_ops()
+                            and env_state.fission_plan is None
+                            and simt_gemv_prologue_b_cast_facts(candidate.operands)
+                            is not None
+                        )
+                    )
                 ),
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],

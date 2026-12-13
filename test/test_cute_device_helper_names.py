@@ -779,10 +779,14 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
     # the rows the SM120 W4A8 host entry calls as ``ptx.<row>``
     # (``sm120_block_scaled_entry``).
     "device.ptx": (
+        "bf16x4_to_f32x4",
         "exact_div_fast_f32x2",
         "exp_f32x2_parts",
+        "fp16x4_to_f32x4",
         "ld_relaxed_gpu_f32",
         "ldg_nc_b32",
+        "round_f32x2_to_bf16_f32x2",
+        "round_f32x2_to_fp16_f32x2",
         "scale_e2m1x8_to_e4m3x8",
         "splat_f16x2",
         "st_relaxed_gpu_f32",
@@ -855,6 +859,69 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("i64", "i32", "i32"),
         None,
         None,
+    ),
+    "bf16x4_to_f32x4": (
+        (
+            "shl.b32 $0, $4, 16;\n"
+            "and.b32 $1, $4, 0xffff0000;\n"
+            "shl.b32 $2, $5, 16;\n"
+            "and.b32 $3, $5, 0xffff0000;"
+        ),
+        "=f,=f,=f,=f,r,r",
+        False,
+        ("i32", "i32"),
+        _F32_QUAD,
+        ("Float32", "Float32", "Float32", "Float32"),
+    ),
+    "fp16x4_to_f32x4": (
+        (
+            "{\n"
+            ".reg .b16 h0, h1, h2, h3;\n"
+            "mov.b32 {h0, h1}, $4;\n"
+            "mov.b32 {h2, h3}, $5;\n"
+            "cvt.f32.f16 $0, h0;\n"
+            "cvt.f32.f16 $1, h1;\n"
+            "cvt.f32.f16 $2, h2;\n"
+            "cvt.f32.f16 $3, h3;\n"
+            "}"
+        ),
+        "=f,=f,=f,=f,r,r",
+        False,
+        ("i32", "i32"),
+        _F32_QUAD,
+        ("Float32", "Float32", "Float32", "Float32"),
+    ),
+    "round_f32x2_to_bf16_f32x2": (
+        (
+            "{\n"
+            ".reg .b32 p;\n"
+            "cvt.rn.bf16x2.f32 p, $3, $2;\n"
+            "shl.b32 $0, p, 16;\n"
+            "and.b32 $1, p, 0xffff0000;\n"
+            "}"
+        ),
+        "=f,=f,f,f",
+        False,
+        ("f32", "f32"),
+        _F32_PAIR,
+        ("Float32", "Float32"),
+    ),
+    "round_f32x2_to_fp16_f32x2": (
+        (
+            "{\n"
+            ".reg .b32 p;\n"
+            ".reg .b16 h0, h1;\n"
+            "cvt.rn.f16x2.f32 p, $3, $2;\n"
+            "mov.b32 {h0, h1}, p;\n"
+            "cvt.f32.f16 $0, h0;\n"
+            "cvt.f32.f16 $1, h1;\n"
+            "}"
+        ),
+        "=f,=f,f,f",
+        False,
+        ("f32", "f32"),
+        _F32_PAIR,
+        ("Float32", "Float32"),
     ),
     "cp_async_16": (
         "cp.async.cg.shared.global [$0], [$1], 16;",
