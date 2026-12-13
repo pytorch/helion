@@ -706,6 +706,8 @@ class CuteLaneState:
     # dependent-launch release rule (``_implicit_pdl_release``) counts
     # the launch's CTAs from it.
     launch_ctas: int | None = None
+    # Persistent grid CTA count for vertical GEMM chains (``cute_mma_dag_tcgen05_vertical``).
+    vertical_chain_grid_ctas: int | None = None
     # Grid V-loop wrappers (by constexpr lane variable) and sinkable scalar
     # loads (by pointer expression) for ``cute/sink_vector_loops.py``.
     vloop_sink_wrappers: dict[str, CuteVloopWrapperFact] = dataclasses.field(
