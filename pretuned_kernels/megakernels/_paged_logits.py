@@ -112,6 +112,7 @@ def paged_request(
     *,
     window: int,
     group: int,
+    lanes: int = 0,
     heads: int = 32,
     page: int = 64,
     step_pages: int = STEP_PAGES,
@@ -131,18 +132,24 @@ def paged_request(
       heads``). It divides ``window`` unless there is one request, whose last
       group may run into padding rows (``q8_rows``, ``gate``, ``q_scale`` and
       the logits cover them).
+    - ``lanes``: with several requests, a kernel whose own roots lay each request's
+      rows out on ``lanes`` lanes (``window <= lanes``, a multiple of ``group``)
+      passes it: the queries and head weights are read at lane ``b * lanes + t``,
+      the logits written at SGLang's dense row ``b * window + t``, the dead lanes'
+      (``t >= window``) logits not stored. 0: the queries' rows are the logits'.
     """
     assert heads == 32
     groups = (window + group - 1) // group
+    stride = lanes or window
     pend = p0 + steps
     row = b * table_stride
     rows = []
     queries = []
     weights = []
     for g in hl.static_range(groups):
-        rg = b * window + g * group + hl.arange(group)
-        rows.append(rg)
-        q_at = (b * window + g * group) * heads + hl.arange(group * heads)
+        rg = b * stride + g * group + hl.arange(group)
+        rows.append(b * window + g * group + hl.arange(group) if lanes else rg)
+        q_at = (b * stride + g * group) * heads + hl.arange(group * heads)
         queries.append(hl.load(q8_rows, [q_at, slice(None)]))
         if gate.dim() == 3:
             gw = hl.load(gate, [0, rg, slice(None, heads)])
@@ -159,7 +166,9 @@ def paged_request(
     ids = [hl.load(page_table, [row, p0])]
     for k in hl.static_range(1, 2 * step_pages):
         ids.append(hl.load(page_table, [row, p0 + k], extra_mask=p0 + k < pend))
-    return ((p0, pend, row, rows, queries, weights), *ids)
+    # (the live rows' count when lanes hold dead rows: their logits are not stored)
+    live = window if lanes and window % group else None
+    return ((p0, pend, row, rows, queries, weights, live), *ids)
 
 
 def paged_steps(steps: torch.Tensor, step_pages: int = STEP_PAGES) -> torch.Tensor:
@@ -182,7 +191,7 @@ def paged_page(
     """The request's ``i``-th step (``ids``: its pages and the next step's): each
     row group's logits over its pages' keys into ``logits`` [rows, pages * page]
     (row ``r``'s at the keys' positions); returns the next step's ``ids``."""
-    p0, pend, row, rows, queries, weights = request
+    p0, pend, row, rows, queries, weights, live = request
     pg = p0 + step_pages * i
     nxt = list(ids[step_pages:])
     for k in hl.static_range(step_pages):
@@ -204,7 +213,16 @@ def paged_page(
             c = torch.sum(r * weights[g], dim=2)
             pair = torch.sum(c.reshape(page, group, 2, 2), dim=2)
             out = torch.sum(pair, dim=2) * 0.5 * scales[j][:, None]
-            if j == 0:
+            if live is not None:
+                # (dead lanes: rows past the request's window, not stored)
+                lane = g * group + hl.arange(group)
+                held = (lane[:, None] + pos[None, :] * 0) < live
+                if j > 0:
+                    held = held & ((pos[None, :] + rows[g][:, None] * 0) < pend * page)
+                hl.store(
+                    logits, [rows[g][:, None], pos[None, :]], out.T, extra_mask=held
+                )
+            elif j == 0:
                 hl.store(logits, [rows[g][:, None], pos[None, :]], out.T)
             else:
                 hl.store(
