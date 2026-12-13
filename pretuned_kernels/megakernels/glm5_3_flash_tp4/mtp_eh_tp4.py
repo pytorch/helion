@@ -236,6 +236,9 @@ def mk_config(bound) -> helion.Config:
     every other access by pointer; dynamic dispatch, Lamport in-band transport. The
     ring 3 deep at a token tile of 16 (up to 16 rows), 2 at 32 / 64 (the activation
     operand's shared memory: 248 / 297 KB at 3)."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS)
     default = bound.config_spec.default_config().config
     rows = bound.fake_args[2].size(0)  # prev_hidden

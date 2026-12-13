@@ -331,6 +331,9 @@ def mk_config(bound) -> helion.Config:
     ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep (both
     GEMMs' token tiles are at most 32 lanes). Every positional list is derived
     from the bound kernel."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],

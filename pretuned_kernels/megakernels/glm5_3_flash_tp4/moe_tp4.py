@@ -637,6 +637,9 @@ def mk_config(bound) -> helion.Config:
     token lanes, 3 above (at 64 the shared memory; at 32 measured: 4 requests
     -2.5 / -1.2 / -1.0 us a launch, while one request is 0.6-1.0 us slower 3 deep).
     Every positional list is derived from the bound kernel."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],

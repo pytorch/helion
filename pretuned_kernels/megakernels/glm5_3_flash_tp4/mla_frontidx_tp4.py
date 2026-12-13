@@ -47,11 +47,6 @@ import os
 import sys
 from typing import Any
 
-from pretuned_kernels.megakernels._paged_logits import paged_page
-from pretuned_kernels.megakernels._paged_logits import paged_request
-from pretuned_kernels.megakernels._paged_logits import paged_run
-from pretuned_kernels.megakernels._paged_logits import paged_span
-from pretuned_kernels.megakernels._paged_logits import paged_steps
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
@@ -67,6 +62,7 @@ from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import cache_views
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_reference
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_weights
+from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_indexer_tp4 import page_logits
 import torch
 import torch.distributed as dist
 
@@ -516,7 +512,7 @@ def glmf_mla_frontidx_tp4(
                 )
 
 
-RING_LOADS = frozenset(["w_ak", "x_a", "w_q", "q_lora_c", "w_uk", "cache_keys"])
+RING_LOADS = frozenset(["w_ak", "x_a", "w_q", "q_lora_c", "w_uk"])
 
 
 def mk_config(bound) -> helion.Config:

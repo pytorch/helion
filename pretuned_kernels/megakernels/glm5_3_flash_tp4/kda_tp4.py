@@ -926,15 +926,16 @@ def mk_config(bound) -> helion.Config:
     warp-specialized (``k_loops``: each projection is a 3-D root, the output
     projection with a unit split dimension); several requests' all-reduce in
     band as Lamport words."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="k_loops")
     rows = bound.fake_args[0].size(0)
     several = {}
     if rows > 8:
         # several requests: the all-reduce in band as Lamport words (half the
         # epoch-tagged words' bytes: at 4 requests the tagged push costs 6.5 us)
-        default = bound.config_spec.default_config().config
-        protocols = default.get("cross_loop_inband_protocol", [])
-        several["cross_loop_inband_protocol"] = ["lamport"] * len(protocols)
+        several["cross_loop_transport"] = lamport_transports(bound)
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",

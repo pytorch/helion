@@ -872,7 +872,7 @@ def kernel_for(tokens: int):
 def compile_kernel(args: tuple):
     """The kernel of ``args``' rows (``kernel_for``) compiled for ``args`` (once per
     binding)."""
-    return _setup.compiled(kernel_for(args[0].size(0)), mk_config, args)
+    return compiled(kernel_for(args[0].size(0)), mk_config, args)
 
 
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)

@@ -634,8 +634,10 @@ def mk_config(bound) -> helion.Config:
     at T=6 with raw combs (as served), cold, W_UV's tail gains nothing and W_UV's
     and o_proj's together cost 6%. 6 ring stages up to 32 rows' lanes, 5 at 64 (6
     exceed the shared memory)."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS)
-    default = bound.config_spec.default_config().config
     several = bound.fake_args[0].size(0) > 8  # rows of several requests
     # (several requests: every loop but the weight streams unpipelined, a pipelined
     # shared pass would multi-buffer its key tile, but its latent chunks' key
@@ -654,8 +656,7 @@ def mk_config(bound) -> helion.Config:
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
         **({"range_num_stages": stages} if several else {}),
-        cross_loop_inband_protocol=["lamport"]
-        * len(default.get("cross_loop_inband_protocol", [])),
+        cross_loop_transport=lamport_transports(bound),
     )
 
 

@@ -209,8 +209,17 @@ def mk_config(bound) -> helion.Config:
     (``ring_config_fields`` of the bound kernel), every other access by pointer;
     dynamic dispatch. The block sizes and stages are GLM-5.3's sweep at K 6144 (K
     blocks of 256 at 4 stages best), not swept again at Flash's K 4096."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS)
     default = bound.config_spec.default_config().config
+    # The logits of windows past 24 rows (48: 60 MB of tagged words a rank) stay
+    # on keyed peer counters, the transport they had under the 32 MiB inband cap.
+    transport = lamport_transports(bound)
+    if bound.fake_args[0].size(0) > 24:
+        entries = bound.config_spec.cross_loop_transport_entries
+        transport[[e.name for e in entries].index("remote/shard")] = "counter"
     # [G's K block, then the token tiles]: the window padded to 16 rows (BF16
     # MMA N >= 16).
     return helion.Config(
@@ -220,6 +229,7 @@ def mk_config(bound) -> helion.Config:
         range_warp_specializes=fields["range_warp_specializes"],
         num_stages=4,
         num_warps=4,
+        cross_loop_transport=transport,
     )
 
 
