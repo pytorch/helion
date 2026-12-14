@@ -3554,6 +3554,11 @@ class CuteBackend(Backend):
         remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
 
+    def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        from .q4_kv_attention_sm120 import check_q4_views_follow_their_storage
+
+        check_q4_views_follow_their_storage(bound, args)
+
     def guard_launches(
         self, bound: BoundKernel[Any], run: Callable[..., Any]
     ) -> Callable[..., Any]:

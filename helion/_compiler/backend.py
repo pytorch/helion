@@ -3622,6 +3622,16 @@ class Backend(abc.ABC):
         """
         return None
 
+    def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        """Check a traced binding against ``args``, outside its compile environment.
+
+        Called once at the end of ``BoundKernel.__init__``, after the host
+        function is traced and the compiler seeds are generated, with no compile
+        environment active (a check may bind the kernel again in an environment of
+        its own); it may raise to refuse the binding.
+        """
+        return None
+
     def host_structural_facts(
         self, host_function: HostFunction, config_spec: ConfigSpec
     ) -> None:

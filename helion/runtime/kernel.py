@@ -4307,6 +4307,20 @@ class Kernel(Generic[_R]):
         return rv
 
 
+def apply_mark_static(
+    env: CompileEnvironment, args: Sequence[object], fake_args: Sequence[object]
+) -> None:
+    """Mark the dims each tensor argument's ``torch._dynamo.mark_static()``
+    names (its ``_dynamo_static_indices``) specialized in ``env``: the symbols
+    of those sizes of its fake argument join ``env.specialized_vars``."""
+    for arg, fake_arg in zip(args, fake_args, strict=True):
+        if isinstance(arg, torch.Tensor) and isinstance(fake_arg, torch.Tensor):
+            for dim in getattr(arg, "_dynamo_static_indices", ()):
+                size = fake_arg.size(dim)
+                if isinstance(size, torch.SymInt):
+                    env.specialized_vars.update(_symint_free_symbols(size))
+
+
 class BoundKernel(_AutotunableKernel, Generic[_R]):
     def __init__(
         self,
@@ -4651,6 +4665,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     register_compiler_coverage_groups(
                         self.env, self.host_function.device_ir
                     )
+        self._env.backend.after_bind(self, args)
 
     def _apply_mark_static(self, args: tuple[object, ...]) -> None:
         """
@@ -4659,12 +4674,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         This reads _dynamo_static_indices from each tensor argument and marks
         the corresponding dimensions as specialized (constant) in the kernel.
         """
-        for arg, fake_arg in zip(args, self.fake_args, strict=True):
-            if isinstance(arg, torch.Tensor) and isinstance(fake_arg, torch.Tensor):
-                for dim in getattr(arg, "_dynamo_static_indices", ()):
-                    size = fake_arg.size(dim)
-                    if isinstance(size, torch.SymInt):
-                        self.env.specialized_vars.update(_symint_free_symbols(size))
+        apply_mark_static(self.env, args, self.fake_args)
 
     @property
     def env(self) -> CompileEnvironment:  # pyrefly: ignore[bad-override]
