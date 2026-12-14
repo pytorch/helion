@@ -42,6 +42,7 @@ from .._compiler.compile_environment import (
     tensor_descriptor_runtime_alignment_signature,
 )
 from .._compiler.output_code_utils import _check_kernel_name_not_shadowed
+from .._compiler.output_code_utils import _module_level_names
 from .._compiler.output_code_utils import class_fallback_reads
 from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.output_code_utils import dependency_free_runtime_source
@@ -210,7 +211,19 @@ def _fresh_name(name: str, used: set[str]) -> str:
     return name
 
 
-def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
+def _config_identifiers(bodies: Iterable[str]) -> set[str]:
+    # With the future imports split off, annotations contribute their names too.
+    return {
+        name
+        for body in bodies
+        for table in _symbol_tables(body)
+        for name in table.get_identifiers()
+    }
+
+
+def _rename_config_symbols(
+    body: str, kernel_name: str, config_idx: int, used: set[str] | None = None
+) -> str:
     """
     Rename module-level symbols so multiple configs coexist in one file.
 
@@ -219,10 +232,17 @@ def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
     ``_separate_config_names`` separates other bindings only when they differ.
     """
     suffix = f"_c{config_idx}"
+    if used is None:
+        used = _config_identifiers([body])
+    # Dispatch looks up the host wrapper by this exact name.
+    host_name = f"_{kernel_name}{suffix}"
+    if host_name in used:
+        raise ValueError(
+            f"standalone AOT file: a name collides with the entry point {host_name!r}"
+        )
+    used.add(host_name)
+    rename = {kernel_name: host_name}
     device_name = f"_helion_{kernel_name}"
-    rename = {kernel_name: f"_{kernel_name}{suffix}"}
-    # A rename must not feed another rename or capture a local variable.
-    used = {name for table in _symbol_tables(body) for name in table.get_identifiers()}
     for name in _module_bindings(body):
         if name == device_name or name.startswith(f"{device_name}_"):
             rename[name] = _fresh_name(
@@ -570,7 +590,7 @@ def _rename_module_name(body: str, old: str, new: str) -> str:
     return renamed
 
 
-def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
+def _separate_config_names(bodies: list[str], used: set[str]) -> list[str]:
     """
     Give each config its own name for what the configs bind differently.
 
@@ -597,12 +617,6 @@ def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
             return bodies
         # Renaming one name changes the statements that read it, which can
         # make their own names differ: hence the loop.
-        # A fresh name is one that no module has, an annotation included:
-        # without the future statement the tables hold those names too.
-        used = {kernel_name}
-        for body in bodies:
-            for table in _symbol_tables(body):
-                used.update(table.get_identifiers())
         for name in differing:
             for index, binding in enumerate(bindings):
                 if name in binding:
@@ -860,7 +874,7 @@ def generate_standalone_file(
         for backend in list_backends()
         if (native := get_backend_class(backend).aot_runtime_imports())
     ]
-    for i, code in enumerate(triton_codes):
+    for code in triton_codes:
         imports, body = _split_imports_and_body(code)
         # A runtime-backed variant can retain its own device helpers. The
         # exact launcher import identifies the backend for this variant.
@@ -921,9 +935,17 @@ def generate_standalone_file(
         # If a hand-linked variant embeds Triton's runtime, every reference
         # in that file must also exist in the namespace its shim installs.
         runtime_references.update(references)
-        bodies.append(_rename_config_symbols(body, kernel_name, i))
+        bodies.append(body)
+    # Every variant shares the file's imports and module-level names.
+    used = _config_identifiers(bodies)
+    used.add(kernel_name)
+    used.update(_module_level_names(ast.parse("\n".join(all_imports))))
+    bodies = [
+        _rename_config_symbols(body, kernel_name, i, used)
+        for i, body in enumerate(bodies)
+    ]
     if n > 1:
-        bodies = _separate_config_names(bodies, kernel_name)
+        bodies = _separate_config_names(bodies, used)
     if has_helion_deps and needs_helion_import:
         # A file that imports its launcher from Helion has the package: the
         # host code of its kernel may call it (``helion.cdiv``).

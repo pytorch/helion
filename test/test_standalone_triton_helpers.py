@@ -174,6 +174,40 @@ def k(x):
     assert namespace["k"](None) == ("first", "second")
 
 
+def test_standalone_reserves_other_variants_imports(tmp_path: Path) -> None:
+    first = """
+def _helion_k():
+    return 1
+
+def k(x):
+    _helion_k_c0 = 0
+    return _helion_k() + _helion_k_c0
+"""
+    second = """
+import math as _helion_k_c0_
+
+def k(x):
+    return _helion_k_c0_.sqrt(x)
+"""
+    path = generate_standalone_file(
+        "k",
+        [first, second],
+        "",
+        tmp_path,
+        dispatch_keys=[_standalone_call_key((x,)) for x in (1, 4)],
+    )
+    namespace = {}
+    exec(path.read_text(), namespace)
+    assert namespace["k"](1) == 1
+    assert namespace["k"](4) == 2
+
+
+def test_standalone_refuses_shadowed_variant_entrypoint(tmp_path: Path) -> None:
+    source = "def k(x): return x\ndef _k_c0(x): return 99\n"
+    with pytest.raises(ValueError, match="collides.*_k_c0"):
+        generate_standalone_file("k", [source], "", tmp_path)
+
+
 def test_standalone_keeps_constexpr_reads_in_fstrings(tmp_path: Path) -> None:
     source = """
 class tl:

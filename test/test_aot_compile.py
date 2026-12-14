@@ -211,18 +211,13 @@ class TestAOTConfigNames(TestCase):
         self.assertIn("def leaf(x):", text)
 
     def test_name_that_an_f_string_reads(self) -> None:
-        """The syntax tree places the parts of an f-string since Python 3.12;
-        before, a name that one reads cannot be renamed."""
+        """Rewriting the whole f-string also works before Python 3.12."""
         codes = [
             _shared_names_code("pick_text", high)
             + '\ndef show():\n    return f"{HIGH}"\n'
             for high in (2, 3)
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            if sys.version_info < (3, 12):
-                with self.assertRaisesRegex(ValueError, "an f-string reads it"):
-                    generate_standalone_file("pick_text", codes, "", Path(tmp))
-                return
             module = import_path(
                 generate_standalone_file("pick_text", codes, "", Path(tmp))
             )
@@ -288,7 +283,8 @@ class TestAOTConfigNames(TestCase):
         the file, but its names count: the parameter of a lambda in one would
         capture the name that the pass writes into it."""
         codes = [
-            _shared_names_code("pick_taken", high)
+            "from __future__ import annotations\n"
+            + _shared_names_code("pick_taken", high)
             + "\ndef taken(x: (lambda HIGH_c0, HIGH_c1: HIGH)(4, 5)):\n"
             + "    return x\n"
             for high in (2, 3)
