@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import sys
 import tempfile
 import types
 
@@ -27,6 +28,19 @@ def test_standalone_distinguishes_builtin_from_module_access() -> None:
     assert "def integer_full(" in aliased
     with pytest.raises(ValueError, match="unsupported standalone Triton helpers.*size"):
         backend.embedded_helper_source("helion_triton_helpers.size()")
+
+
+def test_standalone_helper_attribute_after_extended_arg() -> None:
+    # LOAD_ATTR reserves a flag bit in its operand starting with Python 3.12.
+    count = 130 if sys.version_info >= (3, 12) else 260
+    names = "".join(f"    g{i}\n" for i in range(count))
+    body = f"def kernel():\n{names}    return helion_triton_helpers."
+    backend = TritonBackend()
+    with pytest.raises(ValueError, match="unsupported standalone Triton helpers.*size"):
+        backend.embedded_helper_source(body + "size()")
+    builtin = backend.embedded_helper_source(body + "device_error('overflow')")
+    assert "def device_error(" in builtin
+    assert "def integer_full(" not in builtin
 
 
 def test_embedded_triton_helpers_support_dependency_hashing() -> None:
@@ -141,6 +155,23 @@ example._helion_cute_kernels = (_helion_example,)
         assert namespace[f"_example_c{index}"]._helion_cute_kernels == (
             namespace[f"_helion_example_c{index}"],
         )
+
+
+def test_standalone_keeps_device_names_distinct(tmp_path: Path) -> None:
+    source = """
+def _helion_k():
+    return "first"
+
+def _helion_k_c0():
+    return "second"
+
+def k(x):
+    return _helion_k(), _helion_k_c0()
+"""
+    path = generate_standalone_file("k", [source], "", tmp_path)
+    namespace = {}
+    exec(path.read_text(), namespace)
+    assert namespace["k"](None) == ("first", "second")
 
 
 def test_standalone_keeps_constexpr_reads_in_fstrings(tmp_path: Path) -> None:

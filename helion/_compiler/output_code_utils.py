@@ -130,7 +130,10 @@ def global_name_accesses(scope: CodeType) -> Iterator[tuple[str, str | None]]:
     bindings = (
         _class_bindings_at_load(scope, instructions) if _is_class_scope(scope) else {}
     )
-    for load, following in itertools.pairwise(instructions):
+    # Keep prefix offsets for control flow above, but pair each load with
+    # the operation it feeds even when its operand needs more than one byte.
+    operations = (op for op in instructions if op.opname != "EXTENDED_ARG")
+    for load, following in itertools.pairwise(operations):
         name = load.argval
         if not isinstance(name, str):
             continue
