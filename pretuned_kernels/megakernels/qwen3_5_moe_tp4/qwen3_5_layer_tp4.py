@@ -13,8 +13,10 @@ before the mixer's all-reduce.
 
 The two halves are copies of the standalone kernels' roots (layouts, numerics
 and the all-reduce code as documented there): the MoE's verbatim, the mixer's
-with an ``mx_`` prefix on its names (a fix to one copy belongs in the other).
-They differ in:
+with an ``mx_`` prefix on its names (a fix to one copy belongs in the other),
+except the GDN core's task body, which both call from ``qwen3_5_gdn_tp4._common``
+(``core_operands``, ``core_key_products``, ``core_outputs``: one copy of the
+order its FP32 rounding depends on). They differ in:
 
 - ``hl.prefetch_code()`` before the mixer half, whose code the MoE's weight
   stream evicted from L2 (none at entry).
@@ -81,7 +83,9 @@ from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_tile
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4 import _setup as ms
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import conv_silu
-from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import finite
+from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import core_key_products
+from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import core_operands
+from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import core_outputs
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import proj_rows
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import store_conv_state
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import store_conv_window
@@ -121,11 +125,12 @@ _POINTER_OPS = {
     80: "store mx_qkv_partials",  # mixer in_proj q|k|v
     83: "store mx_z_partials",  # mixer in_proj z
     # mixer core: the checkpoint rows, the history keys and the window's q / k
-    # rows, row gathers kept pointer accesses (as TMA gathers: not measured)
+    # rows (after the gates' ba / dt_bias / A_log loads), row gathers kept pointer
+    # accesses (as TMA gathers: not measured)
     111: "load mx_h0_2",
     112: "load mx_kc2",
-    113: "load mx_mixed_qkv",
-    114: "load mx_mixed_qkv",
+    117: "load mx_mixed_qkv",
+    118: "load mx_mixed_qkv",
     128: "load mx_core_out",  # mixer gated norm: the core's output rows (ditto)
     143: "load residual_output",  # mixer all-reduce
     148: "store mx_residual_output",
@@ -977,129 +982,78 @@ def qwen3_5_layer_tp4(
         mx_phys_s = (mx_base + mx_wp + mx_lanes) & (mx_ring - 1)
         mx_spec_store = mx_live & ((mx_wp + mx_lanes) < mx_ring)
 
-        # The committed history's log-decays and update vectors (no producer in
-        # this launch), issued first.
-        mx_g_hist = torch.where(
-            mx_hist_live,
-            hl.load(
-                mx_g1,
-                [(mx_rslot * mx_v_heads + mx_hv) * mx_ring + mx_phys_c],
-                extra_mask=mx_hist_live,
-            ),
-            0.0,
-        )
-        mx_d_hist = (
-            hl.load(
-                mx_dc2,
-                [
-                    ((mx_rslot * mx_v_heads + mx_hv) * mx_ring + mx_phys_c)[:, None],
-                    mx_v_tile.index[None, :],
-                ],
-                extra_mask=mx_hist_live[:, None],
-            )
-            .to(torch.float32)
-            .T
-        )
-
-        # The checkpoint rows and the committed history keys (no producer in this
-        # launch; one K step covers the whole head).
-        mx_h0_all = hl.load(
+        # The core's loads, gates and products: the standalone mixer's (``_common``).
+        (
+            mx_g_hist,
+            mx_d_hist,
+            mx_h0_all,
+            mx_k_hist_all,
+            mx_b_s,
+            mx_a_s,
+            mx_g_s,
+            mx_beta_s,
+            _,
+            mx_q_full,
+            mx_k_full,
+            mx_v_s,
+        ) = core_operands(
+            mx_g1,
+            mx_dc2,
             mx_h0_2,
-            [
-                ((mx_slot * mx_v_heads + mx_hv) * mx_head_v + mx_v_tile.index)[:, None],
-                mx_kcols[None, :],
-            ],
-        )
-        mx_k_hist_all = hl.load(
             mx_kc2,
-            [
-                ((mx_rslot * mx_heads + mx_h) * mx_ring + mx_phys_c)[:, None],
-                mx_kcols[None, :],
-            ],
-            extra_mask=mx_hist_live[:, None],
-        )
-
-        # The window's q / k / v rows (the conv's output), issued with the gates' loads.
-        mx_q_full = hl.load(
+            mx_ba_partials2,
             mx_mixed_qkv,
-            [mx_lane[:, None], mx_q_channels[None, :]],
-            extra_mask=mx_live[:, None],
-        ).to(torch.float32)
-        mx_k_full = hl.load(
-            mx_mixed_qkv,
-            [mx_lane[:, None], mx_k_channels[None, :]],
-            extra_mask=mx_live[:, None],
-        ).to(torch.float32)
-        mx_v_s = (
-            hl.load(
-                mx_mixed_qkv,
-                [mx_lane[:, None], mx_v_channels[None, :]],
-                extra_mask=mx_live[:, None],
-            )
-            .to(torch.float32)
-            .T
+            dt_bias,
+            A_log,
+            mx_slot,
+            mx_rslot,
+            mx_h,
+            mx_hv,
+            mx_v_tile.index,
+            mx_kcols,
+            mx_hist_live,
+            mx_phys_c,
+            mx_ba_slices,
+            mx_tokens,
+            mx_lane,
+            None,
+            mx_tokens,
+            mx_lane,
+            mx_live,
+            mx_q_channels,
+            mx_k_channels,
+            mx_v_channels,
+            mx_v_heads,
+            mx_heads,
+            mx_ring,
+            mx_head_v,
+            None,
         )
-        # Gates (in_proj_ba: its K slices' partials summed, BF16), beta, the window's
-        # cumulative decay.
-        mx_ba_rows = (hl.arange(mx_ba_slices) * mx_tokens)[:, None] + mx_lane[None, :]
-        mx_b_s = torch.sum(
-            hl.load(mx_ba_partials2, [mx_ba_rows, mx_hv], extra_mask=mx_live[None, :]),
-            dim=0,
-        ).to(torch.bfloat16)
-        mx_a_s = torch.sum(
-            hl.load(
-                mx_ba_partials2,
-                [mx_ba_rows, mx_v_heads + mx_hv],
-                extra_mask=mx_live[None, :],
-            ),
-            dim=0,
-        ).to(torch.bfloat16)
-        mx_b_s = mx_b_s.to(torch.float32)
-        mx_a_s = mx_a_s.to(torch.float32)
-        mx_x = mx_a_s + dt_bias[mx_hv].to(torch.float32)
-        mx_softplus = torch.where(mx_x <= 20.0, torch.log(1.0 + torch.exp(mx_x)), mx_x)
-        mx_g_s = torch.where(mx_live, -torch.exp(A_log[mx_hv]) * mx_softplus, 0.0)
-        mx_beta_s = torch.where(mx_live, 1.0 / (1.0 + torch.exp(-mx_b_s)), 0.0)
         mx_cum_g = torch.cumsum(mx_g_s, dim=0)
         mx_exp_g = torch.exp(mx_cum_g)
-
-        mx_q_rnorm = torch.where(
+        (
+            mx_k_t,
+            mx_k_r,
+            mx_kk_mat,
+            mx_kq_mat,
+            mx_hw_q,
+            mx_hw_k,
+            mx_scores_q,
+            mx_scores_k,
+        ) = core_key_products(
+            mx_q_full,
+            mx_k_full,
             mx_live,
-            1.0 / torch.sqrt(torch.sum(mx_q_full * mx_q_full, dim=1) + 1e-6),
-            0.0,
+            mx_scale,
+            mx_h0_all,
+            mx_k_hist_all,
+            hl.zeros([mx_v_tile, mx_lanes_n], dtype=torch.float32),
+            hl.zeros([mx_v_tile, mx_lanes_n], dtype=torch.float32),
+            hl.zeros([mx_history_n, mx_lanes_n], dtype=torch.float32),
+            hl.zeros([mx_history_n, mx_lanes_n], dtype=torch.float32),
+            hl.zeros([mx_lanes_n, mx_lanes_n], dtype=torch.float32),
+            hl.zeros([mx_lanes_n, mx_lanes_n], dtype=torch.float32),
         )
-        mx_k_rnorm = torch.where(
-            mx_live,
-            1.0 / torch.sqrt(torch.sum(mx_k_full * mx_k_full, dim=1) + 1e-6),
-            0.0,
-        )
-
-        mx_hw_q = hl.zeros([mx_v_tile, mx_lanes_n], dtype=torch.float32)
-        mx_hw_k = hl.zeros([mx_v_tile, mx_lanes_n], dtype=torch.float32)
-        mx_scores_q = hl.zeros([mx_history_n, mx_lanes_n], dtype=torch.float32)
-        mx_scores_k = hl.zeros([mx_history_n, mx_lanes_n], dtype=torch.float32)
-        mx_kk_mat = hl.zeros([mx_lanes_n, mx_lanes_n], dtype=torch.float32)
-        mx_kq_mat = hl.zeros([mx_lanes_n, mx_lanes_n], dtype=torch.float32)
-        # One K step covers the whole head: the products use the q / k rows loaded
-        # for the norms.
-        mx_q_t = (mx_q_full * (mx_q_rnorm * mx_scale)[:, None]).to(torch.bfloat16)
-        mx_k_prec = mx_k_full * mx_k_rnorm[:, None]
-        mx_k_t = mx_k_prec.to(torch.bfloat16)
-        mx_k_r = (mx_k_prec - mx_k_t.to(torch.float32)).to(torch.bfloat16)
-        # The key products on the raw BF16 key rows (exact operands), scaled by the
-        # rows' inverse norms after (one product each instead of the normalized key's
-        # high and low parts); the ring still stores the normalized key's parts.
-        mx_k_raw = mx_k_full.to(torch.bfloat16)
-        mx_kk_mat = hl.dot(mx_k_raw, mx_k_raw.T, acc=mx_kk_mat) * (
-            mx_k_rnorm[:, None] * mx_k_rnorm[None, :]
-        )
-        mx_kq_mat = hl.dot(mx_k_raw, mx_q_t.T, acc=mx_kq_mat) * mx_k_rnorm[:, None]
-        # Checkpoint projections (the non-window contribution).
-        mx_hw_q = hl.dot(mx_h0_all, mx_q_t.T, acc=mx_hw_q)
-        mx_hw_k = hl.dot(mx_h0_all, mx_k_raw.T, acc=mx_hw_k) * mx_k_rnorm[None, :]
-        # Committed history keys.
-        mx_scores_q = hl.dot(mx_k_hist_all, mx_q_t.T, acc=mx_scores_q)
-        mx_scores_k = hl.dot(mx_k_hist_all, mx_k_t.T, acc=mx_scores_k)
         if mx_owns_qk:
             hl.store(
                 mx_kc2,
@@ -1120,59 +1074,24 @@ def qwen3_5_layer_tp4(
                 extra_mask=mx_spec_store[:, None],
             )
 
-        # History replay: decay the committed d records to the window start.
-        mx_g_prefix = torch.cumsum(mx_g_hist, dim=0)
-        mx_g_total = torch.sum(mx_g_hist, dim=0)
-        mx_replay_decay = torch.where(
-            mx_hist_live, torch.exp(mx_g_total - mx_g_prefix), 0.0
+        mx_d_spec, mx_o_tile = core_outputs(
+            mx_g_hist,
+            torch.cumsum(mx_g_hist, dim=0),
+            mx_hist_live,
+            mx_d_hist,
+            mx_hw_q,
+            mx_hw_k,
+            mx_scores_q,
+            mx_scores_k,
+            mx_lanes,
+            mx_live,
+            mx_beta_s,
+            mx_cum_g,
+            mx_exp_g,
+            mx_kk_mat,
+            mx_kq_mat,
+            mx_v_s,
         )
-        mx_d_scaled = (mx_d_hist * mx_replay_decay[None, :]).to(torch.bfloat16)
-        mx_total_decay = torch.exp(mx_g_total)
-        mx_hw_q = mx_total_decay * mx_hw_q + hl.dot(
-            mx_d_scaled, mx_scores_q.to(torch.bfloat16)
-        )
-        mx_hw_k = mx_total_decay * mx_hw_k + hl.dot(
-            mx_d_scaled, mx_scores_k.to(torch.bfloat16)
-        )
-
-        # T^T = ((I + A)^-1)^T for the strictly lower A (A^8 = 0): the sum of
-        # N^k with N = -A^T, as (I + N)(I + N^2)(I + N^4); A^T built directly (the
-        # key products are symmetric).
-        mx_upper = (
-            (mx_lanes[:, None] < mx_lanes[None, :])
-            & mx_live[:, None]
-            & mx_live[None, :]
-        )
-        mx_n1 = finite(
-            torch.where(
-                mx_upper,
-                -(
-                    mx_beta_s[None, :]
-                    * torch.exp(mx_cum_g[None, :] - mx_cum_g[:, None])
-                    * mx_kk_mat
-                ),
-                0.0,
-            )
-        )
-        mx_eye = (mx_lanes[:, None] == mx_lanes[None, :]).to(torch.float32)
-        mx_n2 = hl.dot(mx_n1, mx_n1)
-        mx_n4 = hl.dot(mx_n2, mx_n2)
-        mx_tt = hl.dot(hl.dot(mx_eye + mx_n1, mx_eye + mx_n2), mx_eye + mx_n4)
-
-        # R and D = R T^T (causal).
-        mx_r_mat = finite(mx_beta_s[None, :] * (mx_v_s - mx_exp_g[None, :] * mx_hw_k))
-        mx_d_spec = hl.dot(mx_r_mat, mx_tt)
-
-        # Outputs.
-        mx_causal = (
-            (mx_lanes[:, None] <= mx_lanes[None, :])
-            & mx_live[:, None]
-            & mx_live[None, :]
-        )
-        mx_f_mat = torch.where(
-            mx_causal, torch.exp(mx_cum_g[None, :] - mx_cum_g[:, None]) * mx_kq_mat, 0.0
-        )
-        mx_o_tile = mx_exp_g[None, :] * mx_hw_q + hl.dot(mx_d_spec, mx_f_mat)
         mx_out_cols = (mx_hv * mx_head_v + mx_v_tile.index)[None, :]
         mx_o_bf = mx_o_tile.T.to(torch.bfloat16)
         hl.store(

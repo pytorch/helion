@@ -96,7 +96,9 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4 import _setup as ms
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import conv_silu
-from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import finite
+from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import core_key_products
+from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import core_operands
+from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import core_outputs
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import proj_rows
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import store_conv_state
 from pretuned_kernels.megakernels.qwen3_5_gdn_tp4._common import store_conv_window
@@ -552,130 +554,81 @@ def qwen3_5_gdn_mixer_tp4(
         phys_s = (base + wp + lanes) & (ring - 1)
         spec_store = live & ((wp + lanes) < ring)
 
-        # The committed history's log-decays and update vectors (no producer in
-        # this launch), issued first.
-        g_hist = torch.where(
-            hist_live,
-            hl.load(g1, [(rslot * v_heads + hv) * ring + phys_c], extra_mask=hist_live),
-            0.0,
-        )
-        d_hist = (
-            hl.load(
-                dc2,
-                [
-                    ((rslot * v_heads + hv) * ring + phys_c)[:, None],
-                    v_tile.index[None, :],
-                ],
-                extra_mask=hist_live[:, None],
-            )
-            .to(torch.float32)
-            .T
-        )
-
-        # The checkpoint rows and the committed history keys (no producer in this
-        # launch; one K step covers the whole head).
-        h0_all = hl.load(
+        # The core's loads, gates and products (``_common``: one copy with the merged
+        # layer's). Over 2 requests the gated norm's gate (``z_gate``) from the z rows'
+        # partials, named before the conv's rows: the z root ends about when the conv
+        # does, and a wait first named later would hold its loads until after every
+        # conv-dependent product.
+        (
+            g_hist,
+            d_hist,
+            h0_all,
+            k_hist_all,
+            b_s,
+            a_s,
+            g_s,
+            beta_s,
+            gate,
+            q_full,
+            k_full,
+            v_s,
+        ) = core_operands(
+            g1,
+            dc2,
             h0_2,
-            [((slot * v_heads + hv) * head_v + v_tile.index)[:, None], kcols[None, :]],
-        )
-        k_hist_all = hl.load(
             kc2,
-            [((rslot * heads + h) * ring + phys_c)[:, None], kcols[None, :]],
-            extra_mask=hist_live[:, None],
-        )
-
-        # Gates (in_proj_ba: its K slices' partials summed, BF16), beta, the window's
-        # cumulative decay: ahead of the conv's rows (the ba root ends early, so its wait
-        # and loads issue before the conv wait instead of after the key products).
-        ba_rows = (hl.arange(ba_slices) * tokens)[:, None] + (
-            lane if reqs == 1 else c_req * win + lane
-        )[None, :]
-        b_s = torch.sum(
-            hl.load(ba_partials2, [ba_rows, hv], extra_mask=live[None, :]), dim=0
-        ).to(torch.bfloat16)
-        a_s = torch.sum(
-            hl.load(ba_partials2, [ba_rows, v_heads + hv], extra_mask=live[None, :]),
-            dim=0,
-        ).to(torch.bfloat16)
-        b_s = b_s.to(torch.float32)
-        a_s = a_s.to(torch.float32)
-        x = a_s + dt_bias[hv].to(torch.float32)
-        softplus = torch.where(x <= 20.0, torch.log(1.0 + torch.exp(x)), x)
-        g_s = torch.where(live, -torch.exp(A_log[hv]) * softplus, 0.0)
-        beta_s = torch.where(live, 1.0 / (1.0 + torch.exp(-b_s)), 0.0)
-        cum_g = torch.cumsum(g_s, dim=0)
-        exp_g = torch.exp(cum_g)
-
-        if reqs > 2:
-            # (over 2 requests: the gated norm's gate, from the z rows' partials. Named before
-            # the conv's rows, so its wait precedes the conv wait and its loads issue
-            # before that spin: the z root ends about when the conv does, and a wait
-            # first named later would hold them until after every conv-dependent product.)
-            gc_live = lanes < win
-            gc_rows = c_req * win + torch.where(gc_live, lanes, 0)
-            gc_channels = hv * head_v + v_tile.index
-            gc_z = proj_rows(
+            ba_partials2,
+            mixed_qkv,
+            dt_bias,
+            A_log,
+            slot,
+            rslot,
+            h,
+            hv,
+            v_tile.index,
+            kcols,
+            hist_live,
+            phys_c,
+            ba_slices,
+            tokens,
+            lane,
+            None if reqs == 1 else c_req,
+            win,
+            lane if reqs == 1 else c_r.index,
+            live,
+            q_channels,
+            k_channels,
+            v_channels,
+            v_heads,
+            heads,
+            ring,
+            head_v,
+            None
+            if reqs <= 2
+            else (
                 z_partials,
                 z_chunks,
-                inproj_scales[1],
-                c_req * win + lanes,
-                gc_live,
-                conv_dim + gc_channels,
-            )
-
-        # The window's q / k / v rows (the conv's output).
-        q_full = hl.load(
-            mixed_qkv,
-            [(lane if reqs == 1 else c_r.index)[:, None], q_channels[None, :]],
-            extra_mask=live[:, None],
-        ).to(torch.float32)
-        k_full = hl.load(
-            mixed_qkv,
-            [(lane if reqs == 1 else c_r.index)[:, None], k_channels[None, :]],
-            extra_mask=live[:, None],
-        ).to(torch.float32)
-        v_s = (
-            hl.load(
-                mixed_qkv,
-                [(lane if reqs == 1 else c_r.index)[:, None], v_channels[None, :]],
-                extra_mask=live[:, None],
-            )
-            .to(torch.float32)
-            .T
+                inproj_scales,
+                lanes,
+                conv_dim,
+            ),
         )
-        q_rnorm = torch.where(
-            live, 1.0 / torch.sqrt(torch.sum(q_full * q_full, dim=1) + 1e-6), 0.0
+        cum_g = torch.cumsum(g_s, dim=0)
+        exp_g = torch.exp(cum_g)
+        k_t, k_r, kk_mat, kq_mat, hw_q, hw_k, scores_q, scores_k = core_key_products(
+            q_full,
+            k_full,
+            live,
+            scale,
+            h0_all,
+            k_hist_all,
+            hl.zeros([v_tile, lanes_n], dtype=torch.float32),
+            hl.zeros([v_tile, lanes_n], dtype=torch.float32),
+            hl.zeros([history_n, lanes_n], dtype=torch.float32),
+            hl.zeros([history_n, lanes_n], dtype=torch.float32),
+            hl.zeros([lanes_n, lanes_n], dtype=torch.float32),
+            hl.zeros([lanes_n, lanes_n], dtype=torch.float32),
         )
-        k_rnorm = torch.where(
-            live, 1.0 / torch.sqrt(torch.sum(k_full * k_full, dim=1) + 1e-6), 0.0
-        )
-
-        hw_q = hl.zeros([v_tile, lanes_n], dtype=torch.float32)
-        hw_k = hl.zeros([v_tile, lanes_n], dtype=torch.float32)
-        scores_q = hl.zeros([history_n, lanes_n], dtype=torch.float32)
-        scores_k = hl.zeros([history_n, lanes_n], dtype=torch.float32)
-        kk_mat = hl.zeros([lanes_n, lanes_n], dtype=torch.float32)
-        kq_mat = hl.zeros([lanes_n, lanes_n], dtype=torch.float32)
-        # One K step covers the whole head: the products use the q / k rows loaded
-        # for the norms.
-        q_t = (q_full * (q_rnorm * scale)[:, None]).to(torch.bfloat16)
-        k_prec = k_full * k_rnorm[:, None]
-        k_t = k_prec.to(torch.bfloat16)
-        k_r = (k_prec - k_t.to(torch.float32)).to(torch.bfloat16)
-        # The key products on the raw BF16 key rows (exact operands), scaled by the
-        # rows' inverse norms after (one product each instead of the normalized key's
-        # high and low parts); the ring still stores the normalized key's parts.
-        k_raw = k_full.to(torch.bfloat16)
-        kk_mat = hl.dot(k_raw, k_raw.T, acc=kk_mat) * (
-            k_rnorm[:, None] * k_rnorm[None, :]
-        )
-        kq_mat = hl.dot(k_raw, q_t.T, acc=kq_mat) * k_rnorm[:, None]
-        # Checkpoint projections (the non-window contribution).
-        hw_q = hl.dot(h0_all, q_t.T, acc=hw_q)
-        hw_k = hl.dot(h0_all, k_raw.T, acc=hw_k) * k_rnorm[None, :]
-        # Committed history keys.
-        scores_q = hl.dot(k_hist_all, q_t.T, acc=scores_q)
-        scores_k = hl.dot(k_hist_all, k_t.T, acc=scores_k)
         if owns_qk:
             hl.store(
                 kc2,
@@ -690,45 +643,24 @@ def qwen3_5_gdn_mixer_tp4(
                 extra_mask=spec_store[:, None],
             )
 
-        # History replay: decay the committed d records to the window start.
-        g_prefix = torch.cumsum(g_hist, dim=0)
-        g_total = torch.sum(g_hist, dim=0)
-        replay_decay = torch.where(hist_live, torch.exp(g_total - g_prefix), 0.0)
-        d_scaled = (d_hist * replay_decay[None, :]).to(torch.bfloat16)
-        total_decay = torch.exp(g_total)
-        hw_q = total_decay * hw_q + hl.dot(d_scaled, scores_q.to(torch.bfloat16))
-        hw_k = total_decay * hw_k + hl.dot(d_scaled, scores_k.to(torch.bfloat16))
-
-        # T^T = ((I + A)^-1)^T for the strictly lower A (A^8 = 0): the sum of
-        # N^k with N = -A^T, as (I + N)(I + N^2)(I + N^4); A^T built directly (the
-        # key products are symmetric).
-        upper = (lanes[:, None] < lanes[None, :]) & live[:, None] & live[None, :]
-        n1 = finite(
-            torch.where(
-                upper,
-                -(
-                    beta_s[None, :]
-                    * torch.exp(cum_g[None, :] - cum_g[:, None])
-                    * kk_mat
-                ),
-                0.0,
-            )
+        d_spec, o_tile = core_outputs(
+            g_hist,
+            torch.cumsum(g_hist, dim=0),
+            hist_live,
+            d_hist,
+            hw_q,
+            hw_k,
+            scores_q,
+            scores_k,
+            lanes,
+            live,
+            beta_s,
+            cum_g,
+            exp_g,
+            kk_mat,
+            kq_mat,
+            v_s,
         )
-        eye = (lanes[:, None] == lanes[None, :]).to(torch.float32)
-        n2 = hl.dot(n1, n1)
-        n4 = hl.dot(n2, n2)
-        tt = hl.dot(hl.dot(eye + n1, eye + n2), eye + n4)
-
-        # R and D = R T^T (causal).
-        r_mat = finite(beta_s[None, :] * (v_s - exp_g[None, :] * hw_k))
-        d_spec = hl.dot(r_mat, tt)
-
-        # Outputs.
-        causal = (lanes[:, None] <= lanes[None, :]) & live[:, None] & live[None, :]
-        f_mat = torch.where(
-            causal, torch.exp(cum_g[None, :] - cum_g[:, None]) * kq_mat, 0.0
-        )
-        o_tile = exp_g[None, :] * hw_q + hl.dot(d_spec, f_mat)
         out_cols = (hv * head_v + v_tile.index)[None, :]
         o_bf = o_tile.T.to(torch.bfloat16)
         if reqs == 1 or materialize:
@@ -748,6 +680,7 @@ def qwen3_5_gdn_mixer_tp4(
             # (over 2 requests the task holds the whole head: its gated RMSNorm and
             # out_proj's FP8 input here, the gate from the z rows' partials; the gated
             # norm's root and its wait are gone)
+            gc_z, gc_live, gc_rows, gc_channels = gate
             if reqs == 1 or materialize:
                 hl.store(
                     qkvz,
