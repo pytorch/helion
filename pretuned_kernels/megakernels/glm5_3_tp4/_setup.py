@@ -170,7 +170,11 @@ def moe_weights(shape: MoeShape = MOE_SHAPE, seed: int = 0, device="cuda") -> di
 
 
 def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
-    """The MoE kernel's weight arguments (``router_weight`` .. ``routed_scale``)."""
+    """The MoE weights in order: ``router_weight``, ``correction_bias``, ``w13`` ..
+    ``alpha2``, ``input_global_scale``, ``activation_global_scale`` ..
+    ``routed_scale`` (the kernel takes the picks and the NVFP4 input the attention
+    side writes in place of the router, its bias and the input global scale:
+    ``moe_kernel_weight_args``, ``moe_picks``, ``moe_input_nvfp4``)."""
     E, H, N = shape.num_experts, shape.hidden, shape.intermediate
     return (
         w["router"],
@@ -178,7 +182,7 @@ def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
         w["w13"],
         w["w13s"].view(E, (2 * N // 128) * (H // 512), 16, 256),
         w["w2"],
-        w["w2s"].view(E, H // 128, (N // 512) * 16, 256),
+        w["w2s"].view(E, H // 128, N // 32, 256),
         w["alpha1"],
         w["alpha2"],
         w["input_global"],
@@ -188,6 +192,56 @@ def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
         shape.top_k,
         shape.routed_scale,
     )
+
+
+def moe_kernel_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
+    """The MoE kernel's weight arguments after the picks (``w13`` ..
+    ``routed_scale`` without ``input_global_scale``): the attention side routes
+    and writes the NVFP4 input."""
+    args = moe_weight_args(w, shape)
+    return args[2:8] + args[9:]
+
+
+def moe_input_nvfp4(x: torch.Tensor, global_scale: float):
+    """``x`` [T, H]'s NVFP4 copy as the attention side's norm tail writes it (the
+    MoE's input): E2M1 codes of ``x * global_scale`` over each 16-group's E4M3
+    scale (``max |x| * global_scale / 6``), rounded by FlashInfer's ties, packed
+    two a byte (the even element low) [T, H / 2] uint8, and the scales [T, H / 16]."""
+    T, H = x.shape
+    groups = x.float().reshape(T, H // 16, 16)
+    scales = (groups.abs().amax(-1) * global_scale / 6.0).to(torch.float8_e4m3fn)
+    div = torch.where(scales.float() > 0, scales.float(), 1.0)
+    v = groups * global_scale / div[..., None]
+    m = v.abs()
+    # fp4_nibble's ladder: ties to the even code.
+    code = (
+        (m > 0.25).int()
+        + (m >= 0.75).int()
+        + (m > 1.25).int()
+        + (m >= 1.75).int()
+        + (m > 2.5).int()
+        + (m >= 3.5).int()
+        + (m > 5.0).int()
+    ) | ((v < 0).int() << 3)
+    code = code.reshape(T, H // 2, 2)
+    return (code[..., 0] | code[..., 1] << 4).to(torch.uint8), scales
+
+
+def moe_picks(logits: torch.Tensor, bias: torch.Tensor, shape: MoeShape = MOE_SHAPE):
+    """The MoE kernel's routing inputs from FP32 router logits [T, E] and the
+    correction bias (``route_reference``'s rule): ``topk_ids`` [8, top_k] int32
+    in pick order (rows past T: E, none), ``topk_weights`` [8, top_k] FP32 (rows
+    past T: 0) and ``token_experts`` [8, E // 32] int32, the picks as a bitmap
+    (bit b of word w: expert 32 w + b; rows past T: 0)."""
+    T, E, K = logits.size(0), shape.num_experts, shape.top_k
+    ids, wts = _route_picks(logits.float(), bias, shape)
+    topk_ids = torch.full((8, K), E, dtype=torch.int32, device=logits.device)
+    topk_weights = torch.zeros((8, K), dtype=torch.float32, device=logits.device)
+    topk_ids[:T], topk_weights[:T] = ids.int(), wts
+    bits = torch.zeros((8, E // 32), dtype=torch.int64, device=logits.device)
+    bits[:T].scatter_add_(1, ids // 32, 1 << (ids % 32))
+    token_experts = torch.where(bits >= 2**31, bits - 2**32, bits).int()
+    return topk_ids, topk_weights, token_experts
 
 
 def moe_benchmark_weights(
@@ -236,13 +290,19 @@ def route_reference(x: torch.Tensor, w: dict, shape: MoeShape = MOE_SHAPE):
     sigmoid scores, the top-k of score + bias (higher first, then the lower
     index), the picks' scores renormalized times the routed scale."""
     logits = x.float() @ w["router"].float().T
+    ids, wts = _route_picks(logits, w["bias"], shape)
+    return logits, ids, wts
+
+
+def _route_picks(logits: torch.Tensor, bias: torch.Tensor, shape: MoeShape = MOE_SHAPE):
+    """``route_reference``'s picks of FP32 logits: ids [T, top_k] and weights."""
     scores = torch.sigmoid(logits)
-    keyed = scores + w["bias"][None, :]
+    keyed = scores + bias[None, :]
     _, ids = torch.sort(keyed, dim=-1, descending=True, stable=True)
     ids = ids[:, : shape.top_k]
     picked = torch.gather(scores, 1, ids)
     wts = picked / picked.sum(-1, keepdim=True) * shape.routed_scale
-    return logits, ids, wts
+    return ids, wts
 
 
 def routed_rows(
@@ -573,15 +633,16 @@ def _fp8_rows(x):
     return (x / scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn), scale
 
 
-def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
-    """FP32 torch reference: the window's FP8 keys and scales, the FP8 queries
-    and head weights, and each row's logits over its keys (with the window's
-    keys in place); the kernel's rounding points (BF16 GEMM outputs, BF16 keys
-    before quantization)."""
-    T, D, H = inp["x"].shape[0], shape.head_dim, shape.heads
-    kw = (inp["x"].float() @ w["wkw"].float().T).to(torch.bfloat16).float()
+def indexer_key_reference(
+    x, positions, cos_sin, w: dict, shape: IndexerShape = INDEXER_SHAPE
+):
+    """The indexer's key side (the attention front's kv | kw projection and key
+    root): the window's FP8 keys and scales and the head gates (BF16, the GEMM
+    output)."""
+    D, H = shape.head_dim, shape.heads
+    kw = (x.float() @ w["wkw"].float().T).to(torch.bfloat16).float()
     key, gate = kw[:, :D], kw[:, D : D + H]
-    cs = inp["cos_sin"][inp["positions"]]
+    cs = cos_sin[positions]
     cos, sin = cs[:, :32], cs[:, 32:]
     mean = key.mean(-1, keepdim=True)
     var = ((key - mean) ** 2).mean(-1, keepdim=True)
@@ -590,6 +651,21 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     ]
     k = _rope_first(k, cos, sin).to(torch.bfloat16).float()
     k8, k_scale = _fp8_rows(k)
+    return k8, k_scale, gate.to(torch.bfloat16)
+
+
+def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
+    """FP32 torch reference: the window's FP8 keys and scales, the head gates,
+    the FP8 queries and head weights, and each row's logits over its keys (with
+    the window's keys in place); the kernel's rounding points (BF16 GEMM
+    outputs, BF16 keys before quantization)."""
+    T, D, H = inp["x"].shape[0], shape.head_dim, shape.heads
+    k8, k_scale, gate_bf = indexer_key_reference(
+        inp["x"], inp["positions"], inp["cos_sin"], w, shape
+    )
+    gate = gate_bf.float()
+    cs = inp["cos_sin"][inp["positions"]]
+    cos, sin = cs[:, :32], cs[:, 32:]
     q = (inp["q_lora"].float() @ w["wq_b"].float().T).to(torch.bfloat16).float()
     q = _rope_first(q.view(T, H, D), cos[:, None], sin[:, None])
     q8, q_scale = _fp8_rows(q)
@@ -604,7 +680,9 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     ks[P : P + T] = k_scale
     s = torch.einsum("thd,kd->thk", q8.float(), kk)
     logits = (torch.relu(s) * weights_out[:, :, None]).sum(1) * ks[None, :]
-    return dict(k8=k8, k_scale=k_scale, q8=q8, weights=weights_out, logits=logits)
+    return dict(
+        k8=k8, k_scale=k_scale, gates=gate_bf, q8=q8, weights=weights_out, logits=logits
+    )
 
 
 # -------------------------------------------------------------------- MTP draft
