@@ -16,11 +16,13 @@ drive the headline numbers.
 import argparse
 import datetime
 import glob
+import itertools
 import json
 import math
 import os
 import re
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -60,7 +62,47 @@ def gh_api(endpoint):
     return json.loads(r.stdout)
 
 
-def fetch_runs(repo, workflow_name, days):
+def _github_items(endpoint, key):
+    items = []
+    separator = "&" if "?" in endpoint else "?"
+    page = 1
+    while True:
+        result = gh_api(f"{endpoint}{separator}per_page=100&page={page}")
+        if result is None or not isinstance(result.get(key), list):
+            return None
+        batch = result[key]
+        items.extend(batch)
+        if len(batch) < 100:
+            return items
+        page += 1
+
+
+def _platform_jobs(repo, run_id, through_attempt=None):
+    """Find each platform's latest execution, including jobs carried across retries."""
+    rows = _github_items(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all", "jobs")
+    if rows is None:
+        return None
+    latest = {}
+    for job in sorted(rows, key=lambda j: (j.get("run_attempt", 1), j.get("id", 0))):
+        if through_attempt is not None and job.get("run_attempt", 1) > through_attempt:
+            continue
+        if not job["name"].startswith("run-") or job.get("conclusion") in (None, "skipped", "neutral"):
+            continue
+        platform = job["name"].split(" / ", 1)[0].removeprefix("run-")
+        previous = latest.get(platform)
+        # GitHub can list a carried job again with a new id and attempt but
+        # its original execution times. Its artifact still belongs to that job.
+        if previous and job.get("started_at") and all(
+            previous.get(field) == job.get(field)
+            for field in ("started_at", "completed_at", "conclusion")
+        ):
+            continue
+        latest[platform] = job
+    return latest
+
+
+def fetch_runs(repo, workflow_name, days, published=None):
+    published = published or {}
     workflows = gh_api(f"repos/{repo}/actions/workflows")
     if not workflows:
         return []
@@ -74,20 +116,29 @@ def fetch_runs(repo, workflow_name, days):
         datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     runs = []
-    for page in range(1, 11):
+    for page in itertools.count(1):
         # Filter client-side: status=/created= query filters are unreliable on
         # the GitHub API (intermittently return 0 results).
         data = gh_api(
             f"repos/{repo}/actions/workflows/{wf_id}/runs?per_page=100&page={page}"
         )
-        if not data or not data.get("workflow_runs"):
+        if data is None or not isinstance(data.get("workflow_runs"), list):
+            return []
+        if not data["workflow_runs"]:
             break
         past_cutoff = False
         for r in data["workflow_runs"]:
             if r["created_at"] < cutoff:
                 past_cutoff = True
                 break
-            if r.get("conclusion") in ("success", "failure", "cancelled"):
+            previous = published.get(str(r["id"]))
+            if r.get("conclusion") is None and previous:
+                runs.append({**previous, "_reuse_published": True})
+                continue
+            if r.get("conclusion") in (
+                "success", "failure", "cancelled", "timed_out", "startup_failure",
+                "action_required", "stale",
+            ):
                 # Cron-scheduled runs are the nightly trend. Manual
                 # workflow_dispatch runs stay in history but don't drive the
                 # headline numbers. Accept both a direct `schedule` event and a
@@ -98,47 +149,105 @@ def fetch_runs(repo, workflow_name, days):
                     r.get("event") == "schedule"
                     or actor_login == "github-actions[bot]"
                 )
-                runs.append(
-                    {
-                        "run_id": str(r["id"]),
-                        "sha": r["head_sha"][:8],
-                        "full_sha": r["head_sha"],
-                        "date": r["created_at"],
-                        "branch": r.get("head_branch", "main"),
-                        "is_nightly": is_nightly,
-                    }
-                )
+                run = {
+                    "run_id": str(r["id"]),
+                    "run_attempt": r.get("run_attempt", 1),
+                    "sha": r["head_sha"][:8],
+                    "full_sha": r["head_sha"],
+                    "date": r["created_at"],
+                    "branch": r.get("head_branch", "main"),
+                    "is_nightly": is_nightly,
+                }
+                attempt = run["run_attempt"]
+                if previous and previous.get("run_attempt", 1) == attempt and "platform_attempts" in previous:
+                    for name in ("failed_platforms", "platform_attempts", "platform_starts"):
+                        run[name] = previous[name]
+                else:
+                    jobs = _platform_jobs(repo, run["run_id"], attempt)
+                    if jobs is None:
+                        if previous:
+                            runs.append({**previous, "_reuse_published": True})
+                        continue
+                    run["failed_platforms"] = sorted(
+                        ps for ps, job in jobs.items() if job["conclusion"] != "success"
+                    )
+                    run["platform_attempts"] = {ps: job.get("run_attempt", 1) for ps, job in jobs.items()}
+                    run["platform_starts"] = {ps: job.get("started_at") or job.get("created_at") for ps, job in jobs.items()}
+                runs.append(run)
         if past_cutoff:
             break
     return runs
 
 
-def download_artifacts(repo, run_id, dest):
-    data = gh_api(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
-    if not data:
-        return
-    for art in data.get("artifacts", []):
-        if not art["name"].startswith("pretuned-results-"):
+def run_cache_dir(cache_dir, run):
+    attempt = run.get("run_attempt", 1)
+    name = run["run_id"] if attempt == 1 else f"{run['run_id']}-attempt-{attempt}"
+    return os.path.join(cache_dir, name)
+
+
+def download_artifacts(repo, run_id, dest, platform_starts=None):
+    """Read each platform's latest listed artifact independently."""
+    artifacts = _github_items(f"repos/{repo}/actions/runs/{run_id}/artifacts", "artifacts")
+    if artifacts is None:
+        return None
+    outcomes = {}
+    for art in sorted(artifacts, key=lambda a: a["id"], reverse=True):
+        name = art["name"]
+        if not name.startswith("pretuned-results-"):
             continue
-        art_dir = os.path.join(dest, art["name"])
-        os.makedirs(art_dir, exist_ok=True)
-        zip_path = os.path.join(art_dir, "a.zip")
-        with open(zip_path, "wb") as zf:
-            r = subprocess.run(
+        ps = name.removeprefix("pretuned-results-")
+        start = (platform_starts or {}).get(ps)
+        if ps in outcomes or (start and art["created_at"] < start):
+            continue
+        if art.get("expired"):
+            outcomes[ps] = "expired"
+            continue
+        outcomes[ps] = "unavailable"
+        with tempfile.TemporaryFile() as archive:
+            proc = subprocess.run(
                 ["gh", "api", f"repos/{repo}/actions/artifacts/{art['id']}/zip"],
-                stdout=zf,
+                stdout=archive,
                 stderr=subprocess.DEVNULL,
             )
-        if r.returncode == 0 and os.path.getsize(zip_path) > 0:
+            if proc.returncode:
+                continue
             try:
-                with zipfile.ZipFile(zip_path) as zf:
-                    zf.extractall(art_dir)
-            except zipfile.BadZipFile:
-                pass
-            os.remove(zip_path)
+                with zipfile.ZipFile(archive) as zf:
+                    raw = zf.read("pretuned-bench.json")
+                if not isinstance(json.loads(raw), list):
+                    continue
+            except (KeyError, ValueError, zipfile.BadZipFile):
+                continue
+        art_dir = os.path.join(dest, name)
+        os.makedirs(art_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=art_dir, delete=False) as report:
+            report.write(raw)
+        os.replace(report.name, os.path.join(art_dir, "pretuned-bench.json"))
+        outcomes[ps] = "read"
+    return outcomes
 
 
-def parse_run(run_dir, active_platforms=None):
+def _checked_metrics(record):
+    """Mark a bad kernel result without discarding any of its healthy siblings."""
+    if "error" in record or "geomean" not in record:
+        return record
+    fields = ("geomean", "best_speedup", "helion_wins", "total")
+    values = (record.get(key, 0) for key in fields)
+    invalid = any(type(value) not in (int, float) or not math.isfinite(value) for value in values)
+    try:
+        # Python accepts NaN and Infinity in uploaded JSON. The dashboard's
+        # JSON.parse rejects even one nonfinite metric in a baseline breakdown.
+        json.dumps(record.get("baselines"), allow_nan=False)
+    except (TypeError, ValueError):
+        invalid = True
+    if not invalid:
+        return record
+    clean = {k: v for k, v in record.items() if k not in (*fields, "baselines")}
+    clean["error"] = "Invalid aggregate or per-baseline metrics in the uploaded benchmark report"
+    return clean
+
+
+def parse_run(run_dir, active_platforms=None, reported_platforms=None):
     """Parse pretuned-bench.json files in a run directory into kernel entries."""
     kernels = []
     for bench_dir in sorted(glob.glob(os.path.join(run_dir, "pretuned-results-*"))):
@@ -153,7 +262,13 @@ def parse_run(run_dir, active_platforms=None):
                 records = json.load(f)
         except (json.JSONDecodeError, OSError):
             continue
-        for rec in records or []:
+        if not isinstance(records, list):
+            continue
+        if reported_platforms is not None:
+            reported_platforms.add(platform_short)
+        for rec in records:
+            if not isinstance(rec, dict) or not isinstance(rec.get("kernel"), str):
+                continue
             if "geomean" not in rec and "error" not in rec:
                 # Unsupported kernels are intentionally skipped on platforms
                 # without a checked-in heuristic.
@@ -166,6 +281,7 @@ def parse_run(run_dir, active_platforms=None):
             }
             if "cudagraph" in rec:
                 kernel["cudagraph"] = bool(rec["cudagraph"])
+            rec = _checked_metrics(rec)
             if "error" in rec:
                 kernel["error"] = rec["error"]
             else:
@@ -210,6 +326,39 @@ def build_history_entry(run, k):
     return entry
 
 
+def is_nightly_main(run):
+    return run.get("is_nightly") and run.get("branch", "main") == "main"
+
+
+def _published_platforms(data):
+    reports = {
+        r["run_id"]: set(r.get("reported_platforms", [])) for r in data.get("runs", [])
+    }
+    # Older published JSON did not store the platforms of each report.
+    for entry in data.get("summary", []):
+        if platform := entry.get("platform_short"):
+            for sample in entry.get("history", []):
+                reports.setdefault(sample["run_id"], set()).add(platform)
+    return reports
+
+
+def _platform_attempt(run, platform):
+    return run.get("platform_attempts", {}).get(platform, run.get("run_attempt", 1))
+
+
+def _report_attempt(run, platform):
+    """The attempt that produced the saved measurement, if the old format recorded it."""
+    return run.get("report_attempts", {}).get(
+        platform, run.get("platform_attempts", {}).get(platform, run.get("run_attempt"))
+    )
+
+
+def _same_report_attempt(previous, current, platform):
+    measured = _report_attempt(previous, platform)
+    target = _platform_attempt(current, platform)
+    return measured == target or (measured is None and target == 1)
+
+
 def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platforms=None):
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
         days=RETENTION_DAYS
@@ -233,26 +382,28 @@ def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platfo
         key = e["kernel"] + "|" + e.get("platform_short", "")
         existing_summary[key] = e
         existing_history.setdefault(key, {}).update(
-            {h["run_id"]: h for h in e.get("history", [])}
+            {h["run_id"]: _checked_metrics(h) for h in e.get("history", [])}
         )
 
     runs = []
+    reported = {}
     for meta in runs_meta_sorted:
-        run_dir = os.path.join(cache_dir, meta["run_id"])
+        reported[meta["run_id"]] = set()
+        run_dir = run_cache_dir(cache_dir, meta)
         kernels = (
-            parse_run(run_dir, active_platforms)
-            if os.path.isdir(run_dir) and os.listdir(run_dir)
+            parse_run(run_dir, active_platforms, reported[meta["run_id"]])
+            if not meta.get("_reuse_published") and os.path.isdir(run_dir) and os.listdir(run_dir)
             else []
         )
         runs.append({**meta, "kernel_count": len(kernels), "kernels": kernels})
 
     kernel_index = {}
-    fresh_run_ids = set()
+    previous_runs = {r["run_id"]: r for r in (existing_data or {}).get("runs", [])}
+    previous_reports = _published_platforms(existing_data or {})
     run_ids_with_data = set()
 
     for run in runs:
         if run["kernels"]:
-            fresh_run_ids.add(run["run_id"])
             run_ids_with_data.add(run["run_id"])
         for k in run["kernels"]:
             key = f"{k['kernel']}|{k['platform_short']}"
@@ -272,13 +423,30 @@ def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platfo
                 kernel_index[key]["cudagraph"] = k["cudagraph"]
             kernel_index[key]["history"].append(build_history_entry(run, k))
 
-    # Backfill from cached history for runs whose artifacts have expired.
+    # A platform that did not rerun can retain its own saved measurements,
+    # even after multiple retries of a sibling or artifact expiry.
     for run in runs:
-        if run["run_id"] in fresh_run_ids:
-            continue
+        run_id = run["run_id"]
+        previous = previous_runs.get(run_id, {})
+        reusable = {
+            ps for ps in previous_reports.get(run_id, ())
+            if run.get("_reuse_published") or _same_report_attempt(previous, run, ps) or (
+                _report_attempt(previous, ps) is None
+                and ps in run.get("expired_reports", ())
+            )
+        }
+        run["reported_platforms"] = sorted(reported[run_id] | reusable)
+        run["report_attempts"] = {
+            ps: _platform_attempt(run, ps)
+            if ps in reported[run_id] or run.get("platform_attempts", {}).get(ps) == 1
+            else _report_attempt(previous, ps)
+            for ps in run["reported_platforms"]
+        }
         for key, cached_runs in existing_history.items():
-            if run["run_id"] not in cached_runs:
+            ps = existing_summary[key].get("platform_short", "")
+            if run_id not in cached_runs or ps in reported[run_id] or ps not in reusable:
                 continue
+            run["kernel_count"] += 1
             run_ids_with_data.add(run["run_id"])
             if key not in kernel_index:
                 prev = existing_summary.get(key, {})
@@ -296,8 +464,6 @@ def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platfo
 
     for entry in kernel_index.values():
         entry["history"].sort(key=lambda h: h["date"])
-
-    is_nightly_main = lambda r: r.get("is_nightly") and r.get("branch", "main") == "main"
 
     summary = []
     for key, entry in sorted(kernel_index.items()):
@@ -345,21 +511,36 @@ def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platfo
 
     nightly_summary = [s for s in summary if s["has_nightly_data"]]
     platforms = sorted({s["platform"] for s in nightly_summary})
-    platform_shorts = sorted({s["platform_short"] for s in nightly_summary})
+    overview_runs = [r for r in runs_meta_sorted if is_nightly_main(r)]
+    observed_platforms = {
+        ps for r in runs if is_nightly_main(r)
+        for ps in (*r.get("reported_platforms", []), *r.get("failed_platforms", []), *r.get("pending_reports", []))
+        if not active_platforms or ps in active_platforms
+    }
+    platform_shorts = sorted({s["platform_short"] for s in nightly_summary} | observed_platforms)
     unique_kernels = sorted({s["kernel"] for s in nightly_summary})
     improved = sum(1 for s in nightly_summary if s["status"] == "improved")
     regressed = sum(1 for s in nightly_summary if s["status"] == "regressed")
     failed = sum(1 for s in nightly_summary if s["failed"])
     successful_summary = [s for s in nightly_summary if not s["failed"]]
 
-    overview_runs = [r for r in runs_meta_sorted if is_nightly_main(r)]
     latest_nightly_run = overview_runs[-1] if overview_runs else {}
-    output_runs = [r for r in runs if r["run_id"] in run_ids_with_data]
+    output_runs = [
+        r for r in runs if (
+            r["run_id"] in run_ids_with_data
+            or r.get("failed_platforms")
+            or r.get("pending_reports")
+            or r.get("reported_platforms")
+        )
+    ]
 
     return {
         "generated_at": runs[-1]["date"] if runs else "",
-        "latest_run": latest_nightly_run,
-        "runs": [{k: v for k, v in r.items() if k != "kernels"} for r in output_runs],
+        "latest_run": {k: v for k, v in latest_nightly_run.items() if k != "_reuse_published"},
+        "runs": [
+            {k: v for k, v in r.items() if k not in ("kernels", "_reuse_published")}
+            for r in output_runs
+        ],
         "platforms": platforms,
         "platform_shorts": platform_shorts,
         "kernels": unique_kernels,
@@ -412,11 +593,14 @@ def main():
         try:
             with urllib.request.urlopen(args.existing_url, timeout=30) as resp:
                 existing = json.load(resp)
-        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError):
-            print(f"Could not fetch {args.existing_url} (probably first run)")
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            print(f"No previous publication at {args.existing_url}")
     print(f"Existing data: {len(existing.get('runs', []))} runs")
 
-    runs = fetch_runs(args.repo, args.workflow_name, RETENTION_DAYS)
+    published = {r["run_id"]: r for r in existing.get("runs", [])}
+    runs = fetch_runs(args.repo, args.workflow_name, RETENTION_DAYS, published)
     print(f"Found {len(runs)} runs in last {RETENTION_DAYS} days")
 
     if not runs and existing.get("runs"):
@@ -425,33 +609,69 @@ def main():
             f"{len(existing['runs'])} runs. Likely a transient API failure; "
             f"using existing data as-is."
         )
+        try:
+            encoded = json.dumps(existing, indent=2, allow_nan=False)
+        except ValueError:
+            # Validate legacy samples before deriving their status and aggregates.
+            cached = [{**r, "_reuse_published": True} for r in existing["runs"]]
+            recovered = build_dashboard_data(".", cached, existing, active_platforms)
+            encoded = json.dumps(recovered, indent=2, allow_nan=False)
         with open(args.output, "w") as f:
-            json.dump(existing, f, indent=2)
+            f.write(encoded)
         return
 
     cache_dir = "./pretuned-benchmark-cache"
     os.makedirs(cache_dir, exist_ok=True)
-    existing_ids = {r["run_id"] for r in existing.get("runs", [])}
-    latest_nightly_id = max(
-        (
-            r
-            for r in runs
-            if r.get("is_nightly") and r.get("branch", "main") == "main"
-        ),
-        key=lambda r: r["date"],
-        default={},
-    ).get("run_id")
+    latest_night = max(
+        (r["date"][:10] for r in runs if is_nightly_main(r)),
+        default=None,
+    )
+    previous_reports = _published_platforms(existing)
+    ready = []
     for r in runs:
-        # Refresh the latest nightly so newly added result fields (such as
-        # per-kernel errors) take effect without waiting for another run.
-        if r["run_id"] in existing_ids and r["run_id"] != latest_nightly_id:
+        previous = published.get(r["run_id"])
+        refresh_nightly = is_nightly_main(r) and r["date"][:10] == latest_night
+        attempt = r.get("run_attempt", 1)
+        same_attempt = previous and previous.get("run_attempt", 1) == attempt
+        if r.get("_reuse_published") or (
+            same_attempt and not previous.get("pending_reports") and not refresh_nightly
+        ):
+            ready.append({**previous, **r, "_reuse_published": True})
             continue
         print(f"Downloading run {r['run_id']} ({r['sha']})...")
-        download_artifacts(args.repo, r["run_id"], os.path.join(cache_dir, r["run_id"]))
+        downloaded = download_artifacts(
+            args.repo, r["run_id"], run_cache_dir(cache_dir, r), r.get("platform_starts")
+        )
+        saved = {
+            ps for ps in previous_reports.get(r["run_id"], ())
+            if previous and _same_report_attempt(previous, r, ps)
+        }
+        if downloaded is not None:
+            # GitHub may stop listing an expired archive. Its expiry still
+            # applies when a retry only reran a sibling hardware job.
+            prior_expired = {
+                ps for ps in (previous or {}).get("expired_reports", ())
+                if _platform_attempt(previous, ps) == _platform_attempt(r, ps)
+            }
+            received = {ps for ps, state in downloaded.items() if state == "read"}
+            expired = prior_expired | {ps for ps, state in downloaded.items() if state == "expired"}
+            r["expired_reports"] = sorted(expired - received)
+            successful = r.get("platform_attempts", {}).keys() - set(r.get("failed_platforms", ()))
+            # A failed job may have uploaded a real report before a post-step failed.
+            wanted = successful | downloaded.keys()
+            pending = wanted - received - expired - saved
+        if downloaded is not None and not pending:
+            ready.append(r)
+        elif previous and (downloaded is None or not (same_attempt and previous.get("pending_reports"))):
+            ready.append({**previous, "_reuse_published": True})
+        elif downloaded is not None:
+            # A cold build can publish its verified sibling. Remember the
+            # missing reports so even an older run is retried next time.
+            ready.append({**r, "pending_reports": sorted(pending)})
 
-    data = build_dashboard_data(cache_dir, runs, existing, active_platforms)
+    data = build_dashboard_data(cache_dir, ready, existing, active_platforms)
     with open(args.output, "w") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=2, allow_nan=False)
 
     s = data["stats"]
     print(
