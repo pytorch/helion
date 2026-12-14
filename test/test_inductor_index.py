@@ -1457,5 +1457,81 @@ class TestGatherSubscript(TestCase):
         self.assertRegex(atomic_1d, r"hl\.atomic_add\(out0, \[tmp\d+\],")
 
 
+@z0_axis
+class TestNaturalTilingGrouping(TestCase):
+    def test_rotary_with_transposed_output_keeps_both_stores_affine(self):
+        # Partial rotary over [128, 16, 256] with a broadcast [128, 1, 32]
+        # table, pair-swap on [:64], and a transposed [16, 256, 128] output.
+        # Distinct-byte weighting and exact grouping with the 16-byte inner
+        # tie-break choose [128, 16, 256] so both outputs stay affine tiles:
+        #     for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):
+        #         out0[tile_z, tile_y, tile_x] = ...
+        #         out1[tile_z, tile_y, tile_x] = ...
+        # Without this, greedy pairwise joining with full-space weights on
+        # broadcast loads and repeated index expressions joined (128, 16) first
+        # into [2048, 128, 2], scattering out1 and capping tile_x at 2.
+        def rotary_transpose(q, k, cos, sin):
+            q4 = q.view(128, 16, 256)
+            k4 = k.view(128, 16, 256)
+            cos2 = (
+                cos.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            sin2 = (
+                sin.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            q_rot, q_pass = q4[:, :, :64], q4[:, :, 64:]
+            k_rot, k_pass = k4[:, :, :64], k4[:, :, 64:]
+            q_pair = torch.stack((-q_rot[..., 1::2], q_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            k_pair = torch.stack((-k_rot[..., 1::2], k_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            q_out = torch.cat((q_rot * cos2 + q_pair * sin2, q_pass), dim=-1)
+            k_out = torch.cat((k_rot * cos2 + k_pair * sin2, k_pass), dim=-1)
+            return q_out, k_out.permute(1, 2, 0).contiguous()
+
+        sources = helion_sources(
+            rotary_transpose,
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+        )
+        (rope_src,) = [s for s in sources if "out1[" in s]
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):", rope_src
+        )
+        self.assertIn("out0[tile_z, tile_y, tile_x] =", rope_src)
+        self.assertIn("out1[tile_z, tile_y, tile_x] =", rope_src)
+
+    def test_innermost_unit_stride_broadcast_stays_affine(self):
+        # Channels-last [128, 14, 14, 672] reading a padded [128, 17, 17, 672]
+        # slice alongside 1-D per-channel [672] weights: joining the inner
+        # (14, 672) pair into 9408 would break the unit-stride [672] loads
+        # into scalar `in[tile_x.index % 672]` gathers across every element.
+        # Paying full-space cost when joining into the innermost pointwise dim
+        # breaks a unit-stride access keeps [1792, 14, 672] so the [672] loads
+        # stay affine `in[tile_x]` while the padded input still loads
+        # contiguously along `tile_x`.
+        def padded_channels_last_affine(padded, w0, w1, w2):
+            cropped = padded[:, 1:15, 1:15, :]
+            return (cropped * w0 + w1) * w2
+
+        sources = helion_sources(
+            padded_channels_last_affine,
+            cuda_tensor(128, 17, 17, 672, dtype=torch.bfloat16),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([1792, 14, 672]):", sources[0]
+        )
+        self.assertIn("in1[tile_x]", sources[0])
+        self.assertNotIn("% 672", sources[0])
+
+
 if __name__ == "__main__":
     unittest.main()

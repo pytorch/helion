@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 from typing import TYPE_CHECKING
 
@@ -56,17 +57,24 @@ R_INVARIANT_JOIN_MIN = UNROLLED_RDIM_MAX
 REDUCTION_RUNS_MAX = 8
 
 
+# The bytes of a vectorized load or store: kept whole by natural_tiling()'s
+# innermost-dim cost and tie-break and by HelionKernel.axis_splits().
+PACKET_BYTES = 16
+
+
 @dataclasses.dataclass
 class Access:
     """A load or store of a node of the kernel. Its loop variables are placed in
     the kernel's flat iteration space, [0, numel * reduction_numel) with the
     reduction innermost: `spans` maps each to the flat step of its unit step and
-    its size. `weight` is its element count times its element size, what an
-    index of // and % costs it."""
+    its size. `weight` is its element count times its element size (or 1 for an
+    index expression, which moves no memory bytes)."""
 
     index: sympy.Expr
     spans: dict[sympy.Symbol, tuple[int, int]]
     weight: int
+    itemsize: int
+    is_index_expr: bool
 
 
 def static_int(value: object) -> int | None:
@@ -124,13 +132,24 @@ def accesses(
                 assert isinstance(index, sympy.Expr)
                 # An index computed as a value, such as the x and y
                 # (x % 1000 and x // 1000) of a causal mask, moves no bytes:
-                # it weighs one per element.
+                # give it weight 1 so it still proposes cuts and breaks ties
+                # without outweighing real loads or stores.
+                buffer_name = entry.buffer_name
+                is_index_expr = buffer_name is None
                 itemsize = (
                     1
-                    if entry.buffer_name is None
-                    else V.graph.get_dtype(entry.buffer_name).itemsize
+                    if buffer_name is None
+                    else V.graph.get_dtype(buffer_name).itemsize
                 )
-                result.append(Access(index, spans, covered * itemsize))
+                result.append(
+                    Access(
+                        index,
+                        spans,
+                        1 if is_index_expr else covered * itemsize,
+                        itemsize=itemsize,
+                        is_index_expr=is_index_expr,
+                    )
+                )
     return result
 
 
@@ -159,9 +178,7 @@ def contiguous_reads(
             for var in variables
             if access.spans[var][1] > 1 and index.coeff(var) == 1
         ]
-        covered = math.prod(size for _, size in access.spans.values())
-        weight = access.weight // covered
-        weight *= math.prod(access.spans[var][1] for var in variables)
+        weight = access.itemsize * math.prod(access.spans[var][1] for var in variables)
         if any(access.spans[var][0] < rnumel for var in unit):
             along_r += weight
         elif unit:
@@ -265,12 +282,17 @@ def natural_tiling(
     modulo a size, and where its variables meet. Two neighboring dims are then
     joined where every affine access steps from one to the other as along one
     dim (the inner's stride times its size is the outer's stride), and, past the
-    dims HelionKernel tiles, where joining makes the fewest bytes of accesses
-    non-affine. The mean over H and W of a channels-last [128, 1536, 18, 18]
-    tensor reads x at 1536*r + 497664*(x // 1536) + x % 1536 over x of 196608
-    and r of 324 elements: the dims [128, 1536] and [324], over which it reads
-    in0[tile_y, tile_r, tile_x], an outer reduction (in0[tile_y, :, tile_x] in
-    one block)."""
+    dims HelionKernel tiles, by exact search over contiguous partitions
+    minimizing broken memory bytes (distinct bytes for pointwise accesses, or
+    full-space `access.weight` when joining into the innermost pointwise dim
+    breaks a unit-stride access on a `>= PACKET_BYTES` innermost dim and for
+    reduction passes), then avoiding a unit-stride pointwise innermost dim under
+    PACKET_BYTES across a contiguous cut, then broken index expressions, then
+    outer-most merges. The mean over H and W of a channels-last [128, 1536, 18,
+    18] tensor reads x at 1536*r + 497664*(x // 1536) + x % 1536 over x of
+    196608 and r of 324 elements: the dims [128, 1536] and [324], over which it
+    reads in0[tile_y, tile_r, tile_x], an outer reduction (in0[tile_y, :,
+    tile_x] in one block)."""
     numel_int, rnumel_int = static_int(numel), static_int(reduction_numel)
     if numel_int is None or rnumel_int is None:
         return None
@@ -292,23 +314,21 @@ def natural_tiling(
     dims = [
         (steps[d], steps[d + 1] // steps[d]) for d in reversed(range(len(steps) - 1))
     ]
-    strides_of = [access_strides for _, access_strides in affine]
-    weights = [access.weight for access, _ in affine]
 
     def joinable(d: int) -> list[bool]:
         """Whether each affine access stays affine with dims d and d + 1 joined."""
-        return [s[d] == s[d + 1] * dims[d + 1][1] for s in strides_of]
+        return [s[d] == s[d + 1] * dims[d + 1][1] for _, s in affine]
 
     def join(d: int) -> None:
         keep = joinable(d)
         (_, outer), (step, inner) = dims[d], dims[d + 1]
         dims[d : d + 2] = [(step, outer * inner)]
-        for i in reversed(range(len(strides_of))):
+        for i in reversed(range(len(affine))):
             if keep[i]:
-                s = strides_of[i]
+                s = affine[i][1]
                 s[d : d + 2] = [s[d + 1]]
             else:
-                del strides_of[i], weights[i]
+                del affine[i]
 
     def same_kind(d: int) -> bool:
         # A pointwise dim and a reduction dim are never joined.
@@ -323,7 +343,7 @@ def natural_tiling(
         label a cross-entropy reads for each (y, x)."""
         return all(
             stride == 0
-            for stride, (step, _) in zip(strides_of[i], dims, strict=True)
+            for stride, (step, _) in zip(affine[i][1], dims, strict=True)
             if step < rdim
         )
 
@@ -349,17 +369,80 @@ def natural_tiling(
                 progress = True
                 break
     for limit, pointwise in ((MAX_POINTWISE_DIMS, True), (max_reduction_dims, False)):
-        while sum((step >= rnumel_int) == pointwise for step, _ in dims) > limit:
-            pairs = [
-                d
-                for d in range(len(dims) - 1)
-                if same_kind(d) and (dims[d][0] >= rnumel_int) == pointwise
-            ]
-            costs = {
-                d: sum(w for w, ok in zip(weights, joinable(d), strict=True) if not ok)
-                for d in pairs
-            }
-            join(min(pairs, key=lambda d: costs[d]))
+        kind_indices = [
+            d for d, (step, _) in enumerate(dims) if (step >= rnumel_int) == pointwise
+        ]
+        if len(kind_indices) <= limit:
+            continue
+        # Exact search over contiguous `limit`-partitions (C(k - 1, limit - 1),
+        # at most quadratic since limit <= 3). Pointwise memory accesses pay
+        # their distinct touched bytes so a small broadcast table does not
+        # outweigh a full-tensor transposed store, except when joining into the
+        # innermost pointwise dim breaks a unit-stride access on a
+        # >= PACKET_BYTES innermost dim (turning `in[tile_x]` into scalar
+        # `in[tile_x % C]` gathers); reduction passes keep full-space weights.
+        start = kind_indices[0]
+        k_len = len(kind_indices)
+        pair_ok = [joinable(start + d) for d in range(k_len - 1)]
+        distinct_bytes = [
+            access.weight
+            if access.is_index_expr
+            else access.itemsize
+            * math.prod(
+                size for stride, (_, size) in zip(s, dims, strict=True) if stride != 0
+            )
+            for access, s in affine
+        ]
+        best_key: tuple[int, int, int, tuple[int, ...]] | None = None
+        best_cuts: tuple[int, ...] | None = None
+        for cuts in itertools.combinations(range(1, k_len), limit - 1):
+            cut_pairs = {c - 1 for c in cuts}
+            joined_pairs = [d for d in range(k_len - 1) if d not in cut_pairs]
+            inner_start = cuts[-1] if cuts else 0
+            mem_broken = 0
+            idx_broken = 0
+            for i, ((access, s), db) in enumerate(
+                zip(affine, distinct_bytes, strict=True)
+            ):
+                if not all(pair_ok[d][i] for d in joined_pairs):
+                    if access.is_index_expr:
+                        idx_broken += access.weight
+                    elif not pointwise or (
+                        s[start + k_len - 1] == 1
+                        and dims[start + k_len - 1][1] * access.itemsize >= PACKET_BYTES
+                        and not all(
+                            pair_ok[d][i] for d in range(inner_start, k_len - 1)
+                        )
+                    ):
+                        mem_broken += access.weight
+                    else:
+                        mem_broken += db
+            # On an exact memory-cost tie, avoid leaving a pointwise innermost
+            # dim under PACKET_BYTES when a unit-stride memory access is
+            # contiguous across the cut before it.
+            tiny_inner = 0
+            if pointwise and limit > 1:
+                inner_size = math.prod(
+                    dims[start + d][1] for d in range(inner_start, k_len)
+                )
+                last_pair = pair_ok[inner_start - 1]
+                if any(
+                    not access.is_index_expr
+                    and s[start + k_len - 1] == 1
+                    and inner_size * access.itemsize < PACKET_BYTES
+                    and last_pair[i]
+                    for i, (access, s) in enumerate(affine)
+                ):
+                    tiny_inner = 1
+            key = (mem_broken, tiny_inner, idx_broken, tuple(-c for c in cuts))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_cuts = cuts
+        assert best_cuts is not None
+        bounds = (0, *best_cuts, k_len)
+        for a, b in reversed(list(itertools.pairwise(bounds))):
+            for d in reversed(range(a, b - 1)):
+                join(start + d)
     pointwise_dims = [size for step, size in dims if step >= rnumel_int and size > 1]
     reduction_dims = [size for step, size in dims if step < rnumel_int and size > 1]
     # A pointwise kernel's tiling has the reduction dim r0_ of 1, as Inductor's.

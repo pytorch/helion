@@ -60,6 +60,7 @@ from .overrides import number_constant
 from .overrides import rounds_narrow_casts
 from .overrides import upcast_compute_type
 from .sequence import note_call
+from .tiling import PACKET_BYTES
 from .tiling import REDUCTION_RUNS_MAX
 from .tiling import UNROLLED_RDIM_MAX
 from .tiling import broadcast_run_loads
@@ -91,9 +92,6 @@ TileShape = tuple[str | int, ...]
 # and t_: the outer tiles of the pointwise axes the kernel tiles as several
 # (HelionKernel.split_axes()), in the order they are taken.
 SPLIT_AXES = ("w_", "v_", "u_", "t_")
-# The bytes of a vectorized load or store, whole runs of which a split of the
-# innermost axis keeps (HelionKernel.axis_splits()).
-PACKET_BYTES = 16
 TILE_NAMES = {
     "z0_": "tile_z",
     "w_": "tile_w",
