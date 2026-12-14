@@ -998,6 +998,10 @@ class CompileEnvironment:
         # Set while ``generate_ast`` regenerates a kernel whose ring's operand
         # fills the lowering rejected (``RingFillFallback``): the reason.
         self.ring_fills_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel whose shared ring slots
+        # (an operand several dots read, ``RingShareFallback``) the lowering
+        # rejected: the reason; each reader then takes a slot of its own.
+        self.ring_shares_disabled: str | None = None
         # Set while ``generate_ast`` regenerates a kernel whose accumulator rings
         # overfilled tensor memory (``AccRingsShort``): each ring's merged ring,
         # and whether per-step dots issue from the body.
