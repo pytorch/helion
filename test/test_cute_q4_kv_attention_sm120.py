@@ -4,7 +4,10 @@ BF16-KV plan's q4 mode.
 The source, ``helion._testing.q4_kv_attention.q4_kv_prefill_attention``, is the segmented BF16-KV pool attention over a
 global layer's flat history with each K and V tile decoded from the pool's packed rows.  The CPU tests bind it for a
 modelled RTX 5090: it takes the BF16-KV plan in its q4 mode (``q4`` in the wrapper plan, the codes views as the
-launch's K and V operands, the scales and offsets views beside them) with the CTAs per SM its shared memory allows, at a static and at a runtime query length, and
+launch's K and V operands) with the CTAs per SM its shared memory allows, at a static and at a runtime query length;
+the scales and offsets views are not launch operands (a caller that lowers the call into a graph would compute a dtype
+view there) and the host code checks all six views before the launch (``helion.runtime.cute.q4_kv_views``, which
+refuses views off their codes and checks fake tensors by their storage offsets); and
 its tensor-only form takes it too; kernels whose decode reads the scales where the offsets are, takes the offset twice
 or contracts the two roundings, or that decode a lazily negated view, are not proved; the BF16 source keeps the BF16 plan; the launch compiles for sm_120a
 with the mixed-precision add of the chunk decode.  The GPU tests compare the plan with an fp32 reference of
@@ -26,6 +29,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import helion
 from helion._compiler.cute.bf16_kv_attention_sm120 import BF16_KV_ATTENTION_KIND
@@ -47,6 +51,7 @@ from helion._testing.q4_kv_attention import q4_kv_attention_args
 from helion._testing.q4_kv_attention import q4_kv_attention_reference
 from helion._testing.q4_kv_attention import q4_kv_prefill_attention
 from helion._testing.q4_kv_attention import q4_kv_prefill_attention_module_source
+from helion.runtime.cute.q4_kv_views import checked_q4_kv_views
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -87,12 +92,20 @@ def _plans(source: str) -> list[dict[str, object]]:
     ]
 
 
+def _bind_code(
+    kernel: Kernel[torch.Tensor], args: tuple[object, ...]
+) -> tuple[object, list[dict[str, object]], str]:
+    with sm120_render_target():
+        bound = kernel._bind_isolated(args)
+        code = bound.to_code(bound.config_spec.default_config())
+        return bound, _plans(code), code
+
+
 def _bind(
     kernel: Kernel[torch.Tensor], args: tuple[object, ...]
 ) -> tuple[object, list[dict[str, object]]]:
-    with sm120_render_target():
-        bound = kernel._bind_isolated(args)
-        return bound, _plans(bound.to_code(bound.config_spec.default_config()))
+    bound, plans, _ = _bind_code(kernel, args)
+    return bound, plans
 
 
 def _args(**kw: object) -> tuple[object, ...]:
@@ -116,7 +129,9 @@ def _tensor_only(directory: Path, scale: float, **edits: str) -> Kernel[torch.Te
 
 @pytest.mark.parametrize("static", [True, False], ids=["static", "runtime_length"])
 def test_source_takes_the_q4_plan(static: bool) -> None:
-    bound, plans = _bind(_kernel(static_shapes=static, autotune_effort="none"), _args())
+    bound, plans, code = _bind_code(
+        _kernel(static_shapes=static, autotune_effort="none"), _args()
+    )
     assert bound.config_spec.cute_bf16_kv_attention_available
     assert bound.config_spec.cute_bf16_kv_attention_q4
     (plan,) = plans
@@ -127,6 +142,25 @@ def test_source_takes_the_q4_plan(static: bool) -> None:
     assert plan["lq"] == (512 if static else None)
     # two CTAs of 42 KiB (two stages of packed rows and two of BF16 tiles, or the tail-split slots) per SM
     assert (plan["bn"], plan["warps"], plan["ctas"], plan["tail"]) == (32, 4, 2, 16)
+    # the launch's tensor operands: the query, the codes views, seq_info and the output (and the scale argument); a
+    # float16 view of the uint8 storage among them would be a graph op for a caller that lowers the call (ExecuTorch's
+    # AOTInductor has no shim for it)
+    operands = {key for key in plan if key.startswith("attn_") and key.endswith("_idx")}
+    assert operands == {
+        f"attn_{role}_idx" for role in ("q", "k", "v", "info", "out", "scale")
+    }, operands
+    # the host code checks the six views before the launch, which runs on the codes views the check returns in host
+    # variables of the compiler's own
+    # imported once, at module scope (an unindented line)
+    assert (
+        "\nfrom helion.runtime.cute.q4_kv_views import checked_q4_kv_views as _helion_q4_kv_check\n"
+        in code
+    )
+    assert (
+        "_helion_q4_kc, _helion_q4_vc = _helion_q4_kv_check(kc, ks, ko, vc, vs, vo, 12288, 2)"
+        in code
+    )
+    assert ", _helion_q4_kc, _helion_q4_vc, " in code
 
 
 def test_bf16_source_keeps_the_bf16_plan() -> None:
@@ -162,8 +196,20 @@ def test_bf16_source_keeps_the_bf16_plan() -> None:
                 "vc, vs, vo = vf[:, :, : d // 2], torch._neg_view(vp[:, :, 0::2]), vp[:, :, 1::2]"
             )
         },
+        # V's views are the K views (one codes view for both)
+        {
+            "vc, vs, vo = vf[:, :, : d // 2], vp[:, :, 0::2], vp[:, :, 1::2]": (
+                "vc, vs, vo = kc, ks, ko"
+            )
+        },
     ],
-    ids=["scales_offsets_swapped", "offset_twice", "contracted", "negated_view"],
+    ids=[
+        "scales_offsets_swapped",
+        "offset_twice",
+        "contracted",
+        "negated_view",
+        "values_from_keys",
+    ],
 )
 def test_other_spellings_are_not_proved(tmp_path: Path, edits: dict[str, str]) -> None:
     kernel = _tensor_only(tmp_path, 1.0 / math.sqrt(128), **edits)
@@ -195,6 +241,43 @@ def test_q4_plan_compiles_for_sm120a() -> None:
     assert module.instructions("mma.sync") == {
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
     }
+
+
+def _views(storage: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The source's codes, scales and offsets views of a ``uint8 [LK, C, Hkv, 80]`` storage."""
+    rows, columns, hkv, width = storage.shape
+    flat = storage.view(rows * columns, hkv, width)
+    pairs = flat[:, :, 64:].view(torch.float16)
+    return flat[:, :, :64], pairs[:, :, 0::2], pairs[:, :, 1::2]
+
+
+def test_views_check() -> None:
+    k, v = (torch.zeros(4, 3, 2, 80, dtype=torch.uint8) for _ in range(2))
+    kc, ks, ko = _views(k)
+    vc, vs, vo = _views(v)
+    assert all(
+        x is y
+        for x, y in zip(
+            checked_q4_kv_views(kc, ks, ko, vc, vs, vo, 12, 2), (kc, vc), strict=True
+        )
+    )
+    # scales where the offsets are, or the pool's rows or heads not the plan's: refused
+    with pytest.raises(helion.exc.BackendUnsupported):
+        checked_q4_kv_views(kc, ks, ko, vc, vo, vs, 12, 2)
+    with pytest.raises(helion.exc.BackendUnsupported):
+        checked_q4_kv_views(kc, ks, ko, vc, vs, vo, 24, 2)
+    # a caller tracing the host code (ExecuTorch's make_fx) passes fake tensors with the storage offsets its graph gives
+    # the launch: the check compares those (one layer's slice of a pool, 1920 bytes in)
+    with FakeTensorMode() as mode:
+        pool = mode.from_tensor(torch.zeros(2, 4, 3, 2, 80, dtype=torch.uint8))
+        fkc, fks, fko = _views(pool[1])
+        assert checked_q4_kv_views(fkc, fks, fko, fkc, fks, fko, 12, 2)[0] is fkc
+        # the scales spelled at an absolute storage offset (right only for a storage at offset 0): refused
+        absolute = (
+            pool.view(-1).view(torch.float16).as_strided((12, 2, 4), (80, 40, 2), 32)
+        )
+        with pytest.raises(helion.exc.BackendUnsupported):
+            checked_q4_kv_views(fkc, absolute, fko, fkc, fks, fko, 12, 2)
 
 
 def test_plan_probe() -> None:
@@ -287,8 +370,8 @@ class TestQ4KvAttentionSm120(TestCase):
         self._check(_config(tail=0))
 
     def test_under_aligned_storage_is_staged(self) -> None:
-        # K and V storages 8 bytes into their allocations: the launcher copies each whole into an aligned allocation
-        # and moves its three views onto the copy
+        # K and V storages 8 bytes into their allocations: the host code copies each whole into an aligned allocation
+        # and launches on the copy's codes views (``checked_q4_kv_views``)
         kernel = _kernel(config=_config())
         args = q4_kv_attention_args(512, 0, 4096, columns=3, segments=8, packing=_GPU_PACKINGS["four_segments"],
                                     device=DEVICE)  # fmt: skip
