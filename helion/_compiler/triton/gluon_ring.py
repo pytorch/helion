@@ -28,6 +28,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import TensorMemoryLayo
 from triton.experimental.gluon.language.nvidia.blackwell import allocate_tensor_memory
 from triton.experimental.gluon.language.nvidia.blackwell import tcgen05_commit
 from triton.experimental.gluon.language.nvidia.blackwell import tcgen05_copy
+from triton.experimental.gluon.language.nvidia.blackwell import tma as blackwell_tma
 from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 from triton.experimental.gluon.language.nvidia.hopper import tma
@@ -89,6 +90,8 @@ from ..emitter_protocols import RetryPolicy
 from ..host_function import HostFunction
 from ..indexing_strategy import BlockedSubscriptIndexing
 from ..indexing_strategy import TensorDescriptorIndexingStrategy
+from ..indexing_strategy import _row_gather
+from ..indexing_strategy import _RowGather
 from ..indexing_strategy import concrete_extents
 from ..indexing_strategy import in_warp_specialized_loop
 from ..indexing_strategy import whole_box_descriptor
@@ -231,6 +234,7 @@ def ring_acquire(
     N=1,
     PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
     STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    GATHER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
 ):
     """Consumer side of a ring load (the producer's ``ring_put`` arguments): the
     step's filled slot; only a partition's first acquire of a step waits."""
@@ -257,11 +261,12 @@ def ring_put(
     N=1,
     PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
     STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    GATHER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
 ):
     """Producer side: ``FIRST`` (the group's first operand of the step) waits for
     the slot and arrives on the full barrier expecting the group's ``NBYTES``.
     Past ``HEAD`` (a tail step, its tile in tensor memory) it loads nothing and
-    only arrives."""
+    only arrives.  ``GATHER``: a row gather (``_ring_copy``)."""
     s = step % S
     if FIRST:
         mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1, pred=J == 0)
@@ -271,7 +276,37 @@ def ring_put(
             mbarrier.arrive(full.index(s))
     if HEAD:
         slot = ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
-        tma.async_load(desc, coords, full.index(s), slot)  # pyrefly: ignore [missing-attribute]
+        _ring_copy(desc, coords, full.index(s), slot, GATHER)  # pyrefly: ignore [bad-argument-count]
+
+
+@gluon.jit
+def _ring_copy(desc, coords, bar, slot, GATHER: gl.constexpr):
+    """A slot's TMA copy: the box at ``coords``; with ``GATHER`` the rows
+    ``coords[0]`` (a loaded-index ring load's, ``RingLowering.codegen_load``)
+    of the descriptor's one-row box at column ``coords[1]``, as
+    ``gluon_ops._descriptor_gather`` copies them."""
+    if GATHER:
+        rows = gl.convert_layout(
+            coords[0], gluon_ops._gather_rows_layout(gl.num_warps())
+        )
+        blackwell_tma.async_gather(desc, rows, coords[1], bar, slot)
+    else:
+        tma.async_load(desc, coords, bar, slot)  # pyrefly: ignore [missing-attribute]
+
+
+@gluon.jit
+def gather_buffer(desc, ROWS: gl.constexpr, S: gl.constexpr):
+    """``ring_buffer`` of a lane a row gather allocates: ``ROWS`` of its one-row
+    box a slot, in the layout its descriptor holds for them."""
+    SHAPE: gl.constexpr = [S, ROWS, desc.block_type.shape[1]]  # pyrefly: ignore [bad-assignment]
+    return gl.allocate_shared_memory(desc.dtype, SHAPE, desc.layout)
+
+
+@gluon.jit
+def gather_view(lane, desc, ROWS: gl.constexpr, BOXES: gl.constexpr):
+    """``ring_view`` of a row gather."""
+    SHAPE: gl.constexpr = [BOXES, ROWS, desc.block_type.shape[1]]  # pyrefly: ignore [bad-assignment]
+    return reinterpret(lane, desc.dtype, SHAPE, desc.layout)  # pyrefly: ignore [bad-argument-count]
 
 
 @gluon.constexpr_function
@@ -479,6 +514,7 @@ def ring_put_paced(
     N=1,
     PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
     STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    GATHER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
 ):
     """``ring_put`` of the weight producer's paced first fill beside gated producers
     (``fill``): a step of the run lands on a pace barrier and issues once the step K
@@ -501,7 +537,7 @@ def ring_put_paced(
     if lead:
         if FIRST:
             _expect(pace.index(n % K), NBYTES, PACK, J, N)  # pyrefly: ignore [bad-argument-count]
-        tma.async_load(desc, coords, pace.index(n % K), slot)  # pyrefly: ignore [missing-attribute]
+        _ring_copy(desc, coords, pace.index(n % K), slot, GATHER)  # pyrefly: ignore [bad-argument-count]
     else:
         if FIRST:
             if HEAD:
@@ -509,7 +545,7 @@ def ring_put_paced(
             else:
                 mbarrier.arrive(full.index(s))
         if HEAD:
-            tma.async_load(desc, coords, full.index(s), slot)  # pyrefly: ignore [missing-attribute]
+            _ring_copy(desc, coords, full.index(s), slot, GATHER)  # pyrefly: ignore [bad-argument-count]
     if FIRST:
         if start:
             if lead:
@@ -1367,6 +1403,8 @@ class _Site:
     # A tagged operand's ``ring_put_tagged`` geometry (ROWS, ROW_WORDS, WORDS,
     # PRESENCE, CHUNK, CHUNKS), else None: a TMA copy.
     tagged: tuple[int, ...] | None = None
+    # A row gather's row count (``RingLowering.codegen_load``), else 0.
+    gather: int = 0
 
     @property
     def tile(self) -> tuple[object, ...]:
@@ -1379,6 +1417,8 @@ class _Site:
     def lane_type(self) -> tuple[str, str]:
         """The lane helpers (``ring_*`` / ``fill_*``) and their leading arguments
         that type the slot: its descriptor, or a filled one's dtype and box."""
+        if self.descriptor is not None and self.gather:
+            return "gather", f"{self.descriptor.name}, {self.gather}"
         if self.descriptor is not None:
             return "ring", self.descriptor.name
         dtype = CompileEnvironment.current().backend.dtype_str(self.slot_type[0])
@@ -1621,7 +1661,14 @@ class RingLowering:
         self.eviction: dict[torch.fx.Node, ast.AST | None] = {}
         # An operand of several dots (each acquires its own slot), by name.
         self.deferred: dict[
-            str, tuple[torch.fx.Node, torch.Tensor, BlockedSubscriptIndexing, int, bool]
+            str,
+            tuple[
+                torch.fx.Node,
+                torch.Tensor,
+                BlockedSubscriptIndexing | _RowGather,
+                int,
+                bool,
+            ],
         ] = {}
         # An operand several dots read in one slot (``_take_shared``), by its
         # deferred name: its readers and its state once its first reader took
@@ -1696,9 +1743,9 @@ class RingLowering:
         ):
             log.info("the ring: %s feeds a register dot: a register read", node.name)
             uses = []
-        if (group := self._group(node, tensor)) is None or not strategy.is_supported(
-            state, tensor, subscript
-        ):
+        if not strategy.is_supported(state, tensor, subscript):
+            return self._gather(state, node, tensor, subscript, uses, eviction_policy)
+        if (group := self._group(node, tensor)) is None:
             return None
         indexing = BlockedSubscriptIndexing.create(
             state, tensor, subscript, for_descriptor=True
@@ -1768,6 +1815,71 @@ class RingLowering:
             dims = state.tile_strategy.shape_dims(indexing.reshaped_size)
             value = gluon_ops.reshape(value, dims)
         return SharedValue(value)
+
+    def _gather(
+        self,
+        state: CodegenState,
+        node: torch.fx.Node,
+        tensor: torch.Tensor,
+        subscript: list[object],
+        uses: list[tuple[torch.fx.Node, int]],
+        eviction_policy: ast.AST | None,
+    ) -> SharedValue | None:
+        """A loaded-index ring load in place of a TMA row gather
+        (``indexing_strategy._row_gather``) that tcgen05 dots read: its slot holds
+        the gathered rows; the producer replays the rows' computation, its index
+        loads (``gluon_ops.loaded_index``, any depth) among them, gated if
+        another root writes the gathered tensor or an index one; None (a body
+        gather) outside a warp-specialized loop (no producer issues for its root:
+        ``ring_config_fields``' gathers), or if the rows read a value it cannot
+        replay, or the gather's own root writes one of them."""
+        if (
+            not uses
+            or tagged_access(state)
+            # (mma.sync reads its slots from the body: a box's layout.)
+            or any(d in self.register_dots for d, _ in uses)
+            or not in_warp_specialized_loop(
+                self.device_function, state.codegen, requested=True
+            )
+            or not isinstance(
+                gather := _row_gather(state, tensor, subscript), _RowGather
+            )
+        ):
+            return None
+        index = gluon_ops.loaded_index(self.device_function, node)
+        groups = [self._group(node, tensor)]
+        for load in index or ():
+            source = cast("torch.fx.Node", load.args[0])
+            groups.append(self._group(load, cast("torch.Tensor", source.meta["val"])))
+        if index is None or None in groups:
+            log.info(
+                "the ring: %s stays a body gather: %s",
+                node.name,
+                "its rows read a value no producer replays"
+                if index is None
+                else "its root writes the gathered or an index tensor",
+            )
+            return None
+        group = max(cast("list[int]", groups))
+        swizzles = {not gluon_ops.copied_scale(d, p) for d, p in uses}
+        if len(swizzles) > 1:
+            return None
+        (swizzle,) = swizzles
+        self.eviction[node] = eviction_policy
+        if len(uses) > 1 or _dot_between(node, uses[0][0]):
+            readers = frozenset(d for d, _ in uses)
+            slot = self.device_function.new_var("ring_deferred")
+            self.deferred[slot] = (node, tensor, gather, group, swizzle)
+            if self._shareable(node, readers):
+                self.shared[slot] = readers
+            self._descriptor(tensor, gather, swizzle)
+        else:
+            dot_index = self.dots.setdefault(uses[0][0], len(self.dots))
+            self.open[uses[0][0]] = None
+            slot, _ = self._acquire(
+                state, node, tensor, gather, dot_index, group, swizzle
+            )
+        return SharedValue(expr_from_string(slot))
 
     def _register_read(
         self,
@@ -1896,8 +2008,19 @@ class RingLowering:
         }
 
     def _descriptor(
-        self, tensor: torch.Tensor, indexing: BlockedSubscriptIndexing, swizzle: bool
+        self,
+        tensor: torch.Tensor,
+        indexing: BlockedSubscriptIndexing | _RowGather,
+        swizzle: bool,
     ) -> TensorDescriptorArg:
+        if isinstance(indexing, _RowGather):
+            # A row gather's: one row's column box, laid out for its rows.
+            return self.device_function.tensor_descriptor_arg(
+                tensor,
+                indexing.columns.block_shape,
+                ring_swizzle=swizzle,
+                gather_rows=indexing.count,
+            )
         return self.device_function.tensor_descriptor_arg(
             tensor, indexing.block_shape, ring_swizzle=swizzle
         )
@@ -1907,14 +2030,22 @@ class RingLowering:
         state: CodegenState | GenerateAST,
         node: object,
         tensor: torch.Tensor,
-        indexing: BlockedSubscriptIndexing,
+        indexing: BlockedSubscriptIndexing | _RowGather,
         step: int,
         group: int,
         swizzle: bool,
         tagged: tuple[str, tuple[int, ...]] | None = None,
     ) -> tuple[str, TensorDescriptorArg]:
-        """Emit ring site ``node``'s acquire; returns the slot and the descriptor."""
-        block_shape = concrete_extents(indexing.block_shape)
+        """Emit ring site ``node``'s acquire; returns the slot and the descriptor.
+        A row gather's slot holds its rows of the one-row box (``GATHER``: its
+        coordinates are the rows and the box's column)."""
+        if isinstance(indexing, _RowGather):
+            gather, box = indexing, indexing.columns
+        else:
+            gather, box = None, indexing
+        block_shape = concrete_extents(box.block_shape)
+        if gather is not None:
+            block_shape = [gather.count, *block_shape[1:]]
         descriptor = self._descriptor(tensor, indexing, swizzle)
         site = self.sites.get(node)
         if site is None:
@@ -1939,14 +2070,18 @@ class RingLowering:
                 nbytes,
                 slot_type,
                 None if tagged is None else tagged[1],
+                0 if gather is None else gather.count,
             )
         first = next(
             s for s in self.sites.values() if (s.dot, s.group) == (step, group)
         )
-        offsets = indexing.offsets
-        if descriptor.permutation is not None:
-            offsets = [offsets[i] for i in descriptor.permutation]
-        coords = "".join(f"tl.cast({offset}, tl.int32), " for offset in offsets)
+        if gather is not None:
+            coords = f"{{rows}}, tl.cast({box.offsets[1]}, tl.int32)"
+        else:
+            offsets = box.offsets
+            if descriptor.permutation is not None:
+                offsets = [offsets[i] for i in descriptor.permutation]
+            coords = "".join(f"tl.cast({offset}, tl.int32), " for offset in offsets)
         slot = self.device_function.new_var("ring_slot")
         state.add_statement(
             statement_from_string(
@@ -1954,7 +2089,9 @@ class RingLowering:
                 f"{_links(step, group, 'full', 'empty', 'step', 'depth')}, "
                 f"{descriptor.name}, ({coords}), {site is first}, "
                 f"{_link(step, group, 'bytes')}, {site.name}_box"
-                f"{'' if tagged is None else f', {tagged[0]}'})"
+                f"{'' if tagged is None else f', {tagged[0]}'}"
+                f"{'' if gather is None else ', GATHER=True'})",
+                **({} if gather is None else {"rows": gather.rows}),
             )
         )
         self.acquires[node] = slot
@@ -2673,6 +2810,8 @@ class RingLowering:
             reason = "operand A is no slot of its dot's step"
         elif site.tagged or not site.slot_type[2] or site.descriptor.permutation:  # pyrefly: ignore [missing-attribute]
             reason = "operand A's slot is tagged, unswizzled or permuted"
+        elif site.gather:
+            reason = "operand A is a row gather"
         elif [
             s for s in self.sites.values() if (s.dot, s.group) == (site.dot, site.group)
         ] != [site]:
@@ -3267,8 +3406,12 @@ class RingLowering:
             if share.seen != self.shared[slot]:
                 # (A reader never issued: nothing would free the slot.)
                 raise RingShareFallback(f"{share.load.name}: a reader never issued")
-        if self.shares and any(t.tiles for t in self.tails):
-            # (A tail's fill opens its steps where ``_fill_point`` puts it.)
+        # A tail's fill opens its steps in its root's task, ahead of its loop
+        # (``_fill_point``): under a shared slot of that root's, maybe more than
+        # the ring's other slots (``_share_bound``); another root's slots its
+        # task freed.
+        filled = {self._chain(t.load)[-1] for t in self.tails if t.tiles}
+        if any(self._chain(s.first)[-1] in filled for s in self.shares.values()):
             raise RingShareFallback("shared slots beside a tail's fill steps")
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
@@ -4966,6 +5109,8 @@ def _skip(acquire: ast.Call) -> ast.Call:
 
 # A packed acquire's keywords its producer's put takes (``_pack_loops``).
 _PACKED = ("J", "N", "PACK", "STRIDE")
+# A put's keywords beside its group's packing: a tail step's, a row gather's.
+_PUT_KEYWORDS = ("HEAD", "GATHER", *_PACKED)
 
 
 def _grouped_steps(
@@ -5711,7 +5856,7 @@ class _Slice:
                 return result
             ring_put_call = _call("ring_put", acquire.args)
             # A tail's (``RingLowering._emit_tail``), a packed group's.
-            ring_put_call.keywords = _keywords(acquire, "HEAD", *_PACKED)
+            ring_put_call.keywords = _keywords(acquire, *_PUT_KEYWORDS)
             return create(ast.Expr, value=ring_put_call)
         if not targets & live:
             return None
@@ -6221,7 +6366,7 @@ def _paced_fill(
                         ast.Constant(K),
                     ],
                 )
-                paced_put.keywords = _keywords(put, "HEAD", *_PACKED)
+                paced_put.keywords = _keywords(put, *_PUT_KEYWORDS)
                 cast("ast.Assign", st).value = paced_put
             elif skip := _ring_call(st, "ring_skip"):
                 out.append(flush(channel(skip)))

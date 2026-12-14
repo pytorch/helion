@@ -38,6 +38,7 @@ from helion._testing.distributed_kernels import remote_views
 from helion._testing.distributed_kernels import scatter_ring_kernel
 from helion._testing.distributed_kernels import tagged_ring_exchange_kernel
 from helion._testing.gluon_kernels import chained_state
+from helion._testing.gluon_kernels import chunked_gathered_attention
 from helion._testing.gluon_kernels import crossed_parts
 from helion._testing.gluon_kernels import decayed_state
 from helion._testing.gluon_kernels import dot_mm
@@ -3444,6 +3445,160 @@ class TestRowGathers(TestCase):
                 code = self._code(kernel, args, "tensor_descriptor")
                 self.assertNotIn("gather_tensor_descriptor", code)
                 self.assertIn(reason, "\n".join(logs.output))
+
+    @staticmethod
+    def _ring_code(
+        kernel: object,
+        args: tuple[object, ...],
+        stages: int,
+        query: str,
+        specialize: bool | None = True,
+    ) -> dict[str, str]:
+        """``kernel``'s code under the ring (its ``cache`` loads tensor
+        descriptors, its ``q`` loads ``query``, its loop warp-specialized by
+        ``specialize``), by function: the body, the producer, the host
+        (``""``)."""
+        bound = cast("helion.Kernel", kernel).bind(args)
+        indexing = {"cache": "tensor_descriptor", "q": query}
+        config = helion.Config(
+            **{
+                **_RING,
+                "block_sizes": [],
+                "num_warps": 4,
+                "num_stages": stages,
+                "range_warp_specializes": [specialize],
+                "indexing": [
+                    indexing.get(f.tensor_name, "pointer")
+                    for f in bound.config_spec.memory_op_facts
+                ],
+            }
+        )
+        code = bound.to_triton_code(config)
+        parts = re.split(r"\ndef _helion_\w+?_(body|producer0)\(", code)
+        functions = {"": parts[0]}
+        for name, text in zip(parts[1::2], parts[2::2], strict=True):
+            functions[name], _, rest = text.partition("\n@")
+            functions[""] += rest
+        return functions
+
+    @skipIfRefEager("generates code")
+    def test_rows_of_a_loaded_index_are_ring_loads(self) -> None:
+        """Under the ring a row gather whose rows a loaded index names is a ring
+        load: the producer loads the index itself and gathers into the step's
+        slot (``GATHER``) of a gather lane.  With the queries ring loads too,
+        the keys' two MMAs share one put of them (the scores dot ``KEEP``s the
+        slot, the P V dot frees it by the step it took); a query staged from
+        registers leaves the chained scores dot waiting for its MMA, so each
+        reader takes a slot of its own (the keys put twice)."""
+        args = (
+            torch.empty([4096, 192], dtype=torch.bfloat16),
+            torch.empty([300, 128], dtype=torch.int32),
+            torch.empty([300, 16, 192], dtype=torch.bfloat16),
+        )
+        for query, puts, gathers in (("tensor_descriptor", 4, 2), ("pointer", 3, 3)):
+            with self.subTest(query=query), gluon_cpu_codegen():
+                code = self._ring_code(gathered_attention, args, 3, query)
+                producer = code["producer0"]
+                self.assertIn("picked = tl.load(rows + ", producer)
+                self.assertEqual(producer.count("_helion_ring.ring_put("), puts)
+                self.assertEqual(producer.count("GATHER=True)"), gathers)
+                self.assertIn("gather_buffer(cache_ring_desc_gather, 128, ", code[""])
+                self.assertIn("gather_view(_helion_ring_buf0, ", code[""])
+                self.assertIn("gather_rows=128)", code[""])
+                shared = query == "tensor_descriptor"
+                self.assertEqual(code["body"].count("KEEP=True"), shared)
+                self.assertEqual(
+                    bool(re.search(r"tmem_dot\([^\n]*, ring_taken, ", code["body"])),
+                    shared,
+                )
+
+    @skipIfRefEager("generates code")
+    def test_task_dots_on_ring_slots_issue_asynchronously(self) -> None:
+        """A sparse MLA split's chunks (``chunked_gathered_attention``), its dots
+        at the task's statements: each issues asynchronously, the scores chain
+        waited for once (its last dot's barrier, the others none) before the
+        softmax reads it, the four P V products back to back, each read
+        waiting where it is stored, its barrier freed after it.  At depth 5
+        each chunk is put once, its scores dot keeping the slot and its P V dot
+        freeing it; at depth 4 its four later steps would open under the first
+        chunk's slot, more than the ring's other slots: a slot a reader."""
+        args = (
+            torch.empty([4096, 576], dtype=torch.float8_e4m3fn),
+            torch.empty([300, 128], dtype=torch.int32),
+            torch.empty([300, 16, 576], dtype=torch.float8_e4m3fn),
+        )
+        sync = gluon_ops.tmem_dot.arg_names.index("SYNC")  # pyrefly: ignore [missing-attribute]
+        for stages, puts, keeps in ((5, 10, 4), (6, 10, 4), (4, 14, 0)):
+            with self.subTest(num_stages=stages), gluon_cpu_codegen():
+                code = self._ring_code(
+                    chunked_gathered_attention, args, stages, "tensor_descriptor"
+                )
+                body = code["body"]
+                self.assertEqual(code["producer0"].count("ring_put("), puts)
+                self.assertEqual(body.count("KEEP=True"), keeps)
+                lines = body.splitlines()
+                dots = [i for i, line in enumerate(lines) if ".tmem_dot(" in line]
+                reads = [i for i, line in enumerate(lines) if ".acc_get(" in line]
+                self.assertEqual((len(dots), len(reads)), (9, 5))
+                for i in dots:
+                    call = ast.parse(lines[i].strip()).body[0]
+                    call = getattr(call, "value", call)
+                    call = getattr(call, "value", call)
+                    assert isinstance(call, ast.Call)
+                    self.assertEqual(ast.unparse(call.args[sync]), "False")
+                # The chain's one wait, after its five dots; the P V reads after
+                # all four P V dots.
+                self.assertLess(dots[4], reads[0])
+                self.assertLess(reads[0], dots[5])
+                self.assertLess(dots[8], reads[1])
+                for i in reads:
+                    barrier = re.search(r"acc_get\(\w+, (\w+),", lines[i])
+                    assert barrier is not None
+                    self.assertIn(f"acc_free({barrier[1]})", lines[i + 1])
+                self.assertEqual(body.count("mma_barrier()"), 1)
+
+    @skipIfRefEager("generates code")
+    def test_rows_outside_a_warp_specialized_loop_stay_body_gathers(self) -> None:
+        """A row gather in a loop its config does not warp-specialize stays the
+        body's TMA gather (no producer issues for its root, as
+        ``ring_config_fields``' gathers ask); the queries' boxes still ride the
+        ring."""
+        args = (
+            torch.empty([4096, 192], dtype=torch.bfloat16),
+            torch.empty([300, 128], dtype=torch.int32),
+            torch.empty([300, 16, 192], dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            code = self._ring_code(
+                gathered_attention, args, 3, "tensor_descriptor", specialize=None
+            )
+        self.assertNotIn("GATHER=True", "".join(code.values()))
+        self.assertEqual(code["body"].count("tl.gather_tensor_descriptor("), 2)
+        self.assertEqual(code["producer0"].count("ring_put("), 2)
+
+    def test_freed_reads_move_with_their_free(self) -> None:
+        """An asynchronous task dot's read (``WaitRecord.freed``) moves down to
+        its first use with the free of the barrier it waits on after it."""
+        module = ast.parse(
+            "t = _helion_gluon.acc_get(tm, b, c, o)\n"
+            "_helion_gluon.acc_free(b)\n"
+            "x = y + 1\n"
+            "tl.store(p + x, y)\n"
+            "z = t * 2\n"
+        )
+        call = cast("ast.Assign", module.body[0]).value
+        call._plan = gluon_ops.WaitRecord(freed=True)  # pyrefly: ignore [missing-attribute]
+        gluon_pipeline.sink_waits(module.body, {"p": 0})
+        self.assertEqual(
+            ast.unparse(module).splitlines(),
+            [
+                "x = y + 1",
+                "tl.store(p + x, y)",
+                "t = _helion_gluon.acc_get(tm, b, c, o)",
+                "_helion_gluon.acc_free(b)",
+                "z = t * 2",
+            ],
+        )
 
     def test_copies_wait_before_their_first_read(self) -> None:
         """A TMA copy issues where it stands and waits before the first statement

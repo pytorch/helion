@@ -13,10 +13,12 @@ import dataclasses
 import functools
 import hashlib
 import math
+import operator
 import threading
 import types
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import NamedTuple
 from typing import cast
 
 import torch
@@ -55,7 +57,11 @@ from ...autotuner.config_spec import cluster_barrier_offset
 from ...language import memory_ops
 from ...language._tracing_ops import _for_loop
 from ...language._tracing_ops import _for_loop_step
+from ...language._tracing_ops import _if
 from ...language._tracing_ops import _new_var
+from ...language._tracing_ops import _phi
+from ...language._tracing_ops import _while_loop
+from ...language._tracing_ops import is_for_loop_target
 from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.matmul_ops import dot_scaled
@@ -79,11 +85,13 @@ from ..device_ir_analysis import matmul_operand_positions
 from ..indexing_strategy import concrete_extents
 from ..matmul_utils import _pad_tensor
 from ..matmul_utils import dot_operand
+from ..node_masking import loop_carries
 from . import gluon_layout
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Mapping
 
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
@@ -1923,12 +1931,15 @@ class WaitRecord:
     for) might wait.  The step of argument ``counter`` (the next statement)
     moves with it.  ``back_edge``: the MMA side's wait for the body's step,
     which the next step's independent MMAs pass across the loop's back edge
-    instead (mmaloop C5, ``gluon_ring._rotate_loop``)."""
+    instead (mmaloop C5, ``gluon_ring._rotate_loop``).  ``freed``: the next
+    statement frees the barrier it waits on (a task's asynchronous dot's,
+    ``codegen_tmem_dot``) and moves with it."""
 
     blocking: bool = False
     counter: int | None = None
     copied: frozenset[int] | None = None
     back_edge: bool = False
+    freed: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2117,24 +2128,120 @@ def reaches(node: torch.fx.Node) -> set[torch.fx.Node]:
     return seen
 
 
-def dot_input(
-    device_function: DeviceFunction, node: torch.fx.Node
-) -> tuple[bool | None] | None:
+class LoadPlan(NamedTuple):
+    """How a load feeds its graph's dots (``dot_input``), on the load's code."""
+
+    # ``stage``'s TRANSPOSED where MMAs read it in place, else None.
+    transposed: bool | None
+    # ``loaded_index``: its index loads by depth, or None.
+    index: Mapping[torch.fx.Node, int] | None = None
+
+
+def dot_input(device_function: DeviceFunction, node: torch.fx.Node) -> LoadPlan | None:
     """How load ``node`` feeds its graph's dots (``gluon_pipeline.software_pipeline``
     reads it off the load's code): None if it feeds none (a load's index or a
-    stored value is no feed); ``(TRANSPOSED,)`` if every use is an operand an MMA
+    stored value is no feed); TRANSPOSED if every use is an operand an MMA
     reads in place (``stage``'s orientation), directly or through one 2-D
-    transpose; ``(False,)`` (the memory as is) if MMAs read it in place in both
-    orders, which tcgen05 reads but of a ``_k_major`` dtype; else ``(None,)``."""
+    transpose; False (the memory as is) if MMAs read it in place in both
+    orders, which tcgen05 reads but of a ``_k_major`` dtype; else None.  With
+    its index loads (``loaded_index``)."""
     if not any(map(is_dot, reaches(node))):
         return None
+    index = loaded_index(device_function, node)
     orientations = {
         _read_in_place(device_function, node, *use) for use in dot_operands(node) or ()
     }
     if orientations == {False, True}:
         value = cast("torch.Tensor", node.meta["val"])
-        return (None if _k_major(_tl_type(value, [1]).element_ty) else False,)
-    return (orientations.pop(),) if len(orientations) == 1 else (None,)
+        transposed = None if _k_major(_tl_type(value, [1]).element_ty) else False
+        return LoadPlan(transposed, index)
+    return LoadPlan(orientations.pop() if len(orientations) == 1 else None, index)
+
+
+# Values an index computation may not pass through: effects, and results of
+# control flow (a loop's carried value, a branch's).
+_INDEX_BARRIERS = frozenset(
+    ["atomic_ops", "distributed_ops", "barrier", "pdl_ops", "inline_asm_ops",
+     "inline_triton_ops", "random_ops", "debug_ops"]
+)  # fmt: skip
+
+
+def loaded_index(
+    device_function: DeviceFunction, node: torch.fx.Node
+) -> dict[torch.fx.Node, int] | None:
+    """The loads whose values load ``node``'s indices and mask read (its index
+    loads: a top-k row, an expert route), each by its depth (1: read by
+    ``node``'s indices; 2: by an index load's; ...), through pure ops and the
+    inputs a loop captures from its parent; {} if they read none, None if
+    they read a value through anything else (a loop-carried or branch result,
+    a store, an atomic, a collective).  One fact for the issuers of a
+    loaded-index load: a ring producer replays any depth (``gluon_ring``), a
+    cp.async pipe issues depth 1 (``gluon_pipeline``)."""
+    loads: dict[torch.fx.Node, int] = {}
+    todo = [(arg, 1) for arg in _address_nodes(node)]
+    seen: set[tuple[torch.fx.Node, int]] = set()
+    while todo:
+        value, depth = todo.pop()
+        if (value, depth) in seen:
+            continue
+        seen.add((value, depth))
+        target = value.target
+        if target is memory_ops.load:
+            loads[value] = max(loads.get(value, 0), depth)
+            todo += [(arg, depth + 1) for arg in _address_nodes(value)]
+        elif value.op == "placeholder":
+            outer = _captured(device_function, value)
+            if outer is False:
+                return None
+            if isinstance(outer, torch.fx.Node):
+                todo.append((outer, depth))
+        elif value.op != "call_function" or (
+            getattr(target, "__module__", "").rsplit(".", 1)[-1] in _INDEX_BARRIERS
+            or target in (memory_ops.store, _phi, _if, _while_loop)
+            or is_for_loop_target(target)
+            or (
+                target is operator.getitem
+                and isinstance(source := value.args[0], torch.fx.Node)
+                and (
+                    source.target in (_if, _while_loop)
+                    or is_for_loop_target(source.target)
+                )
+            )
+        ):
+            return None
+        else:
+            todo += [(arg, depth) for arg in value.all_input_nodes]
+    return loads
+
+
+def _address_nodes(load: torch.fx.Node) -> list[torch.fx.Node]:
+    """The nodes a load's indices and mask name (not its tensor)."""
+    nodes: list[torch.fx.Node] = []
+    torch.fx.map_arg(list(load.args[1:3]), nodes.append)
+    return nodes
+
+
+def _captured(
+    device_function: DeviceFunction, placeholder: torch.fx.Node
+) -> torch.fx.Node | bool:
+    """A loop body's input as its parent passes it (True: a constant); False
+    for a carried one or one of a graph without a parent."""
+    info = device_function.graph_info(placeholder.graph)
+    entry = control_flow_parent_entries(device_function.graph_infos()).get(
+        info.graph_id
+    )
+    if entry is None or not isinstance(info, ForLoopGraphInfo):
+        return False
+    loop, slot = entry
+    inputs = cast("list[object]", loop.args[slot])
+    index = placeholder.graph.find_nodes(op="placeholder").index(placeholder)
+    if index >= len(inputs) or any(
+        carry.placeholder is placeholder
+        for carry in loop_carries(loop, placeholder.graph)
+    ):
+        return False
+    outer = inputs[index]
+    return outer if isinstance(outer, torch.fx.Node) else True
 
 
 def _read_in_place(
@@ -2519,21 +2626,26 @@ def codegen_tmem_dot(
     # _synchronous``, ``_copy_buffer``).  Beside a ring channel's barrier the
     # MMA arrives on both: a step of the channel may be a register read, which
     # orders no MMA.  (A scaled dot's block scales are tensor memory it
-    # allocates at the dot.)
-    lazy = bool(loops) and node.target is not dot_scaled
-    in_step = lazy and read and all(user.op != "output" for user in node.users)
-    beside = (
-        completion is not None
-        and ring is None
-        and lazy
-        and (
-            read
-            or not all(
-                isinstance(interp.env[cast("torch.fx.Node", node.args[p])], SharedValue)
-                for p in (a_pos, b_pos)
-            )
-        )
+    # allocates at the dot.)  A body dot on a ring channel at a task's
+    # statements (``task``) issues so too: its arrival frees its slots, and its
+    # read waits for it, sunk to the first use with its barrier's free.  One
+    # restaging a register operand with no read in its step (a chain's earlier
+    # dot) still waits: nothing would keep the staged memory live past its MMA.
+    unstaged = all(
+        isinstance(interp.env[cast("torch.fx.Node", node.args[p])], SharedValue)
+        for p in (a_pos, b_pos)
     )
+    stepped = read and all(user.op != "output" for user in node.users)
+    task = (
+        not loops
+        and completion is not None
+        and ring is None
+        and node.target is not dot_scaled
+        and (unstaged or stepped)
+    )
+    lazy = (bool(loops) or task) and node.target is not dot_scaled
+    in_step = lazy and stepped
+    beside = completion is not None and ring is None and lazy and (read or not unstaged)
     own: tuple[str, ...] = ()
     if (completion is None and ring is None) or beside:
         own = (
@@ -2565,7 +2677,7 @@ def codegen_tmem_dot(
                 position == a_pos,
                 squeeze,
                 k_pad,
-                own if lazy and not in_step else (),
+                own if lazy and not in_step and not task else (),
             )
     if carry is not None:
         # (The body's statements but the MMA side's ``carry_claim``,
@@ -2613,8 +2725,10 @@ def codegen_tmem_dot(
         # Beside the ring's accumulators: what the dot allocates itself, its
         # accumulator around its loop (else at the dot) and its block scales at
         # the dot (the ring charges its channels' ``slot_scales``).
-        if ring is None:
-            device_function.ring.nested_tmem(node, (M, N), bool(loops))
+        # (A task's asynchronous dot holds it to its read: through its root,
+        # once for its chain.)
+        if ring is None and not (task and onto):
+            device_function.ring.nested_tmem(node, (M, N), bool(loops) or task)
         if scale_slots is None:
             for tile in _scale_tmem(node):
                 device_function.ring.nested_tmem(node, tile, False)
@@ -2670,12 +2784,15 @@ def codegen_tmem_dot(
             suffix.append(f"{ALIAS}.acc_free({own[0]})")
     else:
         fresh = "0" if accumulator is not None else "1"
-        prefix.append(
-            f"{barrier} = {ALIAS}.mma_barrier()"
-            if onto
-            else f"{tm}, {barrier} = {ALIAS}.acc_alloc({M}, {N})"
-        )
         suffix = [f"{ALIAS}.acc_free({barrier})"]
+        if task and not own:
+            # (Its slots' barrier tracks it, the chain's read a later dot's.)
+            prefix += [] if onto else [f"{tm} = {ALIAS}.acc_tile({M}, {N})"]
+            suffix = []
+        elif onto:
+            prefix.append(f"{barrier} = {ALIAS}.mma_barrier()")
+        else:
+            prefix.append(f"{tm}, {barrier} = {ALIAS}.acc_alloc({M}, {N})")
         sync = not lazy
     after = [s if isinstance(s, ast.stmt) else statement_from_string(s) for s in suffix]
     if loops:
@@ -2747,7 +2864,7 @@ def codegen_tmem_dot(
         cg.add_statement(
             statement_from_string(
                 f"{name} = {typed(view('{get}', 1))}",
-                get=waiting(get, WaitRecord() if wait else None),
+                get=waiting(get, WaitRecord(freed=task) if wait else None),
             )
         )
     if not loops:

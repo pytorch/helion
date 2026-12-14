@@ -194,6 +194,7 @@ def sink_waits(
             moved += record.counter is not None and _stored_names(
                 block[at + moved : at + moved + 1]
             ) == _names(cast("ast.Call", wait).args[record.counter])
+            moved += record.freed and _frees(block[at + moved : at + moved + 1], wait)
             guards = {target.id}.union(*map(_names, wait.args if wait else []))
             stop = next(
                 (
@@ -242,6 +243,20 @@ def sink_waits(
             else:
                 block[at:stop] = [*block[at + moved : stop], *moving]
             sunk.update(map(id, moving))
+
+
+def _frees(statements: list[ast.stmt], wait: ast.Call | None) -> bool:
+    """Whether ``statements`` is the free of a barrier ``wait`` waits on
+    (``gluon_ops.WaitRecord.freed``)."""
+    return (
+        wait is not None
+        and len(statements) == 1
+        and isinstance(st := statements[0], ast.Expr)
+        and isinstance(call := st.value, ast.Call)
+        and _is_tl_call(call, frozenset(["acc_free"]), _MODULES)
+        and len(wait.args) > 1
+        and bool(_names(call) & _names(wait.args[1]))
+    )
 
 
 # The body's on-chip writes, which wait for nothing but their own stores.
@@ -634,9 +649,9 @@ def _load_args(load: ast.Call) -> list[ast.expr]:
     return [given.get(name, ast.Constant(None)) for name in names]
 
 
-def _plan(load: ast.AST) -> tuple[bool | None] | None:
+def _plan(load: ast.AST) -> gluon_ops.LoadPlan | None:
     """A load's ``gluon_ops.dot_input`` (``plan_load`` put it on the load's code)."""
-    return cast("tuple[bool | None] | None", getattr(load, "_plan", None))
+    return cast("gluon_ops.LoadPlan | None", getattr(load, "_plan", None))
 
 
 def _slot_dots(body: list[ast.stmt], names: Collection[str]) -> list[ast.Call]:
