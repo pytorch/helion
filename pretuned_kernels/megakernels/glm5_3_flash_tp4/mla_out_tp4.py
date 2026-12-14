@@ -272,8 +272,10 @@ def merge_splits(lse_ws, att_ws, attn, token, cols) -> None:
     ).T.to(torch.bfloat16)
 
 
-def merge_rows(lse_ws, att_ws, attn, tile, cols) -> None:
-    """``merge_splits`` of the rows of ``tile`` at latent columns ``cols``."""
+def merge_rows(lse_ws, att_ws, attn, tile, cols, window) -> None:
+    """``merge_splits`` of the rows of ``tile`` at latent columns ``cols``; a dead
+    lane (``window`` tokens a request: ``_common.window_rows``) zero, its splits
+    never written."""
     mg_lse = lse_ws[:, tile, :]
     mg_vals = att_ws[:, tile, cols, :].to(torch.float32)
     mg_best = torch.amax(mg_lse, dim=0)
@@ -281,10 +283,10 @@ def merge_rows(lse_ws, att_ws, attn, tile, cols) -> None:
     mg_w = torch.exp2(mg_lse - mg_best.unsqueeze(0))
     mg_out = torch.sum(mg_w.unsqueeze(2) * mg_vals, dim=0)
     mg_den = torch.sum(mg_w, dim=0)
+    mg_live = (tile.index % 8 < window).unsqueeze(1).unsqueeze(2)
+    mg_val = mg_out / torch.where(mg_den > 0, mg_den, 1.0).unsqueeze(1)
     attn[tile, :, cols] = (
-        (mg_out / torch.where(mg_den > 0, mg_den, 1.0).unsqueeze(1))
-        .permute(0, 2, 1)
-        .to(torch.bfloat16)
+        torch.where(mg_live, mg_val, 0.0).permute(0, 2, 1).to(torch.bfloat16)
     )
 
 
@@ -399,11 +401,12 @@ def glmf_mla_out_tp4(
     reqs = (rows + 7) // 8  # requests_of
     win = rows - 8 * (reqs - 1)  # window_of
     tn = max(16, 8 * reqs, 32 * (reqs // 3), 64 * (reqs // 5))  # lanes, at least 16
-    # the sparse MLA's rows a task (a request's lanes sharing a key tile): one wave
-    # of (row tile, split) tasks at 2 and 4 requests; past 4 (a request's 8 lanes
-    # overflow the shared memory and spill) 2 at 5-6 requests and 4 at 7-8, the
-    # fewer waves' time (3 / 4 short tasks against 2 long ones)
-    lt = tn // 8 - 6 * (reqs // 5) + 2 * (reqs // 7)
+    # the sparse MLA's rows a task (a request's lanes sharing a key tile): the
+    # smallest row tile whose (row tile, split) tasks fit one wave of workers (2
+    # lanes at 2 requests, 4 at 3-4, a request's 8 past 4); a task's live rows run
+    # back to back, so a worker's serial rows are its task's (B=8, 128K: 6 a worker,
+    # not 8 over two tasks of 4)
+    lt = tn // 8
     assert heads == 16 and kv_lora == 512 and q_width == heads * v_head
     # (4 <= win: a dead lane's dense row stays inside the top-k rows)
     assert rows <= 8 if reqs == 1 else reqs <= 8 and 4 <= win <= 8
@@ -489,7 +492,9 @@ def glmf_mla_out_tp4(
                         (rows, lt, split_n),
                         p_scale,
                     )
-            sp_alone = (1 - sp_shared) * torch.sum((sp_t.index < rows).to(torch.int32))
+            # (the tile's live rows: its lanes inside the window come first)
+            sp_live = (sp_t.index < rows) & (sp_t.index % 8 < win)
+            sp_alone = (1 - sp_shared) * torch.sum(sp_live.to(torch.int32))
             for sp_r in hl.tile(0, sp_alone, block_size=1):
                 attention_split(
                     q,
@@ -512,7 +517,7 @@ def glmf_mla_out_tp4(
         if reqs == 1:
             merge_splits(lse_ws, att_ws, attn, mg_t.begin, mg_c)
         else:
-            merge_rows(lse_ws, att_ws, attn, mg_t, mg_c)
+            merge_rows(lse_ws, att_ws, attn, mg_t, mg_c, win)
 
     # 3. value up-projection per (head, 128 value rows).
     for uv_h, uv_n, uv_t in hl.tile([heads, v_head, rows], block_size=[1, 128, tn]):
@@ -632,8 +637,9 @@ def mk_config(bound) -> helion.Config:
     ring, every other access by pointer (the key gathers among them); the dot roots
     warp-specialized; the all-reduce in band (Lamport). No tensor-memory prefetch:
     at T=6 with raw combs (as served), cold, W_UV's tail gains nothing and W_UV's
-    and o_proj's together cost 6%. 6 ring stages up to 32 rows' lanes, 5 at 64 (6
-    exceed the shared memory)."""
+    and o_proj's together cost 6%. 6 ring stages up to 32 rows' lanes, 4 at 64
+    (beside the sparse MLA's tasks of a request's 8 lanes: 5 exceed the shared
+    memory)."""
     # (Imported here, below the kernel: its source lines stay put.)
     from pretuned_kernels.megakernels._ring_config import lamport_transports
 
@@ -651,7 +657,7 @@ def mk_config(bound) -> helion.Config:
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=6 if lanes(bound.fake_args[0].size(0)) <= 32 else 5,
+        num_stages=6 if lanes(bound.fake_args[0].size(0)) <= 32 else 4,
         num_warps=8 if several else 4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
