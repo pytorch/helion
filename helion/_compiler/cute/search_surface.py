@@ -38,6 +38,7 @@ from ..fx_side_effects import is_impure_node
 from . import target_facts
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
+from .reduction_lanes import WARP_THREADS
 from .state import CuteSearchFacts
 from .state import cute_env_state
 from .tcgen05.row_reduction import sink_uses_col_exchange
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Sequence
 
+    from ...autotuner.config_spec import BlockSizeSpec
     from ...autotuner.config_spec import ConfigSpec
     from ..device_ir import DeviceIR
     from ..device_ir_analysis import DeviceIRAnalysis
@@ -2068,3 +2070,62 @@ def restore_pointwise_flatten_choices(
                     for block_id in fspec.block_ids
                 ):
                     spec.flatten_loops.append(fspec)
+
+
+def single_axis_pure_pointwise_warp_block(
+    config_spec: ConfigSpec,
+) -> BlockSizeSpec | None:
+    """Return the lone grid tile block of a pure 1-D pointwise kernel that can
+    fill at least one 32-thread warp, or ``None`` otherwise."""
+    if (
+        not config_spec.pointwise_facts
+        or len(config_spec.block_sizes) != 1
+        or config_spec.cute_tile_fixed_block_sizes
+        or config_spec.cute_tile_symbolic_fixed_blocks
+        or config_spec.reduction_block_ids
+        or config_spec.reduction_loops
+        or config_spec.cute_pointwise_region_grid_groups
+        or config_spec.cute_topk_search_enabled
+    ):
+        return None
+    block = config_spec.block_sizes[0]
+    if (
+        block.block_id not in config_spec.grid_block_ids
+        or block.block_id in config_spec.cute_inactive_tile_block_ids
+        or block.structural_pin is not None
+        or block.size_hint < WARP_THREADS
+        or block.max_size < WARP_THREADS
+    ):
+        return None
+    if block.declared_max_size is not None and block.declared_max_size < WARP_THREADS:
+        return None
+    if block.default_size is not None and block.default_size < WARP_THREADS:
+        return None
+    return block
+
+
+def floor_single_axis_pointwise_warp_search(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Keep 1-D pure pointwise CuTe searches at whole-warp CTAs.
+
+    Hardware schedules threads in 32-thread warps.  Without this floor (and the
+    matching ``CuteSearchSurface.min_search_threads`` floor), a small 1-D pure
+    pointwise kernel such as ``N=216`` ``fp32 -> bf16`` cast explores sub-warp
+    tiles and emits launches like::
+
+        _launcher(_helion_kernel, (54,), in0, out0, block=(4, 1, 1))
+
+    which leave 28/32 warp lanes inactive, inflate CTA count, and run slower
+    under CUDA graph replay than full-warp launches such as::
+
+        _launcher(_helion_kernel, (1,), in0, out0, block=(64, 1, 1))
+
+    Extents under one warp stay untouched so small sub-warp tensors keep their
+    existing search space.  Explicit user configs remain valid because
+    ``min_size`` is untouched.
+    """
+    env = CompileEnvironment.current()
+    block = single_axis_pure_pointwise_warp_block(env.config_spec)
+    if block is not None and block.autotuner_min < WARP_THREADS:
+        block.autotuner_min = WARP_THREADS
