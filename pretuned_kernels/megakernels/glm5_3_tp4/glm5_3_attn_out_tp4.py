@@ -76,6 +76,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
+from pretuned_kernels.megakernels._sparse_mla import split as sparse_split
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
@@ -338,44 +339,26 @@ def glm5_3_attn_out_tp4(
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # Sparse MLA splits: 64 picks of one token's top-k, one block (no online
-    # rescaling). Swapped operands (the picked slots as the MMA's rows, the 16
-    # heads as its columns): S^T = K q^T over the latent and the rope dims,
-    # O^T = V^T P^T.
+    # Sparse MLA splits (``_sparse_mla.split``) per (row, split): one row a task,
+    # as every row is live with its own top-k list (a row group shares no keys).
     for sp_t, sp_s in hl.tile([rows, splits], block_size=[1, 1]):
-        sp_token = sp_t.begin
-        sp_q_lat = q[sp_token, :, :kv_lora]
-        sp_q_rope = q[sp_token, :, kv_lora:]
-        slot = topk[sp_token, sp_s.begin * split_n + hl.arange(split_n)]
-        valid = slot >= 0
-        # An unused pick (-1) reads the row at its top-k position (its P is
-        # 0): one shared row for every unused pick would be a hot spot, and
-        # TMA's zero fill of an out-of-bounds row is slower than a read. (A
-        # cache of fewer slots than picks reads zeros there.)
-        safe = torch.where(valid, slot, sp_s.begin * split_n + hl.arange(split_n))
-        key_lat = hl.load(kv_cache, [safe[:, None], hl.arange(kv_lora)[None, :]])
-        key_rope = hl.load(
-            kv_cache, [safe[:, None], (kv_lora + hl.arange(rope_dim))[None, :]]
+        sp_out, sp_lse = sparse_split(
+            q,
+            sp_t.begin,
+            kv_cache,
+            topk,
+            sp_t.begin,
+            sp_s.begin,
+            split_n=split_n,
+            top_k=top_k,
+            kv_lora=kv_lora,
+            rope_dim=rope_dim,
+            scale_log2=scale_log2,
+            p_scale=p_scale,
+            mask_unused=False,
         )
-        scores = hl.dot(key_lat, sp_q_lat.T, out_dtype=torch.float32)
-        scores = hl.dot(key_rope, sp_q_rope.T, acc=scores, out_dtype=torch.float32)
-        scores = torch.where(valid[:, None], scores * scale_log2, float("-inf"))
-        sp_max = torch.amax(scores, dim=0)
-        safe_max = torch.where(sp_max == float("-inf"), 0.0, sp_max)
-        prob = torch.exp2(scores - safe_max[None, :])
-        sp_sum = torch.sum(prob, dim=0)
-        # P * p_scale in E4M3 against the FP8 latent (divided out below).
-        acc = hl.dot(
-            key_lat.T, (prob * p_scale).to(torch.float8_e4m3fn), out_dtype=torch.float32
-        )
-        seen = sp_sum > 0.0
-        safe_sum = torch.where(seen, sp_sum, 1.0)
-        att_ws[sp_token, sp_s.begin, :, :] = (acc / (p_scale * safe_sum[None, :])).T.to(
-            torch.bfloat16
-        )
-        lse_ws[sp_token, sp_s.begin, :] = torch.where(
-            seen, safe_max + torch.log2(safe_sum), float("-inf")
-        )
+        att_ws[sp_t.begin, sp_s.begin, :, :] = sp_out.T.to(torch.bfloat16)
+        lse_ws[sp_t.begin, sp_s.begin, :] = sp_lse
 
     # Value up-projection per (head, 128 value rows, group of tokens) over the
     # tokens' split partials, then each token's splits merged. Their normalized

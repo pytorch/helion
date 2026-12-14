@@ -16,10 +16,10 @@ domain, P in E4M3 times ``p_scale`` against the FP8 latent (divided out), and
 stock's trtllm-gen sparse MLA stores its multi-CTA KV-split partials so too. The
 caller stores them in its own layout and merges the splits in split order.
 
-Task shape (the caller's root): the smallest row group whose (row group, split)
-tasks fit one wave of workers (one row a task at one request), the group's rows
-back to back in the task (a request's rows at several requests), so a worker's
-serial rows are its own task's.
+Task shape: the caller's root, per (rows, split), in its source with a one-line
+reason (GLM-5.3: one row a task, every row live with its own top-k list; Flash:
+a request's lanes past one request, its dead lanes skipped and its tasks in one
+wave).
 
 A piece reads with ``hl.load``, never a subscript (it runs on fake tensors,
 where a subscript is torch's indexing, not a kernel load)."""
@@ -58,8 +58,8 @@ def split(
     reads every row it names)."""
     # (the queries first: their load issues ahead of the picks' and keys' chain)
     if rope_dim:
-        q_lat = hl.load(q, [q_row, ALL, hl.arange(kv_lora)])
-        q_rope = hl.load(q, [q_row, ALL, kv_lora + hl.arange(rope_dim)])
+        q_lat = hl.load(q, [q_row, ALL, slice(None, kv_lora)])
+        q_rope = hl.load(q, [q_row, ALL, slice(kv_lora, None)])
     else:
         q_lat = hl.load(q, [q_row, ALL, ALL])
     cols = split * split_n + hl.arange(split_n)
@@ -77,12 +77,9 @@ def split(
         slot = hl.load(topk, [row, cols])
         valid = slot >= 0
         safe = torch.where(valid, slot, cols)
-        key = hl.load(kv_cache, [safe.unsqueeze(1), hl.arange(kv_lora).unsqueeze(0)])
+        key = hl.load(kv_cache, [safe, hl.arange(kv_lora)])
     if rope_dim:
-        key_rope = hl.load(
-            kv_cache,
-            [safe.unsqueeze(1), (kv_lora + hl.arange(rope_dim)).unsqueeze(0)],
-        )
+        key_rope = hl.load(kv_cache, [safe, kv_lora + hl.arange(rope_dim)])
         scores = hl.dot(key, q_lat.T, out_dtype=torch.float32)
         scores = hl.dot(key_rope, q_rope.T, acc=scores, out_dtype=torch.float32)
     else:
