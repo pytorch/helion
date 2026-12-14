@@ -273,6 +273,21 @@ class TestErrors(RefEagerTestDisabled, TestCase):
         with self.assertRaises(helion.exc.CannotModifyHostVariableOnDevice):
             code_and_output(bad_fn, (torch.randn(8, device=DEVICE),))
 
+    def test_assign_local_named_like_builtin(self):
+        """A device local may reuse the name of a builtin or module global."""
+
+        @helion.kernel()
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                max = x[tile, :].amax(-1)  # noqa: A001
+                out[tile] = max
+            return out
+
+        x = torch.randn(8, 16, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        torch.testing.assert_close(result, x.amax(-1))
+
     def test_assign_without_subscript2(self):
         """Test that reading device variables from host context raises proper error."""
 

@@ -165,6 +165,14 @@ class LocalScope(Scope):
         except exc.UndefinedVariable:
             return None
 
+    def maybe_get_local(self, name: str) -> TypeInfo | None:
+        """Like ``maybe_get``, but ignore module globals and builtins."""
+        if name in self.variables:
+            return self.variables[name]
+        if isinstance(self.parent, LocalScope):
+            return self.parent.maybe_get_local(name)
+        return None
+
     # pyrefly: ignore [bad-override]
     def set(self, name: str, type_info: TypeInfo) -> None:
         self.variables[name] = type_info
@@ -659,9 +667,11 @@ class TypePropagation(ast.NodeVisitor):
                 self.func.device_host_bindings[lhs] = (
                     self.func.device_host_bindings.get(lhs, False) or binds_host_tensor
                 )
-            # Check if we're trying to modify a host variable inside a device loop
+            # Check if we're trying to modify a host variable inside a device loop.
+            # A module global or builtin of the same name is not one: assigning
+            # the name makes it a new local of the kernel.
             if (
-                (existing_type := self.scope.maybe_get(lhs.id)) is not None
+                (existing_type := self.scope.maybe_get_local(lhs.id)) is not None
                 and existing_type.origin.is_host()
                 and rhs.origin.is_device()
             ):
