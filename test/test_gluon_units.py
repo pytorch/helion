@@ -3502,17 +3502,26 @@ class TestRowGathers(TestCase):
             with self.subTest(query=query), gluon_cpu_codegen():
                 code = self._ring_code(gathered_attention, args, 3, query)
                 producer = code["producer0"]
+                # (Only the loaded row is carried: the first task's copy of its
+                # address names its own temporaries.)
+                head, loop = producer.split("for virtual_pid in ")
+                self.assertIn(
+                    "picked_ahead0 = tl.load(rows + (offset_0_first0 * 128 + "
+                    "(0 + indices_1_first0) * 1), virtual_pid_first0 < end_pid)",
+                    head,
+                )
                 self.assertIn(
                     "picked_ahead0 = tl.load(rows + (offset_0_ahead0 * 128 + "
                     "(0 + indices_1_ahead0) * 1), virtual_pid_ahead0 < end_pid)",
-                    producer,
+                    loop,
                 )
+                self.assertNotIn("_ahead0 =", head.replace("picked_ahead0 =", ""))
+                self.assertIn("virtual_pid_ahead0 = virtual_pid + 1\n", loop)
                 self.assertLess(
-                    producer.index("picked_ahead0 = tl.load("),
-                    producer.index("for virtual_pid in "),
+                    loop.index("picked_taken0 = picked_ahead0"),
+                    loop.index("picked_ahead0 = tl.load("),
                 )
-                self.assertIn("virtual_pid_ahead0 = virtual_pid + 1\n", producer)
-                self.assertIn("picked = picked_taken0\n", producer)
+                self.assertIn("picked = picked_taken0\n", loop)
                 self.assertEqual(producer.count("_helion_ring.ring_put("), puts)
                 self.assertEqual(producer.count("GATHER=True)"), gathers)
                 self.assertIn("gather_buffer(cache_ring_desc_gather, 128, ", code[""])
@@ -3531,7 +3540,7 @@ class TestRowGathers(TestCase):
         at the task's statements: each issues asynchronously, the scores chain
         waited for once (its last dot's barrier, the others none) before the
         softmax reads it, the four P V products back to back, each read
-        waiting where it is stored, its barrier freed after it.  At depth 5
+        waiting where it is stored and then freeing its barrier.  At depth 5
         each chunk is put once, its scores dot keeping the slot and its P V dot
         freeing it; at depth 4 its four later steps would open under the first
         chunk's slot, more than the ring's other slots: a slot a reader."""
@@ -3564,10 +3573,11 @@ class TestRowGathers(TestCase):
                 self.assertLess(dots[4], reads[0])
                 self.assertLess(reads[0], dots[5])
                 self.assertLess(dots[8], reads[1])
+                # Each read frees its barrier itself (``FREE``), wherever it
+                # waits.
                 for i in reads:
-                    barrier = re.search(r"acc_get\(\w+, (\w+),", lines[i])
-                    assert barrier is not None
-                    self.assertIn(f"acc_free({barrier[1]})", lines[i + 1])
+                    self.assertIn(", FREE=True)", lines[i])
+                self.assertNotIn(".acc_free(", body)
                 self.assertEqual(body.count("mma_barrier()"), 1)
 
     @skipIfRefEager("generates code")
@@ -3588,30 +3598,6 @@ class TestRowGathers(TestCase):
         self.assertNotIn("GATHER=True", "".join(code.values()))
         self.assertEqual(code["body"].count("tl.gather_tensor_descriptor("), 2)
         self.assertEqual(code["producer0"].count("ring_put("), 2)
-
-    def test_freed_reads_move_with_their_free(self) -> None:
-        """An asynchronous task dot's read (``WaitRecord.freed``) moves down to
-        its first use with the free of the barrier it waits on after it."""
-        module = ast.parse(
-            "t = _helion_gluon.acc_get(tm, b, c, o)\n"
-            "_helion_gluon.acc_free(b)\n"
-            "x = y + 1\n"
-            "tl.store(p + x, y)\n"
-            "z = t * 2\n"
-        )
-        call = cast("ast.Assign", module.body[0]).value
-        call._plan = gluon_ops.WaitRecord(freed=True)  # pyrefly: ignore [missing-attribute]
-        gluon_pipeline.sink_waits(module.body, {"p": 0})
-        self.assertEqual(
-            ast.unparse(module).splitlines(),
-            [
-                "x = y + 1",
-                "tl.store(p + x, y)",
-                "t = _helion_gluon.acc_get(tm, b, c, o)",
-                "_helion_gluon.acc_free(b)",
-                "z = t * 2",
-            ],
-        )
 
     def test_copies_wait_before_their_first_read(self) -> None:
         """A TMA copy issues where it stands and waits before the first statement

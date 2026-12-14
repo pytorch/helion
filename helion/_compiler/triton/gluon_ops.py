@@ -1431,12 +1431,15 @@ def acc_put(tm, value, _semantic: Any = None):
 
 
 @gluon.jit
-def acc_get(tm, done=None, count=0, operands=()):
+def acc_get(tm, done=None, count=0, operands=(), FREE: gl.constexpr = False):  # pyrefly: ignore [bad-function-definition]
     """Tensor memory ``tm`` into registers; with ``done`` (an asynchronous
     MMA's barrier, its MMA number ``count`` next), once that MMA completes,
-    the shared memory it reads (``operands``) live until then."""
+    the shared memory it reads (``operands``) live until then; ``FREE``: the
+    barrier is then invalidated (a task dot's own, ``codegen_tmem_dot``)."""
     if done is not None:
         mma_wait(done, count, 1, operands)
+        if FREE:
+            mbarrier.invalidate(done.index(0))
     if (
         tm.dtype == gl.float32
         and tm.shape[0] == 128
@@ -1931,15 +1934,12 @@ class WaitRecord:
     for) might wait.  The step of argument ``counter`` (the next statement)
     moves with it.  ``back_edge``: the MMA side's wait for the body's step,
     which the next step's independent MMAs pass across the loop's back edge
-    instead (mmaloop C5, ``gluon_ring._rotate_loop``).  ``freed``: the next
-    statement frees the barrier it waits on (a task's asynchronous dot's,
-    ``codegen_tmem_dot``) and moves with it."""
+    instead (mmaloop C5, ``gluon_ring._rotate_loop``)."""
 
     blocking: bool = False
     counter: int | None = None
     copied: frozenset[int] | None = None
     back_edge: bool = False
-    freed: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1970,9 +1970,11 @@ def wait_record(node: ast.AST) -> WaitRecord | None:
 @dataclasses.dataclass(frozen=True)
 class TensorMemoryValue:
     """A tcgen05 dot's result left in its tensor memory ``tm`` for the dot that
-    accumulates onto it (``chained``), read by nothing else."""
+    accumulates onto it (``chained``), read by nothing else; ``held``: the ring
+    counts ``tm`` live through the root (a task's asynchronous chain)."""
 
     tm: str
+    held: bool = False
 
 
 def is_dot(node: torch.fx.Node) -> bool:
@@ -2158,8 +2160,8 @@ def dot_input(device_function: DeviceFunction, node: torch.fx.Node) -> LoadPlan 
     return LoadPlan(orientations.pop() if len(orientations) == 1 else None, index)
 
 
-# Values an index computation may not pass through: effects, and results of
-# control flow (a loop's carried value, a branch's).
+# The op modules an index computation may not pass through (effects;
+# ``loaded_index`` refuses control flow's results itself).
 _INDEX_BARRIERS = frozenset(
     ["atomic_ops", "distributed_ops", "barrier", "pdl_ops", "inline_asm_ops",
      "inline_triton_ops", "random_ops", "debug_ops"]
@@ -2626,14 +2628,19 @@ def codegen_tmem_dot(
     # _synchronous``, ``_copy_buffer``).  Beside a ring channel's barrier the
     # MMA arrives on both: a step of the channel may be a register read, which
     # orders no MMA.  (A scaled dot's block scales are tensor memory it
-    # allocates at the dot.)  A body dot on a ring channel at a task's
-    # statements (``task``) issues so too: its arrival frees its slots, and its
-    # read waits for it, sunk to the first use with its barrier's free.  One
+    # allocates at the dot.)  A body dot on ring slots at a task's statements
+    # (``task``) issues so too: its arrival frees its slots, and its read waits
+    # for it, sunk to the first use, then frees its barrier (``FREE``).  One
     # restaging a register operand with no read in its step (a chain's earlier
-    # dot) still waits: nothing would keep the staged memory live past its MMA.
-    unstaged = all(
-        isinstance(interp.env[cast("torch.fx.Node", node.args[p])], SharedValue)
-        for p in (a_pos, b_pos)
+    # dot), or reading memory other than ring slots in place (a TMA copy, which
+    # ``gluon_pipeline._synchronous`` drains), still waits.
+    values = [interp.env[cast("torch.fx.Node", node.args[p])] for p in (a_pos, b_pos)]
+    unstaged = all(isinstance(v, SharedValue) for v in values)
+    slots = device_function.ring.slots() if device_function.ring is not None else set()
+    copies = any(
+        isinstance(v, SharedValue)
+        and not {n.id for n in ast.walk(v.expr) if isinstance(n, ast.Name)} & slots
+        for v in values
     )
     stepped = read and all(user.op != "output" for user in node.users)
     task = (
@@ -2641,6 +2648,7 @@ def codegen_tmem_dot(
         and completion is not None
         and ring is None
         and node.target is not dot_scaled
+        and not copies
         and (unstaged or stepped)
     )
     lazy = (bool(loops) or task) and node.target is not dot_scaled
@@ -2677,7 +2685,7 @@ def codegen_tmem_dot(
                 position == a_pos,
                 squeeze,
                 k_pad,
-                own if lazy and not in_step and not task else (),
+                own if lazy and not in_step else (),
             )
     if carry is not None:
         # (The body's statements but the MMA side's ``carry_claim``,
@@ -2727,7 +2735,7 @@ def codegen_tmem_dot(
         # the dot (the ring charges its channels' ``slot_scales``).
         # (A task's asynchronous dot holds it to its read: through its root,
         # once for its chain.)
-        if ring is None and not (task and onto):
+        if ring is None and not (onto and onto.held):
             device_function.ring.nested_tmem(node, (M, N), bool(loops) or task)
         if scale_slots is None:
             for tile in _scale_tmem(node):
@@ -2859,18 +2867,24 @@ def codegen_tmem_dot(
     # (An asynchronous MMA's result: once it completes.)
     wait = f", {own[0]}, {own[1]}" if lazy and read else ""
     wait += f", {tmem_ops}" if tmem_ops else ""
+    if task and read:
+        # (Its barrier freed by the read, wherever it sinks.)
+        wait, after = f"{wait}, FREE=True", []
     get = f"{ALIAS}.acc_get({tm}{wait})"
     if read:
         cg.add_statement(
             statement_from_string(
                 f"{name} = {typed(view('{get}', 1))}",
-                get=waiting(get, WaitRecord(freed=task) if wait else None),
+                get=waiting(get, WaitRecord() if wait else None),
             )
         )
     if not loops:
         for statement in after:
             cg.add_statement(statement)
-    return create(ast.Name, id=name, ctx=ast.Load()) if read else TensorMemoryValue(tm)
+    if read:
+        return create(ast.Name, id=name, ctx=ast.Load())
+    held = (onto is not None and onto.held) or (task and ring is None)
+    return TensorMemoryValue(tm, held)
 
 
 def _stage_call(

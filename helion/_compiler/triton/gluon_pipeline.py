@@ -194,7 +194,6 @@ def sink_waits(
             moved += record.counter is not None and _stored_names(
                 block[at + moved : at + moved + 1]
             ) == _names(cast("ast.Call", wait).args[record.counter])
-            moved += record.freed and _frees(block[at + moved : at + moved + 1], wait)
             guards = {target.id}.union(*map(_names, wait.args if wait else []))
             stop = next(
                 (
@@ -243,20 +242,6 @@ def sink_waits(
             else:
                 block[at:stop] = [*block[at + moved : stop], *moving]
             sunk.update(map(id, moving))
-
-
-def _frees(statements: list[ast.stmt], wait: ast.Call | None) -> bool:
-    """Whether ``statements`` is the free of a barrier ``wait`` waits on
-    (``gluon_ops.WaitRecord.freed``)."""
-    return (
-        wait is not None
-        and len(statements) == 1
-        and isinstance(st := statements[0], ast.Expr)
-        and isinstance(call := st.value, ast.Call)
-        and _is_tl_call(call, frozenset(["acc_free"]), _MODULES)
-        and len(wait.args) > 1
-        and bool(_names(call) & _names(wait.args[1]))
-    )
 
 
 # The body's on-chip writes, which wait for nothing but their own stores.

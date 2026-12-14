@@ -3484,7 +3484,19 @@ class TestGluonRing(TestCase):
                     num_stages=stages,
                 )
                 self.assertEqual(code.count("KEEP=True"), 4 if shared else 0)
-                self.assertNotRegex(code, r"tmem_dot\(.*, True(, KEEP=True)?\)\n")
+                # Every MMA asynchronous (``SYNC`` false).
+                from helion._compiler.triton import gluon_ops
+
+                sync = gluon_ops.tmem_dot.arg_names.index("SYNC")  # pyrefly: ignore [missing-attribute]
+                calls = [
+                    c
+                    for c in ast.walk(ast.parse(code))
+                    if isinstance(c, ast.Call)
+                    and isinstance(c.func, ast.Attribute)
+                    and c.func.attr == "tmem_dot"
+                ]
+                self.assertEqual(len(calls), 9)
+                self.assertEqual({ast.unparse(c.args[sync]) for c in calls}, {"False"})
                 self.assertTrue(torch.equal(out, body))
                 safe = torch.where(rows >= 0, rows, 0)
                 keys = cache.float()[safe.clamp(0, 4095).long()]
@@ -3530,7 +3542,12 @@ class TestGluonRing(TestCase):
                 )
                 producer = code.split("def _helion_paged_logits_producer0(")[1]
                 producer = producer.split("\ndef ")[0]
-                self.assertRegex(producer, r"= tl\.load\(pages \+ ")
+                # The next key step's pages load at the top of each step, the
+                # first step's ahead of the key loop.
+                head, keys = producer.split("for offset_1 in ")
+                self.assertRegex(head, r"load_ahead0 = tl\.load\(pages \+ ")
+                self.assertRegex(keys, r"load_ahead0 = tl\.load\(pages \+ ")
+                self.assertIn("load = load_taken0\n", keys)
                 self.assertEqual(producer.count("GATHER=True"), 1)
                 torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
@@ -3562,7 +3579,13 @@ class TestGluonRing(TestCase):
         )
         gated = code.split("def _helion_routed_attention_producer1(")[1]
         gated = gated.split("\ndef ")[0]
-        self.assertRegex(gated, r"= tl\.load\(picks \+ ")
+        # The index read follows the producer's wait for the first root (no
+        # load ahead of it).
+        self.assertNotIn("_ahead", gated)
+        self.assertLess(
+            gated.index("tile_dependency_root_barrier_wait"),
+            gated.index("= tl.load(picks + "),
+        )
         self.assertEqual(gated.count("GATHER=True"), 1)
         valid = (rows < 4096)[..., None]
         keys = cache.float()[rows.clamp(0, 4095).long()] * valid
