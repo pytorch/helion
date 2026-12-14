@@ -1451,9 +1451,11 @@ OUT_RING = frozenset(["w_o"])
 OUT_HC_RING = OUT_RING | frozenset(["h_wd_c", "h_y_c", "h_wu_p", "h_tvec", "h_router"])
 
 
-def _mk_config(ring, stages, warps=4, pipe=0, pipeline="dynamic"):
+def _mk_config(
+    ring, stages, warps=4, pipe=0, pipeline="dynamic", worker_registers=None
+):
     """``pipe`` > 0: the K loops of the ring roots pipeline their pointer loads ``pipe`` - 1 steps deep
-    (default: ``stages`` - 1)."""
+    (default: ``stages`` - 1).  ``worker_registers``: the ring workers' setmaxnreg budgets (default: the rule's)."""
 
     def mk_config(bound) -> helion.Config:
         fields = ring_config_fields(bound, ring, warp_specialize="root_loops")
@@ -1467,6 +1469,8 @@ def _mk_config(ring, stages, warps=4, pipe=0, pipeline="dynamic"):
                 pipe if (w and g not in grid.grid_groups) else 0
                 for g, w in zip(groups, ws, strict=True)
             ]
+        if worker_registers is not None:
+            extra["worker_registers"] = list(worker_registers)
         return helion.Config(
             indexing=fields["indexing"],
             pid_type="persistent_blocked",
@@ -1497,11 +1501,16 @@ front_config = _mk_config(
     warps=FRONT_WARPS,
     pipeline=os.environ.get("Q38_QSA_FPIPELINE", "dynamic"),
 )
+# (the wide front's two producers at 48 registers, not the rule's 40: at 40, with the F38 store layouts, ptxas spills
+# one more entry value (stack 8 -> 16 B) and reloads it in the body's inner loops: B=8 131K / 256K front 128.3 / 160.1
+# us/layer vs 126.6 / 159.1 before F38; at 48 (or 56) none spills: 125.7 / 158.2; B=4 / 6 131K unchanged or better
+# (78.5 -> 78.4, 116.8 -> 116.2); 64 spills again; 12-14, GB300, ABAB x2)
 front_config_wide = _mk_config(
     FRONT_RING,
     _env("Q38_QSA_FSTAGES_WIDE", "4"),
     warps=FRONT_WARPS,
     pipeline=os.environ.get("Q38_QSA_FPIPELINE_WIDE", "static"),
+    worker_registers=[_env("Q38_QSA_FWREGS_WIDE", "48")] * 2,
 )
 out_config = _mk_config(OUT_RING, _env("Q38_QSA_OSTAGES", "5"))
 out_config_wide = _mk_config(OUT_RING, _env("Q38_QSA_OSTAGES_WIDE", "4"))
