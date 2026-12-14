@@ -24,6 +24,7 @@ from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import panel_mm
+from helion._testing.gluon_kernels import row_keys_attention
 from helion._testing.gluon_kernels import split_k_mm
 import helion.language as hl
 
@@ -475,6 +476,22 @@ def _asm(
     jit = next(v for v in fn.__globals__.values() if isinstance(v, JITFunction))
     (compiled,) = jit.device_caches[args[0].device.index][0].values()
     return compiled.asm, out
+
+
+def _row_attention(
+    keys: torch.Tensor, valid: torch.Tensor, q: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """Each row's attention over its keys ([rows, keys, d]; ``valid``: which
+    count, the others' scores -inf), the keys' transpose times the
+    probabilities, divided by their sum ([rows, d, heads])."""
+    keys = keys.to(dtype).float()
+    scores = torch.einsum("rpd,rhd->rph", keys, q.float())
+    scores = torch.where(valid[..., None], scores, float("-inf"))
+    top = scores.amax(1, keepdim=True)
+    prob = torch.exp2(scores - torch.where(top == float("-inf"), 0.0, top))
+    total = prob.sum(1)
+    acc = torch.einsum("rpd,rph->rdh", keys, prob.to(dtype).float())
+    return acc / torch.where(total > 0, total, 1.0)[:, None, :]
 
 
 @skipUnlessGluon()
@@ -984,6 +1001,31 @@ class TestGluon(TestCase):
         )
         self.assertRegex(code, r"tmem_dot\([^\n]*, True\)")
         torch.testing.assert_close(out, x.float() @ y.float(), rtol=1e-2, atol=1e-1)
+
+    def test_pipelined_load_read_in_both_orders(self) -> None:
+        # A pipelined pointer load MMAs read as it is and transposed (the keys
+        # of the scores and of P V) is one NVMMA slot both read in place:
+        # tcgen05 reads bf16 and fp8 either way; no register restage.
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            cache = (torch.randn(64 * 128, 128, device=DEVICE) / 4).to(dtype)
+            q = (torch.randn(64, 16, 128, device=DEVICE) / 4).to(dtype)
+            with self.subTest(dtype=dtype):
+                asm, out = _asm(
+                    row_keys_attention,
+                    (cache, q),
+                    block_sizes=[8],
+                    num_stages=3,
+                    indexing="pointer",
+                )
+                self.assertIn("memdesc<2x128x128x", asm["ttgir"])
+                self.assertNotRegex(
+                    asm["ttgir"], r"local_alloc %\S+ : \(tensor<128x128x"
+                )
+                keys = cache.float().view(64, 128, 128)
+                expected = _row_attention(
+                    keys, torch.ones(64, 128, dtype=torch.bool, device=DEVICE), q, dtype
+                )
+                torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
 
     def test_split_k(self) -> None:
         # Triton's axis info of a comparison: the split's bound (a multiple of the

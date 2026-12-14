@@ -763,6 +763,31 @@ def gathered_attention(
     backend="gluon",
     ignore_warnings=[helion.exc.FastMathUnused],
 )
+def row_keys_attention(cache: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    """Attention a query row a step over its own 128 key rows (``cache``:
+    [rows * 128, d]), read by one MMA as they are and by another transposed
+    (the scores, then the keys' transpose times the probabilities)."""
+    rows, heads, d = q.size()
+    out = torch.empty([rows, d, heads], dtype=torch.float32, device=q.device)
+    for tile_t in hl.tile(rows):
+        for tile_r in hl.tile(tile_t.begin, tile_t.end, block_size=1):
+            row = tile_r.begin
+            keys = hl.load(
+                cache,
+                [(row * 128 + hl.arange(128)).unsqueeze(1), hl.arange(d).unsqueeze(0)],
+            )
+            scores = hl.dot(keys, q[row, :, :].T, out_dtype=torch.float32)
+            prob = torch.exp2(scores - torch.amax(scores, dim=0).unsqueeze(0))
+            acc = hl.dot(keys.T, prob.to(cache.dtype), out_dtype=torch.float32)
+            out[row, :, :] = acc / torch.sum(prob, dim=0).unsqueeze(0)
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    backend="gluon",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
 def paired_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Flash attention a pair of 64-key blocks a step (``k`` / ``v``:
     [pairs, 2, 64, d]): both scores, one online-softmax rescale, then both P V
