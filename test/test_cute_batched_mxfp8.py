@@ -2900,6 +2900,49 @@ def _entry_ir(
     return str(compiled.ir_module)
 
 
+def test_initial_operand_probes_require_a_nonempty_k_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trace both first-stage probes and compare their guard to the actual K loop bound."""
+    pipeline = pytest.importorskip("cutlass.pipeline")
+    ir = pytest.importorskip("cutlass._mlir.ir")
+    arith = pytest.importorskip("cutlass._mlir.dialects.arith")
+    scf = pytest.importorskip("cutlass._mlir.dialects.scf")
+    probes = ("producer_try_acquire", "consumer_try_wait")
+    verified = set()
+
+    def check(probe: Callable[..., object]) -> Callable[..., object]:
+        k_count = None
+
+        def traced(*args: object, **kwargs: object) -> object:
+            nonlocal k_count
+            block = ir.InsertionPoint.current.block
+            guard = block.owner.opview
+            assert isinstance(guard, scf.IfOp) and block == guard.then_block
+            condition = guard.condition.owner.opview
+            assert isinstance(condition, arith.CmpIOp)
+            if condition.predicate.value == int(arith.CmpIPredicate.sgt):
+                zero = condition.rhs.owner.opview
+                assert isinstance(zero, arith.ConstantOp) and zero.value.value == 0
+                k_count = ir.Value(condition.lhs)
+            else:
+                # The lookahead probe is inside the loop that uses these stages.
+                assert condition.predicate.value == int(arith.CmpIPredicate.slt)
+                loop = guard.parent.opview
+                assert isinstance(loop, scf.ForOp)
+                assert ir.Value(loop.upperBound) == k_count == ir.Value(condition.rhs)
+                verified.add(probe.__name__)
+            return probe(*args, **kwargs)
+
+        return traced
+
+    cls = pipeline.PipelineTmaUmma
+    for name in probes:
+        monkeypatch.setattr(cls, name, check(getattr(cls, name)))
+    _entry_ir(_plan("k_prefix", (), K_SHAPE), "k_prefix", K_SHAPE)
+    assert verified == set(probes)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize(
     ("value", "policies"),
