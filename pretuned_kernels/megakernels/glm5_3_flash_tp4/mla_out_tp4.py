@@ -55,6 +55,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
+from pretuned_kernels.megakernels._sparse_mla import split as sparse_split
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes
@@ -103,53 +104,31 @@ def attention_split(
     p_scale,
     window=None,
 ) -> None:
-    """Row ``token``'s sparse MLA over its picks ``split`` * ``split_n`` onward
-    (one block, no online rescaling; swapped operands): the split's output
-    (latent-major, BF16) into ``att_ws`` and its log2-sum-exp2 into ``lse_ws``.
-    P goes to E4M3 scaled by ``p_scale`` against the FP8 latent (divided out).
-    ``sizes``: the kernel's specialized (top-k width, latent width). ``window``:
-    the rows are several requests' (``_common.window_rows``, ``window`` tokens a
-    request): the top-k row is the token's dense row, a dead lane picks nothing
-    (zero output, log2-sum-exp2 -inf)."""
+    """Row ``token``'s sparse MLA split (``_sparse_mla.split``: its picks ``split``
+    * ``split_n`` onward, unused picks masked) into ``att_ws`` (latent-major, BF16)
+    and ``lse_ws``. ``sizes``: the kernel's specialized (top-k width, latent
+    width). ``window``: the rows are several requests' (``_common.window_rows``,
+    ``window`` tokens a request; a live lane's): its top-k row is the token's dense
+    row."""
     top_k, kv_lora = sizes
-    sp_q = hl.load(q, [token, ALL, ALL])
-    cols = split * split_n + hl.arange(split_n)
-    if window is None:
-        slot = hl.load(topk, [token, cols], extra_mask=cols < top_k)
-        valid = (slot >= 0) & (cols < top_k)
-    else:
-        listed = (cols < top_k) & ((cols * 0 + token % 8) < window)
-        slot = hl.load(
-            topk, [(token // 8) * window + token % 8, cols], extra_mask=listed
-        )
-        valid = (slot >= 0) & listed
-    safe = torch.where(valid, slot, 0)
-    key = hl.load(
+    row = token if window is None else (token // 8) * window + token % 8
+    out_t, lse = sparse_split(
+        q,
+        token,
         kv_cache,
-        [safe.unsqueeze(1), hl.arange(kv_lora).unsqueeze(0)],
-        extra_mask=valid.unsqueeze(1),
+        topk,
+        row,
+        split,
+        split_n=split_n,
+        top_k=top_k,
+        kv_lora=kv_lora,
+        rope_dim=0,
+        scale_log2=scale_log2,
+        p_scale=p_scale,
+        mask_unused=True,
     )
-    scores = hl.dot(key, sp_q.T, out_dtype=torch.float32)
-    scores = torch.where(valid.unsqueeze(1), scores * scale_log2, float("-inf"))
-    sp_max = torch.amax(scores, dim=0)
-    safe_max = torch.where(sp_max == float("-inf"), 0.0, sp_max)
-    prob = torch.exp2(scores - safe_max.unsqueeze(0))
-    sp_sum = torch.sum(prob, dim=0)
-    acc = hl.dot(
-        key.T, (prob * p_scale).to(torch.float8_e4m3fn), out_dtype=torch.float32
-    )
-    seen = sp_sum > 0.0
-    safe_sum = torch.where(seen, sp_sum, 1.0)
-    hl.store(
-        att_ws,
-        [split, token, ALL, ALL],
-        (acc / (p_scale * safe_sum.unsqueeze(0))).to(torch.bfloat16),
-    )
-    hl.store(
-        lse_ws,
-        [split, token, ALL],
-        torch.where(seen, safe_max + torch.log2(safe_sum), float("-inf")),
-    )
+    hl.store(att_ws, [split, token, ALL, ALL], out_t.to(torch.bfloat16))
+    hl.store(lse_ws, [split, token, ALL], lse)
 
 
 def lanes_picks(topk, tile, split, split_n, sizes):
