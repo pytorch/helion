@@ -79,6 +79,7 @@ from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import float_literal
 from .tcgen05.pointwise_epilogue import PointwiseInputSpec
 from .tcgen05.pointwise_epilogue import lower_pointwise_to_tensorssa
+from .tcgen05.pointwise_epilogue import silu_div_step_template
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 
 if TYPE_CHECKING:
@@ -126,11 +127,15 @@ _FLOAT_CAST_TYPES = {
 }
 
 
-def _round_epilogue_expression(template: str, dtype: torch.dtype | None) -> str:
+def _round_epilogue_expression(
+    template: str, dtype: torch.dtype | None, *, packed_bf16: bool = False
+) -> str:
     """Keep each low-precision FX result's rounding before later FP32 math."""
     if dtype not in (torch.float16, torch.bfloat16):
         return template
     assert dtype is not None
+    if packed_bf16 and dtype is torch.bfloat16:
+        return f"_cute_bf16_roundtrip_f32x2({template})"
     return f"({template}).to({_FLOAT_CAST_TYPES[dtype]}).to(cutlass.Float32)"
 
 
@@ -180,14 +185,16 @@ def _floating_cast_step(
     cast_operand = _auxiliary_cast_operand(node)
     if cast_operand is None:
         return None
-    operand, _source_dtype, dtype = cast_operand
+    operand, source_dtype, dtype = cast_operand
     # Tensor-core epilogues compute in FP32. A conversion through the requested
     # type retains the explicit rounding without changing subsequent math's
     # compute type. The final store still performs its own target conversion.
     template = (
         "{inner}.to(cutlass.Float32)"
         if dtype is torch.float32
-        else _round_epilogue_expression("{inner}", dtype)
+        else _round_epilogue_expression(
+            "{inner}", dtype, packed_bf16=source_dtype is torch.float32
+        )
     )
     return _UnaryOp(op_name=f"to_{dtype}", template=template), operand
 
@@ -726,16 +733,6 @@ _SIGMOID_TEMPLATE = SIGMOID_TEMPLATE.format(x="{inner}")
 # resolves to a single SSA name (no source-size blowup).
 # ``x * sigmoid(x)``: the sigmoid contract, with or without ``fast_math``.
 _SILU_SIGMOID_TEMPLATE = f"(({{inner}}) * {_SIGMOID_TEMPLATE})"
-# ``x / (1 + exp(-x))`` without ``fast_math``: packed ``_exp_f32x2_parts_ptx``
-# plus conditional ``d > 2**126`` scaling and ``rcp.approx.ftz`` matching
-# ``div.full.f32`` bit for bit (or ``x / d`` under ``exact_div=True`` for
-# ``Settings.cute_exact_division`` / ``div.rn.f32``).
-_SILU_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner})"
-_SILU_EXACT_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, exact_div=True)"
-# ``x / (1 + exp(-x))`` under ``fast_math``: the pointwise quotient is
-# ``div.approx.ftz``, the product with ``rcp.approx.ftz`` of the
-# ``ex2.approx.ftz`` denominator (``_silu_step``).
-_SILU_FAST_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, fastmath=True)"
 
 
 def _add_const_template(scalar: float) -> str:
@@ -2430,21 +2427,12 @@ def _silu_step(*, division: bool) -> _UnaryOp:
     settings = CompileEnvironment.current().settings
     if not division:
         template = _SILU_SIGMOID_TEMPLATE
-    elif settings.fast_math:
-        # ``_cute_silu_exact_f32x2(..., fastmath=True)`` uses mul/ex2/add/rcp/mul
-        # with no explicit FMA, so it already obeys ``fp_contraction=False`` and
-        # matches pointwise ``div.approx.ftz``.
-        template = _SILU_FAST_DIVISION_TEMPLATE
-    elif not settings.fp_contraction:
-        # Non-fast ``_cute_silu_exact_f32x2`` emits an explicit
-        # ``fma_packed_f32x2`` for ``1 + exp(-x)`` that ``-fma=0`` does not
-        # split; keep plain separate ops so ``fp_contraction=False`` matches
-        # the pointwise lowering.
-        template = "(({inner}) / (1.0 + cute.math.exp(-({inner}))))"
-    elif settings.cute_exact_division:
-        template = _SILU_EXACT_DIVISION_TEMPLATE
     else:
-        template = _SILU_DIVISION_TEMPLATE
+        template = silu_div_step_template(
+            fast_math=settings.fast_math,
+            exact_division=settings.cute_exact_division,
+            fp_contraction=settings.fp_contraction,
+        ).replace("{x}", "{inner}")
     return _UnaryOp(op_name="silu", template=template, transcendental=True)
 
 
@@ -2688,6 +2676,7 @@ def _classify_select(
     depth: int,
     memo: dict[tuple[torch.fx.Node, bool], _TensorExpr | None],
     max_depth: int | None = 32,
+    allow_colvec_pointwise: bool = False,
     colvec_mode: bool = False,
 ) -> _TensorExpr | None:
     """``where(cond, a, b)`` inside an expression: ``cond`` a boolean tensor
@@ -2714,6 +2703,7 @@ def _classify_select(
             depth=depth + 1,
             memo=memo,
             max_depth=max_depth,
+            allow_colvec_pointwise=allow_colvec_pointwise,
             colvec_mode=colvec_mode,
         )
 
@@ -2965,11 +2955,13 @@ def _expr_runtime_dtype(
         # ``store_epilogue`` materializes column vectors either as a per-row
         # scalar or as a full TensorSSA fragment depending on the config's
         # epilogue tile geometry, so general PointwiseLowering declines any
-        # expression containing a column-vector leaf (fast-path float colvec
-        # ops remain supported).
+        # expression containing a column-vector leaf unless the caller always
+        # materializes colvecs as TensorSSA fragments (e.g. ``dual_b_epilogue``).
         return None
     if isinstance(expr, _CurrentTensorExpr):
         return expr.actual_dtype, True
+    if isinstance(expr, _SecondCarrierTensorExpr):
+        return torch.float32, True
     if isinstance(expr, _RuntimeScalarExpr):
         return torch.float32, False
     if isinstance(expr, _AuxiliaryTensorLoadExpr):
@@ -3348,6 +3340,7 @@ def _classify_auxiliary_tensor_expr_fast(
             depth=depth,
             memo=memo,
             max_depth=max_depth,
+            allow_colvec_pointwise=allow_colvec_pointwise,
             colvec_mode=colvec_mode,
         )
     if (
@@ -3594,6 +3587,13 @@ def _carrier_tile_index_nodes(
                 ):
                     continue
                 init = cur.args[0] if cur.args else None
+                while (
+                    isinstance(init, torch.fx.Node)
+                    and init.op == "call_function"
+                    and init.target is _tracing_ops._phi
+                    and init.args
+                ):
+                    init = init.args[0]
                 if not isinstance(init, torch.fx.Node):
                     continue
                 shape_arg = init.args[0] if init.args else None
@@ -3616,6 +3616,13 @@ def _carrier_tile_index_nodes(
         target = cur_opt.target
         if target is _tracing_ops._phi:
             init = cur_opt.args[0] if cur_opt.args else None
+            while (
+                isinstance(init, torch.fx.Node)
+                and init.op == "call_function"
+                and init.target is _tracing_ops._phi
+                and init.args
+            ):
+                init = init.args[0]
             if not isinstance(init, torch.fx.Node):
                 return None
             shape_arg = init.args[0] if init.args else None
@@ -4066,6 +4073,7 @@ def analyze_tcgen05_dual_acc_epilogue_chain(
         carrier_global_shape=output_global_shape,
         depth=0,
         memo=memo,
+        allow_colvec_pointwise=True,
     )
     if expr is None or not _tensor_expr_contains_current(expr):
         return None

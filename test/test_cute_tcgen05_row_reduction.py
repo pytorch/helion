@@ -904,8 +904,8 @@ def test_colvec_relu_materializes_tensor_ssa_and_unsqueeze_dces() -> None:
     """Non-scalar-safe colvec unary ops (``relu``, both under and above the
     broadcast) materialize their colvec leaf to TensorSSA on single-row
     fragments (and stay accepted on bm=64 too) instead of binding scalars into
-    cute.where; rank-0 scalar ``relu(scale[()])`` is declined; pre-K-loop
-    ``r.unsqueeze(-1)`` DCEs its prologue rsqrt."""
+    cute.where; rank-0 scalar ``relu(scale[()])`` lowers via ``cute.arch.fmax``;
+    pre-K-loop ``r.unsqueeze(-1)`` DCEs its prologue rsqrt."""
     m, k, n = 1024, 512, 1024
     h = torch.empty((m, k), dtype=torch.bfloat16)
     ss = torch.empty((m,), dtype=torch.float32)
@@ -914,16 +914,16 @@ def test_colvec_relu_materializes_tensor_ssa_and_unsqueeze_dces() -> None:
     wf_t = torch.empty((k, n), dtype=torch.bfloat16)
 
     bound_r0 = _rank0_scalar_relu_epilogue._bind_isolated((h, scale, wf_t))
-    with pytest.raises(exc.BackendUnsupported):
-        _code(
-            bound_r0,
-            block_sizes=[256, 256, 128],
-            pid_type="persistent_interleaved",
-            tcgen05_persistence_model="static_persistent",
-            tcgen05_cluster_m=2,
-            tcgen05_cluster_n=1,
-            tcgen05_ab_stages=3,
-        )
+    code_r0 = _code(
+        bound_r0,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    assert "cute.arch.fmax(" in code_r0, code_r0
 
     for bound_relu in (
         _colvec_relu_epilogue._bind_isolated((h, ss, wf_t)),

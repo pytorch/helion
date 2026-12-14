@@ -129,6 +129,7 @@ _PLAN_KINDS = frozenset(
     }
 )
 _PLAN_INDEX_KEYS = ("lhs_idx", "rhs_idx", "d_idx", "c_idx")
+_PLAN_INDEX_LIST_KEYS = ("lhs_member_idxs", "rhs_member_idxs")
 # Calls (by their last name) a statement may make and still be emitted once per
 # root: value conversions and view constructions without effects.
 _PURE_CALLS = frozenset(
@@ -476,52 +477,77 @@ def _read_before_assigned(stmts: Sequence[ast.stmt], assigned: set[str]) -> set[
     return early
 
 
+def _per_root_copy(
+    root: int,
+    stmt: ast.stmt,
+    renames: _Renames,
+    loop_reads: frozenset[str],
+    *,
+    scope_compound: bool = False,
+) -> ast.stmt:
+    """Emit one root's copy of ``stmt`` with its assigned names renamed per
+    root (``<name>_r<root>``).  Checks loop-carried and read-before-assigned
+    hazards.  When ``scope_compound`` is True (independent single-root drain),
+    updates ``renames.tensor`` / ``renames.layout``, clears assignment poison,
+    and scopes compound warm-up locals out of ``renames[root]``."""
+    targets = _assigned_names(stmt)
+    if loop_reads.intersection(targets):
+        raise _Refused(
+            "a per-root value carried across a merged loop's iterations: "
+            + ", ".join(sorted(loop_reads.intersection(targets)))
+        )
+    if not isinstance(stmt, ast.Assign) and (
+        early := set(targets) & _read_before_assigned([stmt], set())
+    ):
+        # Renamed as a whole, the block would read the root's copy of
+        # such a name before anything binds it.
+        raise _Refused(
+            "a warm-up block reads a name before it assigns it: "
+            + ", ".join(sorted(early))
+        )
+    if scope_compound and isinstance(stmt, ast.Assign):
+        reads = set(_reads(stmt))
+        if reads & renames.tensor:
+            renames.tensor.update(targets)
+        elif reads & renames.layout or any(
+            isinstance(node, ast.Call) and _call_name(node) in _LAYOUT_CALLS
+            for node in ast.walk(stmt)
+        ):
+            renames.layout.update(targets)
+    incoming = dict(renames[root]) if scope_compound else None
+    for name in targets:
+        if name not in renames.split[root]:
+            renames.split[root][name] = renames.fresh(f"{name}_r{root}")
+    fresh = {name: renames.split[root][name] for name in targets}
+    if isinstance(stmt, ast.Assign):
+        value = cast("ast.expr", _renamed(stmt.value, renames[root]))
+        renamed_targets = [cast("ast.expr", _renamed(t, fresh)) for t in stmt.targets]
+        renames[root].update(fresh)
+        if scope_compound:
+            renames.poisoned[root].difference_update(targets)
+        return ast.copy_location(
+            ast.Assign(targets=renamed_targets, value=value, type_comment=None), stmt
+        )
+    renames[root].update(fresh)
+    emitted = cast("ast.stmt", _renamed(stmt, renames[root]))
+    if scope_compound and not isinstance(stmt, ast.Expr):
+        assert incoming is not None
+        for name in set(renames[root]) - set(incoming):
+            renames[root].pop(name, None)
+            renames.poisoned[root].add(name)
+    return emitted
+
+
 def _per_root_copies(
     originals: Sequence[ast.stmt], renames: _Renames, loop_reads: frozenset[str]
 ) -> list[ast.stmt]:
     """One copy of the statement per root, the names it assigns renamed per
     root (``<name>_r<root>``, unique in the merged module, one copy per name
-    and root), so later statements read the root's own copy.  An
-    assignment's value reads the names as they stood before it; a warm-up
-    block reads its own locals, each after the block assigns it (a block
-    that may read one first refuses the merge).  Inside a merged loop a
-    per-root name that an iteration reads before assigning it would carry a
-    value from one iteration into the next under two names, so that refuses
-    the merge."""
-    out: list[ast.stmt] = []
-    for root, stmt in enumerate(originals):
-        targets = _assigned_names(stmt)
-        if loop_reads.intersection(targets):
-            raise _Refused(
-                "a per-root value carried across a merged loop's iterations: "
-                + ", ".join(sorted(loop_reads.intersection(targets)))
-            )
-        if not isinstance(stmt, ast.Assign) and (
-            early := set(targets) & _read_before_assigned([stmt], set())
-        ):
-            # Renamed as a whole, the block would read the root's copy of
-            # such a name before anything binds it.
-            raise _Refused(
-                "a warm-up block reads a name before it assigns it: "
-                + ", ".join(sorted(early))
-            )
-        for name in targets:
-            if name not in renames.split[root]:
-                renames.split[root][name] = renames.fresh(f"{name}_r{root}")
-        fresh = {name: renames.split[root][name] for name in targets}
-        if isinstance(stmt, ast.Assign):
-            value = cast("ast.expr", _renamed(stmt.value, renames[root]))
-            targets = [cast("ast.expr", _renamed(t, fresh)) for t in stmt.targets]
-            renames[root].update(fresh)
-            out.append(
-                ast.copy_location(
-                    ast.Assign(targets=targets, value=value, type_comment=None), stmt
-                )
-            )
-        else:
-            renames[root].update(fresh)
-            out.append(cast("ast.stmt", _renamed(stmt, renames[root])))
-    return out
+    and root), so later statements read the root's own copy."""
+    return [
+        _per_root_copy(root, stmt, renames, loop_reads)
+        for root, stmt in enumerate(originals)
+    ]
 
 
 def _merge_blocks(
@@ -531,83 +557,108 @@ def _merge_blocks(
 ) -> list[ast.stmt]:
     """Align the roots' statement lists: a statement every root renders alike
     is emitted once; one that differs is emitted per root when that is safe.
+    When roots have different counts of pure per-root assignments or cache
+    warm-ups (e.g. a K-parts root partitioning ``P`` operand pairs beside a
+    single-K GEMM root), those safe per-root statements drain independently
+    while shared or effectful statements remain aligned across all roots.
     ``loop_reads``: the names the enclosing merged loops carry from one
     iteration into the next (``_live_in``)."""
-    count = len(blocks[0])
-    if any(len(block) != count for block in blocks):
-        raise _Refused("the roots differ in statement structure")
+    num_roots = len(blocks)
+    cursors = [0] * num_roots
     out: list[ast.stmt] = []
-    for index in range(count):
-        originals = [block[index] for block in blocks]
-        for root, stmt in enumerate(originals):
-            _refuse_poisoned_reads(stmt, renames, root)
-        versions = [
-            cast("ast.stmt", _renamed(stmt, renames[root]))
-            for root, stmt in enumerate(originals)
-        ]
-        if len({ast.dump(version) for version in versions}) == 1:
-            if set(_reads(originals[0])) & renames.tensor:
-                # A view of a tensor every root reads alike (``x``) is still
-                # a value of the roots' tensors.
-                renames.tensor.update(_assigned_names(originals[0]))
-            out.append(versions[0])
-        elif all(_per_root_assignment(version) for version in versions):
-            # A per-root value (an extent, a view of the root's operand, its
-            # operand layouts): one copy per root under renamed targets.  A
-            # value read from the root's own tensors stays the root's own
-            # however it is built (``thr_mma.partition_C(gC)``, the TMA
-            # tiles); one built from the operand layouts alone is a layout.
-            reads = {name for stmt in originals for name in _reads(stmt)}
-            assigned = [name for stmt in originals for name in _assigned_names(stmt)]
-            if reads & renames.tensor:
-                renames.tensor.update(assigned)
-            elif reads & renames.layout or any(
-                isinstance(node, ast.Call) and _call_name(node) in _LAYOUT_CALLS
-                for stmt in originals
-                for node in ast.walk(stmt)
-            ):
-                renames.layout.update(assigned)
-            out.extend(_per_root_copies(originals, renames, loop_reads))
-        elif (
-            merged := _merge_compound(originals, versions, renames, loop_reads)
-        ) is not None:
-            out.extend(merged)
-        elif (
-            isinstance(originals[0], (ast.Assign, ast.Expr))
-            and len({ast.dump(stmt) for stmt in originals}) == 1
-            and (differing := renames.differing(originals[0]))
-            and differing <= renames.layout
-            and not set(_reads(originals[0])) & renames.tensor
-            and (
-                isinstance(originals[0], ast.Expr)
-                or not _calls_a_method_of(originals[0], differing)
+    while any(cursors[r] < len(blocks[r]) for r in range(num_roots)):
+        all_active = all(cursors[r] < len(blocks[r]) for r in range(num_roots))
+        if all_active:
+            originals = [blocks[r][cursors[r]] for r in range(num_roots)]
+            for root, stmt in enumerate(originals):
+                _refuse_poisoned_reads(stmt, renames, root)
+            versions = [
+                cast("ast.stmt", _renamed(stmt, renames[root]))
+                for root, stmt in enumerate(originals)
+            ]
+            same_remaining = (
+                len({len(blocks[r]) - cursors[r] for r in range(num_roots)}) == 1
             )
-        ):
-            if _calls_a_method_of(originals[0], differing):
-                # ``tiled_mma.set(...)``: each root's own layout object.
-                out.extend(versions)
-            else:
-                # One statement that differs only through the roots' operand
-                # layouts, of one size: ``smem_a = alloc_smem(BFloat16,
-                # cute.cosize(sA_layout.outer))``, the AB pipeline over the
-                # transaction bytes of a stage, the cluster-wide barrier
-                # arrive.  The roots share the first one.
+            aligned = True
+            if len({ast.dump(version) for version in versions}) == 1:
+                if set(_reads(originals[0])) & renames.tensor:
+                    renames.tensor.update(_assigned_names(originals[0]))
                 out.append(versions[0])
-        elif all(_warm_up_only(version) for version in versions):
-            # A cache warm-up of each root's own operands (its descriptors,
-            # its first L2 lines): one copy per root, its locals renamed.
-            incoming = [dict(maps) for maps in renames]
-            out.extend(_per_root_copies(originals, renames, loop_reads))
-            if not isinstance(originals[0], ast.Expr):
-                _compound_locals(incoming, renames)
-        else:
-            raise _Refused(
-                "the roots differ in a statement with effects: "
-                + ast.unparse(versions[0]).splitlines()[0][:120]
+            elif same_remaining and all(
+                _per_root_assignment(version) for version in versions
+            ):
+                reads = {name for stmt in originals for name in _reads(stmt)}
+                assigned = [
+                    name for stmt in originals for name in _assigned_names(stmt)
+                ]
+                if reads & renames.tensor:
+                    renames.tensor.update(assigned)
+                elif reads & renames.layout or any(
+                    isinstance(node, ast.Call) and _call_name(node) in _LAYOUT_CALLS
+                    for stmt in originals
+                    for node in ast.walk(stmt)
+                ):
+                    renames.layout.update(assigned)
+                out.extend(_per_root_copies(originals, renames, loop_reads))
+            elif (
+                merged := _merge_compound(originals, versions, renames, loop_reads)
+            ) is not None:
+                out.extend(merged)
+            elif (
+                isinstance(originals[0], (ast.Assign, ast.Expr))
+                and len({ast.dump(stmt) for stmt in originals}) == 1
+                and (differing := renames.differing(originals[0]))
+                and differing <= renames.layout
+                and not set(_reads(originals[0])) & renames.tensor
+                and (
+                    isinstance(originals[0], ast.Expr)
+                    or not _calls_a_method_of(originals[0], differing)
+                )
+            ):
+                if _calls_a_method_of(originals[0], differing):
+                    out.extend(versions)
+                else:
+                    out.append(versions[0])
+            elif same_remaining and all(_warm_up_only(version) for version in versions):
+                incoming = [dict(maps) for maps in renames]
+                out.extend(_per_root_copies(originals, renames, loop_reads))
+                if not isinstance(originals[0], ast.Expr):
+                    _compound_locals(incoming, renames)
+            else:
+                aligned = False
+            if aligned:
+                for root, stmt in enumerate(originals):
+                    if isinstance(stmt, ast.Assign):
+                        renames.poisoned[root].difference_update(_assigned_names(stmt))
+                    cursors[root] += 1
+                continue
+        remaining = [len(blocks[r]) - cursors[r] for r in range(num_roots)]
+        min_rem = min(remaining)
+        drainable: list[int] = []
+        for root in range(num_roots):
+            if remaining[root] <= 0:
+                continue
+            stmt = blocks[root][cursors[root]]
+            _refuse_poisoned_reads(stmt, renames, root)
+            version = cast("ast.stmt", _renamed(stmt, renames[root]))
+            if _per_root_assignment(version) or _warm_up_only(version):
+                drainable.append(root)
+        longer = [r for r in drainable if remaining[r] > min_rem]
+        to_drain = longer or drainable
+        if not to_drain:
+            if all_active:
+                first_v = cast("ast.stmt", _renamed(blocks[0][cursors[0]], renames[0]))
+                raise _Refused(
+                    "the roots differ in a statement with effects: "
+                    + ast.unparse(first_v).splitlines()[0][:120]
+                )
+            raise _Refused("the roots differ in statement structure")
+        for root in to_drain:
+            stmt = blocks[root][cursors[root]]
+            out.append(
+                _per_root_copy(root, stmt, renames, loop_reads, scope_compound=True)
             )
-        for root, stmt in enumerate(originals):
-            if isinstance(stmt, ast.Assign):
-                renames.poisoned[root].difference_update(_assigned_names(stmt))
+            cursors[root] += 1
     return out
 
 
@@ -867,7 +918,8 @@ def _merge_role_block(
     if any(block.orelse for block in blocks):
         raise _Refused("role block with an else branch")
     bodies = [block.body for block in blocks]
-    positions = set()
+    params_positions: list[int] = []
+    loop_positions: list[int] = []
     for body in bodies:
         params_at = [
             i
@@ -882,15 +934,17 @@ def _merge_role_block(
         ]
         if len(params_at) != 1 or len(loops) != 1 or loops[0] < params_at[0]:
             raise _Refused("role block without one persistent work-tile loop")
-        positions.add((params_at[0], loops[0]))
-    if len(positions) != 1:
-        raise _Refused("the roots differ in role block structure")
-    ((params_at, loop_at),) = positions
+        params_positions.append(params_at[0])
+        loop_positions.append(loops[0])
     planes: list[int] = []
     counts, cluster_m, cluster = _tile_counts(
-        [body[params_at] for body in bodies], constants, planes
+        [body[params_positions[r]] for r, body in enumerate(bodies)],
+        constants,
+        planes,
     )
-    merged = _merge_blocks([body[:params_at] for body in bodies], renames)
+    merged = _merge_blocks(
+        [body[: params_positions[r]] for r, body in enumerate(bodies)], renames
+    )
     merged.append(
         ast.parse(
             f"{params_name} = cutlass.utils.PersistentTileSchedulerParams("
@@ -898,7 +952,13 @@ def _merge_role_block(
         ).body[0]
     )
     merged.extend(
-        _merge_blocks([body[params_at + 1 : loop_at] for body in bodies], renames)
+        _merge_blocks(
+            [
+                body[params_positions[r] + 1 : loop_positions[r]]
+                for r, body in enumerate(bodies)
+            ],
+            renames,
+        )
     )
     advance = [
         f"{sched_name}.advance_to_next_work()",
@@ -906,6 +966,7 @@ def _merge_role_block(
     ]
     root_bodies = []
     for root, body in enumerate(bodies):
+        loop_at = loop_positions[root]
         _refuse_poisoned_reads(body[loop_at], renames, root)
         inner = cast("ast.While", body[loop_at]).body
         if not (
@@ -930,9 +991,17 @@ def _merge_role_block(
     ]
     loop.extend(ast.parse("\n".join(advance)).body)
     merged.append(
-        ast.While(test=cast("ast.While", bodies[0][loop_at]).test, body=loop, orelse=[])
+        ast.While(
+            test=cast("ast.While", bodies[0][loop_positions[0]]).test,
+            body=loop,
+            orelse=[],
+        )
     )
-    merged.extend(_merge_blocks([body[loop_at + 1 :] for body in bodies], renames))
+    merged.extend(
+        _merge_blocks(
+            [body[loop_positions[r] + 1 :] for r, body in enumerate(bodies)], renames
+        )
+    )
     return ast.If(test=blocks[0].test, body=merged, orelse=[]), counts, cluster_m
 
 
@@ -1146,7 +1215,7 @@ def _merge_clc_role_block(
     if any(block.orelse for block in blocks):
         raise _Refused("role block with an else branch")
     bodies = [block.body for block in blocks]
-    positions = set()
+    loop_positions: list[int] = []
     for body in bodies:
         loops = [
             i
@@ -1155,13 +1224,13 @@ def _merge_clc_role_block(
         ]
         if len(loops) != 1:
             raise _Refused("CLC role block without one mailbox work-tile loop")
-        positions.add(loops[0])
-    if len(positions) != 1:
-        raise _Refused("the roots differ in role block structure")
-    ((loop_at,),) = [tuple(positions)]
-    merged = _merge_blocks([body[:loop_at] for body in bodies], renames)
+        loop_positions.append(loops[0])
+    merged = _merge_blocks(
+        [body[: loop_positions[r]] for r, body in enumerate(bodies)], renames
+    )
     inners = []
     for root, body in enumerate(bodies):
+        loop_at = loop_positions[root]
         _refuse_poisoned_reads(body[loop_at], renames, root)
         inner = cast("ast.While", body[loop_at]).body
         if not (
@@ -1192,9 +1261,17 @@ def _merge_clc_role_block(
         *inners[0][len(inners[0]) - tail :],
     ]
     merged.append(
-        ast.While(test=cast("ast.While", bodies[0][loop_at]).test, body=loop, orelse=[])
+        ast.While(
+            test=cast("ast.While", bodies[0][loop_positions[0]]).test,
+            body=loop,
+            orelse=[],
+        )
     )
-    merged.extend(_merge_blocks([body[loop_at + 1 :] for body in bodies], renames))
+    merged.extend(
+        _merge_blocks(
+            [body[loop_positions[r] + 1 :] for r, body in enumerate(bodies)], renames
+        )
+    )
     return ast.If(test=blocks[0].test, body=merged, orelse=[])
 
 
@@ -1252,17 +1329,46 @@ def merge_stage_sources(
     ]
     first = stages[0]
 
-    def by_block_id(names: dict[str, int]) -> list[str]:
-        return sorted(names, key=lambda name: int(name.rsplit("_", 1)[1]))
+    def used_block_ids(stage: _Stage) -> list[str]:
+        referenced = {
+            node.id
+            for fn in (stage.kernel, stage.host)
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Name) and node.id in stage.constants
+        }
+        return sorted(referenced, key=lambda name: int(name.rsplit("_", 1)[1]))
 
-    # Each root's block sizes (its own block ids) map onto the first root's,
-    # which they equal under the tied config.
+    def stage_bk(stage: _Stage) -> int | None:
+        for plan in stage.plans:
+            if plan.get("kind") == "tcgen05_ab_tma" and type(plan.get("bk")) is int:
+                return cast("int", plan["bk"])
+        return None
+
+    # Each root's referenced block sizes map onto the canonical stage's, which
+    # they equal under the tied config. A K-parts root inlines literal ``bk``
+    # so it may carry only ``(bm, bn)`` while single-K roots carry ``(bm, bn, bk)``.
+    base_stage = max(stages, key=lambda stage: len(used_block_ids(stage)))
+    base = used_block_ids(base_stage)
+    base_vals = [base_stage.constants[n] for n in base]
+    base_bk = stage_bk(base_stage)
     maps: list[dict[str, str]] = []
     for stage in stages:
-        mine, base = by_block_id(stage.constants), by_block_id(first.constants)
-        if [stage.constants[n] for n in mine] != [first.constants[n] for n in base]:
+        mine = used_block_ids(stage)
+        mine_vals = [stage.constants[n] for n in mine]
+        my_bk = stage_bk(stage)
+        if base_bk is not None and my_bk is not None and my_bk != base_bk:
             raise _Refused("the roots differ in tile sizes")
-        maps.append(dict(zip(mine, base, strict=True)))
+        if mine_vals == base_vals:
+            maps.append(dict(zip(mine, base, strict=True)))
+        elif (
+            any(plan.get("k_parts") for plan in stage.plans)
+            and len(mine_vals) + 1 == len(base_vals)
+            and mine_vals == base_vals[:-1]
+            and my_bk == base_vals[-1]
+        ):
+            maps.append(dict(zip(mine, base[:-1], strict=True)))
+        else:
+            raise _Refused("the roots differ in tile sizes")
     taken = {
         name
         for stage in stages
@@ -1301,8 +1407,6 @@ def merge_stage_sources(
         renames.tensor.update(stage.tensor_params, stage.plan_params)
     merged_tile = renames.fresh(_MERGED_TILE)
     bodies = [stage.kernel.body for stage in stages]
-    if len({len(body) for body in bodies}) != 1:
-        raise _Refused("the roots differ in kernel structure")
     if phase_deps:
         try:
             validate_phase_deps(len(stages), phase_deps)
@@ -1321,7 +1425,6 @@ def merge_stage_sources(
         costs = list(tile_costs) if tile_costs is not None else [0] * len(stages)
         order = sorted(range(len(stages)), key=lambda root: -costs[root])
     merged_body: list[ast.stmt] = []
-    pending: list[list[ast.stmt]] = [[] for _ in stages]
     tile_counts: list[int] | None = None
     role_cluster_m = 1
     # A CLC launch's roles read their tiles from mailboxes the scheduler warp
@@ -1331,20 +1434,34 @@ def merge_stage_sources(
     clc = _clc_counts(bodies, [stage.constants for stage in stages], clc_planes)
     if phase_deps and clc is not None:
         raise _Refused("inter-phase sync requires static persistent scheduling")
-    for index in range(len(bodies[0])):
-        roles = {_role_index(body[index]) for body in bodies}
-        if len(roles) != 1:
-            raise _Refused("the roots differ in role blocks")
-        (role,) = roles
-        if role is None:
-            for root, body in enumerate(bodies):
-                pending[root].append(body[index])
-            continue
+    # Partition each root's kernel body at its role blocks so roots with
+    # different counts of pure setup / TMA-partition statements (e.g. a K-parts
+    # root beside a single-K GEMM root) align at every role boundary.
+    role_positions = [
+        [
+            (i, role)
+            for i, stmt in enumerate(body)
+            if (role := _role_index(stmt)) is not None
+        ]
+        for body in bodies
+    ]
+    role_seqs = [[role for _, role in pos] for pos in role_positions]
+    if len({tuple(seq) for seq in role_seqs}) != 1:
+        raise _Refused("the roots differ in role blocks")
+    prev = [0] * len(stages)
+    for slot, role in enumerate(role_seqs[0]):
+        pending = [
+            bodies[r][prev[r] : role_positions[r][slot][0]] for r in range(len(stages))
+        ]
         merged_body.extend(_merge_blocks(pending, renames))
-        pending = [[] for _ in stages]
         incoming = [dict(maps) for maps in renames]
         poisoned = [set(names) for names in renames.poisoned]
-        role_blocks = [cast("ast.If", body[index]) for body in bodies]
+        role_blocks = [
+            cast("ast.If", bodies[r][role_positions[r][slot][0]])
+            for r in range(len(stages))
+        ]
+        for r in range(len(stages)):
+            prev[r] = role_positions[r][slot][0] + 1
         if clc is not None:
             counts, cluster_m_clc, cluster_clc = clc
             if role == _CLC_SCHEDULER:
@@ -1387,6 +1504,7 @@ def merge_stage_sources(
             raise _Refused("the roles disagree on the tiles of a root")
         tile_counts = counts
         merged_body.append(block)
+    pending = [bodies[r][prev[r] :] for r in range(len(stages))]
     merged_body.extend(_merge_blocks(pending, renames))
     if tile_counts is None:
         raise _Refused("no role-local persistent scheduler")
@@ -1417,6 +1535,12 @@ def merge_stage_sources(
                 if key in plan:
                     position = cast("int", plan[key])
                     plan[key] = tensors.index(stage.tensor_params[position])
+            for key in _PLAN_INDEX_LIST_KEYS:
+                if key in plan:
+                    plan[key] = [
+                        tensors.index(stage.tensor_params[cast("int", pos)])
+                        for pos in cast("list[object]", plan[key])
+                    ]
             plans.append(plan)
     plan_params = [arg for plan in plans for arg in _plan_args(plan)]
     kernel_name = f"_helion_{merged_name}"
@@ -1432,7 +1556,7 @@ def merge_stage_sources(
     # Host: the first root's prologue, one launch over every root's tiles.
     # Every root's host runs the same statements around its launch (its
     # block sizes named as the first root's).
-    host = copy.deepcopy(first.host)
+    host = cast("ast.FunctionDef", _renamed(first.host, block_maps[0]))
     host.name = merged_name
     (launch,) = _launches(host)
     first_host = _host_statements(first, block_maps[0])
@@ -1453,7 +1577,7 @@ def merge_stage_sources(
             len(grid.elts) == 3
             and ast.unparse(grid.elts[0]) == str(clc[1])
             and ast.unparse(grid.elts[1]) == "1"
-            and _static_int(grid.elts[2], first.constants) == tile_counts[0]
+            and _static_int(grid.elts[2], base_stage.constants) == tile_counts[0]
         ):
             raise _Refused("stage launch grid is not one CLC cluster per tile")
         grid.elts[-1] = ast.Constant(value=sum(tile_counts))
@@ -1482,14 +1606,15 @@ def merge_stage_sources(
             phase_deps, tile_counts, role_cluster_m
         ):
             sync_const_stmts.append(ast.parse(f"{const_name} = {const_val}").body[0])
+    base_set = set(base)
     body: list[ast.stmt] = [
         *imports.values(),
         *(
             stmt
-            for stmt in first.module.body
+            for stmt in base_stage.module.body
             if isinstance(stmt, ast.Assign)
             and isinstance(stmt.targets[0], ast.Name)
-            and stmt.targets[0].id in first.constants
+            and stmt.targets[0].id in base_set
         ),
         *sync_const_stmts,
     ]
@@ -1561,6 +1686,7 @@ def merge_stage_launches(
     # overlap its partial exchange.
     state = CompileEnvironment.current().config_spec._cute_tcgen05_config
     shapes = state.materialized_matmul_shapes
+    k_totals = state.materialized_matmul_k_totals
     if splits is None or len(splits) != len(shapes):
         splits = [1] * len(shapes)
     try:
@@ -1569,8 +1695,10 @@ def merge_stage_launches(
             stage_names,
             merged_name=merged_name,
             tile_costs=[
-                -(-k // split)
-                for (_m, _n, k), split in zip(shapes, splits, strict=True)
+                -(-(k_totals[i] if i < len(k_totals) else k) // split)
+                for i, ((_m, _n, k), split) in enumerate(
+                    zip(shapes, splits, strict=True)
+                )
             ]
             if len(shapes) == len(modules)
             else None,

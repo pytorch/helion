@@ -123,8 +123,10 @@ def _scale_view_supported(
         and tensor.shape[1] == n
         and (tensor.shape[0] == 1 or (tensor.shape[0] == m and tensor.stride(0) == 0))
         or broadcast_axis == 2
-        and tensor.shape == (m, n)
-        and tensor.stride(1) == 0
+        and (
+            (tensor.shape == (m, n) and tensor.stride(1) == 0)
+            or (tensor.shape == (m, 1) and tensor.stride(0) == 1)
+        )
     )
 
 

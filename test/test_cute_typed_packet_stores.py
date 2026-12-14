@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from unittest.mock import PropertyMock
 from unittest.mock import patch
 
@@ -311,6 +312,68 @@ def test_flattened_transposed_non_trailing_stride1_stays_scalar() -> None:
     assert "cute.arch.load(x.iterator" not in code
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_padded_masked_copy(x: torch.Tensor, out: torch.Tensor) -> None:
+    for t0, t1, t2, t3 in hl.tile(out.size()):
+        mask = t3.index < x.size(3)
+        val = hl.load(x, [t0, t1, t2, t3], extra_mask=mask)
+        out[t0, t1, t2, t3] = torch.where(mask, val, 0.0).to(out.dtype)
+
+
+def test_flattened_masked_load_full_cta_aligned_seed_and_loop_order() -> None:
+    # Non-pow2 inner extent (40) padding a narrower stride/extent (36, gcd=4):
+    # primary N-D tile is an under-filled 8-thread CTA at vw=8, so the
+    # heuristic seeds full-CTA (128-thread) flattened guarded strided tiles at
+    # vw=4, and config normalization must preserve identity loop_orders on
+    # flattened loop groups so both the masked load and the store vectorize.
+    x = torch.empty_strided(
+        (512, 4, 256, 36), (110592, 36, 432, 1), dtype=torch.bfloat16
+    )
+    out = torch.empty_strided(
+        (512, 4, 256, 40), (40960, 10240, 40, 1), dtype=torch.bfloat16
+    )
+    with cpu_render_target(capability=(10, 3)):
+        bound = cpu_bind(
+            _flat_padded_masked_copy, (x, out), capability=(10, 3), num_sm=160
+        )
+        cg = bound.config_spec.create_config_generation()
+        seeds = [cfg for _, cfg in cg.seed_flat_config_pairs()]
+    aligned_flat = [
+        cfg
+        for cfg in seeds
+        if cfg.config.get("flatten_loops") == [True]
+        and cfg.config.get("cute_guarded_lanes") is True
+        and cfg.config.get("cute_vector_widths") == [1, 1, 1, 4]
+        and math.prod(cfg.config.get("num_threads") or [1]) == 128
+    ]
+    assert aligned_flat
+    for cfg in aligned_flat:
+        assert cfg.config.get("loop_orders") == [[0, 1, 2, 3]]
+    code = bound.to_code(aligned_flat[0])
+    assert "_cute_load_v8b_if(" in code
+    assert "_cute_store_u16_vec(" in code
+
+
+@pytest.mark.cuda
+def test_flattened_masked_load_full_cta_aligned_gpu_numerics() -> None:
+    x = torch.randn(32, 4, 32, 36, device=DEVICE, dtype=torch.bfloat16)
+    out = torch.empty(32, 4, 32, 40, device=DEVICE, dtype=torch.bfloat16)
+    b = _flat_padded_masked_copy.bind((x, out))
+    cfg = helion.Config(
+        block_sizes=[4, 1, 16, 8],
+        flatten_loops=[True],
+        loop_orders=[[0, 1, 2, 3]],
+        num_threads=[1, 1, 16, 8],
+        cute_vector_widths=[1, 1, 1, 4],
+        cute_lane_layouts=["blocked", "blocked", "blocked", "strided"],
+        cute_guarded_lanes=True,
+        cute_proven_bounds=True,
+    )
+    b.compile_config(cfg)(x, out)
+    expected = torch.nn.functional.pad(x, (0, 4))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 def test_looped_int32_reduction_store_stays_scalar() -> None:
     # New integer packet stores are tile-unroll only; looped reductions keep
     # their existing float/FP8 store set so unversioned AOT does not widen.
@@ -403,6 +466,120 @@ def test_typed_packet_stores_gpu_numerics() -> None:
     bound_unaligned.compile_config(cfg)(unaligned_i64)
     torch.testing.assert_close(unaligned_i64, (idx - 7).to(torch.int64))
     assert int(base_i64[0].item()) == 0
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _strided_pool_channel_affine(
+    in0: torch.Tensor,
+    in1: torch.Tensor,
+    bias: torch.Tensor,
+    out0: torch.Tensor,
+) -> None:
+    z, y, x = out0.size()
+    c = bias.size(0)
+    for tile_z, tile_y, tile_x in hl.tile([z, y, x]):
+        v0 = in0[tile_z, tile_y, tile_x].to(torch.float32)
+        v1 = in1[tile_z, tile_y, tile_x].to(torch.float32)
+        b = bias[tile_z.index % c].to(torch.float32).reshape([tile_z, 1, 1])
+        out0[tile_z, tile_y, tile_x] = ((v0 + v1) * 0.5 + b).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _adjacent_indexed_outer_table(table: torch.Tensor, out0: torch.Tensor) -> None:
+    z, y, x = out0.size()
+    for tile_z, tile_y, tile_x in hl.tile([z, y, x]):
+        bucket = (tile_y.index + tile_z.index.reshape([tile_z, 1])) % table.size(0)
+        out0[tile_z, tile_y, tile_x] = table[bucket, tile_x]
+
+
+def test_subwarp_nonpow2_index_group_seeds_full_cta_flattened() -> None:
+    """When an index-reading group's non-power-of-two inner axis (extent 14 ->
+    gcd(8, 14) = 2, block 16, 8 threads) leaves a sub-warp primary CTA,
+    CutePointwiseVecHeuristic appends full-CTA flattened seeds at the hoisted
+    width gcd(8, 14*14) = 4, and declines when the innermost indexed outer axis
+    leaves no hoisted width wider than ``vec``."""
+    base = torch.empty((1024, 14, 28), dtype=torch.bfloat16)
+    in0 = torch.as_strided(base, (1024, 14, 14), (392, 28, 2), 0)
+    in1 = torch.as_strided(base, (1024, 14, 14), (392, 28, 2), 1)
+    bias = torch.empty((256,), dtype=torch.bfloat16)
+    out0 = torch.empty((1024, 14, 14), dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _strided_pool_channel_affine, (in0, in1, bias, out0), capability=(10, 3)
+        )
+        flat_seeds = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("flatten_loops") == [True]
+        ]
+        assert flat_seeds
+        assert all(s.config["cute_vector_widths"][-1] == 4 for s in flat_seeds)
+        assert any(
+            math.prod(t for t in s.config["num_threads"] if t > 0) == 128
+            for s in flat_seeds
+        )
+        code = bound.to_code(flat_seeds[0])
+        assert "_cute_store_u16_vec(" in code
+        assert "lane_base_0_1_2 // 196" in code or "Uint32(196)" in code
+
+    # Indexing the axis directly above inner extent 6 leaves inner_prod = 6 and
+    # hoist_vec = gcd(8, 6) = 2 == vec: must not seed unhoisted vw=8 flattening.
+    with cpu_render_target():
+        bound_unhoisted = cpu_bind(
+            _adjacent_indexed_outer_table,
+            (
+                torch.empty((32, 6), dtype=torch.bfloat16),
+                torch.empty((256, 128, 6), dtype=torch.bfloat16),
+            ),
+            capability=(10, 3),
+        )
+        assert not any(
+            s.config.get("flatten_loops") == [True]
+            for s in bound_unhoisted.config_spec.compiler_seed_configs
+        )
+
+    # Non-power-of-two inner axis that already achieves full 16B vectorization
+    # (extent 48 -> vec = 8 == full_vec) or wide inner axis (extent 384 ->
+    # nt = 64 >= 32) does not trigger the sub-warp flattened fallback.
+    for inner_x in (48, 384):
+        base_skip = torch.empty((16, 4, inner_x * 2), dtype=torch.bfloat16)
+        w0 = torch.as_strided(
+            base_skip, (16, 4, inner_x), (inner_x * 8, inner_x * 2, 2), 0
+        )
+        w1 = torch.as_strided(
+            base_skip, (16, 4, inner_x), (inner_x * 8, inner_x * 2, 2), 1
+        )
+        out_w = torch.empty((16, 4, inner_x), dtype=torch.bfloat16)
+        with cpu_render_target():
+            bound_skip = cpu_bind(
+                _strided_pool_channel_affine, (w0, w1, bias, out_w), capability=(10, 3)
+            )
+            assert not any(
+                s.config.get("flatten_loops") == [True]
+                for s in bound_skip.config_spec.compiler_seed_configs
+            )
+
+
+@pytest.mark.cuda
+def test_subwarp_nonpow2_flattened_seed_gpu_numerics() -> None:
+    base = torch.randn((512, 14, 28), dtype=torch.bfloat16, device=DEVICE)
+    in0 = torch.as_strided(base, (512, 14, 14), (392, 28, 2), 0)
+    in1 = torch.as_strided(base, (512, 14, 14), (392, 28, 2), 1)
+    bias = torch.randn((256,), dtype=torch.bfloat16, device=DEVICE)
+    out0 = torch.empty((512, 14, 14), dtype=torch.bfloat16, device=DEVICE)
+    bound = _strided_pool_channel_affine.bind((in0, in1, bias, out0))
+    vw4_seed = next(
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get("flatten_loops") == [True]
+        and s.config["cute_vector_widths"][-1] == 4
+    )
+    bound.compile_config(vw4_seed)(in0, in1, bias, out0)
+    z_idx = torch.arange(512, device=DEVICE) % 256
+    expected = (
+        (in0.float() + in1.float()) * 0.5 + bias[z_idx].float()[:, None, None]
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(out0, expected, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.cuda

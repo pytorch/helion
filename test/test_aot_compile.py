@@ -345,20 +345,27 @@ class TestAOTConfigNames(TestCase):
             generate_standalone_file("pick_import", codes, "", Path(tmp))
 
     def test_name_that_a_class_binds_too_is_refused(self) -> None:
-        """A class body reads a name from the module while it has not bound
-        the name itself, so there the identifier can be either."""
-        codes = [
-            _shared_names_code("pick_refused", high)
-            + "\nclass Holder:\n    original = HIGH\n    HIGH = 0\n"
-            for high in (2, 3)
+        """A class attribute and a module read can have the same spelling."""
+        bodies = [
+            "    original = HIGH\n    HIGH = 0\n",
+            "    HIGH += 1\n",
         ]
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            self.assertRaisesRegex(
-                ValueError, "the class 'Holder' has an attribute of that name"
-            ),
-        ):
-            generate_standalone_file("pick_refused", codes, "", Path(tmp))
+        if sys.version_info >= (3, 12):
+            # The inlined comprehension reads the module's HIGH.
+            bodies.append("    HIGH = 0\n    values = [HIGH for _ in range(1)]\n")
+        for body in bodies:
+            codes = [
+                _shared_names_code("pick_refused", high) + "\nclass Holder:\n" + body
+                for high in (2, 3)
+            ]
+            with (
+                self.subTest(body=body),
+                tempfile.TemporaryDirectory() as tmp,
+                self.assertRaisesRegex(
+                    ValueError, "the class 'Holder' has an attribute of that name"
+                ),
+            ):
+                generate_standalone_file("pick_refused", codes, "", Path(tmp))
 
 
 @helion.kernel(autotune_effort="none")

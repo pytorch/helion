@@ -203,6 +203,13 @@ def _runtime_references(body: str) -> set[str]:
     return result
 
 
+def _fresh_name(name: str, used: set[str]) -> str:
+    while name in used:
+        name += "_"
+    used.add(name)
+    return name
+
+
 def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
     """
     Rename module-level symbols so multiple configs coexist in one file.
@@ -214,9 +221,13 @@ def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
     suffix = f"_c{config_idx}"
     device_name = f"_helion_{kernel_name}"
     rename = {kernel_name: f"_{kernel_name}{suffix}"}
+    # A rename must not feed another rename or capture a local variable.
+    used = {name for table in _symbol_tables(body) for name in table.get_identifiers()}
     for name in _module_bindings(body):
         if name == device_name or name.startswith(f"{device_name}_"):
-            rename[name] = device_name + suffix + name[len(device_name) :]
+            rename[name] = _fresh_name(
+                device_name + suffix + name[len(device_name) :], used
+            )
     for old, new in rename.items():
         body = _rename_module_name(body, old, new)
     return body
@@ -443,10 +454,10 @@ class _ModuleNamePlaces:
             self.definition(node, table)
             self.visit_all([*node.bases, *node.keywords, *node.decorator_list], table)
             inner = self.function_scope(table, node.name, node.lineno)
+            # symtable can omit the read in += and inlined comprehensions.
             if (
                 self.old in inner.get_identifiers()
                 and inner.lookup(self.old).is_local()
-                and inner.lookup(self.old).is_referenced()
             ):
                 if self.class_fallbacks is None:
                     self.class_fallbacks = class_fallback_reads(self.text)
@@ -595,10 +606,7 @@ def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
         for name in differing:
             for index, binding in enumerate(bindings):
                 if name in binding:
-                    fresh = f"{name}_c{index}"
-                    while fresh in used:
-                        fresh += "_"
-                    used.add(fresh)
+                    fresh = _fresh_name(f"{name}_c{index}", used)
                     bodies[index] = _rename_module_name(bodies[index], name, fresh)
 
 

@@ -123,6 +123,17 @@ class CuteTcgen05Config:
         # the root quantizes its gate again (``block_scaled_window_program``),
         # a dense result with one plane of codes; else zero.
         self.gate_window: int = 0
+        # Set by ``expose_scaled_dot`` (2-D whole-K ``hl.dot_scaled``) or by
+        # ``expose_scaled_contractions`` (2-D explicit scaled sum on paired-tile
+        # shapes): opens 2-D direct consumer knobs (two-stage overlapped
+        # accumulators, TMA output, L2 M-group swizzle, deeper direct stages).
+        self.direct_2d_scaled_offered: bool = False
+        # Set by ``expose_scaled_dot`` for a 2-D whole-K ``hl.dot_scaled``:
+        # ``"nvfp4"``, ``"mxfp4"``, or ``"mxfp8"``; None otherwise.
+        self.direct_2d_dot_format: str | None = None
+        # Set when a 2-D block-scaled kernel computes two contractions sharing
+        # one ``(A, scale_a)`` operand (dual-B shared-A pipeline).
+        self.direct_2d_dual_b: bool = False
         # ``register_search_surface`` has planned the search: from then on
         # ``search_enabled`` and ``matmul_block_ids`` name the GEMM it took,
         # and a batched fp32 dot it did not take gets no operand analysis
@@ -210,13 +221,24 @@ class CuteTcgen05Config:
         # them as one persistent launch (``merged_roots``).
         self.region_merge_search_enabled: bool = False
         # Proved ``(producer_region, consumer_region, dep_part)`` edges for an
-        # all-GEMM ``hl.barrier()`` chain (empty for independent roots).
+        # all-GEMM ``hl.barrier()`` chain (empty for independent roots):
+        # consumer ``s`` waits for producer ``d`` before K-part ``dep_part``
+        # (``0`` for non-K-parts or part 0; ``p > 0`` when parts ``0..p-1`` do
+        # not alias any tensor written by ``d``).
         self.region_phase_deps: tuple[tuple[int, int, int], ...] = ()
         # The batch of each GEMM launch of a materialized chain (1 for a
         # matrix, 0 when it is not static), beside
         # ``materialized_matmul_shapes``.
         self.materialized_matmul_batches: tuple[int, ...] = ()
         self.materialized_matmul_has_leading_passthrough: tuple[bool, ...] = ()
+        # Sequential K-parts facts per GEMM launch of a materialized/ordered
+        # chain (``tcgen05/k_parts.py``): part count (>1 for a K-parts root),
+        # per-part K extents (for exact per-part K-block costing in ``seeds``),
+        # and summed total K extent (for longest-K-first ordering in
+        # ``merged_roots`` and ``seeds``).
+        self.materialized_matmul_k_parts: tuple[int, ...] = ()
+        self.materialized_matmul_k_part_sizes: tuple[tuple[int, ...], ...] = ()
+        self.materialized_matmul_k_totals: tuple[int, ...] = ()
         # The planner's ceiling of each M / N block of independent GEMM roots
         # that ``enable_phase_mma_search`` let overshoot its extent for the
         # persistent region pipeline; a flat launch keeps it.
@@ -274,6 +296,9 @@ class CuteTcgen05Config:
         self.dual_b_preact_dtype_bytes: int = 0
         self.dual_b_interleaved_only: bool = False
         self.dual_b_allowed_stores: tuple[object, ...] | None = None
+        # Sequential K-loop accumulation (``tcgen05/k_parts.py``): number of
+        # sequential K-loops fused into one tcgen05 accumulator (>1 when active).
+        self.k_parts_count: int = 1
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)
@@ -432,6 +457,17 @@ class CuteTcgen05Config:
         self.grouped_source128_search_enabled: bool = False
         self.grouped_ab_k_fusion_supported: bool = False
         self.grouped_d_shift_supported: bool = False
+        self.grouped_a_gather_required: bool = False
+        self.grouped_a_prologue_required: bool = False
+        self.grouped_epilogue: bool = False
+        self.grouped_epilogue_has_aux: bool = False
+        self.grouped_scatter_add: bool = False
+        self.grouped_dual_b: bool = False
+        # The single logical (M, N) carrier tile admitted for grouped worklist
+        # configs on this bind (256x128 by default; narrower only when the bind
+        # explicitly caps axis 0/1 via ``hl.register_block_size``).
+        self.grouped_carrier_bm: int = 256
+        self.grouped_carrier_bn: int = 128
         # The shift as a search proposal: compiler seeds that carry it and
         # the knob as a search coordinate (``grouped_d_shift.d_shift_searched``).
         # ``grouped_d_shift_supported`` alone admits a config that names it.
@@ -687,6 +723,26 @@ class CuteTcgen05Config:
     @materialized_matmul_region_indices.setter
     def materialized_matmul_region_indices(self, value: tuple[int, ...]) -> None:
         self._materialized_matmul_region_indices = tuple(value)
+
+    def region_is_k_parts(self, region: int) -> bool:
+        """Whether materialized/ordered GEMM launch ``region`` accumulates
+        multiple sequential K-parts."""
+        return (
+            region < len(self.materialized_matmul_k_parts)
+            and self.materialized_matmul_k_parts[region] > 1
+        )
+
+    @property
+    def has_worklist_only_grouped_feature(self) -> bool:
+        """True when this bind uses a grouped worklist feature (dual-B,
+        gathered-A, pointwise A-prologue, or pointwise epilogue/scatter-add)
+        whose non-worklist lowering is absent or orders of magnitude slower."""
+        return (
+            self.grouped_a_gather_required
+            or self.grouped_a_prologue_required
+            or self.grouped_dual_b
+            or self.grouped_epilogue
+        )
 
 
 __all__ = [

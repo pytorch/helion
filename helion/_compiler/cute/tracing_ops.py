@@ -16,6 +16,7 @@ import torch
 from torch._inductor.codegen.simd import constant_repr
 
 from ...language import _decorators
+from ...language._tracing_ops import _for_loop
 from ...language._tracing_ops import _if
 from ...language._tracing_ops import _mask_select
 from ...language._tracing_ops import _mask_to
@@ -35,6 +36,21 @@ if TYPE_CHECKING:
     from collections.abc import Collection
 
     from ..inductor_lowering import CodegenState
+
+
+@_decorators.codegen(_for_loop, "cute")
+def _cute_for_loop_codegen(state: CodegenState) -> list[object]:
+    if (
+        state.fx_node is not None
+        and state.fx_node
+        in state.device_function.cute_state.tcgen05.k_parts_absorbed_loops
+    ):
+        # Earlier K-part loop absorbed into the chain's final K-part tcgen05
+        # pipeline: emit no loop and forward the carried accumulator unchanged.
+        args = state.ast_args[3]
+        assert isinstance(args, list)
+        return list(args)
+    return state.get_graph(state.proxy_arg(0)).codegen(state)
 
 
 @_decorators.codegen(_if, "cute")

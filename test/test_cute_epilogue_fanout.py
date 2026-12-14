@@ -1178,6 +1178,7 @@ def test_actual_typed_suffix_ieee_bits_and_required_rounding(
     namespace = {
         "rounded": rounded,
         "aux": aux,
+        "_cute_bf16_roundtrip_f32x2": lambda v: v.to(torch.bfloat16).to(torch.float32),
         "cutlass": SimpleNamespace(
             Float16=torch.float16, BFloat16=torch.bfloat16, Float32=torch.float32
         ),

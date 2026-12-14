@@ -116,6 +116,10 @@ from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_MODES
+from ..tcgen05_constants import TCGEN05_GROUPED_A_WARP_CHOICES
+from ..tcgen05_constants import TCGEN05_GROUPED_A_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
@@ -961,6 +965,22 @@ def _grouped_worklist_search_pid(state: CuteTcgen05Config) -> str | None:
     return None
 
 
+def _is_grouped_mailbox_clc_admitted(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether ``config`` is an admitted device-offsets ``GROUPED_MAILBOX`` CLC
+    schedule (M,N orientation or full-allocation A, single-cluster along N)."""
+    return (
+        repair._is_grouped_mailbox_clc_config(config)
+        and state.grouped_device_worklist_supported
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and (
+            config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+            or config.get("tcgen05_grouped_worklist_orientation") == "mn"
+        )
+    )
+
+
 def prepare_normalization(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -991,17 +1011,16 @@ def prepare_normalization(
             config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
                 Tcgen05PersistenceModel.STATIC_PERSISTENT.value
             )
-    # The static-persistent worker is the only one a device worklist has:
-    # codegen admits runtime-direct (the host's tile table) only on a kernel
-    # without device split sizes, and a grouped CLC schedule only on the
-    # runtime-direct worklist. A sample that asks for runtime-direct loses
-    # the request, and one that carries CLC takes the static-persistent
-    # model, on a flat grid and on a persistent pid type alike: here, before
-    # the options below are judged (they refuse CLC and runtime-direct).
+    # Device-worklist samples drop runtime-direct (the host tile table is
+    # unavailable when split sizes live on device) and demote CLC to
+    # static-persistent except on admitted GROUPED_MAILBOX CLC shapes (M,N or
+    # full-allocation A with cluster_n=1).
     if device_worklist_sample:
         if config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY) is True:
             config.pop(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY)
-        if repair._is_grouped_clc_config(config):
+        if repair._is_grouped_clc_config(
+            config
+        ) and not _is_grouped_mailbox_clc_admitted(state, config):
             # (the scheduler role goes with the model, as in the grouped CLC
             # check below)
             config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
@@ -1011,6 +1030,10 @@ def prepare_normalization(
                 Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
             )
             config[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 0
+    # Normalize grouped dual-B before the M,N projection and full-allocation
+    # checks below: dual-B rewrites sampled N,M configs onto M,N, and those
+    # checks must see the final orientation so normalization is idempotent.
+    repair._normalize_grouped_dual_b(state, config, fix_invalid=fix_invalid)
     # A sampled M,N worklist is projected onto its physical profile first:
     # the full-allocation, ring and panel options below are judged on the
     # CTA pair, row tile and width that codegen will see.
@@ -1077,15 +1100,15 @@ def prepare_normalization(
         ):
             config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
     # In M,N orientation transposed weights are the worklist's MN-major B,
-    # which the launch reads through the descriptor it rewrites for every
-    # group and refuses beside an immutable one. The compiler's own M,N seeds
-    # of such a binding carry no immutable option
-    # (``_tcgen05_grouped_mn_device_tile_seeds``), and a sampled M,N worklist
-    # keeps its tiles on the mutable descriptors with them, where the bind
-    # has those seeds (``grouped_device_mn_major_b_offered``).
+    # which supports immutable descriptors only via rank-3 B when
+    # ``grouped_mn_full_allocation_supported`` holds (contiguous MN-major
+    # weights within the rank-3 index domain and pure output proof). Where that
+    # proof does not hold, a sampled M,N worklist falls back to the mutable
+    # per-group descriptors.
     if (
         fix_invalid
         and state.grouped_device_mn_major_b_offered
+        and not state.grouped_mn_full_allocation_supported
         and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
         == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
@@ -1116,6 +1139,7 @@ def prepare_normalization(
     repair._normalize_grouped_d_shift(
         state, config, fix_invalid=fix_invalid, sampled=fix_invalid
     )
+    repair._normalize_grouped_a_producer(state, config, fix_invalid=fix_invalid)
     repair._normalize_grouped_balanced_workers(
         state, config, fix_invalid=fix_invalid, sampled=fix_invalid
     )
@@ -1143,16 +1167,17 @@ def prepare_normalization(
                     state.grouped_device_worklist_supported
                     and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
                     == TCGEN05_GROUPED_MODE_WORKLIST_NM
-                    and config.get("tcgen05_cluster_m", 1) == 2
+                    and config.get("tcgen05_cluster_m", 1) in (1, 2)
                     and config.get("tcgen05_cluster_n", 1)
                     in (
                         (1, 2)
                         if config.get("tcgen05_grouped_worklist_orientation", "nm")
                         == "mn"
+                        and config.get("tcgen05_cluster_m", 1) == 2
                         else (1,)
                     )
                     and config.get("num_sm_multiplier", 1) == 1
-                    and not repair._is_grouped_clc_config(config)
+                    and not repair._is_grouped_runtime_direct_clc_config(config)
                     and config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY, False)
                     is False
                     and config.get(TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY)
@@ -1175,7 +1200,10 @@ def prepare_normalization(
     repair._normalize_grouped_grid_multiplier(config, fix_invalid=fix_invalid)
     grouped_mode = config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
     grouped_clc = repair._is_grouped_clc_config(config)
-    if grouped_clc and not repair._is_grouped_runtime_direct_clc_config(config):
+    grouped_mailbox_clc = _is_grouped_mailbox_clc_admitted(state, config)
+    if grouped_clc and not (
+        repair._is_grouped_runtime_direct_clc_config(config) or grouped_mailbox_clc
+    ):
         if fix_invalid:
             config.pop(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, None)
             config[TCGEN05_STRATEGY_CONFIG_KEY] = (
@@ -1746,9 +1774,24 @@ def optional_fragments(
     # shape) and, with the generalized 4-CTA CLC broadcast, closes the
     # edge-family gap too (bf16 5000^3: 907 vs 852 TFLOP/s, matching
     # quack's dynamic-persistent 2x2 within 1%).
+    region_cn2_searchable = (
+        region_chain
+        and two_cta_regions
+        and all(b == 1 for b in state.materialized_matmul_batches)
+        and not any(state.materialized_matmul_has_leading_passthrough)
+        and all(state.materialized_output_tma_legal)
+        and all(
+            pf is not None
+            and not pf.has_auxiliary_loads
+            and not pf.rows
+            and not pf.exact_aux_itemsizes
+            for pf in state.materialized_pipeline_facts
+        )
+    )
     cluster_n_searchable = (
         state.cluster_m2_search_constraints is not None
         or state.n_edge_cluster_schedule_facts is not None
+        or region_cn2_searchable
     )
     cluster_n_choices: tuple[int, ...] = (
         (1, 2) if not for_search or cluster_n_searchable else (1,)
@@ -1920,6 +1963,17 @@ def optional_fragments(
         )
     if not for_search or state.grouped_ab_k_fusion_supported:
         fragments[TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY] = EnumFragment((None, 128))
+    if (
+        not for_search
+        or state.grouped_a_gather_required
+        or state.grouped_a_prologue_required
+    ):
+        fragments[TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY] = EnumFragment(
+            TCGEN05_GROUPED_A_PRODUCER_MODES
+        )
+        fragments[TCGEN05_GROUPED_A_WARPS_CONFIG_KEY] = EnumFragment(
+            TCGEN05_GROUPED_A_WARP_CHOICES
+        )
     if not for_search or (
         state.grouped_d_shift_supported and not state.grouped_operand_row_view
     ):
@@ -1964,7 +2018,8 @@ def optional_fragments(
             TCGEN05_BATCH_RASTER_CHOICES
         )
     if not state.matmul_has_leading_passthrough and (
-        not for_search or 2 in cluster_n_choices
+        not for_search
+        or (2 in cluster_n_choices and not state.materialized_matmul_block_ids)
     ):
         # How a plain static-persistent ``cluster_n=2`` grid caps its
         # launch (see ``TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY``); batched
@@ -2311,7 +2366,46 @@ def optional_fragments(
                     ),
                 }
             )
+    elif for_search and _grouped_epi32_seed_eligible(state):
+        fragments.update(
+            {
+                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY: EnumFragment(
+                    (None, 128), search_choices=(None,)
+                ),
+                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY: EnumFragment(
+                    (None, 32), search_choices=(None,)
+                ),
+                TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY: EnumFragment(
+                    (None, 32), search_choices=(None,)
+                ),
+            }
+        )
     return fragments
+
+
+def is_grouped_epi32_tile(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` selects the compact ``(128, 32)`` explicit epilogue
+    tile on an M,N 2-CTA ``source_m_tile=256`` grouped worklist (with
+    ``mma_n`` in ``(256, 512)`` and matching ``d_store_box_n=32``)."""
+    return (
+        config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get(TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY)
+        == Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and config.get("tcgen05_cluster_m", 1) == 2
+        and config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY) == 256
+        and config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY) in (256, 512)
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY) == 128
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY) == 32
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY) == 32
+    )
+
+
+def _grouped_epi32_seed_eligible(state: CuteTcgen05Config) -> bool:
+    return any(
+        is_grouped_epi32_tile(seed.config)
+        for seed in state.config_spec.compiler_seed_configs
+    )
 
 
 def _target1_tvm_ffi_promotion_requested(config: dict[str, object]) -> bool:
@@ -2617,7 +2711,10 @@ def strategy_autotune_fragments(
     # residual family's production config + runs the full regression sweep,
     # so no passing target can pick it before it is characterized per-family.
     store_warps_choices: tuple[int, ...] = (0,)
-    if direct_entry_seed_eligible:
+    explicit_epi_seed_eligible = (
+        direct_entry_seed_eligible or _grouped_epi32_seed_eligible(state)
+    )
+    if explicit_epi_seed_eligible:
         layout_choices = (
             Tcgen05LayoutStrategy.DEFAULT.value,
             Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value,
@@ -2634,7 +2731,7 @@ def strategy_autotune_fragments(
         TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: EnumFragment(
             layout_choices,
             search_choices=(Tcgen05LayoutStrategy.DEFAULT.value,)
-            if direct_entry_seed_eligible
+            if explicit_epi_seed_eligible
             else None,
         ),
         TCGEN05_WARP_SPEC_MMA_WARPS_KEY: EnumFragment((1,)),
@@ -2856,7 +2953,16 @@ def flat_fields(
         # render the tiles a sample gives it, and each such member costs the
         # search a compile and its timings. Explicit configs may still name it.
         lane_store = (
-            state.grouped_row_placement or state.grouped_worklist_program
+            state.grouped_row_placement
+            or state.grouped_worklist_program
+            or state.grouped_a_gather_required
+            or state.grouped_a_prologue_required
+            or state.grouped_dual_b
+            or state.grouped_epilogue
+            or (
+                state.grouped_device_worklist_supported
+                and (state.grouped_carrier_bm < 256 or state.grouped_carrier_bn < 128)
+            )
         ) and TCGEN05_GROUPED_MODE_WORKLIST_NM in modes
         fields[TCGEN05_GROUPED_MODE_CONFIG_KEY] = _enum_fragment_with_seed_values(
             (None,),

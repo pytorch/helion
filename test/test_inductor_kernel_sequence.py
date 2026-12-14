@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import gc
 from types import SimpleNamespace
+import weakref
 
 import pytest
 import torch
@@ -18,6 +20,7 @@ if not requires_torch_version("2.16"):
 
 # After the check: torch 2.13 and 2.14 may not have it.
 from torch._inductor.codegen.wrapper import CommentLine
+from torch._inductor.codegen.wrapper import KernelDefinitionLine
 
 from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_prelude import PreludeSearchFailed
@@ -28,6 +31,7 @@ from helion.inductor import tuner
 from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.sequence import module_key
 from helion.inductor.codegen.sequence import note_call
+from helion.inductor.codegen.sequence import note_definition
 from helion.inductor.codegen.sequence import predecessor
 from helion.inductor.kernel_sequence import GraphKernels
 from helion.inductor.kernel_sequence import in_sequence
@@ -485,3 +489,61 @@ def test_a_kernel_behind_another_keys_its_module_on_the_buffers_they_share() -> 
     behind = key(["tmp", "out"])
     assert behind != key(["y", "out"])
     assert behind == key(["tmp.view(4, 4)", "out"])
+
+
+def test_consecutive_repeat_calls_mark_definition_followed() -> None:
+    """Two consecutive calls of the same kernel with no GPU launch between
+    them update its ``KernelDefinitionLine`` to pass ``followed=True``; an
+    intervening launch leaves ``followed`` unset, and recording a definition
+    does not retain the wrapper past garbage collection."""
+    wrapper = _Wrapper()
+    body = HelionScheduling.format_kernel_definition("helion_k", "src")
+    followed_body = HelionScheduling.format_kernel_definition(
+        "helion_k", "src", followed=True
+    )
+    defn = KernelDefinitionLine(wrapper, "helion_k", body)  # pyrefly: ignore [bad-argument-type]
+    wrapper.lines.append(defn)
+    note_definition(wrapper, "helion_k", defn, followed_body)  # pyrefly: ignore [bad-argument-type]
+    wrapper.call("helion_k")
+    assert "followed=True" not in defn.kernel_body
+    wrapper.lines.append(CommentLine("# allocation / view only"))
+    wrapper.call("helion_k")
+    assert (
+        'helion_in_sequence(helion_k, globals(), "helion_k", after=None, followed=True)'
+        in defn.kernel_body
+    )
+
+    # An intervening GPU launch between the two calls keeps followed unset.
+    wrapper_sep = _Wrapper()
+    body_sep = HelionScheduling.format_kernel_definition("helion_k", "src")
+    followed_sep = HelionScheduling.format_kernel_definition(
+        "helion_k", "src", followed=True
+    )
+    defn_sep = KernelDefinitionLine(wrapper_sep, "helion_k", body_sep)  # pyrefly: ignore [bad-argument-type]
+    wrapper_sep.lines.append(defn_sep)
+    note_definition(wrapper_sep, "helion_k", defn_sep, followed_sep)  # pyrefly: ignore [bad-argument-type]
+    wrapper_sep.call("helion_k")
+    wrapper_sep.lines.append("extern_kernels.mm(buf1, arg1_1, out=buf2)")
+    wrapper_sep.call("helion_k")
+    assert "followed=True" not in defn_sep.kernel_body
+
+    # Storing definition records must not pin wrappers in _CALLS.
+    wrapper_ref = weakref.ref(wrapper)
+    del wrapper, defn, wrapper_sep, defn_sep
+    gc.collect()
+    assert wrapper_ref() is None
+
+
+def test_self_followed_kernel_sets_followed_in_sequence_without_prelude() -> None:
+    """``in_sequence(..., followed=True)`` runs the kernel's first call inside
+    ``followed_in_sequence(True)`` even with no distinct successor naming it as
+    ``after``, and records no prelude on ``GraphKernels.last``."""
+    module: dict[str, object] = {}
+    kern = _Kernel(fill)
+    module["k"] = in_sequence(kern, module, "k", after=None, followed=True)  # pyrefly: ignore [bad-argument-type]
+    buf = torch.zeros(4)
+    module["k"](buf, 2.0)  # pyrefly: ignore [not-callable]
+    assert torch.equal(buf, torch.full([4], 2.0))
+    assert kern.followed == [True]
+    graph = module["_helion_graph_kernels"]
+    assert isinstance(graph, GraphKernels) and graph.last is None

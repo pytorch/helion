@@ -178,6 +178,22 @@ def _n_block_admits(env: CompileEnvironment, n: int | torch.SymInt, width: int) 
     return bounds is None or bounds[0] <= width <= bounds[1]
 
 
+def _m_has_narrow_registered_bounds(
+    env: CompileEnvironment, m: int | torch.SymInt
+) -> bool:
+    """Whether ``m``'s block size was explicitly registered with an upper bound
+    below the 256-row 2-CTA carrier (e.g. ``hl.register_block_size(128)``)."""
+    block_id = env.get_block_id(m)
+    if block_id is None:
+        return False
+    try:
+        spec = env.config_spec.block_sizes.block_id_lookup(block_id)
+    except KeyError:
+        return False
+    bounds = spec.registered_bounds
+    return bounds is not None and bounds[1] < 256
+
+
 def _tensor_tma_aligned(tensor: torch.Tensor | None) -> bool:
     """Whether ``tensor``'s static strides and storage offset are 16-byte
     aligned (the stride/offset half of TensorMap alignment; base-pointer
@@ -229,6 +245,7 @@ def tcgen05_shape_rejected(
     static_n: bool = True,
     batch: int | None = None,
     small_n_supported: bool = False,
+    allow_small_m_sibling: bool = False,
 ) -> bool:
     """Whether the planner leaves an ``m x n x k`` dot of ``dtype`` operands
     off the tcgen05 search for its shape alone (``m`` / ``n`` / ``k`` are the
@@ -254,6 +271,7 @@ def tcgen05_shape_rejected(
             or (
                 m < 64
                 and (n < 128 or k < 128)
+                and not (allow_small_m_sibling and m >= 8 and k >= 128)
                 # A batch of such matrices runs one zero-filled tile each
                 # and fills the machine (window attention's 32768 x
                 # 56x56x32: 14.0 ms on the SIMT lowering, 0.23 ms on the
@@ -1749,6 +1767,7 @@ def _plan_cute_tcgen05_search_candidate(
     contraction_under_device_if: bool = False,
     dual_b_count: int = 1,
     override_static_n: int | None = None,
+    allow_small_m_sibling: bool = False,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1877,6 +1896,7 @@ def _plan_cute_tcgen05_search_candidate(
                 or supports_small_n_scalar_fallback
                 or batched_unit_n
             ),
+            allow_small_m_sibling=allow_small_m_sibling,
         )
     ):
         return reject()
@@ -2177,8 +2197,27 @@ def _plan_cute_tcgen05_search_candidate(
                 # grouped GEMM whose group tile selects rows through offsets;
                 # its families register whole native tiles), or N admits no
                 # tile the ragged batched pipeline lowers: the search keeps
-                # the power-of-two divisors of the extents.
-                max_search_m = min(max_search_m, static_m & -static_m)
+                # the power-of-two divisors of the extents. For device-offset
+                # grouped worklists (``allow_dynamic_hints``), ``static_m`` is
+                # the total packed rows across all groups rather than a single
+                # group's row count, so ragged totals divisible by 32 (e.g.
+                # 4000 or 32) still admit a carrier tile.
+                m_div = static_m & -static_m
+                if (
+                    allow_dynamic_hints
+                    and lhs.ndim < 3
+                    and rhs.ndim < 3
+                    and static_m >= 32
+                    and 32 <= m_div < min_search_m
+                    and _m_has_narrow_registered_bounds(env, m)
+                ):
+                    if static_m >= 128:
+                        max_search_m = min(max_search_m, 128)
+                    else:
+                        min_search_m = min(min_search_m, m_div)
+                        max_search_m = min(max_search_m, m_div)
+                else:
+                    max_search_m = min(max_search_m, m_div)
                 max_search_n = min(max_search_n, static_n & -static_n)
                 max_search_k = min(max_search_k, static_k & -static_k)
                 if (

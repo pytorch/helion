@@ -173,6 +173,22 @@ METAL_FLAT_THREADGROUP = "metal_flat_threadgroup"
 #: along a masked key ran as fast as blocked ones without the kept positions.
 METAL_BLOCKED_SLICES = "metal_blocked_slices"
 
+#: Whether each SIMD group combines the float ``hl.atomic_add`` calls of its
+#: lanes that add to one address: in each round, the lanes that share the
+#: first remaining lane's address sum their values, and one atomic adds each
+#: sum and the other lanes' own values
+#: (``msl_ast_walker._combined_atomic_add``).  A SIMD group's first
+#: ``_COMBINE_ROUNDS`` addresses take one add each and every other lane adds
+#: its own value, so a group never adds more often than before, after a
+#: broadcast and a sum per round.  It is searched where the kernel has
+#: atomic adds the lanes can combine, and the default where one of them may
+#: give many lanes one address (``MetalKernelFacts.atomic_collisions``).
+#: Off, and a config without the key, each lane adds as before.  The sums
+#: reassociate a SIMD group's adds, as a reduction's tree does, beside
+#: atomics whose order is free anyway; like any tree, a partial sum can
+#: overflow where adding lane by lane to the target would not.
+METAL_ATOMIC_COMBINE = "metal_atomic_combine"
+
 #: The most lanes per thread ``metal_lane_walk`` keeps a row in, at the
 #: config's threadgroup budget: past it the row rolls, as a vocabulary-wide
 #: one (202048 elements, 198 lanes on 1024 threads) does.  Each lane holds
@@ -304,6 +320,16 @@ class MetalKernelFacts:
     #: ``metal_blocked_slices`` deals those lanes, and changes nothing where
     #: none walks.
     slice_reductions: frozenset[int] = frozenset()
+    #: Whether the kernel has ``hl.atomic_add`` calls that
+    #: ``metal_atomic_combine`` can combine per SIMD group
+    #: (``backend._atomic_adds``).
+    atomic_adds: bool = False
+    #: Whether one of them may give many lanes of a SIMD group one address,
+    #: so ``metal_atomic_combine``'s default is on: one whose index is not
+    #: made of tiles and slices (a value read or computed, a scalar), or
+    #: whose target's layout does not rule out that two indices name one
+    #: element (``atomic_ops.lane_distinct``).
+    atomic_collisions: bool = False
 
 
 def op_dim(size: int, extent: int | None, edge: int = 8) -> int:
@@ -427,6 +453,11 @@ def metal_flat_threadgroup(config: Mapping[str, object]) -> bool:
 def metal_blocked_slices(config: Mapping[str, object]) -> bool:
     """The config's ``metal_blocked_slices``, False when it has none."""
     return config.get(METAL_BLOCKED_SLICES, False) is True
+
+
+def metal_atomic_combine(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_atomic_combine``, False when it has none."""
+    return config.get(METAL_ATOMIC_COMBINE, False) is True
 
 
 def metal_lane_walk(config: Mapping[str, object]) -> bool:
@@ -932,6 +963,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_MPP_STAGE_BUFFERS,
             METAL_FLAT_THREADGROUP,
             METAL_BLOCKED_SLICES,
+            METAL_ATOMIC_COMBINE,
         }
     )
 
@@ -948,10 +980,10 @@ class MetalSearchSurface(BackendSearchSurface):
         ``hl.barrier()`` separates two roots; ``metal_lane_walk`` where
         a reduction's row is wider than its threads and narrow enough to
         walk in lanes (:func:`lane_walk_blocks`); ``metal_blocked_slices``
-        where a reduction dim may be walked in lanes; and
-        ``metal_mpp_stage_nibbles`` and ``metal_flat_threadgroup`` where an
-        MPP matmul's operand is the 4-bit view of signed codes beside an int8
-        operand."""
+        where a reduction dim may be walked in lanes; ``metal_atomic_combine``
+        where the kernel has atomic adds; and ``metal_mpp_stage_nibbles`` and
+        ``metal_flat_threadgroup`` where an MPP matmul's operand is the 4-bit
+        view of signed codes beside an int8 operand."""
         fields: dict[str, ConfigSpecFragment] = {}
         if kernel_facts(config_spec).tile_barrier:
             fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
@@ -959,6 +991,10 @@ class MetalSearchSurface(BackendSearchSurface):
             fields[METAL_LANE_WALK] = EnumFragment((False, True))
         if kernel_facts(config_spec).slice_reductions:
             fields[METAL_BLOCKED_SLICES] = EnumFragment((False, True))
+        if kernel_facts(config_spec).atomic_adds:
+            # The first choice is the default.
+            on = kernel_facts(config_spec).atomic_collisions
+            fields[METAL_ATOMIC_COMBINE] = EnumFragment((on, not on))
         if kernel_facts(config_spec).nibble_matmuls:
             fields[METAL_MPP_STAGE_NIBBLES] = EnumFragment(
                 METAL_MPP_STAGE_NIBBLES_CHOICES
@@ -995,19 +1031,31 @@ class MetalSearchSurface(BackendSearchSurface):
             fields[METAL_FRAGMENT_SHARE] = EnumFragment((False, True))
         return fields
 
+    def flatten_missing_field_default(
+        self, config_spec: ConfigSpec, key: str, config: dict[str, object]
+    ) -> tuple[bool, object]:
+        """A config without ``metal_atomic_combine`` adds lane by lane,
+        whatever the field's default."""
+        if key == METAL_ATOMIC_COMBINE:
+            return True, False
+        return super().flatten_missing_field_default(config_spec, key, config)
+
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
         """The default config leaves ``metal_matmul``, ``metal_barrier``,
         ``metal_tabulate_max_entries``, ``metal_lane_walk``,
         ``metal_mpp_stage_nibbles``, ``metal_flat_threadgroup``,
-        ``metal_blocked_slices`` and unstaged ``range_num_stages`` out, as
-        before they were searched: a config without them means MPP, a
-        per-tile barrier where one applies, no tables, rolled wide rows,
-        4-bit views read in place, the layout's own threadgroup, strided
-        slice lanes and no prefetch."""
+        ``metal_blocked_slices``, an off ``metal_atomic_combine`` and
+        unstaged ``range_num_stages`` out, as before they were searched: a
+        config without them means MPP, a per-tile barrier where one applies,
+        no tables, rolled wide rows, 4-bit views read in place, the layout's
+        own threadgroup, strided slice lanes, a lane's own atomic adds and no
+        prefetch."""
         if not metal_lane_walk(config.config):
             config.config.pop(METAL_LANE_WALK, None)
         if not metal_blocked_slices(config.config):
             config.config.pop(METAL_BLOCKED_SLICES, None)
+        if not metal_atomic_combine(config.config):
+            config.config.pop(METAL_ATOMIC_COMBINE, None)
         if metal_mpp_stage_nibbles(config.config) == 0:
             config.config.pop(METAL_MPP_STAGE_NIBBLES, None)
         if metal_mpp_stage_buffers(config.config) == 1:
@@ -1231,12 +1279,16 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_LANE_WALK,
             METAL_FLAT_THREADGROUP,
             METAL_BLOCKED_SLICES,
+            METAL_ATOMIC_COMBINE,
         ):
             value = config.get(key)
             if value is not None and not isinstance(value, bool):
                 if not fix_invalid:
                     raise InvalidConfig(f"{key} must be a bool, got {value!r}")
                 del config[key]
+        # Only atomic adds combine: elsewhere the key changes nothing.
+        if not kernel_facts(config_spec).atomic_adds:
+            config.pop(METAL_ATOMIC_COMBINE, None)
         # MPP's own ops stage 4-bit views, and only staged views alternate
         # tiles: a config without them drops the keys, so it renders and
         # caches as one that never named them.

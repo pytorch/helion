@@ -27,10 +27,17 @@ from helion._compiler.device_function import SymbolArgument
 from helion._compiler.device_function import TensorArg
 from helion._compiler.host_function import HostFunction
 from helion._testing.cute_affine_vector_model import SOURCE as _SOURCE
+from helion._testing.cute_affine_vector_model import Float32 as _ModelFloat32
+from helion._testing.cute_affine_vector_model import Pointer as _ModelPointer
+from helion._testing.cute_affine_vector_model import Tensor as _ModelTensor
+from helion._testing.cute_affine_vector_model import Uint32 as _ModelUint32
 from helion._testing.cute_affine_vector_model import execute as _execute
 from helion._testing.cute_affine_vector_model import rewrite as _rewrite
+from helion._testing.cute_affine_vector_model import vector_load as _model_vector_load
+from helion._testing.cute_affine_vector_model import vector_store as _model_vector_store
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -1583,3 +1590,161 @@ def kernel(src, other):
     mod_out = ast.unparse(mod_tree)
     assert "cute.arch.load(src.iterator" in mod_out
     assert "cute.arch.load(other.iterator" in mod_out
+
+
+@helion.kernel(static_shapes=True)
+def _interleaved_stride2_paired_kernel(
+    gu: torch.Tensor, bias: torch.Tensor, sorted_e: torch.Tensor
+) -> torch.Tensor:
+    slots = gu.size(0)
+    groups = bias.size(0)
+    inter = gu.size(1) // 2
+    gu3 = gu.view(slots, inter, 2)
+    bias3 = bias.view(groups, inter, 2)
+    out = torch.empty([slots, inter], dtype=gu.dtype, device=gu.device)
+    for tile_s, tile_i in hl.tile([slots, inter]):
+        expert = torch.clamp(sorted_e[tile_s], max=groups - 1)
+        hg = gu3[tile_s, tile_i, 0].to(torch.float32) + bias3[expert, tile_i, 0].to(
+            torch.float32
+        )
+        hu = gu3[tile_s, tile_i, 1].to(torch.float32) + bias3[expert, tile_i, 1].to(
+            torch.float32
+        )
+        out[tile_s, tile_i] = (hg * hu).to(gu.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _interleaved_stride2_unpaired_kernel(gu: torch.Tensor) -> torch.Tensor:
+    slots = gu.size(0)
+    inter = gu.size(1) // 2
+    gu3 = gu.view(slots, inter, 2)
+    out = torch.empty([slots, inter], dtype=gu.dtype, device=gu.device)
+    for tile_s, tile_i in hl.tile([slots, inter]):
+        out[tile_s, tile_i] = gu3[tile_s, tile_i, 0]
+    return out
+
+
+def test_interleaved_stride2_paired_loads_vectorize_and_unpaired_stays_scalar() -> None:
+    """Exact even/odd stride-2 load pairs share one 2*W-element 16-byte packet
+    load (including with clamped integer row indices); an unpaired stride-2
+    load remains scalar to avoid reading unaccessed odd elements."""
+    S, E, inter = 512, 32, 2880
+    gu = torch.empty((S, 2 * inter), dtype=torch.bfloat16)
+    bias = torch.empty((E, 2 * inter), dtype=torch.bfloat16)
+    se = torch.empty((S,), dtype=torch.int64)
+    bk = cpu_bind(_interleaved_stride2_paired_kernel, (gu, bias, se))
+    cfg = next(
+        c
+        for _, c in ConfigGeneration(bk.config_spec).seed_flat_config_pairs()
+        if c.config.get("block_sizes") == [1, 512]
+    )
+    src = bk.to_triton_code(cfg)
+    assert src.count("_cute_load_v16b_if(") == 2
+    assert "[2 * vec_lane_1]" in src
+    assert "[2 * vec_lane_1 + 1]" in src
+
+    bk_unpaired = cpu_bind(_interleaved_stride2_unpaired_kernel, (gu,))
+    cfg_unpaired = next(
+        c
+        for _, c in ConfigGeneration(bk_unpaired.config_spec).seed_flat_config_pairs()
+        if c.config.get("block_sizes") == [1, 512]
+    )
+    src_unpaired = bk_unpaired.to_triton_code(cfg_unpaired)
+    assert "_cute_load_v16b" not in src_unpaired
+    assert "_helion_affine_load" not in src_unpaired
+
+
+def test_prefix_divisible_rejects_floor_division() -> None:
+    """``prefix_divisible`` must never treat ``a // c`` as divisible by ``width``
+    just because ``a`` and ``c`` are both divisible by ``width``."""
+    v = _Vectorizer(
+        body=[],
+        dtypes={"src": "cutlass.Float32"},
+        alignments={"src": 16},
+        strides={},
+        constexpr={},
+        disjoint=frozenset(),
+    )
+    expr_8 = ast.parse("cutlass.Int32(x) * 16 // 16", mode="eval").body
+    assert not v.prefix_divisible(expr_8, 8, {}, frozenset({"x"}))
+    expr_4 = ast.parse("cutlass.Int32(start) * 4 // 4", mode="eval").body
+    assert not v.prefix_divisible(expr_4, 4, {}, frozenset({"start"}))
+    # Meanwhile plain multiplication by a multiple of width still proves divisible.
+    expr_mul = ast.parse("cutlass.Int32(x) * 16", mode="eval").body
+    assert v.prefix_divisible(expr_mul, 8, {}, frozenset({"x"}))
+
+
+@pytest.mark.parametrize("start,length", [(0, 16), (0, 13), (4, 12), (1, 9)])
+def test_interleaved_stride2_multipacket_model_values_and_counts(
+    start: int, length: int
+) -> None:
+    """CPU pointer-model check for multi-packet interleaved stride-2 paired
+    loads (width=4 fp32 -> 8-element span split into two 4-element 16-byte
+    packets), verifying exact values and reduced load counts."""
+    source = """
+def kernel(src, out, tile_offset_1, length):
+    for lane_1 in range(4):
+        lane_base_1 = cutlass.Int32(tile_offset_1) + cutlass.Int32(lane_1) * 4
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            idx = lane_base_1 + cutlass.Int32(vec_lane_1)
+            mask = idx < length
+            a = (src.iterator + cutlass.Int32(idx) * cutlass.Int32(src.layout.stride[0]) + cutlass.Int32(0)).load() if mask else cutlass.Float32(0)
+            b = (src.iterator + cutlass.Int32(idx) * cutlass.Int32(src.layout.stride[0]) + cutlass.Int32(1)).load() if mask else cutlass.Float32(0)
+            result = cutlass.Float32(a * 2.0 + b)
+            if mask:
+                (out.iterator + cutlass.Int32(idx)).store(result)
+"""
+    transformed, changed = _rewrite(source, strides={("src", 0): 2})
+    assert changed == 1
+    rendered = ast.unparse(transformed)
+    assert "// 4" in rendered and "% 4" in rendered
+    stats_before = dict.fromkeys(
+        ("scalar_loads", "scalar_stores", "vector_loads", "vector_stores"), 0
+    )
+    stats_after = dict.fromkeys(
+        ("scalar_loads", "scalar_stores", "vector_loads", "vector_stores"), 0
+    )
+
+    def _run(tree: ast.Module, stats: dict[str, int]) -> list[float]:
+        data = [float(i) for i in range(80)]
+        output = [-123.0] * 40
+        src_t = _ModelTensor(
+            iterator=_ModelPointer(data, stats), layout=SimpleNamespace(stride=(2,))
+        )
+        out_t = _ModelTensor(
+            iterator=_ModelPointer(output, stats), layout=SimpleNamespace(stride=(1,))
+        )
+        ns = {
+            "cutlass": SimpleNamespace(
+                Int32=int,
+                Int64=int,
+                Float32=_ModelFloat32,
+                Uint32=_ModelUint32,
+                Boolean=bool,
+                range_constexpr=range,
+            ),
+            "cute": SimpleNamespace(
+                arch=SimpleNamespace(load=_model_vector_load),
+                make_rmem_tensor=lambda size, dtype: [None] * size,
+            ),
+            "ir": SimpleNamespace(
+                VectorType=SimpleNamespace(get=lambda shape, dtype: (shape, dtype))
+            ),
+            "_cute_store_u32_vec": _model_vector_store,
+        }
+        _ModelUint32.mlir_type = "i32"
+        exec(compile(tree, "<stride2-check>", "exec"), ns)
+        ns["kernel"](src_t, out_t, start, length)
+        return output
+
+    exp_out = _run(ast.parse(source), stats_before)
+    act_out = _run(transformed, stats_after)
+    assert act_out == exp_out
+    active = max(0, min(length, start + 16) - start)
+    assert stats_before["scalar_loads"] == 2 * active
+    full_frags = active // 4 if start % 4 == 0 else 0
+    # Each 4-lane fragment loads 2x 4-element fp32 packets instead of 8 scalar loads.
+    assert stats_after["vector_loads"] == 2 * full_frags
+    assert stats_after["vector_stores"] == full_frags
+    assert stats_after["scalar_loads"] == 2 * (active - 4 * full_frags)

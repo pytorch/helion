@@ -1,4 +1,4 @@
-"""Dist-MoE's Helion kernels under benchmarks/cute/dist_moe/kernels bind on the CPU.
+"""Dist-MoE's Helion kernels under pretuned_kernels/dist_moe/kernels bind on the CPU.
 
 One case per kernel: the configuration and argument facts of one binding its
 benchmark cells ran (test/data/cute_dist_moe_kernels.json, produced outside
@@ -38,8 +38,24 @@ pytestmark = pytest.mark.cpu_only
 CASES = json.loads(
     (Path(__file__).parent / "data" / "cute_dist_moe_kernels.json").read_text()
 )
-PACKAGE = "benchmarks.cute.dist_moe.kernels"
+PACKAGE = "helion.dist_moe.kernels"
 PAGE = 4096
+
+
+def test_checkout_kernel_import_uses_the_pretuned_source() -> None:
+    current = importlib.import_module(f"{PACKAGE}.helion_grouped")
+    previous = importlib.import_module(
+        "benchmarks.cute.dist_moe.kernels.helion_grouped"
+    )
+    expected = (
+        Path(__file__).parents[1]
+        / "pretuned_kernels/dist_moe/kernels/helion_grouped.py"
+    )
+    assert previous is current
+    assert current.__file__ is not None
+    assert previous.__file__ is not None
+    assert Path(current.__file__).resolve() == expected
+    assert Path(previous.__file__).resolve() == expected
 
 
 def _tensors(case: dict) -> list[torch.Tensor | None]:

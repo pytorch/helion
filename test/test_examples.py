@@ -48,6 +48,7 @@ from helion._testing import skipIfXPU
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
+from helion._testing import xfailIfTileIR
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
 from helion.runtime.settings import is_pallas_interpret
@@ -222,7 +223,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @xfailIfPallas("missing barrier implementation")
-    @skipIfTileIR("PassManager::run failed")
     @skipIfXPU("Split-K barrier not supported on XPU backend")
     def test_split_k_barrier(self):
         m, k, n = 64, 512, 64
@@ -241,7 +241,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @xfailIfPallas("missing barrier implementation")
-    @skipIfTileIR("PassManager::run failed")
     @skipIfRefEager("Test requires compiled kernel with specific config")
     def test_split_k_barrier_accuracy(self):
         """Test split_k_barrier with a shape that exposes accuracy issues.
@@ -576,7 +575,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("Failed on XPU - https://github.com/pytorch/helion/issues/795")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_template_via_closure1(self):
         bias = torch.randn([1, 512], device=DEVICE, dtype=HALF_DTYPE)
         args = (
@@ -599,7 +597,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_template_via_closure2(self):
         args = (
             torch.randn([512, 512], device=DEVICE, dtype=HALF_DTYPE),
@@ -621,7 +618,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_softmax(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -636,7 +632,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_softmax_looped(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -652,7 +647,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_softmax_decomposed(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -678,7 +672,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_softmax_two_pass_block_ptr(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -1020,7 +1013,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_embedding_block_ptr(self):
         args = (
             torch.randint(0, 1024, [8, 128], device=DEVICE, dtype=torch.int32),
@@ -1035,7 +1027,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             pid_type="xyz",
         )
 
-    @skipIfTileIR("PassManager::run failed")
     def test_epilogue_subtiling_residual_gelu(self):
         m, k, n = 1024, 1024, 1024
         x = torch.randn([m, k], device=DEVICE, dtype=HALF_DTYPE)
@@ -1055,7 +1046,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             block_sizes=block_sizes,
         )
 
-    @skipIfTileIR("PassManager::run failed")
     def test_epilogue_subtiling_gelu_aux(self):
         m, k, n = 1024, 1024, 1024
         x = torch.randn([m, k], device=DEVICE, dtype=HALF_DTYPE)
@@ -1230,7 +1220,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("failure on XPU")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_attention_block_pointer(self):
         args = (
             torch.randn(2, 32, 1024, 64, dtype=HALF_DTYPE, device=DEVICE),
@@ -1357,7 +1346,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @skipIfPallas("indirect access is unsupported by both one-hot and DMA lowering")
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_concat_block_ptr(self):
         args = (
             torch.randn(222, 100, device=DEVICE),
@@ -1563,7 +1551,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("failure on XPU")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_attention_persistent_interleaved_l2_grouping(self):
         """Test attention with persistent interleaved execution and L2 grouping for optimal performance."""
         args = (
@@ -2917,7 +2904,6 @@ class TestExamples(RefEagerTestBase, TestCase):
     @xfailIfPallas("conflicting tiling patterns")
     @skipIfA10G("failure on a10g")
     @skipIfXPU("Squeeze-and-excitation network not supported on XPU")
-    @skipIfTileIR("accuracy failure")
     def test_squeeze_and_excitation_net_bwd_dc(self):
         t, _grads, _grad_cb, _grad_c = self._squeeze_and_excitation_net_bwd_inputs()
 
@@ -2947,7 +2933,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @skipIfA10G("failure on a10g")
     @skipIfXPU("Squeeze-and-excitation network not supported on XPU")
-    @skipIfTileIR("accuracy failure")
     def test_squeeze_and_excitation_net_bwd_dx(self):
         t, grads, _grad_cb, grad_c = self._squeeze_and_excitation_net_bwd_inputs()
 
@@ -2968,7 +2953,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @skipIfA10G("failure on a10g")
-    @skipIfTileIR("accuracy failure")
     @skipIfXPU("ocloc compilation failure with 256-GRF kernel on XPU backend")
     def test_squeeze_and_excitation_net_bwd_da(self):
         t, grads, _grad_cb, grad_c = self._squeeze_and_excitation_net_bwd_inputs()
@@ -2986,7 +2970,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @skipIfA10G("failure on a10g")
-    @skipIfTileIR("accuracy failure")
     @skipIfXPU("ocloc compilation failure with 256-GRF kernel on XPU backend")
     def test_squeeze_and_excitation_net_bwd_db(self):
         t, grads, grad_cb, _grad_c = self._squeeze_and_excitation_net_bwd_inputs()
@@ -3187,7 +3170,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_batch_softmax_block_ptr(self):
         args = (torch.randn([4, 128, 1024], device=DEVICE, dtype=torch.bfloat16),)
         check_example(
@@ -3251,7 +3233,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="helion_gdn_fwd_h",
         )
 
-    @skipIfTileIR("PassManager::run failed on TileIR backend")
     def test_long_sum(self):
         args = (torch.randn([4, 130000], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -3273,6 +3254,7 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @xfailIfTileIR("tileir fails to compile flex attention")
     def test_flex_attention(self):
         z, h, n_ctx, head_dim = 2, 4, 256, 64
         q, k, v = [
@@ -3346,6 +3328,7 @@ class TestExamples(RefEagerTestBase, TestCase):
             yield out, lse, expected, expected_lse
 
     @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @xfailIfTileIR("tileir fails to compile flex attention")
     def test_flex_attention_block_mask(self):
         """Multi-block BlockMasks: kv_indices are block ids, masks broadcast over kv,
         and partially masked rows must not produce NaN."""
@@ -3365,6 +3348,7 @@ class TestExamples(RefEagerTestBase, TestCase):
         "Pallas backend keeps the whole H extent in the block and each step "
         "leaves the other heads' rows undefined"
     )
+    @xfailIfTileIR("tileir fails to compile flex attention")
     def test_flex_attention_block_mask_lse(self):
         """The LSE matches torch.logsumexp over the dense mask (natural log; -inf for
         rows with no visible key)."""

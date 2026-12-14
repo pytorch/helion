@@ -97,10 +97,17 @@ def preparation_source(plan: Mapping[str, object]) -> str:
         # runs on companion warps (``companion_block_scaled.py``).
         scale_args += ", companion: tuple"
         scale_call += ", companion=companion"
+    if plan.get("dual_b") is True:
+        scale_args += ", b1: cute.Tensor, sb1: cute.Tensor"
+        scale_call += ", dual_b_operands=(b1, sb1)"
     if plan.get("fused") is not None:
-        # E4M3 rows and E8M0 atoms need no transform: the batched MXFP8
-        # consumer reads both sources as they are (``direct_entry``).
-        entry = "direct_entry" if plan.get("format") == "mxfp8" else "fused_entry"
+        # Unfolded formats (MXFP8, MXFP4, or unsigned-UE4M3 NVFP4 with zero
+        # scale-fold threads) read both sources as they are (``direct_entry``).
+        use_direct = (
+            plan.get("format") in ("mxfp8", "mxfp4")
+            or plan.get("scale_fold_threads", 256) == 0
+        )
+        entry = "direct_entry" if use_direct else "fused_entry"
         calls = f"    _consumer.{entry}(a, b, sa, sb, output, alpha, stream{prefix_arg}{scale_call})\n"
         return (
             "@cute.jit\n"
@@ -337,7 +344,11 @@ def preparation_source(plan: Mapping[str, object]) -> str:
 
 
 def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
-    if plan.get("format") == "mxfp8" and "block_scaled_batch_size" not in plan:
+    if (
+        plan.get("format") == "mxfp8"
+        and "block_scaled_batch_size" not in plan
+        and plan.get("fused") is None
+    ):
         from .mxfp8_prepare import make_mxfp8_entry
 
         return make_mxfp8_entry(plan)
@@ -347,6 +358,27 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
     from .block_scaled_runtime import Sm100BlockScaledGemm
 
     source = preparation_source(plan)
+    epilogue_fn: Any = None
+    if "epilogue_program" in plan:
+        from ._flash_row_mma_runtime import pack_bf16x2
+        from ._flash_row_mma_runtime import pack_f16x2
+        from ._flash_runtime import _cvt_rn_bf16_hi
+        from .block_scaled_epilogue import EpilogueProgramPlan
+        from .block_scaled_epilogue import render_pointwise_epilogue_source
+        from helion._compiler.cute.epilogue_helpers import bf16_roundtrip_f32x2
+
+        prog_spec = cast("EpilogueProgramPlan", plan["epilogue_program"])
+        allow_fma = plan.get("epilogue_allow_fma", True) is True
+        epi_source = render_pointwise_epilogue_source(*prog_spec, allow_fma=allow_fma)
+        epi_ns: dict[str, Any] = {
+            "cutlass": cutlass,
+            "cute": cute,
+            "_cvt_rn_bf16_hi": _cvt_rn_bf16_hi,
+            "_cute_bf16_roundtrip_f32x2": bf16_roundtrip_f32x2,
+            "_pack_bf16x2": pack_bf16x2,
+            "_pack_f16x2": pack_f16x2,
+        }
+        epilogue_fn = exec_entry(epi_source, "helion_block_scaled_epilogue", epi_ns)
     companion = None
     if "companion" in plan:
         from torch._inductor.codecache import PyCodeCache
@@ -376,7 +408,8 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
                 }[name]
                 for name in cast("tuple[str, ...]", plan["round_dtypes"])
             ),
-            operand_format="mxfp8" if plan.get("format") == "mxfp8" else "nvfp4",
+            operand_format=cast("str", plan.get("format", "nvfp4")),
+            tma_output=plan.get("tma_output") is True,
             pdl=bool(plan.get("pdl", False)),
             block_scaled_batch_size=cast(
                 "int | None", plan.get("block_scaled_batch_size")
@@ -398,6 +431,9 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             idle_exit=plan.get("idle_exit") is True,
             pooled=plan.get("pooled") is True,
             rows_first=plan.get("rows_first") is True,
+            l2_group_m=cast("int", plan.get("l2_group_m", 1)),
+            dual_b=plan.get("dual_b") is True,
+            epilogue_fn=epilogue_fn,
             mixed_rows=plan.get("mixed_rows") is True,
             epilogue_teams=cast("int", plan.get("epilogue_teams", 1)),
             window_program=cast("tuple | None", plan.get("window_program")),

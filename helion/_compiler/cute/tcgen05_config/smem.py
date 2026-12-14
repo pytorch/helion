@@ -64,6 +64,9 @@ from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_CLC_SCHEDULER_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_LDST
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
@@ -135,12 +138,22 @@ if TYPE_CHECKING:
     from . import CuteTcgen05Config
 
 
+def stacked_ab_bm(state: CuteTcgen05Config, bm: int) -> int:
+    """The staged A-tile M of a tile M ``bm``: swapped dual-B stages two
+    independent A tiles (``W_g`` and ``W_u``) alongside one shared B tile
+    (``X^T``), doubling A SMEM per stage."""
+    if state.dual_b_count > 1 and state.swap_ab:
+        return bm * state.dual_b_count
+    return bm
+
+
 def stacked_bn(state: CuteTcgen05Config, bn: int) -> int:
     """The MMA N of a tile N ``bn``: a members loop or dual-B stacked-B pair
     stacks its B tiles into one MMA, so its B stage and accumulator are that
-    many tiles wide."""
+    many tiles wide. Swapped dual-B stacks its two A tiles instead, leaving N
+    at ``bn``."""
     if state.dual_b_count > 1:
-        return bn * state.dual_b_count
+        return bn if state.swap_ab else bn * state.dual_b_count
     return bn * (1 if state.member_major else state.member_count)
 
 
@@ -438,11 +451,15 @@ def _materialized_paired_stage_limits(
 
     The persistent GEMM launches of a fission plan or ordered chain (barrier
     phases, independent GEMM roots) run the persistent CtaGroup.TWO
-    schedule (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``; its tiles
+    schedule (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``,
+    ``tcgen05_cluster_n in (1, 2)``; its tiles
     dealt statically, or by the hardware tile scheduler under
     ``persistent_clc``) on
-    128/256-row tiles, whole for a fission plan's launches and partial at
-    the M / N edges for an ordered chain's (below); each such region's
+    128/256/512-row tiles, whole for a fission plan's launches and partial at
+    the M / N edges for an ordered chain's (below); ``tcgen05_cluster_n=2``
+    (the 2x2 multicast cluster) is admitted on unmerged, fanout-free,
+    unbatched plain-epilogue persistent regions with whole M tiles and whole
+    N-cluster pairs (``n % (2 * bn) == 0``).  Each such region's
     budget is its complete
     single-output allocation proof (``materialized_pipeline_facts``),
     or, for a region whose two outputs the shared fanout merges, the
@@ -454,10 +471,18 @@ def _materialized_paired_stage_limits(
     if not state.materialized_matmul_block_ids:
         return None
     pid_types = surface._region_pid_types(state, config)
+    cluster_n = config.get("tcgen05_cluster_n", 1)
     if (
         config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) != "two"
         or config.get("tcgen05_cluster_m", 1) != 2
-        or config.get("tcgen05_cluster_n", 1) != 1
+        or cluster_n not in (1, 2)
+        or (
+            cluster_n == 2
+            and (
+                config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+                or config.get(FANOUT_CONFIG_KEY, "off") != "off"
+            )
+        )
         or not all(
             pid_type
             in (
@@ -561,6 +586,24 @@ def _materialized_paired_stage_limits(
             return None
         assert pipeline_facts is not None
         if edge and (pairs or pipeline_facts.exact_aux_itemsizes):
+            return None
+        if cluster_n == 2 and (
+            edge
+            or stored_bn != bn
+            or shape[1] % (2 * bn) != 0
+            or (region < len(batches) and batches[region] != 1)
+            or (
+                region < len(state.materialized_matmul_has_leading_passthrough)
+                and state.materialized_matmul_has_leading_passthrough[region]
+            )
+            or (
+                region < len(state.materialized_output_tma_legal)
+                and not state.materialized_output_tma_legal[region]
+            )
+            or pipeline_facts.has_auxiliary_loads
+            or bool(pipeline_facts.rows)
+            or bool(pipeline_facts.exact_aux_itemsizes)
+        ):
             return None
         if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M and not region_m_pair_eligible(
             state,
@@ -717,9 +760,15 @@ def _materialized_one_cta_stage_limits(
             and bn > 0
             and any(rn % bn != 0 for _rm, rn, _rk in state.materialized_matmul_shapes)
         )
-        n_edge_allowed = (
-            merged_n_edge
-            and len(state.materialized_pipeline_facts)
+        merged_m_edge = (
+            config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+            and all(pid_type != "flat" for pid_type in pid_types)
+            and type(bm) is int
+            and bm > 0
+            and any(rm % bm != 0 for rm, _rn, _rk in state.materialized_matmul_shapes)
+        )
+        plain_16bit_unbatched = (
+            len(state.materialized_pipeline_facts)
             == len(state.materialized_matmul_shapes)
             and all(
                 pf is not None
@@ -735,10 +784,20 @@ def _materialized_one_cta_stage_limits(
                 )
             )
         )
+        n_edge_allowed = merged_n_edge and plain_16bit_unbatched
+        m_edge_allowed = (
+            merged_m_edge
+            and plain_16bit_unbatched
+            and not state.region_is_k_parts(region)
+            and all(
+                pf is not None and pf.output_column_major
+                for pf in state.materialized_pipeline_facts
+            )
+        )
         if (
             not all(type(value) is int and value > 0 for value in (bm, bn, bk))
             or type(c_count) is not int
-            or shape[0] % bm
+            or (shape[0] % bm and not m_edge_allowed)
             or (shape[1] % bn and not n_edge_allowed)
             or shape[2] % bk
             or not one_cta_pipeline_tile_modeled(
@@ -760,9 +819,15 @@ def ab_stages_three_fits(
     cluster_m: int,
     ab_stages: int = 3,
 ) -> bool:
+    if state.dual_b_count > 1 and state.swap_ab:
+        return (
+            1
+            <= ab_stages
+            <= max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m)
+        )
     return _ab_stages_fit_constraints(
         constraints=state.ab_stages_three_search_constraints,
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=stacked_bn(state, bn),
         bk=bk,
         cluster_m=cluster_m,
@@ -905,7 +970,7 @@ def default_layout_smem_bytes(
     if acc_stages <= 0 or epi_warps <= 0 or epi_warp_groups <= 0:
         return None
     ab_bytes = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -1169,7 +1234,7 @@ def c_stages_fits(
     if ab_stages <= 0 or c_stages <= 0:
         return False
     ab_bytes = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -2216,8 +2281,8 @@ def _grouped_worklist_nm_ab_config_mismatch(
             if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
             else (2,)
         )
-        and block_sizes[m_index] == TCGEN05_TWO_CTA_BLOCK_M
-        and block_sizes[n_index] == 128
+        and block_sizes[m_index] == state.grouped_carrier_bm
+        and block_sizes[n_index] in (state.grouped_carrier_bn, 128)
     ):
         return TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
     if (
@@ -2278,12 +2343,49 @@ def _grouped_worklist_nm_ab_config_mismatch(
         else None
     )
     immutable_tensormaps = _grouped_worklist_immutable_smem(state, config)
+    orient_str = str(config.get("tcgen05_grouped_worklist_orientation", "nm"))
+    is_wide_n = orient_str == "mn" and physical_bn == 512
+    smem_bn = 256 if is_wide_n else physical_bn
+    smem_n_subtiles = 2 if is_wide_n else 1
+    grouped_a_coop = (
+        orient_str == "mn"
+        and config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY)
+        == TCGEN05_GROUPED_A_PRODUCER_LDST
+        and profile.cluster_m == 2
+        and config.get("tcgen05_cluster_n", 1) == 2
+        and physical_bm == 256
+        and block_k == 64
+        and not state.grouped_dual_b
+    )
+    decoupled_a_pipeline = (
+        orient_str == "mn"
+        and config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY)
+        == TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+        and profile.cluster_m == 2
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and not grouped_a_coop
+    )
+    has_sched_warp = (
+        config.get(TCGEN05_STRATEGY_CONFIG_KEY)
+        == Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+    )
+    cta_rows = physical_bm // profile.cluster_m
+    pre_rows_cta_rows = (
+        cta_rows
+        if (
+            decoupled_a_pipeline
+            and has_sched_warp
+            and sched_stage_count >= 2
+            and cta_rows % 32 == 0
+        )
+        else 0
+    )
     required_bytes = tcgen05_grouped_worklist_smem_bytes(
         group_count=smem_facts.group_count,
         device_split_sizes=smem_facts.device_split_sizes,
         sched_stage_count=sched_stage_count,
         bm=physical_bm,
-        bn=physical_bn,
+        bn=smem_bn,
         bk=cast("int", block_k),
         dtype_bytes=constraints.dtype_bytes,
         output_dtype_bytes=smem_facts.output_dtype_bytes,
@@ -2291,11 +2393,32 @@ def _grouped_worklist_nm_ab_config_mismatch(
         acc_stages=2,
         c_stages=cast("int", config.get("tcgen05_c_stages", 2)),
         cluster_m=profile.cluster_m,
-        orientation=str(config.get("tcgen05_grouped_worklist_orientation", "nm")),
+        orientation=orient_str,
         epi_tile_shape=epi_tile_shape,
         immutable_ab_tensormaps=immutable_tensormaps,
         immutable_d_tensormap=immutable_tensormaps,
         output_staging=smem_facts.output_staging,
+        mailbox_clc=(
+            config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+            == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        ),
+        grouped_dual_b=state.grouped_dual_b,
+        n_subtile_count=smem_n_subtiles,
+        grouped_a_coop=grouped_a_coop,
+        decoupled_a_pipeline=decoupled_a_pipeline,
+        pre_rows_cta_rows=pre_rows_cta_rows,
+        a_alignment=(
+            1024
+            if orient_str == "mn"
+            and (state.grouped_a_gather_required or state.grouped_a_prologue_required)
+            else 128
+        ),
+        b_alignment=(
+            1024
+            if orient_str != "mn"
+            and (state.grouped_a_gather_required or state.grouped_a_prologue_required)
+            else 128
+        ),
     )
     if required_bytes <= target_capacity_bytes:
         return None
@@ -2650,9 +2773,11 @@ def max_ab_stages_that_fit(
         return 0
 
     # Calculate SMEM cost for ab_stages=1 (baseline); stacked_bn above already
-    # scales bn by member_count / dual_b_count.
+    # scales bn by member_count / dual_b_count, while swapped dual-B stages two
+    # A tiles (Wg and Wu) alongside one shared B tile (X^T).
+    ab_bm = stacked_ab_bm(state, bm)
     bytes_per_stage = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=ab_bm,
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -2666,16 +2791,25 @@ def max_ab_stages_that_fit(
         pre_elem_bytes = state.dual_b_preact_dtype_bytes or out_elem_bytes
         # Base per_cta_smem_budget_bytes already reserves a (128, 32, 2) sD
         # buffer; charge any dual-B epilogue SMEM (sD, sPre/sPre1, bm=128
-        # sXchg) that exceeds that reservation.
+        # sXchg) that exceeds that reservation. Swapped dual-B writes directly
+        # via transposed SIMT store with zero epilogue SMEM.
         base_epi_bytes = 128 * 32 * 2 * out_elem_bytes
         actual_epi_bytes = (
-            0 if state.dual_b_interleaved_only else (epi_m * 32 * 2 * out_elem_bytes)
+            0
+            if (state.dual_b_interleaved_only or state.swap_ab)
+            else (epi_m * 32 * 2 * out_elem_bytes)
         )
-        if state.dual_b_has_preact:
+        if state.dual_b_has_preact and not state.swap_ab:
             actual_epi_bytes += epi_m * 64 * 2 * pre_elem_bytes
-        if cluster_m == 2 and bm == 128:
+        if cluster_m == 2 and bm == 128 and not state.swap_ab:
             actual_epi_bytes += 2 * 64 * (16 + 4) * 4
-        budget_bytes -= max(0, actual_epi_bytes - base_epi_bytes)
+        if state.swap_ab:
+            # The fixed 28 KiB reservation budgets a BF16-sized sD (16 KiB);
+            # add back only that fixed share so FP32 outputs cannot exceed
+            # device SMEM capacity.
+            budget_bytes += 128 * 32 * 2 * 2
+        else:
+            budget_bytes -= max(0, actual_epi_bytes - base_epi_bytes)
 
     # Edge cases: invalid calculation or even ab_stages=1 doesn't fit
     if bytes_per_stage <= 0 or budget_bytes <= 0:

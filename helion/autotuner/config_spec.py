@@ -984,6 +984,9 @@ def fit_thread_count(threads: int, block_size: int) -> int:
 
 DEFAULT_NUM_WARPS = 4
 DEFAULT_NUM_STAGES = 1
+# CUDA Tile takes ``num_warps`` as its ``num_worker_warps_per_cta`` hint,
+# a power of two from 1 to 32.
+TILEIR_MAX_NUM_WARPS = 32
 # setmaxnreg's per-thread register range (``worker_registers``).
 MIN_REGISTERS, MAX_REGISTERS = 24, 256
 VALID_CROSS_LOOP_PIPELINES = ("barrier", "static", "dynamic")
@@ -1837,8 +1840,11 @@ class ConfigSpec:
         self.cute_mma_dag_derived: EnumFragment | None = None
         # The tensor-memory region programs' epilogue layout
         # (``cute_mma_dag_epilogue``: one row per thread on four warps, or
-        # the row's columns split over a warp pair on eight).
+        # the row's columns split over a warp pair on eight, or ``chain``
+        # for the 6-warp persistent vertical-chain schedule).
         self.cute_mma_dag_epilogue: EnumFragment | None = None
+        # N-tile work-unit splitting for ``cute_mma_dag_epilogue='chain'``.
+        self.cute_mma_dag_chain_groups: EnumFragment | None = None
         # The region programs' ring-loop schedule (``cute_mma_dag_lookahead``:
         # the one dot of the loop issued one iteration ahead of its epilogue).
         self.cute_mma_dag_lookahead: EnumFragment | None = None
@@ -1920,6 +1926,11 @@ class ConfigSpec:
         # The reason that lowering refuses a contraction it proved, as a
         # sentence for the error of a config that asks for it.
         self.cute_ragged_k_gemm_refusal: str | None = None
+        # SM100 persistent CLC / K-gather ragged-K facts (the backend's
+        # ``RaggedKSm100Facts``, read through ``ragged_k_sm100_facts_of``).
+        self.cute_ragged_k_sm100_facts: object | None = None
+        # The reason the SM100 persistent lowering refuses a proved contraction.
+        self.cute_ragged_k_sm100_refusal: str | None = None
         # A producer loop and the consumer loop that reads its rows, bound as
         # kernels of their own (the backend's ``CompanionState``, read through
         # its ``companion_state_of``): ``cross_loop_pipeline="companion"``.
@@ -2702,7 +2713,14 @@ class ConfigSpec:
 
     def _num_stages_fragment(self) -> ConfigSpecFragment:
         if self.backend_name == "tileir":
-            return EnumFragment(choices=tuple(range(1, 11)))
+            # 0 emits no latency hint; 1 to 10 become the latency hint. The
+            # first choice is the default. 0 is not the default: without the
+            # hint a load may move past a store through an aliasing argument,
+            # which TileIR does not order.
+            default = self._default_num_stages()
+            return EnumFragment(
+                choices=(default, *(s for s in range(11) if s != default))
+            )
         if supports_amd_cdna_tunables():
             return IntegerFragment(1, 4, self._default_num_stages())
         if self.backend_name == "metal":
@@ -4496,8 +4514,9 @@ class ConfigSpec:
         # Scalar fields (ConfigSpecFragment)
         is_tileir = self.backend_name == "tileir"
         if is_tileir:
-            # TileIR: num_warps is unused (fixed at 4), num_stages has wider range
-            num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(4, 4)
+            num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(
+                1, TILEIR_MAX_NUM_WARPS, DEFAULT_NUM_WARPS
+            )
         elif supports_amd_cdna_tunables():
             num_warps_fragment = NumWarpsFragment(1, 16, DEFAULT_NUM_WARPS)
         else:
@@ -5224,6 +5243,18 @@ class NumThreadsSpec(_PowerOfTwoBlockIdItem):
             return EnumFragment((0,))
         max_threads = min(max(self.size_hint, 1), 1024)
         default = next_power_of_2(max_threads)
+        low = base.search_surface.min_search_threads(base, self.block_id)
+        if low > 1 and low <= default:
+            assert_integer_power_of_two(low)
+            all_choices: tuple[object, ...] = (
+                0,
+                *(1 << e for e in range(default.bit_length())),
+            )
+            search_choices: tuple[object, ...] = (
+                0,
+                *(1 << e for e in range(low.bit_length() - 1, default.bit_length())),
+            )
+            return EnumFragment(all_choices, search_choices=search_choices)
         return NumThreadsFragment(default)
 
     def _fill_missing(self) -> int:

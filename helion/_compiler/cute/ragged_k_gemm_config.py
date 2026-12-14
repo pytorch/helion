@@ -11,6 +11,7 @@ from ...autotuner.config_fragment import ConfigSpecFragment
 from ...autotuner.config_fragment import EnumFragment
 from ...autotuner.config_fragment import IntegerFragment
 from ...exc import InvalidConfig
+from .tensormap_fetch_window import fetch_window_elements
 
 if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
@@ -43,6 +44,85 @@ _EPILOGUE_CHOICES = (
     (STORE_ROWS_KEY, STORE_ROWS_CHOICES),
     (STORE_STAGES_KEY, STORE_STAGES_CHOICES),
 )
+
+# Persistent SM100 tcgen05 ragged-K lowering (with optional K-gathered A^T):
+# launches ``_ragged_k_sm100_runtime.Sm100RaggedKGemm`` directly with wrapped
+# 4-D ragged TMA descriptors, independent of ``Config.block_sizes``.
+RAGGED_K_SM100_MODE_KEY = "cute_ragged_k_sm100_mode"
+RAGGED_K_SM100_MODE_CHOICES = ("off", "tma", "cpasync", "tma_gather4")
+RAGGED_K_SM100_TILE_KEY = "cute_ragged_k_sm100_tile"
+RAGGED_K_SM100_TILE_CHOICES = ("256x256", "256x512", "128x256", "128x128")
+RAGGED_K_SM100_TILE_SHAPES: dict[str, tuple[int, int]] = {
+    "256x256": (256, 256),
+    "256x512": (256, 512),
+    "128x256": (128, 256),
+    "128x128": (128, 128),
+}
+RAGGED_K_SM100_SCHEDULER_KEY = "cute_ragged_k_sm100_scheduler"
+RAGGED_K_SM100_SCHEDULER_CHOICES = ("clc", "static")
+RAGGED_K_SM100_SWIZZLE_KEY = "cute_ragged_k_sm100_swizzle"
+RAGGED_K_SM100_SWIZZLE_CHOICES = (1, 2, 4, 8)
+RAGGED_K_SM100_RASTER_M_KEY = "cute_ragged_k_sm100_raster_m"
+RAGGED_K_SM100_CONFIG_KEYS = frozenset(
+    (
+        RAGGED_K_SM100_MODE_KEY,
+        RAGGED_K_SM100_TILE_KEY,
+        RAGGED_K_SM100_SCHEDULER_KEY,
+        RAGGED_K_SM100_SWIZZLE_KEY,
+        RAGGED_K_SM100_RASTER_M_KEY,
+    )
+)
+
+
+@dataclass(frozen=True)
+class RaggedKSm100Facts:
+    """What the config surface and heuristic need of a proved SM100 persistent
+    ragged-K grouped GEMM (dense or K-gathered A^T)."""
+
+    gathered: bool
+    modes: tuple[str, ...]
+    m: int
+    n: int
+    dtype_name: str
+    default_mode: str = "off"
+
+
+def ragged_k_sm100_facts_of(config_spec: ConfigSpec) -> RaggedKSm100Facts | None:
+    """The SM100 persistent ragged-K facts recorded on ``config_spec``."""
+    return cast("RaggedKSm100Facts | None", config_spec.cute_ragged_k_sm100_facts)
+
+
+def sm100_operand_fetch_window_refusal(
+    *,
+    expression: str,
+    rows: int,
+    pitch: int,
+    features: int,
+    itemsize: int,
+    wrapped: bool,
+) -> str | None:
+    """Single source of truth for the SM100 128 KiB TensorMap fetch-window rule.
+
+    Wrapped 4-D ragged-K operands always receive the hardware's large-allocation
+    class and must hold at least ``fetch_window_elements(itemsize)`` elements
+    behind their first element.  Plain 2-D operands (gathered ``lhs`` under
+    ``tma_gather4``) must not span the window while ending before it."""
+    window = fetch_window_elements(itemsize)
+    ends = (rows - 1) * pitch + features
+    if wrapped:
+        if ends < window:
+            return (
+                f"the wrapped ragged-K operand {expression} holds {ends} "
+                f"elements behind its first, below the device's {window}-element "
+                "(128 KiB) large-allocation TensorMap fetch window"
+            )
+    elif rows * pitch >= window > ends:
+        return (
+            f"the matrix {expression} of {rows} rows that lie {pitch} elements "
+            f"apart spans the device's fetch window of {window} elements and "
+            f"ends {ends} elements behind its first"
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -187,4 +267,121 @@ def ragged_k_search_fields() -> dict[str, ConfigSpecFragment]:
         STAGES_KEY: IntegerFragment(1, STAGES_MAX, STAGES_DEFAULT),
         STORE_ROWS_KEY: EnumFragment(STORE_ROWS_CHOICES),
         STORE_STAGES_KEY: EnumFragment(STORE_STAGES_CHOICES),
+    }
+
+
+def normalize_ragged_k_sm100_config(
+    config: dict[str, object],
+    *,
+    facts: RaggedKSm100Facts | None,
+    fix_invalid: bool,
+    refusal: str | None = None,
+) -> None:
+    """Validate and default the SM100 persistent ragged-K knobs."""
+    if facts is None:
+        if (
+            config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off"
+            or config.get(RAGGED_K_SM100_TILE_KEY, RAGGED_K_SM100_TILE_CHOICES[0])
+            != RAGGED_K_SM100_TILE_CHOICES[0]
+            or config.get(
+                RAGGED_K_SM100_SCHEDULER_KEY, RAGGED_K_SM100_SCHEDULER_CHOICES[0]
+            )
+            != RAGGED_K_SM100_SCHEDULER_CHOICES[0]
+            or config.get(RAGGED_K_SM100_SWIZZLE_KEY, RAGGED_K_SM100_SWIZZLE_CHOICES[0])
+            != RAGGED_K_SM100_SWIZZLE_CHOICES[0]
+            or config.get(RAGGED_K_SM100_RASTER_M_KEY, True) is not True
+        ) and not fix_invalid:
+            if refusal is not None:
+                raise InvalidConfig(
+                    f"{RAGGED_K_SM100_MODE_KEY} is refused for this per-group "
+                    f"row contraction: {refusal}"
+                )
+            raise InvalidConfig(
+                f"{RAGGED_K_SM100_MODE_KEY} requires a proved SM100 per-group "
+                "row contraction (dense or K-gathered A^T) with 16-byte aligned "
+                "bf16/fp16 operands"
+            )
+        for key in RAGGED_K_SM100_CONFIG_KEYS:
+            config.pop(key, None)
+        return
+    mode = config.setdefault(RAGGED_K_SM100_MODE_KEY, facts.default_mode)
+    if type(mode) is not str or mode not in facts.modes:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{RAGGED_K_SM100_MODE_KEY} must be one of {facts.modes}"
+            )
+        config[RAGGED_K_SM100_MODE_KEY] = facts.default_mode
+    tile = config.setdefault(RAGGED_K_SM100_TILE_KEY, RAGGED_K_SM100_TILE_CHOICES[0])
+    if type(tile) is not str or tile not in RAGGED_K_SM100_TILE_CHOICES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{RAGGED_K_SM100_TILE_KEY} must be one of "
+                f"{RAGGED_K_SM100_TILE_CHOICES}"
+            )
+        config[RAGGED_K_SM100_TILE_KEY] = RAGGED_K_SM100_TILE_CHOICES[0]
+    scheduler = config.setdefault(
+        RAGGED_K_SM100_SCHEDULER_KEY, RAGGED_K_SM100_SCHEDULER_CHOICES[0]
+    )
+    if type(scheduler) is not str or scheduler not in RAGGED_K_SM100_SCHEDULER_CHOICES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{RAGGED_K_SM100_SCHEDULER_KEY} must be one of "
+                f"{RAGGED_K_SM100_SCHEDULER_CHOICES}"
+            )
+        config[RAGGED_K_SM100_SCHEDULER_KEY] = RAGGED_K_SM100_SCHEDULER_CHOICES[0]
+    swizzle = config.setdefault(
+        RAGGED_K_SM100_SWIZZLE_KEY, RAGGED_K_SM100_SWIZZLE_CHOICES[0]
+    )
+    if type(swizzle) is not int or swizzle not in RAGGED_K_SM100_SWIZZLE_CHOICES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{RAGGED_K_SM100_SWIZZLE_KEY} must be one of "
+                f"{RAGGED_K_SM100_SWIZZLE_CHOICES}"
+            )
+        config[RAGGED_K_SM100_SWIZZLE_KEY] = RAGGED_K_SM100_SWIZZLE_CHOICES[0]
+    raster_m = config.setdefault(RAGGED_K_SM100_RASTER_M_KEY, True)
+    if type(raster_m) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{RAGGED_K_SM100_RASTER_M_KEY} must be a boolean")
+        config[RAGGED_K_SM100_RASTER_M_KEY] = True
+    # Canonicalize inert scheduler knobs when static persistence is selected so
+    # autotune search does not compile duplicate static kernels.
+    if fix_invalid and config.get(RAGGED_K_SM100_SCHEDULER_KEY) == "static":
+        config[RAGGED_K_SM100_SWIZZLE_KEY] = RAGGED_K_SM100_SWIZZLE_CHOICES[0]
+        config[RAGGED_K_SM100_RASTER_M_KEY] = True
+    # The SM100 persistent lowering replaces the whole root; it cannot run
+    # alongside the legacy template-rewrite lowering.
+    if (
+        config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off"
+        and config.get(RAGGED_K_KEY, False) is True
+    ):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{RAGGED_K_SM100_MODE_KEY} cannot be combined with {RAGGED_K_KEY}=True"
+            )
+        config[RAGGED_K_KEY] = False
+
+
+def ragged_k_sm100_search_fields(
+    facts: RaggedKSm100Facts,
+    *,
+    lock_active: bool = False,
+) -> dict[str, ConfigSpecFragment]:
+    """Search fields of the SM100 persistent ragged-K grouped GEMM.
+
+    When ``lock_active=True`` (SM100-only binds where the legacy template
+    ragged-K lowering does not apply), ``search_choices`` excludes ``"off"`` so
+    random autotune sampling and mutations stay on SM100 persistent modes
+    instead of falling into slow scalar collective configs, while explicit
+    ``Config``s with ``"off"`` remain valid in ``choices``."""
+    active_modes = tuple(mode for mode in facts.modes if mode != "off")
+    return {
+        RAGGED_K_SM100_MODE_KEY: EnumFragment(
+            facts.modes,
+            search_choices=(active_modes if lock_active and active_modes else None),
+        ),
+        RAGGED_K_SM100_TILE_KEY: EnumFragment(RAGGED_K_SM100_TILE_CHOICES),
+        RAGGED_K_SM100_SCHEDULER_KEY: EnumFragment(RAGGED_K_SM100_SCHEDULER_CHOICES),
+        RAGGED_K_SM100_SWIZZLE_KEY: EnumFragment(RAGGED_K_SM100_SWIZZLE_CHOICES),
+        RAGGED_K_SM100_RASTER_M_KEY: BooleanFragment(),
     }

@@ -53,6 +53,7 @@ from torch._inductor.runtime.runtime_utils import next_power_of_2
 
 from ... import exc
 from ..._compat import shape_env_size_hint
+from ...autotuner.logger import HINT_BUCKET_REFUSAL
 from ...language import memory_ops
 from ...language._tracing_ops import _host_tensor
 from ...language.atomic_ops import ATOMIC_OPS
@@ -1799,8 +1800,7 @@ class CutePersistentReductionEmitter(
             # leave the rest of the dim uncovered.
             message = (
                 f"CuTe kernel compiled for {expr_str} in the "
-                f"power-of-2 bucket {bucket}: a config compiled at "
-                "one size cannot run a larger bucket; call the "
+                f"power-of-2 bucket {bucket}: {HINT_BUCKET_REFUSAL}; call the "
                 "Kernel itself (not the compiled config) so it "
                 "rebinds"
             )

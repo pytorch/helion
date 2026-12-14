@@ -28,8 +28,11 @@ from .msl_expr import is_atomic_add
 from .multi_root import _and_into_mask
 from .multi_root import emitted_names
 from .multi_root import store_reads
+from .search_surface import metal_atomic_combine
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ..device_function import DeviceFunction
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import LoopDimInfo
@@ -163,6 +166,9 @@ def _(state: CodegenState) -> ast.AST:
         mask=indexing.mask_expr,
     )
     assert isinstance(call, ast.Call)
+    # Each SIMD group sums its lanes' adds to one address first.
+    if metal_atomic_combine(fn.config) and combinable_target(target):
+        call.keywords.append(ast.keyword(arg="combine", value=ast.Constant(True)))
     # Bound what the offset addresses: a wrapped index, the index of
     # ``tile.index + offset``, a tile whose loop may pass the dim, or a slice
     # whose two symbolic bounds normalize_slice kept as written.
@@ -175,6 +181,61 @@ def _(state: CodegenState) -> ast.AST:
     if guards:
         _and_into_mask(call, " and ".join(guards))
     return call
+
+
+def _known_layout(target: torch.Tensor) -> list[tuple[int, int]] | None:
+    """``target``'s (size, stride) per dim when every call the kernel serves
+    has them (``backend.static_extent``, ``CompileEnvironment.known_stride``),
+    else None."""
+    from .backend import static_extent
+
+    env = CompileEnvironment.current()
+    layout = []
+    for dim, size in enumerate(target.shape):
+        extent = static_extent(size)
+        stride = env.known_stride(target, dim)
+        if extent is None or stride is None:
+            return None
+        layout.append((extent, stride))
+    return layout
+
+
+def combinable_target(target: torch.Tensor) -> bool:
+    """Whether ``metal_atomic_combine`` can combine adds to ``target``: its
+    layout is known (:func:`_known_layout`) and its element offsets fit an
+    ``int``, which the lanes compare (``msl_ast_walker._combined_atomic_add``)."""
+    layout = _known_layout(target)
+    return (
+        layout is not None
+        and sum((size - 1) * abs(stride) for size, stride in layout) < 2**31
+    )
+
+
+def lane_distinct(target: torch.Tensor, index: Sequence[object]) -> bool:
+    """Whether an ``hl.atomic_add`` into a :func:`combinable_target` is
+    known to give each lane of a loop its own address: every element of its
+    index is a tile or a slice, and the target's layout rules out that two
+    indices name one element (its dims of size above 1, by increasing
+    stride, each step past the span of the ones before, as
+    ``metal_jit._overlaps_itself`` checks; a layout that fails the check may
+    still be free of overlap).  A value read or computed (a gather, a
+    bucket), a scalar, or a view the check can't clear (expanded, sliding
+    windows) may give many lanes one address."""
+    if not all(
+        isinstance(k, slice)
+        or (isinstance(k, torch.SymInt) and _block_size_origin(k) is not None)
+        for k in index
+    ):
+        return False
+    layout = _known_layout(target)
+    if layout is None:
+        return False
+    span = 1
+    for stride, size in sorted((abs(st), sz) for sz, st in layout if sz > 1):
+        if stride < span:
+            return False
+        span = stride * size
+    return True
 
 
 def _lane_roles(state: CodegenState, blocks: set[int]) -> tuple[set[str], set[str]]:

@@ -6,6 +6,7 @@ import unittest
 import pytest
 import sympy
 import torch
+from torch._inductor import config
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.common import IndentedBuffer
@@ -434,6 +435,121 @@ class TestSpanSubscript(TestCase):
             "[(-256) + tile_y.index + 256*tile_z.index.reshape([tile_z, 1]), tile_x]",
             unknown,
         )
+
+    @z0_axis
+    def test_non_innermost_unit_stride_span_and_declines(self):
+        # Sliding-window gather over [4096, 192, 7] tiles where tile_y (192
+        # bf16 = 384B, a multiple of 16B) has unit stride and tile_z + tile_x
+        # selects the span: reads the [4096, 192] view as [span, tile_y] and
+        # load() permutes back to [tile_z, tile_y, tile_x].
+        sizes = {"z0_": 4096, "y": 192, "x": 7}
+        index = lambda z0_, y, x: (-576) + y + 192 * x + 192 * z0_  # noqa: E731
+        found, stores = self.span(sizes, index, 4096 * 192)
+        assert found is not None
+        self.assertEqual(found[:3], ([4096, 192], [192, 1], 0))
+        self.assertEqual(
+            found[3],
+            ["(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1])", "tile_y"],
+        )
+        self.assertEqual(found[4], ("tile_z", "tile_x", "tile_y"))
+        # Stores keep the flat index rather than emitting a permuted view.
+        self.assertEqual(len(stores[0]), 1)
+        self.assertEqual(stores[0], stores[1])
+
+        # load() permutes the loaded tile back to kernel axis order and aligns
+        # an extra_mask over (tile_z, tile_x) to (tile_z, tile_x, 1).
+        layout = FixedLayout(
+            torch.device("cuda"), torch.bfloat16, [4096, 192], [192, 1]
+        )
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        graph.name_to_buffer["buf0"] = InputBuffer(name="buf0", layout=layout)
+        mask_zx = CSEVariable(
+            "m_zx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_x")
+        )
+        mask_zyx = CSEVariable(
+            "m_zyx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_y", "tile_x")
+        )
+        interpreter = SimpleNamespace(current_node=None)
+        with (
+            V.set_graph_handler(graph),
+            V.set_interpreter_handler(interpreter),
+            graph.set_current_device(layout.device),
+        ):
+            features = SIMDKernelFeatures(
+                [], sympy.Integer(4096 * 192 * 7), sympy.Integer(1)
+            )
+            kernel = HelionKernel(sizes, features=features)
+            z, y, x = (kernel.symbols[axis] for axis in ("z0_", "y", "x"))
+            expr = (-576) + y + 192 * x + 192 * z
+            with V.set_kernel_handler(kernel):
+                kernel.load_masks.append(mask_zx)
+                res_ok = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+                # A mask that mixes tile_y and tile_x declines the permuted view.
+                kernel.load_masks.append(mask_zyx)
+                res_flat = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+        self.assertEqual(res_ok.shape, ("tile_z", "tile_y", "tile_x"))
+        self.assertEqual(res_flat.shape, ("tile_z", "tile_y", "tile_x"))
+        lines = kernel.compute.getvalue().splitlines()
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y],"
+            " extra_mask=m_zx.reshape([tile_z, tile_x, 1])).permute(0, 2, 1)",
+            lines[0],
+        )
+        self.assertNotIn(".permute(", lines[1])
+
+        # Reduction axes in `axes` decline non-innermost span views.
+        found_r, _ = self.span(
+            {"y": 192, "r0_": 7},
+            lambda y, r0_: y + 192 * r0_,
+            192 * 7,
+            persistent=True,
+        )
+        self.assertIsNone(found_r)
+
+    @z0_axis
+    def test_sliding_window_unfold_non_innermost_span_end_to_end(self):
+        def fn(x):
+            b, seq, chan, win = 16, 256, 192, 7
+            pad = (win - 1) // 2
+            unsq = x.view(b, seq, chan).permute(0, 2, 1).contiguous().unsqueeze(-1)
+            padded = torch.ops.aten.constant_pad_nd.default(unsq, [0, 0, pad, pad], 0.0)
+            i_l = torch.ops.prims.iota.default(
+                seq,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(0)
+            i_k = torch.ops.prims.iota.default(
+                win,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(-1)
+            idx = (i_l + i_k).unsqueeze(-1).unsqueeze(-1)
+            zero = torch.ops.aten.full.default(
+                [1, 1], 0, dtype=torch.int64, layout=torch.strided, device=x.device
+            )
+            gathered = torch.ops.aten.index.Tensor(padded, [None, None, idx, zero])
+            return (
+                gathered.permute(0, 1, 2, 4, 3, 5)
+                .view(b, chan * win, seq)
+                .permute(0, 2, 1)
+                .view(b, seq, chan, win)
+                .contiguous()
+            )
+
+        (source,) = helion_sources(fn, cuda_tensor(4096, 192), backend="triton")
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y]",
+            source,
+        )
+        self.assertIn(".permute(0, 2, 1)", source)
 
 
 @z0_axis
@@ -1302,6 +1418,119 @@ class TestUnrollRuns(TestCase):
         self.assertIn("tmp14 = tmp9.reshape([tile_y, 1])", source)
         self.assertIn("2352*(hl.arange(rdim) // 49)", source)
         self.assertNotIn("tile_q", source)
+
+
+class TestGatherSubscript(TestCase):
+    def test_gather_subscript_for_atomic_add(self):
+        # An embedding-backward atomic_add into [V, E] at tile_x + E * tmp
+        # uses gather_subscript() to keep the trailing tile axis structured so
+        # backends can vectorize along E:
+        #     hl.atomic_add(out0, [tmp..., tile_x], ...)
+        # Without gather_subscript(), store() linearized the address to
+        # tile_x.index + E * tmp.reshape([tile_y, 1]), forcing scalar atomics.
+        def scatter_2d(idx, grad):
+            out = torch.zeros(64, 128, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources = helion_sources(
+                scatter_2d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256, 128),
+            )
+        (atomic_src,) = [s for s in sources if "hl.atomic_add" in s]
+        self.assertRegex(atomic_src, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
+        self.assertNotIn("128*tmp", atomic_src)
+
+        # A 1-D indirect atomic_add has no trailing tile axis and stays flat.
+        def scatter_1d(idx, grad):
+            out = torch.zeros(64, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources_1d = helion_sources(
+                scatter_1d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256),
+            )
+        (atomic_1d,) = [s for s in sources_1d if "hl.atomic_add" in s]
+        self.assertRegex(atomic_1d, r"hl\.atomic_add\(out0, \[tmp\d+\],")
+
+
+@z0_axis
+class TestNaturalTilingGrouping(TestCase):
+    def test_rotary_with_transposed_output_keeps_both_stores_affine(self):
+        # Partial rotary over [128, 16, 256] with a broadcast [128, 1, 32]
+        # table, pair-swap on [:64], and a transposed [16, 256, 128] output.
+        # Distinct-byte weighting and exact grouping with the 16-byte inner
+        # tie-break choose [128, 16, 256] so both outputs stay affine tiles:
+        #     for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):
+        #         out0[tile_z, tile_y, tile_x] = ...
+        #         out1[tile_z, tile_y, tile_x] = ...
+        # Without this, greedy pairwise joining with full-space weights on
+        # broadcast loads and repeated index expressions joined (128, 16) first
+        # into [2048, 128, 2], scattering out1 and capping tile_x at 2.
+        def rotary_transpose(q, k, cos, sin):
+            q4 = q.view(128, 16, 256)
+            k4 = k.view(128, 16, 256)
+            cos2 = (
+                cos.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            sin2 = (
+                sin.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            q_rot, q_pass = q4[:, :, :64], q4[:, :, 64:]
+            k_rot, k_pass = k4[:, :, :64], k4[:, :, 64:]
+            q_pair = torch.stack((-q_rot[..., 1::2], q_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            k_pair = torch.stack((-k_rot[..., 1::2], k_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            q_out = torch.cat((q_rot * cos2 + q_pair * sin2, q_pass), dim=-1)
+            k_out = torch.cat((k_rot * cos2 + k_pair * sin2, k_pass), dim=-1)
+            return q_out, k_out.permute(1, 2, 0).contiguous()
+
+        sources = helion_sources(
+            rotary_transpose,
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+        )
+        (rope_src,) = [s for s in sources if "out1[" in s]
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):", rope_src
+        )
+        self.assertIn("out0[tile_z, tile_y, tile_x] =", rope_src)
+        self.assertIn("out1[tile_z, tile_y, tile_x] =", rope_src)
+
+    def test_innermost_unit_stride_broadcast_stays_affine(self):
+        # Channels-last [128, 14, 14, 672] reading a padded [128, 17, 17, 672]
+        # slice alongside 1-D per-channel [672] weights: joining the inner
+        # (14, 672) pair into 9408 would break the unit-stride [672] loads
+        # into scalar `in[tile_x.index % 672]` gathers across every element.
+        # Paying full-space cost when joining into the innermost pointwise dim
+        # breaks a unit-stride access keeps [1792, 14, 672] so the [672] loads
+        # stay affine `in[tile_x]` while the padded input still loads
+        # contiguously along `tile_x`.
+        def padded_channels_last_affine(padded, w0, w1, w2):
+            cropped = padded[:, 1:15, 1:15, :]
+            return (cropped * w0 + w1) * w2
+
+        sources = helion_sources(
+            padded_channels_last_affine,
+            cuda_tensor(128, 17, 17, 672, dtype=torch.bfloat16),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([1792, 14, 672]):", sources[0]
+        )
+        self.assertIn("in1[tile_x]", sources[0])
+        self.assertNotIn("% 672", sources[0])
 
 
 if __name__ == "__main__":

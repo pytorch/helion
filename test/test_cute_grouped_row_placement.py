@@ -926,9 +926,8 @@ _FACTS: dict[str, bool] = {
     # ... which is the tensor of another trace, not how far apart its
     # entries lie: the same entries are placed in a tensor of the caller's.
     "every second entry of the group ends": True,
-    # Placed, on the descriptors the worklist rewrites for every group
-    # (``_MUTABLE``): the transposed view of stored weights is the M,N
-    # worklist's MN-major B, and an immutable A is that of K-major weights.
+    # Placed, with mutable seeds (``_MUTABLE``): explicit immutable inputs
+    # still compile via rank-3 MN-major B.
     "weights stored along N": True,
     # A lane stores a run of consecutive elements at a destination row, and
     # a launch takes contiguous destinations alone.
@@ -938,8 +937,8 @@ _FACTS: dict[str, bool] = {
     # rows in pieces as wide as the alignment its tensor is passed with.
     "a destination off a boundary": True,
 }
-# The placed binds whose worklist keeps its mutable descriptors: no seed
-# carries an immutable input, and the config that names one is refused.
+# The placed binds whose worklist seeds keep mutable descriptors (explicit
+# full-allocation A still compiles via rank-3 immutable MN-major B).
 _MUTABLE = frozenset({"weights stored along N"})
 
 
@@ -1059,9 +1058,9 @@ def test_a_placed_worklist_is_offered_where_its_facts_hold(
     search is enabled exactly where the worklist is the default, and there
     the default and every seed carry the immutable inputs, and both configs
     of the form render the placed store. Over weights stored along N the
-    worklist keeps the descriptors it rewrites for every group: no seed
-    carries an immutable input, and the config that names one is refused by
-    the proof of the immutable A.
+    worklist's seeds keep the descriptors it rewrites for every group (no seed
+    carries an immutable input), while an explicit immutable config compiles
+    via rank-3 MN-major B.
 
     (That is with the compiler's heuristics. Under
     ``disable_autotuner_heuristics`` no heuristic seeds anything, and a
@@ -1093,13 +1092,10 @@ def test_a_placed_worklist_is_offered_where_its_facts_hold(
         assert stored in code
         (plain, _), (immutable_a, _) = _PLACED_CONFIGS
         assert stored in bound.to_code(spec.normalized_config(plain))
-        if immutable:
-            assert stored in bound.to_code(spec.normalized_config(immutable_a))
-            return
-        with pytest.raises(
-            exc.BackendUnsupported, match="full-allocation physical A requires"
-        ):
-            bound.to_code(spec.normalized_config(immutable_a))
+        # Explicit full-allocation A now compiles for both K-major weights and
+        # MN-major weights (via rank-3 immutable B), even when seeds stay
+        # mutable on MN-major weights.
+        assert stored in bound.to_code(spec.normalized_config(immutable_a))
 
 
 # The rows of ``_FACTS`` that are facts of the worklist heuristic and the
