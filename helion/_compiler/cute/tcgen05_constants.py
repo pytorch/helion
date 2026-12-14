@@ -1619,6 +1619,11 @@ TCGEN05_SWAP_AB_BLOCK_MS: tuple[int, ...] = (8, 16, 32, 64)
 TCGEN05_SWAP_AB_FP8_BLOCK_MS: tuple[int, ...] = (16, 32, 64)
 TCGEN05_SWAP_AB_BLOCK_NKS: tuple[int, ...] = (64, 128)
 TCGEN05_SWAP_AB_FP8_BLOCK_KS: tuple[int, ...] = (128,)
+# Minimum logical N for M=64 16-bit 2-CTA swapped ``128x64x{128,64}`` search
+# admission (``dense_swap_ab_eligible``): 8192 gives >= 64 CTA pairs (>= 128
+# SMs, ~1 full wave on Blackwell) where 2-CTA ab=8 beats plain 1-CTA ab=3;
+# narrower M=64 shapes stay plain with zero search overhead.
+TCGEN05_SWAP_AB_M64_MIN_N = 8192
 
 
 def tcgen05_swap_ab_block_ms(is_fp8: bool) -> tuple[int, ...]:

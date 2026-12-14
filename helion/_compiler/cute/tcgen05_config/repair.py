@@ -29,7 +29,11 @@ from ....exc import InvalidConfig
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_BLOCK_KS
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_TILE_M
 from ..cute_epilogue import fanout_pre_wait_stages_rowvec_aux
+from ..cute_simt_gemv import SIMT_GEMV_BN_CHOICES
+from ..cute_simt_gemv import simt_gemv_bm_for_m
+from ..cute_simt_gemv import simt_gemv_tile_reason
 from ..cute_warp_mma_gemm import MATMUL_FAMILIES
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
 from ..cute_warp_mma_gemm import WARP_MMA_DEFAULT_WARPS
@@ -248,6 +252,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
+from ..tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
 from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
@@ -1714,6 +1719,84 @@ def _normalize_warp_mma_family(
         config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_WARP_MMA
         family = MATMUL_FAMILY_WARP_MMA
     view = facts._matmul_config_view(state, config, writable=True)
+    if family == MATMUL_FAMILY_SIMT_GEMV:
+        extents = state.matmul_compile_time_static_extents
+        if (
+            not state.simt_gemv_admitted
+            or view is None
+            or extents is None
+            or any(not isinstance(v, int) or v <= 0 for v in extents)
+        ):
+            if not fix_invalid:
+                raise InvalidConfig(
+                    f"{WARP_MMA_FAMILY_KEY}={family!r} is not admitted for this kernel"
+                )
+            config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
+            family = MATMUL_FAMILY_TCGEN05
+        else:
+            m_s, n_s, k_s = cast("tuple[int, int, int]", extents)
+            block_sizes, m_index, n_index, k_index = view
+            bm_s, bn_s, bk_s = (
+                block_sizes[m_index],
+                block_sizes[n_index],
+                block_sizes[k_index],
+            )
+            want_bm = simt_gemv_bm_for_m(m_s)
+            reason_s = (
+                simt_gemv_tile_reason(m=m_s, n=n_s, k=k_s, bm=bm_s, bn=bn_s, bk=bk_s)
+                if type(bm_s) is int and type(bn_s) is int and type(bk_s) is int
+                else f"block sizes must be integers (got {bm_s!r}, {bn_s!r}, {bk_s!r})"
+            )
+            if reason_s is not None:
+                if not fix_invalid:
+                    raise InvalidConfig(f"{WARP_MMA_FAMILY_KEY}={family!r}: {reason_s}")
+                legal_bns = [b for b in SIMT_GEMV_BN_CHOICES if n_s % b == 0]
+                if not legal_bns or "flat" not in state.allowed_pid_types:
+                    config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
+                    family = MATMUL_FAMILY_TCGEN05
+                else:
+                    block_sizes[m_index] = want_bm
+                    if type(bn_s) is int and bn_s in legal_bns:
+                        block_sizes[n_index] = bn_s
+                    else:
+                        block_sizes[n_index] = 4 if 4 in legal_bns else legal_bns[0]
+                    block_sizes[k_index] = (
+                        bk_s
+                        if (
+                            type(bk_s) is int
+                            and bk_s > 0
+                            and not (bk_s & (bk_s - 1))
+                            and k_s % bk_s == 0
+                        )
+                        else min(256, k_s)
+                    )
+                    config["block_sizes"] = block_sizes
+            if family == MATMUL_FAMILY_SIMT_GEMV:
+                if "flat" not in state.allowed_pid_types:
+                    if not fix_invalid:
+                        raise InvalidConfig(
+                            f"{WARP_MMA_FAMILY_KEY}={family!r} requires flat pid_type"
+                        )
+                    config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
+                    family = MATMUL_FAMILY_TCGEN05
+                else:
+                    if fix_invalid:
+                        # Canonicalize inert K block size so equal simt_gemv
+                        # configs deduplicate to one search identity.
+                        k_frags = facts._matmul_block_fragments(state)
+                        canon_bk = (
+                            min(k_s, k_frags[2].high)
+                            if k_frags is not None
+                            else min(256, k_s)
+                        )
+                        if canon_bk > 0 and k_s % canon_bk == 0:
+                            block_sizes[k_index] = canon_bk
+                            config["block_sizes"] = block_sizes
+                    config["pid_type"] = "flat"
+                    _pin_warp_mma_inert_knobs(state, config)
+                    if WARP_MMA_WARPS_KEY in config:
+                        config[WARP_MMA_WARPS_KEY] = WARP_MMA_DEFAULT_WARPS
+                    return
     if family == MATMUL_FAMILY_WARP_MMA:
         problem = facts._warp_mma_problem(state)
         if problem is None or view is None:
@@ -1823,7 +1906,7 @@ def _normalize_warp_mma_family(
     # raises a value below ``min_size`` silently, so a pinned
     # ``block_sizes=[16, 16, 32]`` on a tcgen05 kernel keeps running the
     # 64-row tile it always ran).
-    if view is None or not state.warp_mma_admitted:
+    if view is None or not (state.warp_mma_admitted or state.simt_gemv_admitted):
         return
     block_sizes, m_index, n_index, _k_index = view
     m_floor = (
@@ -3535,10 +3618,28 @@ def _two_cta_block_n_cap(state: CuteTcgen05Config) -> int:
     return cap
 
 
+def _dense_swap_ab_m64_two_cta_admissible(state: CuteTcgen05Config) -> bool:
+    """Whether ``state`` is a wide-N 16-bit M=64 GEMM eligible for swapped
+    2-CTA ``128x64x{128,64}`` under ``tcgen05_swap_ab=True``."""
+    extents = state.matmul_compile_time_static_extents
+    return (
+        surface.dense_swap_ab_search_enabled(state)
+        and state.matmul_input_dtype in (torch.float16, torch.bfloat16)
+        and extents is not None
+        and isinstance(extents[0], int)
+        and isinstance(extents[1], int)
+        and extents[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and extents[1] >= TCGEN05_SWAP_AB_M64_MIN_N
+        and extents[1] % 64 == 0
+    )
+
+
 def _fix_cluster_m2_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
     if not (state.search_enabled and config.get("tcgen05_cluster_m") == 2):
+        return
+    if config.get(SWAP_AB_KEY) is True and _dense_swap_ab_m64_two_cta_admissible(state):
         return
     if n_edge_cluster_schedule_config_supported(state, config):
         return
@@ -5236,22 +5337,45 @@ def _normalize_warp_register_reallocation(
             )
 
 
+def _allowed_swap_ab_block_ms(
+    extents: tuple[object, object, object] | None, *, is_fp8: bool
+) -> tuple[int, ...]:
+    """Legal logical ``bm`` choices for dense ``tcgen05_swap_ab=True``.
+
+    When ``M`` fits inside the minimum hardware swapped-N tile (``8`` for
+    16-bit, ``16`` for FP8), larger ``bm`` values only pad empty rows into
+    wider SMEM/TMEM tiles (e.g. ``1x6144x4096`` bf16 slows +1.27 us at
+    ``bm=16`` vs ``bm=8``), so cap ``bm`` to ``swap_ms[0]``.
+    """
+    swap_ms = tcgen05_swap_ab_block_ms(is_fp8)
+    if (
+        extents is not None
+        and isinstance(extents[0], int)
+        and not isinstance(extents[0], bool)
+        and extents[0] <= swap_ms[0]
+    ):
+        return (swap_ms[0],)
+    return swap_ms
+
+
 def dense_swap_ab_refusal(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> str | None:
-    """Why one-CTA skinny-M ``tcgen05_swap_ab=True`` cannot run on ``config``,
-    or ``None``."""
+    """Why skinny-M (``1 <= M < 64`` one-CTA, or wide-N 16-bit ``M == 64``
+    2-CTA ``128x64``) ``tcgen05_swap_ab=True`` cannot run on ``config``, or
+    ``None``."""
     if not surface.dense_swap_ab_search_enabled(state):
         return (
-            "an eligible skinny-M (1 <= M < 64) 16-bit or FP8 e4m3 rank-2 dense matmul"
+            "an eligible skinny-M (1 <= M < 64, or wide-N 16-bit M=64 with "
+            f"N >= {TCGEN05_SWAP_AB_M64_MIN_N}) 16-bit or FP8 e4m3 rank-2 "
+            "dense matmul"
         )
-    if config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+    if config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05) != MATMUL_FAMILY_TCGEN05:
         return "the tcgen05 matmul family"
-    if (
-        config.get("tcgen05_cluster_m", 1) != 1
-        or config.get("tcgen05_cluster_n", 1) != 1
-    ):
-        return "one-CTA cluster geometry (cluster_m=1, cluster_n=1)"
+    cm = config.get("tcgen05_cluster_m", 1)
+    cn = config.get("tcgen05_cluster_n", 1)
+    if cm not in (1, 2) or cn != 1:
+        return "cluster geometry (cluster_m in {1, 2}, cluster_n=1)"
     if config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1) != 1:
         return "tcgen05_split_k=1"
     if config.get(WORKSPACE_KEY) is True:
@@ -5325,8 +5449,18 @@ def dense_swap_ab_refusal(
     blocks, mi, ni, ki = view
     bm, bn, bk = blocks[mi], blocks[ni], blocks[ki]
     is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
-    swap_ms = tcgen05_swap_ab_block_ms(is_fp8)
+    swap_ms = _allowed_swap_ab_block_ms(extents, is_fp8=is_fp8)
     swap_ks = tcgen05_swap_ab_block_ks(is_fp8)
+    m_is_64 = isinstance(extents[0], int) and extents[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M
+    two_cta_m64 = (
+        cm == 2
+        and m_is_64
+        and not is_fp8
+        and bm == TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and bn == 128
+        and isinstance(extents[1], int)
+        and extents[1] >= TCGEN05_SWAP_AB_M64_MIN_N
+    )
     if (
         bm not in swap_ms
         or bn not in TCGEN05_SWAP_AB_BLOCK_NKS
@@ -5334,7 +5468,7 @@ def dense_swap_ab_refusal(
         or not isinstance(extents[0], int)
         or not isinstance(extents[1], int)
         or not isinstance(extents[2], int)
-        or extents[1] % bn != 0
+        or (extents[1] % 64 != 0 if two_cta_m64 else extents[1] % bn != 0)
         or extents[2] % bk != 0
     ):
         return (
@@ -5344,6 +5478,19 @@ def dense_swap_ab_refusal(
     pid_type = config.get("pid_type", "flat")
     if pid_type not in ("flat", "persistent_interleaved", "persistent_blocked"):
         return "pid_type in {'flat', 'persistent_interleaved', 'persistent_blocked'}"
+    if m_is_64:
+        if (
+            not two_cta_m64
+            or pid_type == "flat"
+            or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent")
+            != "static_persistent"
+        ):
+            return (
+                "16-bit persistent 2-CTA bm=64, bn=128 (swapped 128x64) with "
+                f"N >= {TCGEN05_SWAP_AB_M64_MIN_N} for M=64 tcgen05_swap_ab=True"
+            )
+    elif cm != 1:
+        return "one-CTA cluster geometry (cluster_m=1, cluster_n=1) for M < 64"
     if pid_type == "flat" and extents[0] % bm != 0 and not state.flat_edge_tma:
         return "cute_flat_edge_tma=True for flat partial-M tiles"
     return None
@@ -5352,13 +5499,15 @@ def dense_swap_ab_refusal(
 def _normalize_skinny_swap_ab(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    """Keep one-CTA skinny-M ``tcgen05_swap_ab=True`` within its validated
-    1-CTA N,M envelope, and keep non-swapped tcgen05 configs at
+    """Keep skinny-M (``1 <= M < 64`` one-CTA, or wide-N 16-bit ``M == 64``
+    2-CTA swapped ``128x64``) ``tcgen05_swap_ab=True`` within its validated
+    N,M envelope, and keep non-swapped tcgen05 configs at
     ``bm >= state.tcgen05_min_search_m``."""
     if config.get(SWAP_AB_KEY) is not True:
         if (
             state.dense_swap_ab_eligible
-            and config.get(WARP_MMA_FAMILY_KEY) != MATMUL_FAMILY_WARP_MMA
+            and config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+            == MATMUL_FAMILY_TCGEN05
         ):
             view = facts._matmul_config_view(state, config)
             if view is not None:
@@ -5370,11 +5519,15 @@ def _normalize_skinny_swap_ab(
                     config["block_sizes"] = blocks
         return
     if fix_invalid and surface.dense_swap_ab_search_enabled(state):
-        if config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+        if (
+            config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+            != MATMUL_FAMILY_TCGEN05
+        ):
             config[SWAP_AB_KEY] = False
             return
+        want_two_cta = _dense_swap_ab_m64_two_cta_admissible(state)
         if "tcgen05_cluster_m" in config:
-            config["tcgen05_cluster_m"] = 1
+            config["tcgen05_cluster_m"] = 2 if want_two_cta else 1
         if "tcgen05_cluster_n" in config:
             config["tcgen05_cluster_n"] = 1
         if TCGEN05_SPLIT_K_CONFIG_KEY in config:
@@ -5422,9 +5575,9 @@ def _normalize_skinny_swap_ab(
             if key in config:
                 config[key] = 0
         if config.get("pid_type") not in (
-            "flat",
-            "persistent_interleaved",
-            "persistent_blocked",
+            ("persistent_interleaved", "persistent_blocked")
+            if want_two_cta
+            else ("flat", "persistent_interleaved", "persistent_blocked")
         ):
             config["pid_type"] = "persistent_interleaved"
         view = facts._matmul_config_view(state, config)
@@ -5434,18 +5587,22 @@ def _normalize_skinny_swap_ab(
             blocks = list(raw_blocks)
             config["block_sizes"] = blocks
             is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
-            swap_ms = tcgen05_swap_ab_block_ms(is_fp8)
+            swap_ms = _allowed_swap_ab_block_ms(extents, is_fp8=is_fp8)
             swap_ks = tcgen05_swap_ab_block_ks(is_fp8)
-            if blocks[mi] not in swap_ms:
-                blocks[mi] = swap_ms[0]
-            bn_val = blocks[ni]
-            if bn_val not in TCGEN05_SWAP_AB_BLOCK_NKS or (
-                extents is not None
-                and isinstance(extents[1], int)
-                and isinstance(bn_val, int)
-                and extents[1] % bn_val != 0
-            ):
-                blocks[ni] = 64
+            if want_two_cta:
+                blocks[mi] = TCGEN05_ONE_CTA_MIN_BLOCK_M
+                blocks[ni] = 128
+            else:
+                if blocks[mi] not in swap_ms:
+                    blocks[mi] = swap_ms[0]
+                bn_val = blocks[ni]
+                if bn_val not in TCGEN05_SWAP_AB_BLOCK_NKS or (
+                    extents is not None
+                    and isinstance(extents[1], int)
+                    and isinstance(bn_val, int)
+                    and extents[1] % bn_val != 0
+                ):
+                    blocks[ni] = 64
             bk_val = blocks[ki]
             if bk_val not in swap_ks or (
                 extents is not None
@@ -5471,7 +5628,7 @@ def _normalize_skinny_swap_ab(
                     bm=cast("int", blocks[ni]),
                     bn=cast("int", blocks[mi]),
                     bk=cast("int", blocks[ki]),
-                    cluster_m=1,
+                    cluster_m=2 if want_two_cta else 1,
                 )
                 if fit_max > 0 and ab_stages > fit_max:
                     config["tcgen05_ab_stages"] = fit_max
@@ -5506,7 +5663,8 @@ def _normalize_swap_ab_knob(
 
     Dispatches cleanly between the two disjoint regimes backed by
     ``cute_mma._tcgen05_swapped_candidate``:
-    - One-CTA skinny-M (``1 <= M < 64``, ``state.dense_swap_ab_eligible``):
+    - Skinny-M (``1 <= M < 64`` one-CTA, or wide-N 16-bit ``M == 64`` 2-CTA
+      ``128x64``, ``state.dense_swap_ab_eligible``):
       swapped N,M tiles with ``bm in {8, 16, 32, 64}`` and ``bk in {64, 128}``
       (16-bit) or ``bm in {16, 32, 64}`` and ``bk in {128}`` (FP8 e4m3),
       ``bn in {64, 128}``, direct SIMT or hoisted-bias TMA epilogue stores, and
@@ -9450,8 +9608,14 @@ def _fix_cluster_m1_persistent_search_config(
         # guard, so flatten them to the flat edge path.
         config["pid_type"] = "flat"
         return
+    skinny_lt64_swap = (
+        state.dense_swap_ab_eligible
+        and state.matmul_compile_time_static_extents is not None
+        and isinstance(state.matmul_compile_time_static_extents[0], int)
+        and state.matmul_compile_time_static_extents[0] < TCGEN05_ONE_CTA_MIN_BLOCK_M
+    )
     if (
-        (state.output_edge_persistent_admitted or state.dense_swap_ab_eligible)
+        (state.output_edge_persistent_admitted or skinny_lt64_swap)
         and isinstance(bm, int)
         and isinstance(bn, int)
         and isinstance(bk, int)

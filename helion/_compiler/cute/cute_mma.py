@@ -327,6 +327,7 @@ from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
 from .tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
+from .tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
@@ -371,7 +372,6 @@ from .tensormap_fetch_window import row_shift_expr
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
-    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ...autotuner.config_spec import ConfigSpec
@@ -8409,9 +8409,17 @@ def _tcgen05_swap_ab_skinny_admissible(
     k_granularity = min(tcgen05_swap_ab_block_ks(is_fp8))
     if not (
         isinstance(m, int)
-        and 1 <= m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and (
+            1 <= m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+            or (m == TCGEN05_ONE_CTA_MIN_BLOCK_M and not is_fp8)
+        )
         and isinstance(n, int)
-        and n >= n_granularity
+        and n
+        >= (
+            TCGEN05_SWAP_AB_M64_MIN_N
+            if m == TCGEN05_ONE_CTA_MIN_BLOCK_M
+            else n_granularity
+        )
         and n % n_granularity == 0
         and isinstance(k, int)
         and k >= k_granularity
@@ -19765,7 +19773,21 @@ def plan_tcgen05_pipeline(
         input_dtype=input_dtype,
         cta_group=knobs.cta_group,
     )
-    if requested_schedule is not None and tcgen05_cluster_m == 2:
+    if (
+        requested_schedule is not None
+        or (
+            analysis is not None
+            and analysis.swapped
+            and env.config_spec.tcgen05.dense_swap_ab_eligible
+            and input_dtype in (torch.float16, torch.bfloat16)
+            and tcgen05_mma_bm == 128
+            and bn == TCGEN05_ONE_CTA_MIN_BLOCK_M
+            and isinstance(n_size, int)
+            and n_size == TCGEN05_ONE_CTA_MIN_BLOCK_M
+            and isinstance(m_size, int)
+            and m_size >= TCGEN05_SWAP_AB_M64_MIN_N
+        )
+    ) and tcgen05_cluster_m == 2:
         tcgen05_requested_two_cta = True
     tcgen05_cluster_n_requested = cluster_n_knob(df.config)
     # A leading-batch grid axis composes with the CtaGroup.TWO cluster: the
@@ -19923,23 +19945,41 @@ def plan_tcgen05_pipeline(
         is_fp8_skinny_swap = input_dtype == torch.float8_e4m3fn
         skinny_swap_ms = tcgen05_swap_ab_block_ms(is_fp8_skinny_swap)
         skinny_swap_ks = tcgen05_swap_ab_block_ks(is_fp8_skinny_swap)
+        skinny_two_cta_m64 = (
+            tcgen05_cluster_m == 2
+            and not is_fp8_skinny_swap
+            and bm == 128
+            and bn == TCGEN05_ONE_CTA_MIN_BLOCK_M
+            and tcgen05_cluster_n_requested == 1
+            and isinstance(n_size, int)
+            and n_size == TCGEN05_ONE_CTA_MIN_BLOCK_M
+            and isinstance(m_size, int)
+            and m_size >= TCGEN05_SWAP_AB_M64_MIN_N
+        )
+        skinny_one_cta_lt64 = (
+            tcgen05_cluster_m == 1
+            and isinstance(n_size, int)
+            and n_size < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        )
         if (
-            tcgen05_cluster_m != 1
+            not (skinny_one_cta_lt64 or skinny_two_cta_m64)
             or bm not in TCGEN05_SWAP_AB_BLOCK_NKS
             or bn not in skinny_swap_ms
             or bk not in skinny_swap_ks
             or not isinstance(m_size, int)
             or not isinstance(n_size, int)
             or not isinstance(k_total_size, int)
-            or m_size % bm != 0
+            or (m_size % 64 != 0 if skinny_two_cta_m64 else m_size % bm != 0)
             or k_total_size % bk != 0
         ):
             return refused(
                 exc.BackendUnsupported(
                     "cute",
                     "tcgen05_swap_ab=True on skinny-M requires one-CTA tiles "
-                    f"bm in {set(skinny_swap_ms)}, bn in {{64, 128}} dividing N, "
-                    f"and bk in {set(skinny_swap_ks)} dividing K",
+                    f"(M < 64) bm in {set(skinny_swap_ms)}, bn in {{64, 128}} "
+                    f"dividing N, bk in {set(skinny_swap_ks)} dividing K, or "
+                    "2-CTA 16-bit bm=64, bn=128 at M=64 with N >= "
+                    f"{TCGEN05_SWAP_AB_M64_MIN_N} divisible by 64",
                 )
             )
         if tcgen05_mixed_tma_scalar_fallback:

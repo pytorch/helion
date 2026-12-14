@@ -27,6 +27,7 @@ from ...compile_environment import FixedBlockSizeSource
 from ...compile_environment import _is_supported_tensor_input_source
 from ...compile_environment import _symint_free_symbols
 from ..cp_async_operand import tcgen05_cp_async_a_strided_layout
+from ..cute_simt_gemv import simt_gemv_admission_reason
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
 from ..cute_warp_mma_gemm import warp_mma_admission_reason
@@ -52,6 +53,7 @@ from ..tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
+from ..tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
 from ..tcgen05_constants import TCGEN05_TMA_ROW_ALIGN_BYTES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_BATCH_MIN_WAVES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
@@ -1703,6 +1705,7 @@ class CuteTcgen05SearchPlan:
     # searched only on static, latency-bound problems with the operand
     # layouts its ldmatrix paths move (see ``warp_mma_admission_reason``).
     warp_mma_admitted: bool = False
+    simt_gemv_admitted: bool = False
     # False when an operand is a cast the tcgen05 pipeline cannot feed to the
     # tensor core (a bare ``load.to(bf16)`` of an int16 tile): only the
     # register-MMA family runs the kernel and the search offers that family
@@ -2323,6 +2326,26 @@ def _plan_cute_tcgen05_search_candidate(
         )
         is None
     )
+    simt_gemv_admitted = (
+        not contraction_under_device_if
+        and not rhs_is_grouped
+        and not is_tf32
+        and simt_gemv_admission_reason(
+            static_m=static_m,
+            static_n=static_n,
+            static_k=static_k,
+            leading=leading_work_multiplier,
+            lhs_dtype=lhs.dtype,
+            rhs_dtype=rhs.dtype,
+            lhs_major=lhs_source_major,
+            rhs_major=rhs_source_major,
+            lhs_strides=static_strides(lhs_source),
+            rhs_strides=static_strides(rhs_source),
+            operands_permuted=operands_permuted,
+            operand_casts=operand_casts,
+        )
+        is None
+    )
     if operand_casts and not warp_mma_admitted:
         return reject()
 
@@ -2350,7 +2373,15 @@ def _plan_cute_tcgen05_search_candidate(
         and lhs_logical_major == "row"
         and (not is_fp8 or rhs_logical_major == "col")
         and static_m is not None
-        and 1 <= static_m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and (
+            1 <= static_m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+            or (
+                static_m == TCGEN05_ONE_CTA_MIN_BLOCK_M
+                and not is_fp8
+                and static_n is not None
+                and static_n >= TCGEN05_SWAP_AB_M64_MIN_N
+            )
+        )
         and static_n is not None
         and static_n >= swap_n_granularity
         and static_n % swap_n_granularity == 0
@@ -2380,6 +2411,7 @@ def _plan_cute_tcgen05_search_candidate(
             min_search_m=min_search_m,
             min_search_n=min_search_n,
             warp_mma_admitted=warp_mma_admitted,
+            simt_gemv_admitted=simt_gemv_admitted,
             tcgen05_family_admitted=not operand_casts,
             small_n_zero_fills=small_n_zero_fills,
             batched_pair_matrix=pair_matrix,
@@ -2926,8 +2958,13 @@ def enable_cute_tcgen05_search(
     # root holds nothing else); kernels with several matmuls keep the tcgen05
     # surface alone.
     warp_mma_admitted = plan.warp_mma_admitted and warp_mma_plain_kernel
+    # Final simt_gemv admission (including epilogue/aux/prologue checks) and
+    # its M/N floor widening run in runtime_hooks once host facts are recorded.
     assert plan.tcgen05_family_admitted or warp_mma_admitted
     spec._cute_tcgen05_config.warp_mma_admitted = warp_mma_admitted
+    spec._cute_tcgen05_config.simt_gemv_admitted = (
+        plan.simt_gemv_admitted and dense_swap_ab_plain_kernel and not radix_store
+    )
     spec._cute_tcgen05_config.tcgen05_family_admitted = plan.tcgen05_family_admitted
     spec._cute_tcgen05_config.tcgen05_min_search_m = plan.min_search_m
     dense_swap_ab_admitted = (

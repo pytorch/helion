@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from .cute_mma import _Tcgen05SchedPipelinePlan
     from .cute_mma_dag import MmaDagPlan
     from .cute_register_subblocks import RegisterSubblockPlan
+    from .cute_simt_gemv import CuteSimtGemvMatch
     from .cute_warp_mma_gemm import CuteWarpMmaGemmMatch
     from .dependent_phases import DependentPhasePlan
     from .device_state import CuteDeviceFunctionState
@@ -1059,6 +1060,7 @@ class CuteRootPlans:
     # its tile; the dedicated codegen emits the whole device body and
     # the launch runs ``32 * warps`` threads per CTA.
     warp_mma_gemm_plan: CuteWarpMmaGemmMatch | None = None
+    simt_gemv_plan: CuteSimtGemvMatch | None = None
     # Set by ``plan_register_subblocks`` (``cute_register_subblocks=
     # "on"``, cute_register_subblocks.py): the flattened static
     # sub-block program of the root and its knobs; the dedicated

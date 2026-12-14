@@ -66,6 +66,10 @@ def config_conflicts_with_required_owner(spec: ConfigSpec, config: Config) -> bo
             and config.get("cute_matmul_family") == "warp_mma"
         )
         or (
+            spec.tcgen05.simt_gemv_admitted
+            and config.get("cute_matmul_family") == "simt_gemv"
+        )
+        or (
             spec.cute_mma_dag_facts is not None
             and config.get("cute_mma_dag") in {"warp", "tcgen05"}
         )
