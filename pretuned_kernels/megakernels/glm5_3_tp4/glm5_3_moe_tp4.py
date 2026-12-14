@@ -189,8 +189,13 @@ def mk_config(bound) -> helion.Config:
     workers.)"""
     n = lanes(int(bound.fake_args[0].size(0)))
     config = dict(CONFIG)
+    # The routed experts' W13 / W2 MMAs (token tiles 3 and 6) are max(8, next power of two)
+    # wide: one window's 6 rows stay 8 wide, as the one-request image was (16 there: +1.25
+    # us/launch at B=1); past 8 rows they equal the lanes.
+    routed = max(8, 1 << (int(bound.fake_args[0].size(0)) - 1).bit_length())
     config["block_sizes"] = [
-        n if i in TOKEN_TILES else b for i, b in enumerate(CONFIG["block_sizes"])
+        (routed if i in (3, 6) else n) if i in TOKEN_TILES else b
+        for i, b in enumerate(CONFIG["block_sizes"])
     ]
     if n > 32:
         config["num_stages"] = 3
