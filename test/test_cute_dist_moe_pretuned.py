@@ -1,9 +1,8 @@
 """pretuned_kernels/dist_moe: a call finds its stored binding, and every stored
 binding binds on the CPU with its settings and config.
 
-The tables hold 362 bindings of the 59 kernels (``helion.dist_moe._bindings``).  A
-bind is rendered for the device its heuristic file is for: the GB300 for the
-sm103 file, the entry's only one.
+The tests load every binding from ``helion.dist_moe._bindings`` and render it
+for the device named by its heuristic file.
 """
 
 from __future__ import annotations
@@ -192,7 +191,7 @@ def test_the_check_compares_bits_and_the_bytes_outside_the_fields() -> None:
     assert not entry._inside(memory, torch.zeros(2, dtype=torch.bfloat16))
 
 
-# One case per stored binding and file (362 under the GB300 model): each
+# One case per stored binding and file: each
 # binding is its own program and config, so none stands in for another.  55
 # run on a pull request; see ``_cases``.
 @pytest.mark.parametrize(("compute", "row"), _cases())
@@ -340,7 +339,7 @@ def _smallest(name: str) -> object:
     return min((row for row in ROWS if row.name == name), key=lambda row: row.nbytes)
 
 
-# One case per kernel that has a reference (8): each reference is its own
+# One case per kernel that has a reference: each reference is its own
 # program.  The kernels themselves need a GPU; this runs what does not.
 @pytest.mark.parametrize("name", sorted(entry.REFERENCES))
 def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
@@ -381,7 +380,42 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
     assert written, name
     for tensor in written:
         assert tensor.float().isfinite().all(), name
-    assert any(bool(tensor.count_nonzero()) for tensor in written), name
+    assert any(bool(tensor.float().count_nonzero()) for tensor in written), name
+
+
+def test_mxfp8_gate_reference_writes_only_live_payload_and_scales() -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_gated_rows"
+    arguments = bindings.Arguments(_smallest(name), "cpu")
+    reference = entry.REFERENCES[name]
+    reference.fill(arguments, entry.SEED)
+    # One live row for the first expert and none for the other experts.
+    arguments["edges"][0] = 0
+    arguments["edges"][1:] = 1
+    q = arguments["q"].view(torch.uint8)
+    sf = arguments["sf"]
+    before_q, before_sf = q.clone(), sf.clone()
+    reference.eager(arguments)()
+
+    changed = q != before_q
+    assert changed[0, 0].any()
+    changed[0, 0] = False
+    assert not changed.any()
+    # Row zero occupies the first four bytes of each 512-byte scale tile.
+    groups = torch.arange(q.size(-1) // 32)
+    indices = (groups // 4) * 512 + groups % 4
+    changed = sf != before_sf
+    assert changed[0, indices].any()
+    changed[0, indices] = False
+    assert not changed.any()
+
+
+def test_mxfp8_reference_rounds_small_scale_ratios_upward() -> None:
+    reference = import_path(ENTRY / "_dist_moe_ref_mxfp8.py")
+    tiny = torch.finfo(torch.float32).tiny
+    peaks = torch.tensor([0.0, 224.0, 384.0, 448.0], dtype=torch.float32) * tiny
+    payload, scales = reference._encode(peaks[:, None].expand(-1, 32))
+    assert scales.flatten().tolist() == [0, 0, 1, 1]
+    assert payload[:, 0].float().tolist() == [0.0, 448.0, 384.0, 448.0]
 
 
 def test_the_pointer_slots_of_built_arguments_are_zero() -> None:
