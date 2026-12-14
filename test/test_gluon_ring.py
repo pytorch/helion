@@ -96,6 +96,62 @@ def mm_times_total(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def scaled_live_mm_column_sums(
+    x: torch.Tensor, y: torch.Tensor, s: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The first ``rows`` rows of ``x @ y`` scaled by ``2 s``, then its column
+    sums: every row tile of the product arrives on each column tile's key (its
+    tasks keep their row-major order, as the scaling root's row keys admit)."""
+    m, k = x.size()
+    _, n = y.size()
+    scale = torch.empty_like(s)
+    out = torch.zeros([m, n], dtype=torch.float32, device=x.device)
+    sums = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(m, block_size=128):
+        scale[tile_s] = s[tile_s] * 2
+    for tile_n, tile_m in hl.tile([n, m]):
+        if tile_m.begin < rows[0]:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], acc=acc)
+            out[tile_m, tile_n] = acc * scale[tile_m][:, None]
+    for tile_c in hl.tile(n):
+        total = hl.zeros([tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(m):
+            total = total + torch.sum(out[tile_r, tile_c], dim=0)
+        sums[tile_c] = total
+    return out, sums
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def scaled_live_mm_row_sums(
+    x: torch.Tensor, y: torch.Tensor, s: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``scaled_live_mm_column_sums`` with row sums: a row tile's key gets its
+    column tiles' arrivals, which are consecutive tasks, so each key ends as
+    the product reaches it, long before the final wave."""
+    m, k = x.size()
+    _, n = y.size()
+    scale = torch.empty_like(s)
+    out = torch.zeros([m, n], dtype=torch.float32, device=x.device)
+    sums = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(m, block_size=128):
+        scale[tile_s] = s[tile_s] * 2
+    for tile_n, tile_m in hl.tile([n, m]):
+        if tile_m.begin < rows[0]:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], acc=acc)
+            out[tile_m, tile_n] = acc * scale[tile_m][:, None]
+    for tile_r in hl.tile(m):
+        total = hl.zeros([tile_r], dtype=torch.float32)
+        for tile_c in hl.tile(n):
+            total = total + torch.sum(out[tile_r, tile_c], dim=1)
+        sums[tile_r] = total
+    return out, sums
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def live_barrier_chain(
     x: torch.Tensor, w: torch.Tensor, rows: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -2118,6 +2174,118 @@ class TestGluonRing(TestCase):
         )
         _, out = code_and_output(wide, args, **dynamic)
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_claimed_keys_ending_in_the_final_wave_release_after_the_loop(
+        self,
+    ) -> None:
+        """A claimed root whose held keys (column tiles, each row tile arriving)
+        all end in its final wave: no key completes while its worker has a task
+        outside that wave, so each worker releases its held arrivals once after
+        its claim loop, with no per-task tests."""
+        x = torch.randn([128 * 128, 128], device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn([128, 128], device=DEVICE, dtype=torch.bfloat16)
+        s = torch.randn([128 * 128], device=DEVICE, dtype=torch.float32)
+
+        def reference(rows: torch.Tensor) -> torch.Tensor:
+            live = int(rows[0])
+            out = torch.zeros([x.size(0), y.size(1)], device=DEVICE)
+            out[:live] = (x[:live].float() @ y.float()) * (s[:live, None] * 2)
+            return out
+
+        config = {
+            **RING,
+            "block_sizes": [64, 128, 64, 64, 128],
+            "cross_loop_pipeline": "dynamic",
+        }
+        # 96 of 128 row tiles live: 192 tasks, more than one wave.
+        rows = torch.tensor([96 * 128], device=DEVICE, dtype=torch.int32)
+        code, (out, sums) = code_and_output(
+            scaled_live_mm_column_sums, (x, y, s, rows), **config
+        )
+        expected = reference(rows)
+        torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(sums, expected.sum(0), atol=1, rtol=1e-3)
+        # (The chunk ends at the next function's decorator.)
+        chunk = _functions(code)["_helion_scaled_live_mm_column_sums_body"]
+        body = ast.parse("def " + chunk.split("\n@", 1)[0]).body[0]
+        assert isinstance(body, ast.FunctionDef)
+        (claims,) = [
+            node
+            for node in body.body
+            if isinstance(node, ast.While)
+            and "tile_dependency_claim" in ast.unparse(node.test)
+        ]
+        loop = ast.unparse(claims)
+        self.assertIn("tile_dependency_held + tl.where(", loop)
+        self.assertNotIn("atomic_add", loop)
+        after = ast.unparse(body.body[body.body.index(claims) + 1 :])
+        self.assertIn("tile_dependency_held, mask=tile_dependency_held > 0", after)
+        self.assertNotIn("tile_dependency_held_at", code)
+        # Back to back, every count released once whatever the live rows.
+        bound = scaled_live_mm_column_sums.bind((x, y, s, rows))
+        inputs = [
+            (x, y, s, torch.tensor([t * 128], device=DEVICE, dtype=torch.int32))
+            for t in (96, 16, 128, 0, 96)
+        ]
+        results = _replay(bound.compile_config(helion.Config(**config)), inputs)
+        for launch, (out, sums) in zip(inputs, results, strict=True):
+            expected = reference(launch[-1])
+            torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(sums, expected.sum(0), atol=1, rtol=1e-3)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_claimed_keys_ending_mid_root_release_per_task(self) -> None:
+        """A claimed root whose keys (row tiles, two consecutive column-tile
+        tasks each) end before its final wave: a worker learns its next
+        position only when its next claim returns, and a held key would wait
+        on that, so each task releases its own arrival and nothing is held."""
+        x = torch.randn([128 * 128, 128], device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn([128, 128], device=DEVICE, dtype=torch.bfloat16)
+        s = torch.randn([128 * 128], device=DEVICE, dtype=torch.float32)
+
+        def reference(rows: torch.Tensor) -> torch.Tensor:
+            live = int(rows[0])
+            out = torch.zeros([x.size(0), y.size(1)], device=DEVICE)
+            out[:live] = (x[:live].float() @ y.float()) * (s[:live, None] * 2)
+            return out
+
+        config = {
+            **RING,
+            "block_sizes": [64, 128, 64, 128, 64],
+            "cross_loop_pipeline": "dynamic",
+        }
+        # 96 of 128 row tiles live: 192 tasks, more than one wave.
+        rows = torch.tensor([96 * 128], device=DEVICE, dtype=torch.int32)
+        code, (out, sums) = code_and_output(
+            scaled_live_mm_row_sums, (x, y, s, rows), **config
+        )
+        expected = reference(rows)
+        torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(sums, expected.sum(1), atol=1, rtol=1e-3)
+        chunk = _functions(code)["_helion_scaled_live_mm_row_sums_body"]
+        body = ast.parse("def " + chunk.split("\n@", 1)[0]).body[0]
+        assert isinstance(body, ast.FunctionDef)
+        (claims,) = [
+            node
+            for node in body.body
+            if isinstance(node, ast.While)
+            and "tile_dependency_claim" in ast.unparse(node.test)
+        ]
+        self.assertIn("sem='release'", ast.unparse(claims))
+        self.assertNotIn("tile_dependency_held", code)
+        bound = scaled_live_mm_row_sums.bind((x, y, s, rows))
+        inputs = [
+            (x, y, s, torch.tensor([t * 128], device=DEVICE, dtype=torch.int32))
+            for t in (96, 16, 128, 0, 96)
+        ]
+        results = _replay(bound.compile_config(helion.Config(**config)), inputs)
+        for launch, (out, sums) in zip(inputs, results, strict=True):
+            expected = reference(launch[-1])
+            torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(sums, expected.sum(1), atol=1, rtol=1e-3)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

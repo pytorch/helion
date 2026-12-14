@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import inspect
 import os
+import pathlib
+import re
 import tempfile
 import textwrap
 from types import SimpleNamespace
@@ -15,6 +18,7 @@ import torch
 import torch.distributed as dist
 
 import helion
+from helion._compat import gluon_api_available
 from helion._compat import supports_host_tensor_descriptor
 from helion._compiler import cross_loop_codegen
 from helion._compiler import cross_loop_scheduler
@@ -57,11 +61,15 @@ from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCudaBuilt
 from helion._testing import skipUnlessTensorDescriptor
+from helion._testing import tile_dependency_oracle
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.distributed_kernels import fake_group as fake_group
 from helion._testing.distributed_kernels import remote_views
 from helion._testing.timeline_checks import check_written
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import gluon_cpu_codegen
+from helion._testing.triton_codegen import token_slices
 from helion.autotuner.benchmark_provider import _triton_compile
 import helion.language as hl
 from helion.runtime import timeline
@@ -1229,6 +1237,179 @@ def guarded_readiness_fanout(
     static_shapes=True,
     autotune_effort="none",
 )
+def guarded_column_fanin(
+    x: torch.Tensor, flags: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """guarded_readiness_fanout's guarded producer read by column tiles over
+    every row (two tasks a column): a key (a column tile) takes one arrival per
+    row, live or not."""
+    rows, columns = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty((2, rows, columns), dtype=x.dtype, device=x.device)
+    for tile_c, tile_r in hl.tile([columns, rows], block_size=[64, 1]):
+        live = torch.sum((flags[:] > 0).to(torch.int32))
+        if tile_r.begin < live:
+            tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_s, tile_c in hl.tile([2, columns], block_size=[1, 64]):
+        out[tile_s.begin, :, tile_c] = tmp[:, tile_c] * 2 + tile_s.begin
+    return tmp, out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def guarded_wide_column_fanin(
+    x: torch.Tensor, flags: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """guarded_column_fanin with more tasks than workers (16-column tiles): a
+    column tile's tasks run in every wave, one per row."""
+    rows, columns = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty((2, rows, columns), dtype=x.dtype, device=x.device)
+    for tile_c, tile_r in hl.tile([columns, rows], block_size=[16, 1]):
+        live = torch.sum((flags[:] > 0).to(torch.int32))
+        if tile_r.begin < live:
+            tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_s, tile_c in hl.tile([2, columns], block_size=[1, 16]):
+        out[tile_s.begin, :, tile_c] = tmp[:, tile_c] * 2 + tile_s.begin
+    return tmp, out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def counter_after_barrier(x: torch.Tensor) -> torch.Tensor:
+    """Root 1 reads all of root 0 (a root barrier); root 2 reads root 1's tile
+    and root 0's tile (each a counter, root 0's ordered by root 1's)."""
+    shifted = torch.empty_like(x)
+    scaled = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        shifted[tile] = x[tile] + 1
+    for tile in hl.tile(x.size(0), block_size=64):
+        scaled[tile] = x[tile] * shifted[:].sum()
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = scaled[tile] + shifted[tile]
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def wide_column_fanin(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A producer with more tasks than workers read by column tiles over every
+    row (each column tile's last task in the last row) and by its first row."""
+    rows, columns = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty((2, rows, columns), dtype=x.dtype, device=x.device)
+    first = torch.empty((columns,), dtype=x.dtype, device=x.device)
+    for tile_c, tile_r in hl.tile([columns, rows], block_size=[16, 1]):
+        tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_s, tile_c in hl.tile([2, columns], block_size=[1, 16]):
+        out[tile_s.begin, :, tile_c] = tmp[:, tile_c] * 2 + tile_s.begin
+    for tile_c in hl.tile(columns, block_size=16):
+        first[tile_c] = tmp[0, tile_c] + 3
+    return out, first
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def chunked_partials(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Each consumer task reads one activation chunk the first root writes (a
+    per-task key, a token wait in a pipelined task loop) and a weight tile no
+    root writes."""
+    batch, k = x.size()
+    n = w.size(0)
+    act = torch.empty_like(x)
+    partials = torch.empty([k // 128, batch, n], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(k, block_size=128):
+        act[:, tile_c] = x[:, tile_c] * 2
+    for tile_c, tile_n in hl.tile([k, n], block_size=[128, 32]):
+        partials[tile_c.id, :, tile_n] = hl.dot(act[:, tile_c], w[tile_n, tile_c].T)
+    return partials
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def chunked_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """chunked_partials for one activation row: the covered chunk is a whole
+    vector of its task (no row axis)."""
+    k = x.size(0)
+    n = w.size(0)
+    act = torch.empty_like(x)
+    partials = torch.empty([k // 128, n], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(k, block_size=128):
+        act[tile_c] = x[tile_c] * 2
+    for tile_c, tile_n in hl.tile([k, n], block_size=[128, 32]):
+        products = act[tile_c][None, :].to(torch.float32) * w[tile_n, tile_c].to(
+            torch.float32
+        )
+        partials[tile_c.id, tile_n] = torch.sum(products, dim=1)
+    return partials
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def gathered_rows(idx: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """The consumer gathers weight rows through an index table the first root
+    writes: the gather depends on the covered table."""
+    r = idx.size(0)
+    v, d = w.size()
+    rows = torch.empty_like(idx)
+    out = torch.empty([r, d], dtype=w.dtype, device=w.device)
+    for tile_r in hl.tile(r, block_size=16):
+        rows[tile_r] = (idx[tile_r] * 3) % v
+    for tile_r, tile_d in hl.tile([r, d], block_size=[16, 64]):
+        out[tile_r, tile_d] = w[rows[tile_r], tile_d] * 2
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def overwrite_after_read(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """The second root overwrites what the first reads, chunk by chunk (a
+    write-after-read wait)."""
+    rows, k = x.size()
+    out = torch.empty_like(x)
+    for tile_c in hl.tile(k, block_size=128):
+        out[:, tile_c] = x[:, tile_c] * 2
+    for tile_c, tile_r in hl.tile([k, rows], block_size=[128, 16]):
+        x[tile_r, tile_c] = y[tile_r, tile_c] + 1
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def contiguous_column_fanin(x: torch.Tensor) -> torch.Tensor:
+    """A producer with more tasks than workers whose consumer tiles each read
+    one run of consecutive producer tasks (rows run fastest)."""
+    rows, columns = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([rows, columns], block_size=[1, 16]):
+        tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_c in hl.tile(columns, block_size=16):
+        out[:, tile_c] = tmp[:, tile_c] * 2
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
 def barrier_after_weight_load(
     x: torch.Tensor, w: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1639,6 +1820,232 @@ class TestReadOnlyAllocations(TestCase):
             _peer_sum.reset()
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _snippet_then_read(x: torch.Tensor, snippet: hl.constexpr) -> torch.Tensor:
+    """The first root writes ``tmp``, with ``snippet`` by an
+    ``hl.inline_triton`` snippet given its pointer, else by a store; the second
+    reads it."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(n, block_size=16):
+        if snippet:
+            hl.inline_triton(
+                "tl.store({0} + {1}, {2})",
+                args=(tmp, tile.index, x[tile] + 1),
+                output_like=None,
+            )
+        else:
+            tmp[tile] = x[tile] + 1
+    for tile in hl.tile(n, block_size=16):
+        out[tile] = tmp[tile] * 2
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+class TestOpaqueWritesAcrossRoots(TestCase):
+    def test_a_later_root_waits_for_a_snippet_write(self) -> None:
+        """A snippet may read and write every tensor it is given, anywhere
+        (``memory_effects``): the second root depends on the first for
+        ``tmp`` as on a store, and with the snippet spins before it reads it
+        (a whole-root wait), not as a continuation of the writer's task."""
+        x = torch.randn(256)
+        for snippet in (False, True):
+            with cuda_metadata_trace():
+                bound = cpu_bind(_snippet_then_read, (x, snippet))
+                config = {
+                    **bound.config_spec.default_config().config,
+                    "pid_type": "persistent_blocked",
+                    "cross_loop_pipeline": "static",
+                }
+                code = bound.to_triton_code(helion.Config(**config))
+            graph = bound.host_function.device_ir.tile_dependency_graph
+            self.assertEqual([sorted(e.tensor_names) for e in graph.edges], [["tmp"]])
+            if snippet:
+                root = code[code.index("def tile_dependency_root_1(") :]
+                self.assertLess(root.index("ld.acquire"), root.index("tl.load(tmp"))
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _store_then_coordinate(
+    x: torch.Tensor, table: torch.Tensor, i: torch.Tensor
+) -> torch.Tensor:
+    """The first root stores the rank-zero ``i``; the second reads row ``i``
+    of ``table``, which loads ``i`` as a coordinate."""
+    (n,) = x.size()
+    out = torch.empty_like(x)
+    out2 = torch.empty_like(x)
+    for tile in hl.tile(n, block_size=16):
+        i[()] = 3
+        out[tile] = x[tile]
+    for tile in hl.tile(n, block_size=16):
+        out2[tile] = table[i, tile]
+    return out2
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+class TestCoordinateReadsAcrossRoots(TestCase):
+    def test_a_later_root_waits_for_the_coordinate_it_loads(self) -> None:
+        """A rank-zero tensor in a subscript is a read of it at the op
+        (``memory_effects``): the second root depends on the first for ``i``
+        and waits before it loads it."""
+        with cuda_metadata_trace():
+            bound = cpu_bind(
+                _store_then_coordinate,
+                (torch.randn(256), torch.randn(8, 256), torch.tensor(1)),
+            )
+            config = {
+                **bound.config_spec.default_config().config,
+                "pid_type": "persistent_blocked",
+                "cross_loop_pipeline": "static",
+            }
+            code = bound.to_triton_code(helion.Config(**config))
+        graph = bound.host_function.device_ir.tile_dependency_graph
+        self.assertEqual([sorted(e.tensor_names) for e in graph.edges], [["i"]])
+        root = code[code.index("def tile_dependency_root_1(") :]
+        self.assertLess(root.index("ld.acquire"), root.index("tl.load(i)"))
+
+
+_TOKEN_CONFIG = {
+    "pid_type": "persistent_blocked",
+    "cross_loop_pipeline": "static",
+    "num_stages": 3,
+    "num_warps": 4,
+}
+
+
+@pytest.mark.cpu_only
+@skipIfNotTriton("Triton's software pipeliner")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+class TestTokenWaits(TestCase):
+    """Token waits (DESIGN_waitform 2): in a task loop Triton pipelines, each
+    covered access depends on its wait's token and nothing else does, checked
+    on the final TTGIR (compiled on the CPU for sm_100) by an SSA slice of
+    every global access (``token_slices``)."""
+
+    def _accesses(
+        self, code: str, args: tuple[torch.Tensor, ...]
+    ) -> list[tuple[str, bool, frozenset[str], bool]]:
+        with tempfile.TemporaryDirectory() as directory:
+            ttgir, arguments = compile_ttgir(
+                code, args, pathlib.Path(directory) / "kernel.py"
+            )
+            return token_slices(
+                ttgir, arguments, pathlib.Path(directory) / "kernel.mlir"
+            )
+
+    def _code(self, kernel: Any, args: tuple[torch.Tensor, ...], **config: Any) -> str:
+        with cuda_metadata_trace():
+            bound = cpu_bind(kernel, args)
+            return bound.to_triton_code(helion.Config(**{**_TOKEN_CONFIG, **config}))
+
+    def _check(
+        self,
+        accesses: list[tuple[str, bool, frozenset[str], bool]],
+        covered: str,
+        others: frozenset[str],
+        *,
+        writes: bool = False,
+    ) -> None:
+        """Every read (``writes``: write) of ``covered`` depends on a token;
+        no access of only the ``others`` (no root writes them) does."""
+        gated = [a for a in accesses if covered in a[2] and a[1] == writes]
+        self.assertTrue(gated)
+        for name, _, reached, token in gated:
+            self.assertTrue(token, (name, reached))
+        free = [a for a in accesses if a[2] and a[2] <= others]
+        self.assertTrue(free)
+        for name, _, reached, token in free:
+            self.assertFalse(token, (name, reached))
+
+    def test_only_covered_accesses_wait_for_the_spin(self) -> None:
+        x = torch.randn(16, 1024, dtype=torch.bfloat16)
+        w = torch.randn(4096, 1024, dtype=torch.bfloat16)
+        code = self._code(chunked_partials, (x, w))
+        self.assertIn("if tl.program_id(0) >= 0:", code)
+        self.assertIn("act + tile_dependency_readiness_wait_sync * 16", code)
+        accesses = self._accesses(code, (x, w))
+        # The task loop is pipelined: both operands stream as async copies.
+        copies = [a for a in accesses if a[0] == "ttg.async_copy_global_to_local"]
+        self.assertEqual({next(iter(a[2])) for a in copies}, {"act", "w"})
+        self._check(accesses, "act", frozenset({"w", "x"}))
+        # The negative control: without the threading the activation copies
+        # lose the token (the unsound shape, which the oracle must catch).
+        stripped = re.sub(r" \+ tile_dependency_\w+_sync\w* \* 16", "", code)
+        self.assertFalse(
+            any(a[3] for a in self._accesses(stripped, (x, w)) if a[2] == {"act"})
+        )
+
+    def test_hazard_shapes(self) -> None:
+        cases = (
+            # A whole-vector chunk (no row axis to carry a pid).
+            (
+                chunked_gemv,
+                (torch.randn(1024).bfloat16(), torch.randn(4096, 1024).bfloat16()),
+                "act",
+                frozenset({"w", "x"}),
+                False,
+            ),
+            # A covered index table feeding a dependent gather.
+            (
+                gathered_rows,
+                (
+                    torch.randint(0, 100, (4096,), dtype=torch.int32),
+                    torch.randn(512, 256).bfloat16(),
+                ),
+                "rows",
+                frozenset({"idx"}),
+                False,
+            ),
+            # A write after the first root's read.
+            (
+                overwrite_after_read,
+                (torch.randn(64, 4096).bfloat16(), torch.randn(64, 4096).bfloat16()),
+                "x",
+                frozenset({"y"}),
+                True,
+            ),
+        )
+        for kernel, args, covered, others, writes in cases:
+            with self.subTest(kernel=kernel.name):
+                code = self._code(kernel, args)
+                self.assertIn("if tl.program_id(0) >= 0:", code)
+                accesses = self._accesses(code, args)
+                self._check(accesses, covered, others, writes=writes)
+                if kernel is gathered_rows:
+                    # The gather reads the weights through the covered table.
+                    (gather,) = [a for a in accesses if a[2] == {"rows", "w"}]
+                    self.assertTrue(gather[3])
+
+    def test_descriptor_waits_thread_coordinates(self) -> None:
+        # A covered tensor a tensor descriptor reaches takes the token at its
+        # loads' first coordinate; a backend whose compiler does not pipeline
+        # Helion's ranges keeps the plain spin, a direct child of its loop.
+        x = torch.randn(16, 1024, dtype=torch.bfloat16)
+        w = torch.randn(4096, 1024, dtype=torch.bfloat16)
+        code = self._code(chunked_partials, (x, w), indexing="tensor_descriptor")
+        self.assertIn("tl.make_tensor_descriptor(act", code)
+        self.assertIn("+ tile_dependency_readiness_wait_sync.to(tl.int32)", code)
+        self._check(self._accesses(code, (x, w)), "act", frozenset({"w", "x"}))
+        if not gluon_api_available():
+            self.skipTest("the gluon API is unavailable")
+        gemv = helion.kernel(
+            chunked_gemv.fn, static_shapes=True, autotune_effort="none", backend="gluon"
+        )
+        with gluon_cpu_codegen():
+            code = gemv._bind_isolated(
+                (torch.randn(1024, dtype=torch.bfloat16), w)
+            ).to_triton_code(helion.Config(**_TOKEN_CONFIG))
+        self.assertIn("while tile_dependency_readiness_wait != ", code)
+        self.assertNotIn("if tl.program_id(0) >= 0:", code)
+
+
 class TestCrossLoopCodegenHelpers(TestCase):
     @pytest.mark.cpu_only
     @skipIfNotTriton("Triton's software pipeliner")
@@ -1675,6 +2082,9 @@ class TestCrossLoopCodegenHelpers(TestCase):
             ]
 
         self.assertEqual(stages(loop(guarded_spin, ", num_stages=3")), ["1"])
+        # A warp-specialized one too: Triton does not specialize it (a wait
+        # below its top level) but still pipelines it.
+        self.assertEqual(stages(loop(guarded_spin, ", warp_specialize=True")), ["1"])
         # A loop running one stage needs no pin.
         self.assertEqual(stages(loop(guarded_spin), num_stages=1), [None])
         self.assertEqual(stages(loop(guarded_spin, ", num_stages=1")), ["1"])
@@ -1711,6 +2121,83 @@ class TestCrossLoopCodegenHelpers(TestCase):
         self.assertEqual(stages(loop("h(t)\n"), helper(guarded_spin)), ["1"])
         self.assertEqual(stages(loop("h(t)\n"), helper(spin)), [None])
         self.assertEqual(stages(loop("h(t)\n"), helper(spin, True)), ["1"])
+
+    @pytest.mark.cpu_only
+    @skipIfNotTriton("Triton's software pipeliner")
+    def test_token_wait_pins_no_loop(self) -> None:
+        # A token wait's ``if`` pins nothing, nor does its token's constant
+        # init; a plain guarded spin still does.
+        poll = "tl.inline_asm_elementwise(asm='ld.acquire.gpu.global.u32 $0, [$1];', constraints='=r,l', args=[c], dtype=tl.uint32, is_pure=False, pack=1)"
+        sync = "tl.inline_asm_elementwise(asm='bar.warp.sync 0xffffffff; mov.u32 $0, $1;', constraints='=r,r', args=[tl.full([], 0, tl.int32)], dtype=tl.int32, is_pure=False, pack=1)"
+        token_if = (
+            "s = tl.full([], 0, tl.int32)\n"
+            "if tl.program_id(0) >= 0:\n"
+            f"    w = {poll}\n"
+            f"    while w != e:\n        w = {poll}\n"
+            f"    s = {sync}\n"
+            "    st = tl.atomic_max(stamp, 1)\n"
+        )
+
+        def pinned(source: str, tokens: frozenset[str]) -> bool:
+            loop = "for t in tl.range(a, b):\n" + textwrap.indent(
+                source + "x = tl.load(p + s * 16 + t)\n", "    "
+            )
+            body = ast.parse(loop).body
+            pin_spin_loops(body, {}, frozenset({"w", "s"}), 2, tokens)
+            return "num_stages=1" in ast.unparse(body[0])
+
+        self.assertFalse(pinned(token_if, frozenset({"s"})))
+        self.assertTrue(pinned(token_if, frozenset()))
+
+    @pytest.mark.cpu_only
+    def test_token_waits_thread_covered_arguments(self) -> None:
+        """A run of candidate spins becomes a token ``if`` whose token the
+        covered arguments after it add; not when a later load goes through a
+        pointer from a table, or a spin in the run is no candidate."""
+        poll = "tl.inline_asm_elementwise(asm='ld.acquire.gpu.global.u32 $0, [$1];', constraints='=r,l', args=[c], dtype=tl.uint32, is_pure=False, pack=1)"
+        sync = "s = tl.inline_asm_elementwise(asm='bar.warp.sync 0xffffffff; mov.u32 $0, $1;', constraints='=r,r', args=[V], dtype=tl.uint32, is_pure=False, pack=1)"
+        run = f"v = {poll}\nwhile v != e:\n    v = {poll}\n{sync.replace('V', 'tl.arange(0, 32)')}\n"
+        tail = "x = tl.load(act + o)\ntl.store(act + o, x + y)\n"
+        device_function = object.__new__(DeviceFunction)
+        device_function._tensor_descriptor_args = {}
+        scalar = ast.parse(sync.replace("V", "tl.full([], 0, tl.int32)")).body[0]
+        device_function.sync_roles = {
+            "v": SyncRole("wait", covers=frozenset({1})),
+            "s": SyncRole("wait", covers=frozenset({1}), scalar=scalar),
+        }
+
+        def tokened(source: str, names: frozenset[str] = frozenset({"v", "s"})) -> str:
+            return ast.unparse(
+                cross_loop_codegen._token_waits(
+                    device_function,
+                    ast.parse(source).body,
+                    names,
+                    {"act": 1, "w": 2, "table": 3},
+                    {},
+                    {},
+                )
+            )
+
+        source = f"y = tl.load(w + o)\n{run}{tail}"
+        code = tokened(source)
+        self.assertEqual(
+            code.split("\n")[:3],
+            [
+                "y = tl.load(w + o)",
+                "s = tl.full([], 0, tl.uint32)",
+                "if tl.program_id(0) >= 0:",
+            ],
+        )
+        self.assertIn("x = tl.load(act + s * 16 + o)", code)
+        self.assertIn("tl.store(act + s * 16 + o, x + y)", code)
+        self.assertTrue(device_function.sync_roles["s"].zero)
+        # A wait-only guard's test guards the token's spin.
+        guarded = tokened("if m:\n" + textwrap.indent(run, "    ") + tail)
+        self.assertIn("s = tl.full([], 0, tl.uint32)\nif m:\n", guarded)
+        table = source + "p = tl.load(table + o)\nz = tl.load(p)\n"
+        self.assertEqual(tokened(table), ast.unparse(ast.parse(table)))
+        partial = tokened(source, frozenset({"s"}))
+        self.assertEqual(partial, ast.unparse(ast.parse(source)))
 
     @pytest.mark.cpu_only
     @skipIfNotTriton("Triton's software pipeliner")
@@ -3556,9 +4043,10 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
     def test_root_arrival_rides_last_task_arrivals(self) -> None:
-        # Root 0 publishes per-task counters (to root 1) and, forced here, a
-        # root barrier (to root 2): a worker's barrier arrival joins its last
-        # task's shared atomic instead of a second release after the loop.
+        # Root 0 publishes a one-key counter (to root 1) and, forced here, a
+        # root barrier (to root 2): a worker holds the key's arrivals to its
+        # last task (the key's last position is the root's), and its barrier
+        # arrival joins that one release instead of a second after the loop.
         x = torch.arange(4096, device=DEVICE, dtype=torch.float32).reshape(1, 4096)
         original_build = cross_loop_codegen.build_static_pipeline_plan
 
@@ -3598,20 +4086,84 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                 and node.func.attr.startswith("atomic_")
             ]
 
-        task = release_atomics(
-            _generated_function(code, "tile_dependency_root_0_scheduled_task")
-        )
-        self.assertEqual(len(task), 1)
-        self.assertIn("tl.where", ast.unparse(task[0].args[0]))
-        # Only a worker's last task arrives (256 tasks, one per 16 columns).
-        workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
-        self.assertIn(f"virtual_pid + {workers} >= 256", ast.unparse(task[0]))
         self.assertEqual(
             release_atomics(
-                _generated_function(code, "_helion_nested_load_store_chain")
+                _generated_function(code, "tile_dependency_root_0_scheduled_task")
             ),
             [],
         )
+        launch = _generated_function(code, "_helion_nested_load_store_chain")
+        # Every held key at once, or some: each with the barrier's lane.
+        held = release_atomics(launch)
+        self.assertEqual(len(held), 2)
+        self.assertTrue(
+            all("tl.where" in ast.unparse(atomic.args[0]) for atomic in held)
+        )
+        # Only a worker's last task holds the barrier arrival (256 tasks, one
+        # per 16 columns).
+        workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+        self.assertIn(f"virtual_pid + {workers} >= 256", ast.unparse(launch))
+        self.assertIn("tile_dependency_held_lane == 1, 1, 0", ast.unparse(launch))
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_kernel_scope_root_arrival_rides_last_task_arrivals(self) -> None:
+        # As above with root 0 at kernel scope (as a Blackwell dot root): a
+        # root whose barrier arrival rides its tasks' atomics takes no write
+        # guard, so its arrival still joins the one held release.
+        x = torch.arange(4096, device=DEVICE, dtype=torch.float32).reshape(1, 4096)
+        original_build = cross_loop_codegen.build_static_pipeline_plan
+
+        def build_with_extra_root_barrier(**kwargs: Any):
+            plan = original_build(**kwargs)
+            return dataclasses.replace(
+                plan,
+                root_barrier_edges=plan.root_barrier_edges | frozenset(((0, 2),)),
+            )
+
+        def stores_first(body: list[ast.stmt], *_args: object) -> bool:
+            return any("tl.store(first" in ast.unparse(node) for node in body)
+
+        with (
+            mock.patch.object(
+                cross_loop_codegen,
+                "build_static_pipeline_plan",
+                side_effect=build_with_extra_root_barrier,
+            ),
+            mock.patch.object(
+                cross_loop_codegen,
+                "_triton_root_requires_kernel_scope",
+                side_effect=stores_first,
+            ),
+        ):
+            config = {
+                "block_sizes": [1, 16],
+                "pid_type": "persistent_blocked",
+                "cross_loop_pipeline": "static",
+                "num_sm_multiplier": 1,
+                "num_warps": 1,
+            }
+            code, out = code_and_output(nested_load_store_chain, (x,), **config)
+            for _ in range(20):
+                out = output_only(nested_load_store_chain, (x,), **config)
+                torch.testing.assert_close(out, (x + 1) * 2 + 3)
+
+        self.assertIn("tile_dependency_root_barrier_wait", code)
+        self.assertNotIn("def tile_dependency_root_0", code)
+        launch = _generated_function(code, "_helion_nested_load_store_chain")
+        atomics = [
+            ast.unparse(node)
+            for node in ast.walk(launch)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr.startswith("atomic_")
+        ]
+        # Every held key at once, or some, each with the barrier's lane: no
+        # atomic of the barrier's own, and none relaxed.
+        self.assertEqual(len(atomics), 2)
+        self.assertTrue(all("tile_dependency_held" in atomic for atomic in atomics))
+        self.assertTrue(all("sem='release'" in atomic for atomic in atomics))
+        self.assertIn("tile_dependency_held_lane == 1, 1, 0", ast.unparse(launch))
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -3807,12 +4359,10 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                     )
                     torch.testing.assert_close(out, ((x + launch) + 1) * 2)
                 self.assertNotIn("tile_dependency_task_wait", code)
-                if producer_width < consumer_width:
-                    self.assertNotIn("tile_dependency_root_barrier", code)
-                    self.assertUsesExactReadiness(code)
-                else:
-                    self.assertIn("tile_dependency_root_barrier_wait", code)
-                    self.assertNotIn("tile_dependency_readiness_wait", code)
+                # A consumer tile inside a producer tile waits for that one task
+                # (key c // 2 when the producer's are twice as wide).
+                self.assertNotIn("tile_dependency_root_barrier", code)
+                self.assertUsesExactReadiness(code)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -4263,7 +4813,243 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         # Each row's four split tasks wait on its four column tiles, live or not.
         self.assertIn("tile_dependency_readiness_wait", code)
         self.assertNotIn("tile_dependency_root_barrier", code)
-        self.assertIn("sem='relaxed'", code)
+        # A row's key moves with the guarded axis: the skipped tasks arrive as
+        # one vector per worker, not one loop iteration each, and relaxed (a
+        # skipped task writes nothing; no counter here carries other roots).
+        self.assertIn("tile_dependency_skipped_tasks", code)
+        self.assertNotIn("tile_dependency_skipped_task ", code)
+        (skipped,) = [
+            line
+            for line in code.splitlines()
+            if "atomic_add" in line and "tile_dependency_skipped_tasks" in line
+        ]
+        self.assertIn("sem='relaxed'", skipped)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_guard_skipped_arrivals_of_every_tile_alike_are_one_add(self) -> None:
+        x = torch.randn((16, 256), device=DEVICE, dtype=torch.float32)
+        for live in (0, 1, 5, 16):
+            flags = (torch.arange(16, device=DEVICE) < live).to(torch.int32)
+            code, (tmp, out) = code_and_output(
+                guarded_column_fanin,
+                (x, flags),
+                pid_type="persistent_blocked",
+                cross_loop_pipeline="static",
+                num_sm_multiplier=1,
+                num_warps=4,
+            )
+            expected = torch.zeros_like(x)
+            expected[:live] = x[:live] + 1
+            torch.testing.assert_close(tmp, expected)
+            halves = torch.arange(2, device=DEVICE, dtype=x.dtype)[:, None, None]
+            torch.testing.assert_close(out, expected[None] * 2 + halves)
+        # Every row tile arrives on the column keys alike: one worker adds each
+        # key's skipped rows once, relaxed.
+        launch = ast.unparse(_generated_function(code, "_helion_guarded_column_fanin"))
+        self.assertIn("tile_dependency_skipped_keys", launch)
+        (skipped,) = [
+            line
+            for line in launch.splitlines()
+            if "atomic_add" in line and "tile_dependency_skipped_keys" in line
+        ]
+        self.assertIn("sem='relaxed'", skipped)
+        self.assertNotIn(
+            "tile_dependency_skipped_task", launch.replace("skipped_keys", "")
+        )
+        self.assertIn(
+            "((64 - tl.minimum(tile_dependency_live_tasks, 64)) // 4)", launch
+        )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_worker_holds_arrivals_until_past_each_keys_last_task(self) -> None:
+        # 32 column tiles x 64 rows: a column tile's tasks run in every wave and
+        # its last in the last row, so a worker holds its arrivals and releases
+        # them once at the end of its loop (live rows end it early).
+        x = torch.randn((64, 512), device=DEVICE, dtype=torch.float32)
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        for live in (0, 5, 64):
+            flags = (torch.arange(64, device=DEVICE) < live).to(torch.int32)
+            code, (tmp, out) = code_and_output(
+                guarded_wide_column_fanin, (x, flags), **config
+            )
+            expected = torch.zeros_like(x)
+            expected[:live] = x[:live] + 1
+            halves = torch.arange(2, device=DEVICE, dtype=x.dtype)[:, None, None]
+            # A count off by one leaves the counters off for later launches.
+            for _ in range(10):
+                tmp, out = output_only(guarded_wide_column_fanin, (x, flags), **config)
+                torch.testing.assert_close(tmp, expected)
+                torch.testing.assert_close(out, expected[None] * 2 + halves)
+        launch = ast.unparse(
+            _generated_function(code, "_helion_guarded_wide_column_fanin")
+        )
+        self.assertIn("tile_dependency_held", launch)
+        # Column tile c's last task is row 63's: 32 * 63 + c.
+        self.assertIn("+ 2016", launch)
+        self.assertEqual(
+            [
+                node
+                for node in ast.walk(
+                    _generated_function(code, "tile_dependency_root_0_scheduled_task")
+                )
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr.startswith("atomic_")
+            ],
+            [],
+        )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfNotTriton("token waits are Triton's")
+    def test_token_waits_order_covered_accesses_over_launches(self) -> None:
+        # A pipelined task loop's per-task waits as token waits: back to back
+        # (each launch's counters carry the epoch), the covered reads see the
+        # first root's writes and the overwrite follows its read.
+        x = torch.randn(16, 1024, device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn(4096, 1024, device=DEVICE, dtype=torch.bfloat16)
+        expected = torch.einsum(
+            "bck,nck->cbn",
+            (x.float() * 2).view(16, 8, 128),
+            w.float().view(4096, 8, 128),
+        )
+        code, out = code_and_output(chunked_partials, (x, w), **_TOKEN_CONFIG)
+        self.assertIn("if tl.program_id(0) >= 0:", code)
+        for _ in range(3):
+            torch.testing.assert_close(out, expected, rtol=1e-2, atol=5e-2)
+            out = output_only(chunked_partials, (x, w), **_TOKEN_CONFIG)
+        y = torch.randn(64, 4096, device=DEVICE, dtype=torch.bfloat16)
+        for launch in range(3):
+            source = torch.randn(64, 4096, device=DEVICE, dtype=torch.bfloat16)
+            buffer = source.clone()
+            if launch == 0:
+                code, out = code_and_output(
+                    overwrite_after_read, (buffer, y), **_TOKEN_CONFIG
+                )
+                self.assertIn("if tl.program_id(0) >= 0:", code)
+            else:
+                out = output_only(overwrite_after_read, (buffer, y), **_TOKEN_CONFIG)
+            torch.testing.assert_close(out, source * 2)
+            torch.testing.assert_close(buffer, y + 1)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_keys_ending_before_the_next_task_are_not_held(self) -> None:
+        # Column tile c's 64 row tasks are consecutive, so each key ends before
+        # any worker's next task: nothing is held, and every task releases its
+        # own arrival.  (No continuation: the consumer waits on the counter.)
+        x = torch.randn((64, 512), device=DEVICE, dtype=torch.float32)
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        with mock.patch.object(
+            cross_loop_scheduler, "choose_final_arrival_continuations", return_value=()
+        ):
+            code, _ = code_and_output(contiguous_column_fanin, (x,), **config)
+            for _ in range(10):
+                out = output_only(contiguous_column_fanin, (x,), **config)
+                torch.testing.assert_close(out, (x + 1) * 2)
+        self.assertIn("tile_dependency_readiness_wait", code)
+        self.assertNotIn("tile_dependency_held", code)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_a_counter_orders_what_its_producer_waited_for(self) -> None:
+        # Root 1 waits on root 0's barrier before releasing its counter, so
+        # root 2's wait on that counter orders root 0 too: root 2 waits on no
+        # counter of root 0's, and root 0 publishes none.
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        original_build = cross_loop_codegen.build_static_pipeline_plan
+        plans = []
+
+        def record(**kwargs: Any):
+            plans.append(original_build(**kwargs))
+            return plans[-1]
+
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        with mock.patch.object(
+            cross_loop_codegen, "build_static_pipeline_plan", side_effect=record
+        ):
+            code_and_output(counter_after_barrier, (x,), **config)
+        shifted = x + 1
+        for _ in range(10):
+            out = output_only(counter_after_barrier, (x,), **config)
+            torch.testing.assert_close(
+                out, x * shifted.sum() + shifted, rtol=1e-4, atol=1e-3
+            )
+        for plan in plans:
+            self.assertIn((0, 1), plan.root_barrier_edges)
+            ((producer,),) = [counter.producers for counter in plan.readiness_counters]
+            self.assertEqual(producer.producer_root, 1)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_held_arrivals_carry_the_root_barrier_arrival(self) -> None:
+        # Root 0 publishes two counters (column tiles, held to the last wave;
+        # the first row's, released in the first) and, forced here, a root
+        # barrier to root 2: one lane more, released with the worker's last
+        # task.
+        x = torch.randn((64, 512), device=DEVICE, dtype=torch.float32)
+        original_build = cross_loop_codegen.build_static_pipeline_plan
+
+        def build_with_extra_root_barrier(**kwargs: Any):
+            plan = original_build(**kwargs)
+            return dataclasses.replace(
+                plan,
+                root_barrier_edges=plan.root_barrier_edges | frozenset(((0, 2),)),
+            )
+
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        with mock.patch.object(
+            cross_loop_codegen,
+            "build_static_pipeline_plan",
+            side_effect=build_with_extra_root_barrier,
+        ):
+            code, _ = code_and_output(wide_column_fanin, (x,), **config)
+            halves = torch.arange(2, device=DEVICE, dtype=x.dtype)[:, None, None]
+            for _ in range(10):
+                out, first = output_only(wide_column_fanin, (x,), **config)
+                torch.testing.assert_close(out, (x[None] + 1) * 2 + halves)
+                torch.testing.assert_close(first, x[0] + 4)
+        self.assertIn("tile_dependency_root_barrier_wait", code)
+        launch = ast.unparse(_generated_function(code, "_helion_wide_column_fanin"))
+        self.assertIn("tile_dependency_held_lane == 64, 1, 0", launch)
+        atomics = [
+            ast.unparse(node)
+            for node in ast.walk(ast.parse(launch))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "atomic_add"
+        ]
+        # The barrier's counter is a lane of the held release (twice: every
+        # held key at once, or some), not an atomic of its own.
+        self.assertEqual(len(atomics), 2)
+        self.assertTrue(all("tile_dependency_held" in atomic for atomic in atomics))
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -4286,14 +5072,15 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
             splits = torch.arange(4, device=DEVICE, dtype=x.dtype)[:, None, None]
             torch.testing.assert_close(out, expected[None] * 2 + splits)
         # The wait is one asm spin, not a while loop, and its zero token feeds
-        # the task PID so the producer partition's loads wait too.
+        # the covered reads only, so the other loads need not wait for it.
         task = ast.unparse(
             _generated_function(code, "tile_dependency_root_1_scheduled_task")
         )
         root = ast.unparse(_generated_function(code, "tile_dependency_root_1"))
         self.assertIn("READY_WAIT", task)
         self.assertNotIn("while ", task)
-        self.assertIn("+ tile_dependency_readiness_token", root)
+        self.assertIn("tmp + tile_dependency_readiness_token * 16", root)
+        self.assertNotIn("virtual_pid + tile_dependency_readiness_token", root)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -4611,7 +5398,9 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
-    def test_repeated_join_waits_once_on_a_coalesced_key(self) -> None:
+    def test_repeated_join_waits_on_a_coalesced_key_per_allocation(self) -> None:
+        # Each consumer task waits for its head's key once per allocation it
+        # reads (the 4 tasks of its row of left, then the 1 of right).
         x = torch.arange(8 * 4, device=DEVICE, dtype=torch.float32).reshape(8, 4)
         y = torch.arange(8, device=DEVICE, dtype=torch.float32)
         code, out = code_and_output(
@@ -4626,7 +5415,9 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         expected = torch.stack([x + 1 + (y * 2)[:, None] + split for split in range(4)])
         torch.testing.assert_close(out, expected)
         self.assertIn("tile_dependency_readiness_wait", code)
-        self.assertIn("tl.cast(5, tl.uint32)", code)
+        self.assertIn("tl.cast(4, tl.uint32)", code)
+        self.assertIn("tl.cast(1, tl.uint32)", code)
+        self.assertNotIn("tl.cast(5, tl.uint32)", code)
         wait_lines = [
             line
             for line in code.splitlines()
@@ -4906,29 +5697,21 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                 num_warps=1,
             )
             torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
-            self.assertNotIn("tile_dependency_root_barrier", code, pipeline)
-            task = ast.unparse(
-                _generated_function(code, "tile_dependency_root_2_scheduled_task")
-            )
+            # Every join task reads each producer whole: all-to-all, one root
+            # barrier per producer.
+            self.assertNotIn("tile_dependency_readiness_wait", code, pipeline)
+            self.assertIn("tile_dependency_root_barrier_wait", code, pipeline)
             if pipeline == "static":
-                # The join's wait runs once a worker, in its first task, after
-                # the loads it does not order.
-                body = task + ast.unparse(
-                    _generated_function(code, "tile_dependency_root_2")
-                )
+                # Each wait runs once a worker, in its first task, at the
+                # first read of what it orders (after the loads it does not).
+                body = ast.unparse(_generated_function(code, "tile_dependency_root_2"))
+                first = body.index("tile_dependency_root_barrier_wait =")
+                self.assertLess(body.index("tl.load(x"), first)
+                self.assertLess(body.index("if virtual_pid =="), first)
                 self.assertLess(
-                    body.index("tl.load(x"),
-                    body.index("tile_dependency_readiness_wait ="),
+                    body.index("tl.load(a"),
+                    body.index("while tile_dependency_root_barrier_wait_1"),
                 )
-                self.assertLess(
-                    body.index("if virtual_pid =="),
-                    body.index("tile_dependency_readiness_wait ="),
-                )
-            else:
-                # A program running one packet waits in it (at the task's
-                # first read of what the wait orders).
-                root = ast.unparse(_generated_function(code, "tile_dependency_root_2"))
-                self.assertIn("tile_dependency_readiness_wait", task + root)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -5288,9 +6071,16 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         )
 
         torch.testing.assert_close(out, torch.sum(x * 2, dim=-1))
-        self.assertUsesExactReadiness(code)
-        self.assertIn("tl.cast(8, tl.uint32)", code)
-        self.assertNotIn("tile_dependency_root_barrier", code)
+        # The one task reads both producers whole: a root barrier on each (4
+        # tasks), each waited for at its own first read.
+        self.assertNotIn("tile_dependency_readiness_wait", code)
+        root = ast.unparse(_generated_function(code, "tile_dependency_root_2"))
+        self.assertEqual(root.count("while tile_dependency_root_barrier_wait"), 2)
+        self.assertIn("tl.cast(4, tl.uint32)", root)
+        self.assertLess(
+            root.index("tl.load(left"),
+            root.index("while tile_dependency_root_barrier_wait_1"),
+        )
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -5555,10 +6345,11 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                     * scale[:, :, None]
                 ).reshape(batch, intermediate) @ w2.float()
                 torch.testing.assert_close(out, expected, rtol=3e-2, atol=3e-2)
-                if (batch, intermediate, group_size) == (2, 128, 32):
-                    # This schedule's task loop holds a guarded scheduler wait:
-                    # Triton must not pipeline it across the wait (at one stage
-                    # nothing is pinned: the guarded-spin unit test).
+                if "tile_dependency_readiness_wait =" in code:
+                    # A task loop holding a guarded scheduler wait: Triton must
+                    # not pipeline it across the wait (at one stage nothing is
+                    # pinned: the guarded-spin unit test).  Where the keys are
+                    # exact, the last producer runs the consumer: no wait.
                     self.assertTrue(_pinned_task_loops(code))
 
                 if reverse_groups:
@@ -5611,3 +6402,429 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         self.assertNotIn("tile_dependency_root_barrier", code)
         self.assertUsesExactReadiness(code)
         self.assertIn("tile_dependency_nested_loop_wait", code)
+
+
+def _live(rows: int, live: int) -> torch.Tensor:
+    return (torch.arange(rows) < live).to(torch.int32)
+
+
+def _half(*shape: int) -> torch.Tensor:
+    return torch.randn(shape).half()
+
+
+_BOUNDS = (
+    torch.tensor([0, 1, 5, 0, 3, 8, 2, 4]),
+    torch.tensor([0, 2, 9, 16, 3, 15, 16, 11]),
+)
+# CPU arguments for the oracle: the kernels of one tensor by its rank (1-D
+# and 3-D listed, the rest 2-D), every other kernel its own.
+_ORACLE_RANK = {
+    "counter_after_barrier": 1,
+    "direct_nested_continuation": 1,
+    "fixed_block_dense_span_chain": 1,
+    "offset_affine_chain": 1,
+    "partial_prefix_continuation": 1,
+    "partial_prefix_in_place_chain": 1,
+    "single_root_add": 1,
+    "fixed_index_view_chain": 3,
+    "fixed_index_view_halves": 3,
+    "row_block_beside_whole_rows": 3,
+    "split_norm_then_scale": 3,
+}
+_ORACLE_ARGS = {
+    "barrier_after_weight_load": lambda: (torch.randn(256), torch.randn(64, 256)),
+    "chunked_gemv": lambda: (
+        torch.randn(256).bfloat16(),
+        torch.randn(64, 256).bfloat16(),
+    ),
+    "chunked_partials": lambda: (
+        torch.randn(16, 256).bfloat16(),
+        torch.randn(64, 256).bfloat16(),
+    ),
+    "gathered_rows": lambda: (
+        torch.randint(0, 100, (64,), dtype=torch.int32),
+        torch.randn(32, 128).bfloat16(),
+    ),
+    "overwrite_after_read": lambda: (
+        torch.randn(32, 256).bfloat16(),
+        torch.randn(32, 256).bfloat16(),
+    ),
+    "_two_roots_reading": lambda: (torch.randn(64, 128), torch.randn(64, 128)),
+    "_snippet_then_read": lambda: (torch.randn(256), True),
+    "_store_then_coordinate": lambda: (
+        torch.randn(256),
+        torch.randn(8, 256),
+        torch.tensor(1),
+    ),
+    "coalesced_multi_producer_join": lambda: (torch.randn(8, 4), torch.randn(8)),
+    "computed_bound_chain": lambda: (torch.randn(16, 256), _live(16, 5)),
+    "conditional_payload_completion_chain": lambda: (
+        torch.randn(2, 4, 32),
+        torch.tensor([4, 2], dtype=torch.int32),
+    ),
+    "conditional_split_merge_chain": lambda: (torch.randn(2, 3, 8), _live(1, 1) * 5, 5),
+    "counter_read_before_barrier": lambda: (
+        torch.randn(256),
+        torch.randn(256),
+        torch.randn(64, 256),
+        torch.tensor([64], dtype=torch.int32),
+        torch.randn(256, 16).bfloat16(),
+        torch.randn(16, 16).bfloat16(),
+    ),
+    "fan_in_and_split_keyed_consumers": lambda: (torch.randn(4, 2, 256), 1),
+    "flat_load_after_store": lambda: (
+        torch.randn(4096).bfloat16(),
+        torch.randperm(256),
+    ),
+    "grouped_affine_chain": lambda: (
+        _half(2, 64),
+        _half(64, 256),
+        _half(128, 64),
+        32,
+        False,
+    ),
+    "guarded_column_fanin": lambda: (torch.randn(16, 128), _live(16, 5)),
+    "guarded_wide_column_fanin": lambda: (torch.randn(16, 64), _live(16, 5)),
+    "guarded_barrier_consumer": lambda: (
+        torch.randn(256),
+        torch.randn(32, 256),
+        _live(32, 5),
+    ),
+    "guarded_dot_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+        _live(128, 40),
+    ),
+    "guarded_prefix_chain": lambda: (torch.randn(16, 64), _live(16, 5)),
+    "guarded_readiness_fanout": lambda: (torch.randn(16, 64), _live(16, 5)),
+    "guarded_row_pair": lambda: (torch.randn(40, 64), _live(40, 5), _live(40, 30)),
+    "guarded_scan_gather": lambda: (torch.randn(16, 64), _live(16, 3)),
+    "masked_rows_chain": lambda: (torch.randn(1024), _live(1024, 300)),
+    "multi_producer_join": lambda: (torch.randn(128), torch.randn(128)),
+    "overwritten_bound_chain": lambda: (torch.randn(16, 256), _live(16, 5)),
+    "regrouped_view_of_whole_rows": lambda: (torch.randn(2, 16, 16), 1),
+    "runtime_bound_loop_chain": lambda: (torch.randn(8, 16), *_BOUNDS),
+    "runtime_bound_store_chain": lambda: (torch.randn(8, 16), *_BOUNDS),
+    "scaled_then_guarded_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+        _live(128, 40),
+    ),
+    "scaled_then_self_guarded_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+    ),
+    "shard_of_whole_rows": lambda: (torch.randn(2, 8, 16), 1),
+    "source_ordered_reader": lambda: (
+        torch.randn(16, 64),
+        torch.randn(140, 64),
+        torch.randn(8, 64),
+        torch.randn(140, 64),
+        torch.randint(0, 8, (140,), dtype=torch.int32),
+        False,
+    ),
+    "specialized_quotient_chain": lambda: (torch.arange(4.0), 8, 2),
+    "split_independent_merge": lambda: (torch.randn(2, 3), torch.randn(5)),
+    "split_keyed_and_fan_in_consumers": lambda: (torch.randn(4, 2, 256), 1),
+    "split_merge_then_independent": lambda: (
+        torch.randn(2, 3),
+        torch.randn(147),
+        torch.randn(5),
+    ),
+    "zeroed_then_guarded_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+        _live(128, 40),
+    ),
+}
+_ORACLE_SHAPES = {1: (200,), 2: (48, 80), 3: (8, 6, 80)}
+# Kernels that allocate or unroll by input sizes bind only at static shapes.
+_ORACLE_STATIC_ONLY = {
+    "chunked_gemv",
+    "chunked_partials",
+    "conditional_split_merge_chain",
+    "guarded_dot_chain",
+    "guarded_scan_gather",
+    "scaled_then_guarded_chain",
+    "scaled_then_self_guarded_chain",
+    "zeroed_then_guarded_chain",
+}
+# What the oracle cannot check today: task counts without a closed form at
+# dynamic shapes (no root domain), loops with runtime bounds (no site
+# domain), a flat load's data-dependent offsets, a kernel without dependencies.
+_ORACLE_UNCHECKED = {
+    "no domain for roots": {
+        "computed_index_view_chain/dynamic",
+        "grouped_affine_chain/dynamic",
+        "offset_affine_chain/dynamic",
+        "partial_prefix_continuation/dynamic",
+        "partial_prefix_in_place_chain/dynamic",
+        "readiness_counter_chain/dynamic",
+        "three_way_affine_chain/dynamic",
+    },
+    "no domain for site": {
+        "counter_read_before_barrier/static",
+        "counter_read_before_barrier/dynamic",
+        "runtime_bound_loop_chain/static",
+        "runtime_bound_store_chain/static",
+        "runtime_bound_store_chain/dynamic",
+    },
+    "data-dependent": {"flat_load_after_store/static"},
+    "no tile dependency graph": {"single_root_add/static", "single_root_add/dynamic"},
+}
+
+# The relations a case does not get exact: (exact, superset, failed); a failed
+# relation is all to all.  Every other case gets every relation exact.
+_ORACLE_INEXACT = {
+    # The payload read's child index is what the while loop carries (data).
+    "conditional_payload_completion_chain/dynamic": (1, 1, 0),
+    "conditional_payload_completion_chain/static": (1, 1, 0),
+    "counter_read_before_barrier/dynamic": (3, 0, 1),
+    "counter_read_before_barrier/static": (3, 0, 1),
+    "fan_in_and_split_keyed_consumers/dynamic": (2, 0, 2),
+    "fixed_index_view_chain/dynamic/8x6x80": (0, 0, 1),
+    "fixed_index_view_halves/dynamic/8x6x80": (0, 0, 2),
+    "flat_load_after_store/dynamic": (0, 1, 0),
+    "flat_load_after_store/static": (0, 1, 0),
+    "masked_rows_chain/dynamic": (0, 1, 0),
+    "masked_rows_chain/static": (0, 1, 0),
+    "mixed_radix_continuation/dynamic/48x80": (1, 1, 0),
+    "mixed_radix_continuation/static/40x72": (0, 2, 0),
+    "mixed_radix_continuation/static/48x80": (1, 1, 0),
+    "offset_affine_chain/static/200": (0, 0, 1),
+    "overwrite_after_read/dynamic": (0, 0, 1),
+    "regrouped_view_of_whole_rows/dynamic": (0, 0, 2),
+    "runtime_bound_store_chain/dynamic": (0, 0, 1),
+    "runtime_bound_store_chain/static": (0, 0, 1),
+    "source_ordered_reader/dynamic": (1, 1, 0),
+    "source_ordered_reader/static": (1, 1, 0),
+    "split_keyed_and_fan_in_consumers/dynamic": (2, 0, 2),
+    "three_way_affine_chain/static/40x72": (2, 1, 0),
+    # A snippet may write anywhere in tmp: no keyed form.
+    "_snippet_then_read/dynamic": (0, 0, 1),
+    "_snippet_then_read/static": (0, 0, 1),
+    # A coordinate is read whole: no keyed form.
+    "_store_then_coordinate/dynamic": (0, 0, 1),
+    "_store_then_coordinate/static": (0, 0, 1),
+}
+
+
+def _binds_a_process_group(kernel: helion.Kernel) -> bool:
+    """A distributed kernel: the oracle enumerates one rank's accesses."""
+    parameters = inspect.signature(kernel.fn, eval_str=True).parameters.values()
+    return any(parameter.annotation is hl.ProcessGroupName for parameter in parameters)
+
+
+def _oracle_cases() -> list[tuple[str, bool, tuple[int, ...] | None]]:
+    """Every chain kernel at static and dynamic shapes; the 2-D kernels of one
+    tensor also at a shape their 16-blocks do not divide."""
+    cases = []
+    for name, value in sorted(globals().items()):
+        if not isinstance(value, helion.Kernel) or _binds_a_process_group(value):
+            continue
+        shape = (
+            None if name in _ORACLE_ARGS else _ORACLE_SHAPES[_ORACLE_RANK.get(name, 2)]
+        )
+        cases.append((name, True, shape))
+        if name not in _ORACLE_STATIC_ONLY:
+            cases.append((name, False, shape))
+        # computed_index_view_chain splits its width into 16-element groups.
+        if (
+            shape is not None
+            and len(shape) == 2
+            and name != "computed_index_view_chain"
+        ):
+            cases.append((name, True, (40, 72)))
+    return cases
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+# Kernel x shape mode: each kernel is one dependency pattern; dynamic shapes
+# take the symbolic paths, the non-divisible shape the clipped tiles.
+@pytest.mark.parametrize("name,static,shape", _oracle_cases())
+def test_relations_contain_the_truth(
+    name: str, static: bool, shape: tuple[int, ...] | None
+) -> None:
+    kernel = helion.kernel(
+        globals()[name].fn, static_shapes=static, autotune_effort="none"
+    )
+    args = (torch.randn(shape),) if shape is not None else _ORACLE_ARGS[name]()
+    with cuda_metadata_trace():
+        report = tile_dependency_oracle.check(
+            kernel, args, tile_dependency_oracle.uniform_config(kernel, args)
+        )
+    key = f"{name}/{'static' if static else 'dynamic'}"
+    reasons = tuple(r for r, keys in _ORACLE_UNCHECKED.items() if key in keys)
+    report.assert_sound(unchecked=reasons)
+    assert report.ordered > 0 or reasons, report
+    if shape is not None:
+        key += "/" + "x".join(map(str, shape))
+    expected = _ORACLE_INEXACT.get(key, (report.exact, 0, 0))
+    assert report.precision == expected, (key, report.precision)
+    if static:
+        # The scheduler's ladder only adds pairs: coarser rungs stay sound.
+        for rung in (1, 2):
+            with tile_dependency_oracle.coarsened(rung), cuda_metadata_trace():
+                coarse = tile_dependency_oracle.check(
+                    kernel, args, tile_dependency_oracle.uniform_config(kernel, args)
+                )
+            coarse.assert_sound(unchecked=reasons)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("persistent tile-dependency codegen is unavailable")
+@pytest.mark.parametrize("pipeline", ["static", "dynamic"])
+@pytest.mark.parametrize(
+    "name,waits_after_guard",
+    [("scaled_then_guarded_chain", True), ("zeroed_then_guarded_chain", False)],
+)
+def test_a_killing_guarded_task_waits_before_its_guard(
+    name: str, waits_after_guard: bool, pipeline: str
+) -> None:
+    """The guarded rewrite of zeroed_then_guarded_chain kills the zero fill for
+    its reader (whose only edge is then from the guarded root), so the guarded
+    task waits for the fill before its guard and publishes after it whether or
+    not the guard holds.  scaled_then_guarded_chain's guard protects every
+    read of the producer, so its wait may follow the guard."""
+    kernel = globals()[name]
+    args = _ORACLE_ARGS[name]()
+    with cuda_metadata_trace():
+        bound = kernel.bind(args)
+        edges = bound.host_function.device_ir.tile_dependency_graph.edges
+        config = {
+            **bound.config_spec.default_config().config,
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": pipeline,
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        code = bound.to_triton_code(helion.Config(**config))
+    assert {(edge.producer_root, edge.consumer_root) for edge in edges} == {
+        (0, 1),
+        (1, 2),
+    }
+    tree = ast.parse(code)
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    (guard,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and not node.test.id.startswith("tile_dependency")
+        and "acc =" in ast.unparse(node)
+    ]
+    # The statements before the guard on its path from its function.
+    before, node = [], guard
+    while not isinstance(node, ast.FunctionDef):
+        parent = parents[node]
+        body = next(
+            b
+            for b in (getattr(parent, f, None) for f in ("body", "orelse"))
+            if isinstance(b, list) and node in b
+        )
+        before += body[: body.index(node)]
+        node = parent
+    # The spins (a token wait's token names the reads it orders).
+    waits = (
+        "while tile_dependency_readiness_wait",
+        "while tile_dependency_root_barrier_wait",
+    )
+    inside = ast.unparse(guard)
+    assert any(w in inside for w in waits) == waits_after_guard, code
+    assert any(w in ast.unparse(s) for s in before for w in waits) != (
+        waits_after_guard
+    ), code
+    assert waits_after_guard or "atomic_add" not in inside, code
+
+
+def _barrier_between_dependent_roots(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    n = x.size(0)
+    a = torch.empty_like(x)
+    b = torch.empty_like(x)
+    c = torch.empty_like(x)
+    d = torch.empty_like(x)
+    e = torch.empty_like(x)
+    for t in hl.tile(n, block_size=128):
+        a[t] = x[t] + 1
+    for t in hl.tile(n, block_size=128):
+        b[t] = a[t] * 2
+    hl.barrier()
+    for t in hl.tile(n, block_size=128):
+        c[t] = b[t] + 3
+    for t in hl.tile(n, block_size=128):
+        d[t] = y[t] * 5
+    for t in hl.tile(n, block_size=128):
+        e[t] = c[t] + d[t]
+    return e
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize("pipeline", ["static", "dynamic", "barrier"])
+def test_a_barrier_orders_only_the_dependencies_it_separates(pipeline: str) -> None:
+    """Root 1 -> 2 crosses the hl.barrier(): a root barrier, not a counter.
+    Root 3 depends on nothing and stays unordered; 0 -> 1 and 2, 3 -> 4 keep
+    their counters.  A megakernel's barrier is its root barriers, so it does
+    not launch cooperatively; the 'barrier' pipeline keeps its grid barrier."""
+    plans: list[Any] = []
+    build = cross_loop_codegen.build_static_pipeline_plan
+
+    def plan(**kwargs: Any) -> Any:
+        plans.append(build(**kwargs))
+        return plans[-1]
+
+    args = (torch.empty(128 * 300), torch.empty(128 * 300))
+    config = helion.Config(
+        pid_type="persistent_blocked", cross_loop_pipeline=pipeline, num_warps=4
+    )
+    with (
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_barrier_between_dependent_roots, static_shapes=True)
+        code = cpu_bind(kernel, args).to_triton_code(config)
+    if pipeline == "barrier":
+        assert "grid_barrier(" in code and "launch_cooperative_grid=True" in code
+        return
+    assert "launch_cooperative_grid" not in code
+    assert plans[-1].root_barrier_edges == {(1, 2)}, plans[-1]
+    assert {
+        (producer.producer_root, consumer.consumer_root)
+        for counter in plans[-1].readiness_counters
+        for producer in counter.producers
+        for consumer in counter.consumers
+    } == {(0, 1), (2, 4), (3, 4)}, plans[-1]
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+class TestExplicitBarrierInMegakernel(RefEagerTestBase, TestCase):
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_a_barrier_between_dependent_roots_matches_eager(self) -> None:
+        x = torch.randn(128 * 300, device=DEVICE)
+        y = torch.randn(128 * 300, device=DEVICE)
+        kernel = helion.kernel(_barrier_between_dependent_roots, static_shapes=True)
+        for pipeline in ("static", "dynamic", "barrier"):
+            with self.subTest(pipeline=pipeline):
+                out = output_only(
+                    kernel,
+                    (x, y),
+                    pid_type="persistent_blocked",
+                    cross_loop_pipeline=pipeline,
+                    num_warps=4,
+                )
+                torch.testing.assert_close(out, (x + 1) * 2 + 3 + y * 5)

@@ -750,9 +750,7 @@ class HelionGluonSemantic(GluonSemantic):
         one warp; ``layout`` itself when no warp holds a copy (or no lane basis is left to
         trade: fewer elements than warps).  For per-element side effects that a copy repeats
         (an ``hl.prefetch``: a warp merges equal lanes into one issue, warps do not)."""
-        ll = gl._unwrap_if_constexpr(self.to_linear_layout(layout, shape))
-        warps = [list(b) for b in ll.warp_bases]  # pyrefly: ignore [missing-attribute]
-        lanes = [list(b) for b in ll.lane_bases]  # pyrefly: ignore [missing-attribute]
+        regs, lanes, warps, blocks = self._linear_bases(layout, shape)
         copies = [i for i, b in enumerate(warps) if not any(b)]
         moving = [j for j, b in enumerate(lanes) if any(b)]
         pairs = list(zip(copies[::-1], moving[::-1], strict=False))
@@ -760,13 +758,7 @@ class HelionGluonSemantic(GluonSemantic):
             return layout
         for i, j in pairs:
             warps[i], lanes[j] = lanes[j], [0] * len(shape)
-        return gl.DistributedLinearLayout(
-            [list(b) for b in ll.reg_bases],  # pyrefly: ignore [missing-attribute]
-            lanes,
-            warps,
-            [list(b) for b in ll.block_bases],  # pyrefly: ignore [missing-attribute]
-            list(shape),
-        )
+        return gl.DistributedLinearLayout(regs, lanes, warps, blocks, list(shape))
 
     def _join(self, args: list[Any]) -> list[Any]:
         """``unify``, then the auto tensor operands adopt that layout."""
@@ -890,9 +882,16 @@ class HelionGluonSemantic(GluonSemantic):
 
     def _bases(self, x: Any) -> tuple[list[list[int]], list[list[int]]]:
         """``x``'s register bases and its lane and warp bases."""
-        ll = gl._unwrap_if_constexpr(self.to_linear_layout(x.type.layout, _shape(x)))
-        reg = [list(b) for b in ll.reg_bases]  # pyrefly: ignore [missing-attribute]
-        return reg, [list(b) for b in (*ll.lane_bases, *ll.warp_bases)]  # pyrefly: ignore [missing-attribute]
+        regs, lanes, warps, _blocks = self._linear_bases(x.type.layout, _shape(x))
+        return regs, lanes + warps
+
+    def _linear_bases(self, layout: Any, shape: list[int]) -> list[list[list[int]]]:
+        """``layout``'s register, lane, warp and block bases over ``shape``."""
+        ll = gl._unwrap_if_constexpr(self.to_linear_layout(layout, shape))
+        return [
+            [list(b) for b in bases]
+            for bases in (ll.reg_bases, ll.lane_bases, ll.warp_bases, ll.block_bases)  # pyrefly: ignore [missing-attribute]
+        ]
 
     def reduction(self, inputs: Any, axis: int, region_builder_fn: Any) -> Any:
         inputs = self._join(list(inputs))
@@ -915,23 +914,15 @@ class HelionGluonSemantic(GluonSemantic):
         if axis is None:
             return None
         shape = _shape(inputs[0])
-        ll = gl._unwrap_if_constexpr(
-            self.to_linear_layout(inputs[0].type.layout, shape)
-        )
-        regs, lanes = ll.reg_bases, ll.lane_bases  # pyrefly: ignore [missing-attribute]
-        crossing = any(b[axis] for b in ll.warp_bases)  # pyrefly: ignore [missing-attribute]
+        regs, lanes, warps, blocks = self._linear_bases(inputs[0].type.layout, shape)
+        crossing = any(b[axis] for b in warps)
         bases = _reduce_bases(regs, lanes, axis, False, crossing)
         if bases and all(b[axis] for b in lanes):
             redux = self._redux(inputs, axis, region_builder_fn)
             bases = _reduce_bases(regs, lanes, axis, redux, crossing)
         if bases is None:
             return None
-        return gl.DistributedLinearLayout(
-            *bases,
-            [list(b) for b in ll.warp_bases],  # pyrefly: ignore [missing-attribute]
-            [list(b) for b in ll.block_bases],  # pyrefly: ignore [missing-attribute]
-            shape,
-        )
+        return gl.DistributedLinearLayout(*bases, warps, blocks, shape)
 
     def _redux(self, inputs: list[Any], axis: int, region_builder_fn: Any) -> bool:
         """Whether Triton reduces a whole warp of ``inputs`` with one
