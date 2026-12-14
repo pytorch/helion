@@ -379,6 +379,10 @@ class TritonBackend(Backend):
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         if (refused := _power_that_is_not_eagers(node)) is not None:
             raise self.unsupported(refused)
+        if node.target is torch.ops.aten.cat.default:
+            from .aten_lowering import cat_lowering
+
+            return cat_lowering
         if node.target is torch.ops.aten.sort.stable:
             from ..aten_lowering import sort_lowering
             from ..indexing_strategy import may_hold_padding_lanes

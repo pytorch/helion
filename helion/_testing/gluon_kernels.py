@@ -758,6 +758,33 @@ def gathered_attention(
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def stacked_page_scores(
+    cache: torch.Tensor, pages: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """Per task, two pages of ``cache`` (a paged cache's [64, D] pages) stacked
+    along their rows as one 128-row operand of each of ``q``'s row groups' dots
+    (relu'd scores): the dots read the pages' boxes from one ring slot, where
+    the ring takes them (``gluon_ring``'s stacked view)."""
+    tasks = pages.size(0)
+    groups = q.size(1)
+    out = torch.empty(
+        [tasks, groups, 128, q.size(2)], dtype=torch.float32, device=q.device
+    )
+    for tile_t in hl.tile(tasks, block_size=1):
+        t = tile_t.begin
+        first = hl.load(pages, [t, 0])
+        second = hl.load(pages, [t, 1])
+        keys = torch.cat([cache[first, :, :], cache[second, :, :]], dim=0)
+        scores = [
+            hl.dot(keys, q[t, g, :, :].T, out_dtype=torch.float32)
+            for g in hl.static_range(groups)
+        ]
+        for g in hl.static_range(groups):
+            out[t, g, :, :] = torch.relu(scores[g])
+    return out
+
+
 @helion.kernel(
     static_shapes=True,
     backend="gluon",

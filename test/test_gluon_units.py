@@ -67,6 +67,7 @@ from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_mm
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import stacked_page_scores
 from helion._testing.gluon_kernels import step_scaled_mm
 from helion._testing.gluon_kernels import summed_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wide_mm_then_paired_attention
@@ -3799,6 +3800,71 @@ def _scale_then_mm_bias(
         bias = b[tile_n] * 3.0
         out[tile_m, tile_n] = acc + bias[None, :]
     return out
+
+
+class TestStackedOperands(TestCase):
+    @staticmethod
+    def _code(groups: int, indexing: str, stages: int = 3, width: int = 64) -> str:
+        args = (
+            torch.empty([64, 64, width], dtype=torch.bfloat16),
+            torch.empty([16, 2], dtype=torch.int32),
+            torch.empty([16, groups, 32, width], dtype=torch.bfloat16),
+        )
+        lanes = {"cache": indexing, "q": "tensor_descriptor"}
+        with gluon_cpu_codegen():
+            bound = stacked_page_scores.bind(args)
+            config = helion.Config(
+                **{
+                    **_RING,
+                    "block_sizes": [],
+                    "num_warps": 4,
+                    "num_stages": stages,
+                    "range_warp_specializes": [True],
+                    "indexing": [
+                        lanes.get(f.tensor_name, "pointer")
+                        for f in bound.config_spec.memory_op_facts
+                    ],
+                }
+            )
+            return bound.to_triton_code(config)
+
+    @skipIfRefEager("generates code")
+    def test_stacked_boxes_take_one_slot(self) -> None:
+        """A dot reading torch.cat of two loaded pages reads them from one ring
+        slot: two consecutive boxes of one lane (its slot two boxes wide), one
+        step for both (the second box's acquire waits for nothing), one stacked
+        view of the lane, and one stacked slot a step, which each row group's
+        dot reads (F28: the step freed once, after the last).  No register
+        join."""
+        for groups in (1, 3):
+            with self.subTest(groups=groups):
+                code = self._code(groups, "tensor_descriptor")
+                self.assertNotIn("tl.join", code)
+                self.assertIn("ring_buffer(cache_ring_desc, _helion_ring_S0 * 2)", code)
+                self.assertEqual(code.count("_helion_ring.stack_view("), 1)
+                self.assertEqual(code.count("_helion_ring.ring_stack("), 1)
+                acquires = re.findall(
+                    r"ring_acquire\([^\n]*cache_ring_desc[^\n]*", code
+                )
+                self.assertEqual(len(acquires), 2)
+                self.assertIn("WAIT=False", acquires[1])
+                self.assertEqual(
+                    code.count("_helion_gluon.tmem_dot(ring_stacked"), groups
+                )
+                self.assertEqual(code.count("ring_commit("), int(groups > 1))
+
+    @skipIfRefEager("generates code")
+    def test_cat_joins_registers_where_boxes_do_not_stack(self) -> None:
+        """Without tensor descriptors the pages load to registers, and rows of
+        256 bytes (two column chunks of a 128-byte swizzle each, which two
+        boxes would interleave) do not stack: the cat joins them in registers
+        (a tl.join, its axis merged ahead of the rows) and the dot stages the
+        result; no stacked view."""
+        for indexing, width in (("pointer", 64), ("tensor_descriptor", 128)):
+            with self.subTest(indexing=indexing, width=width):
+                code = self._code(1, indexing, width=width)
+                self.assertIn("tl.join(", code)
+                self.assertNotIn("stack_view", code)
 
 
 class TestPipelinedLoads(TestCase):
