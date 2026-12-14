@@ -323,7 +323,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         }
         # Element pairs of the passes, derived values, exchanges and stores
         # render their fp32 mul / add / sub as packed f32x2 ops.
-        self.pairs = True
+        # (mul/add/sub.rn.f32x2 are sm_100+ PTX; before that each lane is its own
+        # scalar op, which rounds the same.)
+        capability = CompileEnvironment.current().config_spec.target_device_capability
+        self.pairs = capability is not None and capability >= (10, 0)
         self.packable_memo: dict[Node, bool] = {}
         # Lines redirected ahead of a loop (see ``redirected``), the nest of
         # blocks being emitted (ids, outermost first) and the lane bases

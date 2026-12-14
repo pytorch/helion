@@ -104,6 +104,76 @@ def nibble_linear_fixed_layout(
     return out
 
 
+def nibble_linear_zero_point(
+    codes: torch.Tensor,
+    group_sum: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+) -> torch.Tensor:
+    """``nibble_linear`` with a zero point per 256-element block: the weight
+    of a block is ``scale * (code - (offset * 16 + 128))``, the offset term
+    one fp32 dot of the activation's block sums ``group_sum`` [M, K / 256]
+    with ``scale * (offset * 16 + 128)``: fp32 math on the weight side's
+    loaded values, element pairs of which the register-MMA program renders
+    as packed f32x2 ops from sm_100."""
+    m = codes.size(0)
+    k = hl.specialize(codes.size(1))
+    n = qdata.size(0)
+    blocks = k // 256
+    codes_v = codes.view(m, blocks, 2, 128)
+    qdata_v = qdata.view(n, blocks, 128)
+    out = torch.empty([m, n], dtype=torch.float32, device=codes.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_g in hl.tile(blocks, block_size=16):
+            sums = group_sum[tile_m, tile_g].to(torch.float32)
+            centered = scale[tile_n, tile_g].to(torch.float32) * (
+                offset[tile_n, tile_g].to(torch.float32) * 16.0 + 128.0
+            )
+            acc = hl.dot(sums, centered.T, acc=acc)
+        for tile_b in hl.tile(blocks, block_size=1):
+            b = tile_b.begin
+            packed = qdata_v[tile_n, b, :]
+            lo = ((packed & 15).to(torch.int32) * 16 - 128).to(torch.int8)
+            hi = ((packed >> 4).to(torch.int32) * 16 - 128).to(torch.int8)
+            dot = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+            dot = hl.dot(codes_v[tile_m, b, 0, :], lo.T, acc=dot)
+            dot = hl.dot(codes_v[tile_m, b, 1, :], hi.T, acc=dot)
+            group = scale[tile_n, b].to(torch.float32)
+            acc = acc + dot.to(torch.float32) * group[None, :]
+        out[tile_m, tile_n] = acc
+    return out
+
+
+def nibble_zero_point_operands(
+    m: int, n: int, k: int, device: torch.device | str = DEVICE
+) -> tuple[torch.Tensor, ...]:
+    """Operands of ``nibble_linear_zero_point``: ``nibble_operands`` with the
+    codes' block sums and small integer offsets, which keep the products of
+    the offset term exact."""
+    codes, qdata, scale = nibble_operands(m, n, k, device)
+    generator = torch.Generator().manual_seed(1)
+    offset = torch.randint(-4, 5, (n, k // 256), generator=generator).half()
+    group_sum = codes.view(m, k // 256, 256).sum(-1, dtype=torch.int32)
+    return codes, group_sum, qdata, scale, offset.to(device)
+
+
+def nibble_zero_point_reference(
+    codes: torch.Tensor,
+    group_sum: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+) -> torch.Tensor:
+    """``nibble_linear_zero_point`` on the CPU in float64."""
+    centered = scale.cpu().double() * (offset.cpu().double() * 16.0 + 128.0)
+    return (
+        group_sum.cpu().double() @ centered.T
+        + nibble_reference(codes, qdata, scale).double()
+    ).float()
+
+
 def nibble_reference(
     codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:

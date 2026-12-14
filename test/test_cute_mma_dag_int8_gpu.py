@@ -24,8 +24,11 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_int8_kernels import nibble_linear
 from helion._testing.cute_int8_kernels import nibble_linear_folded
+from helion._testing.cute_int8_kernels import nibble_linear_zero_point
 from helion._testing.cute_int8_kernels import nibble_operands
 from helion._testing.cute_int8_kernels import nibble_reference
+from helion._testing.cute_int8_kernels import nibble_zero_point_operands
+from helion._testing.cute_int8_kernels import nibble_zero_point_reference
 import helion.language as hl
 
 
@@ -784,3 +787,31 @@ def test_unroll_needs_the_warp_mode() -> None:
             )
         ).config
     assert off["cute_mma_dag_unroll"] == 1, off
+
+
+@skipIfNotCUDA()
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
+    reason="needs an sm_89 GPU",
+)
+def test_nibble_linear_zero_point_on_sm89() -> None:
+    """The register-MMA program on sm_89 (cp.async lane loads; its fp32 pairs
+    as scalar ops, no packed f32x2 there)."""
+    args = nibble_zero_point_operands(96, 256, 1024)
+    code, fn = _compile(
+        nibble_linear_zero_point,
+        args,
+        {
+            "block_sizes": [64, 64],
+            "cute_mma_dag": "warp",
+            "cute_mma_dag_warps": 4,
+            "cute_mma_dag_stages": 2,
+            "cute_mma_dag_loads": "lane",
+            "cute_mma_dag_slot_release": "barrier",
+        },
+        dot_precision="tf32x3",
+    )
+    assert "_packed_f32x2" not in code
+    torch.testing.assert_close(
+        fn(*args).cpu(), nibble_zero_point_reference(*args), rtol=1e-6, atol=1e-3
+    )
