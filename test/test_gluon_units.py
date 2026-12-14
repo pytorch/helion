@@ -3331,6 +3331,57 @@ class TestLayoutSemantic(TestCase):
         lanes = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]]
         self.assertIsNone(gluon_layout._reduce_bases(regs, lanes, 1, False, False))
 
+    def test_access_keeps_layouts_that_write_whole_sectors(self) -> None:
+        """A store or atomic keeps an operand's layout where a warp access from it
+        writes whole 32-byte sectors (``_writes_sectors``): f32 or bf16 a row a
+        lane along the rows (128 / 64 bytes), an f32 mma accumulator's quads
+        (32), also with lanes holding copies.  Not 32 bytes a thread whose
+        vector, capped at 16, the lanes do not continue, a run the pointers'
+        alignment leaves off sector starts, nor lanes across the run.  A scatter
+        (one contiguous element) keeps a layout running as far as the coalesced
+        one."""
+        ai, semantic = gluon_layout._AI, gluon_layout.HelionGluonSemantic
+        rows = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]]
+        cols = [[1, 0], [2, 0], [4, 0], [8, 0]]
+        # Triton's coalesced layouts here: 4 elements (16 bytes) a thread.
+        coalesced = ([[0, 1], [0, 2]], [[0, 4], [0, 8], [0, 16], [0, 32], [0, 64]])
+
+        def case(shape, regs, lanes, bits, contig, div=64):
+            ptr = SimpleNamespace(
+                shape=shape,
+                type=SimpleNamespace(
+                    element_ty=SimpleNamespace(
+                        element_ty=SimpleNamespace(primitive_bitwidth=bits)
+                    )
+                ),
+            )
+            bases = {"value": (regs, lanes), "coalesced": coalesced}
+            sem = SimpleNamespace(
+                _ai=lambda p: ai((1, contig), (16, div), (1, 1)),
+                _coalesced=lambda p, max_bits: "coalesced",
+                _start_div=lambda p, dim: div,
+                _linear_bases=lambda layout, shape: (
+                    [list(b) for b in bases[layout][0]],
+                    [list(b) for b in bases[layout][1]],
+                    [],
+                    [],
+                ),
+            )
+            sem._warp_run = functools.partial(semantic._warp_run, sem)
+            with patch.object(gluon_layout, "_shape", lambda x: list(x.shape)):
+                return semantic._writes_sectors(sem, "value", ptr, 128)
+
+        self.assertTrue(case([16, 128], cols, rows, 32, 128))
+        self.assertTrue(case([16, 128], cols, rows, 16, 128))
+        quads = ([[0, 1]], [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]])
+        self.assertTrue(case([8, 128], *quads, 32, 128))
+        wide = ([[0, 1], [0, 2], [0, 4], [1, 0]], [[0, 8], [0, 16], [0, 32], [0, 64]])
+        self.assertFalse(case([2, 128], *wide, 32, 128))
+        self.assertFalse(case([16, 128], cols, rows, 32, 128, div=16))
+        self.assertFalse(case([16, 128], rows[:4], [*cols, [0, 16]], 32, 128))
+        self.assertTrue(case([16, 128], cols, rows, 32, 1, div=4))
+        self.assertTrue(case([16, 128], cols, [*rows[:4], [0, 0]], 32, 128))
+
 
 class TestTlNamespace(TestCase):
     def test_every_emitted_name_resolves(self) -> None:
