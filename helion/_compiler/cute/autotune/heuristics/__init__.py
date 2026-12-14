@@ -41,8 +41,13 @@ from ...grouped_row_union import (
 from ...grouped_row_union import SCHEDULE_KEY as GROUPED_ROW_UNION_SCHEDULE_KEY
 from ...grouped_row_union import STARTUP_PREFILL_KEY
 from ...grouped_row_union import TRANSPOSED_SCHEDULE
+from ...ragged_k_gemm_config import RAGGED_K_SM100_MODE_KEY
+from ...ragged_k_gemm_config import ragged_k_facts_of
+from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...split_k_cluster_config import FINALIZER_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..config_keys import GRID_INIT_KEY
 from ..config_keys import INDEXED_ROW_EPILOGUE_KEY
@@ -834,6 +839,36 @@ def postprocess_seed_configs(
         configs.extend(thread_tiles)
         env.config_spec.autotuner_heuristics.append(CuteThreadTileHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
+    # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
+    # where at least one worklist seed survived, ``surface.py`` locks
+    # ``tcgen05_grouped_mode`` to ``worklist_nm``. Drop all non-worklist seeds
+    # so ``ConfigGeneration`` does not place a non-worklist seed at index 0.
+    if env.config_spec.tcgen05.has_worklist_only_grouped_feature and any(
+        seed.config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        for seed in configs
+    ):
+        configs = [
+            seed
+            for seed in configs
+            if seed.config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ]
+    # On SM100 persistent ragged-K binds without the legacy template path,
+    # drop non-SM100 fallback seeds once SM100 seeds exist so seed 0 and the
+    # initial population stay on the SM100 persistent lowering.
+    if (
+        ragged_k_sm100_facts_of(env.config_spec) is not None
+        and ragged_k_facts_of(env.config_spec) is None
+        and any(
+            seed.config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off" for seed in configs
+        )
+    ):
+        configs = [
+            seed
+            for seed in configs
+            if seed.config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off"
+        ]
     return configs
 
 
@@ -1006,14 +1041,61 @@ def register_guarded_lanes_coverage(env: CompileEnvironment) -> None:
             for extent, tile, _threads, _width in _block_layouts(env, seed, blocks)
         )
 
-    _register_knob_witnesses(
-        env,
-        key="cute_guarded_lanes",
-        mechanism="cute.guarded_lanes",
-        carries=lambda seed: (
-            seed.config.get("cute_guarded_lanes") is not True and has_partial_tile(seed)
+    def has_uniform_partial_vector_tile(seed: Config) -> bool:
+        return any(
+            isinstance(extent, int)
+            and isinstance(tile, int)
+            and isinstance(width, int)
+            and width >= 2
+            and extent % tile != 0
+            and extent % width == 0
+            for extent, tile, _threads, width in _block_layouts(env, seed, blocks)
+        )
+
+    # On vectorized partial tiles whose extent is a multiple of the vector width
+    # (e.g. N=768 with tile=1024, vw=8), cute_guarded_lanes can only guard the
+    # lane body once cute_uniform_lane_compares folds the vector mask to one
+    # scalar boolean; neither knob alone moves off the unguarded plateau.
+    uniform = next(
+        (
+            group
+            for group in spec.compiler_coverage_groups
+            if group.key == "cute_uniform_lane_compares"
         ),
+        None,
     )
+    uniform_registered = False
+    if uniform is not None:
+        seeds = [
+            seed
+            for _flat, seed in spec.create_config_generation().seed_flat_config_pairs()
+        ]
+        uniform_candidates = [
+            Config.from_dict(deepcopy(seed.config) | {uniform.key: True})
+            for seed in seeds
+            if seed.config.get("cute_guarded_lanes") is not True
+            and has_uniform_partial_vector_tile(seed)
+        ]
+        if uniform_candidates:
+            uniform_registered = _register_knob_witnesses(
+                env,
+                key="cute_guarded_lanes",
+                mechanism="cute.guarded_lanes",
+                candidates=uniform_candidates,
+                dependencies=(
+                    CoverageDependency(uniform.mechanism, uniform.key, True),
+                ),
+            )
+    if not uniform_registered:
+        _register_knob_witnesses(
+            env,
+            key="cute_guarded_lanes",
+            mechanism="cute.guarded_lanes",
+            carries=lambda seed: (
+                seed.config.get("cute_guarded_lanes") is not True
+                and has_partial_tile(seed)
+            ),
+        )
     _register_knob_witnesses(
         env,
         key="cute_fmnmx_extrema",

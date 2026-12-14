@@ -24,7 +24,16 @@ import helion.language as hl
 
 
 # %%
-@helion.kernel(static_shapes=True)
+@helion.kernel(
+    # Known collapse: the q-row tile under ``hl.grid`` runs sequentially per
+    #  (batch, head), and the one-wide tile ``hl.tile([batch_heads, seq_len],
+    #  block_size=[1, None])`` is faster on Triton. The nested form is kept
+    #  because CuTe's FP8 flash-body lowering matches it and refuses the flat
+    #  one, and Pallas miscompiles the flat one. Flatten once CuTe accepts the
+    #  one-wide spelling and Pallas is fixed.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    static_shapes=True,
+)
 def fp8_attention_kernel(
     q: torch.Tensor,  # [batch*heads, seq, dim]
     k: torch.Tensor,  # [batch*heads, seq, dim]

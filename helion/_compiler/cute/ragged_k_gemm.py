@@ -12,16 +12,20 @@ The natural source of a per-group Gram-style contraction (the weight gradient
             acc = torch.addmm(acc, lhs[row, m].T, rhs[row, n])
         out[g.begin, m, n] = acc.to(out.dtype)
 
-Both operands are row-major ``[rows, features]`` matrices read in place: the
-reduction (K) axis is the row axis, its extent the group's row count, so each
-operand is an M/N-major GEMM operand and nothing has to be packed.  The proof
-below pins that program exactly, in the plain subscripts above: a load with
-an explicit mask (``hl.load(..., extra_mask=...)``) checks every element
-against its tensor's bounds, a contract a TensorMap box does not have, and
-keeps the ordinary lowering.  The lowering is in ``ragged_k_gemm_codegen.py``.
+The proof below recognizes the plain contraction above as well as direct
+``hl.tile(start, end)`` ranges, offsets without a leading zero
+(``torch.where(g > 0, offsets[g - 1], 0)``), fresh kernel-allocated outputs
+(``torch.empty``), and K-gathered ``A^T`` operands (``token = idx[r];
+lhs[token, m].T``).  A load with an explicit mask (``hl.load(...,
+extra_mask=...)``) checks every element against its tensor's bounds, a contract
+a TensorMap box does not have, and keeps the ordinary lowering.  The two
+lowerings live in ``ragged_k_gemm_codegen.py`` (legacy flat-buffer / whole-tile
+template rewrite) and ``ragged_k_sm100_codegen.py`` (SM100 persistent CLC /
+K-gather lowering).
 
-One operand may instead be a window of a flat buffer whose position is
-device data (rows saved in an arena another kernel laid out):
+In the legacy lowering (``ragged_k_gemm_codegen.py``), one operand may instead
+be a window of a flat buffer whose position is device data (rows saved in an
+arena another kernel laid out):
 
     base = (field[0] // 16) * 8                 # elements; whole 16-byte units
     ...
@@ -36,17 +40,27 @@ a partially present row, its epilogue reads the valid features with scalar
 loads and accumulates that row's product in FP32.
 Positions and group bounds stay on the device, including during graph replay.
 
-No operand's extent takes a row out of a group.  A group's K is its run
-from the first of its rows that some operand holds to the last one, and
-every operand, a matrix as a buffer, is read through a descriptor of the
-rows it holds itself: a row outside them is filled with zeros beside the
+No operand's extent takes a row out of a group in the legacy lowering.  A
+group's K is its run from the first of its rows that some operand holds to the
+last one, and every operand, a matrix as a buffer, is read through a descriptor
+of the rows it holds itself: a row outside them is filled with zeros beside the
 other operand's row, so a NaN there stays one, as it does in the source's
 ordinary lowering, which masks a read past a tensor's end to zero
-(``rewrite_operands``). Groups outside both nominal row grids use zeros
-unless their 32-bit flat indices wrap into the buffer. Wrapped groups use the spare warp's bounded
-elementwise reduction.  One operand at most is a window, under a 32-bit index
-type: the buffer's rows then lie at most a 32-bit position from the
-matrix's, where the kernel's 32-bit row starts name them.
+(``rewrite_operands``). Groups outside both nominal row grids use zeros unless
+their 32-bit flat indices wrap into the buffer. Wrapped groups use the spare
+warp's bounded elementwise reduction.  One operand at most is a window, under a
+32-bit index type: the buffer's rows then lie at most a 32-bit position from
+the matrix's, where the kernel's 32-bit row starts name them.
+
+In the SM100 persistent lowering (``ragged_k_sm100_codegen.py``), each group's
+K loop spans ``[0, max(lhs_rows, rhs_rows)]`` in dense mode (or
+``[0, max(idx_rows, rhs_rows)]`` in K-gathered mode) while each operand's
+wrapped descriptor or index prefetch clamps independently to its own row count,
+zero-filling past its end so unequal-row NaN/Inf propagation matches the
+ordinary and legacy lowerings. Gathered token indices are validated against
+``[0, lhs_rows)`` at ``idx``'s original integer width (int32 or int64) before
+narrowing, zero-filling out-of-range tokens rather than truncating int64 tokens
+to ``env.index_dtype``.
 """
 
 from __future__ import annotations
@@ -84,6 +98,8 @@ from .ragged_k_gemm_config import STORE_ROWS_KEY
 from .ragged_k_gemm_config import STORE_STAGES_CHOICES
 from .ragged_k_gemm_config import STORE_STAGES_KEY
 from .ragged_k_gemm_config import RaggedKFacts
+from .ragged_k_gemm_config import RaggedKSm100Facts
+from .ragged_k_gemm_config import sm100_operand_fetch_window_refusal
 from .split_k_workspace import _exact_axis
 from .split_k_workspace import _getitem
 from .split_k_workspace import _is_call
@@ -168,6 +184,17 @@ class RaggedKGemmProof:
     # as it was bound, a flat buffer's pitch.
     lhs_pitch: int = field(kw_only=True)
     rhs_pitch: int = field(kw_only=True)
+    # Optional 1-D K-gather index tensor (``lhs[idx[rows_g], :].T @ rhs[rows_g]``).
+    gather_indices: torch.Tensor | None = None
+    gather_indices_expression: str | None = None
+    # True for ``offsets[g]..offsets[g + 1]`` (length ``groups + 1``); False for
+    # ``where(g > 0, offsets[g - 1], 0)..offsets[g]`` (length ``groups``).
+    offsets_has_zero: bool = True
+    # True when the K loop is ``for r in hl.tile(start, end)`` directly.
+    direct_k_range: bool = False
+    # True when ``output`` is allocated inside the kernel (e.g. ``torch.empty``)
+    # rather than passed as a host tensor argument.
+    output_is_allocated: bool = False
 
 
 @dataclass(frozen=True)
@@ -213,10 +240,60 @@ def _is_tile_op(
     )
 
 
+def _is_group_scalar(
+    env: CompileEnvironment,
+    node: object,
+    group_block_id: int,
+    matched: set[Node],
+) -> bool:
+    """Match a scalar group index for a size-1 tile axis: either ``g.begin`` or
+    ``g.index.sum()`` (``aten.sum.default(_mask_to(tile_index(g), 0))``)."""
+    if _is_tile_op(env, node, tile_ops.tile_begin, group_block_id):
+        assert isinstance(node, torch.fx.Node)
+        matched.add(node)
+        return True
+    if (
+        _is_call(node, torch.ops.aten.sum.default)
+        and isinstance(node, torch.fx.Node)
+        and len(node.args) == 1
+        and not node.kwargs
+    ):
+        arg = node.args[0]
+        if (
+            _is_call(arg, _tracing_ops._mask_to)
+            and isinstance(arg, torch.fx.Node)
+            and len(arg.args) == 2
+            and arg.args[1] == 0
+            and _is_tile_op(env, arg.args[0], tile_ops.tile_index, group_block_id)
+        ):
+            matched.update((node, arg, cast("Node", arg.args[0])))
+            return True
+    return False
+
+
+def _is_zero_scalar(env: CompileEnvironment, node: object, matched: set[Node]) -> bool:
+    if _static(env, node) == 0:
+        return True
+    if (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is torch.ops.aten.scalar_tensor.default
+        and len(node.args) == 1
+        and _static(env, node.args[0]) == 0
+    ):
+        matched.add(node)
+        return True
+    return False
+
+
 def _offset_load(
-    env: CompileEnvironment, node: object, group_block_id: int, shift: int
+    env: CompileEnvironment,
+    node: object,
+    group_block_id: int,
+    shift: int,
+    matched: set[Node] | None = None,
 ) -> tuple[torch.Tensor, str] | None:
-    """``offsets[g.begin + shift]`` as an unmasked scalar load."""
+    """``offsets[group + shift]`` as an unmasked scalar load."""
     if (
         not _is_call(node, memory_ops.load)
         or not isinstance(node, torch.fx.Node)
@@ -227,31 +304,108 @@ def _offset_load(
     ):
         return None
     index = node.args[1][0]
+    local: set[Node] = set()
     if shift:
-        if (
-            not _is_call(index, operator.add)
-            or not isinstance(index, torch.fx.Node)
-            or len(index.args) != 2
-            or type(index.args[1]) is not int
-            or index.args[1] != shift
-        ):
+        if not isinstance(index, torch.fx.Node) or len(index.args) != 2:
             return None
-        index = index.args[0]
-    if not _is_tile_op(env, index, tile_ops.tile_begin, group_block_id):
+        if shift > 0 and (
+            _is_call(index, operator.add) or _is_call(index, torch.ops.aten.add.Tensor)
+        ):
+            if _static(env, index.args[1]) == shift:
+                local.add(index)
+                index = index.args[0]
+            elif _static(env, index.args[0]) == shift:
+                local.add(index)
+                index = index.args[1]
+            else:
+                return None
+        elif shift < 0 and (
+            _is_call(index, operator.sub) or _is_call(index, torch.ops.aten.sub.Tensor)
+        ):
+            if _static(env, index.args[1]) == -shift:
+                local.add(index)
+                index = index.args[0]
+            else:
+                return None
+        else:
+            return None
+    if not _is_group_scalar(env, index, group_block_id, local):
         return None
-    return _host_tensor(node.args[0])
+    result = _host_tensor(node.args[0])
+    if result is not None and matched is not None:
+        matched.update(local)
+        matched.add(node)
+    return result
+
+
+def _offset_start_without_zero(
+    env: CompileEnvironment,
+    node: object,
+    group_block_id: int,
+    matched: set[Node],
+) -> tuple[torch.Tensor, str] | None:
+    """``torch.where(group > 0, offsets[group - 1], 0)`` or
+    ``torch.where(group == 0, 0, offsets[group - 1])``."""
+    if (
+        not _is_call(node, torch.ops.aten.where.self)
+        or not isinstance(node, torch.fx.Node)
+        or len(node.args) != 3
+        or node.kwargs
+    ):
+        return None
+    cond, true_val, false_val = node.args
+    local: set[Node] = {node}
+    if (
+        _is_call(cond, torch.ops.aten.gt.Scalar)
+        and isinstance(cond, torch.fx.Node)
+        and len(cond.args) == 2
+        and _static(env, cond.args[1]) == 0
+        and _is_group_scalar(env, cond.args[0], group_block_id, local)
+        and _is_zero_scalar(env, false_val, local)
+    ):
+        local.add(cond)
+        loaded = _offset_load(env, true_val, group_block_id, -1, local)
+        if loaded is not None:
+            matched.update(local)
+            return loaded
+    if (
+        _is_call(cond, torch.ops.aten.eq.Scalar)
+        and isinstance(cond, torch.fx.Node)
+        and len(cond.args) == 2
+        and _static(env, cond.args[1]) == 0
+        and _is_group_scalar(env, cond.args[0], group_block_id, local)
+        and _is_zero_scalar(env, true_val, local)
+    ):
+        local.add(cond)
+        loaded = _offset_load(env, false_val, group_block_id, -1, local)
+        if loaded is not None:
+            matched.update(local)
+            return loaded
+    return None
 
 
 def _row_index(
     env: CompileEnvironment,
     row: object,
-    start: Node,
+    start: Node | None,
     k_block_id: int,
     matched: set[Node],
+    *,
+    direct_k_range: bool = False,
 ) -> bool:
-    """``start + r.index``: the rows of one reduction tile."""
+    """Rows of one reduction tile: ``r`` / ``r.index`` for ``hl.tile(start, end)``
+    or ``start + r.index`` for ``hl.tile(end - start)``."""
+    if direct_k_range:
+        if _exact_axis(env, row) == k_block_id:
+            return True
+        if _is_tile_op(env, row, tile_ops.tile_index, k_block_id):
+            assert isinstance(row, torch.fx.Node)
+            matched.add(row)
+            return True
+        return False
     if (
-        not _is_call(row, torch.ops.aten.add.Tensor)
+        start is None
+        or not _is_call(row, torch.ops.aten.add.Tensor)
         or not isinstance(row, torch.fx.Node)
         or len(row.args) != 2
         or not _is_tile_op(env, row.args[1], tile_ops.tile_index, k_block_id)
@@ -268,11 +422,13 @@ def _row_index(
 def _row_load(
     env: CompileEnvironment,
     node: object,
-    start: Node,
+    start: Node | None,
     k_block_id: int,
     matched: set[Node],
+    *,
+    direct_k_range: bool = False,
 ) -> tuple[torch.Tensor, str, int] | None:
-    """``operand[start + r.index, tile]``: the operand, its host expression
+    """``operand[rows, tile]``: the operand, its host expression
     and the block id of its feature tile.
 
     The proof recognizes the plain subscript. An explicit extra mask can
@@ -294,12 +450,64 @@ def _row_load(
     if (
         operand is None
         or feature_axis is None
-        or not _row_index(env, row, start, k_block_id, local)
+        or not _row_index(
+            env, row, start, k_block_id, local, direct_k_range=direct_k_range
+        )
     ):
         return None
     matched.update(local)
     matched.add(node)
     return operand[0], operand[1], feature_axis
+
+
+def _gathered_row_load(
+    env: CompileEnvironment,
+    node: object,
+    start: Node | None,
+    k_block_id: int,
+    matched: set[Node],
+    *,
+    direct_k_range: bool = False,
+) -> tuple[torch.Tensor, str, int, torch.Tensor, str] | None:
+    """``token = idx[rows]; operand[token, tile]``: K-gathered operand load."""
+    if (
+        not _is_call(node, memory_ops.load)
+        or not isinstance(node, torch.fx.Node)
+        or len(node.args) != 4
+        or node.args[2:] != (None, None)
+        or not isinstance(node.args[1], (list, tuple))
+        or len(node.args[1]) != 2
+    ):
+        return None
+    operand = _host_tensor(node.args[0])
+    token, feature = node.args[1]
+    feature_axis = _exact_axis(env, feature)
+    if operand is None or feature_axis is None:
+        return None
+    local: set[Node] = set()
+    token_load = _strip_new_vars(token, local)
+    if (
+        not _is_call(token_load, memory_ops.load)
+        or not isinstance(token_load, torch.fx.Node)
+        or len(token_load.args) != 4
+        or token_load.args[2:] != (None, None)
+        or not isinstance(token_load.args[1], (list, tuple))
+        or len(token_load.args[1]) != 1
+    ):
+        return None
+    indices = _host_tensor(token_load.args[0])
+    if indices is None or not _row_index(
+        env,
+        token_load.args[1][0],
+        start,
+        k_block_id,
+        local,
+        direct_k_range=direct_k_range,
+    ):
+        return None
+    matched.update(local)
+    matched.update((node, token_load))
+    return operand[0], operand[1], feature_axis, indices[0], indices[1]
 
 
 def _constant(env: CompileEnvironment, value: object) -> int | None:
@@ -508,9 +716,7 @@ def _row_major(
         or shape[0] < 2
         or shape[1] != features
         or strides[0] < features
-        # The elements in front of a matrix's last row, at its row stride,
-        # are counted in 32 bits.
-        or shape[0] * strides[0] >= 1 << 31
+        or shape[0] >= 1 << 30
     ):
         return None
     return shape[0]
@@ -626,6 +832,48 @@ def fetch_window_refusal(proof: RaggedKGemmProof) -> str | None:
     return None
 
 
+def sm100_fetch_window_refusal(proof: RaggedKGemmProof) -> str | None:
+    """Why the SM100 persistent ragged-K lowering refuses ``proof``'s operands
+    for the 128 KiB TensorMap large-allocation fetch window, or ``None``."""
+    if proof.lhs_window is not None or proof.rhs_window is not None:
+        return None
+    itemsize = proof.lhs.element_size()
+    gathered = proof.gather_indices is not None
+    for expression, rows, pitch, features, wrapped in (
+        (proof.rhs_expression, proof.rhs_rows, proof.rhs_pitch, proof.n, True),
+        (
+            proof.lhs_expression,
+            proof.lhs_rows,
+            proof.lhs_pitch,
+            proof.m,
+            not gathered,
+        ),
+    ):
+        reason = sm100_operand_fetch_window_refusal(
+            expression=expression,
+            rows=rows,
+            pitch=pitch,
+            features=features,
+            itemsize=itemsize,
+            wrapped=wrapped,
+        )
+        if reason is not None:
+            return reason
+    return None
+
+
+def _is_legacy_ragged_k(proof: RaggedKGemmProof) -> bool:
+    """True when ``proof`` matches the original flat-buffer / template-rewrite
+    lowering contract (dense operands, caller-provided output, ``hl.tile(count)``,
+    and offsets with a leading zero)."""
+    return (
+        proof.gather_indices is None
+        and not proof.output_is_allocated
+        and not proof.direct_k_range
+        and proof.offsets_has_zero
+    )
+
+
 def tma_alignment_refusal(
     env: CompileEnvironment, host: HostFunction, proof: RaggedKGemmProof
 ) -> str | None:
@@ -644,11 +892,13 @@ def tma_alignment_refusal(
     direct-entry seed gate's does
     (``host_function_matmul_operands_tma_provable``)."""
     with _host_function_tma_proof_scope(env, host):
-        for tensor, expression in (
+        checks: list[tuple[torch.Tensor, str]] = [
             (proof.lhs, proof.lhs_expression),
             (proof.rhs, proof.rhs_expression),
-            (proof.output, proof.output_expression),
-        ):
+        ]
+        if not proof.output_is_allocated:
+            checks.append((proof.output, proof.output_expression))
+        for tensor, expression in checks:
             if not tensor_has_specialized_tma_alignment(env, tensor):
                 return (
                     f"{expression} has no TensorMap alignment proof: the "
@@ -750,10 +1000,11 @@ def prove_ragged_k_gemm(
         return None
     (group_axis,) = group_axes
     group_source = env.block_sizes[group_axis].block_size_source
+    matched: set[Node] = {store, mm, loop}
     if (
         not isinstance(group_source, FixedBlockSizeSource)
         or _static(env, group_source.value) != 1
-        or not _is_tile_op(env, group_index, tile_ops.tile_begin, group_axis)
+        or not _is_group_scalar(env, group_index, group_axis, matched)
     ):
         return None
     inner = ir.graphs[loop.args[0]]
@@ -766,7 +1017,8 @@ def prove_ragged_k_gemm(
     (k_axis,) = inner.block_ids
     if k_axis in grid:
         return None
-    # The row loop: ``for r in hl.tile(count)`` carrying the accumulator.
+    # The row loop: either ``for r in hl.tile(end - start)`` (``direct_k_range=False``)
+    # or ``for r in hl.tile(start, end)`` (``direct_k_range=True``), carrying the accumulator.
     begin, end, carried = loop.args[1:]
     if (
         not isinstance(begin, (list, tuple))
@@ -774,24 +1026,39 @@ def prove_ragged_k_gemm(
         or not isinstance(carried, (list, tuple))
         or len(begin) != 1
         or len(end) != 1
-        or _static(env, begin[0]) != 0
         or list(carried) != list(inner.node_args)
     ):
         return None
-    count = end[0]
-    if (
-        not _is_call(count, torch.ops.aten.sub.Tensor)
-        or not isinstance(count, torch.fx.Node)
-        or len(count.args) != 2
-    ):
+    count: Node | None = None
+    if _static(env, begin[0]) == 0 and _is_call(end[0], torch.ops.aten.sub.Tensor):
+        count_node = end[0]
+        if not isinstance(count_node, torch.fx.Node) or len(count_node.args) != 2:
+            return None
+        stop, start = count_node.args
+        count = count_node
+        matched.add(count_node)
+        direct_k_range = False
+    else:
+        start, stop = begin[0], end[0]
+        direct_k_range = True
+    if not isinstance(start, torch.fx.Node) or not isinstance(stop, torch.fx.Node):
         return None
-    stop, start = count.args
-    first = _offset_load(env, start, group_axis, 0)
-    last = _offset_load(env, stop, group_axis, 1)
-    if first is None or last is None or first[1] != last[1]:
-        return None
-    assert isinstance(start, torch.fx.Node) and isinstance(stop, torch.fx.Node)
-    offsets, offsets_expression = first
+    first = _offset_load(env, start, group_axis, 0, matched)
+    last = _offset_load(env, stop, group_axis, 1, matched)
+    if first is not None and last is not None and first[1] == last[1]:
+        offsets, offsets_expression = first
+        offsets_has_zero = True
+    else:
+        nozero_start = _offset_start_without_zero(env, start, group_axis, matched)
+        nozero_end = _offset_load(env, stop, group_axis, 0, matched)
+        if (
+            nozero_start is None
+            or nozero_end is None
+            or nozero_start[1] != nozero_end[1]
+        ):
+            return None
+        offsets, offsets_expression = nozero_start
+        offsets_has_zero = False
     initials = [
         node
         for node in carried
@@ -800,12 +1067,10 @@ def prove_ragged_k_gemm(
     if len(initials) != 1:
         return None
     initial = initials[0]
+    matched.add(initial)
     # Anything else the loop carries is the base of an operand's window.
-    bases = [
-        node
-        for node in carried
-        if node is not count and node is not start and node is not initial
-    ]
+    loop_bound_nodes = {n for n in (count, start, stop, initial) if n is not None}
+    bases = [node for node in carried if node not in loop_bound_nodes]
     if (
         len(initial.args) != 4
         or type(initial.args[1]) not in (int, float)
@@ -820,45 +1085,72 @@ def prove_ragged_k_gemm(
     if len(placeholders) != len(carried):
         return None
     inner_values = dict(zip(carried, placeholders, strict=True))
-    matched: set[Node] = {store, mm, loop, initial, count, start, stop}
-    # The index operands of the two offset loads (``g.begin`` and
-    # ``g.begin + 1``, with the latter's own ``g.begin``).
-    indices = [cast("list[object]", node.args[1])[0] for node in (start, stop)]
-    matched.update(index for index in indices if isinstance(index, torch.fx.Node))
-    shifted = indices[1]
-    if (
-        isinstance(shifted, torch.fx.Node)
-        and shifted.args
-        and isinstance(shifted.args[0], torch.fx.Node)
-    ):
-        matched.add(shifted.args[0])
-    matched.add(cast("Node", group_index))
-    # ``acc = addmm(acc, lhs[row, m].T, rhs[row, n])``.
+    # ``acc = addmm(acc, lhs_load.T, rhs_load)``.
     transposed = mm.args[1]
+    is_transpose_2d = isinstance(transposed, torch.fx.Node) and (
+        (
+            _is_call(transposed, torch.ops.aten.permute.default)
+            and len(transposed.args) == 2
+            and list(cast("list[int]", transposed.args[1])) == [1, 0]
+        )
+        or (
+            _is_call(transposed, torch.ops.aten.t.default) and len(transposed.args) == 1
+        )
+        or (
+            _is_call(transposed, torch.ops.aten.transpose.int)
+            and len(transposed.args) == 3
+            and {transposed.args[1], transposed.args[2]} == {0, 1}
+        )
+    )
     if (
         _strip_new_vars(mm.args[0], matched) is not inner_values[initial]
         or _output(inner) != [mm]
-        or not _is_call(transposed, torch.ops.aten.permute.default)
-        or not isinstance(transposed, torch.fx.Node)
-        or len(transposed.args) != 2
-        or list(cast("list[int]", transposed.args[1])) != [1, 0]
-        or start not in inner_values
+        or not is_transpose_2d
+        or (not direct_k_range and start not in inner_values)
     ):
         return None
+    assert isinstance(transposed, torch.fx.Node)
     matched.add(transposed)
+    start_placeholder = inner_values.get(start)
     root_values = {
         placeholder: value
         for value, placeholder in inner_values.items()
         if isinstance(value, torch.fx.Node)
     }
+    gather_indices: torch.Tensor | None = None
+    gather_indices_expression: str | None = None
     operands: list[tuple[torch.Tensor, str, int, RaggedKWindow | None]] = []
     windowed: list[object] = []
-    for load in (transposed.args[0], mm.args[2]):
-        dense = _row_load(env, load, inner_values[start], k_axis, matched)
+    for op_idx, load in enumerate((transposed.args[0], mm.args[2])):
+        dense = _row_load(
+            env,
+            load,
+            start_placeholder,
+            k_axis,
+            matched,
+            direct_k_range=direct_k_range,
+        )
         if dense is not None:
             operands.append((*dense, None))
             continue
-        flat = _window_load(env, load, inner_values[start], k_axis, matched)
+        if op_idx == 0:
+            gathered = _gathered_row_load(
+                env,
+                load,
+                start_placeholder,
+                k_axis,
+                matched,
+                direct_k_range=direct_k_range,
+            )
+            if gathered is not None:
+                a_t, a_e, a_ax, g_idx, g_expr = gathered
+                gather_indices = g_idx
+                gather_indices_expression = g_expr
+                operands.append((a_t, a_e, a_ax, None))
+                continue
+        if direct_k_range or start_placeholder is None:
+            return None
+        flat = _window_load(env, load, start_placeholder, k_axis, matched)
         if flat is None:
             return None
         tensor, expression, axis, base, pitch = flat
@@ -875,6 +1167,7 @@ def prove_ragged_k_gemm(
         or rhs[2] != n_axis
         or len(windowed) != len(bases)
         or any(node not in windowed for node in bases)
+        or (gather_indices is not None and bool(windowed))
     ):
         return None
     # The stored value: the loop's accumulator cast to the output's dtype.
@@ -916,31 +1209,42 @@ def prove_ragged_k_gemm(
         or b.dtype is not a.dtype
         or output.dtype is not a.dtype
         or offsets.dtype not in _OFFSET_DTYPES
-        # The grouped worklist lowering the kernel is compiled through has
-        # no schedule for offsets narrower than the kernel's index type.
         or env.index_dtype not in _OFFSET_DTYPES
-        or offsets.dtype.itemsize < env.index_dtype.itemsize
         or output.ndim != 3
         or offsets.ndim != 1
         or offsets_strides != (1,)
-        # One operand at most is a window, under a 32-bit index type
-        # (module docstring): 64-bit rows of a buffer may lie anywhere, and
-        # the kernel's row starts are 32-bit.
         or len(windows) > 1
         or (windows and env.index_dtype.itemsize == 8)
     ):
         return None
     groups, m, n = out_shape
+    expected_offsets_len = groups + 1 if offsets_has_zero else groups
     a_rows = _row_major(env, a, a_window, m)
     b_rows = _row_major(env, b, b_window, n)
     expressions = [output_expression, a_expression, b_expression, offsets_expression]
+    if gather_indices is not None:
+        assert gather_indices_expression is not None
+        idx_shape = _shape(env, gather_indices)
+        idx_strides = _strides(env, gather_indices)
+        if (
+            idx_shape is None
+            or gather_indices.ndim != 1
+            or gather_indices.dtype not in _OFFSET_DTYPES
+            or idx_strides != (1,)
+            or b_rows is None
+            or idx_shape[0] < b_rows
+            or idx_shape[0] >= (1 << 30)
+            or env.tensor_input_source(gather_indices) is None
+        ):
+            return None
+        expressions.append(gather_indices_expression)
     if (
         a_rows is None
         or b_rows is None
-        or offsets_shape != (groups + 1,)
+        or offsets_shape != (expected_offsets_len,)
         or out_strides != (m * n, n, 1)
         or n * output.element_size() % 16
-        or len(set(expressions)) != 4
+        or len(set(expressions)) != len(expressions)
         or any(window.field_expression in expressions[:3] for window in windows)
         # A grid axis bounded by a value on the device has no static size.
         or _static(env, env.block_sizes[group_axis].size) != groups
@@ -948,44 +1252,29 @@ def prove_ragged_k_gemm(
         or _static(env, env.block_sizes[n_axis].size) != n
     ):
         return None
-    rows = min(
-        count
-        for count, window in ((a_rows, a_window), (b_rows, b_window))
-        if window is None
-    )
-    # The kernel's row starts and a tile's row coordinates are 32-bit.  A
-    # group's rows lie among the rows some operand holds, and a tile's
-    # coordinates run to the end of its last K tile.  The rows of a buffer
-    # start at most ``away`` rows from row 0 on either side, the rows a
-    # 32-bit position counts (the index type is 32-bit where there is a
-    # window), and a coordinate on the buffer adds that distance again.
-    k_tile = max(tile[2] for tile in RAGGED_K_TILES)
-    if max(a_rows + k_tile, b_rows + k_tile, groups * m * n) >= 1 << 31 or any(
-        a_rows + b_rows + 2 * ((1 << 31) // window.pitch + 1) + k_tile >= 1 << 31
-        for window in windows
-    ):
-        return None
-    # The source's rows are tile indices: ``start + r.index`` has the kernel's
-    # index type whatever the offsets' type (a tensor with dimensions sets the
-    # type over one without), and so has a row's product with a window's
-    # pitch, which wraps where 32 bits do not hold it.  The kernel reads a
-    # row the buffer holds at the 64-bit position of its elements: the
-    # source's elements while 32 bits hold that position, whatever the
-    # product wrapped to on the way (the source's sum is that position
-    # modulo 2**32).  A row of the matrix that the buffer does not hold must
-    # not wrap back into the buffer: the product of every row the matrix
-    # has stays inside 32 bits.  Every row the buffer holds lies at a 32-bit
-    # position, behind the matrix's rows as inside them: a tensor of 2**31
-    # elements or more has no 32-bit index type (a fixed one is refused at
-    # bind, and the automatic one is 64-bit, where a window is declined).
-    # A wrapped address in a group outside this range is handled by the
-    # spare warp. This bound ensures that its modular read visits at most
-    # one matrix row in a period of the flat operand's index.
-    if any(rows * window.pitch >= 1 << 31 for window in windows):
+    output_is_allocated = env.tensor_storage_is_compiler_allocated(output)
+    if not output_is_allocated and env.tensor_input_source(output) is None:
         return None
     if any(
         env.tensor_input_source(tensor) is None
-        for tensor in (a, b, offsets, output, *(window.field for window in windows))
+        for tensor in (a, b, offsets, *(window.field for window in windows))
+    ):
+        return None
+    if gather_indices is not None:
+        rows = b_rows
+    else:
+        rows = min(
+            count
+            for count, window in ((a_rows, a_window), (b_rows, b_window))
+            if window is None
+        )
+    k_tile = max(tile[2] for tile in RAGGED_K_TILES)
+    # A flat buffer's 32-bit position and pitch product must stay inside 32 bits
+    # so no row the matrix has wraps back into the buffer.
+    if any(
+        a_rows + b_rows + 2 * ((1 << 31) // window.pitch + 1) + k_tile >= 1 << 31
+        or rows * window.pitch >= 1 << 31
+        for window in windows
     ):
         return None
     proof = RaggedKGemmProof(
@@ -1010,9 +1299,37 @@ def prove_ragged_k_gemm(
         rhs_rows=b_rows,
         lhs_pitch=_pitch(env, a, a_window),
         rhs_pitch=_pitch(env, b, b_window),
+        gather_indices=gather_indices,
+        gather_indices_expression=gather_indices_expression,
+        offsets_has_zero=offsets_has_zero,
+        direct_k_range=direct_k_range,
+        output_is_allocated=output_is_allocated,
     )
-    refusal = fetch_window_refusal(proof)
-    return proof if refusal is None else RaggedKRefusal(refusal)
+    if _is_legacy_ragged_k(proof):
+        # Legacy template-rewrite bounds: offsets must be at least as wide as
+        # the index type (so the kernel's row starts match the source's integer
+        # width), and row indices + output element counts fit signed 32-bit
+        # indexing used by the grouped-worklist rewrite.
+        if (
+            proof.offsets.dtype.itemsize < env.index_dtype.itemsize
+            or (
+                proof.lhs_window is None and proof.lhs_rows * proof.lhs_pitch >= 1 << 31
+            )
+            or (
+                proof.rhs_window is None and proof.rhs_rows * proof.rhs_pitch >= 1 << 31
+            )
+            or max(
+                proof.lhs_rows + k_tile,
+                proof.rhs_rows + k_tile,
+                proof.groups * proof.m * proof.n,
+            )
+            >= 1 << 31
+        ):
+            return None
+        refusal = fetch_window_refusal(proof)
+        if refusal is not None:
+            return RaggedKRefusal(refusal)
+    return proof
 
 
 def ragged_k_smem_bytes(
@@ -1071,9 +1388,11 @@ def max_ragged_k_stages(
 def ragged_k_facts(
     proof: RaggedKGemmProof, env: CompileEnvironment, *, capacity_bytes: int
 ) -> RaggedKFacts | None:
-    """The tiles of the lowering this kernel can take (whole output tiles
-    inside its registered block-size ranges) with their pipeline limits;
-    ``None`` when it has none."""
+    """The tiles of the legacy template-rewrite lowering this kernel can take
+    (whole output tiles inside its registered block-size ranges) with their
+    pipeline limits; ``None`` when it has none."""
+    if not _is_legacy_ragged_k(proof):
+        return None
     spec = env.config_spec
     positions: dict[int, int] = {}
     ranges: dict[int, tuple[int, int]] = {}
@@ -1127,6 +1446,8 @@ def ragged_k_schedule(
 ) -> RaggedKGemmSchedule | None:
     """The tile and pipeline depth ``config`` asks for, if the lowering has
     them: whole tiles in both output dimensions and a depth that fits."""
+    if not _is_legacy_ragged_k(proof):
+        return None
     blocks = tuple(
         env.config_spec.block_sizes.config_get(config.block_sizes, axis)
         for axis in (proof.m_block_id, proof.n_block_id, proof.k_block_id)
@@ -1158,6 +1479,47 @@ def ragged_k_schedule(
     ):
         return None
     return RaggedKGemmSchedule(bm, bn, bk, stages, *epilogue)
+
+
+def ragged_k_sm100_facts(proof: RaggedKGemmProof) -> RaggedKSm100Facts | None:
+    """Facts for the SM100 persistent CLC / K-gather ragged-K lowering
+    (``_ragged_k_sm100_runtime.Sm100RaggedKGemm``).
+
+    Supports any 16-byte-aligned row-major bf16/fp16 dense or K-gathered
+    contraction with static ``(groups, m, n)`` and data-dependent per-group K
+    ranges whose wrapped operands hold at least the 128 KiB large-allocation
+    TensorMap fetch window, including partial M/N edge tiles and empty groups."""
+    if (
+        proof.lhs_window is not None
+        or proof.rhs_window is not None
+        or proof.lhs.dtype not in _OPERAND_DTYPES
+        or proof.rhs.dtype is not proof.lhs.dtype
+        or proof.output.dtype is not proof.lhs.dtype
+        or proof.m <= 0
+        or proof.n <= 0
+        or proof.groups <= 0
+        or proof.m * proof.lhs.element_size() % 16 != 0
+        or proof.n * proof.rhs.element_size() % 16 != 0
+        or proof.lhs_pitch * proof.lhs.element_size() % 16 != 0
+        or proof.rhs_pitch * proof.rhs.element_size() % 16 != 0
+        or proof.lhs_rows >= 1 << 30
+        or proof.rhs_rows >= 1 << 30
+        or sm100_fetch_window_refusal(proof) is not None
+    ):
+        return None
+    gathered = proof.gather_indices is not None
+    modes: tuple[str, ...] = (
+        ("off", "cpasync", "tma_gather4") if gathered else ("off", "tma")
+    )
+    dtype_name = "bfloat16" if proof.lhs.dtype is torch.bfloat16 else "float16"
+    return RaggedKSm100Facts(
+        gathered=gathered,
+        modes=modes,
+        m=proof.m,
+        n=proof.n,
+        dtype_name=dtype_name,
+        default_mode="off",
+    )
 
 
 def ragged_k_graph(ir: DeviceIR) -> GraphInfo:

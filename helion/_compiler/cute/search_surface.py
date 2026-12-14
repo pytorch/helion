@@ -38,6 +38,7 @@ from ..fx_side_effects import is_impure_node
 from . import target_facts
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
+from .reduction_lanes import WARP_THREADS
 from .state import CuteSearchFacts
 from .state import cute_env_state
 from .tcgen05.row_reduction import sink_uses_col_exchange
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Sequence
 
+    from ...autotuner.config_spec import BlockSizeSpec
     from ...autotuner.config_spec import ConfigSpec
     from ..device_ir import DeviceIR
     from ..device_ir_analysis import DeviceIRAnalysis
@@ -769,6 +771,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
+        from .cute_mma import tcgen05_swap_ab_multi_phase_admissible
         from .cute_mma import tcgen05_swap_ab_preferred
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
@@ -792,7 +795,20 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 candidate = analyze_cute_mma_node(
                     node, device_ir=device_ir, allow_integer_casts=True
                 )
-                if candidate is None or candidate.requires_accumulator_seed:
+                if candidate is None:
+                    continue
+                is_k_parts_anchor = (
+                    candidate.k_parts is not None
+                    and node is candidate.k_parts.anchor_dot
+                )
+                if candidate.requires_accumulator_seed and not is_k_parts_anchor:
+                    continue
+                if candidate.has_later_seeded_mma_loop:
+                    continue
+                if (
+                    candidate.k_parts is not None
+                    and node in candidate.k_parts.absorbed_dots
+                ):
                     continue
                 if (
                     not candidate.operands.rhs.rhs_is_grouped
@@ -848,8 +864,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                         != env.canonical_block_id(leading_block_id)
                     ):
                         continue
-                lhs = candidate.lhs.meta.get("val")
-                rhs = candidate.rhs.meta.get("val")
+                if candidate.k_parts is not None:
+                    primary_part = candidate.k_parts.parts[
+                        candidate.k_parts.primary_k_index
+                    ]
+                    lhs = primary_part.operands.lhs.terminal.meta.get("val")
+                    rhs = primary_part.operands.rhs.terminal.meta.get("val")
+                    if not candidate.operands.swapped:
+                        candidate = dataclasses.replace(
+                            candidate,
+                            operands=candidate.k_parts.primary_operands_view(
+                                candidate.operands
+                            ),
+                        )
+                else:
+                    lhs = candidate.lhs.meta.get("val")
+                    rhs = candidate.rhs.meta.get("val")
                 if not (
                     isinstance(lhs, torch.Tensor) and isinstance(rhs, torch.Tensor)
                 ):
@@ -983,8 +1013,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     if candidate.operands.rhs.rhs_fixed_n is not None
                     else None
                 ),
+                allow_small_m_sibling=multi_phase_swapped,
             )
 
+        multi_phase_swapped = False
         one_swap_group = (
             bool(mma_candidates)
             and not cast_candidates
@@ -994,6 +1026,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 for item in mma_candidates
             )
         )
+        should_swap = False
         if one_swap_group and tcgen05_swap_ab_preferred(
             mma_candidates[0][0], mma_candidates[0][3], device_ir.graphs
         ):
@@ -1008,22 +1041,45 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # (whose detector takes the program's operands unpermuted, in
             # the root's (M, N) order; ``enable_cute_tcgen05_search`` offers
             # it for an admitted plan of one GEMM body): it stays plain.
-            if plain_plan is None or not (plain_plan.warp_mma_admitted and gemm_body):
-                # The kernel's one plain GEMM or members loop over few rows
-                # runs swapped (``CuteTcgen05Config.swap_ab_nodes``): from
-                # here on the analysis hands every caller its swapped view,
-                # whose operands are the program's B and A transposed.
-                config_spec.tcgen05.swap_ab_nodes = frozenset(
-                    swap_node.name for _plain, _lhs, _rhs, swap_node in mma_candidates
+            should_swap = plain_plan is None or not (
+                plain_plan.warp_mma_admitted and gemm_body
+            )
+        elif (
+            not one_swap_group
+            and len(device_ir.root_ids) >= 2
+            and len(mma_candidates) == len(device_ir.root_ids)
+            and not cast_candidates
+            and all(
+                tcgen05_swap_ab_multi_phase_admissible(cand, node, device_ir.graphs)
+                for cand, _lhs, _rhs, node in mma_candidates
+            )
+            and any(
+                tcgen05_swap_ab_preferred(cand, node, device_ir.graphs)
+                for cand, _lhs, _rhs, node in mma_candidates
+            )
+        ):
+            # Multi-phase skinny-M GEMM kernel (e.g. decode LoRA one-launch):
+            # swap every phase into the same transposed orientation so a narrow
+            # sibling (r=16) shares the one-CTA tile (bm'=64/128, bn'=M) with
+            # its wide partner (N=4096).
+            multi_phase_swapped = True
+            should_swap = True
+        if should_swap:
+            # The kernel's admitted GEMM(s) over few rows run swapped
+            # (``CuteTcgen05Config.swap_ab_nodes``): from here on the analysis
+            # hands every caller its swapped view, whose operands are the
+            # program's B and A transposed.
+            config_spec.tcgen05.swap_ab_nodes = frozenset(
+                swap_node.name for _plain, _lhs, _rhs, swap_node in mma_candidates
+            )
+            swapped_candidates = []
+            for _plain, lhs, rhs, swap_node in mma_candidates:
+                swapped = analyze_cute_mma_node(
+                    swap_node, device_ir=device_ir, allow_integer_casts=True
                 )
-                swapped_candidates = []
-                for _plain, lhs, rhs, swap_node in mma_candidates:
-                    swapped = analyze_cute_mma_node(
-                        swap_node, device_ir=device_ir, allow_integer_casts=True
-                    )
-                    assert swapped is not None and swapped.operands.swapped
-                    swapped_candidates.append((swapped, rhs.mT, lhs.mT, swap_node))
-                mma_candidates = swapped_candidates
+                assert swapped is not None and swapped.operands.swapped
+                swapped_candidates.append((swapped, rhs.mT, lhs.mT, swap_node))
+            mma_candidates = swapped_candidates
         flags = small_n_flags(mma_candidates)
         search_candidates = []
         planning_results = []
@@ -1144,6 +1200,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 if dual_b is not None
                 else _cute_tcgen05_output_store_facts(device_ir, mma_node)
             )
+            is_k_parts = candidate.k_parts is not None
             config_spec._cute_tcgen05_config.fission_bundle = (
                 env_state.fission_plan is not None
             )
@@ -1165,6 +1222,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             )
             config_spec._cute_tcgen05_config.staged_epilogue = (
                 candidate.staged_epilogue is not None
+            )
+            config_spec._cute_tcgen05_config.k_parts_count = (
+                len(candidate.k_parts.parts) if candidate.k_parts is not None else 1
             )
             pending_tile_factor = None
             if config_spec.tcgen05.tile_factor is None:
@@ -1204,7 +1264,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 plan=search_plan,
                 m_block_id=candidate.operands.m_block_id,
                 n_block_id=candidate.operands.n_block_id,
-                k_block_id=candidate.operands.k_block_id,
+                k_block_id=(
+                    candidate.k_parts.primary_k_block_id
+                    if candidate.k_parts is not None
+                    else candidate.operands.k_block_id
+                ),
                 input_dtype=candidate.operands.lhs.mma_dtype,
                 has_leading_passthrough=(candidate.operands.has_leading_passthrough),
                 explicit_epi_tile_compatible=all(
@@ -1215,8 +1279,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # The register-MMA family replaces the whole device
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
-                warp_mma_plain_kernel=gemm_body and not is_dual_b,
-                dense_swap_ab_plain_kernel=dense_swap_ab_plain_kernel and not is_dual_b,
+                warp_mma_plain_kernel=gemm_body and not is_dual_b and not is_k_parts,
+                dense_swap_ab_plain_kernel=dense_swap_ab_plain_kernel
+                and not is_dual_b
+                and not is_k_parts,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
                 plain_epilogue=(
@@ -2004,3 +2070,62 @@ def restore_pointwise_flatten_choices(
                     for block_id in fspec.block_ids
                 ):
                     spec.flatten_loops.append(fspec)
+
+
+def single_axis_pure_pointwise_warp_block(
+    config_spec: ConfigSpec,
+) -> BlockSizeSpec | None:
+    """Return the lone grid tile block of a pure 1-D pointwise kernel that can
+    fill at least one 32-thread warp, or ``None`` otherwise."""
+    if (
+        not config_spec.pointwise_facts
+        or len(config_spec.block_sizes) != 1
+        or config_spec.cute_tile_fixed_block_sizes
+        or config_spec.cute_tile_symbolic_fixed_blocks
+        or config_spec.reduction_block_ids
+        or config_spec.reduction_loops
+        or config_spec.cute_pointwise_region_grid_groups
+        or config_spec.cute_topk_search_enabled
+    ):
+        return None
+    block = config_spec.block_sizes[0]
+    if (
+        block.block_id not in config_spec.grid_block_ids
+        or block.block_id in config_spec.cute_inactive_tile_block_ids
+        or block.structural_pin is not None
+        or block.size_hint < WARP_THREADS
+        or block.max_size < WARP_THREADS
+    ):
+        return None
+    if block.declared_max_size is not None and block.declared_max_size < WARP_THREADS:
+        return None
+    if block.default_size is not None and block.default_size < WARP_THREADS:
+        return None
+    return block
+
+
+def floor_single_axis_pointwise_warp_search(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Keep 1-D pure pointwise CuTe searches at whole-warp CTAs.
+
+    Hardware schedules threads in 32-thread warps.  Without this floor (and the
+    matching ``CuteSearchSurface.min_search_threads`` floor), a small 1-D pure
+    pointwise kernel such as ``N=216`` ``fp32 -> bf16`` cast explores sub-warp
+    tiles and emits launches like::
+
+        _launcher(_helion_kernel, (54,), in0, out0, block=(4, 1, 1))
+
+    which leave 28/32 warp lanes inactive, inflate CTA count, and run slower
+    under CUDA graph replay than full-warp launches such as::
+
+        _launcher(_helion_kernel, (1,), in0, out0, block=(64, 1, 1))
+
+    Extents under one warp stay untouched so small sub-warp tensors keep their
+    existing search space.  Explicit user configs remain valid because
+    ``min_size`` is untouched.
+    """
+    env = CompileEnvironment.current()
+    block = single_axis_pure_pointwise_warp_block(env.config_spec)
+    if block is not None and block.autotuner_min < WARP_THREADS:
+        block.autotuner_min = WARP_THREADS

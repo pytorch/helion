@@ -20,6 +20,9 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 from helion._testing.triton_codegen import descriptor_coordinates
 from helion._testing.triton_codegen import interpret_triton_selection
+from helion._testing.triton_codegen import (
+    skip_unless_interpreter_stores_through_descriptors,
+)
 from helion._utils import triton_is_available
 import helion.language as hl
 
@@ -296,16 +299,19 @@ def test_a_chain_without_a_value_ahead_of_it_is_not_split(
 _X3 = torch.randn(8, 64, 16, generator=torch.Generator().manual_seed(2))
 
 
-def _run_with_descriptors(
+def _rendered_with_descriptors(
     kernel: Callable[..., torch.Tensor],
     args: tuple[torch.Tensor, ...],
     path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[bool, str, torch.Tensor]:
+) -> tuple[bool, str, Callable[[], torch.Tensor]]:
     """Whether the kernel is offered the split, its code under a config
-    that stores through tensor descriptors and names the split, and what
-    that code computes in Triton's CPU interpreter.  The config is loaded
-    from JSON, as a saved one is, and keeps the option."""
+    that stores through tensor descriptors and names the split, and a
+    function that runs that code in Triton's CPU interpreter and returns
+    what it computes.  A test calls the function after its checks of the
+    code: an interpreter that cannot store through a descriptor (fbtriton's)
+    skips the test there.  The config is loaded from JSON, as a saved one
+    is, and keeps the option."""
     args = tuple(arg.clone() for arg in args)
     with cpu_target():
         bound = cpu_bind(
@@ -322,9 +328,14 @@ def _run_with_descriptors(
         normalized = bound.config_spec.normalized_config(config).config
         assert normalized["epilogue_subtile"] == 2
         code = bound.to_code(config)
-    result = interpret_triton_selection(code, args, path, monkeypatch)
-    assert isinstance(result, torch.Tensor)
-    return bound.config_spec.epilogue_subtile_candidate_enabled, code, result
+
+    def interpret() -> torch.Tensor:
+        skip_unless_interpreter_stores_through_descriptors()
+        result = interpret_triton_selection(code, args, path, monkeypatch)
+        assert isinstance(result, torch.Tensor)
+        return result
+
+    return bound.config_spec.epilogue_subtile_candidate_enabled, code, interpret
 
 
 def test_a_slice_behind_a_chain_without_a_value_ahead_of_it_is_not_split(
@@ -332,7 +343,7 @@ def test_a_slice_behind_a_chain_without_a_value_ahead_of_it_is_not_split(
 ) -> None:
     # The split of a full slice takes the value ahead of the chain apart as
     # the tile split does: with a mean at the head it failed the same way.
-    offered, code, result = _run_with_descriptors(
+    offered, code, interpret = _rendered_with_descriptors(
         _row_means_over_a_slice,
         (_X3, torch.zeros(8, 64)),
         tmp_path / "k.py",
@@ -340,7 +351,7 @@ def test_a_slice_behind_a_chain_without_a_value_ahead_of_it_is_not_split(
     )
     assert not offered
     assert code.count("out_desc.store(") == 1
-    torch.testing.assert_close(result, _X3.mean(-1) * 2.0)
+    torch.testing.assert_close(interpret(), _X3.mean(-1) * 2.0)
 
 
 def test_a_slice_behind_a_chain_with_a_value_ahead_of_it_is_split(
@@ -348,7 +359,7 @@ def test_a_slice_behind_a_chain_with_a_value_ahead_of_it_is_split(
 ) -> None:
     # The sum's operand is the value ahead of the chain, and the sum keeps
     # the slice's dim where it is: the store is split along the slice.
-    offered, code, result = _run_with_descriptors(
+    offered, code, interpret = _rendered_with_descriptors(
         _row_sums_over_a_slice,
         (_X3, torch.zeros(8, 64)),
         tmp_path / "k.py",
@@ -357,7 +368,7 @@ def test_a_slice_behind_a_chain_with_a_value_ahead_of_it_is_split(
     assert offered
     assert code.count("out_desc.store(") == 2
     assert ("offset_0", "32") in descriptor_coordinates(code, "store")
-    torch.testing.assert_close(result, _X3.sum(-1))
+    torch.testing.assert_close(interpret(), _X3.sum(-1))
 
 
 def test_a_slice_under_a_whole_operand_of_the_chain_is_not_split(
@@ -369,7 +380,7 @@ def test_a_slice_under_a_whole_operand_of_the_chain_is_not_split(
     generator = torch.Generator().manual_seed(3)
     x = torch.randn(64, 32, generator=generator)
     y = torch.randn(64, 32, generator=generator)
-    offered, code, result = _run_with_descriptors(
+    offered, code, interpret = _rendered_with_descriptors(
         _two_operands_over_a_slice,
         (x, y, torch.zeros(64, 32)),
         tmp_path / "k.py",
@@ -377,7 +388,7 @@ def test_a_slice_under_a_whole_operand_of_the_chain_is_not_split(
     )
     assert not offered
     assert code.count("out_desc.store(") == 1
-    torch.testing.assert_close(result, x + y)
+    torch.testing.assert_close(interpret(), x + y)
 
 
 def test_a_slice_under_a_whole_operand_ahead_of_a_reduction_is_not_split(
@@ -387,7 +398,7 @@ def test_a_slice_under_a_whole_operand_ahead_of_a_reduction_is_not_split(
     # ``y3`` whatever the chain does with it afterwards: the ops are judged
     # up to the first that is not elementwise.
     y3 = torch.randn(8, 64, 16, generator=torch.Generator().manual_seed(6))
-    offered, code, result = _run_with_descriptors(
+    offered, code, interpret = _rendered_with_descriptors(
         _row_sums_of_two_over_a_slice,
         (_X3, y3, torch.zeros(8, 64)),
         tmp_path / "k.py",
@@ -395,7 +406,7 @@ def test_a_slice_under_a_whole_operand_ahead_of_a_reduction_is_not_split(
     )
     assert not offered
     assert code.count("out_desc.store(") == 1
-    torch.testing.assert_close(result, (_X3 + y3).sum(-1))
+    torch.testing.assert_close(interpret(), (_X3 + y3).sum(-1))
 
 
 def test_a_slice_under_an_operand_of_one_element_along_it_is_split(
@@ -405,7 +416,7 @@ def test_a_slice_under_an_operand_of_one_element_along_it_is_split(
     generator = torch.Generator().manual_seed(4)
     x = torch.randn(64, 32, generator=generator)
     scale = torch.randn(32, generator=generator)
-    offered, code, result = _run_with_descriptors(
+    offered, code, interpret = _rendered_with_descriptors(
         _scaled_over_a_slice,
         (x, scale, torch.zeros(64, 32)),
         tmp_path / "k.py",
@@ -414,7 +425,7 @@ def test_a_slice_under_an_operand_of_one_element_along_it_is_split(
     assert offered
     assert code.count("out_desc.store(") == 2
     assert ("32", "offset_0") in descriptor_coordinates(code, "store")
-    torch.testing.assert_close(result, x * scale[None, :])
+    torch.testing.assert_close(interpret(), x * scale[None, :])
 
 
 def test_a_slice_under_a_second_read_of_the_head_is_split(
@@ -423,7 +434,7 @@ def test_a_slice_under_a_second_read_of_the_head_is_split(
     # The value ahead of the chain is halved wherever the chain reads it:
     # it is no operand from outside.
     x = torch.randn(64, 32, generator=torch.Generator().manual_seed(5))
-    offered, code, result = _run_with_descriptors(
+    offered, code, interpret = _rendered_with_descriptors(
         _selected_over_a_slice,
         (x, torch.zeros(64, 32)),
         tmp_path / "k.py",
@@ -432,7 +443,7 @@ def test_a_slice_under_a_second_read_of_the_head_is_split(
     assert offered
     assert code.count("out_desc.store(") == 2
     assert ("offset_0", "16") in descriptor_coordinates(code, "store")
-    torch.testing.assert_close(result, torch.where(x > 0, x, 0.0))
+    torch.testing.assert_close(interpret(), torch.where(x > 0, x, 0.0))
 
 
 @pytest.mark.parametrize(

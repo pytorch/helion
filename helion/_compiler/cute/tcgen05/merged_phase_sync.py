@@ -42,14 +42,25 @@ MERGED_SYNC_PTR_VAR = "_tcgen05_sync_ptr"
 def validate_phase_deps(
     num_stages: int,
     phase_deps: Sequence[tuple[int, int, int]],
+    *,
+    part_counts: Sequence[int] | None = None,
 ) -> None:
     """Validate proved ``(producer, consumer, dep_part)`` edges.
 
-    Only ``dep_part == 0`` (wait ahead of the consumer's K-loop) is emitted
-    here; a nonzero ``dep_part`` is refused rather than silently skipped.
+    ``dep_part`` must be ``>= 0`` and strictly less than ``part_counts[consumer]``
+    when per-stage K-part counts are known.
     """
     for producer, consumer, dep_part in phase_deps:
-        if not (0 <= producer < consumer < num_stages and dep_part == 0):
+        max_parts = (
+            part_counts[consumer]
+            if part_counts is not None and 0 <= consumer < len(part_counts)
+            else None
+        )
+        if not (
+            0 <= producer < consumer < num_stages
+            and dep_part >= 0
+            and (max_parts is None or dep_part < max_parts)
+        ):
             raise exc.InvalidConfig(
                 "tcgen05_merge_roots: invalid inter-phase dependency edge"
             )
@@ -96,12 +107,14 @@ class MergedPhaseSyncPlan:
 def build_stage_sync_plans(
     num_stages: int,
     phase_deps: Sequence[tuple[int, int, int]],
+    *,
+    part_counts: Sequence[int] | None = None,
 ) -> tuple[MergedPhaseSyncPlan, ...]:
     """Build one :class:`MergedPhaseSyncPlan` per stage from proved
     ``(producer, consumer, dep_part)`` edges."""
     if not phase_deps:
         return ()
-    validate_phase_deps(num_stages, phase_deps)
+    validate_phase_deps(num_stages, phase_deps, part_counts=part_counts)
     all_producers = tuple(sorted({p for p, _c, _dp in phase_deps}))
     producer_set = set(all_producers)
     waits_by_stage: dict[int, list[tuple[int, int]]] = collections.defaultdict(list)

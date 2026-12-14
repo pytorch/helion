@@ -519,6 +519,7 @@ def emit_grouped_static_persistent(
         Tcgen05GroupedSchedulerMode.RUNTIME_CLC,
     )
     runtime_direct_clc = scheduler_mode is Tcgen05GroupedSchedulerMode.RUNTIME_CLC
+    grouped_mailbox_clc = bool(plan.get("grouped_mailbox_clc"))
     if quota_args:
         problem_shapes = cast(
             "tuple[tuple[int, int, int], ...]", plan["static_problem_shapes"]
@@ -533,7 +534,7 @@ def emit_grouped_static_persistent(
             bk=ctx.plan_int("bk"),
             max_active_clusters=max_active_clusters,
         )
-    if runtime_direct_clc and resident_grid:
+    if (runtime_direct_clc or grouped_mailbox_clc) and resident_grid:
         raise exc.BackendUnsupported(
             "cute",
             "a CLC request grid launches a cluster per work item, which the "
@@ -551,6 +552,23 @@ def emit_grouped_static_persistent(
                 f"    grid_z = {total_clusters_arg}",
             )
         )
+    elif grouped_mailbox_clc:
+        # Launch the sound worst-case cluster grid for device-offsets CLC.
+        # Every z in [0, total_clusters) runs or is cancelled once; clusters
+        # whose bidz exceeds the runtime tile count skip publication.
+        ctx.body.extend(
+            (
+                (
+                    f"    {sched_params_arg} = cutlass.utils.PersistentTileSchedulerParams("
+                    f"({cluster_m}, {cluster_n}, {total_clusters_arg}), "
+                    f"({cluster_m}, {cluster_n}, 1))"
+                ),
+                f"    grid_x = cutlass.Int32({cluster_m})",
+                f"    grid_y = cutlass.Int32({cluster_n})",
+                f"    grid_z = {total_clusters_arg}",
+            )
+        )
+        ctx.call_args.append(sched_params_arg)
     else:
         ctx.body.append(
             f"    {sched_params_arg} = cutlass.utils.PersistentTileSchedulerParams("
@@ -756,12 +774,22 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and not lhs_rank3_grouped_nt
         and rhs_rank3_grouped_nt
         and a_k_major
-        and b_k_major
+        and (b_k_major or full_allocation_b_rank3)
         and not shared_rhs
-        and cluster_m == 2
-        and cluster_n in (1, 2)
-        and bm in (128, 256)
-        and bn in (128, 192, 224, 256)
+        and (
+            (
+                cluster_m == 2
+                and cluster_n in (1, 2)
+                and bm in (128, 256)
+                and bn in (128, 192, 224, 256)
+            )
+            or (
+                cluster_m == 1
+                and cluster_n == 1
+                and bm in (64, 128)
+                and bn in (128, 256)
+            )
+        )
         and plan.get("source_m_tile") == bm
         and plan.get("device_split_sizes") is True
         and plan.get("device_layout_kind") in ("offsets", "split_sizes")
@@ -804,6 +832,10 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # (``cute_mma``'s ``tcgen05_cp_async_a``; no TensorMap can address it), so
     # the wrapper builds B's TMA atom only.
     a_cp_async = bool(plan.get("a_cp_async"))
+    b_cp_async = bool(plan.get("b_cp_async"))
+    gather4_operand = plan.get("gather4_operand")
+    if gather4_operand not in (None, "b"):
+        raise exc.BackendUnsupported("cute", "invalid gather4_operand")
     # A members loop (or 1-CTA dual-B): one B atom per member tensor, each over
     # one member's (bm, member_bn) tile of the stacked MMA.
     member_idxs = cast("list[int] | None", plan.get("rhs_member_idxs"))
@@ -811,6 +843,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     lhs_member_idxs = cast("list[int] | None", plan.get("lhs_member_idxs"))
     # 2-CTA dual-B specialization (CTA 0 loads B0, CTA 1 loads B1 — 1 B copy/CTA).
     dual_b = bool(plan.get("dual_b"))
+    grouped_dual_b = bool(plan.get("grouped_dual_b"))
     raw_slot_axis = plan.get("rhs_slot_axis")
     rhs_slot_axis: int | None = (
         int(cast("int", raw_slot_axis)) if raw_slot_axis is not None else None
@@ -818,10 +851,33 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     rhs_slot_rank: int | None = (
         ctx.plan_int("rhs_slot_rank") if rhs_slot_axis is not None else None
     )
+    # Sequential K-parts (``tcgen05/k_parts.py``): one full-tile A atom and one
+    # full-tile B atom per K-part, all sharing the same (sA, sB) ring.
+    k_parts = bool(plan.get("k_parts"))
     tma_atom_b2 = ""
     tma_tensor_b2 = ""
     rhs2_idx: int | None = None
-    if member_idxs is not None:
+    if k_parts:
+        if (
+            lhs_member_idxs is None
+            or member_idxs is None
+            or len(lhs_member_idxs) != len(member_idxs)
+            or len(lhs_member_idxs) < 2
+            or a_cp_async
+            or swapped_nm
+            or row_profile is not None
+            or len(kernel_args) != 4 * len(lhs_member_idxs)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "k-parts descriptors require matching A/B part lists on the plain TMA plan",
+            )
+        tma_atom_a, tma_tensor_a = kernel_args[0], kernel_args[1]
+        tma_atom_b, tma_tensor_b = (
+            kernel_args[2 * len(lhs_member_idxs)],
+            kernel_args[2 * len(lhs_member_idxs) + 1],
+        )
+    elif member_idxs is not None:
         if (
             a_cp_async
             or swapped_nm
@@ -851,6 +907,10 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         # No A atom: the wrapper locals below (``{tma_atom_a}_tiled_mma``, ...)
         # take a prefix of their own.
         tma_atom_a, tma_tensor_a = f"{tma_atom_b}_cpa", ""
+    elif b_cp_async:
+        assert len(kernel_args) == 2
+        tma_atom_a, tma_tensor_a = kernel_args
+        tma_atom_b, tma_tensor_b = f"{tma_atom_a}_cpb", ""
     elif dual_b:
         assert len(kernel_args) == 6
         (
@@ -1141,6 +1201,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         or (rhs_tma_order is not None and rhs_slot_axis is None)
         or rhs_tma_flat is not None
         or rhs_flat_view is not None
+        or b_cp_async
+        or gather4_operand == "b"
         else rhs_tma_setup
     )
     ctx.body.extend(
@@ -1214,7 +1276,15 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             # only does at cluster_n>1.
             *(
                 ()
-                if member_idxs is not None
+                if member_idxs is not None or b_cp_async
+                else (
+                    (
+                        f"    {tma_atom_b} = _helion_tc_gprod.make_gather4_atom("
+                        f"arg{rhs_idx}, 64, {smem_b_layout}.inner)"
+                    ),
+                    f"    {tma_tensor_b} = arg{rhs_idx}",
+                )
+                if gather4_operand == "b"
                 else (
                     (
                         # 2-CTA dual-B: CTA 0 loads all of B0 (bn // 2 cols)
@@ -1260,6 +1330,56 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 if dual_b
                 else (
                     (
+                        f"    {tma_atom_b}_sub_mma = "
+                        "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
+                        f"{input_dtype}, {input_dtype}, "
+                        + (
+                            "cute.nvgpu.OperandMajorMode.K, "
+                            if a_k_major
+                            else "cute.nvgpu.OperandMajorMode.MN, "
+                        )
+                        + (
+                            "cute.nvgpu.OperandMajorMode.K, "
+                            if b_k_major
+                            else "cute.nvgpu.OperandMajorMode.MN, "
+                        )
+                        + f"{acc_dtype}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
+                        f"({bm // 2 if cluster_m == 2 else bm}, {bn // 2}), "
+                        "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                    ),
+                    *(
+                        (
+                            (
+                                f"    {tma_atom_b}_smem_half = "
+                                "cutlass.utils.blackwell_helpers.make_smem_layout_b("
+                                f"{tma_atom_b}_sub_mma, "
+                                f"({bm}, {bn // 2}, {bk}), "
+                                f"{input_dtype}, 1, is_k_major={b_k_major})"
+                            ),
+                        )
+                        if cluster_m == 1
+                        else ()
+                    ),
+                    (
+                        f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
+                        "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+                        f"{cluster_shape}, {tiled_mma}.thr_id), "
+                        f"{rhs_tma}, "
+                        + (
+                            f"cute.slice_({tma_atom_b}_smem_half, (None, None, None, 0))"
+                            if cluster_m == 1
+                            else tcgen05_smem_stage_expr(
+                                smem_b_layout,
+                                select=bool(plan.get("b_stage_select")),
+                            )
+                        )
+                        + f", ({bm // 2 if cluster_m == 2 else bm}, {bn // 2}, {bk}), "
+                        f"{tma_atom_b}_sub_mma, (1, 1, 1, 1){tma_internal_type_arg})"
+                    ),
+                )
+                if grouped_dual_b
+                else (
+                    (
                         f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
                         "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
                         f"{cluster_shape}, {tiled_mma}.thr_id), "
@@ -1281,7 +1401,52 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         ctx.append_flat_matrix_coordinates(tma_tensor_a, lhs_tma_flat)
     if rhs_tma_flat is not None:
         ctx.append_flat_matrix_coordinates(tma_tensor_b, rhs_tma_flat)
-    if member_idxs is not None:
+    if k_parts:
+        assert lhs_member_idxs is not None and member_idxs is not None
+        part_count = len(lhs_member_idxs)
+        for p, idx in enumerate(lhs_member_idxs):
+            atom, tensor = kernel_args[2 * p], kernel_args[2 * p + 1]
+            lhs = f"arg{idx}"
+            if lhs_tma_order is not None:
+                lhs = f"{atom}_lhs_tma"
+                ctx.append_permuted_cute_tensor_view(lhs, idx, lhs_tma_order)
+            ctx.body.append(
+                f"    {atom}, {tensor} = cute.nvgpu.make_tiled_tma_atom_A("
+                "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_A("
+                f"{cluster_shape}, {tiled_mma}.thr_id), {lhs}, "
+                f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
+                f"({bm}, {bn}, {bk}), {tiled_mma}"
+                + (f", {cluster_layout_vmnk}.shape" if cluster_n > 1 else "")
+                + f"{tma_internal_type_arg})"
+            )
+        b_stage_expr = tcgen05_smem_stage_expr(
+            smem_b_layout,
+            select=bool(plan.get("b_stage_select")),
+        )
+        for p, idx in enumerate(member_idxs):
+            atom = kernel_args[2 * part_count + 2 * p]
+            tensor = kernel_args[2 * part_count + 2 * p + 1]
+            rhs = f"arg{idx}"
+            if rhs_tma_order is not None:
+                rhs = f"{atom}_rhs_tma"
+                ctx.append_permuted_cute_tensor_view(rhs, idx, rhs_tma_order)
+            elif not b_k_major:
+                rhs = f"{atom}_rhs_tma"
+                ctx.body.append(
+                    f"    {rhs} = cute.make_tensor(arg{idx}.iterator, "
+                    f"layout=cute.make_layout("
+                    f"(arg{idx}_shape1, arg{idx}_shape0), "
+                    f"stride=(arg{idx}_stride1, arg{idx}_stride0)))"
+                )
+            ctx.body.append(
+                f"    {atom}, {tensor} = cute.nvgpu.make_tiled_tma_atom_B("
+                "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+                f"{cluster_shape}, {tiled_mma}.thr_id), {rhs}, "
+                f"{b_stage_expr}, "
+                f"({bm}, {bn}, {bk}), {tiled_mma}, {cluster_layout_vmnk}.shape"
+                f"{tma_internal_type_arg})"
+            )
+    elif member_idxs is not None:
         _emit_member_b_atoms(
             ctx,
             member_idxs=member_idxs,
@@ -1310,7 +1475,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             rhs_slot_axis=rhs_slot_axis,
             rhs_slot_rank=rhs_slot_rank,
         )
-    if lhs_member_idxs is not None:
+    if lhs_member_idxs is not None and not k_parts:
         # Member-major tiles over the members' own A: each member's
         # ``(bm, bk)`` box through the plain tiled MMA and A stage.
         for g, idx in enumerate(lhs_member_idxs):
@@ -1450,13 +1615,27 @@ GROUPED_TMA_RN_DEPENDENCIES = (
     "_compiler/cute/tcgen05_flattened_prefix.py",
 )
 
+
+def _ab_tma_namespace(plan: dict[str, object]) -> dict[str, object]:
+    if plan.get("gather4_operand") is not None:
+        from ...._compiler.cute import _tcgen05_grouped_a_producer_runtime
+
+        return {"_helion_tc_gprod": _tcgen05_grouped_a_producer_runtime}
+    return {}
+
+
 EMITTERS = (
     HostWrapperEmitter("tcgen05_d_tma", emit_d_tma),
     HostWrapperEmitter("tcgen05_aux_tma", emit_aux_tma),
     HostWrapperEmitter(
-        "tcgen05_grouped_static_persistent", emit_grouped_static_persistent
+        "tcgen05_grouped_static_persistent",
+        emit_grouped_static_persistent,
     ),
-    HostWrapperEmitter("tcgen05_ab_tma", emit_ab_tma),
+    HostWrapperEmitter(
+        "tcgen05_ab_tma",
+        emit_ab_tma,
+        namespace=_ab_tma_namespace,
+    ),
     HostWrapperEmitter(
         "tcgen05_grouped_rna", emit_ab_tma, source_dependencies=GROUPED_RNA_DEPENDENCIES
     ),

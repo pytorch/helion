@@ -56,6 +56,7 @@ GENERATOR_ORDER = (
     "flat_grouped_native",
     "bounded_cache",
     "split_k_cluster",
+    "ragged_k_sm100",
     "ragged_k_gemm",
     "companion_pipeline",
     "split_k_workspace",

@@ -64,6 +64,7 @@ from .deferred_reduction import _exposed
 from .deferred_reduction import _reads
 from .deferred_reduction import compensate_private_sums
 from .deferred_reduction import defer_group_reductions
+from .exact_bf16 import convert_exact_bf16_casts
 from .export import MetalArgument
 from .export import MetalLaunch
 from .fma_fusion import fuse_multiply_adds
@@ -123,6 +124,7 @@ from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
 from .mpp_registers import grid_tiles
 from .mpp_support import mpp_preamble
+from .msl_ast_walker import BF16_MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
@@ -1384,6 +1386,15 @@ def _generate_msl_kernel(
             - cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
             reserved=reserved,
         )
+    # A conversion that would round a bfloat value to itself takes the value:
+    # after the masked loads' selects, which keep a bfloat element's bits.
+    body_stmts = convert_exact_bf16_casts(
+        body_stmts,
+        frozenset(
+            name for name, dtype in tensor_dtypes.items() if dtype == torch.bfloat16
+        ),
+        frozenset(name for name, dtype in tensor_dtypes.items() if dtype == torch.bool),
+    )
     uses_reductions = _uses_reductions(body_stmts)
     # Each SIMD group that splits the K loops or rows runs the kernel's other
     # code too, as the only one would, so codegen refuses kernels with
@@ -1492,6 +1503,8 @@ def _generate_msl_kernel(
         for node in ast.walk(stmt)
     ):
         msl_parts.append(MASKED_LOAD_PREAMBLE)
+        if torch.bfloat16 in tensor_dtypes.values():
+            msl_parts.append(BF16_MASKED_LOAD_PREAMBLE)
     helpers = {
         node.id
         for stmt in body_stmts

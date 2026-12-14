@@ -545,10 +545,80 @@ def test_grouped_offset_pair_respects_an_authored_m128_ceiling():
         bound = cpu_bind(_grouped_offsets_m128, args)
         spec = bound.config_spec
         axis = spec.block_sizes[0]
+        # The kernel's authored 128-row ceiling is never reopened to 256;
+        # narrow-carrier worklist seeds keep block_sizes[0] == 128 consistently
+        # across all row counts (including size_hint == 128).
         assert axis.max_size == axis.declared_max_size == 128
-        # No pair is reachable there, so no seed replaces the scalar tile.
-        assert spec.compiler_default_config is None
-        assert spec.default_config().block_sizes == [64, 16, 16]
+        assert spec.tcgen05.grouped_carrier_bm == 128
+        seeds = heuristics.CuteTcgen05GroupedWorklistHeuristic._seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+        assert seeds
+        worklist_seeds = [
+            s for s in seeds if s.get("tcgen05_grouped_mode") == "worklist_nm"
+        ]
+        assert worklist_seeds
+        assert all(s["block_sizes"][0] == 128 for s in worklist_seeds)
+        assert all(s["block_sizes"][0] <= 128 for s in seeds)
+        assert "'device_layout_dtype': 'torch.int64'" in bound.to_code(
+            worklist_seeds[0]
+        )
+
+    # A bind with a side store (``owns_every_write=False``) receives no
+    # narrow-carrier worklist: branches are judged at 256x128 and
+    # ``_eligible_inputs`` rejects narrow carriers, so the bind keeps its
+    # scalar default rather than promoting an uncompilable bm=128 seed.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _grouped_offsets_m128_branch_side_store(
+        a: torch.Tensor,
+        weights: torch.Tensor,
+        offsets: torch.Tensor,
+        seen: torch.Tensor,
+        bias: torch.Tensor,
+    ) -> torch.Tensor:
+        rows, reduction = a.shape
+        groups, columns, _ = weights.shape
+        block_m = hl.register_block_size(128)
+        block_n = hl.register_block_size(128)
+        block_k = hl.register_block_size(64)
+        out = torch.empty((rows, columns), device=a.device, dtype=a.dtype)
+        for group_tile, row_tile, column_tile in hl.tile(
+            [groups, rows, columns], block_size=[1, block_m, block_n]
+        ):
+            group = group_tile.index.sum()
+            start = offsets[group]
+            extent = offsets[group + 1] - offsets[group]
+            row_index = start + row_tile.index
+            valid = row_tile.index < extent
+            if block_m == 128:
+                seen[row_tile] = bias[row_tile]
+            acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+            for inner in hl.tile(reduction, block_size=block_k):
+                left = hl.load(a, [row_index, inner], extra_mask=valid[:, None])
+                acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+            hl.store(
+                out,
+                [row_index, column_tile],
+                acc.to(out.dtype),
+                extra_mask=valid[:, None],
+            )
+        return out
+
+    side_args = (
+        *args,
+        torch.empty((128,), dtype=torch.float32),
+        torch.empty((128,), dtype=torch.float32),
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        side_bound = cpu_bind(_grouped_offsets_m128_branch_side_store, side_args)
+        assert (
+            heuristics.CuteTcgen05GroupedWorklistHeuristic._eligible_inputs(
+                side_bound.env, side_bound.host_function.device_ir
+            )
+            is None
+        )
+        assert side_bound.config_spec.compiler_default_config is None
+        side_bound.to_code(side_bound.config_spec.default_config())
 
 
 @pytest.mark.parametrize("borrowed", [False, True])

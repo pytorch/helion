@@ -771,9 +771,9 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         """Two arguments that are row blocks of one tensor (dynamic shapes
         trace them into one storage) each own the views derived from them:
         the views load through tensor descriptors keyed on each argument's
-        own base alignment, so the binding also serves separate allocations
-        and arguments at any aligned offset.  A misaligned argument binds
-        another kernel, which loads its view through pointers."""
+        own base alignment. A binding traced with symbolic offsets also
+        serves separate allocations and other aligned offsets. A misaligned
+        argument binds another kernel, which loads its view through pointers."""
 
         @helion.kernel(
             config=helion.Config(block_sizes=[16, 16], indexing="tensor_descriptor"),
@@ -796,13 +796,17 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, (a + b).view(64, 32))
             return code.count(get_tensor_descriptor_fn_name())
 
-        weight = torch.randn(64, 64, device=DEVICE)
-        aliased = (weight[:32], weight[32:])
+        # PyTorch can specialize an initial zero storage offset even with
+        # dynamic sizes. Start both arguments at a nonzero offset to exercise
+        # descriptor reuse when their offsets are symbolic.
+        weight = torch.randn(72, 64, device=DEVICE)
+        aliased = (weight[4:36], weight[36:68])
         # The store and both views' loads go through descriptors.
         self.assertEqual(add(*aliased), 3)
         bound = add_views.bind(aliased)
         shifted = torch.randn(72, 64, device=DEVICE)
         for a, b in (
+            (weight[:32], weight[32:64]),
             (torch.randn(32, 64, device=DEVICE), torch.randn(32, 64, device=DEVICE)),
             (shifted[8:40], shifted[40:]),
         ):
@@ -813,6 +817,18 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         self.assertNotEqual(b.data_ptr() % 16, 0)
         self.assertEqual(add(a, b), 2)
         self.assertIsNot(add_views.bind((a, b)), bound)
+
+        # Also start at zero. A trace that specializes that zero can rebind
+        # for a later offset. The two aligned views still use descriptors.
+        add_views.reset()
+        zero = (weight[:32], weight[32:64])
+        self.assertEqual(add(*zero), 3)
+        bound = add_views.bind(zero)
+        separate = (torch.randn_like(zero[0]), torch.randn_like(zero[1]))
+        self.assertEqual(add(*separate), 3)
+        self.assertIs(add_views.bind(separate), bound)
+        self.assertEqual(add(shifted[8:40], shifted[40:]), 3)
+        self.assertEqual(add(a, b), 2)
 
     @skipIfRefEager("Test checks generated code and bound kernel specialization")
     @skipUnlessTensorDescriptor("Tensor descriptor support is required")
@@ -877,6 +893,11 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         # Separate first; the aliased binding (another key: ``x`` is
         # misaligned) adds the storage-base guards to the signature's key.
         kernel = make()
+        # Independent nonzero offsets cannot prove the cross-storage view
+        # aligned. A zero offset may be a constant on newer Torch versions.
+        self.assertEqual(
+            run(kernel, rand(32, 64), rand(40, 64)[1:33], rand(40, 64)[2:34]), 3
+        )
         self.assertEqual(run(kernel, rand(32, 64), rand(32, 64), rand(40, 64)[:32]), 3)
         self.assertEqual(run(kernel, misaligned(), weight[:32], weight[32:64]), 3)
         aliased = kernel.bind((misaligned(), weight[:32], weight[32:64]))
@@ -884,11 +905,18 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         self.assertEqual(run(kernel, *args), 2)
         self.assertIsNot(kernel.bind(args), aliased)
 
+        # A fresh zero-offset trace may prove the aligned load through b.
+        # Passing an odd storage base still requires a pointer for that load.
+        kernel = make()
+        x, a, b = rand(32, 64), rand(32, 64), rand(40, 64)[:32]
+        self.assertIn(run(kernel, x, a, b), (3, 4))
+        self.assertEqual(run(kernel, x, a, odd_storage()), 3)
+
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     @skipIfRefEager("Test checks bound kernel specialization cache")
     def test_host_tensor_descriptor_view_alignment_dynamic_shapes(self):
-        # With dynamic shapes the input's storage offset stays symbolic; a view
-        # at that same offset still starts at the input's guarded base.
+        # Start at a nonzero offset so it stays symbolic. The view still
+        # starts at the input's guarded base.
         @helion.kernel(
             autotune_effort="none",
             static_shapes=False,
@@ -907,13 +935,15 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
                 out[tile] = view[tile]
             return out
 
-        aligned = torch.randn([32, 64], device=DEVICE)
+        aligned = torch.randn(33, 64, device=DEVICE)[1:]
         storage = torch.randn(32 * 64 + 1, device=DEVICE)
         unaligned = storage[1:].view(32, 64)
 
-        aligned_code, aligned_result = code_and_output(copy_view, (aligned,))
-        torch.testing.assert_close(aligned_result, aligned.view(16, 128))
-        self.assertIn("_helion_tensor_descriptor(view", aligned_code)
+        for tensor in (aligned, torch.randn_like(aligned)):
+            copy_view.reset()
+            aligned_code, aligned_result = code_and_output(copy_view, (tensor,))
+            torch.testing.assert_close(aligned_result, tensor.view(16, 128))
+            self.assertIn("_helion_tensor_descriptor(view", aligned_code)
 
         unaligned_code, unaligned_result = code_and_output(copy_view, (unaligned,))
         torch.testing.assert_close(unaligned_result, unaligned.view(16, 128))

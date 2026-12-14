@@ -80,6 +80,8 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_fallback_cluster",
         "tcgen05_flat_role_coordinates",
         "tcgen05_grouped_ab_tile_k",
+        "tcgen05_grouped_a_producer",
+        "tcgen05_grouped_a_warps",
         "tcgen05_grouped_balanced_workers",
         "tcgen05_grouped_ctas_per_sm",
         "tcgen05_grouped_d_shift",

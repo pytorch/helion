@@ -404,7 +404,8 @@ def refuse_unheld_launches(
     """Guard the compiled launcher of a bind with a held caller proof.
 
     ``CuteBackend.guard_launches`` wraps ``run`` if ``unheld_host_value`` is
-    None. Otherwise it returns the original callable. A grouped bind can
+    None or ``prologue_view_held`` is True. Otherwise it returns the original
+    callable. A grouped bind can
     keep the proof even when its search is disabled. When a weight row
     view was its only potential consumer, a declined view releases it.
 
@@ -651,7 +652,8 @@ def _call_check(
     """What a held bind asks of the arguments of a call
     (``refuse_unheld_launches``), raising where the call is not what the
     proof is of; None for a bind that is not held."""
-    if cute_env_state(bound.env).unheld_host_value is not None:
+    state = cute_env_state(bound.env)
+    if state.unheld_host_value is not None and not state.prologue_view_held:
         return None
     return partial(
         check_held_grouped_call, bound.kernel.name, _held_tensor_layouts(bound), ()
@@ -822,10 +824,15 @@ class _HostCode:
     in the list's constructs, and else the source of the first construct that
     is not."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        allowed_prologue_view_tensors: frozenset[torch.Tensor] = frozenset(),
+    ) -> None:
         self.env = CompileEnvironment.current()
         self.imports = self.env.backend.library_imports
         self.parameters = HostFunction.current().params.arguments
+        self.allowed_prologue_view_tensors = allowed_prologue_view_tensors
 
     @staticmethod
     def refuse(node: ast.AST) -> str:
@@ -1070,6 +1077,22 @@ class _HostCode:
             and cast("int", cast("LiteralType", place).value) >= 0
             for argument in arguments
         )
+        if not held and self.allowed_prologue_view_tensors:
+            result_info = _info(node)
+            held = (
+                callee.attr() == "view"
+                and not node.keywords
+                and bool(node.args)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in self.parameters
+                and isinstance(result_info, TensorType)
+                and result_info.fake_value in self.allowed_prologue_view_tensors
+                and all(
+                    _literal(dim := _info(argument), int)
+                    and cast("int", cast("LiteralType", dim).value) > 0
+                    for argument in node.args
+                )
+            )
         return None if held else self.refuse(node)
 
 
@@ -1338,3 +1361,24 @@ def key_the_caller() -> str | None:
     if not cute_env_state(env).caller_modes_held:
         return "a torch mode of the caller"
     return None
+
+
+def prologue_arg_views_only_held(
+    allowed_view_tensors: frozenset[torch.Tensor],
+) -> bool:
+    """Whether a bind whose host code is outside the closed list fails it
+    solely on positive-int ``arg.view(...)`` calls producing tensors in
+    ``allowed_view_tensors`` (e.g. packed 3-D SwiGLU prologue views), while
+    the caller itself was held by ``key_the_caller`` during binding."""
+    env = CompileEnvironment.current()
+    if (
+        not allowed_view_tensors
+        or not cute_env_state(env).caller_held_without_host_code
+    ):
+        return False
+    return (
+        _HostCode(allowed_prologue_view_tensors=allowed_view_tensors).statements(
+            HostFunction.current().body
+        )
+        is None
+    )

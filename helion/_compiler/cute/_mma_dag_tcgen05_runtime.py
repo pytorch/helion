@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import cutlass
+from cutlass._mlir.dialects import llvm
 import cutlass.cute as cute
+from cutlass.cutlass_dsl import T
+from cutlass.cutlass_dsl import dsl_user_op
 import cutlass.experimental.cuda as cuda
 import cutlass.experimental.primitives as prims
 
@@ -20,6 +23,7 @@ from .device.ptx import ld_acquire_gpu_u32
 from .device.ptx import ldcg_f32
 from .device.ptx import lds_v4_f32  # noqa: F401
 from .device.ptx import sts_v4_f32
+from .device.sync import ASM_KW
 from .device.sync import mbar_wait
 from .device.sync import mbar_wait_cluster
 from .device.sync import mbar_wait_sleep
@@ -35,12 +39,61 @@ __all__ = [
     "mbar_wait",
     "mbar_wait_cluster",
     "mbar_wait_sleep",
+    "pack_relu_bf16x2",
+    "pack_relu_f16x2",
     "prims",
     "spin_until_reached_acquire_gpu_u32",
     "st_async_remote_f32",
     "sts_v4_f32",
     "tma_swizzle",
 ]
+
+
+def _pack_relu_x2(
+    kind: str, low: object, high: object, zero: object, *, loc: object, ip: object
+) -> cutlass.Uint32:
+    result = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Float32(high).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(low).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(zero).ir_value(loc=loc, ip=ip),
+        ],
+        f"{{ .reg .b32 t; cvt.rn.{kind}x2.f32 t, $1, $2; max.NaN.{kind}x2 $0, t, $3; }}",
+        "=r,f,f,r",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+        **ASM_KW,
+    )
+    return cutlass.Uint32(result)
+
+
+@dsl_user_op
+def pack_relu_bf16x2(
+    low: object,
+    high: object,
+    zero: object,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> cutlass.Uint32:
+    """``cvt.rn.bf16x2.f32`` followed by NaN-preserving ``max.NaN.bf16x2`` with 0."""
+    return _pack_relu_x2("bf16", low, high, zero, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def pack_relu_f16x2(
+    low: object,
+    high: object,
+    zero: object,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> cutlass.Uint32:
+    """``cvt.rn.f16x2.f32`` followed by NaN-preserving ``max.NaN.f16x2`` with 0."""
+    return _pack_relu_x2("f16", low, high, zero, loc=loc, ip=ip)
+
 
 TMEM_SPACE = 6
 

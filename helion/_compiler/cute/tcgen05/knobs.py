@@ -60,6 +60,8 @@ from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
@@ -86,6 +88,13 @@ CLUSTER_M_KEY = "tcgen05_cluster_m"
 CLUSTER_N_KEY = "tcgen05_cluster_n"
 
 
+def _parse_grouped_a_warps(config: Mapping[str, object]) -> int:
+    raw = config.get(TCGEN05_GROUPED_A_WARPS_CONFIG_KEY, 0)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return int(raw)
+    return 0
+
+
 @dataclass(frozen=True)
 class Tcgen05Knobs:
     """One config's tcgen05 pipeline knobs; see the module docstring."""
@@ -99,6 +108,8 @@ class Tcgen05Knobs:
     grouped_static_reserved_sms: int
     grouped_resident_ctas: object | None
     grouped_ab_tile_k: object | None
+    grouped_a_producer: object | None
+    grouped_a_warps: int
     grouped_panel_alternate: object | None
     grouped_panel_ratio: object | None
     grouped_runtime_direct: object
@@ -161,6 +172,8 @@ class Tcgen05Knobs:
             ),
             grouped_resident_ctas=config.get(GROUPED_RESIDENT_CTAS_KEY),
             grouped_ab_tile_k=config.get(TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY),
+            grouped_a_producer=config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY),
+            grouped_a_warps=_parse_grouped_a_warps(config),
             grouped_panel_alternate=config.get(GROUPED_PANEL_ALTERNATE_KEY),
             grouped_panel_ratio=config.get(GROUPED_PANEL_RATIO_KEY),
             grouped_runtime_direct=config.get(

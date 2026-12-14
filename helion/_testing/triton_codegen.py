@@ -9,6 +9,7 @@ import dataclasses
 import functools
 from functools import partial
 import importlib.util
+import inspect
 import sys
 from types import MappingProxyType
 from types import SimpleNamespace
@@ -320,6 +321,50 @@ def _interpret_libdevice(monkeypatch: pytest.MonkeyPatch) -> None:
         "create_extern_elementwise",
         extern_elementwise,
     )
+
+
+@functools.cache
+def _interpreter_stores_through_descriptors() -> bool:
+    """Whether Triton's CPU interpreter runs a store through a tensor
+    descriptor: whether its builder takes what the frontend passes it.
+
+    fbtriton's frontend (3.9.0.dev20261113) passes the store's reduce kind
+    to ``create_descriptor_store``, a fourth argument that its interpreter's
+    ``InterpreterBuilder`` has no parameter for, so every such store raises
+    a TypeError.  Read from the two signatures: a build whose interpreter
+    takes the reduce kind runs the tests again.
+    """
+    from triton.language.semantic import TritonSemantic
+    from triton.runtime.interpreter import InterpreterBuilder
+
+    frontend = inspect.signature(TritonSemantic.descriptor_store).parameters
+    if "store_reduce" not in frontend:
+        return True
+    builder = inspect.signature(InterpreterBuilder.create_descriptor_store)
+    try:
+        # The frontend's call: the builder, the descriptor, the value, the
+        # offsets and the reduce kind, all positional.
+        builder.bind(None, None, None, None, None)
+    except TypeError:
+        return False
+    return True
+
+
+def skip_unless_interpreter_stores_through_descriptors() -> None:
+    """Skip the calling test when Triton's CPU interpreter cannot run a
+    store through a tensor descriptor (fbtriton's, see
+    ``_interpreter_stores_through_descriptors``).
+
+    The code renders as it does under any Triton, so call this after the
+    checks of the generated code and ahead of the interpreter.
+    """
+    if not _interpreter_stores_through_descriptors():
+        pytest.skip(
+            "this Triton's CPU interpreter cannot store through a tensor "
+            "descriptor: InterpreterBuilder.create_descriptor_store() has no "
+            "parameter for the reduce kind that the frontend passes "
+            "(fbtriton 3.9.0.dev20261113)"
+        )
 
 
 def interpret_triton_selection(

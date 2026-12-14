@@ -364,3 +364,62 @@ def test_scalar_conditionals_retain_both_ieee_relu_branches() -> None:
         expected = value if value != value else max(0.0, value)
         observed = namespace["out"]
         assert observed == expected or observed != observed and expected != expected
+
+
+def _renamed_chain_with_bf16_roundtrip(
+    left: torch.Tensor,
+    hidden: torch.Tensor,
+    expansion: torch.Tensor,
+    residual: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    height, _ = left.size()
+    middle_width = hidden.size(1)
+    width = expansion.size(1)
+    result = torch.empty((height, width), dtype=left.dtype, device=left.device)
+    middle = torch.empty((height, middle_width), dtype=left.dtype, device=left.device)
+    gate_output = torch.empty((height, width), dtype=left.dtype, device=left.device)
+    for row in hl.tile(height):
+        for column in hl.tile(middle_width):
+            first = left[row, :] @ hidden[:, column]
+            middle[row, column] = (
+                torch.relu(first.float()).to(torch.bfloat16).to(left.dtype)
+            )
+        for column in hl.tile(width):
+            value = hl.zeros([row, column], dtype=torch.float32)
+            for reduction in hl.tile(middle_width):
+                value = torch.addmm(
+                    value, middle[row, reduction], expansion[reduction, column]
+                )
+            gate_output[row, column] = torch.sigmoid(value)
+            result[row, column] = residual[row, column] * gate_output[row, column]
+    return middle, gate_output, result
+
+
+def test_row_resident_bf16_roundtrip_imports_helper() -> None:
+    """Standalone row-resident modules must import _cute_bf16_roundtrip_f32x2
+    when a chain casts FP32 -> bf16."""
+    from helion._compiler.cute.row_matrix_transport import ROW_MATRIX_MODE
+
+    args = (
+        torch.empty((17, 64), dtype=torch.float16),
+        torch.empty((64, 64), dtype=torch.float16),
+        torch.empty((64, 128), dtype=torch.float16),
+        torch.empty((17, 128), dtype=torch.float16),
+    )
+    bound = helion.kernel(
+        _renamed_chain_with_bf16_roundtrip,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="full",
+        cute_region_fission=True,
+        cute_full_slice_matmul_tiling=True,
+    )._bind_isolated(args)
+    assert plan(bound) is not None
+    for mode in ("warp_rows2", ROW_MATRIX_MODE):
+        source = bound.to_triton_code(row_config(bound, mode))
+        ast.parse(source)
+        assert "_cute_bf16_roundtrip_f32x2(" in source
+        assert (
+            "from helion._compiler.cute.epilogue_helpers import "
+            "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2"
+        ) in source

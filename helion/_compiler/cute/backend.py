@@ -85,6 +85,7 @@ from .math_templates import argreduce_candidate_expr
 from .math_templates import nan_extremum_expr
 from .packet_flush_names import streaming_store_rendered
 from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
+from .pdl_release import CUTE_PDL_SPREAD_KEY
 from .pdl_release import generic_release_rendered
 from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
@@ -279,6 +280,7 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_constant_bits",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
+        "_cute_bf16_roundtrip_f32x2",
         "_cute_erf_exact_f32x2",
         "_cute_exp_exact_f32x2",
         "_cute_gelu_erf_exact_f32x2",
@@ -924,6 +926,8 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
     from .cute_mma import _tcgen05_dual_b_planned
     from .cute_mma import _tcgen05_fp32_lowering_blocked
+    from .cute_mma import _tcgen05_grouped_dual_b_planned
+    from .cute_mma import _tcgen05_k_parts_planned
     from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
@@ -1060,26 +1064,55 @@ def _detect_specialized_mma_loop(
     fp32_exact = not cute_fp32_dot_uses_tf32()
     for node, candidate in candidates:
         lhs_val = candidate.operands.lhs.source_fake
+        cand_bk = bk
+        k_parts_planned = False
+        if candidate.k_parts is not None:
+            primary_bk = fn.resolved_block_size(candidate.k_parts.primary_k_block_id)
+            if isinstance(primary_bk, int) and _tcgen05_k_parts_planned(
+                fn, candidate, bm=bm, bn=bn, bk=primary_bk
+            ):
+                if node in candidate.k_parts.absorbed_dots:
+                    continue
+                if candidate.k_parts.is_anchor_for_k_loop(node, block_ids[0]):
+                    k_parts_planned = True
+                    cand_bk = primary_bk
         mma_impl = _choose_mma_impl(
             lhs_val.dtype,
             # the cp.async-A kernel's 256-row tile runs 128-row subtiles
             bm=_tcgen05_cp_async_a_mma_bm(
                 env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
             ),
-            bn=2 * bn if candidate.dual_b is not None else bn,
-            bk=bk,
+            bn=2 * bn
+            if (candidate.dual_b is not None and not candidate.operands.swapped)
+            else bn,
+            bk=cand_bk,
             config=config,
             input_device=lhs_val.device,
         )
+        if (
+            candidate.k_parts is not None
+            and not k_parts_planned
+            and candidate.operands.swapped
+        ):
+            mma_impl = "universal"
+        if mma_impl == "tcgen05" and (
+            (candidate.k_parts is not None and not k_parts_planned)
+            or candidate.has_later_seeded_mma_loop
+        ):
+            mma_impl = "universal"
         if candidate.member_chains and not _tcgen05_member_group_planned(
-            fn, candidate, bm=bm, bn=bn, bk=bk
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             # A members loop runs lane-free only through its tcgen05 plan:
             # declined, its chains take the lowering they had before, over
             # the K loop's lanes.
             continue
         if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
-            fn, candidate, bm=bm, bn=bn, bk=bk
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
+        ):
+            continue
+        if candidate.grouped_dual_b_chains and not _tcgen05_grouped_dual_b_planned(
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             continue
         if lhs_val.dtype == torch.int8 and (
@@ -1088,7 +1121,7 @@ def _detect_specialized_mma_loop(
             # ``plan_tcgen05_pipeline`` declines it to the scalar path (a
             # seeded accumulator would move it to the universal atom).
             continue
-        if candidate.requires_accumulator_seed:
+        if candidate.requires_accumulator_seed and not k_parts_planned:
             if not k_loop_is_subrange and _specialized_mma_root_threads_support_impl(
                 "universal",
                 bm=bm,
@@ -1157,7 +1190,7 @@ def _detect_specialized_mma_loop(
                 candidate,
                 bm=bm,
                 bn=bn,
-                bk=bk,
+                bk=cand_bk,
                 config=config,
             ):
                 continue
@@ -1690,20 +1723,26 @@ class CuteBackend(Backend):
         (``pdl_searched``) and ``config`` leaves it off, at the release
         placement ``auto`` (``CUTE_PDL_RELEASE_DEFAULT``; an inert placement
         the knob-off config names, such as ``none``, would release nothing),
-        which releases a kernel without its own wait and release at entry or
-        from its last wave (``finalist_preference`` reads which off the
-        rendered module)."""
+        and with any inert ``cute_pdl_spread=True`` cleared to ``False`` so
+        turning ``cute_pdl`` on does not unexpectedly inject a shared-memory
+        occupancy pad.  ``auto`` releases a kernel without its own wait and
+        release at entry or from its last wave (``finalist_preference`` reads
+        which off the rendered module)."""
         if config.config.get("cute_pdl") is True or not cls.names_releasing_twins(
             config_spec
         ):
             return None
-        return type(config).from_dict(
-            {
-                **config.config,
-                "cute_pdl": True,
-                "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
-            }
-        )
+        overrides: dict[str, object] = {
+            "cute_pdl": True,
+            "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
+        }
+        # ``cute_pdl_spread`` is inert while ``cute_pdl`` is off; a knob-off
+        # config may carry ``cute_pdl_spread=True`` by chance, which would
+        # suddenly inject a shared-memory occupancy pad once ``cute_pdl`` turns
+        # on and distort the twin's timing.
+        if config.config.get(CUTE_PDL_SPREAD_KEY):
+            overrides[CUTE_PDL_SPREAD_KEY] = False
+        return type(config).from_dict({**config.config, **overrides})
 
     @classmethod
     def finalist_preference(cls, config: Config, source: Callable[[], str]) -> int:
@@ -2026,6 +2065,10 @@ class CuteBackend(Backend):
                 "cute",
                 f"{TCGEN05_TILE_FACTOR_CONFIG_KEY} > 1 requires a tcgen05 staged "
                 "or reduction-sink epilogue, which this config did not take",
+            )
+        if fn.cute_state.lanes.vertical_chain_grid_ctas is not None:
+            return expr_from_string(
+                f"({fn.cute_state.lanes.vertical_chain_grid_ctas},)"
             )
         grid_multiplier = fn.cute_state.lanes.launch_grid_multiplier
         item_group = fn.cute_state.lanes.attention_item_group
@@ -2437,6 +2480,7 @@ class CuteBackend(Backend):
         from .cute_mma_dag import MMA_DAG_ATTENTION_PASS_WARPS
         from .cute_mma_dag import MMA_DAG_AUX_KEY
         from .cute_mma_dag import MMA_DAG_AUX_REGISTER
+        from .cute_mma_dag import MMA_DAG_CHAIN_GROUPS_KEY
         from .cute_mma_dag import MMA_DAG_CLUSTER_KEY
         from .cute_mma_dag import MMA_DAG_DERIVED_EXCHANGE
         from .cute_mma_dag import MMA_DAG_DERIVED_KEY
@@ -2541,6 +2585,9 @@ class CuteBackend(Backend):
                     if config.config.get(MMA_DAG_PASS_WARPS_KEY)
                     in MMA_DAG_ATTENTION_PASS_WARPS
                     else MMA_DAG_PASS_WARPS_OFF
+                ),
+                chain_groups=cast(
+                    "int", config.config.get(MMA_DAG_CHAIN_GROUPS_KEY, 1)
                 ),
             )
             is None
@@ -4086,6 +4133,10 @@ class CuteBackend(Backend):
             "_cute_sigmoid_approx_ftz_f32": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "sigmoid_approx_ftz_f32 as _cute_sigmoid_approx_ftz_f32"
+            ),
+            "_cute_bf16_roundtrip_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2"
             ),
             "_cute_silu_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
@@ -6553,8 +6604,10 @@ class CuteBackend(Backend):
             # ``dim_exprs`` is the strategy's static per-axis launch shape; it
             # has no entry for synthetic free-``hl.arange`` axes, so adopting it
             # wholesale would shrink those axes back to 1. Skip it when they are
-            # live (the synthetic extents are already folded into ``dims``).
+            # live (the synthetic extents are already folded into ``dims``), or
+            # when a tcgen05 role launch explicitly set ``tcgen05_compact_dims``.
             and not cute_codegen_state(codegen).synthetic_arange_axis_sizes
+            and tcgen05_compact_dims is None
         ):
             if all(expr.isdigit() for expr in dim_exprs):
                 expr_dims = tuple(int(expr) for expr in dim_exprs)

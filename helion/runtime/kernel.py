@@ -101,6 +101,8 @@ from .._utils import counters
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import next_power_of_2
 from ..autotuner.base_search import _AutotunableKernel
+from ..autotuner.base_search import _code_digest
+from ..autotuner.base_search import _code_text
 from ..autotuner.base_search import _normalize_spec_key_str
 from ..autotuner.benchmark_provider import _SEARCHING_CANDIDATES
 from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
@@ -5084,15 +5086,19 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             # The text is no name of the BoundKernel: two unequal keys can print
             # alike (identity-keyed defaults whose values print alike; defaults that
             # differ by a set's iteration order or by which of two equal holders a
-            # place comes back to, ``_default_text``).  Kernels whose code differs are
-            # kept apart by the generated source, which is part of the same
-            # PyCodeCache key.
+            # place comes back to, ``_default_text``; two code objects with one
+            # contents at two places, ``_persistent_key_text``, which names the
+            # module that the code cache writes to disk alike in every process).
+            # Kernels whose code differs are kept apart by the generated source,
+            # which is part of the same PyCodeCache key.
             cache_extra = ""
             if (
                 self.settings.static_shapes
                 and self.env.backend.requires_shape_specialized_module
             ):
-                cache_extra = repr(self._base_spec_key)
+                cache_extra = _persistent_key_text(
+                    repr(self._base_spec_key), self._base_spec_key
+                )
             if self.kernel.cute_structural_policy is not None:
                 cache_extra += self.extra_cache_key()
             with measure("BoundKernel.PyCodeCache.load"):
@@ -7217,6 +7223,71 @@ class _SetItemsKey:
 _PRINTED_APART = (tuple, _SeenKey, _SetItemsKey)
 
 
+def _persistent_key_text(text: str, value: object) -> str:
+    """``text``, the repr or the str of ``value`` (a key or a part of one),
+    as what outlives the process hashes, writes and matches it
+    (``CacheKeyBase.stable_hash`` and ``CacheKeyBase.field_text``, a warm
+    start, the module that ``PyCodeCache`` writes for a binding): each
+    object in ``value`` whose repr has its address, but that another
+    process has as well, printed by what the two have in common.
+
+    - A code object (the key of a function argument, ``_function_key``, and
+      of a function that a default holds, ``_held_node``) by its name and
+      the digest of its contents (``_code_text``), which the key compares.
+    - A function (a Helion API function keys by itself; the repr of a
+      holder that a default is prints the functions in it) by its module,
+      its qualified name and the digest of its code. Where a holder prints
+      it, its cells and defaults are in the holder's node.
+    - A built-in method of a type (``torch.relu`` and the other functions
+      of the ``torch`` namespace, ``dict.fromkeys``) by its module and its
+      qualified name.
+
+    A value keyed by its identity (``_IdentityKey``), an instance of a
+    class of the user's and a built-in method of one keep their addresses:
+    no other process holds that object, so a key with one does not hit in
+    another process, as before. A text with none of these objects is
+    returned as it is, so such a key hashes as it did.
+    """
+    texts: dict[str, str] = {}
+    # Every object walked, by its id, kept alive until the walk ends: a
+    # field read anew can build a new object, and an object that died could
+    # pass its id to it.
+    walked: dict[int, object] = {}
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if id(item) in walked:
+            continue
+        walked[id(item)] = item
+        kind = type(item)
+        if kind is types.CodeType:
+            texts[repr(item)] = _code_text(cast("types.CodeType", item))
+        elif kind is types.FunctionType:
+            function = cast("types.FunctionType", item)
+            name = f"{function.__module__}.{function.__qualname__}"
+            digest = _code_digest(function.__code__)
+            texts[repr(function)] = f"<function {name}, sha256 {digest}>"
+        elif kind is types.BuiltinFunctionType:
+            builtin = cast("types.BuiltinFunctionType", item)
+            printed = repr(builtin)
+            owner = builtin.__self__
+            if " at 0x" in printed and (owner is None or isinstance(owner, type)):
+                # ``__self__`` is None for a static method of a type
+                # (``METH_STATIC``: ``torch.relu``), which the repr names by
+                # the type's address; ``__qualname__`` names the type.
+                module = builtin.__module__ if owner is None else owner.__module__
+                texts[printed] = f"<built-in method {module}.{builtin.__qualname__}>"
+        elif kind is _EqualityKey:
+            pending.append(cast("_EqualityKey", item).value)
+        elif kind is not _IdentityKey:
+            pending.extend(_container_items(item))
+    if not texts:
+        return text
+    printed_forms = sorted(texts, key=len, reverse=True)
+    pattern = re.compile("|".join(map(re.escape, printed_forms)))
+    return pattern.sub(lambda match: texts[match.group()], text)
+
+
 class _DefaultNode(tuple[Hashable, ...]):
     """Node of a default that holds something (``_held_node``): the tuple of
     its own key and the nodes of what it holds, which is what the caches of
@@ -7249,15 +7320,18 @@ def _default_text(root: tuple[Hashable, ...]) -> str:
     before, did not always show it (a field with ``repr=False``; items
     that print alike). So the text has neither the order nor the count:
 
-    - A set's items print sorted by their text.
+    - A set's items print sorted by their text as it outlives the process
+      (``_persistent_key_text``: a code object's address is no order), and
+      by their text where those agree.
     - A holder or a function that something comes back to (``_SeenKey``)
       prints at each of its places, the first one too, as its own key or
       code object and a digest of its text; that text stands once behind
       the default's nodes, under the same digest. The digest is of the
-      text as a warm start matches it (``_normalize_spec_key_str``), so two
-      such texts that differ by a code object alone have one digest: the
-      second of them is numbered, at its places and behind the nodes, in
-      the order in which the print meets them.
+      text as a warm start matches it (``_persistent_key_text`` and
+      ``_normalize_spec_key_str``), so two such texts that differ by a
+      code object alone have one digest: the second of them is numbered,
+      at its places and behind the nodes, in the order in which the print
+      meets them.
     - One that the read was still inside (it holds itself) prints how many
       holders and functions up it stands.
 
@@ -7330,13 +7404,23 @@ def _default_text(root: tuple[Hashable, ...]) -> str:
         else:
             inside.pop()
             if type(about) is _SetItemsKey:
-                texts.sort(key=lambda item: (_normalize_spec_key_str(item), item))
+                # By their text as it outlives the process, where this text
+                # has the addresses of code objects and functions, and by
+                # this text where two items print alike in the other one.
+                ranked: list[tuple[str, str, str]] = []
+                for item_text, item in zip(texts, parts, strict=True):
+                    lasting = _persistent_key_text(item_text, item)
+                    ranked.append(
+                        (_normalize_spec_key_str(lasting), lasting, item_text)
+                    )
+                texts = [item_text for *_, item_text in sorted(ranked)]
             text = f"({', '.join(texts)}{',' if count == 1 else ''})"
             if type(about) is _SetItemsKey:
                 text = f"_SetItemsKey(nodes={text})"
             elif about is not None:
+                lasting = _persistent_key_text(text, parts)
                 digest = hashlib.sha256(
-                    _normalize_spec_key_str(text).encode("utf-8", "backslashreplace")
+                    _normalize_spec_key_str(lasting).encode("utf-8", "backslashreplace")
                 ).hexdigest()[:12]
                 alike = behind.setdefault(digest, [])
                 if text not in alike:

@@ -284,6 +284,8 @@ def _analyzed_specialized_mma_plan(
     from ..cute_mma import _tcgen05_cp_async_a_mma_bm
     from ..cute_mma import _tcgen05_dual_b_planned
     from ..cute_mma import _tcgen05_fp32_lowering_blocked
+    from ..cute_mma import _tcgen05_grouped_dual_b_planned
+    from ..cute_mma import _tcgen05_k_parts_planned
     from ..cute_mma import _tcgen05_member_group_planned
     from ..cute_mma import analyze_cute_mma_node
     from ..cute_mma import ensure_tcgen05_fragment_epilogue_plan
@@ -291,11 +293,7 @@ def _analyzed_specialized_mma_plan(
     candidate = analyze_cute_mma_node(
         node, graphs=fn.codegen.codegen_graphs, config=config
     )
-    if (
-        candidate is None
-        or candidate.requires_accumulator_seed
-        or candidate.operands.k_block_id != k_block_id
-    ):
+    if candidate is None or candidate.operands.k_block_id != k_block_id:
         return None
     root_mn_block_ids = _specialized_mma_root_mn_block_ids(candidate, config)
     if root_mn_block_ids is None:
@@ -310,6 +308,21 @@ def _analyzed_specialized_mma_plan(
     else:
         bn = env.block_sizes[root_mn_block_ids[1]].from_config(config)
     if not isinstance(bm, int) or not isinstance(bn, int):
+        return None
+    k_parts_planned = False
+    if candidate.k_parts is not None:
+        primary_bk = env.block_sizes[candidate.k_parts.primary_k_block_id].from_config(
+            config
+        )
+        if isinstance(primary_bk, int) and _tcgen05_k_parts_planned(
+            fn, candidate, bm=bm, bn=bn, bk=primary_bk
+        ):
+            if node in candidate.k_parts.absorbed_dots:
+                return None
+            if candidate.k_parts.is_anchor_for_k_loop(node, k_block_id):
+                k_parts_planned = True
+                bk = primary_bk
+    if candidate.requires_accumulator_seed and not k_parts_planned:
         return None
     if (
         candidate.operands.has_leading_passthrough
@@ -332,11 +345,24 @@ def _analyzed_specialized_mma_plan(
         bm=_tcgen05_cp_async_a_mma_bm(
             env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
         ),
-        bn=2 * bn if candidate.dual_b is not None else bn,
+        bn=2 * bn
+        if (candidate.dual_b is not None and not candidate.operands.swapped)
+        else bn,
         bk=bk,
         config=config,
         input_device=lhs_val.device,
     )
+    if (
+        candidate.k_parts is not None
+        and not k_parts_planned
+        and candidate.operands.swapped
+    ):
+        return None
+    if mma_impl == "tcgen05" and (
+        (candidate.k_parts is not None and not k_parts_planned)
+        or candidate.has_later_seeded_mma_loop
+    ):
+        return None
     if mma_impl == "universal":
         return None
     if candidate.member_chains and not _tcgen05_member_group_planned(
@@ -346,6 +372,10 @@ def _analyzed_specialized_mma_plan(
         # through its tcgen05 plan (``_detect_specialized_mma_loop``)
         return None
     if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
+        return None
+    if candidate.grouped_dual_b_chains and not _tcgen05_grouped_dual_b_planned(
         fn, candidate, bm=bm, bn=bn, bk=bk
     ):
         return None

@@ -124,11 +124,12 @@ from .packet_access import store_pointer
 from .packet_access import vector_type_source
 from .staged_stores import _INDEX_RANGE
 from .staged_stores import _LOOP_CALLS
-from .staged_stores import _MAX_BLOCKS
 from .staged_stores import _PDL_CALLS
+from .staged_stores import _SIGNED_CASTS
 from .staged_stores import PACKET_BYTES
 from .staged_stores import _Affine
 from .staged_stores import _Bound
+from .staged_stores import _cast_operand
 from .staged_stores import _combination_source
 from .staged_stores import _Decline
 from .staged_stores import _Grid
@@ -139,7 +140,9 @@ from .staged_stores import _Interpreter
 from .staged_stores import _Mask
 from .staged_stores import _pointer_terms
 from .staged_stores import _Symbol
+from .staged_stores import _Value
 from .staged_stores import _with_static_strides
+from .staged_stores import grid_admitted
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -217,6 +220,12 @@ class _LoadInterpreter(_Interpreter):
         self.stores: list[_Store] = []
         self.masked_stores: list[_Store] = []
         self.observed_loads: list[_Store] = []
+        # Names holding CTA-uniform integer values inside counted loops whose
+        # non-affine expressions (e.g. ``_cute_python_mod(indices_0, 16)``)
+        # cannot be promoted to top-level ``_Symbol``s: used only as zero
+        # thread-delta terms in ``record_pointer_access`` for warp layout.
+        self.uniform_names: set[str] = set()
+        self._warp_eval_values: dict[str, _Affine] = {}
 
     def _record_site(
         self, statement: ast.Assign | ast.Expr, mask: _Mask | None
@@ -233,6 +242,11 @@ class _LoadInterpreter(_Interpreter):
                 raise _Decline
             values.append(scaled)
         self.loads.append(_Load(statement, terms, tuple(values), mask))
+
+    def bind(self, name: str, value: _Value) -> None:
+        self.uniform_names.discard(name)
+        self._warp_eval_values.pop(name, None)
+        super().bind(name, value)
 
     def execute(self, statement: ast.stmt) -> None:
         if isinstance(statement, ast.Assign) and id(statement) in self.sites:
@@ -266,6 +280,91 @@ class _LoadInterpreter(_Interpreter):
                 self.record_store(statement.value, store)
                 return
         super().execute(statement)
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+            if isinstance(target, ast.Name):
+                name = target.id
+                if self.env.get(name) is None:
+                    if self._is_warp_uniform(statement.value):
+                        self.uniform_names.add(name)
+                        self._warp_eval_values.pop(name, None)
+                    else:
+                        self.uniform_names.discard(name)
+                        warp_val = self._eval_warp_offset(statement.value)
+                        if warp_val is not None:
+                            self._warp_eval_values[name] = warp_val
+                        else:
+                            self._warp_eval_values.pop(name, None)
+                else:
+                    self.uniform_names.discard(name)
+                    self._warp_eval_values.pop(name, None)
+
+    def _is_warp_uniform(self, node: ast.AST) -> bool:
+        """Whether ``node`` evaluates to the same integer on every thread of a
+        CTA, including non-affine loop-body intermediates in ``uniform_names``."""
+        if isinstance(node, ast.Name) and node.id in self.uniform_names:
+            return True
+        if isinstance(node, ast.BinOp):
+            return (
+                isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod))
+                and self._is_warp_uniform(node.left)
+                and self._is_warp_uniform(node.right)
+            )
+        if (
+            isinstance(node, ast.Call)
+            and call_path_str(node.func) == "_cute_python_mod"
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            return self._is_warp_uniform(node.args[0]) and self._is_warp_uniform(
+                node.args[1]
+            )
+        converted = _cast_operand(node, _SIGNED_CASTS)
+        if converted is not None:
+            return self._is_warp_uniform(converted)
+        return self.uniform(node)
+
+    def _eval_warp_offset(self, node: ast.AST) -> _Affine | None:
+        """Evaluate the per-thread offset of ``node`` within one CTA for
+        warp-layout selection, treating CTA-uniform non-affine terms as 0."""
+        exact = self.evaluate(node)
+        if isinstance(exact, _Affine):
+            return _Affine(exact.const)
+        if self._is_warp_uniform(node):
+            return _Affine(0)
+        if isinstance(node, ast.Name):
+            return self._warp_eval_values.get(node.id)
+        converted = _cast_operand(node, _SIGNED_CASTS)
+        if converted is not None:
+            return self._eval_warp_offset(converted)
+        if isinstance(node, ast.BinOp):
+            left = self._eval_warp_offset(node.left)
+            right = self._eval_warp_offset(node.right)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return left.plus(right)
+            if isinstance(node.op, ast.Sub):
+                return left.plus(right, -1)
+            if isinstance(node.op, ast.Mult):
+                # Only scale by an exact CTA-constant integer; an unknown
+                # CTA-uniform factor evaluates to a placeholder _Affine(0)
+                # above and must not zero out a thread-varying operand.
+                exact_left = self.evaluate(node.left)
+                exact_right = self.evaluate(node.right)
+                if (
+                    isinstance(exact_right, _Affine)
+                    and isinstance(exact_right.const, int)
+                    and not exact_right.symbols
+                ):
+                    return left.scaled(exact_right.const)
+                if (
+                    isinstance(exact_left, _Affine)
+                    and isinstance(exact_left.const, int)
+                    and not exact_left.symbols
+                ):
+                    return right.scaled(exact_left.const)
+        return None
 
     def branch(self, branch: ast.If) -> None:
         # Undecided masked stores (``if mask: _cute_store_...(ptr, vals) else:
@@ -326,11 +425,19 @@ class _LoadInterpreter(_Interpreter):
         if terms is None:
             return
         offset = _Affine(0)
+        used_fallback = False
         for term in terms:
             value = self.evaluate(term)
             if not isinstance(value, _Affine):
-                return
+                value = self._eval_warp_offset(term)
+                if value is None:
+                    return
+                used_fallback = True
             offset = offset.plus(value)
+        if used_fallback:
+            # Drop all CTA symbols once any warp-only fallback term enters so
+            # ``_cta_order`` does not read an incomplete CTA offset.
+            offset = _Affine(offset.const)
         target.append(_Store(offset, itemsize, width))
 
     def record_store(
@@ -1029,7 +1136,7 @@ def _prove(
         loop_index: int | None = None
     else:
         loop_idx, loop_stmt, loop_var, loop_trips = loop_info
-        if int(np.prod(block_grid_dims)) * loop_trips > _MAX_BLOCKS:
+        if not grid_admitted(int(np.prod(block_grid_dims)) * loop_trips):
             raise _Decline
         interpreter.run(body[:loop_idx])
         if loop_var in interpreter.symbols or loop_var in interpreter.env:
@@ -1572,7 +1679,7 @@ def stage_cta_loads(
     # bounded grid.
     if thread_block_dims is None or block_grid_dims is None:
         return False
-    if not 0 < int(np.prod(block_grid_dims)) <= _MAX_BLOCKS:
+    if not grid_admitted(int(np.prod(block_grid_dims))):
         return False
     try:
         (

@@ -32,6 +32,7 @@ from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from ....autotuner.config_spec import ReductionLoopSpec
 from ....autotuner.config_spec import _as_sequence
+from ....autotuner.config_spec import fit_thread_count
 from ....autotuner.config_spec import generic_block_size_default
 from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
@@ -74,6 +75,7 @@ from ..cute_mma_dag import MMA_DAG_AUX_KEY
 from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY
 from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
 from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
+from ..cute_mma_dag import MMA_DAG_CHAIN_GROUPS_KEY
 from ..cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from ..cute_mma_dag import MMA_DAG_DERIVED_KEY
 from ..cute_mma_dag import MMA_DAG_EARLY_TMEM_RETIREMENT_KEY
@@ -154,10 +156,15 @@ from ..pdl_release import CUTE_PDL_SPREAD_KEY
 from ..pdl_release import capture_policy_available
 from ..ragged_k_gemm_config import RAGGED_K_CONFIG_KEYS
 from ..ragged_k_gemm_config import RAGGED_K_KEY
+from ..ragged_k_gemm_config import RAGGED_K_SM100_CONFIG_KEYS
+from ..ragged_k_gemm_config import RAGGED_K_SM100_MODE_KEY
 from ..ragged_k_gemm_config import finalize_ragged_k_config
 from ..ragged_k_gemm_config import normalize_ragged_k_config
+from ..ragged_k_gemm_config import normalize_ragged_k_sm100_config
 from ..ragged_k_gemm_config import ragged_k_facts_of
 from ..ragged_k_gemm_config import ragged_k_search_fields
+from ..ragged_k_gemm_config import ragged_k_sm100_facts_of
+from ..ragged_k_gemm_config import ragged_k_sm100_search_fields
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import WARP_THREADS
 from ..reduction_lanes import fit_reduction_threads
@@ -5270,6 +5277,9 @@ def _drop_inert_workspace_knobs(config: Config) -> None:
     if config.config.get(RAGGED_K_KEY, False) is False:
         for key in RAGGED_K_CONFIG_KEYS:
             config.config.pop(key, None)
+    if config.config.get(RAGGED_K_SM100_MODE_KEY, "off") == "off":
+        for key in RAGGED_K_SM100_CONFIG_KEYS:
+            config.config.pop(key, None)
 
 
 def normalize_entry(
@@ -6266,7 +6276,11 @@ def _lead_threads_with_the_packet_axis(
     config_spec: ConfigSpec, config: dict[str, object]
 ) -> None:
     """Under ``cute_guarded_lanes``, keep the packet threads of an N-D packet
-    tile on thread x in the configs the search generates.
+    tile on thread x in the configs the search generates.  Flattened loop
+    groups (``flatten_loops``) are skipped: flattened decoding takes the last
+    entry of ``loop_orders`` as the stride-1 inner axis, so moving the packet
+    block ahead of earlier threaded blocks would take it out of that position
+    and break flattened vectorization.
 
     A tile's threaded blocks take the thread axes in loop order
     (``_thread_axis_map``).  Once the lanes run under their stores' guard a
@@ -6308,11 +6322,23 @@ def _lead_threads_with_the_packet_axis(
     vector_widths = config.get("cute_vector_widths")
     if not isinstance(loop_orders, list) or not isinstance(vector_widths, list):
         return
+    flatten_loops = config.get("flatten_loops")
+    flattened_block_ids: set[int] = set()
+    if isinstance(flatten_loops, list):
+        for flag, fspec in zip(flatten_loops, config_spec.flatten_loops, strict=False):
+            if flag:
+                flattened_block_ids.update(fspec.block_ids)
     contiguous = set(config_spec.pointwise_facts[0].contig_block_ids)
     threaded = _tile_axis_threads(
         config_spec, config, _reduction_axis_block_ids(config_spec)
     )
     for index, order_spec in enumerate(config_spec.loop_orders):
+        # A flattened loop group uses a 1-D thread index and decodes the LAST
+        # entry of ``loop_orders`` as the stride-1 inner axis; moving the
+        # packet block ahead of earlier threaded blocks would take it out of
+        # that position and break flattened inner-row vectorization.
+        if any(block_id in flattened_block_ids for block_id in order_spec.block_ids):
+            continue
         order = loop_orders[index]
         if not isinstance(order, list):
             continue
@@ -6752,6 +6778,12 @@ def normalize_after_defaults(
         fix_invalid=fix_invalid,
         q4=config_spec.cute_bf16_kv_attention_q4,
     )
+    normalize_ragged_k_sm100_config(
+        config,
+        facts=ragged_k_sm100_facts_of(config_spec),
+        fix_invalid=fix_invalid,
+        refusal=config_spec.cute_ragged_k_sm100_refusal,
+    )
     normalize_block_scaled_config(
         config,
         available=config_spec.cute_scaled_mma_available,
@@ -6783,6 +6815,9 @@ def normalize_after_defaults(
         k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
         gate_window=config_spec.tcgen05.gate_window,
         flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
+        direct_2d=config_spec.tcgen05.direct_2d_scaled_offered,
+        direct_2d_dot=config_spec.tcgen05.direct_2d_dot_format,
+        dual_b=config_spec.tcgen05.direct_2d_dual_b,
     )
     if (
         config_spec.tcgen05.gate_window
@@ -7845,6 +7880,14 @@ def cute_flat_fields(
         fields.update(workspace_search_fields(config_spec))
         if ragged_k_facts_of(config_spec) is not None:
             fields.update(ragged_k_search_fields())
+        sm100_ragged_facts = ragged_k_sm100_facts_of(config_spec)
+        if sm100_ragged_facts is not None:
+            fields.update(
+                ragged_k_sm100_search_fields(
+                    sm100_ragged_facts,
+                    lock_active=ragged_k_facts_of(config_spec) is None,
+                )
+            )
         if config_spec.matmul_facts:
             if (
                 config_spec.cute_grouped_rna_k_choices
@@ -8265,6 +8308,9 @@ def cute_flat_fields(
         assert epilogue_fragment is not None
         lookahead_fragment = config_spec.cute_mma_dag_lookahead
         assert lookahead_fragment is not None
+        chain_groups_fragment = config_spec.cute_mma_dag_chain_groups
+        if chain_groups_fragment is not None:
+            fields[MMA_DAG_CHAIN_GROUPS_KEY] = chain_groups_fragment
         fields[MMA_DAG_WARPS_KEY] = config_spec.cute_mma_dag_warps
         fields[MMA_DAG_STAGES_KEY] = config_spec.cute_mma_dag_stages
         fields[MMA_DAG_STORE_KEY] = config_spec.cute_mma_dag_store
@@ -8427,6 +8473,9 @@ def cute_flat_fields(
                 k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
                 gate_window=config_spec.tcgen05.gate_window,
                 flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
+                direct_2d=config_spec.tcgen05.direct_2d_scaled_offered,
+                direct_2d_dot=config_spec.tcgen05.direct_2d_dot_format,
+                dual_b=config_spec.tcgen05.direct_2d_dual_b,
             ).items()
         )
     elif (
@@ -8958,6 +9007,48 @@ def _inner_loop_shares(config_spec: ConfigSpec, default: int) -> dict[int, int]:
     return shares
 
 
+def reconcile_overridden_num_threads(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Fit non-overridden ``num_threads`` entries to overridden ``block_sizes``."""
+    if "block_sizes" not in overrides or "num_threads" in overrides:
+        return
+    raw_block_sizes = config.get("block_sizes")
+    raw_num_threads = config.get("num_threads")
+    if raw_block_sizes is None or raw_num_threads is None:
+        return
+    block_sizes = flattened_entries(raw_block_sizes)
+    fitted = flattened_entries(raw_num_threads)
+    if not block_sizes or not fitted:
+        return
+    from ..search_surface import RegisterRunThreadsSpec
+
+    block_size_by_id: dict[int, int] = {}
+    for i, spec in enumerate(config_spec.block_sizes):
+        if i >= len(block_sizes):
+            break
+        size = block_sizes[i]
+        if type(size) is int and size > 0:
+            block_size_by_id[spec.block_id] = size
+    changed = False
+    for i, spec in enumerate(config_spec.num_threads):
+        if i >= len(fitted):
+            break
+        if isinstance(spec, RegisterRunThreadsSpec):
+            continue
+        nt = fitted[i]
+        bs = block_size_by_id.get(spec.block_id)
+        if type(nt) is int and nt > 0 and bs is not None:
+            new_nt = fit_thread_count(nt, bs)
+            if new_nt != nt:
+                fitted[i] = new_nt
+                changed = True
+    if changed:
+        config["num_threads"] = fitted
+
+
 class CuteSearchSurface(BackendSearchSurface):
     """The CuTe backend's search surface (``CuteBackend.config_spec_extension``).
 
@@ -9202,6 +9293,7 @@ class CuteSearchSurface(BackendSearchSurface):
         )
         _keep_overridden_capture_policy(config_spec, config, overrides)
         rederive_overridden_key_clip(config_spec, config, overrides)
+        reconcile_overridden_num_threads(config_spec, config, overrides)
 
     def overrides_without_search(
         self,
@@ -9272,6 +9364,14 @@ class CuteSearchSurface(BackendSearchSurface):
             )
             and block_id not in config_spec.cute_pointwise_region_block_ids
         )
+
+    def min_search_threads(self, config_spec: ConfigSpec, block_id: int) -> int:
+        from ..search_surface import single_axis_pure_pointwise_warp_block
+
+        block = single_axis_pure_pointwise_warp_block(config_spec)
+        if block is not None and block.block_id == block_id:
+            return WARP_THREADS
+        return 1
 
     def eviction_policies(self) -> tuple[str, ...]:
         return CUTE_EVICTION_POLICIES

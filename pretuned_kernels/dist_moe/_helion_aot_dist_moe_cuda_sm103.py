@@ -1,6 +1,6 @@
 """
 Pretuned configs for ``dist_moe``: the Helion kernels of Dist-MoE's
-expert-parallel MoE layer (``benchmarks/cute/dist_moe/kernels``) on the Helion
+expert-parallel MoE layer (``helion.dist_moe.kernels``) on the Helion
 CuTe backend.
 Backend: explicit per-binding tables (``bindings/<module>.json``)
 
@@ -11,7 +11,7 @@ bindings still use their original selections. The BF16 decode W2 weight-gradient
 A/B stages following a later comparison of balanced and concentrated
 two-rank training. The other 80 bindings still use their original
 unsearched configs, 52 declared by the kernel and 28 selected by
-Helion's default. ``_dist_moe_bindings.py`` describes the tables.
+Helion's default. ``helion.dist_moe._bindings`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment
 of an argument, another scalar) has no config here: ``autotune_dist_moe``
@@ -26,12 +26,8 @@ Provides, for the entry dist_moe:
 
 from __future__ import annotations
 
-from pathlib import Path
+from helion.dist_moe._bindings import sm103_table
 
-from helion._testing import import_path
-
-_bindings = import_path(Path(__file__).with_name("_dist_moe_bindings.py"))
-
-TABLE = _bindings.Table()
+TABLE = sm103_table()
 binding_dist_moe = TABLE.find
 autotune_dist_moe = TABLE.config

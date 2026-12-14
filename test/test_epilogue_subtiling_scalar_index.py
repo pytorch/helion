@@ -24,6 +24,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 from helion._testing.triton_codegen import interpret_triton_selection
+from helion._testing.triton_codegen import (
+    skip_unless_interpreter_stores_through_descriptors,
+)
 from helion._utils import triton_is_available
 import helion.language as hl
 
@@ -190,6 +193,7 @@ def test_a_descriptor_store_with_a_slice_behind_a_scalar_stays_whole(
         config.update(indexing="tensor_descriptor", epilogue_subtile=2)
         code = bound.to_triton_code(helion.Config(**config))
     assert code.count("out_desc.store(") == 1
+    skip_unless_interpreter_stores_through_descriptors()
     out = interpret_triton_selection(
         code, args, tmp_path / f"{function.__name__}.py", monkeypatch
     )

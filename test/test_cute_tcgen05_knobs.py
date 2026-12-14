@@ -45,6 +45,8 @@ _DEFAULTS = {
     "grouped_static_reserved_sms": 0,
     "grouped_resident_ctas": None,
     "grouped_ab_tile_k": None,
+    "grouped_a_producer": None,
+    "grouped_a_warps": 0,
     "grouped_panel_alternate": None,
     "grouped_panel_ratio": None,
     "grouped_runtime_direct": False,

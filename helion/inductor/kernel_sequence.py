@@ -132,6 +132,8 @@ class GraphKernels:
         index: int,
         name: str,
         after: str | None,
+        *,
+        followed: bool = False,
     ) -> object:
         """The first call of ``kernel``, defined ``index``-th in the module as
         ``name``, timed behind the first call of kernel ``after`` where that
@@ -181,13 +183,16 @@ class GraphKernels:
                 prelude = sequence.prelude(call_args)
         # The prelude holds what it needs of the call before.
         del last
-        # A kernel that a later kernel's first call is timed behind has a
-        # successor in the graph, whose launch the kernel's release of its
-        # dependents brings forward (followed_in_sequence).
+        # A kernel that a later kernel's first call is timed behind, or that
+        # has consecutive calls of itself with no intervening launch
+        # (``followed=True``), has a successor in the graph whose launch the
+        # kernel's release of its dependents brings forward
+        # (followed_in_sequence).
         wanted = name in self.wanted
-        followed = followed_in_sequence(wanted)
+        has_successor = wanted or followed
+        followed_ctx = followed_in_sequence(has_successor)
         try:
-            with timed_behind(prelude), followed:
+            with timed_behind(prelude), followed_ctx:
                 output = kernel(*args)
         except (PreludeRefused, PreludeSearchFailed) as error:
             # The search could not time behind the call before: the provider
@@ -202,7 +207,7 @@ class GraphKernels:
                 type(error).__name__,
                 error,
             )
-            with followed_in_sequence(wanted):
+            with followed_in_sequence(has_successor):
                 output = kernel(*args)
         self.launched += 1
         # This call is kept for a prelude only while a kernel may still be
@@ -228,12 +233,15 @@ class SequencedKernel:
         module_globals: dict[str, object],
         name: str,
         after: str | None,
+        *,
+        followed: bool = False,
     ) -> None:
         self.kernel = kernel
         self.graph = graph
         self.module_globals = module_globals
         self.name = name
         self.after = after
+        self.followed = followed
         # the order in which the module defines its kernels
         self.index = graph.registered
         graph.registered += 1
@@ -242,7 +250,14 @@ class SequencedKernel:
 
     def __call__(self, *args: object) -> object:
         self.module_globals[self.name] = self.kernel
-        return self.graph.launch(self.kernel, args, self.index, self.name, self.after)
+        return self.graph.launch(
+            self.kernel,
+            args,
+            self.index,
+            self.name,
+            self.after,
+            followed=self.followed,
+        )
 
 
 def in_sequence(
@@ -250,14 +265,21 @@ def in_sequence(
     module_globals: dict[str, object],
     name: str,
     after: str | None = None,
+    *,
+    followed: bool = False,
 ) -> SequencedKernel:
     """``kernel``, defined as ``name`` in the generated module whose globals
     are ``module_globals``, wrapped for its first call, which is timed behind
-    the first call of kernel ``after`` or, None, alone (module docstring)."""
+    the first call of kernel ``after`` or, None, alone (module docstring).
+    ``followed=True`` marks a kernel with consecutive repeat calls so its
+    first call runs inside ``followed_in_sequence(True)`` even when no
+    distinct kernel names it as ``after``."""
     if after is not None and _times_in_cycles():
         # (before any binding: the setting enters the search's key, which the
         # tuner process recomputes from the settings this one sends it)
         kernel.settings.autotune_prelude_regime = "cycle"
     graph = module_globals.setdefault("_helion_graph_kernels", GraphKernels())
     assert isinstance(graph, GraphKernels)
-    return SequencedKernel(kernel, graph, module_globals, name, after)
+    return SequencedKernel(
+        kernel, graph, module_globals, name, after, followed=followed
+    )

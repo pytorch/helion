@@ -681,14 +681,18 @@ def test_cute_names_the_releasing_twin_where_the_search_flips_the_knob() -> None
     for off in (
         helion.Config(**_COLUMN_SUM),
         helion.Config(**_COLUMN_SUM, cute_pdl_release="none"),
+        helion.Config(**_COLUMN_SUM, cute_pdl_spread=True),
     ):
         twin = CuteBackend.releasing_twin(off, spec)
         assert twin is not None
-        assert twin.config == {
+        expected = {
             **off.config,
             "cute_pdl": True,
             "cute_pdl_release": "auto",
         }
+        if off.config.get("cute_pdl_spread"):
+            expected["cute_pdl_spread"] = False
+        assert twin.config == expected
         assert CuteBackend.releasing_twin(twin, spec) is None
         assert TritonBackend.releasing_twin(off, spec) is None
 

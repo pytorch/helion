@@ -176,6 +176,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         # whole-root plan over exact input metadata (a static-length one, above); its standalone launch reads no
         # device-kernel layout
         "bf16_kv_attention_sm120",
+        "ragged_k_sm100",
     }:
         return True
     if not kind.startswith("tcgen05"):
@@ -267,6 +268,11 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "bf16_kv_attention_sm120": (
         ("attn_q_idx", "attn_k_idx", "attn_v_idx"),
         ("attn_out_idx",),
+    ),
+    # 16-byte A / B operand loads and output stores (offsets and optional gather idx are element-aligned)
+    "ragged_k_sm100": (
+        ("rk_a_idx", "rk_b_idx"),
+        ("rk_out_idx",),
     ),
 }
 STAGED_OPERAND_ALIGNMENT = 16
@@ -428,7 +434,9 @@ def _compiled_dtypes(
             operands = plan.get("input_dtype")
             if operands == "cutlass.TFloat32":
                 operands = "cutlass.Float32"
-            named = [(plan.get("lhs_idx"), operands), (plan.get("rhs_idx"), operands)]
+            lhs_dtype = plan.get("a_source_dtype") or operands
+            rhs_dtype = plan.get("b_source_dtype") or operands
+            named = [(plan.get("lhs_idx"), lhs_dtype), (plan.get("rhs_idx"), rhs_dtype)]
             # a members loop's own operands: its B tensors
             # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``),
             # plus 2-CTA dual-B's second B tensor (``rhs2_idx``).
@@ -578,6 +586,7 @@ class CuteLaunchDescriptor:
     chunk_recurrence_plan: dict[str, object] | None
     sm100_recurrence_plan: dict[str, object] | None
     gdn_recurrence_plan: dict[str, object] | None
+    ragged_k_sm100_plan: dict[str, object] | None
     alias_plan: dict[str, object] | None
     # The layouts of integers that a launch is held to the element type of:
     # the position of each and the type that the kernel was compiled for
@@ -663,6 +672,9 @@ class CuteLaunchDescriptor:
             ),
             gdn_recurrence_plan=_singleton(
                 plans, "gdn_recurrence_sm100", "multiple gdn recurrence plans"
+            ),
+            ragged_k_sm100_plan=_singleton(
+                plans, "ragged_k_sm100", "multiple ragged_k_sm100 plans"
             ),
             alias_plan=_alias_plan(plans),
             held_layouts=tuple(

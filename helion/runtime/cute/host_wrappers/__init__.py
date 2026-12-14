@@ -23,6 +23,7 @@ from . import flash
 from . import gathered
 from . import mma_dag
 from . import nvfp4_attention_sm120
+from . import ragged_k_sm100
 from . import recurrences
 from . import tcgen05
 from .context import HostWrapperContext as HostWrapperContext
@@ -40,6 +41,7 @@ for _module in (
     flash,
     gathered,
     mma_dag,
+    ragged_k_sm100,
     recurrences,
     tcgen05,
 ):

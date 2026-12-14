@@ -109,7 +109,10 @@ from ...matmul_utils import cute_matmul_root_placements
 from ...memory_ops import cute_vector_strides_aligned
 from ...mma_support import cute_fp32_dot_uses_tf32
 from ...packed_matmul import contraction_axis_for_fact
+from ...pair_lane_math import has_pairable_exps_or_divisions
 from ...pdl_release import CUTE_PDL_SPREAD_KEY
+from ...ragged_k_gemm_config import ragged_k_facts_of
+from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fit_reduction_threads
 from ...reduction_lanes import walks_live_lanes
@@ -117,24 +120,36 @@ from ...register_tile_admission import register_tile_reduction_levels
 from ...staged_stores import INDEX_LIMIT
 from ...staged_stores import PACKET_BYTES
 from ...strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
+from ...strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
+from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
+from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY
+from ...strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ...strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ...strategies import TCGEN05_STRATEGY_CONFIG_KEY
 from ...strategies import TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY
+from ...strategies import Tcgen05LayoutStrategy
 from ...strategies import Tcgen05PersistenceModel
 from ...strategies import Tcgen05Strategy
 from ...sweep_values import _TRANSCENDENTAL_COST
 from ...sweep_values import MIN_SAVED_COST
 from ...sweep_values import _pure_asm_instructions
 from ...tcgen05_config import TCGEN05_GROUPED_DYNAMIC_AB4_STAGE
+from ...tcgen05_config import CuteTcgen05Config
 from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
+from ...tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
 from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+from ...tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_GATHER4
+from ...tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_LDST
+from ...tcgen05_constants import TCGEN05_GROUPED_A_WARPS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
@@ -162,11 +177,13 @@ from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+from ...tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ...tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ...tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -3586,6 +3603,17 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        # SM100-only ragged-K binds (where the legacy template ragged-K
+        # lowering does not apply, e.g. direct per-group ``hl.tile(start, end)``
+        # MoE wgrad, allocated outputs, or unpadded offsets) are seeded by
+        # ``CuteRaggedKGemmHeuristic``; emitting 100+ slow scalar collective
+        # seeds at higher priority would bury the SM100 seeds past the
+        # autotuner's initial population cap.
+        if (
+            ragged_k_sm100_facts_of(env.config_spec) is not None
+            and ragged_k_facts_of(env.config_spec) is None
+        ):
+            return False
         # Eligibility is cheap; get_seed_configs performs the placement and
         # lowering proofs once when the registry requests the candidates.
         return bool(env.config_spec.matmul_facts)
@@ -9086,6 +9114,1246 @@ def _block_size_value_reachable(
     return fragment.low <= value <= fragment.high
 
 
+def _tcgen05_grouped_worklist_carrier_bm(
+    spec: ConfigSpec, *, allow_narrow: bool = True
+) -> int | None:
+    """Logical M carrier tile for grouped worklist configs (256 by default;
+    narrower only when ``allow_narrow`` holds and axis 0 was explicitly capped
+    below 256 via ``hl.register_block_size(...)``).
+
+    Narrow carriers stay within the authored ceiling (never reopening
+    ``axis.max_size`` past ``registered_bounds[1]``) consistently across all
+    row counts when ``static_shapes`` and ``owns_every_write`` hold."""
+    if _block_size_value_reachable(spec, 0, TCGEN05_TWO_CTA_BLOCK_M):
+        return TCGEN05_TWO_CTA_BLOCK_M
+    if (
+        allow_narrow
+        and spec.block_sizes
+        and spec.block_sizes[0].registered_bounds is not None
+        and spec.block_sizes[0].registered_bounds[1] < TCGEN05_TWO_CTA_BLOCK_M
+    ):
+        for candidate in (TCGEN05_ONE_CTA_MAX_BLOCK_M, 64, 32):
+            if _block_size_value_reachable(spec, 0, candidate):
+                return candidate
+    return None
+
+
+def _tcgen05_grouped_worklist_carrier_bn(
+    spec: ConfigSpec, *, allow_narrow: bool = True
+) -> int | None:
+    """Logical N carrier tile for grouped worklist configs (128, or 64 when
+    ``allow_narrow`` holds, axis 0 was explicitly capped below 256, and axis 1
+    was explicitly registered with 128 unreachable, e.g. N=2880)."""
+    if _block_size_value_reachable(spec, 1, 128):
+        return 128
+    if (
+        allow_narrow
+        and len(spec.block_sizes) >= 2
+        and spec.block_sizes[0].registered_bounds is not None
+        and spec.block_sizes[0].registered_bounds[1] < TCGEN05_TWO_CTA_BLOCK_M
+        and spec.block_sizes[1].registered_bounds is not None
+        and _block_size_value_reachable(spec, 1, 64)
+    ):
+        return 64
+    return None
+
+
+def _with_grouped_worklist_carrier_bm(
+    configs: Sequence[Config],
+    carrier_bm: int,
+    carrier_bn: int = 128,
+) -> list[Config]:
+    """Rewrite ``block_sizes[0:2]`` on grouped worklist configs to the
+    reachable carrier tile ``(carrier_bm, carrier_bn)``."""
+    if carrier_bm == TCGEN05_TWO_CTA_BLOCK_M and carrier_bn == 128:
+        return list(configs)
+    rewritten: list[Config] = []
+    for config in configs:
+        if (
+            config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ):
+            rewritten.append(config)
+            continue
+        block_sizes = config.config.get("block_sizes")
+        if (
+            isinstance(block_sizes, list)
+            and len(block_sizes) >= 2
+            and (block_sizes[0] != carrier_bm or block_sizes[1] != carrier_bn)
+        ):
+            updated = deepcopy(config)
+            bs = cast("list[int]", updated.config["block_sizes"])
+            bs[0] = carrier_bm
+            bs[1] = carrier_bn
+            rewritten.append(updated)
+        else:
+            rewritten.append(config)
+    return rewritten
+
+
+def _tcgen05_grouped_dual_b_seeds(
+    spec: ConfigSpec,
+    analysis: Tcgen05GroupedWorklistAnalysis,
+    *,
+    capacity_bytes: int,
+) -> list[Config]:
+    """Table-driven M,N worklist seeds for grouped dual-B shared-A kernels."""
+    hints = analysis.seed_facts
+    carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+    carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
+    if not all(
+        _block_size_value_reachable(spec, index, size)
+        for index, size in enumerate((carrier_bm, carrier_bn, 64))
+    ):
+        return []
+    output_dtype_bytes = (
+        analysis.output_dtype.itemsize if analysis.output_dtype is not None else 2
+    )
+    groups = max(hints.groups_hint, 1)
+    avg_rows = hints.packed_m_hint / groups
+    # Table entries: (cluster_m, cluster_n, source_m, mma_n, c_stages)
+    # 1-CTA M,N source_m=64 uses 16x256b T2R where lanes do not own single
+    # rows, so dual-B epilogues with aux loads omit smt=64.
+    one_cta_entries: tuple[tuple[int, int, int, int, int], ...] = (
+        (
+            (1, 1, 128, 256, 2),
+            (1, 1, 128, 128, 2),
+        )
+        if analysis.grouped_epilogue_has_aux
+        else (
+            (1, 1, 64, 128, 2),
+            (1, 1, 64, 256, 2),
+            (1, 1, 128, 256, 2),
+            (1, 1, 128, 128, 2),
+        )
+    )
+    two_cta_entries: tuple[tuple[int, int, int, int, int], ...] = (
+        (2, 1, 256, 256, 2),
+        (2, 2, 256, 256, 2),
+        (2, 1, 256, 128, 2),
+        (2, 2, 256, 128, 2),
+    )
+    ordered = (
+        (*one_cta_entries, *two_cta_entries)
+        if avg_rows <= 160.0
+        else (*two_cta_entries, *one_cta_entries)
+    )
+    out: list[Config] = []
+    for cm, cn, smt, mma_n, c_stages in ordered:
+        if cn == 2 and hints.n_hint % (mma_n * 2) != 0:
+            continue
+        stages = TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
+        while stages >= 2 and (
+            tcgen05_grouped_worklist_smem_bytes(
+                group_count=groups,
+                device_split_sizes=True,
+                sched_stage_count=2,
+                bm=smt,
+                bn=mma_n,
+                bk=64,
+                dtype_bytes=2,
+                ab_stages=stages,
+                acc_stages=2,
+                c_stages=c_stages,
+                cluster_m=cm,
+                output_dtype_bytes=output_dtype_bytes,
+                orientation="mn",
+                output_staging=analysis.output_staging,
+                grouped_dual_b=True,
+                a_alignment=1024 if analysis.a_gather_required else 128,
+            )
+            > capacity_bytes
+        ):
+            stages -= 1
+        if stages < 2:
+            continue
+        cfg: dict[str, object] = {
+            "block_sizes": [carrier_bm, carrier_bn, 64],
+            "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+            TCGEN05_GROUPED_MODE_CONFIG_KEY: TCGEN05_GROUPED_MODE_WORKLIST_NM,
+            "tcgen05_grouped_worklist_orientation": "mn",
+            TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY: smt,
+            TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY: mma_n,
+            "tcgen05_cluster_m": cm,
+            "tcgen05_cluster_n": cn,
+            "tcgen05_ab_stages": stages,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": c_stages,
+            TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY: 2 if cm == 1 else 1,
+        }
+        if cm == 1:
+            cfg[TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY] = False
+        out.append(Config(**cast("Any", cfg)))
+    return dedupe_configs(out)
+
+
+_TCGEN05_GROUPED_SMALL_GROUP_AVG_ROWS = 160.0
+
+
+def _emit_one_cta_mn_gather_seeds(
+    base_cfg: Config,
+    tile_warps: Sequence[tuple[int, Sequence[int]]],
+    *,
+    groups_hint: int,
+    capacity_bytes: int,
+) -> list[Config]:
+    """Emit compact 1-CTA M,N ``mma_n=256`` seeds for gathered/prologued A."""
+    emitted: list[Config] = []
+    for d_smt, d_warps_list in tile_warps:
+        d_ab = 6
+        if capacity_bytes > 0:
+            while d_ab >= 2 and (
+                tcgen05_grouped_worklist_smem_bytes(
+                    group_count=max(groups_hint, 1),
+                    device_split_sizes=True,
+                    sched_stage_count=2,
+                    bm=d_smt,
+                    bn=256,
+                    bk=64,
+                    dtype_bytes=2,
+                    ab_stages=d_ab,
+                    acc_stages=2,
+                    c_stages=2,
+                    cluster_m=1,
+                    orientation="mn",
+                    a_alignment=1024,
+                )
+                > capacity_bytes
+            ):
+                d_ab -= 1
+        if d_ab < 2:
+            continue
+        for d_w in d_warps_list:
+            dc = deepcopy(base_cfg)
+            dc.config.update(
+                {
+                    "tcgen05_cluster_m": 1,
+                    "tcgen05_cluster_n": 1,
+                    TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY: d_smt,
+                    "tcgen05_grouped_worklist_mma_n": 256,
+                    "tcgen05_ab_stages": d_ab,
+                    "tcgen05_acc_stages": 2,
+                    "tcgen05_c_stages": 2,
+                    TCGEN05_GROUPED_A_WARPS_CONFIG_KEY: d_w,
+                    TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY: False,
+                }
+            )
+            dc.config.pop(TCGEN05_CONSUMER_REGS_CONFIG_KEY, None)
+            dc.config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY, None)
+            emitted.append(dc)
+            if d_w == d_warps_list[0]:
+                emitted.append(_make_grouped_mailbox_clc_seed(dc))
+    return emitted
+
+
+def _emit_one_cta_bk128_decode_seeds(
+    copy_cfg: Config,
+    *,
+    state: CuteTcgen05Config | None,
+    a_warps: int,
+    avg_rows: float,
+    b_major: str,
+    k_hint: int,
+    n_hint: int,
+    groups_hint: int,
+    capacity_bytes: int,
+    mn_full_allocation_supported: bool,
+) -> list[Config]:
+    """Emit compact 1-CTA M,N 64x128 BK=128 decode seeds (static + CLC) when
+    ``block_k`` admits 128 on deep-K K-major binds."""
+    if (
+        avg_rows > 64.0
+        or b_major != "k"
+        or k_hint < 128
+        or k_hint % 128 != 0
+        or (n_hint > 0 and n_hint % 128 != 0)
+        or state is None
+    ):
+        return []
+    k_idx = facts._direct_entry_k_block_index(state)
+    if k_idx is None:
+        return []
+    k_frag = cast(
+        "BlockSizeFragment",
+        state.config_spec.block_sizes[k_idx]._fragment(state.config_spec),
+    )
+    base_bs = copy_cfg.config.get("block_sizes")
+    if (
+        not isinstance(base_bs, list)
+        or k_idx >= len(base_bs)
+        or not (k_frag.low <= 128 <= k_frag.high)
+    ):
+        return []
+    bk128_ab = 4
+    if capacity_bytes > 0:
+        while bk128_ab >= 2 and (
+            tcgen05_grouped_worklist_smem_bytes(
+                group_count=max(groups_hint, 1),
+                device_split_sizes=True,
+                sched_stage_count=2,
+                bm=64,
+                bn=128,
+                bk=128,
+                dtype_bytes=2,
+                ab_stages=bk128_ab,
+                acc_stages=2,
+                c_stages=2,
+                cluster_m=1,
+                orientation="mn",
+                a_alignment=1024,
+            )
+            > capacity_bytes
+        ):
+            bk128_ab -= 1
+    if bk128_ab < 2:
+        return []
+    bk128_cfg = deepcopy(copy_cfg)
+    bk128_bs = list(base_bs)
+    bk128_bs[k_idx] = 128
+    bk128_cfg.config.update(
+        {
+            "block_sizes": bk128_bs,
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY: 64,
+            "tcgen05_grouped_worklist_mma_n": 128,
+            "tcgen05_ab_stages": bk128_ab,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            TCGEN05_GROUPED_A_WARPS_CONFIG_KEY: a_warps,
+            TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY: False,
+        }
+    )
+    bk128_cfg.config.pop(TCGEN05_CONSUMER_REGS_CONFIG_KEY, None)
+    if mn_full_allocation_supported:
+        bk128_cfg.config[TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY] = True
+    else:
+        bk128_cfg.config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY, None)
+    return [bk128_cfg, _make_grouped_mailbox_clc_seed(bk128_cfg)]
+
+
+def _tcgen05_grouped_a_gather_seeds(
+    seeds: Sequence[Config],
+    *,
+    has_prologue: bool = False,
+    is_dual_b: bool = False,
+    b_major: str = "k",
+    n_hint: int = 0,
+    k_hint: int = 0,
+    groups_hint: int = 1,
+    packed_m_hint: int = 0,
+    capacity_bytes: int = 0,
+    nm_deep_ring_allowed: bool = True,
+    mn_full_allocation_supported: bool = False,
+    device_mn_swizzle_supported: bool = False,
+    state: CuteTcgen05Config | None = None,
+) -> list[Config]:
+    """Attach gathered-A / pointwise-prologue producer knobs (``cpasync`` /
+    ``gather4`` / ``ldst``), wide-N (``mma_n=512``), cooperative N-cluster
+    (``cluster_n=2``), and compact 1-CTA M,N gather seeds."""
+    from ...cute_mma import _tcgen05_full_allocation_b_index_domain
+    from ...device_state import Tcgen05Orientation
+    from ...tcgen05.grouped_a_producer import grouped_a_producer_kind_supported
+
+    out: list[Config] = []
+    wide_priority: list[Config] = []
+    decode_priority: list[Config] = []
+    decode_1cta_emitted = False
+    avg_rows = (
+        packed_m_hint / groups_hint if groups_hint > 0 and packed_m_hint > 0 else 256.0
+    )
+    decode_regime = avg_rows <= 64.0
+    forbid_wide_n = bool(state is not None and state.grouped_scatter_add)
+    forbid_one_cta_m64 = bool(
+        state is not None
+        and state.grouped_epilogue
+        and (not state.grouped_dual_b or state.grouped_epilogue_has_aux)
+    )
+    # ``mn_full_allocation_supported`` verifies the shared purity/contiguous-A
+    # preconditions; add the 1-CTA N,M K-major W domain and divisibility checks
+    # matching ``cute_mma``'s ``tcgen05_grouped_full_allocation_a`` proof.
+    nm_1cta_imm_w = (
+        not has_prologue
+        and not is_dual_b
+        and b_major == "k"
+        and mn_full_allocation_supported
+        and n_hint > 0
+        and n_hint % 128 == 0
+        and k_hint > 0
+        and _tcgen05_full_allocation_b_index_domain(
+            max(groups_hint, 1) * n_hint, k_hint, 128
+        )
+    )
+
+    def _fit_ab(
+        *,
+        bm: int,
+        bn: int,
+        n_subtiles: int,
+        coop: bool,
+        epi_tile: tuple[int, int] | None = None,
+        cluster_m: int = 2,
+        cluster_n: int = 1,
+        c_stages: int = 2,
+        sched_stage_count: int = 1,
+        candidates: Sequence[int] = (4, 3, 2),
+    ) -> int | None:
+        if capacity_bytes <= 0:
+            return candidates[0]
+        decoupled_a = (
+            (not has_prologue) and cluster_m == 2 and cluster_n == 1 and not coop
+        )
+        cta_rows = bm // cluster_m
+        pre_rows_cta = (
+            cta_rows
+            if (decoupled_a and sched_stage_count >= 2 and cta_rows % 32 == 0)
+            else 0
+        )
+        for ab in candidates:
+            if (
+                tcgen05_grouped_worklist_smem_bytes(
+                    group_count=max(groups_hint, 1),
+                    device_split_sizes=True,
+                    sched_stage_count=sched_stage_count,
+                    bm=bm,
+                    bn=bn,
+                    bk=64,
+                    dtype_bytes=2,
+                    ab_stages=ab,
+                    acc_stages=2,
+                    c_stages=c_stages,
+                    cluster_m=cluster_m,
+                    orientation="mn",
+                    epi_tile_shape=epi_tile,
+                    n_subtile_count=n_subtiles,
+                    grouped_a_coop=coop,
+                    decoupled_a_pipeline=decoupled_a,
+                    pre_rows_cta_rows=pre_rows_cta,
+                    a_alignment=1024,
+                )
+                <= capacity_bytes
+            ):
+                return ab
+        return None
+
+    def _make_wide_seed(
+        base_cfg: Config, *, cn: int, ab_st: int, epi32: bool
+    ) -> Config:
+        cand = deepcopy(base_cfg)
+        cand.config.update(
+            {
+                "tcgen05_grouped_worklist_mma_n": 512,
+                "tcgen05_cluster_n": cn,
+                "tcgen05_ab_stages": ab_st,
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": 2,
+            }
+        )
+        if epi32:
+            cand.config.update(
+                {
+                    TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value,
+                    TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY: 128,
+                    TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY: 32,
+                    TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY: 32,
+                }
+            )
+        return cand
+
+    def _append_wide_clc(
+        bucket: list[Config], base_cfg: Config, ab_val: int, *, epi32: bool
+    ) -> None:
+        w_clc = _make_grouped_mailbox_clc_seed(
+            _make_wide_seed(base_cfg, cn=1, ab_st=ab_val, epi32=epi32)
+        )
+        bucket.append(w_clc)
+        if device_mn_swizzle_supported:
+            w_clc_swz = deepcopy(w_clc)
+            w_clc_swz.config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = 8
+            bucket.append(w_clc_swz)
+
+    for seed in seeds:
+        cfg = seed.config
+        if cfg.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM:
+            continue
+        if any(
+            cfg.get(k)
+            for k in (
+                TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY,
+                TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY,
+                TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY,
+                TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY,
+                TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY,
+            )
+        ):
+            continue
+        orient_raw = cfg.get("tcgen05_grouped_worklist_orientation", "nm")
+        orientation = (
+            Tcgen05Orientation.MN if orient_raw == "mn" else Tcgen05Orientation.NM
+        )
+        smt = cfg.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY, 224)
+        cluster_m = cfg.get("tcgen05_cluster_m", 1)
+        block_sizes = cfg.get("block_sizes")
+        if (
+            not isinstance(smt, int)
+            or not isinstance(cluster_m, int)
+            or not isinstance(block_sizes, list)
+            or len(block_sizes) < 3
+            or not isinstance(block_sizes[2], int)
+        ):
+            continue
+        bk = block_sizes[2]
+        mma_n = cfg.get("tcgen05_grouped_worklist_mma_n")
+        mn_wide_n = (
+            orientation is Tcgen05Orientation.MN
+            and isinstance(mma_n, int)
+            and mma_n >= 192
+        )
+        if has_prologue:
+            warp_list = (8, 4) if (cluster_m != 2 or mn_wide_n) else (16, 8, 4)
+            variants: list[tuple[str, int]] = [
+                (TCGEN05_GROUPED_A_PRODUCER_LDST, w) for w in warp_list
+            ]
+        elif orientation is Tcgen05Orientation.NM and cluster_m == 1 and smt <= 64:
+            variants = [
+                (TCGEN05_GROUPED_A_PRODUCER_GATHER4, 0),
+                (TCGEN05_GROUPED_A_PRODUCER_CPASYNC, 4),
+            ]
+        elif cluster_m == 2:
+            variants = [
+                (TCGEN05_GROUPED_A_PRODUCER_CPASYNC, 8),
+                (TCGEN05_GROUPED_A_PRODUCER_CPASYNC, 4),
+                *(
+                    [(TCGEN05_GROUPED_A_PRODUCER_CPASYNC, 16)]
+                    if smt in (128, 256) and not mn_wide_n
+                    else []
+                ),
+            ]
+        else:
+            variants = [
+                (TCGEN05_GROUPED_A_PRODUCER_CPASYNC, 4),
+                *(
+                    [(TCGEN05_GROUPED_A_PRODUCER_GATHER4, 0)]
+                    if orientation is Tcgen05Orientation.NM
+                    else []
+                ),
+            ]
+
+        for kind, warps in variants:
+            if not grouped_a_producer_kind_supported(
+                kind,
+                orientation=orientation,
+                source_m_tile=smt,
+                cluster_m=cluster_m,
+                bk=bk,
+                num_a_warps=warps,
+                has_prologue=has_prologue,
+            ):
+                continue
+            copy_cfg = deepcopy(seed)
+            copy_cfg.config[TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY] = kind
+            if warps:
+                copy_cfg.config[TCGEN05_GROUPED_A_WARPS_CONFIG_KEY] = warps
+            else:
+                copy_cfg.config.pop(TCGEN05_GROUPED_A_WARPS_CONFIG_KEY, None)
+            if orientation is Tcgen05Orientation.NM:
+                if cluster_m == 1 and nm_1cta_imm_w:
+                    copy_cfg.config[TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY] = True
+                else:
+                    copy_cfg.config.pop(
+                        TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY, None
+                    )
+            ab_st = copy_cfg.config.get("tcgen05_ab_stages")
+            if (
+                orientation is Tcgen05Orientation.NM
+                and cluster_m == 1
+                and kind == TCGEN05_GROUPED_A_PRODUCER_GATHER4
+                and nm_deep_ring_allowed
+                and smt <= 32
+                and isinstance(ab_st, int)
+                and ab_st < 8
+            ):
+                # Validate against normalization's exact footprint check (which
+                # includes output_dtype_bytes, sched_stage_count, and alignment)
+                # so an FP32 output or high group count never exceeds SMEM.
+                probe_cfg = dict(copy_cfg.config)
+                probe_cfg["tcgen05_ab_stages"] = 8
+                fits_8 = (
+                    not smem.grouped_worklist_nm_ring_exceeds_footprint(
+                        state, probe_cfg
+                    )
+                    if state is not None
+                    else (
+                        capacity_bytes <= 0
+                        or tcgen05_grouped_worklist_smem_bytes(
+                            group_count=max(groups_hint, 1),
+                            device_split_sizes=True,
+                            sched_stage_count=1,
+                            bm=128,
+                            bn=smt,
+                            bk=bk,
+                            dtype_bytes=2,
+                            ab_stages=8,
+                            acc_stages=2,
+                            c_stages=2,
+                            cluster_m=1,
+                            orientation="nm",
+                            b_alignment=1024,
+                        )
+                        <= capacity_bytes
+                    )
+                )
+                if fits_8:
+                    ab_st = 8
+                    copy_cfg.config["tcgen05_ab_stages"] = ab_st
+            if has_prologue and isinstance(ab_st, int) and ab_st > 4 and smt >= 128:
+                ab_st -= 1
+                copy_cfg.config["tcgen05_ab_stages"] = ab_st
+            elif (
+                not has_prologue
+                and isinstance(ab_st, int)
+                and ab_st > 2
+                and orientation is Tcgen05Orientation.MN
+                and isinstance(mma_n, int)
+                and capacity_bytes > 0
+            ):
+                # Gathered-A aligns sA to 1024 B (SW128); clamp ab_stages to
+                # the deepest ring that fits the exact per-CTA SMEM budget.
+                raw_c_st = copy_cfg.config.get("tcgen05_c_stages", 2)
+                seed_c_st = (
+                    raw_c_st if isinstance(raw_c_st, int) and raw_c_st > 0 else 2
+                )
+                raw_sched_st = copy_cfg.config.get("tcgen05_sched_stage_count")
+                seed_sched_st = (
+                    raw_sched_st
+                    if isinstance(raw_sched_st, int) and raw_sched_st > 0
+                    else (2 if cluster_m == 1 else 1)
+                )
+                fitted_ab = _fit_ab(
+                    bm=smt,
+                    bn=mma_n,
+                    n_subtiles=1,
+                    coop=False,
+                    cluster_m=cluster_m,
+                    c_stages=seed_c_st,
+                    sched_stage_count=seed_sched_st,
+                    candidates=range(ab_st, 1, -1),
+                )
+                if fitted_ab is not None and fitted_ab < ab_st:
+                    ab_st = fitted_ab
+                    copy_cfg.config["tcgen05_ab_stages"] = ab_st
+            if (
+                orientation is Tcgen05Orientation.NM
+                and not nm_deep_ring_allowed
+                and isinstance(ab_st, int)
+                and ab_st > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+            ):
+                copy_cfg.config["tcgen05_ab_stages"] = (
+                    TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+                )
+            cn_cur = copy_cfg.config.get("tcgen05_cluster_n", 1)
+            is_mn_2cta_256 = (
+                orientation is Tcgen05Orientation.MN
+                and cluster_m == 2
+                and smt == 256
+                and bk == 64
+                and mma_n == 256
+            )
+            cpasync_mn_2cta_256 = (
+                not has_prologue
+                and not is_dual_b
+                and kind == TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+                and is_mn_2cta_256
+                and cn_cur == 1
+                and warps in (8, 4)
+            )
+            if cpasync_mn_2cta_256 and mn_full_allocation_supported:
+                copy_cfg.config[TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY] = True
+            out.append(copy_cfg)
+
+            if cpasync_mn_2cta_256:
+                clc_256 = _make_grouped_mailbox_clc_seed(copy_cfg)
+                clc_sched_st = TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
+                if isinstance(ab_st, int) and ab_st > 2 and capacity_bytes > 0:
+                    raw_clc_c = clc_256.config.get("tcgen05_c_stages", 2)
+                    clc_c_st = (
+                        raw_clc_c if isinstance(raw_clc_c, int) and raw_clc_c > 0 else 2
+                    )
+                    fitted_clc = _fit_ab(
+                        bm=smt,
+                        bn=256,
+                        n_subtiles=1,
+                        coop=False,
+                        cluster_m=cluster_m,
+                        c_stages=clc_c_st,
+                        sched_stage_count=clc_sched_st,
+                        candidates=range(ab_st, 1, -1),
+                    )
+                    if fitted_clc is not None and fitted_clc < ab_st:
+                        clc_256.config["tcgen05_ab_stages"] = fitted_clc
+                out.append(clc_256)
+                # Whenever the default (128, 64) C-ring forces 256x256 static or
+                # 4-stage CLC below ab_stages=6 (e.g. E>=32 under 4-stage CLC),
+                # narrowing epi_tile to (128, 32) saves 16 KiB and recovers
+                # ab_stages=6 with 4-stage CLC (and c_stages=3 for short K).
+                clc_ab_st = clc_256.config.get("tcgen05_ab_stages", ab_st)
+                if (
+                    isinstance(clc_ab_st, int)
+                    and clc_ab_st < 6
+                    and capacity_bytes > 0
+                    and warps == 8
+                ):
+                    ab_e32_256 = _fit_ab(
+                        bm=smt,
+                        bn=256,
+                        n_subtiles=1,
+                        coop=False,
+                        epi_tile=(128, 32),
+                        cluster_m=cluster_m,
+                        c_stages=2,
+                        sched_stage_count=clc_sched_st,
+                        candidates=range(6, clc_ab_st, -1),
+                    )
+                    if ab_e32_256 is not None:
+                        e32_256 = deepcopy(copy_cfg)
+                        e32_256.config.update(
+                            {
+                                "tcgen05_ab_stages": ab_e32_256,
+                                "tcgen05_c_stages": 2,
+                                TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: (
+                                    Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value
+                                ),
+                                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY: 128,
+                                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY: 32,
+                                TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY: 32,
+                            }
+                        )
+                        out.append(e32_256)
+                        e32_256_clc = _make_grouped_mailbox_clc_seed(e32_256)
+                        out.append(e32_256_clc)
+                        if device_mn_swizzle_supported:
+                            e32_256_clc_swz = deepcopy(e32_256_clc)
+                            e32_256_clc_swz.config[
+                                TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
+                            ] = 8
+                            out.append(e32_256_clc_swz)
+                        if (
+                            0 < k_hint <= 512
+                            and _fit_ab(
+                                bm=smt,
+                                bn=256,
+                                n_subtiles=1,
+                                coop=False,
+                                epi_tile=(128, 32),
+                                cluster_m=cluster_m,
+                                c_stages=3,
+                                sched_stage_count=clc_sched_st,
+                                candidates=(ab_e32_256,),
+                            )
+                            is not None
+                        ):
+                            e32_256_c3 = deepcopy(e32_256_clc)
+                            e32_256_c3.config["tcgen05_c_stages"] = 3
+                            if device_mn_swizzle_supported:
+                                e32_256_c3.config[
+                                    TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
+                                ] = 8
+                            out.append(e32_256_c3)
+                            e32_256_c3_aw4 = deepcopy(e32_256_c3)
+                            e32_256_c3_aw4.config[
+                                TCGEN05_GROUPED_A_WARPS_CONFIG_KEY
+                            ] = 4
+                            out.append(e32_256_c3_aw4)
+                if not forbid_wide_n and (n_hint <= 0 or n_hint >= 512):
+                    ab_std = _fit_ab(bm=256, bn=256, n_subtiles=2, coop=False)
+                    ab_e32 = _fit_ab(
+                        bm=256,
+                        bn=256,
+                        n_subtiles=2,
+                        coop=False,
+                        epi_tile=(128, 32),
+                    )
+                    ab_std_clc = _fit_ab(
+                        bm=256,
+                        bn=256,
+                        n_subtiles=2,
+                        coop=False,
+                        sched_stage_count=clc_sched_st,
+                    )
+                    ab_e32_clc = _fit_ab(
+                        bm=256,
+                        bn=256,
+                        n_subtiles=2,
+                        coop=False,
+                        epi_tile=(128, 32),
+                        sched_stage_count=clc_sched_st,
+                    )
+                    target_bucket = wide_priority if warps == 8 else out
+
+                    if ab_e32 is not None and (ab_std is None or ab_e32 > ab_std):
+                        target_bucket.append(
+                            _make_wide_seed(copy_cfg, cn=1, ab_st=ab_e32, epi32=True)
+                        )
+                    if ab_e32_clc is not None and (
+                        ab_std_clc is None or ab_e32_clc > ab_std_clc
+                    ):
+                        _append_wide_clc(
+                            target_bucket, copy_cfg, ab_e32_clc, epi32=True
+                        )
+                    if ab_std is not None:
+                        target_bucket.append(
+                            _make_wide_seed(copy_cfg, cn=1, ab_st=ab_std, epi32=False)
+                        )
+                    if ab_std_clc is not None:
+                        _append_wide_clc(
+                            target_bucket, copy_cfg, ab_std_clc, epi32=False
+                        )
+            if (
+                not has_prologue
+                and not is_dual_b
+                and not decode_1cta_emitted
+                and kind == TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+                and is_mn_2cta_256
+                and warps == 8
+                and cn_cur == 1
+            ):
+                decode_1cta_emitted = True
+                cpasync_1cta_tiles = (
+                    ((128, (8, 4)),)
+                    if forbid_one_cta_m64
+                    else ((128, (8, 4)), (64, (8, 4)))
+                )
+                decode_priority.extend(
+                    _emit_one_cta_mn_gather_seeds(
+                        copy_cfg,
+                        cpasync_1cta_tiles,
+                        groups_hint=groups_hint,
+                        capacity_bytes=capacity_bytes,
+                    )
+                )
+                # Deep-K decode regimes (small avg rows per group with K divisible
+                # by 128) benefit from a compact 1-CTA 64x128 BK=128 tile
+                # (cpasync aw=4, ldst prologue aw=16) that halves K-loop steps
+                # and matches 1-CTA [64, 128, 128] library schedules.
+                if not forbid_one_cta_m64:
+                    decode_priority.extend(
+                        _emit_one_cta_bk128_decode_seeds(
+                            copy_cfg,
+                            state=state,
+                            a_warps=4,
+                            avg_rows=avg_rows,
+                            b_major=b_major,
+                            k_hint=k_hint,
+                            n_hint=n_hint,
+                            groups_hint=groups_hint,
+                            capacity_bytes=capacity_bytes,
+                            mn_full_allocation_supported=mn_full_allocation_supported,
+                        )
+                    )
+            if (
+                has_prologue
+                and not is_dual_b
+                and kind == TCGEN05_GROUPED_A_PRODUCER_LDST
+                and is_mn_2cta_256
+                and warps in (8, 4)
+            ):
+                if cn_cur == 1 and (n_hint <= 0 or -(-n_hint // 256) % 2 == 0):
+                    base_ab = int(
+                        cast("int", copy_cfg.config.get("tcgen05_ab_stages", 4))
+                    )
+                    coop_ab = _fit_ab(
+                        bm=256,
+                        bn=256,
+                        n_subtiles=1,
+                        coop=True,
+                        candidates=range(base_ab, 1, -1),
+                    )
+                    if coop_ab is not None:
+                        coop_256 = deepcopy(copy_cfg)
+                        coop_256.config.update(
+                            {
+                                "tcgen05_cluster_n": 2,
+                                "tcgen05_c_stages": 2,
+                                "tcgen05_ab_stages": coop_ab,
+                            }
+                        )
+                        out.append(coop_256)
+                if not forbid_wide_n and (n_hint <= 0 or n_hint >= 512):
+                    target_bucket = wide_priority if warps == 8 else out
+                    cn_modes: list[tuple[int, bool]] = []
+                    if cn_cur == 1:
+                        cn_modes.append((1, False))
+                    if n_hint <= 0 or -(-n_hint // 512) % 2 == 0:
+                        cn_modes.append((2, True))
+                    for cn_val, is_coop in cn_modes:
+                        ab_std = _fit_ab(
+                            bm=256,
+                            bn=256,
+                            n_subtiles=2,
+                            coop=is_coop,
+                            cluster_n=cn_val,
+                        )
+                        ab_e32 = _fit_ab(
+                            bm=256,
+                            bn=256,
+                            n_subtiles=2,
+                            coop=is_coop,
+                            epi_tile=(128, 32),
+                            cluster_n=cn_val,
+                        )
+                        if ab_e32 is not None and (ab_std is None or ab_e32 > ab_std):
+                            target_bucket.append(
+                                _make_wide_seed(
+                                    copy_cfg, cn=cn_val, ab_st=ab_e32, epi32=True
+                                )
+                            )
+                        if ab_std is not None:
+                            target_bucket.append(
+                                _make_wide_seed(
+                                    copy_cfg, cn=cn_val, ab_st=ab_std, epi32=False
+                                )
+                            )
+                if not decode_1cta_emitted and cn_cur == 1 and warps == 8:
+                    decode_1cta_emitted = True
+                    ldst_1cta_tiles = (
+                        ((128, (8,)),)
+                        if forbid_one_cta_m64
+                        else ((64, (16, 8)), (128, (8,)))
+                    )
+                    decode_priority.extend(
+                        _emit_one_cta_mn_gather_seeds(
+                            copy_cfg,
+                            ldst_1cta_tiles,
+                            groups_hint=groups_hint,
+                            capacity_bytes=capacity_bytes,
+                        )
+                    )
+                    if not forbid_one_cta_m64:
+                        decode_priority.extend(
+                            _emit_one_cta_bk128_decode_seeds(
+                                copy_cfg,
+                                state=state,
+                                a_warps=16,
+                                avg_rows=avg_rows,
+                                b_major=b_major,
+                                k_hint=k_hint,
+                                n_hint=n_hint,
+                                groups_hint=groups_hint,
+                                capacity_bytes=capacity_bytes,
+                                mn_full_allocation_supported=mn_full_allocation_supported,
+                            )
+                        )
+
+    if decode_regime or (
+        not has_prologue and avg_rows <= _TCGEN05_GROUPED_SMALL_GROUP_AVG_ROWS
+    ):
+        ordered = [*decode_priority, *out, *wide_priority]
+    else:
+        ordered = [*wide_priority, *out, *decode_priority]
+    return dedupe_configs(ordered)
+
+
+def _make_grouped_mailbox_clc_seed(seed: Config) -> Config:
+    """Return a ``GROUPED_MAILBOX`` dynamic CLC twin of a device-offset grouped seed."""
+    clc = deepcopy(seed)
+    sched_stages = (
+        2
+        if seed.config.get("tcgen05_cluster_m", 1) == 1
+        else TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
+    )
+    clc.config.update(
+        {
+            TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                Tcgen05PersistenceModel.CLC_PERSISTENT.value
+            ),
+            TCGEN05_STRATEGY_CONFIG_KEY: (
+                Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+            ),
+            TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
+            TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY: sched_stages,
+            "cute_pdl": True,
+        }
+    )
+    clc.config.pop(TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY, None)
+    clc.config.pop(TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY, None)
+    return clc
+
+
+def _tcgen05_grouped_epilogue_mn_seeds(
+    seeds: Sequence[Config],
+    *,
+    group_count: int,
+    packed_m_hint: int,
+    n_hint: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+    output_staging: str,
+    mn_full_allocation_supported: bool = False,
+) -> list[Config]:
+    """Emit 1-CTA M,N (``128x128`` / ``128x256``), immutable-B, and
+    ``GROUPED_MAILBOX`` CLC seeds for grouped pointwise epilogue and
+    scatter-add worklists."""
+    extra: list[Config] = []
+    clc_seen: set[tuple[int, int, int]] = set()
+    mn_template: Config | None = None
+    for seed in seeds:
+        cfg = seed.config
+        if (
+            cfg.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM
+            or cfg.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
+            or cfg.get("tcgen05_cluster_n", 1) != 1
+        ):
+            continue
+        if mn_template is None:
+            mn_template = seed
+        cm = cfg.get("tcgen05_cluster_m", 1)
+        smt = cfg.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY)
+        mma_n = cfg.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY)
+        if (
+            isinstance(cm, int)
+            and isinstance(smt, int)
+            and isinstance(mma_n, int)
+            and (cm, smt, mma_n) not in clc_seen
+        ):
+            clc_seen.add((cm, smt, mma_n))
+            base = deepcopy(seed)
+            if mn_full_allocation_supported:
+                base.config[TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY] = True
+                extra.append(base)
+            extra.append(_make_grouped_mailbox_clc_seed(base))
+    if mn_template is None:
+        return extra
+    avg_rows = (
+        packed_m_hint / group_count if packed_m_hint > 0 and group_count > 0 else 0.0
+    )
+    if packed_m_hint > 0 and avg_rows > 128.0:
+        return extra
+    for mma_n in (128, 256):
+        if n_hint > 0 and n_hint < mma_n:
+            continue
+        c_st = 2
+        best_ab: int | None = None
+        for cand_ab in range(8, 1, -1):
+            if (
+                capacity_bytes <= 0
+                or tcgen05_grouped_worklist_smem_bytes(
+                    group_count=max(group_count, 1),
+                    device_split_sizes=True,
+                    sched_stage_count=2,
+                    bm=128,
+                    bn=mma_n,
+                    bk=64,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    ab_stages=cand_ab,
+                    acc_stages=2,
+                    c_stages=c_st,
+                    cluster_m=1,
+                    orientation="mn",
+                    output_staging=output_staging,
+                )
+                <= capacity_bytes
+            ):
+                best_ab = cand_ab
+                break
+        if best_ab is None:
+            continue
+        one_cta = deepcopy(mn_template)
+        one_cta.config.update(
+            {
+                "tcgen05_cluster_m": 1,
+                "tcgen05_cluster_n": 1,
+                TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY: 128,
+                TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY: mma_n,
+                "tcgen05_ab_stages": best_ab,
+                "tcgen05_c_stages": 2,
+                TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                    Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+                ),
+                TCGEN05_STRATEGY_CONFIG_KEY: Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value,
+                TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 0,
+                "cute_pdl": True,
+            }
+        )
+        if mn_full_allocation_supported:
+            one_cta.config[TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY] = True
+        one_cta.config.pop(TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY, None)
+        one_cta.config.pop(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, None)
+        extra.extend((one_cta, _make_grouped_mailbox_clc_seed(one_cta)))
+    return extra
+
+
+def _tcgen05_grouped_epi32_seeds(
+    seeds: Sequence[Config],
+    *,
+    group_count: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+    output_staging: str,
+) -> list[Config]:
+    """Add compact ``(128, 32)`` explicit-epilogue-tile variants of the leading
+    M,N 2-CTA ``source_m_tile=256, mma_n=256`` seed for grouped pointwise
+    epilogues."""
+    extra: list[Config] = []
+    for seed in seeds:
+        cfg = seed.config
+        blocks = cfg.get("block_sizes")
+        ab_st = cfg.get("tcgen05_ab_stages")
+        if (
+            cfg.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM
+            or cfg.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
+            or cfg.get("tcgen05_cluster_m", 1) != 2
+            or cfg.get("tcgen05_cluster_n", 1) != 1
+            or cfg.get("tcgen05_grouped_worklist_mma_n") != 256
+            or cfg.get("tcgen05_grouped_worklist_source_m_tile") != 256
+            or not isinstance(blocks, (list, tuple))
+            or len(blocks) < 3
+            or blocks[2] != 64
+            or not isinstance(ab_st, int)
+            or ab_st < 2
+        ):
+            continue
+        sched_st = cfg.get("tcgen05_sched_stage_count", 1)
+        sched_stages = sched_st if isinstance(sched_st, int) and sched_st > 0 else 1
+        for c_stages in (2, 4):
+            if capacity_bytes > 0 and (
+                tcgen05_grouped_worklist_smem_bytes(
+                    group_count=max(group_count, 1),
+                    device_split_sizes=True,
+                    sched_stage_count=sched_stages,
+                    bm=256,
+                    bn=256,
+                    bk=64,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    ab_stages=ab_st,
+                    acc_stages=2,
+                    c_stages=c_stages,
+                    cluster_m=2,
+                    orientation="mn",
+                    epi_tile_shape=(128, 32),
+                    output_staging=output_staging,
+                )
+                > capacity_bytes
+            ):
+                continue
+            cand = deepcopy(seed)
+            cand.config.update(
+                {
+                    "tcgen05_c_stages": c_stages,
+                    TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value,
+                    TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY: 128,
+                    TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY: 32,
+                    TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY: 32,
+                }
+            )
+            extra.append(cand)
+        break
+    return extra
+
+
+def _tcgen05_grouped_mn_epi32_ab6_clc_seeds(
+    seeds: Sequence[Config],
+    *,
+    group_count: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+    output_staging: str,
+    mn_full_allocation_supported: bool,
+    device_mn_swizzle_supported: bool,
+) -> list[Config]:
+    """Emit explicit ``(128, 32)`` epilogue-tile ``256x256`` ``ab_stages=6``
+    4-stage ``GROUPED_MAILBOX`` CLC seeds for M,N device-offset worklists when
+    the default ``(128, 64)`` C-ring pushes 4-stage CLC below ``ab_stages=6``."""
+    extra: list[Config] = []
+    if group_count < 32:
+        return extra
+    clc_sched_st = TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
+    if any(
+        s.config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and s.config.get("tcgen05_cluster_m", 1) == 2
+        and s.config.get("tcgen05_cluster_n", 1) == 1
+        and s.config.get("tcgen05_grouped_worklist_mma_n") == 256
+        and s.config.get("tcgen05_grouped_worklist_source_m_tile") == 256
+        and s.config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        and isinstance(s.config.get("tcgen05_ab_stages"), int)
+        and cast("int", s.config.get("tcgen05_ab_stages")) >= 6
+        for s in seeds
+    ):
+        return extra
+    for seed in seeds:
+        cfg = seed.config
+        blocks = cfg.get("block_sizes")
+        if (
+            cfg.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM
+            or cfg.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
+            or cfg.get("tcgen05_cluster_m", 1) != 2
+            or cfg.get("tcgen05_cluster_n", 1) != 1
+            or cfg.get("tcgen05_grouped_worklist_mma_n") != 256
+            or cfg.get("tcgen05_grouped_worklist_source_m_tile") != 256
+            or any(
+                cfg.get(k)
+                for k in (
+                    TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY,
+                    TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY,
+                    TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY,
+                    TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY,
+                )
+            )
+            or not isinstance(blocks, (list, tuple))
+            or len(blocks) < 3
+            or blocks[2] != 64
+        ):
+            continue
+        if capacity_bytes > 0 and (
+            tcgen05_grouped_worklist_smem_bytes(
+                group_count=max(group_count, 1),
+                device_split_sizes=True,
+                sched_stage_count=clc_sched_st,
+                bm=256,
+                bn=256,
+                bk=64,
+                dtype_bytes=dtype_bytes,
+                output_dtype_bytes=output_dtype_bytes,
+                ab_stages=6,
+                acc_stages=2,
+                c_stages=2,
+                cluster_m=2,
+                orientation="mn",
+                epi_tile_shape=(128, 32),
+                immutable_ab_tensormaps=mn_full_allocation_supported,
+                output_staging=output_staging,
+            )
+            > capacity_bytes
+        ):
+            break
+        cand = _make_grouped_mailbox_clc_seed(seed)
+        cand.config.pop(TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY, None)
+        cand.config.update(
+            {
+                "tcgen05_ab_stages": 6,
+                "tcgen05_c_stages": 2,
+                TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value,
+                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY: 128,
+                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY: 32,
+                TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY: 32,
+            }
+        )
+        if mn_full_allocation_supported:
+            cand.config[TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY] = True
+        extra.append(cand)
+        if device_mn_swizzle_supported:
+            swz = deepcopy(cand)
+            swz.config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = 8
+            extra.append(swz)
+        break
+    return extra
+
+
 def _filter_reachable_block_size_configs(
     spec: ConfigSpec,
     configs: Sequence[Config],
@@ -9163,9 +10431,27 @@ def _tcgen05_grouped_worklist_structural_fact(
 ) -> MatmulFact | None:
     """Return structural grouped facts before dynamic shape hints are frozen."""
     spec = env.config_spec
-    if len(spec.matmul_facts) != 1 or len(spec.block_sizes) != 3:
+    if len(spec.matmul_facts) not in (1, 2) or len(spec.block_sizes) != 3:
         return None
-    fact = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[0])
+    if len(spec.matmul_facts) == 2:
+        f0 = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[0])
+        f1 = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[1])
+        if (
+            f0.lhs_ndim != f1.lhs_ndim
+            or f0.rhs_ndim != f1.rhs_ndim
+            or f0.m_block_id != f1.m_block_id
+            or f0.n_block_id != f1.n_block_id
+            or f0.k_block_id != f1.k_block_id
+            or f0.static_m != f1.static_m
+            or f0.static_n != f1.static_n
+            or f0.static_k != f1.static_k
+            or f0.lhs_dtype != f1.lhs_dtype
+            or f0.rhs_dtype != f1.rhs_dtype
+        ):
+            return None
+        fact = f0
+    else:
+        fact = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[0])
     if (
         fact.lhs_dtype not in (torch.float16, torch.bfloat16)
         or fact.rhs_dtype != fact.lhs_dtype
@@ -10155,7 +11441,19 @@ def _tcgen05_grouped_device_tile_seeds(
                         TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
                     ] = True
                     result.append(resident_immutable)
-    return _filter_reachable_block_size_configs(spec, dedupe_configs(result))
+    carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+    carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
+    if not (
+        _block_size_value_reachable(spec, 0, carrier_bm)
+        and _block_size_value_reachable(spec, 1, carrier_bn)
+    ):
+        return []
+    return _filter_reachable_block_size_configs(
+        spec,
+        dedupe_configs(
+            _with_grouped_worklist_carrier_bm(result, carrier_bm, carrier_bn)
+        ),
+    )
 
 
 def _tcgen05_grouped_mn_device_tile_seeds(
@@ -10220,8 +11518,9 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     every tensor proven within the reach of the row indices, a destination
     whose base is proved and whose last row is known to fit the index type,
     and no statement of the kernel's own beside the worklist) and none
-    elsewhere: the launch reads such weights through the descriptor
-    it rewrites for every group and refuses the immutable ones beside them.
+    elsewhere: plain M,N seeds here keep the per-group descriptors, while
+    explicit immutable M,N configs and grouped epilogue / gathered-A seeds
+    compile immutable MN-major weights via rank-3 B when proved.
     A stage of those weights is a column tile to a row of shared memory, so
     only the column tiles that are whole 128-byte swizzle units are seeded
     (a condition of ``tcgen05_grouped_mn_tile_unseeded``, which the proofs
@@ -10296,9 +11595,20 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     )
     # (the M,N worklist on weights stored along N: where the bind is offered it)
     mn_major_b_offered = spec._cute_tcgen05_config.grouped_device_mn_major_b_offered
+    carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+    carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
-        or not spec._cute_tcgen05_config.matmul_operands_tma_provable
+        or not (
+            spec._cute_tcgen05_config.matmul_operands_tma_provable
+            or (
+                (
+                    spec._cute_tcgen05_config.grouped_a_gather_required
+                    or spec._cute_tcgen05_config.grouped_a_prologue_required
+                )
+                and spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
+            )
+        )
         or tcgen05_grouped_mn_bind_unseeded(
             groups=groups,
             n=n,
@@ -10312,7 +11622,7 @@ def _tcgen05_grouped_mn_device_tile_seeds(
         is not None
         or not all(
             _block_size_value_reachable(spec, index, size)
-            for index, size in enumerate((256, 128, 64))
+            for index, size in enumerate((carrier_bm, carrier_bn, 64))
         )
     ):
         return []
@@ -11217,8 +12527,11 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         # fails while its worklist renders.
         spec._cute_tcgen05_config.grouped_device_worklist_tma_provable = (
             spec._cute_tcgen05_config.matmul_inputs_tma_provable
-            and analysis.store_tma_addressable
-        )
+            or (
+                (analysis.a_gather_required or analysis.a_prologue_required)
+                and analysis.gathered_operands_aligned
+            )
+        ) and analysis.store_tma_addressable
         # A kernel that is not proven (a tensor of it out of the reach of
         # its row indices, a size or stride that the bind holds as a
         # symbol, any kernel without static shapes; under either index
@@ -11302,6 +12615,34 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             analysis.ab_k_fusion_supported
         )
         spec._cute_tcgen05_config.grouped_d_shift_supported = analysis.d_shift_supported
+        spec._cute_tcgen05_config.grouped_a_gather_required = analysis.a_gather_required
+        spec._cute_tcgen05_config.grouped_a_prologue_required = (
+            analysis.a_prologue_required
+        )
+        spec._cute_tcgen05_config.grouped_epilogue = analysis.grouped_epilogue
+        spec._cute_tcgen05_config.grouped_epilogue_has_aux = (
+            analysis.grouped_epilogue_has_aux
+        )
+        spec._cute_tcgen05_config.grouped_scatter_add = analysis.scatter_add
+        spec._cute_tcgen05_config.grouped_dual_b = analysis.dual_b
+        narrow_ok = env.settings.static_shapes and analysis.owns_every_write
+        carrier_bm = _tcgen05_grouped_worklist_carrier_bm(spec, allow_narrow=narrow_ok)
+        carrier_bn = _tcgen05_grouped_worklist_carrier_bn(spec, allow_narrow=narrow_ok)
+        # Keep narrow-carrier admission on plain/dual-B binds unchanged;
+        # require a held bind on gathered-A and pointwise-prologue binds so
+        # unheld host clones are declined.
+        narrow_carrier_held = not (
+            analysis.a_gather_required or analysis.a_prologue_required
+        ) or (
+            (analysis.index_reach_proven or analysis.prologue_view_held)
+            and env.settings.static_shapes
+            and analysis.owns_every_write
+            and analysis.operands_compact
+        )
+        if carrier_bm is not None and narrow_carrier_held:
+            spec._cute_tcgen05_config.grouped_carrier_bm = carrier_bm
+        if carrier_bn is not None and narrow_carrier_held:
+            spec._cute_tcgen05_config.grouped_carrier_bn = carrier_bn
         spec._cute_tcgen05_config.grouped_operand_row_view = analysis.operand_row_view
         spec._cute_tcgen05_config.grouped_d_shift_search_enabled = (
             analysis.d_shift_supported
@@ -11357,16 +12698,18 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             and seed_facts.b_major == "k"
         )
         # A config may also name the panel where the proof holds behind the
-        # launch guard, and on transposed weights (MN-major B): the order of
-        # the tiles reads neither operand's layout, with a program in the
-        # epilogue as without one. The seeds and the panel policies stay
-        # those of the pure worklist on K-major weights.
+        # launch guard, on transposed weights (MN-major B), or on full-
+        # allocation gathered-A / epilogue worklists: the order of the tiles
+        # reads neither operand's layout. Plain panel policies stay those of
+        # the pure worklist on K-major weights; gathered-A wide-N CLC seeds
+        # also use this flag to offer swizzle-8 panel rastering.
         spec._cute_tcgen05_config.grouped_named_mn_panel_supported = (
             panels_added
             and (
                 analysis.guarded_k64_supported
                 or analysis.d_shift_supported
                 or analysis.program_k64_supported
+                or analysis.mn_full_allocation_supported
             )
             and analysis.device_layout_kind == "offsets"
             and seed_facts.device_split_sizes
@@ -11548,14 +12891,16 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
     ) -> tuple[MatmulFact, Tcgen05GroupedWorklistAnalysis] | None:
         spec = env.config_spec
         fact = _tcgen05_grouped_worklist_fact(env)
+        carrier_bm = _tcgen05_grouped_worklist_carrier_bm(spec)
+        carrier_bn = _tcgen05_grouped_worklist_carrier_bn(spec)
         if (
             fact is None
             or (fact.static_n is not None and fact.static_n % 32 != 0)
             or spec.target_device_capability is None
             or f"sm{spec.target_device_capability[0]}{spec.target_device_capability[1]}"
             not in _TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
-            or not _block_size_value_reachable(spec, 0, 256)
-            or not _block_size_value_reachable(spec, 1, 128)
+            or carrier_bm is None
+            or carrier_bn is None
             or not any(
                 _block_size_value_reachable(spec, 2, block_k)
                 for block_k in TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
@@ -11575,6 +12920,16 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             )
             <= 0
             or analysis.seed_facts.n_hint % 32 != 0
+            or (
+                (carrier_bm != TCGEN05_TWO_CTA_BLOCK_M or carrier_bn != 128)
+                and (analysis.a_gather_required or analysis.a_prologue_required)
+                and not (
+                    (analysis.index_reach_proven or analysis.prologue_view_held)
+                    and env.settings.static_shapes
+                    and analysis.owns_every_write
+                    and analysis.operands_compact
+                )
+            )
             # (``register_facts``: no worklist config of this bind renders,
             # so none is seeded and none becomes the default; the planner
             # refuses each worklist config, of either worklist kind, of a
@@ -11585,13 +12940,25 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             # generic lowering's, which compiles and addresses a tensor out
             # of reach outside its storage)
             or not (
-                not analysis.index_reach_proven
+                (
+                    not analysis.index_reach_proven
+                    and not analysis.a_gather_required
+                    and not analysis.a_prologue_required
+                )
                 or (
                     spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
                     and analysis.operands_compact
                 )
             )
         ):
+            return None
+        if (carrier_bm < TCGEN05_TWO_CTA_BLOCK_M or carrier_bn < 128) and not (
+            env.settings.static_shapes and analysis.owns_every_write
+        ):
+            # Narrow carriers are admitted only when
+            # ``analyze_tcgen05_grouped_worklist`` evaluates side-statement
+            # branches at the narrow carrier tile (``static_shapes`` and
+            # ``owns_every_write``).
             return None
         if (
             not tcgen05_runtime_n_ptx_compatible()
@@ -11724,7 +13091,14 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 % cast("list[int]", config.config["block_sizes"])[2]
                 == 0
             )
+            carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+            carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
+            family = _with_grouped_worklist_carrier_bm(family, carrier_bm, carrier_bn)
             family = _filter_reachable_block_size_configs(spec, family)
+            if family_target_seed is not None:
+                family_target_seed = _with_grouped_worklist_carrier_bm(
+                    [family_target_seed], carrier_bm, carrier_bn
+                )[0]
             if (
                 preferred_target_seed is None
                 and family_target_seed is not None
@@ -11763,7 +13137,33 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         fact, analysis = eligible
         spec = env.config_spec
         seed_facts = analysis.seed_facts
+        carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+        carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
         at_a_k_block_that_stands = partial(cls._at_a_k_block_that_stands, analysis)
+        if analysis.dual_b:
+            from ...cute_mma import worklist_schedule_reads_layout
+
+            dual_b_reads_layout = worklist_schedule_reads_layout(
+                env,
+                analysis.metadata_tensor.dtype,
+                host_worklist=not seed_facts.device_split_sizes,
+            )
+            if not (
+                dual_b_reads_layout
+                and env.settings.static_shapes
+                and analysis.owns_every_write
+            ):
+                spec._cute_tcgen05_config.grouped_worklist_seed_ranked = False
+                return []
+            dual_seeds = at_a_k_block_that_stands(
+                _tcgen05_grouped_dual_b_seeds(
+                    spec,
+                    analysis,
+                    capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+                )
+            )
+            spec._cute_tcgen05_config.grouped_worklist_seed_ranked = bool(dual_seeds)
+            return dual_seeds
         source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
             env, analysis
         )
@@ -11790,6 +13190,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         # each refused where it is compiled: a seed that is added below
         # would be refused the same way, so none is listed for it, and its
         # M,N seeds stay in the order they had.
+        from ...cute_mma import _worklist_counts_fit_int32
         from ...cute_mma import worklist_schedule_reads_layout
 
         # A newly opened scalar-keyed pair is subject to the same operand
@@ -11798,10 +13199,24 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             analysis.scalar_offset_pair and spec.tcgen05.grouped_offset_m_pair_reopened
         )
         keeps_plan = not (analysis.index_reach_proven or scalar_pair)
+        a_producer_int32_layout_under_int64 = (
+            (analysis.a_gather_required or analysis.a_prologue_required)
+            and seed_facts.device_split_sizes
+            and analysis.stores_own_tensor_apart_from_layout
+            and _worklist_counts_fit_int32(
+                seed_facts.groups_hint,
+                seed_facts.packed_m_hint,
+                seed_facts.n_hint,
+                row_tile=128,
+                column_tile=128,
+            )
+        )
         reads_layout = worklist_schedule_reads_layout(
             env,
             analysis.metadata_tensor.dtype,
             host_worklist=not seed_facts.device_split_sizes,
+            stores_own_tensor=a_producer_int32_layout_under_int64,
+            counts_fit_int32=a_producer_int32_layout_under_int64,
         )
         added = (
             analysis.owns_every_write
@@ -11888,10 +13303,20 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             # Larger routed-row profiles need the same resource-checked
             # device pipelines as source128, including immutable K-major
             # weights. Append them after the established seed/default prefix.
-            for source_m_tile in (
+            # Small-group MoE decode workloads (>= 16 experts, avg <= 16
+            # rows/group) also seed compact 1-CTA source-16 and source-8
+            # profiles to avoid padding short expert groups to 32 rows.
+            device_tile_sources: list[int] = [
                 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,
                 TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+            ]
+            if (
+                not analysis.program
+                and seed_facts.groups_hint >= 16
+                and seed_facts.packed_m_hint <= seed_facts.groups_hint * 16
             ):
+                device_tile_sources.extend((16, 8))
+            for source_m_tile in device_tile_sources:
                 seeds = dedupe_configs(
                     [
                         *seeds,
@@ -12058,7 +13483,95 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     ),
                 )
             state.grouped_worklist_seed_ranked = bool(seeds)
-        return seeds
+        if analysis.a_gather_required or analysis.a_prologue_required:
+            seeds = _tcgen05_grouped_a_gather_seeds(
+                seeds,
+                has_prologue=analysis.a_prologue_required,
+                is_dual_b=analysis.dual_b,
+                b_major=seed_facts.b_major,
+                n_hint=seed_facts.n_hint,
+                k_hint=seed_facts.k_hint,
+                groups_hint=seed_facts.groups_hint,
+                packed_m_hint=seed_facts.packed_m_hint,
+                capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+                nm_deep_ring_allowed=(
+                    analysis.index_reach_proven
+                    and analysis.owns_every_write
+                    and env.settings.static_shapes
+                    and not analysis.stores_unloaded_rows
+                ),
+                mn_full_allocation_supported=analysis.mn_full_allocation_supported,
+                device_mn_swizzle_supported=(
+                    spec._cute_tcgen05_config.grouped_device_mn_swizzle_supported
+                    or spec._cute_tcgen05_config.grouped_program_mn_panel_supported
+                    or spec._cute_tcgen05_config.grouped_named_mn_panel_supported
+                ),
+                state=spec._cute_tcgen05_config,
+            )
+        if (
+            analysis.grouped_epilogue
+            and not analysis.dual_b
+            and not analysis.a_gather_required
+            and not analysis.a_prologue_required
+        ):
+            cap_bytes = target_facts.per_cta_smem_capacity_bytes(env.device)
+            out_bytes = (analysis.output_dtype or fact.lhs_dtype).itemsize
+            epilogue_extra: list[Config] = []
+            if not analysis.scatter_add:
+                epilogue_extra.extend(
+                    _tcgen05_grouped_epi32_seeds(
+                        seeds,
+                        group_count=seed_facts.groups_hint,
+                        dtype_bytes=fact.lhs_dtype.itemsize,
+                        output_dtype_bytes=out_bytes,
+                        capacity_bytes=cap_bytes,
+                        output_staging=analysis.output_staging,
+                    )
+                )
+            epilogue_extra.extend(
+                _tcgen05_grouped_epilogue_mn_seeds(
+                    seeds,
+                    group_count=seed_facts.groups_hint,
+                    packed_m_hint=seed_facts.packed_m_hint,
+                    n_hint=seed_facts.n_hint,
+                    dtype_bytes=fact.lhs_dtype.itemsize,
+                    output_dtype_bytes=out_bytes,
+                    capacity_bytes=cap_bytes,
+                    output_staging=analysis.output_staging,
+                    mn_full_allocation_supported=analysis.mn_full_allocation_supported,
+                )
+            )
+            seeds = dedupe_configs([*seeds, *epilogue_extra])
+        if (
+            seed_facts.device_split_sizes
+            and not analysis.dual_b
+            and not analysis.a_gather_required
+            and not analysis.a_prologue_required
+            and not analysis.scatter_add
+        ):
+            cap_bytes = target_facts.per_cta_smem_capacity_bytes(env.device)
+            out_bytes = (analysis.output_dtype or fact.lhs_dtype).itemsize
+            mn_clc_extra = _tcgen05_grouped_mn_epi32_ab6_clc_seeds(
+                seeds,
+                group_count=seed_facts.groups_hint,
+                dtype_bytes=fact.lhs_dtype.itemsize,
+                output_dtype_bytes=out_bytes,
+                capacity_bytes=cap_bytes,
+                output_staging=analysis.output_staging,
+                mn_full_allocation_supported=analysis.mn_full_allocation_supported,
+                device_mn_swizzle_supported=(
+                    spec._cute_tcgen05_config.grouped_device_mn_swizzle_supported
+                    or spec._cute_tcgen05_config.grouped_program_mn_panel_supported
+                    or spec._cute_tcgen05_config.grouped_named_mn_panel_supported
+                ),
+            )
+            if mn_clc_extra:
+                seeds = (
+                    dedupe_configs([seeds[0], *mn_clc_extra, *seeds[1:]])
+                    if seeds
+                    else dedupe_configs(mn_clc_extra)
+                )
+        return _with_grouped_worklist_carrier_bm(seeds, carrier_bm, carrier_bn)
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:
@@ -13641,6 +15154,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     priority = 52
 
     NT = 256  # threads per CTA
+    MASKED_FLAT_THREADS = 128  # full-CTA thread target for flattened seeds
     UNROLL = 2  # vectors per thread (outer lane iters)
 
     @classmethod
@@ -14201,6 +15715,68 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 isinstance(node.args[1], (list, tuple)) and len(node.args[1]) >= 2
                 for node in masked_loads
             )
+
+        def _append_flat_seeds(
+            base_template: dict[str, Any],
+            flat_vec: int,
+            packets_choices: tuple[int, ...],
+            *,
+            set_flatten_loops: bool,
+            strided_from: int,
+        ) -> None:
+            assert flatten_group is not None
+            flat_ids = list(flatten_group.block_ids)
+            flat_bs_low = math.prod(fragments[bid].low for bid in flat_ids)
+            flat_bs_high = math.prod(fragments[bid].high for bid in flat_ids)
+            flat_nt = cls.MASKED_FLAT_THREADS
+            while flat_nt * flat_vec > flat_bs_high and flat_nt > WARP_THREADS:
+                flat_nt //= 2
+            if flat_nt < WARP_THREADS or flat_nt * flat_vec > flat_bs_high:
+                return
+            for packets_per_thread in packets_choices:
+                target_block = flat_nt * flat_vec * packets_per_thread
+                if not flat_bs_low <= target_block <= flat_bs_high:
+                    continue
+                fblocks = dict.fromkeys(candidates, 1)
+                fthreads: dict[int, int] = {}
+                rem_b = target_block
+                rem_t = flat_nt
+                outer_min = flat_bs_low
+                for bid in reversed(flat_ids):
+                    frag = fragments[bid]
+                    outer_min //= frag.low
+                    size = min(rem_b // outer_min, frag.high)
+                    fblocks[bid] = size
+                    fthreads[bid] = min(rem_t, size)
+                    rem_b //= size
+                    rem_t //= fthreads[bid]
+                if rem_b != 1 or rem_t != 1:
+                    continue
+                fseed: dict[str, Any] = deepcopy(base_template)
+                if set_flatten_loops:
+                    fseed["flatten_loops"] = [
+                        group is flatten_group for group in spec.flatten_loops
+                    ]
+                fseed["block_sizes"] = _seq_config_list(spec.block_sizes, fblocks)
+                fseed["num_threads"] = _seq_config_list(spec.num_threads, fthreads)
+                fseed["cute_vector_widths"] = _seq_config_list(
+                    spec.cute_vector_widths, {vec_block: flat_vec}
+                )
+                if vec_block in spec.cute_lane_layouts.valid_block_ids():
+                    layout = (
+                        "strided" if packets_per_thread >= strided_from else "blocked"
+                    )
+                    fseed["cute_lane_layouts"] = _seq_config_list(
+                        spec.cute_lane_layouts, {vec_block: layout}
+                    )
+                if spec.supports_config_key("loop_orders"):
+                    fseed["loop_orders"] = [
+                        list(range(len(item.block_ids))) for item in spec.loop_orders
+                    ]
+                cfg = Config(**fseed)
+                if all(cfg.config != prev.config for prev in seeds):
+                    seeds.append(cfg)
+
         if (
             not flatten
             and len(spec.block_sizes) > 1
@@ -14250,6 +15826,92 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                                 seeds.append(Config(**flat_seed2_wide))
                                 base_variants.append(flat_seed2_wide)
                         break
+            # When the primary N-D tile's narrow non-power-of-two inner axis
+            # left an under-filled CTA (nt < cls.NT) or a multi-dim masked load
+            # aligns only to a narrower power-of-two width (e.g. stride/extent
+            # 36 -> width 4 inside an output width 40 -> 8), plant full-CTA
+            # flattened guarded seeds across ``flatten_group`` so both the
+            # predicated vector loads and vector stores coalesce at full warp
+            # occupancy.
+            if has_masked_load:
+                mask_vec = vec
+                for op in spec.memory_op_facts:
+                    if (
+                        op.kind != "load"
+                        or op.ndim < 2
+                        or vec_block not in op.subscript_block_ids
+                    ):
+                        continue
+                    pos = op.subscript_block_ids.index(vec_block)
+                    if (
+                        pos >= len(op.subscript_strides)
+                        or op.subscript_strides[pos] != 1
+                    ):
+                        continue
+                    if pos < len(op.subscript_extents):
+                        axis_extent = op.subscript_extents[pos]
+                        if isinstance(axis_extent, int) and axis_extent > 0:
+                            mask_vec = math.gcd(mask_vec, axis_extent)
+                    for dim_i, stride in enumerate(op.subscript_strides):
+                        if dim_i != pos and isinstance(stride, int) and stride > 0:
+                            mask_vec = math.gcd(mask_vec, stride)
+                flat_vec = (
+                    mask_vec if 1 < mask_vec < vec and mask_vec in choices else vec
+                )
+                if nt < cls.MASKED_FLAT_THREADS or flat_vec != vec:
+                    _append_flat_seeds(
+                        flat_seed,
+                        flat_vec,
+                        (2, 4),
+                        set_flatten_loops=False,
+                        strided_from=1,
+                    )
+        # When an index-reading group's non-power-of-two inner axis both
+        # narrows vectorization (vec < full_vec) and leaves a strictly sub-warp
+        # primary N-D CTA (nt < WARP_THREADS, e.g. vec=2, 8 threads on
+        # [16384, 14, 14] or vec=4, 8 threads on [8192, 28, 28] with
+        # per-channel affine weights indexing tile_z), append full-CTA
+        # flattened seeds alongside the N-D primary so the search does not
+        # start trapped in padded sub-warp CTAs. When an outer axis reads
+        # ``tile.index``, restrict ``flat_vec`` to ``gcd(full_vec, inner_prod)``
+        # below the innermost indexed outer axis (e.g. ``gcd(8, 14*14) = 4``)
+        # so the outer-axis division stays hoisted out of the vector loop;
+        # declining unhoisted widths avoids regressing kernels whose outer
+        # index arithmetic would otherwise be recomputed per lane (e.g.
+        # ``[4096, 128, 6]`` indexing ``tile_y`` where ``gcd(8, 6) = 2 = vec``).
+        if (
+            not flatten
+            and index_group
+            and not has_masked_load
+            and len(spec.block_sizes) > 1
+            and flatten_group is not None
+            and extent & (extent - 1) != 0
+            and block > extent
+            and vec < full_vec
+            and nt < WARP_THREADS
+        ):
+            flat_ids = list(flatten_group.block_ids)
+            flat_extents = [
+                spec.block_sizes.block_id_lookup(bid).size_hint for bid in flat_ids
+            ]
+            indexed_outer = [
+                i
+                for i, bid in enumerate(flat_ids[:-1])
+                if bid in spec.cute_tile_index_block_ids
+            ]
+            if indexed_outer:
+                inner_prod = math.prod(flat_extents[indexed_outer[-1] + 1 :])
+                flat_vec = math.gcd(full_vec, inner_prod)
+            else:
+                flat_vec = math.gcd(full_vec, math.prod(flat_extents))
+            if flat_vec > vec and flat_vec in choices:
+                _append_flat_seeds(
+                    primary.config,
+                    flat_vec,
+                    (1, 2),
+                    set_flatten_loops=True,
+                    strided_from=2,
+                )
         # Plain-eviction alternate of the primary (which seeds l2_last on
         # every load): keeps a no-hint starting point in the population for
         # regimes where the L2 policy is a wash.
@@ -14325,7 +15987,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                         seeds.append(Config.from_dict(plain_packet))
                     plain_packets.append(plain_packet)
         seeds.extend(cls._wide_row_packet_seeds(env, fact, candidates, vec_block))
-        seeds.extend(cls._broadcast_hoist_seeds(env, fact, candidates, vec_block))
+        seeds.extend(
+            cls._broadcast_hoist_seeds(env, device_ir, fact, candidates, vec_block)
+        )
         packet_tiles = cls._packet_tile_seeds(
             env, device_ir, fact, candidates, vec_block
         )
@@ -15196,6 +16860,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     def _broadcast_hoist_seeds(
         cls,
         env: CompileEnvironment,
+        device_ir: DeviceIR,
         fact: PointwiseElementwiseFact,
         candidates: list[int],
         vec_block: int,
@@ -15230,7 +16895,13 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         instead holds 1024 elements (16 query rows of gpt-oss's sink softmax
         under 8 heads), and that softmax's normalize ran 5.7x slower than its
         autotuned config.  The seed is the layout and CTAs-per-SM hint that
-        cold full autotunes of repvgg's BatchNorm epilogue converged on.
+        cold full autotunes of repvgg's BatchNorm epilogue converged on.  When
+        the kernel also has pairable fp32 exp/division math on SM100+
+        (``spec.cute_pair_lane_math_sites`` and
+        ``has_pairable_exps_or_divisions``), a second sibling seed is appended
+        with ``cute_pair_lane_math=True``, half the per-thread row unroll, and
+        uncapped ``cute_min_blocks_per_mp`` so live fp32 intermediates do not
+        spill.
         """
         spec = env.config_spec
         # One axis leaves no outer axis to hold the rows: no layout to search.
@@ -15266,6 +16937,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             outer,
             key=lambda bid: (sum(bid in ids for ids in loads), -outer.index(bid)),
         )
+        row_bound_low = 1
         for row in order:
             # A load along the vector axis that does not vary over the rows
             # and indexes no gathered position (``weight[idx[tile_b], tile_e]``
@@ -15287,6 +16959,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 and fragments[row].low <= rows <= fragments[row].high
                 and threaded <= 3
             ):
+                row_bound_low = fragments[row].low
                 break
         else:
             # On a 3-D tile where the search floor ``fragments[other].low``
@@ -15315,6 +16988,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             rows = row_threads * cls.HOIST_ROWS_PER_THREAD
             if row_threads < 1 or not row_min <= rows <= fragments[row].high:
                 return []
+            row_bound_low = row_min
         layouts = {
             bid: kind
             for bid, kind in ((row, "blocked"), (vec_block, "strided"))
@@ -15342,7 +17016,36 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         loop_orders = _reversed_root_loop_orders(env)
         if loop_orders is not None:
             values["loop_orders"] = loop_orders
-        return [Config(**values)]
+        seeds = [Config(**values)]
+        if spec.cute_pair_lane_math_sites and has_pairable_exps_or_divisions(
+            device_ir, exact_division=env.settings.cute_exact_division
+        ):
+            # Paired fp32 exp/division math (e.g. BN + SiLU/GELU) holds more
+            # live fp32 intermediates in the unrolled inner loop; halving the
+            # per-thread row unroll from 8 to 4 and dropping the forced
+            # min_blocks_per_mp cap avoids register spills while keeping all
+            # broadcast operands and rsqrt hoisted in fragments.
+            half_rows_per_thread = max(1, cls.HOIST_ROWS_PER_THREAD // 2)
+            half_rows = row_threads * half_rows_per_thread
+            if half_rows >= row_bound_low:
+                paired_rows, paired_row_threads = half_rows, row_threads
+            else:
+                paired_rows, paired_row_threads = rows, row_threads * 2
+            paired_unroll = paired_rows // paired_row_threads
+            paired = deepcopy(values)
+            paired["block_sizes"] = _seq_config_list(
+                spec.block_sizes,
+                {**others, row: paired_rows, vec_block: lanes * vec},
+            )
+            paired["num_threads"] = _seq_config_list(
+                spec.num_threads,
+                {**others, row: paired_row_threads, vec_block: lanes},
+            )
+            paired["cute_lane_unroll"] = paired_unroll
+            paired["cute_pair_lane_math"] = True
+            paired.pop("cute_min_blocks_per_mp", None)
+            seeds.append(Config(**paired))
+        return seeds
 
     # Per-CTA thread budgets and thread counts on the widest other full-slice
     # axis the persistent family seeds (``_persistent_seed_configs``), and the

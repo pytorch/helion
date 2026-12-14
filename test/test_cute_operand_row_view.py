@@ -238,8 +238,14 @@ def test_no_tile_a_worklist_names_is_refused_for_a_view() -> None:
     rows, and every tile a worklist lays over the weights' rows is whole
     pairs of 16-row loads (the output-column tiles of N,M, the widths of
     M,N): no config of a kernel is refused for the view it reads."""
+    # Wide-N ``mma_n=512`` splits into two ``tcgen05_mma_bn=256`` TMA subtiles,
+    # so every TMA box height a worklist issues over the weights' rows stays
+    # within {64, 128, 192, 224, 256}.
     tiles = {
-        *TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES,
+        *(
+            tile // 2 if tile == 512 else tile
+            for tile in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
+        ),
         *(tile for tile in TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES if tile),
     }
     assert tiles == {64, 128, 192, 224, 256}
