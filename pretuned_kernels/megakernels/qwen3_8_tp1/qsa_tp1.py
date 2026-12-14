@@ -641,9 +641,9 @@ def q38_qsa_front(
                     )
 
     # root: logits per (request, page lane): the request's rows when one has more than 512 groups
-    # (after compress); lg_lanes lanes (one wave of tasks), 4 pages an iteration (their page ids, then
-    # their 64 keys: independent loads), the W rows x 4 index heads as one [64 keys, 16] dot, each page
-    # read once for the W rows
+    # (after compress); lg_lanes lanes (one wave of tasks), 8 pages an iteration (their page ids, then
+    # their 128 keys: independent loads; fewer, larger iterations stream faster at long context), the W rows
+    # x 4 index heads as one [128 keys, 16] dot, each page read once for the W rows
     for lg_l, lg_b in hl.tile([lg_lanes, batch], block_size=[1, 1]):
         if not decode:
             lg_rows = lg_b.begin * w + hl.arange(4)
@@ -656,33 +656,37 @@ def q38_qsa_front(
                 ).reshape(16, idim)  # (row, index head)
                 lg_last = lg_b.begin * w + w - 1  # (the request's rows share its pages)
                 # (a carried pipeline: the page ids load two iterations ahead, their keys one)
-                lg_pv1 = lg_l.begin * 4 + hl.arange(4)
+                lg_pv1 = lg_l.begin * 8 + hl.arange(8)
                 lg_pg1 = hl.load(
                     page_table, [lg_last, lg_pv1], extra_mask=lg_pv1 < lg_pages
                 )
-                lg_kr1 = (lg_pg1[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
+                lg_kr1 = (lg_pg1[:, None] * 16 + hl.arange(16)[None, :]).reshape(128)
                 lg_keys1 = hl.load(comp, [lg_kr1[:, None], hl.arange(idim)[None, :]])
-                lg_pv2 = lg_pv1 + lg_lanes * 4
+                lg_pv2 = lg_pv1 + lg_lanes * 8
                 lg_pg2 = hl.load(
                     page_table, [lg_last, lg_pv2], extra_mask=lg_pv2 < lg_pages
                 )
-                for lg_p0 in hl.grid(lg_l.begin * 4, lg_pages, lg_lanes * 4):
-                    lg_pv = lg_p0 + hl.arange(4)
+                for lg_p0 in hl.grid(lg_l.begin * 8, lg_pages, lg_lanes * 8):
+                    lg_pv = lg_p0 + hl.arange(8)
                     lg_keys = lg_keys1
-                    lg_kr1 = (lg_pg2[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
+                    lg_kr1 = (lg_pg2[:, None] * 16 + hl.arange(16)[None, :]).reshape(
+                        128
+                    )
                     lg_keys1 = hl.load(
                         comp, [lg_kr1[:, None], hl.arange(idim)[None, :]]
                     )
-                    lg_pv2 = lg_pv + lg_lanes * 8
+                    lg_pv2 = lg_pv + lg_lanes * 16
                     lg_pg2 = hl.load(
                         page_table, [lg_last, lg_pv2], extra_mask=lg_pv2 < lg_pages
                     )
-                    lg_s = hl.dot(lg_keys, lg_q.T, out_dtype=torch.float32)  # [64, 16]
+                    lg_s = hl.dot(lg_keys, lg_q.T, out_dtype=torch.float32)  # [128, 16]
                     lg_s = torch.sum(
-                        torch.relu(lg_s).reshape(64, 4, 4), dim=2
-                    )  # [64, W]
-                    lg_cols = (lg_pv[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
-                    lg_v = lg_s.T * 0.08838834764831845  # [W, 64]
+                        torch.relu(lg_s).reshape(128, 4, 4), dim=2
+                    )  # [128, W]
+                    lg_cols = (lg_pv[:, None] * 16 + hl.arange(16)[None, :]).reshape(
+                        128
+                    )
+                    lg_v = lg_s.T * 0.08838834764831845  # [W, 128]
                     lg_ok = lg_cols[None, :] < lg_ns[:, None]
                     hl.store(
                         logits,
@@ -694,7 +698,7 @@ def q38_qsa_front(
                         torch.where(lg_ok, lg_v.view(torch.int32), -1),
                         lg_rows[:, None],
                         tk_cnt_1,
-                        4 * 64,
+                        4 * 128,
                     )
 
     # roots: top-512 groups per row (SGLang's fast_topk): a row with more than 512 groups takes its
