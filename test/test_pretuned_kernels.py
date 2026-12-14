@@ -52,6 +52,7 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
+from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessGluon
 from helion._testing import slowIfBackends
 import helion.language as hl
@@ -2922,6 +2923,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_llama32_1b_verify_layer_bf16(self):
         # The FP32 PyTorch reference needs no vLLM.
@@ -2932,6 +2934,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_qwen3_verify_layer_bf16(self):
         module = _import_pretuned_kernel_module("qwen3_verify_layer_bf16")
@@ -2941,6 +2944,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_deepseek_v3_moe_nvfp4_verify(self):
         module = _import_pretuned_kernel_module("deepseek_v3_moe_nvfp4_verify")
@@ -2973,6 +2977,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_decode_layer(self):
         self._run_gpt_oss_check("gpt_oss_decode_layer")
@@ -2980,6 +2985,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_verify_layer(self):
         self._run_gpt_oss_check("gpt_oss_verify_layer")
@@ -2987,6 +2993,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_kda_mtp_verify(self):
         # T=8 only; the FP32 PyTorch reference needs no SGLang.

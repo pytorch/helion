@@ -106,7 +106,7 @@
       "alias": "b200",
       "backend": "tileir",
       "triton-repo": "https://github.com/triton-lang/Triton-to-tile-IR.git",
-      "triton-pin": "0d9283bf49"
+      "triton-pin": "817190b130"
     },
     {
       "runner": "linux.idc.xpu",

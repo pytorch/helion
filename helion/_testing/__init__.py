@@ -404,6 +404,13 @@ def skipIfTileIR(reason: str) -> Callable[[Callable], Callable]:
     return skipIfFn(lambda: _get_backend() == "tileir", reason)
 
 
+def xfailIfTileIR(reason: str) -> Callable[[Callable], Callable]:
+    """Mark test xfail when the TileIR backend compiles it (not in ref eager mode)."""
+    return xfailIfFn(
+        lambda: _get_backend() == "tileir" and not in_ref_eager_mode(), reason
+    )
+
+
 def skipUnlessTritonBarriers(test: Callable) -> Callable:
     """Skip a test of the barriers Triton code generation emits unless the
     backend is Triton: TileIR does not legalize ``tl.debug_barrier``, and
