@@ -3489,7 +3489,10 @@ class TestRowGathers(TestCase):
         the keys' two MMAs share one put of them (the scores dot ``KEEP``s the
         slot, the P V dot frees it by the step it took); a query staged from
         registers leaves the chained scores dot waiting for its MMA, so each
-        reader takes a slot of its own (the keys put twice)."""
+        reader takes a slot of its own (the keys put twice).  The producer
+        loads the next task's index row at the top of each task (the first
+        ahead of its loop, masked past the loop's end) and takes the one it
+        loaded a task earlier."""
         args = (
             torch.empty([4096, 192], dtype=torch.bfloat16),
             torch.empty([300, 128], dtype=torch.int32),
@@ -3499,7 +3502,17 @@ class TestRowGathers(TestCase):
             with self.subTest(query=query), gluon_cpu_codegen():
                 code = self._ring_code(gathered_attention, args, 3, query)
                 producer = code["producer0"]
-                self.assertIn("picked = tl.load(rows + ", producer)
+                self.assertIn(
+                    "picked_ahead0 = tl.load(rows + (offset_0_ahead0 * 128 + "
+                    "(0 + indices_1_ahead0) * 1), virtual_pid_ahead0 < end_pid)",
+                    producer,
+                )
+                self.assertLess(
+                    producer.index("picked_ahead0 = tl.load("),
+                    producer.index("for virtual_pid in "),
+                )
+                self.assertIn("virtual_pid_ahead0 = virtual_pid + 1\n", producer)
+                self.assertIn("picked = picked_taken0\n", producer)
                 self.assertEqual(producer.count("_helion_ring.ring_put("), puts)
                 self.assertEqual(producer.count("GATHER=True)"), gathers)
                 self.assertIn("gather_buffer(cache_ring_desc_gather, 128, ", code[""])

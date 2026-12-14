@@ -105,6 +105,7 @@ from ..tile_dependency import TILE_ACCESS_META
 from . import gluon_ops
 from .distributed_ops import tagged_access
 from .distributed_ops import tagged_tile
+from .gluon_layout import range_bounds
 from .gluon_ops import SharedValue
 from .gluon_ops import reinterpret
 
@@ -3750,6 +3751,8 @@ class RingLowering:
                     f"the ring: a ring partition reads {sorted(read)}, "
                     "which this kernel writes"
                 )
+            if body_slice.puts and not body_slice.gated:
+                partition_body = _rows_ahead(partition_body)
             if pace and body_slice.weights:
                 stepped = _all_names(partition_body)
                 partition_body = _paced_fill(
@@ -6545,6 +6548,153 @@ def _partition(
     if body_slice.gated:
         written -= _ordered_tensors(body_slice.device_function)
     return partition, (_names(module) - sources) & written
+
+
+def _gathered(body: list[ast.stmt]) -> list[ast.Call]:
+    """``body``'s puts of row gathers (``GATHER``)."""
+    module = ast.Module(body=body, type_ignores=[])
+    return [
+        put
+        for put in (
+            *_ring_calls(module, "ring_put"),
+            *_ring_calls(module, "ring_put_paced"),
+        )
+        if any(
+            k.arg == "GATHER" and isinstance(k.value, ast.Constant) and k.value.value
+            for k in put.keywords
+        )
+    ]
+
+
+def _rows_ahead(body: list[ast.stmt]) -> list[ast.stmt]:
+    """A producer's row gathers' index loads one iteration ahead (the issuer
+    loads the index and issues the gather ahead): in each ``range`` loop, a
+    plain load whose value reaches a gathered put's rows and whose address
+    pure statements of the iteration compute from the loop's variable and
+    values the loop does not assign loads the next iteration's rows at the top
+    of the iteration (masked past the loop's end), the first iteration's ahead
+    of the loop; the iteration takes the value loaded an iteration earlier, so
+    the load's latency hides under the steps' slot waits.  (Only a producer
+    keeping no dependency waits: a gated one's index reads follow its waits.)"""
+    counter = itertools.count()
+
+    def pure(statement: ast.stmt) -> bool:
+        return (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+            and all(
+                _effect_kind(c) == "pure"
+                for c in ast.walk(statement.value)
+                if isinstance(c, ast.Call)
+            )
+        )
+
+    def issue(
+        first: ast.expr,
+        iv: str,
+        renames: dict[str, str],
+        chain: list[ast.stmt],
+        load: ast.Call,
+        stop: ast.expr,
+        carried: str,
+    ) -> list[ast.stmt]:
+        """The rows of iteration ``first`` (``iv``'s value) into ``carried``:
+        ``chain`` and ``load`` renamed, the load masked past ``stop``."""
+        at = renames[iv]
+        out = [statement_from_string(f"{at} = {{v}}", v=first)]
+        out += [ast_rename(cast("ast.stmt", clone_ast(s)), renames) for s in chain]
+        copy = cast("ast.Call", ast_rename(clone_ast(load), renames))
+        live = expr_from_string(f"{at} < {{e}}", e=clone_ast(stop))
+        mask = copy.args[1] if len(copy.args) > 1 else None
+        if mask is None or (isinstance(mask, ast.Constant) and mask.value is None):
+            mask = live
+        else:
+            mask = expr_from_string("({m}) & {l}", m=mask, l=live)
+        if len(copy.args) > 1:
+            copy.args[1] = mask
+        else:
+            copy.keywords = [k for k in copy.keywords if k.arg != "mask"]
+            copy.keywords.append(ast.keyword("mask", mask))
+        out.append(statement_from_string(f"{carried} = {{c}}", c=copy))
+        for statement in out:
+            statement._ahead = True  # pyrefly: ignore [missing-attribute]
+        return out
+
+    def rotate(loop: ast.For) -> list[ast.stmt]:
+        call = loop.iter
+        if not (
+            isinstance(loop.target, ast.Name)
+            and isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute | ast.Name)
+            and (
+                call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
+            )
+            == "range"
+            and not loop.orelse
+        ):
+            return [loop]
+        iv = loop.target.id
+        start, stop, stride = range_bounds(call.args, ast.Constant(0), ast.Constant(1))
+        assigned = _stored_names(loop.body) | {iv}
+        if (_names(stop) | _names(stride)) & assigned:
+            return [loop]
+        reach = {n for put in _gathered(loop.body) for n in _names(_arg(put, "coords"))}
+        before: list[ast.stmt] = []
+        top: list[ast.stmt] = []
+        for at, statement in enumerate(loop.body):
+            if not (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(target := statement.targets[0], ast.Name)
+                and isinstance(load := statement.value, ast.Call)
+                and _is_tl_call(load, frozenset(["load"]))
+                and not _is_volatile(load)
+                and not getattr(statement, "_ahead", False)
+            ):
+                continue
+            # The value reaches a gathered put's rows (through later pure
+            # statements of the iteration).
+            flows = {target.id}
+            for later in loop.body[at + 1 :]:
+                if pure(later) and _names(cast("ast.Assign", later).value) & flows:
+                    flows |= _stored_names([later])
+            if not flows & reach:
+                continue
+            # Its address: pure statements of the iteration, from the loop's
+            # variable and values the loop does not assign.
+            needed = _names(load) - {target.id}
+            chain: list[ast.stmt] = []
+            for earlier in reversed(loop.body[:at]):
+                if not _stored_names([earlier]) & needed:
+                    continue
+                if not pure(earlier):
+                    break
+                chain.insert(0, earlier)
+                needed |= _names(cast("ast.Assign", earlier).value)
+            else:
+                if needed & (assigned - _stored_names(chain) - {iv}):
+                    continue
+                k = next(counter)
+                renames = {n: f"{n}_ahead{k}" for n in {iv, *_stored_names(chain)}}
+                carried, taken = f"{target.id}_ahead{k}", f"{target.id}_taken{k}"
+
+                rows = (renames, chain, load, stop, carried)
+                before += issue(cast("ast.expr", clone_ast(start)), iv, *rows)
+                top += [statement_from_string(f"{taken} = {carried}")]
+                step = expr_from_string(f"{iv} + {{s}}", s=clone_ast(stride))
+                top += issue(step, iv, *rows)
+                loop.body[at] = statement_from_string(f"{target.id} = {taken}")
+        loop.body[:0] = top
+        return [*before, loop]
+
+    class Ahead(ast.NodeTransformer):
+        def visit_For(self, node: ast.For) -> list[ast.stmt]:
+            self.generic_visit(node)
+            return rotate(node)
+
+    module = Ahead().visit(ast.Module(body=body, type_ignores=[]))
+    return cast("list[ast.stmt]", module.body)
 
 
 def _computes_tensors(body: list[ast.stmt]) -> bool:
