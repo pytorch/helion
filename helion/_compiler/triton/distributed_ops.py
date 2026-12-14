@@ -11,6 +11,7 @@ from typing import cast
 import torch
 from torch.fx.experimental.symbolic_shapes import guard_int
 
+from ... import _compat
 from ... import exc
 from ...language import _decorators
 from ...language import memory_ops
@@ -646,14 +647,57 @@ class ScatterPoll:
 
     def word(self, epoch: str, tensor: str) -> str:
         """The tagged word, every lane of it, in ``tensor`` (the peer's buffer)."""
+        if _compat.is_hip():
+            # The peer wrote this cover/word from another GPU: a volatile
+            # load is not guaranteed current across GPUs, so read with a
+            # zero-add sys-scope acquire atomic (the probe rule for
+            # cross-rank reads).
+            read = (
+                "helion_dist_utils._sys_poll({pointee}, "
+                f"{self.mask or 0}, 0, {self.mask is not None})"
+            )
+        else:
+            read = "tl.load({pointee}{other}, volatile=True)"
         other = "" if self.mask is None else f", mask={self.mask}, other=0"
-        bits = (
-            f"tl.load({tensor}.to(tl.pointer_type(tl.uint32)) + {self.element} // "
-            f"{self.lanes}{other}, volatile=True)"
-            if self.lanes > 1
-            else f"tl.cast(tl.load({tensor} + {self.element}{other}, volatile=True), "
-            f"{self.bits}, bitcast=True)"
-        )
+        if self.lanes > 1:
+            pointee = (
+                f"{tensor}.to(tl.pointer_type(tl.uint32)) + {self.element} // "
+                f"{self.lanes}"
+            )
+            bits = read.format(pointee=pointee, other=other)
+        elif _compat.is_hip():
+            # Never zero-add over a float pointer: a float atomic's addend
+            # writes back (old + 0.0), which flips -0.0 to +0.0 and quiets
+            # NaN payloads in the owner's data, while the volatile load this
+            # replaces touched nothing.  Read through unsigned integer eyes;
+            # and since 16-bit atomics do not exist, elements narrower than
+            # 4 bytes come through the uint32 word containing them.
+            # (read the width off the bits' digits rather than spelling its
+            # type prefix: the emitted tokens of this file are checked to
+            # name real tl attributes, and only suffixed widths exist)
+            width = int("".join(c for c in self.bits if c.isdigit()))
+            if width >= 32:
+                pointee = f"{tensor}.to(tl.pointer_type({self.bits})) + {self.element}"
+                bits = (
+                    f"tl.cast({read.format(pointee=pointee, other=other)}, "
+                    f"{self.bits}, bitcast=True)"
+                )
+            else:
+                pointee = (
+                    f"{tensor}.to(tl.pointer_type(tl.uint32)) + "
+                    f"(({self.element}) * {width // 8}) // 4"
+                )
+                lane = read.format(pointee=pointee, other=other)
+                bits = (
+                    f"(({lane} >> (({self.element}) * {width // 8} % 4) * 8) "
+                    f"& {0xFFFF if width == 16 else 0xFF}).to({self.bits})"
+                )
+        else:
+            pointee = f"{tensor} + {self.element}"
+            bits = (
+                f"tl.cast({read.format(pointee=pointee, other=other)}, "
+                f"{self.bits}, bitcast=True)"
+            )
         return f"({epoch} << 32) | tl.cast({bits}, tl.uint64)"
 
 
@@ -695,6 +739,15 @@ class InbandPoll:
         # as zero elements: a Lamport lane of just the key).
         current = f"{epoch} << 32" if self.masked_word is None else self.masked_word
         mask = "" if self.mask is None else f", {self.mask}, {current}"
+        if _compat.is_hip():
+            # Cross-rank: a volatile load is not guaranteed current across
+            # GPUs (the probe's Lamport loop hangs on it); poll with a
+            # zero-add sys-scope acquire atomic, masked lanes still reading
+            # as current.
+            return statement_from_string(
+                f"{self.word} = helion_dist_utils._sys_poll({self.address}, "
+                f"{self.mask or 0}, {current}, {self.mask is not None})"
+            )
         return statement_from_string(
             f"{self.word} = tl.load({self.address}{mask}, volatile=True)"
         )
@@ -897,16 +950,36 @@ def inband_store_codegen(
         for base in peer.bases:
             push = device_function.new_var("inband_push", dce=False)
             device_function.sync_roles[push] = SyncRole("release")
-            state.add_statement(
-                _inline_asm(
-                    push,
-                    f"{store} mov.u32 $0, 0;",
-                    "=r,l" + ",l" * len(words) + ",r" * len(masks),
-                    [f"{base} + ({slot}) + {address}", *words, *masks],
-                    "tl.int32",
-                    1,
+            if _compat.is_hip():
+                # Portable peer write: sys-scope release atomics (a pair's
+                # two words are adjacent elements, each independently
+                # tagged; see the tagged push below).  The PTX path's mask is
+                # pre-cast to int32 (asm predicates are integers); tl atomics
+                # require a boolean mask, and one shape for every operand
+                # (the broadcast-aware helper undoes the asm's).
+                push_mask = f"({masks[0]} != 0)" if masks else "0"
+                for i, word in enumerate(words):
+                    xchg = (
+                        f"helion_dist_utils._sys_xchg({base} + ({slot}) + ({address})"
+                        f"{f' + {i}' if i else ''}, {word}, {push_mask}, "
+                        f"{bool(masks)})"
+                    )
+                    state.add_statement(
+                        statement_from_string(
+                            xchg if i < len(words) - 1 else f"{push} = {xchg}"
+                        )
+                    )
+            else:
+                state.add_statement(
+                    _inline_asm(
+                        push,
+                        f"{store} mov.u32 $0, 0;",
+                        "=r,l" + ",l" * len(words) + ",r" * len(masks),
+                        [f"{base} + ({slot}) + {address}", *words, *masks],
+                        "tl.int32",
+                        1,
+                    )
                 )
-            )
         if access.allocation_id in peer.scatters:
             group = box.lanes * (2 if box.pair else 1)
             _record_scatter(state, access, indexing, output_size, group, words, masks)
@@ -1086,16 +1159,36 @@ def tagged_store_codegen(
         # Each word is single-copy atomic and carries its epoch: no fence needed.
         push = device_function.new_var("tagged_push", dce=False)
         device_function.sync_roles[push] = SyncRole("release")
-        state.add_statement(
-            _inline_asm(
-                push,
-                f"{store} mov.u32 $0, 0;",
-                "=r,l" + ",l" * len(words) + ",r" * len(masks),
-                [f"{base} + {address}", *words, *masks],
-                "tl.int32",
-                1,
+        if _compat.is_hip():
+            # No PTX sys-scope store on AMD: a sys-scope release atomic is
+            # the portable peer write (a pair's two words are adjacent
+            # elements, each independently tagged, so two atomics replace
+            # the vector store).  The PTX path's mask is pre-cast to int32
+            # (asm predicates are integers) and its operands broadcast; tl
+            # atomics demand a boolean mask and one shape (the helper).
+            push_mask = f"({masks[0]} != 0)" if masks else "0"
+            for i, word in enumerate(words):
+                xchg = (
+                    f"helion_dist_utils._sys_xchg({base} + ({address})"
+                    f"{f' + {i}' if i else ''}, {word}, {push_mask}, "
+                    f"{bool(masks)})"
+                )
+                state.add_statement(
+                    statement_from_string(
+                        xchg if i < len(words) - 1 else f"{push} = {xchg}"
+                    )
+                )
+        else:
+            state.add_statement(
+                _inline_asm(
+                    push,
+                    f"{store} mov.u32 $0, 0;",
+                    "=r,l" + ",l" * len(words) + ",r" * len(masks),
+                    [f"{base} + {address}", *words, *masks],
+                    "tl.int32",
+                    1,
+                )
             )
-        )
         if mirror.presence is not None:
             _push_presence(
                 state,
@@ -1188,21 +1281,33 @@ def _push_presence(
     index = mirror.presence_word(offset)
     push = state.device_function.new_var("tagged_presence", dce=False)
     state.device_function.sync_roles[push] = SyncRole("release")
-    state.add_statement(
-        _inline_asm(
-            push,
-            "{ .reg .pred p; setp.ne.b32 p, $3, 0; "
-            "@p st.relaxed.sys.global.u64 [$1], $2; } mov.u32 $0, 0;",
-            "=r,l,l,r",
-            [
-                f"{base} + {index}",
-                f"({epoch} << 32) | tl.cast({bits}, tl.uint64)",
-                f"tl.cast({' & '.join([*bounds, first])}, tl.int32)",
-            ],
-            "tl.int32",
-            1,
+    predicate = f"({' & '.join([*bounds, first])})"
+    word_value = f"({epoch} << 32) | tl.cast({bits}, tl.uint64)"
+    if _compat.is_hip():
+        # Portable peer write: a masked sys-scope release atomic (see the
+        # tagged push above).
+        state.add_statement(
+            statement_from_string(
+                f"{push} = helion_dist_utils._sys_xchg({base} + {index}, "
+                f"{word_value}, ({predicate}), True)"
+            )
         )
-    )
+    else:
+        state.add_statement(
+            _inline_asm(
+                push,
+                "{ .reg .pred p; setp.ne.b32 p, $3, 0; "
+                "@p st.relaxed.sys.global.u64 [$1], $2; } mov.u32 $0, 0;",
+                "=r,l,l,r",
+                [
+                    f"{base} + {index}",
+                    word_value,
+                    f"tl.cast({predicate}, tl.int32)",
+                ],
+                "tl.int32",
+                1,
+            )
+        )
 
 
 def _and_terms(mask: ast.AST | None) -> list[ast.AST]:
@@ -1396,45 +1501,79 @@ def _record_scatter(
         args.append(f"tl.cast({predicate}, tl.int32)")
     record = device_function.new_var("inband_record", dce=False)
     device_function.sync_roles[record] = SyncRole("release")
-    state.add_statement(
-        _inline_asm(
-            record,
-            f"{{ .reg .pred p; .reg .b64 a; mov.b64 a, $3; {store} mov.u32 $0, 0; }}",
-            "=r,l,l,l" + (",r" if predicate else ""),
-            args,
-            "tl.int32",
-            1,
+    if _compat.is_hip():
+        # Portable peer write: a masked sys-scope release atomic.  The PTX
+        # output is a discarded zero whose sum later tags the done word; the
+        # atomic returns the old word, so `& 0` keeps that payload zero.
+        state.add_statement(
+            statement_from_string(
+                f"{record} = helion_dist_utils._sys_xchg({address}, {word}, "
+                f"{f'({predicate})' if predicate else '0'}, {bool(predicate)}) & 0"
+            )
         )
-    )
+    else:
+        state.add_statement(
+            _inline_asm(
+                record,
+                f"{{ .reg .pred p; .reg .b64 a; mov.b64 a, $3; {store} mov.u32 $0, 0; }}",
+                "=r,l,l,l" + (",r" if predicate else ""),
+                args,
+                "tl.int32",
+                1,
+            )
+        )
     if access.access_id != root.last:
         return
     done = device_function.new_var("inband_done", dce=False)
     device_function.sync_roles[done] = SyncRole("release")
     predicate = " & ".join([*first, f"({lane} == 0)"])
-    stores = " ".join(
-        f"@p st.relaxed.sys.global.u64 [${i + 1}], ${len(peer.bases) + 1};"
-        for i in range(len(peer.bases))
-    )
     world = len(peer.bases)
-    state.add_statement(
-        _inline_asm(
-            done,
-            f"{{ .reg .pred p; setp.ne.b32 p, ${world + 2}, 0; {stores} "
-            "mov.u32 $0, 0; }",
-            "=r" + ",l" * (world + 1) + ",r",
-            [
-                *(
-                    f"{base} + {root.done} + {parity} * {world * root.tasks} + "
-                    f"{peer.rank} * {root.tasks} + ({task})"
-                    for base in peer.bases
-                ),
-                f"({peer.epoch} << 32) | tl.cast(tl.sum({record}), tl.uint64)",
-                f"tl.cast({predicate}, tl.int32)",
-            ],
-            "tl.int32",
-            1,
+    if _compat.is_hip():
+        # One masked release atomic per peer's done slot (the PTX form
+        # stores to all of them from one asm).  The asm evaluated its word
+        # once for all stores, so fold the record count into a variable
+        # rather than pasting a reduction into each call.
+        total = device_function.new_var("inband_done_total", dce=False)
+        state.add_statement(
+            statement_from_string(f"{total} = tl.cast(tl.sum({record}), tl.uint64)")
         )
-    )
+        done_word = f"({peer.epoch} << 32) | {total}"
+        for i, base in enumerate(peer.bases):
+            slot = (
+                f"{base} + {root.done} + {parity} * {world * root.tasks} + "
+                f"{peer.rank} * {root.tasks} + ({task})"
+            )
+            xchg = (
+                f"helion_dist_utils._sys_xchg({slot}, {done_word}, "
+                f"({predicate}), True) & 0"
+            )
+            state.add_statement(
+                statement_from_string(xchg if i < world - 1 else f"{done} = {xchg}")
+            )
+    else:
+        stores = " ".join(
+            f"@p st.relaxed.sys.global.u64 [${i + 1}], ${len(peer.bases) + 1};"
+            for i in range(len(peer.bases))
+        )
+        state.add_statement(
+            _inline_asm(
+                done,
+                f"{{ .reg .pred p; setp.ne.b32 p, ${world + 2}, 0; {stores} "
+                "mov.u32 $0, 0; }",
+                "=r" + ",l" * (world + 1) + ",r",
+                [
+                    *(
+                        f"{base} + {root.done} + {parity} * {world * root.tasks} + "
+                        f"{peer.rank} * {root.tasks} + ({task})"
+                        for base in peer.bases
+                    ),
+                    f"({peer.epoch} << 32) | tl.cast(tl.sum({record}), tl.uint64)",
+                    f"tl.cast({predicate}, tl.int32)",
+                ],
+                "tl.int32",
+                1,
+            )
+        )
     device_function.inband_scatter_done[scatter.root] = done
 
 
@@ -1802,23 +1941,32 @@ def _poll_asm(
     return asm, ",".join(["=l"] * count + ["l"] * (count + addresses) + ["r"] * pack)
 
 
+def _word_stale(word: str, lane_bits: int | None, tag: str) -> str:
+    """Whether a poll word is not this launch's: a tagged word whose epoch
+    differs from the tag, a Lamport one with a zero (unwritten) lane."""
+    if lane_bits is None:
+        return f"((({word} >> 32).to(tl.uint32)) != {tag})"
+    ones = _lane_ones(lane_bits)
+    return f"((((({word} - {ones}) & ~{word}) >> {lane_bits - 1}) & {ones}) != 0)"
+
+
 def _stale(peer_epoch: str, polls: list[InbandPoll]) -> str:
     """Whether any thread of the CTA holds a stale word of a block poll."""
     tag = f"tl.cast({peer_epoch}, tl.uint32)"
 
     def stale(poll: InbandPoll) -> str:
-        if poll.lane_bits is None:
-            return f"((({poll.word} >> 32).to(tl.uint32)) != {tag})"
-        ones = _lane_ones(poll.lane_bits)
-        return (
-            f"((((({poll.word} - {ones}) & ~{poll.word}) >> {poll.lane_bits - 1}) "
-            f"& {ones}) != 0)"
-        )
+        return _word_stale(poll.word, poll.lane_bits, tag)
 
     flags = " + ".join(
         "tl.sum((" + " | ".join(stale(poll) for poll in group) + ").to(tl.int32))"
         for group in _by_group(polls).values()
     )
+    if _compat.is_hip():
+        # No bar.warp-level vote asm on AMD: tl.sum is already a block
+        # reduction (uniform across the CTA, barrier included), and it
+        # re-evaluates every trip because its inputs are the poll words,
+        # which the loop body reassigns inside the spin.
+        return f"({flags})"
     asm = (
         "{ .reg .pred p, q; setp.ne.s32 p, $1, 0; "
         f"bar.red.or.pred q, 0, {polls[0].threads}, p; selp.s32 $0, 1, 0, q; }}"
@@ -2080,11 +2228,22 @@ def _scatter_copy(
     scatter = peer.scatters[fallback.allocation_id]
     mask = "" if poll.mask is None else f", mask={poll.mask}, other=0"
     uncovered = cg.device_function.new_var("inband_uncovered", dce=False)
+    cover_ptr = (
+        f"{peer.state} + {scatter.cover} + {source} * {scatter.keys} + {fallback.key}"
+    )
+    if _compat.is_hip():
+        # The cover table lives in the source rank's state (cross-rank):
+        # read it with a sys-scope acquire atomic, not a volatile load.
+        cover = (
+            f"helion_dist_utils._sys_poll({cover_ptr}, {poll.mask or 0}, 0, "
+            f"{poll.mask is not None})"
+        )
+    else:
+        cover = f"tl.load({cover_ptr}{mask}, volatile=True)"
     return [
         statement_from_string(
             f"{uncovered} = ((({ready} >> ({bit})) & 1) != 0)"
-            f" & (tl.load({peer.state} + {scatter.cover} + {source} * "
-            f"{scatter.keys} + {fallback.key}{mask}, volatile=True) != {peer.epoch})"
+            f" & ({cover} != {peer.epoch})"
             + ("" if poll.mask is None else f" & {poll.mask}")
         ),
         statement_from_string(
@@ -2281,6 +2440,40 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
     for poll in polls:
         cg.add_statement(poll.load(peer.epoch))
     voting = [poll for poll in polls if poll.threads is not None]
+    if _compat.is_hip():
+        # PTX spins scalar and broadcast polls (threads is None) per thread
+        # inside the poll asm itself; AMD emits no such asm, so give each of
+        # those polls its own spin.  They cannot join the CTA vote: their
+        # words are per-thread register copies whose stale ones would let a
+        # thread leave a vote carrying a block barrier and hang the others.
+        # No shipped kernel reaches these shapes (the classifier routes
+        # scalar peer reads to the counter transport), so this guard has no
+        # test; both forms were checked on gfx950 against a racing late
+        # publisher, and the bare scalar spin matches
+        # _wait_at_least_sys_atomic, whose loop the replay suites exercise.
+        tag = f"tl.cast({peer.epoch}, tl.uint32)"
+        for poll in polls:
+            if poll.threads is not None:
+                continue
+            spin = device_function.new_var("inband_spin", dce=False)
+            device_function.sync_roles[spin] = SyncRole("poll")
+            predicate = f"({_word_stale(poll.word, poll.lane_bits, tag)}).to(tl.int32)"
+            if poll.group is not None and poll.group.startswith("scalar"):
+                # The bare scalar-atomic spin _wait_at_least proves on AMD.
+                test = predicate
+            else:
+                # A broadcast poll's word shape is the read's, unknown here;
+                # tl.sum rejects a 0-dim input, and the [1] tensor lifts it
+                # while a block predicate simply broadcasts past it.
+                test = f"tl.sum(tl.zeros([1], tl.int32) + {predicate})"
+            cg.add_statement(statement_from_string(f"{spin} = {test}"))
+            loop = statement_from_string(f"while {spin} != 0: pass")
+            assert isinstance(loop, ast.While)
+            loop.body = [
+                poll.load(peer.epoch),
+                statement_from_string(f"{spin} = {test}"),
+            ]
+            cg.add_statement(loop)
     if voting:
         # A per-thread spin reloads one asm's words at a time; this reloads all.
         # The first trip votes on the first loads, so the vote is emitted once.
@@ -2324,26 +2517,33 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
         device_function.spin_ends.update(words)
         bases = {poll.base or poll.address for poll in group}
         shared = len(group) > 1 and len(bases) == 1
-        asm, constraints = _poll_asm(
-            len(words),
-            group[0].pack,
-            group[0].lane_bits,
-            [poll.delta for poll in group] if shared else None,
-        )
-        cg.add_statement(
-            _inline_asm(
-                ", ".join(words),
-                asm,
-                constraints,
-                [
-                    *words,
-                    *([*bases] if shared else (poll.address for poll in group)),
-                    f"tl.cast({peer.epoch}, tl.uint32)",
-                ],
-                "tl.uint64" if len(group) == 1 else f"({'tl.uint64, ' * len(group)})",
+        if not _compat.is_hip():
+            # AMD needs no reload: the vote and spin loops above proved every
+            # poll current with sys-scope acquire atomics whose results the
+            # code uses directly, while this asm also spins per thread to fix
+            # the replicas the CTA vote may skip.
+            asm, constraints = _poll_asm(
+                len(words),
                 group[0].pack,
+                group[0].lane_bits,
+                [poll.delta for poll in group] if shared else None,
             )
-        )
+            cg.add_statement(
+                _inline_asm(
+                    ", ".join(words),
+                    asm,
+                    constraints,
+                    [
+                        *words,
+                        *([*bases] if shared else (poll.address for poll in group)),
+                        f"tl.cast({peer.epoch}, tl.uint32)",
+                    ],
+                    "tl.uint64"
+                    if len(group) == 1
+                    else f"({'tl.uint64, ' * len(group)})",
+                    group[0].pack,
+                )
+            )
         for poll in group:
             cg.add_statement(poll.result)
             if poll.rearm is not None:
@@ -2357,10 +2557,24 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
                 # dependency).  sgl-muse-mega's Lamport all-reduce restores its
                 # markers the same way; an acquire would cost each poll a round
                 # trip.
-                mask = "" if poll.mask is None else f", mask={poll.mask}"
-                cg.add_statement(
-                    statement_from_string(
-                        f"tl.store({poll.address} + {poll.rearm}, "
-                        f"{poll.word} & 0{mask})"
+                if _compat.is_hip():
+                    # The portable ordering the comment above needs: a
+                    # sys-scope release atomic, which orders this zeroing
+                    # after every acquire read of the poll it proved the
+                    # words over (and after the peer's previous launch,
+                    # which those reads observed).
+                    cg.add_statement(
+                        statement_from_string(
+                            f"helion_dist_utils._sys_xchg({poll.address} + "
+                            f"{poll.rearm}, tl.cast(0, tl.uint64), "
+                            f"{poll.mask or 0}, {poll.mask is not None})"
+                        )
                     )
-                )
+                else:
+                    mask = "" if poll.mask is None else f", mask={poll.mask}"
+                    cg.add_statement(
+                        statement_from_string(
+                            f"tl.store({poll.address} + {poll.rearm}, "
+                            f"{poll.word} & 0{mask})"
+                        )
+                    )

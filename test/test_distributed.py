@@ -41,7 +41,9 @@ from helion._testing import DEVICE
 from helion._testing import EXAMPLES_DIR
 from helion._testing import TestCase
 from helion._testing import import_path
+from helion._testing import is_rocm
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import pairwise
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
@@ -703,7 +705,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         torch.testing.assert_close(result, expected, rtol=1e-1, atol=1e-1)
 
     @pytest.mark.slow
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     # variant: each transport (tagged and Lamport inband words, peer counters
@@ -722,6 +724,8 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     def test_pipelined_allreduce_replays(
         self, variant: str, pipeline: str, dtype: torch.dtype
     ) -> None:
+        if pipeline == "dynamic" and is_rocm():
+            self.skipTest("the dynamic pipeline's token waits are PTX (NVIDIA-only)")
         if variant == "R1-ws" and torch.cuda.get_device_capability() < (10, 0):
             self.skipTest("warp specialization needs sm100")
         # Lamport words: the three re-armed slots must keep skewed launches
@@ -788,7 +792,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         self._cleanup_process()
 
     @pytest.mark.slow
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     @parametrize(
@@ -800,6 +804,8 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     ) -> None:
         """Launches with the gate off push and poll nothing, and the next gated-on
         launch still reads only its own words, across skewed ranks."""
+        if pipeline == "dynamic" and is_rocm():
+            self.skipTest("the dynamic pipeline's token waits are PTX (NVIDIA-only)")
         self._init_process()
         group = dist.group.WORLD
         world, n = self.world_size, 4096
@@ -813,7 +819,14 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         lane = torch.arange(n, device=self.device, dtype=dtype) % 16
         args = (symm, credit, x, gate, group.group_name, "")
         bound = _with_pipeline(inband_gated_kernel, args, pipeline)
-        self.assertIn("@p st.relaxed.sys.global.", bound.to_triton_code())
+        code = bound.to_triton_code()
+        if is_rocm():
+            # HIP has no PTX st.relaxed.sys: the peer push and the poll go
+            # through the broadcast-aware sys-scope atomic helpers.
+            self.assertIn("helion_dist_utils._sys_xchg(", code)
+            self.assertIn("helion_dist_utils._sys_poll(", code)
+        else:
+            self.assertIn("@p st.relaxed.sys.global.", code)
         for step, on in enumerate((1, 0, 0, 1, 0, 1, 1, 0, 1)):
             torch.cuda._sleep(100_000 * ((self.rank + step) % world))
             x.copy_(lane + 4 * step + self.rank)
@@ -847,7 +860,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
             torch.testing.assert_close(out, expected.to(out.dtype), rtol=0, atol=0)
         self._cleanup_process()
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     @parametrize("dtype", (torch.bfloat16, torch.float32))
@@ -855,7 +868,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         self._check_inband_scatter_reads_unwritten_rows(scatter_exchange_kernel, dtype)
 
     @pytest.mark.slow
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     def test_inband_scatter_after_a_local_root_reads_unwritten_rows(self) -> None:
@@ -966,7 +979,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
             torch.testing.assert_close(out, expected.float(), rtol=0, atol=0)
         self._cleanup_process()
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     @parametrize(
@@ -981,6 +994,8 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     def test_chained_exchanges_replay(
         self, dtypes: tuple[torch.dtype, torch.dtype], pipeline: str
     ) -> None:
+        if pipeline == "dynamic" and is_rocm():
+            self.skipTest("the dynamic pipeline's token waits are PTX (NVIDIA-only)")
         self._init_process()
         group = dist.group.WORLD
         world, n = self.world_size, 4096
@@ -1011,7 +1026,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
             torch.testing.assert_close(out, torch.full_like(out, expected))
         self._cleanup_process()
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     def test_ranks_disagree_at_first_launch(self) -> None:
@@ -1379,7 +1394,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         expected = ref_fn(a_local, b_local, tp_group)
         torch.testing.assert_close(result, expected, rtol=1e-1, atol=1e-1)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     def test_tagged_ring_operand_replays(self) -> None:
@@ -1434,7 +1449,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         torch.testing.assert_close(z, torch.cat(gathered, dim=1), rtol=0, atol=0)
         self._cleanup_process()
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "rocm"])
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     def test_tagged_masked_guarded_replays(self) -> None:

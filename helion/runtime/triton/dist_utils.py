@@ -5,6 +5,11 @@ import triton
 import triton.language as tl
 from triton.language import core
 
+_IS_HIP = torch.version.hip is not None
+# The same flag @triton.jit bodies can read (Triton resolves jit globals only
+# as constexpr).
+_IS_HIP_C = tl.constexpr(_IS_HIP)
+
 
 @triton.jit
 def _local_copy_block(dest, source, nelems):  # noqa: ANN001, ANN202
@@ -336,18 +341,24 @@ def _hold_after_fallback(  # noqa: ANN202
 @triton.jit
 def _sync_threads(threads: tl.constexpr):  # noqa: ANN202
     """Barrier 0 over the first ``threads`` threads, ordering their memory ops."""
-    tl.inline_asm_elementwise(
-        f"bar.sync 0, {threads}; mov.u32 $0, 0;",
-        "=r",
-        [],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
+    if _IS_HIP_C:
+        # No named-barrier PTX on AMD, and none is needed: the named barrier
+        # exists so parked warp-specialized worker warps stay out of a
+        # full-CTA barrier, and ROCm configs never warp-specialize.
+        tl.debug_barrier()
+    else:
+        tl.inline_asm_elementwise(
+            f"bar.sync 0, {threads}; mov.u32 $0, 0;",
+            "=r",
+            [],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
 
 
 @triton.jit
-def _shared_capture(value):  # noqa: ANN001, ANN202
+def _shared_capture_cuda(value):  # noqa: ANN001, ANN202
     """Identity that a warp-specialized loop captures through shared memory; a pure
     tensor capture is instead recomputed from its producers in every partition."""
     if value.type.is_block() and not value.dtype.is_ptr():
@@ -370,6 +381,17 @@ def _shared_capture(value):  # noqa: ANN001, ANN202
                 pack=1,
             ).to(value.dtype, bitcast=True)
     return value
+
+
+@triton.jit
+def _shared_capture_plain(value):  # noqa: ANN001, ANN202
+    """Plain identity where nothing warp-specializes: the impure asm above
+    only exists to survive the warp-partitioning pass, which never runs on
+    this target."""
+    return value
+
+
+_shared_capture = _shared_capture_plain if _IS_HIP else _shared_capture_cuda
 
 
 # Inlined: Triton 3.8 rejects non-inlined calls inside warp-specialized loops.
@@ -407,8 +429,28 @@ def _scatter_cover(  # noqa: ANN202
     for start in range(0, tasks * lanes, block):
         index = start + tl.arange(0, block)
         valid = index < tasks * lanes
-        mark = tl.load(marks + index // lanes, mask=valid, other=0, volatile=True)
-        record = tl.load(remote + index, mask=valid, other=0, volatile=True)
+        if _IS_HIP_C:
+            # The done marks and records are written by peer GPUs; a volatile
+            # load is not guaranteed current across GPUs, so read with a
+            # zero-add sys-scope acquire atomic (tl.where keeps tl.load's
+            # masked-read-as-zero: an atomic's masked lanes are undefined).
+            mark = tl.where(
+                valid,
+                tl.atomic_add(
+                    marks + index // lanes, 0, mask=valid, sem="acquire", scope="sys"
+                ),
+                0,
+            )
+            record = tl.where(
+                valid,
+                tl.atomic_add(
+                    remote + index, 0, mask=valid, sem="acquire", scope="sys"
+                ),
+                0,
+            )
+        else:
+            mark = tl.load(marks + index // lanes, mask=valid, other=0, volatile=True)
+            record = tl.load(remote + index, mask=valid, other=0, volatile=True)
         live = tl.cast(mark >> 32, tl.uint32) == tag
         skipped = (mark & 0xFFFFFFFF) == 0xFFFFFFFF
         written = tl.cast(record >> 32, tl.uint32) == tag
@@ -425,7 +467,51 @@ def _scatter_cover(  # noqa: ANN202
 
 
 @triton.jit
-def _wait_at_least(counter, target):  # noqa: ANN001, ANN202
+def _sys_xchg(ptr, value, mask, has_mask: tl.constexpr):  # noqa: ANN001, ANN202
+    """Elementwise release-sys store of ``value`` to ``ptr`` with the operand
+    broadcasting the PTX inline-asm push it replaces: ``tl.atomic_xchg``
+    demands one shape for pointer, value and mask, while the asm broadcast
+    them.  The broadcast center is ``mask`` against ``value``; the pointer
+    must broadcast onto it (true of every push: addresses collapse axes,
+    while a predicate spans its store's tile).  Returns the old word, which
+    callers discard like the asm's ``mov.u32 $0, 0``."""
+    if has_mask:
+        value = tl.where(mask, value, value)  # broadcast value over the mask
+    # (tl.broadcast is what the asm broadcast: value onto ptr, one shape
+    # for the atomic; callers pass word-typed values, tl.cast(0, ...) at
+    # the re-arms, since tl.broadcast takes tensors, not Python ints)
+    ptr, value = tl.broadcast(ptr, value)
+    if has_mask:
+        return tl.atomic_xchg(
+            ptr,
+            value,
+            mask=tl.broadcast_to(mask, value.shape),
+            sem="release",
+            scope="sys",
+        )
+    return tl.atomic_xchg(ptr, value, sem="release", scope="sys")
+
+
+@triton.jit
+def _sys_poll(ptr, mask, other, has_mask: tl.constexpr):  # noqa: ANN001, ANN202
+    """Zero-add acquire-sys atomic read with ``tl.load``'s ``other`` (masked
+    lanes of ``tl.atomic_add`` are undefined where a masked volatile load
+    returned ``other``) and the same operand broadcasting; returns the word.
+    The broadcast center is ``mask``/``other`` (true of every poll: a scalar
+    mailbox base read through a full-tile mask)."""
+    if has_mask:
+        offsets = tl.where(mask, other * 0, 0)  # broadcast zero, mask's shape
+        ptr = ptr + offsets.to(tl.int32)
+        return tl.where(
+            mask,
+            tl.atomic_add(ptr, 0, mask=mask, sem="acquire", scope="sys"),
+            other,
+        )
+    return tl.atomic_add(ptr, 0, sem="acquire", scope="sys")
+
+
+@triton.jit
+def _wait_at_least_ptx(counter, target):  # noqa: ANN001, ANN202
     """Spin in every thread with system-scope acquire loads until counter >= target."""
     value = tl.inline_asm_elementwise(
         "ld.acquire.sys.global.u64 $0, [$1];",
@@ -444,6 +530,21 @@ def _wait_at_least(counter, target):  # noqa: ANN001, ANN202
             is_pure=False,
             pack=1,
         )
+
+
+@triton.jit
+def _wait_at_least_sys_atomic(counter, target):  # noqa: ANN001, ANN202
+    """Spin in every thread until counter >= target with system-scope
+    acquire reads.  AMD has no PTX acquire load: a zero-add acquire atomic
+    is the portable read, and the scope must be ``sys`` because the store
+    this waits for comes from a peer GPU (a plain or volatile load is not
+    guaranteed current across GPUs and hangs the protocols built on it)."""
+    value = tl.atomic_add(counter, 0, sem="acquire", scope="sys")
+    while value < target:
+        value = tl.atomic_add(counter, 0, sem="acquire", scope="sys")
+
+
+_wait_at_least = _wait_at_least_sys_atomic if _IS_HIP else _wait_at_least_ptx
 
 
 @triton.jit
