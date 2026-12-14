@@ -60,7 +60,7 @@ pretuned_kernels/
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
-├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels
+├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -163,7 +163,7 @@ discovery files.
 | `gemma4_a4b_moe` | Gemma 4 26B-A4B BF16 batch-1 MoE | vLLM Gemma 4 router + fused MoE with default backend selection |
 | `gemma4_a4b_moe_cute` | Gemma 4 26B-A4B, batch one, three routes on a 148-SM B200 | Shipped Helion Triton preset, using the same inputs and cold-L2 CUDA graph timer |
 
-The nightly B200 sweep reports both MLA rows. To run just the CuTe comparison, use `python pretuned_kernels/run.py --kernels flash_mla_cute --hardware b200` (or `gb300` on a GB300; no GB300 benchmark job runs it yet). The CuTe B200 pull-request tests separately replay the preset against the FP32 reference with changed lengths and signed page IDs; on GitHub Actions these tests fail if the SM100 NVRTC/cooperative-groups prerequisite is unavailable. They do not require FlashInfer.
+The nightly B200 sweep reports both MLA rows. To run just the CuTe comparison, use `python pretuned_kernels/run.py --kernels flash_mla_cute --hardware b200` (use `--hardware gb300` on a GB300 runner). The CuTe B200 pull-request tests separately replay the preset against the FP32 reference with changed lengths and signed page IDs; on GitHub Actions these tests fail if the SM100 NVRTC/cooperative-groups prerequisite is unavailable. They do not require FlashInfer.
 
 Importing the Triton or B200 entry leaves the GB300 structural policy unselected.
 An explicit lookup of `flash_mla_cute_gb300` constructs its fixed kernel and

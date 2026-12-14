@@ -110,7 +110,7 @@ line-ending = "lf"
 exclude = [
   ".github/*",
   "notebooks/**/*.ipynb",
-  "benchmarks/cute/dist_moe/kernels/*.py",
+  "pretuned_kernels/dist_moe/kernels/*.py",
 ]
 
 [tool.ruff.lint]
@@ -165,7 +165,7 @@ exclude = ["test/data/*", ".github/*", "notebooks/**/*.ipynb", "_helion_aot_*.py
 # by its kernel function's source hash, so annotations and literal or
 # else-after-return rewrites would change the binding keys (ANN, C408,
 # RET505). I001: the import blocks stay as in the Dist-MoE files they come from.
-"benchmarks/cute/dist_moe/kernels/*.py" = ["ANN", "C408", "I001", "RET505"]
+"pretuned_kernels/dist_moe/kernels/*.py" = ["ANN", "C408", "I001", "RET505"]
 # Keep the attributed TileGym Triton kernel close to its upstream source. Normal
 # Python annotations and style rewrites are inappropriate for several @triton.jit
 # functions and would make future source comparisons needlessly difficult.
@@ -189,19 +189,29 @@ required-imports = ["from __future__ import annotations"]
 force-single-line = true  # better merge conflicts
 force-sort-within-sections = true
 
+# Publish the checked-in Dist-MoE kernels and presets under their public
+# import name. The benchmark driver and its eager references are checkout tools.
 [tool.hatch.build.targets.wheel]
-packages = ["helion"]
+only-include = ["helion", "pretuned_kernels/dist_moe"]
+
+[tool.hatch.build.targets.wheel.sources]
+"pretuned_kernels/dist_moe" = "helion/dist_moe"
 
 [tool.hatch.build]
+dev-mode-dirs = ["."]
 include = [
   "helion/**/*.py",
   "helion/**/*.pyi",
   "helion/**/*.json",
+  "helion/**/*.md",
   "helion/_compiler/cute/selection/sorting_networks.LICENSE",
+  "pretuned_kernels/dist_moe",
   "LICENSE",
 ]
 exclude = [
   "test/**/*",
+  "pretuned_kernels/dist_moe/dist_moe.py",
+  "pretuned_kernels/dist_moe/_dist_moe_*.py",
 ]
 
 [tool.hatch.metadata]
@@ -284,7 +294,7 @@ project-excludes = [
   "benchmarks/cute/better_benchmark/inductor_pretuned",
   # Dist-MoE's kernels, verbatim (their source hash keys their tuning entries):
   # untyped helper arguments, checked by test/test_cute_dist_moe_kernels.py.
-  "benchmarks/cute/dist_moe/kernels",
+  "pretuned_kernels/dist_moe/kernels",
 ]
 python-version = "3.10"
 search-path = ["../pytorch"]

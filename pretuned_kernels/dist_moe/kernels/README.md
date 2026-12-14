@@ -6,6 +6,23 @@ them: routing and peer movers, the BF16 grouped projections and SwiGLU /
 SiTU-GLU gates, and the MXFP8 and NVFP4 block-scaled projections, quantizers
 and gates, for inference and training.
 
+The Helion wheel exposes expert operations through `helion.dist_moe`. The
+kernel sources and their GB300 presets live side by side in this checkout.
+For a row-grouped BF16 projection, pass one matrix per expert and the row
+offsets that delimit each expert's input.
+
+```python
+from helion.dist_moe import grouped_bf16_gemm
+
+grouped_bf16_gemm(rows, expert_weights, expert_offsets, out=out)
+```
+
+Helion applies the saved compiler settings and config when the device and
+operand layouts match. On a miss, the grouped projection uses its two-CTA schedule when it is eligible
+and a portable CuTe configuration for other shapes. Integrations that construct a particular low-level Helion
+kernel can use `helion.dist_moe.kernels.run_kernel(kernel, *args)` for the
+same dispatch.
+
 ## What is here
 
 - `helion_*.py`: the 59 kernels that Dist-MoE's 330 benchmark cells reach,
@@ -52,7 +69,7 @@ code as the Dist-MoE files at the captured arguments and configurations.
 The comparison accounted for the source differences below.
 
 - the source module's import path (`import dist_moe.kernels.<module> as
-  _source_module` becomes `import benchmarks.cute.dist_moe.kernels.<module>
+  _source_module` becomes `import helion.dist_moe.kernels.<module>
   as _source_module`);
 - source line numbers, which moved where unreached code was removed: in the
   `src[<file>.py:N]` comments, and as the line argument a device assertion
@@ -67,10 +84,10 @@ measured binary: in `rank_layout_bf16_checked` and `layout_chunks` it
 differs by the source line an assertion failure reports (for example 223
 becomes 129 in `helion_routing.py`), and by nothing else.
 
-`../nvfp4_projections.py` and `../layout_kernel.py` hold older versions of
+`benchmarks/cute/dist_moe/nvfp4_projections.py` and `benchmarks/cute/dist_moe/layout_kernel.py` hold older versions of
 `_nvfp4_g8_batched_gate`, `_nvfp4_batched_peer_rows` and `layout_chunks`,
-taken from an earlier Dist-MoE commit and used by `../bench.py`,
-`../nvfp4_projections.md` and `test/test_cute_dist_moe_nvfp4_projections.py`.
+taken from an earlier Dist-MoE commit and used by `benchmarks/cute/dist_moe/bench.py`,
+`benchmarks/cute/dist_moe/nvfp4_projections.md` and `test/test_cute_dist_moe_nvfp4_projections.py`.
 The note records the projections' searched configurations and historical
 binaries (and nothing for `layout_kernel.py`); both files are left as they
 are.
@@ -82,14 +99,14 @@ End-to-end numbers need Dist-MoE itself: its benchmark harness
 routes and launches these kernels across two ranks, and the native CuTe
 kernels it compares against. None of that is in this directory; the files
 here bind and render on their own (`import
-benchmarks.cute.dist_moe.kernels.<module>` needs only Helion and PyTorch).
+helion.dist_moe.kernels.<module>` needs only Helion and PyTorch).
 
 ## Tuning entries
 
 Dist-MoE's tuning store keys each binding by the kernel's module path, its
 function's source hash (`inspect.getsource`), the settings and the argument
-facts. Bound from here, the module path is
-`benchmarks.cute.dist_moe.kernels.<module>`, so the keys differ. Moving these
+facts. The packaged kernel uses `helion.dist_moe.kernels.<module>`,
+so the old tuning-store keys differ. Moving these
 files back into Dist-MoE as `dist_moe.kernels.<module>`, with the function
 text unchanged, keeps the binding keys: that is why the files are excluded
 from formatting and annotation lints. It does not by itself keep the store's

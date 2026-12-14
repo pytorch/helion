@@ -77,7 +77,7 @@ PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --sweep --json o
 PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --form dist --live 96
 ```
 
-[`kernels/`](cute/dist_moe/kernels/README.md) holds the Helion kernels that
+[the Dist-MoE kernel directory](../pretuned_kernels/dist_moe/kernels/README.md) holds the Helion kernels that
 Dist-MoE's benchmark cells ran, copied from its kernel modules; its README
 says what they are, where their measurement is described and how the test
 binds them.

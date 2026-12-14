@@ -1898,7 +1898,9 @@ these labelled lines.
 - Area: tracing of host values, every backend; measured on Triton and
   CuTe. A kernel that reads where a tensor argument lies in its storage,
   `x.storage_offset()`, `x.data_ptr()` or `x.is_contiguous()`, and
-  computes with the value.
+  computes with the value. This also affects Triton device tensor
+  descriptors with dynamic shapes when PyTorch specializes a zero
+  storage offset.
 - What is wrong: the read is evaluated on the tensor that the kernel is
   traced with, and the generated code holds its value as a constant. With
   static shapes, the default, that tensor starts its storage whatever
@@ -1933,13 +1935,23 @@ these labelled lines.
   added 832, 840 and 852 for views at offsets 0, 2 and 5 of one float32
   storage).
 
-  With `static_shapes=False` the statement ahead of the loop reads the
-  offset of each call's tensor and is right; the read of the offset in
-  the loop or in a subscript raises `InductorLoweringError` ("no origin
-  found") at the bind, and `x.data_ptr()` raises `TorchOpTracingError`.
-  There `x.is_contiguous()` is the value that stays: on Triton it is the
-  bool of the call that bound the kernel, and a second call with the
-  other layout reuses the bound kernel and computes with the first call's
+  With `static_shapes=False` and a symbolic input offset, a statement
+  ahead of the loop reads each call's offset. Reading the offset in the
+  loop or in a subscript raises `InductorLoweringError` ("no origin
+  found") at bind time. PyTorch 2.17 nightly can trace an owning tensor
+  or a view initially at offset zero with a literal zero. In that case a
+  device computation can retain zero on a later call, including when the
+  read appears ahead of the loop. On `c79d6ed4f` with PyTorch
+  `2.17.0.dev20261212+cu132` on a GB300, a kernel that saved
+  `offset = x.storage_offset()`, allocated `out = torch.empty_like(y)`
+  and wrote `out[tile] = y[tile] + offset` added 0 on both calls when
+  passed first a 4-by-4 input at offset 0 and then one at offset 2.
+  Eager added 2 on the second call. Starting with an owning tensor and
+  starting with a view at zero gave the same result. A dynamic read of
+  `x.data_ptr()` raises `TorchOpTracingError`.
+
+  On Triton `x.is_contiguous()` keeps the bool of the call that bound
+  the kernel. A second call with the other layout computes with the first call's
   answer, strided then contiguous and the reverse. It is so for the read
   in the loop, in a statement ahead of the loop, in a host `if`, of a
   view made in host code (`x[1:].is_contiguous()`), of an item of a list
@@ -1950,8 +1962,8 @@ these labelled lines.
   forms that ran on the CPU, and with static shapes both backends bind
   anew, since the key holds the strides.
 
-  Under `torch.compile(..., dynamic=True)` the same read is refused, not
-  wrong. Inductor's lowering traces the kernel with a tensor whose
+  Under `torch.compile(..., dynamic=True)` the `x.is_contiguous()` read
+  is refused. Inductor's lowering traces the kernel with a tensor whose
   strides are 1 in every dim, so `x.is_contiguous()` has one answer at
   Dynamo's capture and may have another at the lowering, and the compile
   then raises `InductorError` ("Helion kernel trace or compile
@@ -1966,11 +1978,30 @@ these labelled lines.
   (4, 6) matrix; the 6 orders are right with `dynamic=False`, and a
   kernel that reads no contiguity is right in all 12.
 
-  Two uses of the offset are right at every call, with static and with
-  dynamic shapes: the offset handed back to a view of the same tensor in
-  a host statement (`flat = x.as_strided([16], [1], x.storage_offset())`,
-  which the generated host function runs on the call's tensor), and an
-  offset that the caller reads and passes as an `int` argument.
+  A host statement such as `x.as_strided([16], [1], x.storage_offset())`
+  constructs the view using the current tensor. An offset passed by the
+  caller as an `int` argument also uses the caller's value. There is a
+  separate defect when selecting device tensor descriptors. A folded
+  offset from another argument can hide an input to the alignment proof.
+  In a code-generation check of the cross-storage view from
+  `test_tensor_descriptor_on_view_of_shared_storage_keys_storage_bases`,
+  the initial binding had three separate allocations, all at storage
+  offset zero. The directly loaded tensors `x` and `a` owned their
+  allocations. The view's backing argument `b` was a leading slice of
+  the third allocation. On the second call the direct loads stayed
+  aligned. The offset-supplying argument changed backing alignment while
+  the other two arguments stayed fixed.
+  The observed facts on the same main revision and nightly were:
+
+  | Alignment check | First binding | Second binding |
+  | --- | --- | --- |
+  | Direct tensor arguments meet descriptor alignment | Yes | Yes |
+  | Derived view meets descriptor alignment | Yes | No |
+  | Descriptors in selected program | 4 | 4 |
+
+  Both selections returned the same bound kernel. The first aligned
+  call ran on the GPU. For the second call, the check inspected the
+  selected program and the tensor metadata without launching it.
 - Since: on `main` when this entry was added.
 - Why deferred: with static shapes the tensor of the trace is made from
   the argument's sizes and strides alone
@@ -1988,6 +2019,10 @@ these labelled lines.
   `storage_offset()` in `examples/`, `benchmarks/`, `test/` and
   `helion/_testing/`, 3 stood in a kernel, each with
   `static_shapes=False`).
+
+  The dynamic descriptor case also needs to preserve the source of a
+  folded offset through host views and use it for both live dispatch and
+  exported kernels.
 
   Following each call's contiguity with dynamic shapes takes three
   changes: in the keys of a bound kernel, in the AOT export and in the
