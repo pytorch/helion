@@ -4510,6 +4510,26 @@ class TestMmaLoop(TestCase):
         first = cast("re.Match[str]", re.search(r"pack_g - (\w+)\) \* 4\)", put))[1]
         mask = f"(_helion_ring_step0 + pack_g - {first} < 4) & (pack_j == 0)"
         self.assertIn(f", {mask}, ", put)
+        # Rotated (``_rotate_loop``): the next step's K dots go under their
+        # guard with the step's full-wait hold; the step's V dots, left in the
+        # loop, hold it again after their own acquire (else they read the
+        # guard's, undefined on the last step: a NameError in a function
+        # where no earlier loop holds it).
+        mma = re.split(r"\ndef \w+_mma\(", code)[1].split("\n@", 1)[0]
+        loop = mma.rsplit("\n            for offset_6 in ", 1)[1]
+        kept = [
+            line.strip()
+            for line in loop.splitlines()
+            if line.startswith(" " * 16)
+            and not line.startswith(" " * 17)
+            and not line.lstrip().startswith("#")
+        ]
+        dot = next(i for i, line in enumerate(kept) if "stamp_dot(" in line)
+        self.assertIn("full0)", kept[dot])
+        acquire = max(i for i in range(dot) if "ring_acquire(" in kept[i])
+        self.assertTrue(
+            kept[acquire + 1].startswith("tile_dependency_timeline_full0 = ")
+        )
 
     @skipIfRefEager("checks generated code")
     def test_packed_loop_int64_indices(self) -> None:

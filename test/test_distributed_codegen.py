@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import pathlib
 import re
 import tempfile
@@ -26,6 +27,7 @@ from torch.testing._internal.common_utils import parametrize
 import helion
 from helion._compat import gluon_api_available
 from helion._compiler import tile_dependency
+from helion._compiler.cross_loop_timeline import PART_NAMES
 from helion._testing import TestCase
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
@@ -1362,6 +1364,31 @@ class TestInbandCodegen(TestCase):
             self.assertEqual((workers(inline), workers(code)), ([2, 2], [2, 1, 1]))
             self.assertEqual(cta_warps(code), cta_warps(inline))
             self.assertEqual(ttgir_warps(code, args), ["1", "1", "2"])
+            # Profiled (megakernel_timeline_steps): each post stamps the task's
+            # released word; the partitions compile.
+            profiled = helion.kernel(
+                dot_chain_allreduce_kernel.fn,
+                autotune_effort="none",
+                static_shapes=True,
+                backend="gluon",
+                megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+                megakernel_timeline_steps=2,
+            )
+            stamped = cpu_bind(profiled, args).to_triton_code(
+                helion.Config(**config, **on)
+            )
+            self.assertIn("stamp_dot(", stamped)
+            released = (
+                f"tile_dependency_timeline_task + {PART_NAMES.index('released')})"
+            )
+            body = stamped[stamped.index("_body(") : stamped.index("_publisher(")]
+            posts = re.findall(
+                r"= _helion_ring\.release_post\(.*\n(?: *#.*\n)*(.*)", body
+            )
+            self.assertEqual(len(posts), 2)
+            self.assertIn(released, posts[0])
+            self.assertNotIn(released, posts[1])  # (the end word's)
+            self.assertEqual(ttgir_warps(stamped, args), ["1", "1", "2"])
         # Else invalid: a gated producer polling tagged words, or none.
         whole = [(2, False), (2, False), (4, True)]
         roles = ["producer0", "producer1", "mma"]

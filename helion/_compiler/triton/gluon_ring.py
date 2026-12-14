@@ -4886,6 +4886,58 @@ def _with_body(
     return create(kind, **fields)
 
 
+def _rehold(
+    moved: list[ast.stmt],
+    rest: list[ast.stmt],
+    stamps: dict[int, tuple[list[ast.stmt], list[ast.stmt]]],
+) -> None:
+    """Give ``rest`` its own copy of each clock hold (``Timeline.hold``: a
+    step's full wait end, stamped once per step after its first acquire) a
+    moved acquire takes and a stamp left in ``rest`` reads (a dot of the same
+    step): right after ``rest``'s first acquire of that step (the same full
+    barrier and step), else ahead of the first reader.  Moved under the next
+    step's guard, the hold no longer dominates them."""
+
+    def after(st: ast.stmt) -> list[ast.stmt]:
+        return stamps.get(id(st), ([], []))[1]
+
+    def key(st: ast.stmt) -> tuple[str, str] | None:
+        call = _ring_call(st, "ring_acquire")
+        if call is None:
+            return None
+        return ast.unparse(_arg(call, "full")), ast.unparse(_arg(call, "step"))
+
+    def first_read(names: set[str]) -> int | None:
+        """The first statement of ``rest`` whose stamps read ``names`` before
+        ``rest`` stores them."""
+        for i, st in enumerate(rest):
+            before, later = stamps.get(id(st), ([], []))
+            for each in (*before, st, *later):
+                if _read_names(each) & names:
+                    return i
+                if _stored_names([each]) & names:
+                    return None
+        return None
+
+    for owner in moved:
+        for hold in after(owner):
+            reader = first_read(_stored_names([hold]))
+            if reader is None or key(owner) is None:
+                continue
+            copy = cast("ast.stmt", clone_ast(hold))
+            copy._plan = gluon_ops.Stamp(False)  # pyrefly: ignore [missing-attribute]
+            acquire = next(
+                (i for i, st in enumerate(rest[: reader + 1]) if key(st) == key(owner)),
+                None,
+            )
+            if acquire is not None:
+                after_ = stamps.setdefault(id(rest[acquire]), ([], []))[1]
+                after_.insert(0, copy)
+            else:
+                copy._plan = gluon_ops.Stamp(True)  # pyrefly: ignore [missing-attribute]
+                stamps.setdefault(id(rest[reader]), ([], []))[0].append(copy)
+
+
 def _rotate_loop(
     loop: ast.For,
     mma: set[str],
@@ -5001,6 +5053,7 @@ def _rotate_loop(
             last |= dict.fromkeys(_read_names(st) & counters, id(st))
     moved = [st for st in statements if id(st) in ahead]
     rest = [st for st in statements if id(st) not in ahead]
+    _rehold(moved, rest, stamps)
     at = next(
         (i for i, st in enumerate(rest) if _names(st) & channels or crossed(st)),
         len(rest),
@@ -5678,7 +5731,12 @@ def _stamp_ring(
                 ]
             elif _stored_names([statement]) & releases:
                 after.append(part("body", "drained"))
-            elif attr == "release_post" or (
+            elif (
+                attr == "release_post"
+                and call is not None
+                # (Not the end word, posted after the last task.)
+                and str(RELEASE_END.value) not in ast.unparse(call.args[-1])
+            ) or (
                 attr.startswith("atomic")
                 and any(
                     k.arg == "sem"
