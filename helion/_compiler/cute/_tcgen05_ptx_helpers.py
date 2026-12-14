@@ -1,4 +1,8 @@
-"""Shared SM100 PTX and gather4/cp.async device primitives for tcgen05 kernels."""
+"""Shared SM100 PTX and gather4/cp.async device primitives for tcgen05 kernels.
+
+Reused by both ``_tcgen05_grouped_a_producer_runtime.py`` and
+``_ragged_k_sm100_runtime.py``.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 __all__ = [
     "GATHER4_BOX_COLS",
+    "cp_async_16",
     "cp_async_16_zfill",
     "cp_async_commit",
     "cp_async_wait",
@@ -88,11 +93,12 @@ def gather4_load(
     r2: Int32,
     r3: Int32,
     mbar_smem: Int32,
+    two_cta: bool = False,
     *,
     loc: object = None,
     ip: object = None,
 ) -> None:
-    """Issue one SM100 1-CTA ``tile::gather4`` TMA load from the calling lane."""
+    """Issue one SM100 ``tile::gather4`` TMA load from the calling lane."""
     args = [
         Int32(dst_smem).ir_value(loc=loc, ip=ip),
         Int64(desc).ir_value(loc=loc, ip=ip),
@@ -103,11 +109,20 @@ def gather4_load(
         Int32(r3).ir_value(loc=loc, ip=ip),
         Int32(mbar_smem).ir_value(loc=loc, ip=ip),
     ]
-    asm = (
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4"
-        ".mbarrier::complete_tx::bytes "
-        "[$0], [$1, {$2, $3, $4, $5, $6}], [$7];"
-    )
+    if two_cta:
+        # Clear peer CTA bit (0xFEFFFFFF) to signal the leader CTA's mbarrier.
+        asm = (
+            "{\n\t.reg .b32 mb;\n\tand.b32 mb, $7, 0xFEFFFFFF;\n\t"
+            "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4"
+            ".mbarrier::complete_tx::bytes.cta_group::2 "
+            "[$0], [$1, {$2, $3, $4, $5, $6}], [mb];\n\t}"
+        )
+    else:
+        asm = (
+            "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4"
+            ".mbarrier::complete_tx::bytes "
+            "[$0], [$1, {$2, $3, $4, $5, $6}], [$7];"
+        )
     llvm.inline_asm(
         None,
         args,
@@ -122,16 +137,47 @@ def gather4_load(
 
 
 @dsl_user_op
+def cp_async_16(
+    dst_smem: Int32,
+    src_gmem: Int64,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> None:
+    """Unpredicated 16-byte ``cp.async.cg`` with 256-byte L2 prefetch hint."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst_smem).ir_value(loc=loc, ip=ip),
+            Int64(src_gmem).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global.L2::256B [$0], [$1], 16;",
+        "r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def cp_async_16_zfill(
     dst_smem: Int32,
     src_gmem: Int64,
     src_bytes: Int32,
     *,
+    l2_prefetch_256b: bool = False,
     loc: object = None,
     ip: object = None,
 ) -> None:
     """``cp.async.cg`` 16 bytes from global to shared; reads ``src_bytes``
     (0 or 16) and zero-fills the remainder."""
+    asm = (
+        "cp.async.cg.shared.global.L2::256B [$0], [$1], 16, $2;"
+        if l2_prefetch_256b
+        else "cp.async.cg.shared.global [$0], [$1], 16, $2;"
+    )
     llvm.inline_asm(
         None,
         [
@@ -139,7 +185,7 @@ def cp_async_16_zfill(
             Int64(src_gmem).ir_value(loc=loc, ip=ip),
             Int32(src_bytes).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.cg.shared.global [$0], [$1], 16, $2;",
+        asm,
         "r,l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,

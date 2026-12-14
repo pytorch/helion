@@ -114,6 +114,7 @@ from .host_wrappers import wrapped_grouped_descriptors
 from .host_wrappers.grouped_static import grouped_static_active_clusters
 from .host_wrappers.mma_dag import mma_dag_alias_guard as _mma_dag_alias_guard
 from .host_wrappers.mma_dag import tensor_byte_span
+from .host_wrappers.ragged_k_sm100 import validate_ragged_k_sm100_launch_args
 from .host_wrappers.recurrences import build_chunk_prepare_tensor_maps
 from .host_wrappers.recurrences import build_chunk_recurrence_tensor_maps
 from .host_wrappers.recurrences import chunk_recurrence_tensor_map_specs
@@ -5170,6 +5171,11 @@ def _build_cute_schema_and_args(
         # The nested CuTe host builds its TMA descriptors from the baked tensor
         # views, so the runtime tensors must match the compiled geometry.
         validate_gdn_recurrence_launch_args(descriptor.gdn_recurrence_plan, args)
+
+    if descriptor.ragged_k_sm100_plan is not None:
+        # The wrapped 4-D TMA descriptors require operands spanning the 128 KiB
+        # large-allocation fetch window on every launch, not only at bind time.
+        validate_ragged_k_sm100_launch_args(descriptor.ragged_k_sm100_plan, args)
 
     alias_guard = _mma_dag_alias_guard(cute_kernel, args)
     if alias_guard is not None:

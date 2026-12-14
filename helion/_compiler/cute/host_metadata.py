@@ -94,6 +94,7 @@ _BAKING_PLAN_KINDS = frozenset(
         # which takes the query's length and the query's and output's strides as arguments, never bakes:
         # ``can_bake_tensor_shapes``)
         "bf16_kv_attention_sm120",
+        "ragged_k_sm100",
     }
 )
 

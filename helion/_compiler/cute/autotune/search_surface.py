@@ -156,10 +156,15 @@ from ..pdl_release import CUTE_PDL_SPREAD_KEY
 from ..pdl_release import capture_policy_available
 from ..ragged_k_gemm_config import RAGGED_K_CONFIG_KEYS
 from ..ragged_k_gemm_config import RAGGED_K_KEY
+from ..ragged_k_gemm_config import RAGGED_K_SM100_CONFIG_KEYS
+from ..ragged_k_gemm_config import RAGGED_K_SM100_MODE_KEY
 from ..ragged_k_gemm_config import finalize_ragged_k_config
 from ..ragged_k_gemm_config import normalize_ragged_k_config
+from ..ragged_k_gemm_config import normalize_ragged_k_sm100_config
 from ..ragged_k_gemm_config import ragged_k_facts_of
 from ..ragged_k_gemm_config import ragged_k_search_fields
+from ..ragged_k_gemm_config import ragged_k_sm100_facts_of
+from ..ragged_k_gemm_config import ragged_k_sm100_search_fields
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import WARP_THREADS
 from ..reduction_lanes import fit_reduction_threads
@@ -5272,6 +5277,9 @@ def _drop_inert_workspace_knobs(config: Config) -> None:
     if config.config.get(RAGGED_K_KEY, False) is False:
         for key in RAGGED_K_CONFIG_KEYS:
             config.config.pop(key, None)
+    if config.config.get(RAGGED_K_SM100_MODE_KEY, "off") == "off":
+        for key in RAGGED_K_SM100_CONFIG_KEYS:
+            config.config.pop(key, None)
 
 
 def normalize_entry(
@@ -6770,6 +6778,12 @@ def normalize_after_defaults(
         fix_invalid=fix_invalid,
         q4=config_spec.cute_bf16_kv_attention_q4,
     )
+    normalize_ragged_k_sm100_config(
+        config,
+        facts=ragged_k_sm100_facts_of(config_spec),
+        fix_invalid=fix_invalid,
+        refusal=config_spec.cute_ragged_k_sm100_refusal,
+    )
     normalize_block_scaled_config(
         config,
         available=config_spec.cute_scaled_mma_available,
@@ -7866,6 +7880,14 @@ def cute_flat_fields(
         fields.update(workspace_search_fields(config_spec))
         if ragged_k_facts_of(config_spec) is not None:
             fields.update(ragged_k_search_fields())
+        sm100_ragged_facts = ragged_k_sm100_facts_of(config_spec)
+        if sm100_ragged_facts is not None:
+            fields.update(
+                ragged_k_sm100_search_fields(
+                    sm100_ragged_facts,
+                    lock_active=ragged_k_facts_of(config_spec) is None,
+                )
+            )
         if config_spec.matmul_facts:
             if (
                 config_spec.cute_grouped_rna_k_choices
