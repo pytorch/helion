@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -13,6 +14,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
+from helion._compiler.cute import staged_loads
 from helion._compiler.cute import staged_stores
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
@@ -4718,6 +4720,194 @@ def test_gathered_linear_staged_store_seeds_narrow_inner_dim() -> None:
         )
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gathered_mod_transpose(in0: torch.Tensor, out0: torch.Tensor) -> None:
+    z, y, x = out0.size()
+    for tile_z, tile_y, tile_x in hl.tile([z, y, x]):
+        row = (
+            512 * tile_x.index
+            + 8192 * (tile_z.index.reshape([tile_z, 1]) % 16)
+            + (tile_z.index.reshape([tile_z, 1]) // 16)
+        )
+        out0[tile_z, tile_y, tile_x] = in0[row, tile_y].permute(0, 2, 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _dual_output_masked_batched_transpose(
+    in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor
+) -> None:
+    s, h, d = in0.size()
+    for tile_z, tile_y, tile_x in hl.tile([s, h, d]):
+        mask = tile_x.index < 64
+        v0 = hl.load(in0, [tile_z, tile_y, tile_x], extra_mask=mask).to(torch.float32)
+        v1 = hl.load(in0, [tile_z, tile_y, tile_x], extra_mask=~mask).to(torch.float32)
+        val = torch.where(mask, v0 * 2.0, v1).to(torch.bfloat16)
+        out0[tile_z, tile_y, tile_x] = val
+        out1[tile_z, tile_y, tile_x] = val
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _masked_only_batched_transpose(in0: torch.Tensor, out1: torch.Tensor) -> None:
+    s, h, d = in0.size()
+    for tile_z, tile_y, tile_x in hl.tile([s, h, d]):
+        mask = tile_x.index < 64
+        v0 = hl.load(in0, [tile_z, tile_y, tile_x], extra_mask=mask).to(torch.float32)
+        out1[tile_z, tile_y, tile_x] = (v0 * 2.0).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _unmasked_dual_output_batched_transpose(
+    in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor
+) -> None:
+    s, h, d = in0.size()
+    for tile_z, tile_y, tile_x in hl.tile([s, h, d]):
+        val = (in0[tile_z, tile_y, tile_x].to(torch.float32) * 2.0).to(torch.bfloat16)
+        out0[tile_z, tile_y, tile_x] = val
+        out1[tile_z, tile_y, tile_x] = val
+
+
+def test_gathered_mod_transpose_relabels_and_seeds_multi_batch() -> None:
+    """CTA-uniform ``_cute_python_mod`` (both at top level and inside counted
+    batch loops) is recognized by ``staged_stores``/``staged_loads``, so
+    ``stage_cta_loads`` observes the gathered load, relabels threads for
+    coalesced loads, swizzles ``_cta_store``, and ``_gathered_staged_store_seeds``
+    plants multi-batch CTAs (4 and 8) alongside batch-1 when the 2D box is
+    <= 4 KiB."""
+    in0 = torch.empty((131072, 64), dtype=torch.bfloat16)
+    out0 = torch.empty((8192, 64, 16), dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _gathered_mod_transpose, (in0, out0), capability=(10, 3), num_sm=160
+        )
+        staged = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+        ]
+        batch_sizes = {s.config["block_sizes"][0] for s in staged}
+        assert {1, 4, 8} <= batch_sizes
+        for cfg in staged:
+            code = bound.to_code(cfg)
+            assert "_cta_store = cute.arch.alloc_smem(" in code
+            assert "_cta_thread_" in code
+            assert "_cta_store_swizzle" in code
+        gen = bound.config_spec.create_config_generation()
+        gen_batches = {
+            cfg.config["block_sizes"][0]
+            for _, cfg in gen.seed_flat_config_pairs()
+            if cfg.config.get("cute_staged_load") is True
+        }
+        assert {1, 4, 8} <= gen_batches
+
+
+def test_load_interpreter_warp_offset_guards_mult_and_cta_symbols() -> None:
+    """``_LoadInterpreter._eval_warp_offset`` must not zero a thread-varying
+    product when the other factor is an unknown CTA-uniform expression, and
+    ``record_pointer_access`` must strip all CTA symbols whenever any term uses
+    the warp-only fallback (including symbols from exact terms after it)."""
+    interp = staged_loads._LoadInterpreter(
+        tensor="out0",
+        sites=(),
+        terms={},
+        site_tests={},
+        stores={},
+        load_calls={},
+        strides={("in0", 0): 64, ("in0", 1): 1},
+        constexpr_values={},
+        thread_block_dims=(8, 16, 1),
+    )
+    interp.execute(ast.parse("offset_0 = cute.arch.block_idx()[0]").body[0])
+    interp.execute(ast.parse("offset_1 = cute.arch.block_idx()[1]").body[0])
+    interp.depth = 1
+    tid = interp.eval(ast.parse("cute.arch.thread_idx()[0]", mode="eval").body)
+    assert isinstance(tid, staged_stores._Affine)
+    interp.bind("indices_1", tid)
+    # Inside a counted loop (depth > 0), _cute_python_mod(offset_0, 16) is
+    # CTA-uniform but not promoted to a top-level _Symbol.
+    interp.execute(ast.parse("u = _cute_python_mod(offset_0, 16)").body[0])
+    assert "u" in interp.uniform_names
+    # Multiplying thread-varying indices_1 by unknown uniform `u` must decline
+    # instead of returning _Affine(0).
+    prod = ast.parse("indices_1 * u", mode="eval").body
+    assert interp._eval_warp_offset(prod) is None
+    # Recording `in0.iterator + u * 64 + (offset_1 + indices_1)` must strip
+    # `offset_1`'s CTA symbol even though it appears AFTER the fallback term `u`.
+    ptr = ast.parse("in0.iterator + u * 64 + (offset_1 + indices_1)", mode="eval").body
+    interp.record_pointer_access(ptr, "in0", 2, 8, interp.observed_loads)
+    assert len(interp.observed_loads) == 1
+    assert not interp.observed_loads[0].offset.symbols
+
+
+def test_dual_output_masked_batched_transpose_seeds_staged_store() -> None:
+    """A rank-3+ batched layout store whose load is masked or shares the kernel
+    with a store contiguous on ``store.other`` gets ``_batched_staged_store_seeds``
+    vectorizing along ``store.other`` while staging the transposed output."""
+    in0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out1 = torch.empty_strided((128, 16, 256), (1, 32768, 128), dtype=torch.bfloat16)
+    with cpu_render_target():
+        # Both masked load and competing store on store.other.
+        bound = cpu_bind(
+            _dual_output_masked_batched_transpose,
+            (in0, out0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        other_vec_staged = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert other_vec_staged
+        for cfg in other_vec_staged:
+            code = bound.to_code(cfg)
+            assert "_cta_store = cute.arch.alloc_smem(" in code
+            assert "_cute_store_u16_vec(" in code
+            assert "cute.arch.load(in0.iterator + " in code
+            assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code
+        gen = bound.config_spec.create_config_generation()
+        assert any(
+            cfg.config.get("cute_staged_load") is True
+            and cfg.config["cute_vector_widths"][2] == 8
+            for _, cfg in gen.seed_flat_config_pairs()
+        )
+        # Masked-only single-output batched layout store.
+        bound_masked = cpu_bind(
+            _masked_only_batched_transpose,
+            (in0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        masked_staged = [
+            s
+            for s in bound_masked.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert masked_staged
+        code_masked = bound_masked.to_code(masked_staged[0])
+        assert "cute.arch.load(in0.iterator + " in code_masked
+        assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code_masked
+        # Unmasked dual-output batched layout store.
+        bound_dual = cpu_bind(
+            _unmasked_dual_output_batched_transpose,
+            (in0, out0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        dual_staged = [
+            s
+            for s in bound_dual.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert dual_staged
+        code_dual = bound_dual.to_code(dual_staged[0])
+        assert "_cta_store = cute.arch.alloc_smem(" in code_dual
+        assert "_cute_store_u16_vec(" in code_dual
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
@@ -5165,3 +5355,45 @@ class TestCuteTransposedStoreSeeds(TestCase):
         assert "_cute_store_u16_vec(" in code
         expected = torch.nn.functional.pad(in0, (0, 8))
         torch.testing.assert_close(out0, expected, rtol=0, atol=0)
+
+    def test_gathered_mod_transpose_multi_batch_is_bitwise_torch(self) -> None:
+        raw = torch.randn(256, 512, 64, dtype=torch.bfloat16, device=DEVICE)
+        in0 = raw.view(131072, 64)
+        out0 = torch.empty(8192, 64, 16, dtype=torch.bfloat16, device=DEVICE)
+        bound = _gathered_mod_transpose.bind((in0, out0))
+        mb = [
+            dict(s.config)
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["block_sizes"][0] == 4
+        ]
+        assert mb
+        code, _ = code_and_output(_gathered_mod_transpose, (in0, out0), **mb[0])
+        assert "_cta_store = cute.arch.alloc_smem(" in code
+        assert "_cta_thread_" in code
+        ref = raw.view(16, 16, 512, 64).permute(2, 0, 3, 1).contiguous().view_as(out0)
+        torch.testing.assert_close(out0, ref, rtol=0, atol=0)
+
+    def test_dual_output_masked_batched_transpose_is_bitwise_torch(self) -> None:
+        in0 = torch.randn(128, 16, 256, dtype=torch.bfloat16, device=DEVICE)
+        out0 = torch.empty_like(in0)
+        out1 = torch.empty_strided(
+            (128, 16, 256), (1, 32768, 128), dtype=torch.bfloat16, device=DEVICE
+        )
+        bound = _dual_output_masked_batched_transpose.bind((in0, out0, out1))
+        staged = [
+            dict(s.config)
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert staged
+        code, _ = code_and_output(
+            _dual_output_masked_batched_transpose, (in0, out0, out1), **staged[0]
+        )
+        assert "_cta_store = cute.arch.alloc_smem(" in code
+        expected = torch.cat(
+            [(in0[:, :, :64].float() * 2.0).to(torch.bfloat16), in0[:, :, 64:]], dim=-1
+        )
+        torch.testing.assert_close(out0, expected, rtol=0, atol=0)
+        torch.testing.assert_close(out1, expected, rtol=0, atol=0)

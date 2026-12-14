@@ -13642,7 +13642,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     priority = 52
 
     NT = 256  # threads per CTA
-    MASKED_FLAT_THREADS = 128  # full-CTA thread target for masked flattened seeds
+    MASKED_FLAT_THREADS = 128  # full-CTA thread target for flattened seeds
     UNROLL = 2  # vectors per thread (outer lane iters)
 
     @classmethod
@@ -14203,6 +14203,68 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 isinstance(node.args[1], (list, tuple)) and len(node.args[1]) >= 2
                 for node in masked_loads
             )
+
+        def _append_flat_seeds(
+            base_template: dict[str, Any],
+            flat_vec: int,
+            packets_choices: tuple[int, ...],
+            *,
+            set_flatten_loops: bool,
+            strided_from: int,
+        ) -> None:
+            assert flatten_group is not None
+            flat_ids = list(flatten_group.block_ids)
+            flat_bs_low = math.prod(fragments[bid].low for bid in flat_ids)
+            flat_bs_high = math.prod(fragments[bid].high for bid in flat_ids)
+            flat_nt = cls.MASKED_FLAT_THREADS
+            while flat_nt * flat_vec > flat_bs_high and flat_nt > WARP_THREADS:
+                flat_nt //= 2
+            if flat_nt < WARP_THREADS or flat_nt * flat_vec > flat_bs_high:
+                return
+            for packets_per_thread in packets_choices:
+                target_block = flat_nt * flat_vec * packets_per_thread
+                if not flat_bs_low <= target_block <= flat_bs_high:
+                    continue
+                fblocks = dict.fromkeys(candidates, 1)
+                fthreads: dict[int, int] = {}
+                rem_b = target_block
+                rem_t = flat_nt
+                outer_min = flat_bs_low
+                for bid in reversed(flat_ids):
+                    frag = fragments[bid]
+                    outer_min //= frag.low
+                    size = min(rem_b // outer_min, frag.high)
+                    fblocks[bid] = size
+                    fthreads[bid] = min(rem_t, size)
+                    rem_b //= size
+                    rem_t //= fthreads[bid]
+                if rem_b != 1 or rem_t != 1:
+                    continue
+                fseed: dict[str, Any] = deepcopy(base_template)
+                if set_flatten_loops:
+                    fseed["flatten_loops"] = [
+                        group is flatten_group for group in spec.flatten_loops
+                    ]
+                fseed["block_sizes"] = _seq_config_list(spec.block_sizes, fblocks)
+                fseed["num_threads"] = _seq_config_list(spec.num_threads, fthreads)
+                fseed["cute_vector_widths"] = _seq_config_list(
+                    spec.cute_vector_widths, {vec_block: flat_vec}
+                )
+                if vec_block in spec.cute_lane_layouts.valid_block_ids():
+                    layout = (
+                        "strided" if packets_per_thread >= strided_from else "blocked"
+                    )
+                    fseed["cute_lane_layouts"] = _seq_config_list(
+                        spec.cute_lane_layouts, {vec_block: layout}
+                    )
+                if spec.supports_config_key("loop_orders"):
+                    fseed["loop_orders"] = [
+                        list(range(len(item.block_ids))) for item in spec.loop_orders
+                    ]
+                cfg = Config(**fseed)
+                if all(cfg.config != prev.config for prev in seeds):
+                    seeds.append(cfg)
+
         if (
             not flatten
             and len(spec.block_sizes) > 1
@@ -14284,56 +14346,60 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 flat_vec = (
                     mask_vec if 1 < mask_vec < vec and mask_vec in choices else vec
                 )
-                target_nt = cls.MASKED_FLAT_THREADS
-                if nt < target_nt or flat_vec != vec:
-                    flat_ids = list(flatten_group.block_ids)
-                    flat_bs_low = math.prod(fragments[bid].low for bid in flat_ids)
-                    flat_bs_high = math.prod(fragments[bid].high for bid in flat_ids)
-                    flat_nt = target_nt
-                    while flat_nt * flat_vec > flat_bs_high and flat_nt > WARP_THREADS:
-                        flat_nt //= 2
-                    if flat_nt >= WARP_THREADS and flat_nt * flat_vec <= flat_bs_high:
-                        for packets_per_thread in (2, 4):
-                            target_block = flat_nt * flat_vec * packets_per_thread
-                            if not flat_bs_low <= target_block <= flat_bs_high:
-                                continue
-                            fblocks = dict.fromkeys(candidates, 1)
-                            fthreads: dict[int, int] = {}
-                            rem_b = target_block
-                            rem_t = flat_nt
-                            outer_min = flat_bs_low
-                            for bid in reversed(flat_ids):
-                                frag = fragments[bid]
-                                outer_min //= frag.low
-                                size = min(rem_b // outer_min, frag.high)
-                                fblocks[bid] = size
-                                fthreads[bid] = min(rem_t, size)
-                                rem_b //= size
-                                rem_t //= fthreads[bid]
-                            if rem_b != 1 or rem_t != 1:
-                                continue
-                            fseed: dict[str, Any] = deepcopy(flat_seed)
-                            fseed["block_sizes"] = _seq_config_list(
-                                spec.block_sizes, fblocks
-                            )
-                            fseed["num_threads"] = _seq_config_list(
-                                spec.num_threads, fthreads
-                            )
-                            fseed["cute_vector_widths"] = _seq_config_list(
-                                spec.cute_vector_widths, {vec_block: flat_vec}
-                            )
-                            if vec_block in spec.cute_lane_layouts.valid_block_ids():
-                                fseed["cute_lane_layouts"] = _seq_config_list(
-                                    spec.cute_lane_layouts, {vec_block: "strided"}
-                                )
-                            if spec.supports_config_key("loop_orders"):
-                                fseed["loop_orders"] = [
-                                    list(range(len(item.block_ids)))
-                                    for item in spec.loop_orders
-                                ]
-                            cfg = Config(**fseed)
-                            if all(cfg.config != prev.config for prev in seeds):
-                                seeds.append(cfg)
+                if nt < cls.MASKED_FLAT_THREADS or flat_vec != vec:
+                    _append_flat_seeds(
+                        flat_seed,
+                        flat_vec,
+                        (2, 4),
+                        set_flatten_loops=False,
+                        strided_from=1,
+                    )
+        # When an index-reading group's non-power-of-two inner axis both
+        # narrows vectorization (vec < full_vec) and leaves a strictly sub-warp
+        # primary N-D CTA (nt < WARP_THREADS, e.g. vec=2, 8 threads on
+        # [16384, 14, 14] or vec=4, 8 threads on [8192, 28, 28] with
+        # per-channel affine weights indexing tile_z), append full-CTA
+        # flattened seeds alongside the N-D primary so the search does not
+        # start trapped in padded sub-warp CTAs. When an outer axis reads
+        # ``tile.index``, restrict ``flat_vec`` to ``gcd(full_vec, inner_prod)``
+        # below the innermost indexed outer axis (e.g. ``gcd(8, 14*14) = 4``)
+        # so the outer-axis division stays hoisted out of the vector loop;
+        # declining unhoisted widths avoids regressing kernels whose outer
+        # index arithmetic would otherwise be recomputed per lane (e.g.
+        # ``[4096, 128, 6]`` indexing ``tile_y`` where ``gcd(8, 6) = 2 = vec``).
+        if (
+            not flatten
+            and index_group
+            and not has_masked_load
+            and len(spec.block_sizes) > 1
+            and flatten_group is not None
+            and extent & (extent - 1) != 0
+            and block > extent
+            and vec < full_vec
+            and nt < WARP_THREADS
+        ):
+            flat_ids = list(flatten_group.block_ids)
+            flat_extents = [
+                spec.block_sizes.block_id_lookup(bid).size_hint for bid in flat_ids
+            ]
+            indexed_outer = [
+                i
+                for i, bid in enumerate(flat_ids[:-1])
+                if bid in spec.cute_tile_index_block_ids
+            ]
+            if indexed_outer:
+                inner_prod = math.prod(flat_extents[indexed_outer[-1] + 1 :])
+                flat_vec = math.gcd(full_vec, inner_prod)
+            else:
+                flat_vec = math.gcd(full_vec, math.prod(flat_extents))
+            if flat_vec > vec and flat_vec in choices:
+                _append_flat_seeds(
+                    primary.config,
+                    flat_vec,
+                    (1, 2),
+                    set_flatten_loops=True,
+                    strided_from=2,
+                )
         # Plain-eviction alternate of the primary (which seeds l2_last on
         # every load): keeps a no-hint starting point in the population for
         # regimes where the L2 policy is a wash.

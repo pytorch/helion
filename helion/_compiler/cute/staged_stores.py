@@ -545,6 +545,13 @@ class _Interpreter:
         converted = _cast_argument(node)
         if converted is not None:
             return self.uniform(converted)
+        if (
+            isinstance(node, ast.Call)
+            and call_path_str(node.func) == "_cute_python_mod"
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            return self.uniform(node.args[0]) and self.uniform(node.args[1])
         return _index_axis(node, "cute.arch.block_idx") is not None
 
     # ------------------------------------------------------------ statements
@@ -776,6 +783,17 @@ class _Grid:
         converted = _cast_argument(node)
         if converted is not None:
             return self.eval(converted, symbol)
+        if (
+            isinstance(node, ast.Call)
+            and call_path_str(node.func) == "_cute_python_mod"
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            left = self.eval(node.args[0], symbol)
+            right = self.eval(node.args[1], symbol)
+            if left is None or right is None:
+                return None
+            return _floor_divide(left, right, ast.Mod())
         assert isinstance(node, ast.BinOp)
         left = self.eval(node.left, symbol)
         right = self.eval(node.right, symbol)
