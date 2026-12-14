@@ -304,6 +304,8 @@ def pins_for_run(out: Path) -> dict[str, Any]:
     # The machine id only tells resumes apart; it is not published.
     pins["machine"] = {k: v for k, v in environment["machine"].items() if k != "id"}
     pins["pinned_versions"]["helion_ref"] = environment["helion_ref"]
+    if environment.get("helion_commit"):
+        pins["helion_commit"] = environment["helion_commit"]
     runtime = environment["runtime_versions"]
     pins["runtime_versions"] = runtime
     for key, want in pins["install"]["versions"].items():
