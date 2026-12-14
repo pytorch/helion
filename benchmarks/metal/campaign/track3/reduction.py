@@ -271,30 +271,55 @@ def _charts(
     import matplotlib  # pyrefly: ignore [missing-import]
 
     matplotlib.use("Agg")
+    from matplotlib.patches import Patch  # pyrefly: ignore [missing-import]
     import matplotlib.pyplot as plt  # pyrefly: ignore [missing-import]
     from matplotlib.ticker import FixedLocator  # pyrefly: ignore [missing-import]
     from matplotlib.ticker import FuncFormatter  # pyrefly: ignore [missing-import]
     from matplotlib.ticker import NullFormatter  # pyrefly: ignore [missing-import]
 
-    plt.rcParams.update({"font.size": 14, "axes.titlesize": 17, "axes.labelsize": 15})
+    plt.rcParams.update({"font.size": 15, "axes.titlesize": 19, "axes.labelsize": 16})
+    # The report's colors: dark = the headline time (here wall time per call),
+    # light = GPU time per call, red where Helion is slower.
+    dark, light, loss, loss_light = "#1f6fd1", "#8fbcf0", "#d9534f", "#f2b8b5"
     q2 = sorted(qual, key=operator.itemgetter("speedup"))
-    fig, ax = plt.subplots(figsize=(15, 0.33 * len(q2) + 2))
-    ys = range(len(q2))
+    fig, ax = plt.subplots(figsize=(15, 0.42 * len(q2) + 2.5))
+    ys = list(range(len(q2)))
+    h = 0.42
     ax.barh(
-        list(ys),
+        [y + h / 2 for y in ys],
         [r["speedup"] for r in q2],
-        color=["#1f6fd1" if r["speedup"] >= 1 else "#d9534f" for r in q2],
+        h,
+        color=[dark if r["speedup"] >= 1 else loss for r in q2],
     )
-    ax.set_yticks(list(ys))
-    ax.set_yticklabels([r["id"][:28] for r in q2], fontsize=9)
+    gpu = [
+        (y, r["gpu_speedup"])
+        for y, r in zip(ys, q2, strict=True)
+        if r.get("gpu_speedup")
+    ]
+    ax.barh(
+        [y - h / 2 for y, _ in gpu],
+        [g for _, g in gpu],
+        h,
+        color=[light if g >= 1 else loss_light for _, g in gpu],
+    )
+    ax.set_yticks(ys)
+    ax.set_yticklabels([r["id"][:28] for r in q2], fontsize=12)
     ax.axvline(1.0, color="black")
     ax.set_xscale("log")
-    lo, hi = min(r["speedup"] for r in q2), max(r["speedup"] for r in q2)
-    ticks = [
-        t
-        for t in (0.5, 0.75, 0.9, 1, 1.25, 1.5, 2, 3, 4, 6, 8)
-        if lo * 0.9 <= t <= hi * 1.1
-    ] or [1]
+    vals = [r["speedup"] for r in q2] + [g for _, g in gpu]
+    lo, hi = min(vals), max(vals)
+    # 1x, the baseline, is always on the axis.
+    ticks = sorted(
+        {
+            1,
+            *(
+                t
+                for t in (0.5, 0.75, 0.9, 1.25, 1.5, 2, 3, 4, 6, 8)
+                if lo * 0.9 <= t <= hi * 1.1
+            ),
+        }
+    )
+    ax.set_xlim(min(lo, 1) * 0.9, max(hi, 1) * 1.1)
     ax.xaxis.set_major_locator(FixedLocator(ticks))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}x"))
     ax.xaxis.set_minor_formatter(NullFormatter())
@@ -303,13 +328,21 @@ def _charts(
         f"TorchInductor on {chip}: {len(q2)} qualified graphs, "
         f"geomean {n['geomean']:.2f}x"
     )
+    ax.legend(
+        handles=[
+            Patch(color=dark, label="wall time per call"),
+            Patch(color=light, label="GPU time per call"),
+            Patch(color=loss, label="red: Helion slower"),
+        ],
+        loc="lower right",
+    )
     fig.tight_layout()
     fig.savefig(out_dir / "t3_speedup.png", dpi=110)
     plt.close(fig)
     if not roof_gbps:
         return
     q3 = sorted(qual, key=lambda r: r.get("helion_roof_pct") or 0)
-    fig, ax = plt.subplots(figsize=(15, 0.33 * len(q3) + 2))
+    fig, ax = plt.subplots(figsize=(15, 0.42 * len(q3) + 2.5))
     yl = list(range(len(q3)))
     ax.barh(
         [y + 0.2 for y in yl],
@@ -326,7 +359,7 @@ def _charts(
         label="stock torch.compile",
     )
     ax.set_yticks(yl)
-    ax.set_yticklabels([r["id"][:28] for r in q3], fontsize=9)
+    ax.set_yticklabels([r["id"][:28] for r in q3], fontsize=12)
     ax.set_xlabel(f"% of the measured copy roofline ({roof_gbps:.0f} GB/s)")
     ax.set_title(
         f"Copy-roofline share: stock {n['stock_roof_pct']:.0f}%, "

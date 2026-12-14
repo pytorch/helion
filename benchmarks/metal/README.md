@@ -142,8 +142,12 @@ In the output directory:
 
 - `report/report.md` with its charts (`fig3_shape_adaptivity.png`,
   `fig4_handwritten_baselines.png`, `fig5_fusion.png`,
-  `int4_fixed_kn_sweep.png`): TL;DR, the operator tables, every baseline, the
-  method and the run's own wake-up times, noise floor and cell statuses;
+  `int4_fixed_kn_sweep.png`): the TL;DR, the blog's Figures 3-5 with the
+  numbers it cites and the TorchInductor result, the draft's numbers beside
+  the new ones, Helion against every baseline, the findings, and an appendix
+  with the metric definitions, the method, the per-figure and per-operator
+  tables with raw times, the run's wake-up times, noise floor and cell
+  statuses;
 - `report/t1_cells.csv` (one row per cell: every provider's latency, GPU time,
   synchronized wall time and wake-up, speedups per metric and per regime,
   dispatch counts, kernel names, configs, MSL hashes), `report/columns.md`
