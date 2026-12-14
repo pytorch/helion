@@ -335,17 +335,41 @@ CLAIMS: list[tuple[str, str, str, Callable[[Ctx], Any]]] = [
 ]
 
 
-def table(red: dict[str, Any], t3: dict[str, Any] | None) -> str:
+def evaluate(
+    red: dict[str, Any], t3: dict[str, Any] | None
+) -> list[tuple[str, str, str, str, str, bool]]:
+    """Every claim once: (where, claim, draft, latency, GPU time, ok); a
+    claim whose cells did not finish shows the exception's type."""
+    c = Ctx(red, t3)
+    out = []
+    for section, claim, draft, f in CLAIMS:
+        try:
+            g, w = f(c)
+            ok = True
+        except Exception as error:  # a claim whose cells did not finish
+            g, w, ok = "", f"({type(error).__name__})", False
+        out.append((section, claim, draft, w, g, ok))
+    return out
+
+
+def values(
+    evaluated: list[tuple[str, str, str, str, str, bool]],
+) -> dict[str, tuple[str, str]]:
+    """The evaluated claims' new values, (latency, GPU time), by claim."""
+    return {claim: (w, g) for _, claim, _, w, g, ok in evaluated if ok}
+
+
+def table(
+    red: dict[str, Any],
+    t3: dict[str, Any] | None,
+    evaluated: list[tuple[str, str, str, str, str, bool]] | None = None,
+) -> str:
     c = Ctx(red, t3)
     lines = [
         "| where | claim | draft (Nov, wall) | new, latency | new, GPU time |",
         "|---|---|---|---|---|",
     ]
-    for section, claim, draft, f in CLAIMS:
-        try:
-            g, w = f(c)
-        except Exception as error:  # a claim whose cells did not finish
-            g, w = "", f"({type(error).__name__})"
+    for section, claim, draft, w, g, _ in evaluated or evaluate(red, t3):
         lines.append(f"| {section} | {claim} | {draft} | {w} | {g} |")
     n = c.t3
     if n:
