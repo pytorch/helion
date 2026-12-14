@@ -815,3 +815,32 @@ def test_nibble_linear_zero_point_on_sm89() -> None:
     torch.testing.assert_close(
         fn(*args).cpu(), nibble_zero_point_reference(*args), rtol=1e-6, atol=1e-3
     )
+
+
+@skipIfNotCUDA()
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
+    reason="needs an sm_89 GPU",
+)
+@pytest.mark.parametrize(("block_sizes", "stages"), [([64, 128], 2), ([128, 128], 2)])
+def test_nibble_linear_dynamic_ring_on_sm89(
+    block_sizes: list[int], stages: int
+) -> None:
+    """Rings of 64 and 96 KiB on sm_89: dynamic shared memory, past the 48 KiB
+    of static arrays libNVVM compiles there and within the 99 KiB a block
+    opts in to on an RTX 4090."""
+    args = nibble_operands(192, 384, 1024)
+    code, fn = _compile(
+        nibble_linear,
+        args,
+        {
+            "block_sizes": block_sizes,
+            "cute_mma_dag": "warp",
+            "cute_mma_dag_warps": 8 if block_sizes[0] == 128 else 4,
+            "cute_mma_dag_stages": stages,
+            "cute_mma_dag_loads": "lane",
+            "cute_mma_dag_slot_release": "barrier",
+        },
+    )
+    assert "_helion_mma_dag.alloc_smem(" in code
+    torch.testing.assert_close(fn(*args).cpu(), nibble_reference(*args), rtol=0, atol=0)
