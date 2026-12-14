@@ -1925,3 +1925,36 @@ def test_a_best_available_seed_legal_under_mn_alone_is_timed_as_changed() -> Non
     assert len(untimed) == 2
     assert untimed[0] is seed
     assert untimed[1] is changed
+
+
+def test_high_group_count_mn_worklist_emits_epi32_ab6_clc4_and_immut_full_d() -> None:
+    """High-E M,N device-offset worklists (e.g. E=128) where default (128, 64)
+    C-ring pushes 4-stage CLC below ab_stages=6 recover an explicit (128, 32)
+    ab_stages=6 CLC seed and emit the full-tile immutable-D TMA store fast path."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        a, w, offs = _args(131072, 128, 2048, 768)
+        out = torch.empty((131072, 2048), dtype=torch.bfloat16)
+        bound = cpu_bind(
+            with_index_type(_grouped_offsets_into_callers_output),
+            (a, w, offs, out),
+        )
+        seeds = [
+            cfg
+            for _, cfg in bound.config_spec.create_config_generation().seed_flat_config_pairs()
+        ]
+        ab6_clc = [
+            s
+            for s in seeds
+            if s.config.get(ORIENTATION) == "mn"
+            and s.config.get("tcgen05_cluster_m") == 2
+            and s.config.get(ROW_TILE) == 256
+            and s.config.get(WIDTH) == 256
+            and s.config.get("tcgen05_ab_stages") == 6
+            and s.config.get("tcgen05_persistence_model") == "clc_persistent"
+            and s.config.get("tcgen05_sched_stage_count") == 4
+            and s.config.get("tcgen05_layout_overrides_epi_tile_n") == 32
+        ]
+        assert ab6_clc
+        code = bound.to_code(ab6_clc[0])
+        assert "tcgen05_grouped_immut_full_d" in code
+        assert "cute.domain_offset(" in code

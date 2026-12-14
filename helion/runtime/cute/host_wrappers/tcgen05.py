@@ -832,6 +832,10 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # (``cute_mma``'s ``tcgen05_cp_async_a``; no TensorMap can address it), so
     # the wrapper builds B's TMA atom only.
     a_cp_async = bool(plan.get("a_cp_async"))
+    b_cp_async = bool(plan.get("b_cp_async"))
+    gather4_operand = plan.get("gather4_operand")
+    if gather4_operand not in (None, "b"):
+        raise exc.BackendUnsupported("cute", "invalid gather4_operand")
     # A members loop (or 1-CTA dual-B): one B atom per member tensor, each over
     # one member's (bm, member_bn) tile of the stacked MMA.
     member_idxs = cast("list[int] | None", plan.get("rhs_member_idxs"))
@@ -903,6 +907,10 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         # No A atom: the wrapper locals below (``{tma_atom_a}_tiled_mma``, ...)
         # take a prefix of their own.
         tma_atom_a, tma_tensor_a = f"{tma_atom_b}_cpa", ""
+    elif b_cp_async:
+        assert len(kernel_args) == 2
+        tma_atom_a, tma_tensor_a = kernel_args
+        tma_atom_b, tma_tensor_b = f"{tma_atom_a}_cpb", ""
     elif dual_b:
         assert len(kernel_args) == 6
         (
@@ -1193,6 +1201,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         or (rhs_tma_order is not None and rhs_slot_axis is None)
         or rhs_tma_flat is not None
         or rhs_flat_view is not None
+        or b_cp_async
+        or gather4_operand == "b"
         else rhs_tma_setup
     )
     ctx.body.extend(
@@ -1266,7 +1276,15 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             # only does at cluster_n>1.
             *(
                 ()
-                if member_idxs is not None
+                if member_idxs is not None or b_cp_async
+                else (
+                    (
+                        f"    {tma_atom_b} = _helion_tc_gprod.make_gather4_atom("
+                        f"arg{rhs_idx}, 64, {smem_b_layout}.inner)"
+                    ),
+                    f"    {tma_tensor_b} = arg{rhs_idx}",
+                )
+                if gather4_operand == "b"
                 else (
                     (
                         # 2-CTA dual-B: CTA 0 loads all of B0 (bn // 2 cols)
@@ -1597,13 +1615,27 @@ GROUPED_TMA_RN_DEPENDENCIES = (
     "_compiler/cute/tcgen05_flattened_prefix.py",
 )
 
+
+def _ab_tma_namespace(plan: dict[str, object]) -> dict[str, object]:
+    if plan.get("gather4_operand") is not None:
+        from ...._compiler.cute import _tcgen05_grouped_a_producer_runtime
+
+        return {"_helion_tc_gprod": _tcgen05_grouped_a_producer_runtime}
+    return {}
+
+
 EMITTERS = (
     HostWrapperEmitter("tcgen05_d_tma", emit_d_tma),
     HostWrapperEmitter("tcgen05_aux_tma", emit_aux_tma),
     HostWrapperEmitter(
-        "tcgen05_grouped_static_persistent", emit_grouped_static_persistent
+        "tcgen05_grouped_static_persistent",
+        emit_grouped_static_persistent,
     ),
-    HostWrapperEmitter("tcgen05_ab_tma", emit_ab_tma),
+    HostWrapperEmitter(
+        "tcgen05_ab_tma",
+        emit_ab_tma,
+        namespace=_ab_tma_namespace,
+    ),
     HostWrapperEmitter(
         "tcgen05_grouped_rna", emit_ab_tma, source_dependencies=GROUPED_RNA_DEPENDENCIES
     ),

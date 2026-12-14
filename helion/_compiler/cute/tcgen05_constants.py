@@ -2159,6 +2159,23 @@ TCGEN05_REGION_C_STAGES_CONFIG_KEY = "tcgen05_region_c_stages"
 # units of that launch, alone or in the merged launch of independent roots.
 TCGEN05_REGION_SPLIT_K_CONFIG_KEY = "tcgen05_region_split_k"
 TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES = (None, 64, 128, 256)
+TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY = "tcgen05_grouped_a_producer"
+TCGEN05_GROUPED_A_PRODUCER_CPASYNC = "cpasync"
+TCGEN05_GROUPED_A_PRODUCER_GATHER4 = "gather4"
+TCGEN05_GROUPED_A_PRODUCER_LDST = "ldst"
+TCGEN05_GROUPED_A_PRODUCER_MODES: tuple[str | None, ...] = (
+    None,
+    TCGEN05_GROUPED_A_PRODUCER_CPASYNC,
+    TCGEN05_GROUPED_A_PRODUCER_GATHER4,
+    TCGEN05_GROUPED_A_PRODUCER_LDST,
+)
+TCGEN05_GROUPED_A_WARPS_CONFIG_KEY = "tcgen05_grouped_a_warps"
+TCGEN05_GROUPED_A_WARP_CHOICES: tuple[int, ...] = (0, 4, 8, 16)
+# Named barrier ID synchronizing the grouped A-producer warpgroup before
+# cooperative N-cluster SMEM->DSMEM bulk copy. Mutually exclusive with the
+# CLC query throttle barrier (ID 5 in cute_mma.py): cooperative LDST
+# prologues use the static persistent scheduler, never CLC pacing.
+TCGEN05_GROUPED_COOP_BARRIER_ID = 5
 # Independent AB staging may combine two pure logical K64 iterations. The
 # registered logical block and its caller-declared search ceiling stay intact.
 TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY = "tcgen05_grouped_ab_tile_k"
@@ -2193,7 +2210,7 @@ TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
 )
-TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256)
+TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256, 512)
 
 
 # The schema bound of a worklist's AB ring in either orientation. The ring a
@@ -2396,6 +2413,13 @@ def resolve_tcgen05_grouped_worklist_mma_profile(
                         TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
                         TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
                     )
+                    and (
+                        mma_n != 512
+                        or (
+                            source_m == TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
+                            and block_k == 64
+                        )
+                    )
                 )
                 or (
                     cluster_m == 1
@@ -2463,10 +2487,13 @@ def tcgen05_grouped_worklist_epilogue_shape(
     if orientation == "nm":
         return tcgen05_grouped_worklist_store_shape(bm, bn)[:2]
     assert orientation == "mn" and cluster_m in (1, 2)
+    # Wide-N (bn=512) pairs two 256-col UMMA subtiles, each drained through a
+    # 256-col epilogue tile.
+    eff_bn = 256 if bn == 512 else bn
     if not (cluster_m == 2 and bm == 128):
         return tcgen05_default_epilogue_tile_size(
             bm,
-            bn,
+            eff_bn,
             elem_width_d=output_dtype_bytes * 8,
             elem_width_c=output_dtype_bytes * 8,
         )
@@ -2924,6 +2951,12 @@ def tcgen05_grouped_worklist_smem_bytes(
     output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
     mailbox_clc: bool = False,
     grouped_dual_b: bool = False,
+    n_subtile_count: int = 1,
+    grouped_a_coop: bool = False,
+    a_alignment: int = 128,
+    b_alignment: int = 128,
+    decoupled_a_pipeline: bool = False,
+    pre_rows_cta_rows: int = 0,
 ) -> int:
     """Return the worklist allocation bound for the resolved physical modes.
 
@@ -2950,7 +2983,7 @@ def tcgen05_grouped_worklist_smem_bytes(
         output_dtype_bytes = dtype_bytes
     assert output_dtype_bytes > 0
     a_stage_bytes = bm * bk * dtype_bytes
-    b_stage_bytes = bn * bk * dtype_bytes
+    b_stage_bytes = bn * n_subtile_count * bk * dtype_bytes
     assert a_stage_bytes % cluster_m == 0
     assert b_stage_bytes % cluster_m == 0
 
@@ -2963,6 +2996,10 @@ def tcgen05_grouped_worklist_smem_bytes(
         TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT * sched_stage_count * 4,
         16,
     )
+    if pre_rows_cta_rows > 0:
+        offset = _append_aligned_tcgen05_smem(
+            offset, pre_rows_cta_rows * sched_stage_count * 4, 16
+        )
     if device_split_sizes:
         offset = _append_aligned_tcgen05_smem(offset, group_count * 4 * 4, 16)
         offset = _append_aligned_tcgen05_smem(offset, group_count * 4, 16)
@@ -2987,14 +3024,20 @@ def tcgen05_grouped_worklist_smem_bytes(
             offset = _append_aligned_tcgen05_smem(offset, 8, 8)
     # A/B stages, mutable input TensorMaps, and AB barriers.
     offset = _append_aligned_tcgen05_smem(
-        offset, ab_stages * a_stage_bytes // cluster_m, 128
+        offset, ab_stages * a_stage_bytes // cluster_m, a_alignment
     )
     offset = _append_aligned_tcgen05_smem(
-        offset, ab_stages * b_stage_bytes // cluster_m, 128
+        offset, ab_stages * b_stage_bytes // cluster_m, b_alignment
     )
     if not immutable_ab_tensormaps:
         ab_tmap_count = 3 if grouped_dual_b and cluster_m == 1 else 2
         offset = _append_aligned_tcgen05_smem(offset, ab_tmap_count * 128, 128)
+    # Cooperative N-cluster A-share owns a_full, a_empty, and a_rx mbarriers.
+    if grouped_a_coop:
+        offset = _append_aligned_tcgen05_smem(offset, ab_stages * 3 * 8, 8)
+    # Decoupled PipelineAsyncUmma for cp.async A owns full/empty mbarriers.
+    if decoupled_a_pipeline:
+        offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
     # PipelineTmaUmma owns a full and an empty barrier for every AB stage.
     offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
     if output_staging in (

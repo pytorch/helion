@@ -2239,3 +2239,46 @@ def test_generated_configs_keep_an_order_the_move_could_not_launch() -> None:
         assert "block=(2, 128, 4)" in code
         # W, H, C: C first leaves W on thread y, so the packet block moves.
         assert normalized([1, 0, 2])["loop_orders"] == [[2, 1, 0]]
+
+
+def test_guarded_lanes_witnesses_pair_uniform_lane_compares_on_vector_partial_tiles() -> (
+    None
+):
+    """On a vectorized partial tile whose extent is a multiple of the vector
+    width (e.g. 768 cols tiled by 1024 at vw=8), ``cute_guarded_lanes`` can
+    only guard the lane body once ``cute_uniform_lane_compares`` folds the
+    vector mask to one scalar boolean; register its coverage witnesses with
+    ``cute_uniform_lane_compares=True`` as a declared dependency."""
+
+    @helion.kernel(backend="cute", static_shapes=True, fast_math=True)
+    def _row_pointwise_768(
+        x: torch.Tensor, b: torch.Tensor, idx: torch.Tensor
+    ) -> torch.Tensor:
+        rows, cols = x.shape
+        out = torch.empty([rows, cols], dtype=x.dtype, device=x.device)
+        for r, c in hl.tile([rows, cols]):
+            v = x[r, c].to(torch.float32) + b[idx[r], c].to(torch.float32)
+            out[r, c] = (v * torch.sigmoid(v)).to(out.dtype)
+        return out
+
+    with mock_cuda_unavailable():
+        spec = cpu_bind(
+            _row_pointwise_768,
+            (
+                torch.zeros([1024, 768], dtype=torch.bfloat16),
+                torch.zeros([16, 768], dtype=torch.bfloat16),
+                torch.zeros([1024], dtype=torch.int32),
+            ),
+        ).config_spec
+        (group,) = (
+            g for g in spec.compiler_coverage_groups if g.key == "cute_guarded_lanes"
+        )
+        assert group.witnesses
+        assert any(
+            dep.key == "cute_uniform_lane_compares" and dep.value is True
+            for dep in group.dependencies
+        )
+        assert all(
+            w.carrier.config.get("cute_uniform_lane_compares") is True
+            for w in group.witnesses
+        )

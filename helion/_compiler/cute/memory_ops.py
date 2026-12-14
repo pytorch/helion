@@ -4533,10 +4533,11 @@ def _try_splice_tcgen05_unary_epilogue(
     if not isinstance(tensor, torch.Tensor):
         return None
     for result_var, tv in cute_state.tcgen05.store_values.items():
+        gepi = tv.grouped_epilogue
         if (
-            tv.grouped_dual_b
-            and tv.grouped_dual_b_dag is not None
-            and tv.grouped_dual_b_store_node is state.fx_node
+            gepi is not None
+            and gepi.sink_kind == "store"
+            and gepi.sink_node is state.fx_node
         ):
             rewritten_stmt = _codegen_cute_store_tcgen05_tile(
                 state,
@@ -4548,7 +4549,7 @@ def _try_splice_tcgen05_unary_epilogue(
             )
             if rewritten_stmt is not None:
                 state.codegen.allow_dead_assignments_owned_by_nodes(
-                    tuple(tv.grouped_dual_b_owned_nodes)
+                    tuple(gepi.owned_nodes)
                 )
                 stmts = (
                     rewritten_stmt

@@ -216,6 +216,7 @@ _BASE_VALID_KEYS = """
     tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
+    tcgen05_grouped_a_producer tcgen05_grouped_a_warps
     tcgen05_grouped_ab_tile_k tcgen05_grouped_balanced_workers
     tcgen05_grouped_ctas_per_sm tcgen05_grouped_d_shift
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
@@ -432,6 +433,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
+    tcgen05_grouped_a_producer tcgen05_grouped_a_warps
     tcgen05_grouped_ab_tile_k tcgen05_grouped_balanced_workers
     tcgen05_grouped_ctas_per_sm tcgen05_grouped_d_shift
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
@@ -721,6 +723,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
+    tcgen05_grouped_a_producer tcgen05_grouped_a_warps
     tcgen05_grouped_ab_tile_k tcgen05_grouped_balanced_workers
     tcgen05_grouped_ctas_per_sm tcgen05_grouped_d_shift
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers

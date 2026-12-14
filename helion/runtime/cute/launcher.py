@@ -1438,7 +1438,8 @@ def _tcgen05_grouped_device_source_m_tile_supported(plan: dict[str, object]) -> 
                 if dual_b
                 else (
                     (
-                        plan.get("bn") in (128, 192, 224, 256)
+                        plan.get("bn") in (128, 192, 224, 256, 512)
+                        and (plan.get("bn") != 512 or source_m_tile == 256)
                         and plan.get("cluster_m") == 2
                         and source_m_tile in (128, 256)
                         and plan.get("cluster_n") in (1, 2)
@@ -2424,6 +2425,8 @@ def _validate_tcgen05_grouped_dynamic_ab_base_offsets(
     a_kept, weights_kept = (
         (second_kept, first_kept) if weights_first else (first_kept, second_kept)
     )
+    if plan.get("gathered_lhs_rows") is not None:
+        a_kept = True
     if (
         not a_kept
         and not _tcgen05_grouped_row_span_fits_index_type(
@@ -3314,7 +3317,18 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         _validate_tcgen05_grouped_placed_rows(
             plan, args, lhs, plan.get("row_placement_dtype")
         )
-    if lhs.ndim != 2:
+    a_slice_count = (
+        _plan_int_value(plan, "a_prologue_slice_count")
+        if plan.get("a_prologue_slice_count") is not None
+        else 1
+    )
+    if a_slice_count > 1:
+        if lhs.ndim != 3 or lhs.shape[2] != a_slice_count:
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05 grouped pointwise A prologue slice count mismatch",
+            )
+    elif lhs.ndim != 2:
         raise exc.BackendUnsupported(
             "cute",
             "tcgen05 grouped dynamic A/B TensorMaps require rank-2 A",
@@ -3369,8 +3383,18 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         )
     if _tcgen05_grouped_device_split_sizes(plan):
         k = _plan_int_value(plan, "k_total_size")
+        expected_lhs_rows = (
+            _plan_int_value(plan, "gathered_lhs_rows")
+            if plan.get("gathered_lhs_rows") is not None
+            else _plan_int_value(plan, "m_size")
+        )
+        expected_lhs_shape = (
+            (expected_lhs_rows, k, a_slice_count)
+            if a_slice_count > 1
+            else (expected_lhs_rows, k)
+        )
         if (lhs.shape, rhs.shape) != (
-            (_plan_int_value(plan, "m_size"), k),
+            expected_lhs_shape,
             (
                 _plan_int_value(plan, "group_count"),
                 _plan_int_value(plan, "n_size"),
@@ -3382,7 +3406,13 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
                 "a device worklist launches on A and weights of the shapes it "
                 "was compiled for",
             )
-    if lhs.stride(1) != 1:
+    if a_slice_count > 1:
+        if lhs.stride(2) != 1 or lhs.stride(1) != a_slice_count:
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05 grouped pointwise A prologue requires packed inner slice layout",
+            )
+    elif lhs.stride(1) != 1:
         raise exc.BackendUnsupported(
             "cute",
             "tcgen05 grouped dynamic A/B TensorMaps require K-contiguous A",
@@ -3468,7 +3498,7 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             f"along {'K' if staged_along_k else 'N'}, the axis its binding stages",
         )
     if rank == 2:
-        if lhs.stride(0) != lhs.size(1):
+        if lhs.stride(0) != lhs.size(1) * a_slice_count:
             raise exc.BackendUnsupported(
                 "cute",
                 "tcgen05 grouped rank-2 dynamic A/B TensorMaps require "
@@ -3530,6 +3560,31 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
                 "grouped dual-B second weights tensor must match primary weights "
                 "device, dtype, shape, strides, and 16-byte base alignment",
             )
+    aux_idxs = plan.get("a_prologue_aux_idxs")
+    aux_aligns = plan.get("a_prologue_aux_aligns")
+    if isinstance(aux_idxs, list) and isinstance(aux_aligns, list):
+        for aux_idx, req_align in zip(aux_idxs, aux_aligns, strict=True):
+            if (
+                not isinstance(aux_idx, int)
+                or not isinstance(req_align, int)
+                or not (0 <= aux_idx < len(args))
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "invalid grouped pointwise A prologue alignment metadata",
+                )
+            aux_t = args[aux_idx]
+            if (
+                not isinstance(aux_t, torch.Tensor)
+                or aux_t.ndim < 2
+                or int(aux_t.data_ptr()) % req_align != 0
+                or (int(aux_t.stride(0)) * aux_t.element_size()) % req_align != 0
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"grouped pointwise A prologue tensor argument {aux_idx} "
+                    f"requires {req_align}-byte aligned base and outer stride",
+                )
 
 
 def _validate_tcgen05_grouped_fixed_tensormaps(

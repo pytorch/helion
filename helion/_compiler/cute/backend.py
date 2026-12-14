@@ -6604,8 +6604,10 @@ class CuteBackend(Backend):
             # ``dim_exprs`` is the strategy's static per-axis launch shape; it
             # has no entry for synthetic free-``hl.arange`` axes, so adopting it
             # wholesale would shrink those axes back to 1. Skip it when they are
-            # live (the synthetic extents are already folded into ``dims``).
+            # live (the synthetic extents are already folded into ``dims``), or
+            # when a tcgen05 role launch explicitly set ``tcgen05_compact_dims``.
             and not cute_codegen_state(codegen).synthetic_arange_axis_sizes
+            and tcgen05_compact_dims is None
         ):
             if all(expr.isdigit() for expr in dim_exprs):
                 expr_dims = tuple(int(expr) for expr in dim_exprs)

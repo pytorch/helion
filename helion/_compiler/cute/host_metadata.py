@@ -445,5 +445,10 @@ def _resolve_plan_arg_positions(
             resolved["program_tensor_idx"] = [
                 launcher_arg_positions[str(name)] for name in program_names
             ]
+        a_prologue_aux_names = resolved.pop("a_prologue_aux_names", None)
+        if isinstance(a_prologue_aux_names, list):
+            resolved["a_prologue_aux_idxs"] = [
+                launcher_arg_positions[str(name)] for name in a_prologue_aux_names
+            ]
         resolved_plans.append(resolved)
     return resolved_plans

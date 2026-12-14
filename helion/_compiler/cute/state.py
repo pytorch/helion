@@ -176,6 +176,8 @@ class CuteEnvState:
     # ``ir_passes.key_host_values_pass`` once the graphs are lowered. Until then
     # no bind is proven.
     unheld_host_value: str | None = "unjudged"
+    caller_held_without_host_code: bool = False
+    prologue_view_held: bool = False
     # Clear a provisional hold at the end of search-surface construction
     # when no grouped weight view uses the proof and it has no other consumer.
     pending_row_view_hold: bool = False
@@ -403,6 +405,31 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
 # ---------------------------------------------------------------------------
 
 
+@dataclasses.dataclass(frozen=True)
+class Tcgen05GroupedPreRowsSpec:
+    """Scheduler-warp SMEM row-index pre-staging contract for grouped
+    ``cp.async.cg`` A-producers."""
+
+    rows_ptr: str
+    source_name: str
+    index_name: str
+    keep_name: str
+    warp_idx_var: str
+    lane_idx_var: str
+    raddr_var: str
+    nbytes_var: str
+    cta_rows: int
+    source_m_tile: int
+    cluster_m: int
+    sched_stage_count: int
+    x_rows: int
+    index_div: int
+    has_keep: bool
+    keep_bound: int
+    num_a_warps: int
+    warp_begin: int
+
+
 @dataclasses.dataclass
 class CuteTcgen05State:
     """The tcgen05 GEMM pipeline's per-kernel state (``cute_state.tcgen05``)."""
@@ -575,6 +602,12 @@ class CuteTcgen05State:
     post_loop_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     tma_load_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     mma_exec_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    grouped_a_producer_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    grouped_a_producer_role_tail_stmts: list[ast.stmt] = dataclasses.field(
+        default_factory=list
+    )
+    grouped_pre_rows: Tcgen05GroupedPreRowsSpec | None = None
+    grouped_a_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_prelude_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_full_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)

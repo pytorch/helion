@@ -50,6 +50,7 @@ from ..math_templates import float_literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
 # Dtypes supported natively as ``cute.TensorSSA`` register fragments in tcgen05
@@ -613,7 +614,11 @@ class _TensorSSAOpsHandler(DefaultHandler):
         if vx.dtype.is_floating_point:
             vf = self._ensure_float32(vx)
             if not vf.is_tensor:
-                raise _UnsupportedPointwiseOp("scalar-only relu not supported")
+                return self._bind(
+                    f"cute.arch.fmax({self._scalar_f32_expr(vf)}, 0.0, nan=True)",
+                    torch.float32,
+                    False,
+                )
             return self._bind(
                 f"cute.where(({vf.expr}) != ({vf.expr}), ({vf.expr}), "
                 f"cute.where(({vf.expr}) > 0.0, ({vf.expr}), 0.0))",
@@ -856,6 +861,14 @@ class _TensorSSAOpsHandler(DefaultHandler):
     def where(self, condition: object, a: object, b: object) -> _Val:  # type: ignore[override]
         vc = _unwrap_val(condition)
         va, vb, dt = self._coerce_arithmetic_pair(_unwrap_val(a), _unwrap_val(b))
+        if not (vc.is_tensor or va.is_tensor or vb.is_tensor):
+            vc_s = self._to_dtype_val(vc, torch.bool)
+            dt_str = _TENSORSSA_DTYPE_STR[dt]
+            return self._bind(
+                f"{dt_str}(cutlass.select_({vc_s.expr}, {va.expr}, {vb.expr}))",
+                dt,
+                False,
+            )
         vc_t = self._as_tensor(vc, torch.bool)
         if not va.is_tensor and not vb.is_tensor:
             va = self._as_tensor(va, dt)
@@ -988,6 +1001,7 @@ def lower_pointwise_to_tensorssa(
     input_specs: Sequence[PointwiseInputSpec],
     *,
     narrow_bounded_int64: bool = False,
+    keep_output_dtype: bool = False,
 ) -> LoweredPointwiseProgram | None:
     """Attempt to lower an FX node's :class:`PointwiseLowering` to a frozen
     ``cute.TensorSSA`` mini-SSA program, returning ``None`` on any unsupported
@@ -1036,12 +1050,23 @@ def lower_pointwise_to_tensorssa(
             if result_dtype in _LOW_PRECISION_FLOAT_DTYPES:
                 if out.is_tensor:
                     # Keep 16-bit rounding explicit while returning Float32 for
-                    # interoperability with downstream epilogue steps.
+                    # interoperability with downstream epilogue steps unless the
+                    # caller requests the narrowed dtype directly.
                     if out.rounded_dtype != result_dtype:
-                        out = handler._round_tensor_to(out, result_dtype)
+                        out = (
+                            handler._cast_tensor(out, result_dtype)
+                            if keep_output_dtype
+                            else handler._round_tensor_to(out, result_dtype)
+                        )
+                    elif keep_output_dtype and out.dtype != result_dtype:
+                        out = handler._cast_tensor(out, result_dtype)
                 else:
-                    out = handler._cast_scalar(out, result_dtype)
-                    out = handler._cast_scalar(out, torch.float32)
+                    rounded = handler._cast_scalar(out, result_dtype)
+                    out = (
+                        rounded
+                        if keep_output_dtype
+                        else handler._cast_scalar(rounded, torch.float32)
+                    )
             elif result_dtype == torch.float32:
                 out = handler._ensure_float32(out)
             else:
@@ -1424,6 +1449,8 @@ def lower_fx_dag_to_tensorssa(
     *,
     narrow_bounded_int64: bool = False,
     narrow_int64_nodes: frozenset[torch.fx.Node] = frozenset(),
+    node_aliases: Mapping[torch.fx.Node, torch.fx.Node] | None = None,
+    keep_root_output_dtype: bool = False,
 ) -> LoweredFxDag | None:
     """Lower a multi-root FX pointwise subgraph directly onto
     :class:`LoweredPointwiseProgram` steps using topological FX-node CSE.
@@ -1436,6 +1463,7 @@ def lower_fx_dag_to_tensorssa(
     """
     specs: dict[torch.fx.Node, PointwiseInputSpec] = dict(leaf_specs)
     aliases: dict[torch.fx.Node, torch.fx.Node] = {}
+    root_set = set(roots)
     steps: list[FxDagStep] = []
     transcendentals = 0
     visiting: set[torch.fx.Node] = set()
@@ -1444,6 +1472,14 @@ def lower_fx_dag_to_tensorssa(
         nonlocal transcendentals
         if node in specs:
             return specs[node]
+        if node_aliases is not None and node in node_aliases:
+            aliased = node_aliases[node]
+            aliased_spec = _visit(aliased)
+            if aliased_spec is None:
+                return None
+            aliases[node] = aliases.get(aliased, aliased)
+            specs[node] = aliased_spec
+            return aliased_spec
         if node in visiting or node.op != "call_function":
             return None
         visiting.add(node)
@@ -1755,7 +1791,10 @@ def lower_fx_dag_to_tensorssa(
                     )
                     in_nodes.append(aliases.get(arg_node, arg_node))
             prog = lower_pointwise_to_tensorssa(
-                node, pw_specs, narrow_bounded_int64=node_narrow
+                node,
+                pw_specs,
+                narrow_bounded_int64=node_narrow,
+                keep_output_dtype=keep_root_output_dtype and node in root_set,
             )
             if prog is None:
                 return None
