@@ -57,7 +57,12 @@ import helion.language as hl
 
 
 # %%
-@helion.kernel(static_shapes=False)
+@helion.kernel(
+    # Intentional: per-group tiles over device-dependent row counts; the flat
+    # padded alternative is examples/grouped_gemm_capacity.py.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    static_shapes=False,
+)
 def grouped_gemm_jagged(
     A_packed: torch.Tensor,  # [total_M, K], where total_M == sum(M_i)
     B: torch.Tensor,  # [K, N] shared across all groups
@@ -294,7 +299,12 @@ def grouped_gemm_shared_weight(
 
 
 # %%
-@helion.kernel(static_shapes=True)
+@helion.kernel(
+    # Intentional: per-expert tiles over device-dependent row counts (the MoE
+    # variant of grouped_gemm_jagged); see grouped_gemm_capacity.py for flat.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    static_shapes=True,
+)
 def grouped_gemm_jagged_moe(
     A_packed: torch.Tensor,
     B: torch.Tensor,

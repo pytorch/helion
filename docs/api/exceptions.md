@@ -415,6 +415,18 @@ Suppress any of the compiler warning classes below by including it in
    the setting is off. Enable it with ``@helion.kernel(fast_math=True)`` or
    ``HELION_FAST_MATH=1`` when the kernel's consumers tolerate the approximations.
 
+.. autoclass:: NestedTileUnderGridCollapse
+
+   Warns when an ``hl.tile`` loop nested under a root ``hl.grid`` loop has
+   independent iterations and collapses to a sequential in-kernel loop,
+   leaving the launch grid sized only by the ``hl.grid`` iterations.  The
+   decision is made after device IR lowering, so a loop whose blocks a
+   backend promoted into the launch grid (CuTe's
+   ``promote_partitioned_output_axis``) does not warn.  Not flagged when
+   every enclosing ``hl.grid`` is a literal ``hl.grid(1)`` (a single
+   program is the intent there), for loops with a loop-carried accumulator,
+   or when the outermost device loop is a tile root.
+
 ```
 
 ### Warning Suppression
