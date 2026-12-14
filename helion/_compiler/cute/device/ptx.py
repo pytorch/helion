@@ -760,6 +760,19 @@ cp_async_16_zfill = ptx_op(
     ),
 )
 
+cp_async_8_zfill = ptx_op(
+    "cp_async_8_zfill",
+    "cp.async.ca.shared.global [$0], [$1], 8, $2;",
+    (cutlass.Int32, cutlass.Int64, cutlass.Int32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``cp.async.ca.shared.global`` of one 8-byte packet (both addresses 8-byte aligned) reading ``src_bytes`` "
+        "(8 or 0) bytes from global memory and zero-filling the rest: a masked row costs no global read. (``.cg`` "
+        "copies 16-byte packets only.)"
+    ),
+)
+
 # The hinted packet forms are the ones ``helion.runtime.cute.sass_check``
 # verifies after assembly: the CuTe DSL's assembler (cutlass-dsl 4.7.0) has
 # encoded a hinted LDGSTS whose shared address it split into the

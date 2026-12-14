@@ -39,6 +39,7 @@ from ..compile_environment import CompileEnvironment
 from ..inductor_lowering_extra import patch_inductor_lowerings
 from ..kernel_compiler import KernelCompiler
 from ..variable_origin import ArgumentOrigin
+from .bf16_kv_attention_sm120 import KV_FORMAT_BF16
 from .bf16_kv_attention_sm120 import KV_FORMAT_Q4_GS32_ZPF16
 from .bf16_kv_attention_sm120 import plan_bf16_kv_attention_sm120
 from .state import cute_env_state
@@ -62,8 +63,10 @@ def plan_q4_kv_attention_sm120(
 
 
 def _q4_proved(env: CompileEnvironment) -> bool:
+    """Whether the binding's proof took a packed pool's spelling (q4_gs32_zpf16 or NVFP4,
+    ``nvfp4_pool_attention_sm120``): both place their views by storage offset."""
     match = cute_env_state(env).bf16_kv_attention_match
-    return match is not None and match.kv_format == KV_FORMAT_Q4_GS32_ZPF16
+    return match is not None and match.kv_format != KV_FORMAT_BF16
 
 
 def _plan_can_render(env: CompileEnvironment) -> bool:
@@ -86,7 +89,7 @@ def _traced_at_a_concrete_offset(bound: BoundKernel[Any]) -> bool:
 def check_q4_views_follow_their_storage(
     bound: BoundKernel[Any], args: tuple[object, ...]
 ) -> None:
-    """Refuse a binding that the q4 proof took and that traced a tensor argument at a concrete storage offset unless
+    """Refuse a binding that a packed pool's proof (q4_gs32_zpf16 or NVFP4) took and that traced a tensor argument at a concrete storage offset unless
     the proof also holds with each such argument at a symbolic storage offset (module docstring): the kernel bound again,
     in an environment of its own, from ``args``.  Raises ``BackendUnsupported``; a binding whose offsets are all symbols,
     one the proof did not take, and one whose plan cannot render (``_plan_can_render``: an input bound from an outer
@@ -138,13 +141,13 @@ def check_q4_views_follow_their_storage(
     if error is not None:
         raise exc.BackendUnsupported(
             "cute",
-            "the q4_gs32_zpf16 KV attention plan could not be checked at symbolic storage offsets: binding the "
-            f"kernel with its inputs there raised {type(error).__name__}",
+            "the packed-KV attention plan (q4_gs32_zpf16 or NVFP4) could not be checked at symbolic storage offsets: "
+            f"binding the kernel with its inputs there raised {type(error).__name__}",
         ) from error
     raise exc.BackendUnsupported(
         "cute",
-        "a q4_gs32_zpf16 KV attention whose scales and offsets views lie where the plan reads them only at the "
-        "storage offsets its binding traced: spell them relative to their storage input (its views and "
+        "a packed-KV attention (q4_gs32_zpf16 or NVFP4) whose scales or offsets views lie where the plan reads them "
+        "only at the storage offsets its binding traced: spell them relative to their storage input (its views and "
         "slices), so they follow a storage that starts further into its allocation",
     )
 

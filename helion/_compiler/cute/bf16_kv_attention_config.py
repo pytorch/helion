@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 # - ``cute_bf16_kv_attn_ctas``: the CTAs per SM the launch declares to ptxas (``min_blocks_per_mp``), which caps the
 #   registers per thread at the register file over ``ctas * 32 * warps`` threads: 3 CTAs of 4 warps (12 warps per
 #   SM) at 168 registers, where the runtime would use more without a cap and hold 8 warps per SM. At most
-#   ``MAX_WARPS_PER_SM // warps`` and ``MAX_SHARED_KIB_PER_SM // bf16_kv_attention_shared_kib(bn, tail, q4)``
+#   ``MAX_WARPS_PER_SM // warps`` and ``MAX_SHARED_KIB_PER_SM // bf16_kv_attention_shared_kib(bn, tail, kv_format)``
 #   (``normalize_bf16_kv_attention_config``);
 # - ``cute_bf16_kv_attn_tail``: the last position groups of each kv head (the lightest positions, scheduled last) that
 #   run as one-position CTAs whose 4 warps split the position's keys and merge their softmax states, so the grid's
@@ -41,48 +41,74 @@ BF16_KV_ATTENTION_CONFIG_KEYS = frozenset(BF16_KV_ATTENTION_CHOICES)
 # warps) is below what the runtime's accumulators, query fragments and scores need.
 MAX_WARPS_PER_SM = 12
 # The shared memory per SM ``cute_bf16_kv_attn_ctas`` may declare: each CTA takes
-# ``bf16_kv_attention_shared_kib(bn, tail, q4)`` KiB (two blocks of K and V rows, ``4 * bn * 256`` bytes, or the
-# tail-split CTAs' slots; more over q4_gs32_zpf16 storage), and an SM120 SM holds at most 100 KiB of shared memory (99 KiB per block).
+# ``bf16_kv_attention_shared_kib(bn, tail, kv_format)`` KiB (two blocks of K and V rows, ``4 * bn * 256`` bytes, or the
+# tail-split CTAs' slots; more over packed storage, whose rows are staged beside their BF16 decode), and an SM120 SM
+# holds at most 100 KiB of shared memory (99 KiB per block).
 MAX_SHARED_KIB_PER_SM = 96
 # The shared memory a tail-split CTA takes: each of its 4 warps stages blocks of 16 keys' K and V rows on its own.
 TAIL_SHARED_KIB = 32
+# The pool's storage format (``Bf16KvAttentionMatch.kv_format``): BF16 rows, or a global layer's packed rows that
+# the launch decodes into its BF16 tiles.
+KV_FORMAT_BF16 = 0
+KV_FORMAT_Q4_GS32_ZPF16 = 1
+KV_FORMAT_NVFP4 = 2
 # Bytes of one token-head row of q4_gs32_zpf16 storage at head dim 128 (``q4_gs32_zpf16.row_bytes``): 64 code bytes,
 # then 4 (scale, offset) pairs.
 Q4_ROW_BYTES = 80
 # The byte offset of such a row's (scale, offset) pairs (``q4_gs32_zpf16.pairs_offset``): its first scale, then its
 # first offset 2 bytes on.
 Q4_PAIRS_BYTES = 64
-# A q4_gs32_zpf16 pool's tail-split CTA: each of its 4 warps stages blocks of 16 keys' packed K and V rows and their
-# BF16 decode on its own (4 * (2 * 16 * 256 + 2 * 16 * 80) bytes).
-Q4_TAIL_SHARED_KIB = 42
+# Bytes of one token-head row of NVFP4 storage at head dim 128 (``nvfp4_pool.row_bytes``): 64 bytes of E2M1 codes,
+# then 8 E4M3 scales, one per 16 elements.
+NVFP4_ROW_BYTES = 72
+# The byte offset of such a row's scales (``nvfp4_pool.scales_offset``).
+NVFP4_SCALES_BYTES = 64
+
+
+def packed_row_bytes(kv_format: int) -> int:
+    """Bytes of one token-head row of a packed storage format at head dim 128; 0 for BF16 storage."""
+    return {
+        KV_FORMAT_BF16: 0,
+        KV_FORMAT_Q4_GS32_ZPF16: Q4_ROW_BYTES,
+        KV_FORMAT_NVFP4: NVFP4_ROW_BYTES,
+    }[int(kv_format)]
 
 
 def q4_bf16_stages(bn: int) -> int:
-    """The BF16 tile stages of a q4_gs32_zpf16 pool's CTA: two (the next block decodes while this one computes, one
-    barrier per block) while they fit the 48 KiB of static shared memory with the two stages of packed rows, else one
-    (two barriers per block)."""
+    """The BF16 tile stages of a packed pool's CTA (q4_gs32_zpf16 or NVFP4): two (the next block decodes while this
+    one computes, one barrier per block) while they fit the 48 KiB of static shared memory with the two stages of
+    packed rows, else one (two barriers per block)."""
     return 2 if bn <= 32 else 1
 
 
-def bf16_kv_attention_shared_kib(bn: int, tail: int, q4: bool = False) -> int:
+def bf16_kv_attention_shared_kib(
+    bn: int, tail: int, kv_format: int = KV_FORMAT_BF16
+) -> int:
     """The static shared memory of one CTA, in KiB: two stages of ``bn`` keys' K and V rows, and the tail-split
-    CTAs' slots when ``tail`` > 0 (the kernel serves both kinds of CTA).  Over q4_gs32_zpf16 storage (``q4``): two
-    stages of the packed rows and ``q4_bf16_stages(bn)`` stages of their BF16 decode, and the tail-split CTAs'
-    slots."""
-    if q4:
-        main = (q4_bf16_stages(bn) * bn * 512 + 2 * bn * 2 * Q4_ROW_BYTES) // 1024
-        return max(main, Q4_TAIL_SHARED_KIB if tail > 0 else 0)
+    CTAs' slots when ``tail`` > 0 (the kernel serves both kinds of CTA).  Over packed storage (``kv_format``
+    q4_gs32_zpf16 or NVFP4): two stages of the packed rows and ``q4_bf16_stages(bn)`` stages of their BF16 decode, and
+    the tail-split CTAs' slots, each of whose 4 warps stages blocks of 16 keys' packed rows and their decode."""
+    row = packed_row_bytes(kv_format)
+    if row:
+        # rounded up: NVFP4's 72-byte rows give stages of half a KiB
+        main = -(-(q4_bf16_stages(bn) * bn * 512 + 2 * bn * 2 * row) // 1024)
+        tail_kib = -(-4 * (2 * 16 * 256 + 2 * 16 * row) // 1024)
+        return max(main, tail_kib if tail > 0 else 0)
     return max(bn, TAIL_SHARED_KIB if tail > 0 else 0)
 
 
 def normalize_bf16_kv_attention_config(
-    config: dict[str, object], *, available: bool, fix_invalid: bool, q4: bool = False
+    config: dict[str, object],
+    *,
+    available: bool,
+    fix_invalid: bool,
+    kv_format: int = KV_FORMAT_BF16,
 ) -> None:
     """Fill the knobs ``config`` omits with their defaults and check the ones it sets.  A knob that depends on others
     (``cute_bf16_kv_attn_tail``, ``cute_bf16_kv_attn_ctas``) and that ``config`` omits takes the best value the others
     allow, so a config that leaves it out means the same thing however often it is normalized (normalization drops
     the knobs it did not receive); a value ``config`` sets that the others rule out is refused, or fixed under
-    ``fix_invalid``.  ``q4``: the proved kernel reads q4_gs32_zpf16 storage, whose CTAs take more shared memory
+    ``fix_invalid``.  ``kv_format``: the storage the proved kernel reads; a packed one's CTAs take more shared memory
     (``bf16_kv_attention_shared_kib``)."""
     if not available:
         selected = BF16_KV_ATTENTION_CONFIG_KEYS.intersection(config)
@@ -112,7 +138,7 @@ def normalize_bf16_kv_attention_config(
     ctas = cast("int", config["cute_bf16_kv_attn_ctas"])
     most = min(
         MAX_WARPS_PER_SM // warps,
-        MAX_SHARED_KIB_PER_SM // bf16_kv_attention_shared_kib(bn, tail, q4),
+        MAX_SHARED_KIB_PER_SM // bf16_kv_attention_shared_kib(bn, tail, kv_format),
     )
     if ctas > most:
         if not fix_invalid and "cute_bf16_kv_attn_ctas" not in omitted:
@@ -129,9 +155,11 @@ def normalize_bf16_kv_attention_config(
 
 
 def bf16_kv_attention_knobs(
-    config: Mapping[str, object], q4: bool = False
+    config: Mapping[str, object], kv_format: int = KV_FORMAT_BF16
 ) -> dict[str, object]:
     """The plan's knobs under ``config``: the values it sets, and those it omits as normalization fills them."""
     knobs = {key: config[key] for key in BF16_KV_ATTENTION_CONFIG_KEYS if key in config}
-    normalize_bf16_kv_attention_config(knobs, available=True, fix_invalid=True, q4=q4)
+    normalize_bf16_kv_attention_config(
+        knobs, available=True, fix_invalid=True, kv_format=kv_format
+    )
     return knobs
