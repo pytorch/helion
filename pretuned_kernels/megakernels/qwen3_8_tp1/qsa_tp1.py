@@ -6,7 +6,7 @@ attention input (the HC read's output) to the o_proj output (``_qsa`` has the
 model and the reference):
 
 ``q38_qsa_front`` (roots in launch order; one persistent CTA per SM, TMA ring):
-  1. the window rows' rope cos | sin; 2. the top-512's histograms zeroed;
+  1. the window rows' rope cos | sin; 2. the top-512's level-0 histograms zeroed;
   3-5. k | v, q and index_qk projections: (K chunk, weight rows) tasks, FP32 partials;
   6. k | v prep per (request, KV head): k norm + rope, v; the window's K / V into
      the pool at ``out_cache_loc`` (slot 0: a padding row, skipped);
@@ -15,18 +15,19 @@ model and the reference):
   8. indexer prep per request: index q norm + rope (eager roundings), the raw
      index keys and their rope positions into the pending ring;
   9. compress per request: each row closing a group of 4 writes its compressed key;
-  10. the gate projection (read by the out MK's merge);
-  11. dense splits per (request, KV head, pages): when every row of the request
+  10. dense splits per (request, KV head, pages): when every row of the request
       has at most 512 groups (top-512 takes them all: every token up to the row's
       position), all 4 rows x 12 heads as one 64-row query tile with a causal mask;
-  12. logits per (request, page lane) of the rows with more than 512 groups, which
-      also histogram them (the top-512's first radix level);
-  13. top-512 candidates per worker (SM-filling workers dealt to the rows in proportion
+  11. logits per (request, page lane) of the rows with more than 512 groups, which
+      also histogram them (the top-512's level 0, a lane's adds in one of its copies);
+  12. top-512 candidates per worker (SM-filling workers dealt to the rows in proportion
       to their chunks, ``_flash_decode``'s planner): each chunk's keys in or above the
       row's level-0 threshold bin appended to the row's candidate list;
-  14. top-512 picks per row: the exact top-512 of its candidates in registers
+  13. top-512 picks per row: the exact top-512 of its candidates in registers
       (``_topk``), placed in group order (all groups when a row has at most 512,
       without reading its logits; a row whose list outgrows its buffer streams its logits);
+  14. the gate projection (read by the out MK's merge): after the top-512, so its weight
+      stream runs beside the picks rather than ahead of the dense splits and the logits;
   15. sparse splits per (row, KV head, split of 128, 256 or 320 entries): the row's expanded
       selection (its groups' tokens + its uncompressed tail) gathered from the pool
       by slot, the row's 12 heads as a 16-row query tile.
@@ -475,23 +476,6 @@ def q38_qsa_front(
                 extra_mask=cp_live[:, None],
             )
 
-    # root: gate projection, (gate K chunk, 128 rows, head) -> the out MK's merge
-    for pg_c, pg_n, pg_h, pg_t in hl.tile(
-        [gkc, head_dim, 24, tokens], block_size=[1, 128, 1, tokb]
-    ):
-        pg_acc = hl.zeros([pg_t, pg_n], dtype=torch.float32)
-        for pg_k in hl.tile(gk, block_size=128):
-            pg_acc = hl.dot(
-                xg[pg_t, pg_c.begin, pg_k],
-                hl.load(
-                    w_g,
-                    [pg_h.begin, 1, pg_n, pg_c.begin, pg_k],
-                    eviction_policy="evict_first",
-                ).T,
-                acc=pg_acc,
-            )
-        g_parts[pg_c.begin, pg_t, pg_h.begin, pg_n] = pg_acc
-
     # root: dense attention splits per (request, KV head, dpp pages): when every row of the request takes
     # all its groups, every token up to each row's position; one block (no rescale), the output in two
     # column halves (registers). dpp = 2: the two pages side by side (both pages' K / V in flight
@@ -855,6 +839,24 @@ def q38_qsa_front(
                                 c2_pc,
                                 extra_mask=c2_ps & (c2_pp < 512),
                             )
+
+    # root: gate projection, (gate K chunk, 128 rows, head) -> the out MK's merge (here, after the top-512: its
+    # 48 tasks' weight stream would otherwise hold the dense splits' and the logits lanes' SMs ahead of them)
+    for pg_c, pg_n, pg_h, pg_t in hl.tile(
+        [gkc, head_dim, 24, tokens], block_size=[1, 128, 1, tokb]
+    ):
+        pg_acc = hl.zeros([pg_t, pg_n], dtype=torch.float32)
+        for pg_k in hl.tile(gk, block_size=128):
+            pg_acc = hl.dot(
+                xg[pg_t, pg_c.begin, pg_k],
+                hl.load(
+                    w_g,
+                    [pg_h.begin, 1, pg_n, pg_c.begin, pg_k],
+                    eviction_policy="evict_first",
+                ).T,
+                acc=pg_acc,
+            )
+        g_parts[pg_c.begin, pg_t, pg_h.begin, pg_n] = pg_acc
 
     hl.pdl_launch_dependents()
     # root: sparse attention splits per (row, KV head, split of sqw entries): the row's
