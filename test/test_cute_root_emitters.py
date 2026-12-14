@@ -44,6 +44,7 @@ ROOT_ORDER = (
     "split_single_token_rank1",
     "fixed_token_rank1",
     "warp_mma_gemm",
+    "simt_gemv",
     "attention_flash",
     "computed_fragment",
 )
@@ -83,7 +84,7 @@ class TestRootEmitterRegistry(unittest.TestCase):
             for value in vars(emitters).values()
             if isinstance(value, PlannedRootEmitter)
         ]
-        self.assertEqual(len(planned), 15)
+        self.assertEqual(len(planned), 16)
         for emitter in planned:
             self.assertIsNone(getattr(state.root_plans, emitter.slot), emitter.name)
             self.assertTrue(callable(emitters._entry(emitter.module, emitter.entry)))

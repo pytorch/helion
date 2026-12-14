@@ -8445,7 +8445,7 @@ class CuteVectorAccess(NamedTuple):
     block_id: int
     mode: str
     flat_rows: FlatRowPacket | None = None
-    # True when a 1-D tile store uses a flat-row shifted index
+    # True when a 1-D tile load or store uses a flat-row shifted index
     # (``match_cute_flat_row_tile_index``) whose shift terms are V-multiples.
     flat_row_shifted: bool = False
     lane_axis_pos: int | None = None
@@ -8545,9 +8545,12 @@ def _cute_vector_load_ctx(
     ``allow_flat_rows`` (callers that pass the returned ``flat_rows`` /
     ``flat_inner_base`` to the packet emitters) also admits a flattened
     multi-dim tile's access of a tensor that is not contiguous in iteration
-    order when ``_cute_flat_row_packet`` proves each packet inside one row, or
-    for a masked/gathered multi-dim load whose stride-1 trailing dim is the
-    flattened tile's fastest block with ``inner_extent % V == 0``.
+    order when ``_cute_flat_row_packet`` proves each packet inside one row, a
+    masked/gathered multi-dim load whose stride-1 trailing dim is the
+    flattened tile's fastest block with ``inner_extent % V == 0``, or a 1-D
+    ``flat_row_shifted`` load (``match_cute_flat_row_tile_index``) under the
+    same fastest-block ``inner_extent % V == 0`` and V-aligned shift-factor
+    conditions.
     """
     from ..reduction_strategy import LoopedReductionStrategy
     from ..reduction_strategy import PersistentReductionStrategy
@@ -8974,9 +8977,16 @@ def _cute_vector_load_ctx(
         max_bytes = 32 if capability is not None and capability >= (10, 0) else 16
         if vec_width * tensor.dtype.itemsize > max_bytes:
             return None
+        flat_row_multi = (
+            flat_row_shifted
+            and context.flat_multi
+            and allow_flat_rows
+            and not for_store
+            and _cute_flat_multi_inner_block(strategy, inner_block_id, vec_width)
+        )
         if lane_rebased and (
             tensor.dtype is torch.int8
-            or context.flat_multi
+            or (context.flat_multi and not flat_row_multi)
             or not all(
                 env.known_multiple(_to_sympy(term), vec_width)
                 for term in lane_shift_terms or ()
@@ -9071,20 +9081,19 @@ def _cute_vector_load_ctx(
                 )
                 if flat_rows is None:
                     # Masked or gathered multi-dim load (e.g. a cat/pad input)
-                    # inside a flattened multi-dim tile whose fastest dim is
-                    # the vectorized block with ``inner_extent % V == 0`` and
-                    # an int32 flat decode: every V-wide packet stays inside
-                    # one inner row at ``lane_base % inner_extent`` and outer
-                    # coordinates are uniform across V.
+                    # or 1-D flat-row shifted load inside a flattened multi-dim
+                    # tile whose fastest dim is the vectorized block with
+                    # ``inner_extent % V == 0`` and an int32 flat decode: every
+                    # V-wide packet stays inside one inner row at
+                    # ``lane_base % inner_extent`` and outer coordinates are
+                    # uniform across V.
                     inner_numel = env.specialize_expr(
                         env.block_sizes[inner_block_id].numel
                     )
                     total_flat = env.specialize_expr(numel)
-                    if (
+                    flat_inner_ok = (
                         not for_store
-                        and tensor.ndim >= 2
                         and tensor.dtype is not torch.int8
-                        and (user_masked or gathered_index)
                         and _cute_flat_multi_inner_block(
                             strategy, inner_block_id, vec_width
                         )
@@ -9094,11 +9103,36 @@ def _cute_vector_load_ctx(
                         and isinstance(total_flat, (int, sympy.Integer))
                         and 0 < int(total_flat) <= _CUTE_INT32_MAX
                         and context.base_index_var is not None
+                    )
+                    if (
+                        flat_inner_ok
+                        and tensor.ndim >= 2
+                        and (user_masked or gathered_index)
                     ):
                         flat_inner_base = (
                             f"({context.base_index_var}) % ({int(inner_numel)})"
                         )
-                    else:
+                    elif not (
+                        flat_inner_ok
+                        and flat_row_multi
+                        and cute_tensor_holds_first_packet(
+                            env, tensor, stride1_tensor_dim, vec_width
+                        )
+                    ):
+                        # A 1-D flat-row shifted load inside a flattened
+                        # multi-dim tile (e.g. ``in0[tile_x + 40 * row]`` with
+                        # ``inner_numel=36, vec=4``) is admitted only when all
+                        # guards above hold, emitting:
+                        #   cute.arch.load(
+                        #       in0.iterator + ((lane_base % 36) + 40 * row),
+                        #       ir.VectorType.get([4], cutlass.Uint16.mlir_type),
+                        #   )
+                        # Without ``inner_numel % V == 0`` and shift factors
+                        # divisible by ``V``, a packet would straddle a row
+                        # discontinuity (reading padding elements at 36..39) or
+                        # emit an unaligned vector load that faults; without
+                        # ``cute_tensor_holds_first_packet``, the masked anchor
+                        # ``in0.iterator + 0`` would read past a tiny tensor.
                         return None
         else:
             # When the per-thread vec base could straddle the tensor edge
@@ -9119,7 +9153,10 @@ def _cute_vector_load_ctx(
             tensor,
             stride1_tensor_dim,
             vec_width,
-            flat=flat_multi and flat_rows is None and flat_inner_base is None,
+            flat=flat_multi
+            and flat_rows is None
+            and flat_inner_base is None
+            and not flat_row_multi,
             for_store=for_store,
         ):
             # The lane base is a multiple of V, but the packet also needs an
@@ -9128,12 +9165,12 @@ def _cute_vector_load_ctx(
             # stay scalar.
             return None
         if (
-            flat_rows is not None or flat_inner_base is not None
+            flat_rows is not None or flat_inner_base is not None or flat_row_multi
         ) and not _cute_flat_row_packet_meets_no_write(state, tensor):
             # The pairing check walks the kernel's graphs, so it runs last,
             # for a row packet every other check admits.
             return None
-        if user_masked and not _cute_tile_packet_loads_predicated(
+        if (user_masked or flat_row_multi) and not _cute_tile_packet_loads_predicated(
             state, tensor, vec_width
         ):
             # Where its mask fails, the packet reads the tensor's first

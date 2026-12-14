@@ -36,6 +36,7 @@ on:
         type: string
         default: ""
 
+# The dashboard identifies failed platform jobs by their run-<alias> id.
 jobs:
   run-h100:
     if: ${{ github.event.inputs.run_h100 == 'true' }}

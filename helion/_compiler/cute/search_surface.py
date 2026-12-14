@@ -2075,8 +2075,10 @@ def restore_pointwise_flatten_choices(
 def single_axis_pure_pointwise_warp_block(
     config_spec: ConfigSpec,
 ) -> BlockSizeSpec | None:
-    """Return the lone grid tile block of a pure 1-D pointwise kernel that can
-    fill at least one 32-thread warp, or ``None`` otherwise."""
+    """Return the lone grid tile block of a pure 1-D pointwise kernel whose
+    extent exceeds one 32-thread warp (so a whole-warp floor still leaves
+    multi-CTA schedules instead of collapsing ``N == 32`` to a single CTA), or
+    ``None`` otherwise."""
     if (
         not config_spec.pointwise_facts
         or len(config_spec.block_sizes) != 1
@@ -2093,7 +2095,7 @@ def single_axis_pure_pointwise_warp_block(
         block.block_id not in config_spec.grid_block_ids
         or block.block_id in config_spec.cute_inactive_tile_block_ids
         or block.structural_pin is not None
-        or block.size_hint < WARP_THREADS
+        or block.size_hint <= WARP_THREADS
         or block.max_size < WARP_THREADS
     ):
         return None
@@ -2121,9 +2123,14 @@ def floor_single_axis_pointwise_warp_search(
 
         _launcher(_helion_kernel, (1,), in0, out0, block=(64, 1, 1))
 
-    Extents under one warp stay untouched so small sub-warp tensors keep their
-    existing search space.  Explicit user configs remain valid because
-    ``min_size`` is untouched.
+    Extents at or under one warp (``N <= 32``) stay untouched: flooring
+    ``N == 32`` to ``block_size >= 32`` collapses the search to a single CTA::
+
+        _launcher(_helion_kernel, (1,), in0, out0, block=(32, 1, 1))
+
+    which regresses latency compared to multi-CTA sub-warp launches such as
+    ``block=(8, 1, 1)`` / ``grid=(4,)``.  Explicit user configs remain valid
+    because ``min_size`` is untouched.
     """
     env = CompileEnvironment.current()
     block = single_axis_pure_pointwise_warp_block(env.config_spec)

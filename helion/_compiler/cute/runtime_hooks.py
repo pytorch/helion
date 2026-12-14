@@ -242,6 +242,40 @@ def record_host_structural_facts(
         and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128
     ):
         config_spec.tcgen05.cluster_m2_search_constraints = None
+    if config_spec.tcgen05.simt_gemv_admitted:
+        from .cute_simt_gemv import SIMT_GEMV_MIN_BM
+        from .cute_simt_gemv import SIMT_GEMV_MIN_BN
+        from .cute_simt_gemv import host_function_has_plain_simt_gemv_epilogue
+
+        tc = config_spec.tcgen05
+        if (
+            tc.aux_kernel_detected
+            or not tc.split_k_plain_body
+            or tc.has_col_reduction_sink
+            or tc.kernel_has_atomics
+            or not host_function_has_plain_simt_gemv_epilogue(host_function)
+        ):
+            tc.simt_gemv_admitted = False
+        elif tc.matmul_block_ids is not None:
+            # Widen M/N floors only after final admission so declined kernels
+            # (e.g. bias/activation epilogues) never have tcgen05 floors lowered.
+            m_bid, n_bid, _k_bid = tc.matmul_block_ids
+            for bid, min_sz in (
+                (m_bid, SIMT_GEMV_MIN_BM),
+                (n_bid, SIMT_GEMV_MIN_BN),
+            ):
+                try:
+                    block_spec = config_spec.block_sizes.block_id_lookup(bid)
+                except KeyError:
+                    continue
+                if min_sz >= block_spec.min_size:
+                    continue
+                if block_spec.default_size is None:
+                    block_spec.default_size = block_spec._fragment(
+                        config_spec
+                    ).default()
+                block_spec.min_size = min_sz
+                block_spec.autotuner_min = min(block_spec.autotuner_min, min_sz)
 
 
 def begin_codegen(bound: BoundKernel[Any]) -> None:

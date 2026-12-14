@@ -27,6 +27,8 @@ from ....exc import InvalidConfig
 from ...compile_environment import FixedBlockSizeSource
 from .. import target_facts
 from ..cute_warp_mma_gemm import MATMUL_FAMILIES
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARP_CHOICES
@@ -152,6 +154,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
@@ -849,8 +852,9 @@ def split_k_exchange_search_enabled(state: CuteTcgen05Config) -> bool:
 
 
 def dense_swap_ab_search_enabled(state: CuteTcgen05Config) -> bool:
-    """Whether one-CTA skinny-M ``tcgen05_swap_ab=True`` (1 <= M < 64) is
-    exposed on the search surface."""
+    """Whether skinny-M ``tcgen05_swap_ab=True`` (one-CTA ``1 <= M < 64``, or
+    wide-N 16-bit ``M == 64`` 2-CTA ``128x64``) is exposed on the search
+    surface."""
     return (
         state.search_enabled
         and state.dense_swap_ab_eligible
@@ -1761,10 +1765,17 @@ def optional_fragments(
     two_cta_regions = (not flat_only or region_chain) and not (
         for_search and state.config_spec.has_explicit_pdl
     )
+    dense_swap_ab_two_cta = (
+        dense_swap_ab_search_enabled(state)
+        and state.matmul_input_dtype in (torch.float16, torch.bfloat16)
+        and state.matmul_compile_time_static_extents is not None
+        and state.matmul_compile_time_static_extents[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M
+    )
     if (
         paired_search
         or state.full_tile_added_pairing
         or state.n_edge_cluster_schedule_facts is not None
+        or dense_swap_ab_two_cta
     ) and two_cta_regions:
         cluster_m_choices = tuple(dict.fromkeys((*cluster_m_choices, 2)))
     # cluster_n=2 (the Quack-canonical 4-CTA cluster: B multicast on top
@@ -2198,17 +2209,23 @@ def optional_fragments(
             (True, False) if pdl_searched else (False, True),
             search_choices=(True,) if pdl_searched else (False,),
         )
-    if not for_search or state.warp_mma_admitted:
-        # Validation accepts both spellings (normalization refuses the
-        # tcgen05 family with the reason where it is not admitted); the
-        # search draws only from the admitted families.
-        families = (
-            MATMUL_FAMILIES
-            if not for_search or state.tcgen05_family_admitted
-            else (MATMUL_FAMILY_WARP_MMA,)
-        )
+    if not for_search or state.warp_mma_admitted or state.simt_gemv_admitted:
+        # Validation accepts all spellings (normalization refuses any family
+        # that is not admitted); search draws only from the admitted families.
+        if not for_search:
+            families = MATMUL_FAMILIES
+        else:
+            admitted_fams: list[str] = []
+            if state.tcgen05_family_admitted:
+                admitted_fams.append(MATMUL_FAMILY_TCGEN05)
+            if state.warp_mma_admitted:
+                admitted_fams.append(MATMUL_FAMILY_WARP_MMA)
+            if state.simt_gemv_admitted:
+                admitted_fams.append(MATMUL_FAMILY_SIMT_GEMV)
+            families = tuple(admitted_fams)
         fragments[WARP_MMA_FAMILY_KEY] = EnumFragment(families)
-        fragments[WARP_MMA_WARPS_KEY] = EnumFragment(WARP_MMA_WARP_CHOICES)
+        if not for_search or state.warp_mma_admitted:
+            fragments[WARP_MMA_WARPS_KEY] = EnumFragment(WARP_MMA_WARP_CHOICES)
     region_launches = bool(state.materialized_matmul_block_ids) and two_cta_regions
     if region_launches:
         fragments["tcgen05_region_ab_stages"] = ListOf(

@@ -364,6 +364,13 @@ WARP_MMA_GEMM_ROOT = PlannedRootEmitter(
     entry="codegen_warp_mma_gemm",
     failure=_late_validation("warp_mma GEMM family"),
 )
+SIMT_GEMV_ROOT = PlannedRootEmitter(
+    "simt_gemv",
+    slot="simt_gemv_plan",
+    module="cute_simt_gemv",
+    entry="codegen_simt_gemv",
+    failure=_late_validation("simt_gemv GEMM family"),
+)
 ATTENTION_FLASH_ROOT = AttentionFlashRootEmitter()
 
 ROOT_EMITTERS: tuple[RootEmitter, ...] = (
@@ -386,6 +393,7 @@ ROOT_EMITTERS: tuple[RootEmitter, ...] = (
     SPLIT_SINGLE_TOKEN_RANK1_ROOT,
     FIXED_TOKEN_RANK1_ROOT,
     WARP_MMA_GEMM_ROOT,
+    SIMT_GEMV_ROOT,
     ATTENTION_FLASH_ROOT,
     COMPUTED_FRAGMENT_ROOT,
 )

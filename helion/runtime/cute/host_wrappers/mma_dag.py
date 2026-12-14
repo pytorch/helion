@@ -229,7 +229,16 @@ class MmaDagAliasGuard:
     (``_check_compiled_layout``).
     """
 
-    __slots__ = ("family", "indices", "names", "passed", "pick", "spans", "stores")
+    __slots__ = (
+        "aligned",
+        "family",
+        "indices",
+        "names",
+        "passed",
+        "pick",
+        "spans",
+        "stores",
+    )
 
     def __init__(self, plan: dict[str, object], args: tuple[object, ...]) -> None:
         indices = plan.get("tensor_idx")
@@ -246,16 +255,19 @@ class MmaDagAliasGuard:
         dtypes = plan.get("compiled_dtypes", {})
         sizes = plan.get("compiled_sizes", {})
         strides = plan.get("compiled_strides", {})
+        aligned_spec = plan.get("aligned_bytes", {})
         if (
             not isinstance(dtypes, dict)
             or not isinstance(sizes, dict)
             or not isinstance(strides, dict)
+            or not isinstance(aligned_spec, dict)
         ):
             raise exc.BackendUnsupported("cute", "invalid mma_dag alias plan")
         kept: list[int] = []
         kept_names: list[str] = []
         stores: list[int] = []
         spans: list[int] = []
+        aligned: list[tuple[int, int]] = []
         for index, name, is_store in zip(indices, names, stored, strict=True):
             if type(index) is not int or not isinstance(name, str):
                 raise exc.BackendUnsupported("cute", "invalid mma_dag alias plan")
@@ -281,6 +293,11 @@ class MmaDagAliasGuard:
             span = tensor_byte_span(tensor)
             if span == 0:
                 continue
+            if name in aligned_spec:
+                req = aligned_spec[name]
+                if type(req) is not int or req <= 0:
+                    raise exc.BackendUnsupported("cute", "invalid mma_dag alias plan")
+                aligned.append((len(kept), req))
             if is_store:
                 stores.append(len(kept))
             kept.append(index)
@@ -294,6 +311,7 @@ class MmaDagAliasGuard:
         self.names = tuple(kept_names)
         self.spans = tuple(spans)
         self.stores = tuple(stores)
+        self.aligned = tuple(aligned)
         # The guarded tensors of a launch (``args[index]`` for each index).
         self.pick = cast(
             "Callable[[tuple[object, ...]], Sequence[torch.Tensor]]",
@@ -311,6 +329,13 @@ class MmaDagAliasGuard:
         order (the fast relaunch gathers them once for every guard)."""
         if begins in self.passed:
             return
+        for pos, align in self.aligned:
+            if begins[pos] % align != 0:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"{self.family} argument {self.names[pos]!r} base pointer "
+                    f"is not {align}-byte aligned",
+                )
         ends = tuple(map(operator.add, begins, self.spans))
         sorted_begins = sorted(begins)
         sorted_ends = sorted(ends)

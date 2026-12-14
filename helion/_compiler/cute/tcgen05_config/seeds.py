@@ -21,6 +21,8 @@ import torch
 
 from ....exc import InvalidConfig
 from ....runtime.config import Config
+from ..cute_simt_gemv import simt_gemv_bm_for_m
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_SEED_TILES
@@ -120,6 +122,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
 from ..tcgen05_constants import TCGEN05_STRADDLED_ROW_ROUND_SUBTILES
 from ..tcgen05_constants import TCGEN05_STRADDLED_ROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
 from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
@@ -5951,6 +5954,47 @@ def _small_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def _simt_gemv_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Warp-per-column SIMT GEMV seeds for skinny M<=4 K-major dense GEMMs."""
+    if not state.search_enabled or not state.simt_gemv_admitted:
+        return []
+    if "flat" not in state.allowed_pid_types:
+        return []
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if extents is None or fragments is None:
+        return []
+    m, n, k = extents
+    if not (isinstance(m, int) and isinstance(n, int) and isinstance(k, int)):
+        return []
+    bm_frag, bn_frag, bk_frag = fragments
+    bm = simt_gemv_bm_for_m(m)
+    bk = min(k, bk_frag.high)
+    if not (bm_frag.low <= bm <= bm_frag.high and bk_frag.low <= bk <= bk_frag.high):
+        return []
+    if k % bk != 0:
+        return []
+    pdl_kw = {"cute_pdl": True} if surface._pdl_searched(state) else {}
+    out: list[Config] = []
+    for bn in (4, 8, 2):
+        if not (bn_frag.low <= bn <= bn_frag.high) or n % bn != 0:
+            continue
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        if block_sizes is None:
+            continue
+        out.append(
+            Config.from_dict(
+                {
+                    "block_sizes": block_sizes,
+                    "pid_type": "flat",
+                    WARP_MMA_FAMILY_KEY: MATMUL_FAMILY_SIMT_GEMV,
+                    **pdl_kw,
+                }
+            )
+        )
+    return out
+
+
 def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Swapped N,M one-CTA seeds for skinny-M (1 <= M < 64) 16-bit and FP8
     e4m3 dense GEMMs.
@@ -5970,6 +6014,49 @@ def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         return []
     bm_frag, bn_frag, bk_frag = fragments
     is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
+    if m == TCGEN05_ONE_CTA_MIN_BLOCK_M:
+        # At M=64, 16-bit wide-N projections (N >= TCGEN05_SWAP_AB_M64_MIN_N)
+        # win by 8-11% on swapped 2-CTA 128x64x{128,64} (ab=8/12) over plain
+        # 1-CTA 64x208x128 (ab=3), clipping a 64-row partial last swapped M
+        # tile (e.g. N=30528).
+        if is_fp8 or n < TCGEN05_SWAP_AB_M64_MIN_N or n % 64 != 0:
+            return []
+        seeds_64: list[Config] = []
+        for bk in (128, 64):
+            if not (
+                bm_frag.low <= 64 <= bm_frag.high
+                and bn_frag.low <= 128 <= bn_frag.high
+                and bk_frag.low <= bk <= bk_frag.high
+                and k % bk == 0
+            ):
+                continue
+            fit = smem.max_ab_stages_that_fit(state, bm=128, bn=64, bk=bk, cluster_m=2)
+            if fit <= 0:
+                continue
+            block_sizes = facts._matmul_seed_block_sizes(state, bm=64, bn=128, bk=bk)
+            if block_sizes is None:
+                continue
+            seeds_64.append(
+                Config.from_dict(
+                    {
+                        "block_sizes": block_sizes,
+                        "pid_type": "persistent_interleaved",
+                        "tcgen05_persistence_model": "static_persistent",
+                        "tcgen05_cluster_m": 2,
+                        "tcgen05_cluster_n": 1,
+                        "tcgen05_ab_stages": fit,
+                        "tcgen05_acc_stages": 2,
+                        "tcgen05_c_stages": 2,
+                        **(
+                            {"tcgen05_split_k": 1}
+                            if surface.split_k_search_choices(state)
+                            else {}
+                        ),
+                        TCGEN05_SWAP_AB_CONFIG_KEY: True,
+                    }
+                )
+            )
+        return seeds_64
     if is_fp8:
         if m <= 16:
             bm_choices: tuple[int, ...] = (16,)
@@ -7342,6 +7429,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     deferred_seeds.extend(odd_row_tall_seed_configs(state))
     deferred_seeds.extend(_small_grid_seed_configs(state))
     deferred_seeds.extend(_dense_swap_ab_seed_configs(state))
+    deferred_seeds.extend(_simt_gemv_seed_configs(state))
     deferred_seeds.extend(_one_cta_cluster_split_k_seed_configs(state))
     deferred_seeds.extend(_small_k_seed_configs(state))
     deferred_seeds.extend(_split_k_seed_configs(state))

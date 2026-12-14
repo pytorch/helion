@@ -12,6 +12,7 @@ from ....._compat import num_compute_units
 from ....._utils import next_power_of_2
 from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from .....autotuner.config_spec import GRID_PROGRAMS_PER_COMPUTE_UNIT
+from .....language import memory_ops as lang_mem_ops
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
@@ -42,6 +43,8 @@ from ...transposed_stores import root_tile_begins_at_multiple
 from ...transposed_stores import transposed_accesses
 from ...transposed_stores import transposed_stores
 from ..search_surface import explicit_reduction_chunk
+from ..search_surface import guarded_lanes_offered
+from ..search_surface import predicated_element_loads_offered
 from .cute import _cached_sweep_values
 from .cute import _seq_config_list
 
@@ -1447,9 +1450,10 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         """Seed ``cute_staged_load=True`` 2D swizzled store staging for
         gathered/windowed loads contiguous along ``store.other`` feeding a
         transposed store contiguous along ``store.contiguous`` (e.g.
-        channels-last max-pool writing channels-first), or 1D linear
+        channels-last max-pool writing channels-first), 1D linear
         ``cute_staged_store=True`` staging when the store's inner dim is narrow
-        (``2 <= store_extent < 16``)."""
+        (``2 <= store_extent < 16``), or unstaged wide-store load-packet seeds
+        when ``store_extent > 32`` and ``flush_width`` is ``None``."""
         spec = env.config_spec
         store_dtype = store.tensor.dtype
         if store_dtype not in _CUTE_VECTOR_DTYPES:
@@ -1457,16 +1461,16 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         store_extent = env.block_sizes[store.contiguous].size
         if isinstance(store_extent, int) and 2 <= store_extent < 16:
             return cls._gathered_linear_staged_store_seeds(env, device_ir, store)
-        if (
-            not spec.supports_config_key("cute_staged_load")
-            or not spec.cute_transposed_load_sites
-        ):
-            return []
         store_itemsize = store_dtype.itemsize
         if not isinstance(store_extent, int) or store_extent < 16:
             return []
         flush_width = cls._staged_store_flush_width(env, device_ir, store)
         if flush_width is None:
+            return cls._gathered_wide_store_load_packet_seeds(env, device_ir, store)
+        if (
+            not spec.supports_config_key("cute_staged_load")
+            or not spec.cute_transposed_load_sites
+        ):
             return []
         load_packets: dict[int, int] = {}
         for cand_bytes in (32, 16):
@@ -1560,6 +1564,148 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     mb_cfg = Config.from_dict(mb_values)
                     if mb_cfg not in results:
                         results.append(mb_cfg)
+        return results
+
+    @classmethod
+    def _wide_store_load_packet_seed(
+        cls,
+        spec: ConfigSpec,
+        store: BatchedLayoutStore | GatheredTransposedStore,
+        load_packet: int,
+        *,
+        budget_batch: bool,
+        predicated: bool = False,
+    ) -> Config | None:
+        """Build one unstaged wide-store (64 store threads = 128B coalesced
+        scalar stores) load-packet config for a transposed store whose
+        contiguous store dim exceeds one warp (``> 32``) and takes no >=8B
+        packet.  ``budget_batch=True`` sizes batch blocks up to the remaining
+        CTA thread budget (batched layout stores); ``budget_batch=False`` keeps
+        batch blocks at ``min_size`` so gathered CTAs do not straddle slice or
+        branch boundaries."""
+        load_block = cls._block_size(spec, store.other, 2 * load_packet)
+        store_block = cls._block_size(spec, store.contiguous, 64)
+        if load_block % load_packet or store_block < 64:
+            return None
+        load_threads = load_block // load_packet
+        lane_threads = load_threads * store_block
+        if load_threads < 1 or lane_threads > cls.WIDE_LOAD_CTA_THREADS:
+            return None
+        blocks = {store.other, store.contiguous, *store.batch}
+        orders: dict[int, list[int]] = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks:
+                lead = [
+                    item.block_ids.index(store.contiguous),
+                    item.block_ids.index(store.other),
+                ]
+                orders[item.block_id] = [
+                    *lead,
+                    *(i for i in range(len(item.block_ids)) if i not in lead),
+                ]
+        if not orders:
+            return None
+        sizes = cls._default_block_sizes(spec)
+        sizes.update({store.contiguous: store_block, store.other: load_block})
+        threads: dict[int, int] = {
+            store.contiguous: store_block,
+            store.other: load_threads,
+        }
+        if budget_batch:
+            budget = max(1, cls.WIDE_LOAD_CTA_THREADS // lane_threads)
+            for block_id in reversed(store.batch):
+                item = spec.block_sizes.block_id_lookup(block_id)
+                frag = item._fragment(spec)
+                min_b = max(1, item.min_size)
+                want_b = max(min_b, min(budget, frag.high, item.size_hint))
+                b_size = 1 << (want_b.bit_length() - 1)
+                sizes[block_id] = b_size
+                threads[block_id] = max(1, min(b_size, budget))
+                budget = max(1, budget // threads[block_id])
+        else:
+            for block_id in store.batch:
+                sizes[block_id] = max(
+                    1, spec.block_sizes.block_id_lookup(block_id).min_size
+                )
+                threads[block_id] = 1
+        values: dict[str, object] = {
+            "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+            "num_threads": _seq_config_list(spec.num_threads, threads),
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths,
+                dict.fromkeys(blocks, 1) | {store.other: load_packet},
+            ),
+            "cute_lane_layouts": _seq_config_list(
+                spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+            ),
+            "loop_orders": _seq_config_list(spec.loop_orders, orders),
+        }
+        if predicated:
+            if guarded_lanes_offered(spec):
+                values["cute_guarded_lanes"] = True
+            if predicated_element_loads_offered(spec):
+                values["cute_predicated_element_loads"] = True
+        if spec.supports_config_key("cute_store_policy"):
+            values["cute_store_policy"] = "default"
+        return Config.from_dict(values)
+
+    @classmethod
+    def _gathered_wide_store_load_packet_seeds(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: GatheredTransposedStore,
+    ) -> list[Config]:
+        """Seed unstaged wide-store load-packet configs for a gathered
+        transposed store whose contiguous store dim exceeds one warp
+        (``store_extent > 32``) and takes no >=8B packet (e.g. odd 49-element
+        spatial rows fed by 128-element contiguous loads).
+
+        Placing 64 threads along ``store.contiguous`` (thread axis 0) coalesces
+        the scalar stores into 128-byte runs while vectorizing the gathered
+        loads along ``store.other`` into 16B/32B packets (e.g.
+        ``cute.arch.load(in0.iterator + ..., ir.VectorType.get([8], Uint16))``)
+        with unit batch blocks so CTAs do not straddle slice or branch
+        boundaries; without this seed, ``_gathered_staged_store_seeds`` returns
+        no config when ``flush_width`` is ``None`` and the search falls back to
+        scalar uncoalesced loads.
+        """
+        spec = env.config_spec
+        store_extent = env.block_sizes[store.contiguous].size
+        if not isinstance(store_extent, int) or store_extent <= 32:
+            return []
+        has_masked_load = any(
+            node.op == "call_function"
+            and node.target is lang_mem_ops.load
+            and len(node.args) >= 3
+            and node.args[2] is not None
+            and node.args[2] is not True
+            for graph_info in device_ir.graphs
+            for node in graph_info.graph.nodes
+        )
+        results: list[Config] = []
+        for cand_bytes in (16, 32):
+            load_packet = cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                store.other,
+                cand_bytes,
+                store.load_masked,
+                store.load_shifted,
+            )
+            if load_packet is None or load_packet < 2:
+                continue
+            cfg = cls._wide_store_load_packet_seed(
+                spec,
+                store,
+                load_packet,
+                budget_batch=False,
+                predicated=has_masked_load,
+            )
+            if cfg is not None and cfg not in results:
+                results.append(cfg)
         return results
 
     @classmethod
@@ -1933,70 +2079,13 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             store_extent = spec.block_sizes.block_id_lookup(store.contiguous).size_hint
             if store_extent <= 32:
                 return []
-            load_block = cls._block_size(spec, store.other, 2 * load_packet)
-            store_block = cls._block_size(spec, store.contiguous, 64)
-            if load_block % load_packet or store_block < 64:
-                return []
-            load_threads = load_block // load_packet
-            lane_threads = load_threads * store_block
-            if lane_threads > cls.WIDE_LOAD_CTA_THREADS:
-                return []
-            blocks = {store.other, store.contiguous, *store.batch}
-            orders = {}
-            for item in spec.loop_orders:
-                if set(item.block_ids) == blocks:
-                    lead = [
-                        item.block_ids.index(store.contiguous),
-                        item.block_ids.index(store.other),
-                    ]
-                    orders[item.block_id] = [
-                        *lead,
-                        *(i for i in range(len(item.block_ids)) if i not in lead),
-                    ]
-            if not orders:
-                return []
-            sizes = cls._default_block_sizes(spec)
-            sizes.update({store.contiguous: store_block, store.other: load_block})
-            threads = {store.contiguous: store_block, store.other: load_threads}
-            budget = max(1, cls.WIDE_LOAD_CTA_THREADS // lane_threads)
-            for block_id in reversed(store.batch):
-                item = spec.block_sizes.block_id_lookup(block_id)
-                frag = item._fragment(spec)
-                min_b = max(1, item.min_size)
-                want_b = max(min_b, min(budget, frag.high, item.size_hint))
-                b_size = 1 << (want_b.bit_length() - 1)
-                sizes[block_id] = b_size
-                threads[block_id] = max(1, min(b_size, budget))
-                budget = max(1, budget // threads[block_id])
-            values: dict[str, object] = {
-                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
-                "num_threads": _seq_config_list(spec.num_threads, threads),
-                "cute_vector_widths": _seq_config_list(
-                    spec.cute_vector_widths,
-                    dict.fromkeys(blocks, 1) | {store.other: load_packet},
-                ),
-                "cute_lane_layouts": _seq_config_list(
-                    spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
-                ),
-                "loop_orders": _seq_config_list(spec.loop_orders, orders),
-            }
-            if spec.supports_config_key("cute_store_policy"):
-                values["cute_store_policy"] = "default"
-            return [Config.from_dict(values)]
+            cfg = cls._wide_store_load_packet_seed(
+                spec, store, load_packet, budget_batch=True
+            )
+            return [cfg] if cfg is not None else []
         if load_packet * store_packet * store.load_tensor.dtype.itemsize > (
             cls.REGISTER_TRANSPOSE_MAX_BYTES
         ):
-            return []
-
-        # Size load threads to cover 64B (2 full sectors, e.g. 2 threads of
-        # 32B loads) so up to 16 store threads fit in the same 32-thread warp,
-        # coalescing 128B full cache-line stores without shared memory.
-        want_load_threads = max(1, 64 // load_bytes)
-        load_block = cls._block_size(spec, store.other, want_load_threads * load_packet)
-        if load_block % load_packet:
-            return []
-        load_threads = load_block // load_packet
-        if load_threads < 1:
             return []
 
         blocks = {store.other, store.contiguous, *store.batch}
@@ -2018,7 +2107,22 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             return []
 
         results: list[Config] = []
-        for target_threads in cls.REGISTER_TRANSPOSE_CTA_THREADS:
+
+        def _append_reg2d_seed(
+            cand_load_packet: int,
+            cand_load_bytes: int,
+            load_line_bytes: int,
+            target_threads: int,
+        ) -> None:
+            want_load_threads = max(1, load_line_bytes // cand_load_bytes)
+            load_block = cls._block_size(
+                spec, store.other, want_load_threads * cand_load_packet
+            )
+            if load_block % cand_load_packet:
+                return
+            load_threads = load_block // cand_load_packet
+            if load_threads < 1:
+                return
             want_store_threads = max(
                 1,
                 min(
@@ -2030,11 +2134,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 spec, store.contiguous, want_store_threads * store_packet
             )
             if store_block % store_packet:
-                continue
+                return
             store_threads = store_block // store_packet
             lane_threads = load_threads * store_threads
             if lane_threads < 1 or lane_threads > cls.SEED_CTA_THREADS:
-                continue
+                return
             sizes = cls._default_block_sizes(spec)
             sizes.update({store.other: load_block, store.contiguous: store_block})
             threads = {store.other: load_threads, store.contiguous: store_threads}
@@ -2057,14 +2161,14 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 threads[block_id] = max(1, b_threads)
                 budget = max(1, budget // threads[block_id])
             if math.prod(threads.values()) > cls.SEED_CTA_THREADS:
-                continue
-            values = {
+                return
+            values: dict[str, object] = {
                 "block_sizes": _seq_config_list(spec.block_sizes, sizes),
                 "num_threads": _seq_config_list(spec.num_threads, threads),
                 "cute_vector_widths": _seq_config_list(
                     spec.cute_vector_widths,
                     dict.fromkeys(blocks, 1)
-                    | {store.other: load_packet, store.contiguous: store_packet},
+                    | {store.other: cand_load_packet, store.contiguous: store_packet},
                 ),
                 "cute_lane_layouts": _seq_config_list(
                     spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
@@ -2076,6 +2180,32 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             cfg = Config.from_dict(values)
             if cfg not in results:
                 results.append(cfg)
+
+        for target_threads in cls.REGISTER_TRANSPOSE_CTA_THREADS:
+            _append_reg2d_seed(load_packet, load_bytes, 64, target_threads)
+        # On SM100+ (32B loads), the 64B-load seed above uses ``nt=[1, 2, 16]``
+        # (``[1, 32, 128]``, 2 x 32B loads per warp).  Also plant:
+        # 1) a full 128-byte load cache-line 1-warp shape (``[1, 64, 64]``,
+        #    ``nt=[1, 4, 8]``, ``vec=[1, 16, 8]`` -> 4 x 32B loads x 8 x 16B
+        #    stores), and
+        # 2) a half-register 16-byte load 1-warp shape (``[1, 32, 64]``,
+        #    ``nt=[1, 4, 8]``, ``vec=[1, 8, 8]`` -> ``_reg2d_vec`` holds 8 x 8
+        #    bf16 instead of 16 x 8, halving live transpose registers to raise
+        #    occupancy on large batched transposes).
+        if load_bytes == 32:
+            _append_reg2d_seed(load_packet, load_bytes, 128, 32)
+            half_pkt = cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                store.other,
+                16,
+                store.load_masked,
+                store.load_shifted,
+            )
+            if half_pkt is not None and half_pkt >= 2:
+                _append_reg2d_seed(half_pkt, 16, 64, 32)
         return results
 
     @classmethod
