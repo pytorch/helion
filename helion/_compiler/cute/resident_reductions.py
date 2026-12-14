@@ -173,10 +173,10 @@ def proven_resident_tensor_alignments(fn: DeviceFunction) -> dict[str, int]:
 class ResidentPassContext:
     """Facts about one device function that both resident passes read.
 
-    Built once per device function by ``for_device_function``; the reduction
-    pass adds the stride / alignment proofs and the constexpr block sizes
-    through ``with_reduction_facts`` so the sequence-only path never computes
-    them.
+    Built once per device function by ``for_device_function`` (including the
+    constexpr block sizes); the reduction pass adds the stride / alignment
+    proofs through ``with_reduction_facts`` so the sequence-only path never
+    computes them.
     """
 
     tensor_dtypes: Mapping[str, str]
@@ -216,6 +216,12 @@ class ResidentPassContext:
             uniform_names={argument.name for argument in fn.arguments}
             | set(extra_params),
             new_var=fn.new_var,
+            constexpr_values={
+                name: size
+                for block_ids, name in fn.block_size_var_cache.items()
+                if len(block_ids) == 1
+                and isinstance(size := fn.resolved_block_size(block_ids[0]), int)
+            },
             tensor_size_names=frozenset(
                 arg.name for arg in fn.arguments if isinstance(arg, TensorSizeArg)
             ),
@@ -226,12 +232,6 @@ class ResidentPassContext:
             self,
             tensor_strides=proven_resident_tensor_strides(fn),
             tensor_alignments=proven_resident_tensor_alignments(fn),
-            constexpr_values={
-                name: size
-                for block_ids, name in fn.block_size_var_cache.items()
-                if len(block_ids) == 1
-                and isinstance(size := fn.resolved_block_size(block_ids[0]), int)
-            },
         )
 
 
