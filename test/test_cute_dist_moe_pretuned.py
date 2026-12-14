@@ -25,11 +25,14 @@ from helion._hardware import HardwareInfo
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_path
+from helion._testing import skipIfRefEager
 from helion.dist_moe import _bindings as presets
 from helion.dist_moe import _grouped_default
 from helion.dist_moe import grouped_bf16_gemm
 from helion.dist_moe.kernels import helion_grouped
 from helion.dist_moe.kernels import run_kernel
+from helion.dist_moe.weighted_return import _weighted_return_pair
+from helion.dist_moe.weighted_return import weighted_return_pair
 from helion.language.constexpr import ConstExpr
 from helion.runtime.ref_mode import RefMode
 
@@ -313,6 +316,112 @@ def test_grouped_bf16_gemm_checks_worklist_codegen_at_int64_index_width() -> Non
         bound = kernel.bind(operands)
         assert _grouped_default(bound) is kernel
         assert bound.to_code(kernel.configs[0])
+
+
+@pytest.mark.parametrize("target", ["B200", "GB300"])
+def test_weighted_return_renders_for_blackwell(target: str) -> None:
+    """Both Blackwell targets render the masked packed reduction with singleton strides."""
+    columns = 1026
+    rows = torch.empty((2, columns), dtype=torch.bfloat16).as_strided(
+        (1, 2, columns), (1, columns, 1)
+    )
+    out = torch.empty((columns, 1), dtype=torch.bfloat16).T
+    args = (rows, torch.ones((1, 2)), torch.ones((1, 2), dtype=torch.int64), out)
+    kernel = helion.kernel(
+        _weighted_return_pair.fn,
+        backend="cute",
+        static_shapes=True,
+        fast_math=False,
+        ref_mode=RefMode.OFF,
+        config=_weighted_return_pair.configs[0],
+    )
+    facts = getattr(target_facts, target)
+    with cpu_render_target(facts, fake_device_sm_count=facts.num_sm):
+        code = kernel._bind_isolated(args).to_code(kernel.configs[0])
+    assert "mul.rn.f32x2" in code
+    assert "fma.rn.f32x2" in code
+
+
+def test_weighted_return_rejects_incompatible_output_and_scores() -> None:
+    """Reject inconsistent tensor contracts before selecting a device program."""
+    rows = torch.empty((1, 2, 128), dtype=torch.bfloat16)
+    scores = torch.empty((1, 2))
+    ids = torch.empty((1, 2), dtype=torch.int64)
+    with pytest.raises(ValueError, match="output must match"):
+        weighted_return_pair(
+            rows, scores, ids, torch.empty((1, 126), dtype=torch.bfloat16)
+        )
+    out = torch.empty((1, 128), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="scores and expert IDs"):
+        weighted_return_pair(rows, scores[:, :1], ids, out)
+    with pytest.raises(TypeError, match="bfloat16"):
+        weighted_return_pair(rows.half(), scores, ids, out)
+
+
+@pytest.mark.cuda
+@skipIfRefEager("inline_asm_elementwise has no ref-mode implementation")
+def test_weighted_return_preserves_paired_rounding_masks_and_output_guards() -> None:
+    """Cancellation distinguishes which FP32 product is fused in each BF16 column."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("the packed FP32 instructions require a Blackwell data-center GPU")
+    device = torch.device("cuda")
+    values = torch.tensor([1.375, -1.375, 1.15625, -1.15625], dtype=torch.bfloat16)
+    columns = 1026
+    pattern = values.repeat((columns + 3) // 4)[:columns].clone()
+    pattern[-2:] = torch.tensor([11.125, -4.375], dtype=torch.bfloat16)
+    left = pattern.repeat(4, 1)
+    rows = torch.stack((left, -left), dim=1)
+    ids = torch.tensor([[0, 1], [-1, 1], [0, -1], [-1, -1]], dtype=torch.int64)
+    scores = torch.tensor([[0.1, 0.1], [0.0, 0.25], [0.75, 0.0], [0.0, 0.0]])
+    rows.masked_fill_((ids < 0).unsqueeze(-1), float("nan"))
+    scores.masked_fill_(ids < 0, float("nan"))
+
+    # Widening these small operands to FP64 gives their exact products.
+    # Round one product to FP32 and add the opposite exact product before BF16.
+    valid = ids >= 0
+    products = (
+        torch.where(valid[..., None], rows.double(), 0.0)
+        * torch.where(valid, scores.double(), 0.0)[..., None]
+    )
+    first, second = products.unbind(dim=1)
+    even = (first.float().double() + second).float().bfloat16()
+    odd = (first + second.float().double()).float().bfloat16()
+    assert torch.any(even[0] != odd[0])
+    reference = torch.where(torch.arange(left.size(1)) % 2 == 0, even, odd)
+    backing = torch.full(
+        (reference.numel() + 256,), 37, device=device, dtype=torch.bfloat16
+    )
+    out = backing[128:-128].view_as(reference)
+    weighted_return_pair(
+        rows.to(device),
+        scores.to(device),
+        ids.to(device),
+        out,
+    )
+    torch.testing.assert_close(
+        out.cpu().view(torch.int16), reference.view(torch.int16), rtol=0, atol=0
+    )
+    assert torch.all(backing[:128] == 37)
+    assert torch.all(backing[-128:] == 37)
+
+    # A unit token dimension may have stride one even when its buffer is contiguous.
+    single = rows[:1].to(device).as_strided((1, 2, columns), (1, columns, 1))
+    single_out = torch.empty((columns, 1), device=device, dtype=torch.bfloat16).T
+    weighted_return_pair(
+        single,
+        scores[:1].to(device),
+        ids[:1].to(device),
+        single_out,
+    )
+    torch.testing.assert_close(
+        single_out.cpu().view(torch.int16),
+        reference[:1].view(torch.int16),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.cuda
