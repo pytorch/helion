@@ -149,6 +149,11 @@ log = logging.getLogger(__name__)
 _aten = torch.ops.aten
 
 BF16_KV_ATTENTION_KIND = "bf16_kv_attention_sm120"
+# The compute capabilities the plan matches a BF16 pool on (``kv_attention_candidate``): SM120 and, from the same
+# runtime (cp.async, bf16 mma.sync, cvt.rn.bf16x2: sm_80 instructions), SM89.  The packed pools' spellings stay
+# SM120's: their chunk decodes use sm_100 instructions (the q4_gs32_zpf16 decode's ``add.f32.f16``, the NVFP4
+# decode's ``cvt.rn.f16x2.e2m1x2``).
+PLAN_CAPABILITIES = ((12, 0), (8, 9))
 _ROLES = ("k", "v", "q", "info", "out")
 # Host tensors of the q4_gs32_zpf16 pool's spelling (``q4_kv_attention_sm120``): the codes, scales and offsets views of
 # the K and V storage in place of the BF16 pool's K and V; and of the NVFP4 pool's (``nvfp4_pool_attention_sm120``):
@@ -594,7 +599,7 @@ def match_bf16_kv_attention_sm120(
     device_ir: DeviceIR,
 ) -> Bf16KvAttentionMatch | None:
     env = CompileEnvironment.current()
-    if not kv_attention_candidate(device_ir):
+    if not kv_attention_candidate(device_ir, allow_sm89=True):
         return None
     kv_format = KV_FORMAT_BF16
     roles: tuple[str, ...] = _ROLES
@@ -620,6 +625,14 @@ def match_bf16_kv_attention_sm120(
             return None
         packed_proof, kv_format, roles = proved
         proof, sliding = packed_proof, False
+        capability = env.config_spec.target_device_capability
+        if capability is None or capability[0] != 12:
+            log.debug(
+                "the %s KV attention source on capability %s: the plan's chunk decode needs sm_100 instructions",
+                "q4_gs32_zpf16" if kv_format == KV_FORMAT_Q4_GS32_ZPF16 else "NVFP4",
+                capability,
+            )
+            return None
     packed = kv_format != KV_FORMAT_BF16
     q4 = kv_format == KV_FORMAT_Q4_GS32_ZPF16
     assert set(proof.tensors) == set(roles) and proof.scale is not None
