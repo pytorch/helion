@@ -116,6 +116,7 @@ def _sparse_splits(tokens: int) -> int:
 
 LOGIT_LANES = 128  # logits page lanes a request at most (compressed pages round-robin)
 TOPK_CHUNK = 1024  # the top-512's logits a task an iteration (the front's tk_chunk)
+TOPK_COPIES = 2  # the top-512's level-0 histogram copies (a logits lane adds to copy lane % 2: half the atomics on a request's hot bins)
 TOPK_CAND = 2048  # a row's top-512 candidates in registers (tk_buf's length; more: the row streams its logits, as many an iteration)
 LOG2E = 1.4426950408889634
 
@@ -181,7 +182,7 @@ def q38_qsa_front(
     q_attn,  # [B, 2, 64, 256] bf16 scratch: the queries by (request, KV head)
     iq,  # [T, 4, 128] bf16 out: the index queries
     logits,  # [T, LW] fp32 scratch (rows with more than 512 groups)
-    tk_cnt,  # [T, RADIX_SLOTS] int32 scratch: a row's level-0 histogram, then its list length / bin / keys above (zeroed first)
+    tk_cnt,  # [T, level0_width(TOPK_COPIES)] int32 scratch: a row's level-0 histogram copies, then its list length / bin / keys above (zeroed first)
     tk_stat,  # [T, LW / TOPK_CHUNK] int32 scratch: per chunk, its candidates' start in the row's list
     tk_buf,  # [T, 2, TOPK_CAND] int32 scratch: a row's top-512 candidates (keys | groups), a block a chunk
     topk,  # [T, 512] int32 out: the selected groups (-1 past a row's count)
@@ -240,6 +241,8 @@ def q38_qsa_front(
     k_rows = k_cache.view(k_cache.size(0) * kvh, head_dim)
     v_rows = v_cache.view(v_cache.size(0) * kvh, head_dim)
     tk_cnt_1 = tk_cnt.view(tokens * tk_cnt.size(1))
+    tkw = tk_cnt.size(1)  # (a row's words: its level-0 copies, then 128)
+    tkcp = (tkw - 128) // 2048
     bp2 = 1 << (batch - 1).bit_length()
     tp2 = 1 << (tokens - 1).bit_length()
 
@@ -699,9 +702,9 @@ def q38_qsa_front(
                         lg_v,
                         extra_mask=lg_ok,
                     )
-                    _topk.count0_rows(  # (the top-512's level-0 histogram)
+                    _topk.count0_rows(  # (the top-512's level-0 histogram: the lane's copy)
                         torch.where(lg_ok, lg_v.view(torch.int32), -1),
-                        lg_rows[:, None],
+                        lg_rows[:, None] * tkw + (lg_l.begin % tkcp) * 2048,
                         tk_cnt_1,
                         4 * 128,
                     )
@@ -712,7 +715,7 @@ def q38_qsa_front(
     #  - candidates: tk_workers workers dealt to the rows in proportion to their chunks of tk_chunk logits
     #    (_flash_decode's planner: a contiguous run of a row's chunks each); a chunk's keys in or above the row's
     #    level-0 threshold bin (every pick, and the bin's other keys) go to the row's candidate list (tk_buf) as one
-    #    block, in group order, at the start the row's list length (tk_cnt[row, RADIX_SLOTS - 1], zeroed with the
+    #    block, in group order, at the start the row's list length (tk_cnt[row, -1], zeroed with the
     #    histogram) had (tk_stat[row, chunk]);
     #  - picks: a row's exact top-512 of its candidates in registers (_topk: the bits below the level-0 bin),
     #    each pick at its group-order place (_topk.block_places); a row whose list outgrows
@@ -735,13 +738,14 @@ def q38_qsa_front(
                 c1_next = _topk.keys(  # (each chunk's keys load an iteration ahead)
                     logits, c1_row, c1_lo * tk_chunk + hl.arange(tk_chunk), c1_n
                 )
-                # (the level-0 threshold bin: the largest with 512 keys at or above it; 2048: LEVEL0_BINS)
-                c1_h = hl.load(tk_cnt, [c1_row, hl.arange(2048)])
-                c1_d, c1_above = _topk.digit(c1_h, 0, 512)
+                # (the level-0 threshold bin: the largest with 512 keys at or above it)
+                c1_d, c1_above = _topk.digit(
+                    _topk.level0_hist(tk_cnt, c1_row, tkcp), 0, 512
+                )
                 c1_bin = c1_d << 20  # (_topk.LEVEL0_SHIFT)
                 if c1_split == 0:  # (the bin and the keys above it, for the picks root)
-                    tk_cnt[c1_row, _topk.RADIX_SLOTS - 2] = c1_bin
-                    tk_cnt[c1_row, _topk.RADIX_SLOTS - 3] = c1_above
+                    tk_cnt[c1_row, tkw - 2] = c1_bin
+                    tk_cnt[c1_row, tkw - 3] = c1_above
                 # (two passes over the run: its candidates counted, one claim of the list, then listed)
                 c1_cnt = c1_n * 0
                 for c1_c in hl.grid(c1_lo * tk_chunk, c1_hi * tk_chunk, tk_chunk):
@@ -753,7 +757,7 @@ def q38_qsa_front(
                 c1_next = _topk.keys(
                     logits, c1_row, c1_lo * tk_chunk + hl.arange(tk_chunk), c1_n
                 )
-                c1_run = hl.atomic_add(tk_cnt, [c1_row, _topk.RADIX_SLOTS - 1], c1_cnt)
+                c1_run = hl.atomic_add(tk_cnt, [c1_row, tkw - 1], c1_cnt)
                 for c1_c in hl.grid(c1_lo * tk_chunk, c1_hi * tk_chunk, tk_chunk):
                     c1_cols = c1_c + hl.arange(tk_chunk)
                     c1_key = c1_next
@@ -777,9 +781,9 @@ def q38_qsa_front(
             c2_row = c2_t.begin
             c2_n = comp_lens[c2_row]
             # (every load the picks need, issued at once: the list's tail past its length is masked later)
-            c2_total = tk_cnt[c2_row, _topk.RADIX_SLOTS - 1]
-            c2_bin = tk_cnt[c2_row, _topk.RADIX_SLOTS - 2]
-            c2_above = tk_cnt[c2_row, _topk.RADIX_SLOTS - 3]
+            c2_total = tk_cnt[c2_row, tkw - 1]
+            c2_bin = tk_cnt[c2_row, tkw - 2]
+            c2_above = tk_cnt[c2_row, tkw - 3]
             c2_j = hl.arange(tk_buf.size(2))
             c2_key = hl.load(tk_buf, [c2_row, 0, c2_j])
             c2_col = hl.load(tk_buf, [c2_row, 1, c2_j])
@@ -1576,7 +1580,7 @@ def _scratch(device, tokens: int, logit_width: int, w: int = _qsa.W) -> dict:
         "q_attn": z(B, _qsa.KV_HEADS, qrows, _qsa.HEAD_DIM, dtype=bf16),
         "iq": z(tokens, _qsa.IDX_HEADS, _qsa.IDX_DIM, dtype=bf16),
         "logits": z(tokens, logit_width),
-        "tk_cnt": z(tokens, _topk.RADIX_SLOTS, dtype=torch.int32),
+        "tk_cnt": z(tokens, _topk.level0_width(TOPK_COPIES), dtype=torch.int32),
         "tk_buf": z(tokens, 2, TOPK_CAND, dtype=torch.int32),
         "tk_stat": z(tokens, max(2, -(-logit_width // TOPK_CHUNK)), dtype=torch.int32),
         "topk": torch.full(

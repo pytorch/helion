@@ -15,9 +15,10 @@ Entries in one task's registers (a 1-D tile of up to a few thousand keys):
     take = tie_cut(rank, tied, room)           # entries in another order: the tied ones by their own rank key
     pos = block_places(sel, block, start, nb)  # entries in blocks of row order (chunks), the blocks in any order
 
-Many tasks over long rows: ``count0_rows`` adds the rows' keys to a level-0 histogram ([rows, RADIX_SLOTS],
-atomics); its threshold bin (``digit``) keeps every pick and that bin's other keys, so candidates gathered from
-the bin up need only the bits below it (``threshold_in``).
+Many tasks over long rows: ``count0_rows`` adds the rows' keys to a level-0 histogram by atomics (in copies the
+tasks spread over: a hot bin's adds split among them), ``level0_hist`` sums a row's copies; its threshold bin
+(``digit``) keeps every pick and that bin's other keys, so candidates gathered from the bin up need only the bits
+below it (``threshold_in``).
 
 A row too long for registers streams through the same steps (Helion loops live in the kernel, so the caller
 writes the chunk loops): per level, the sum of ``level_hist`` over the row's chunks, then ``level_step``;
@@ -32,13 +33,14 @@ import helion.language as hl
 
 INT_MIN = -2147483648
 LEVELS = 4  # (radix levels; a kernel writes the literal: hl.static_range(4))
-LEVEL0_SHIFT = (
-    20  # (count0_rows: a key's level-0 bin is key >> 20 for keys >= 0: 2048 bins)
-)
+LEVEL0_SHIFT = 20  # a key's level-0 bin: key >> 20 (keys >= 0: 2048 bins)
 LEVEL0_BINS = 2048
-RADIX_SLOTS = (
-    2176  # (a row's level-0 bins, then words of the caller's, padded to 128 words)
-)
+
+
+def level0_width(copies: int) -> int:
+    """A row's words in a level-0 histogram of ``copies`` copies: each copy's bins, then 128 words of the
+    caller's."""
+    return copies * LEVEL0_BINS + 128
 
 
 def isum(x):
@@ -67,12 +69,22 @@ def keys(scores, row, cols, n):
     return torch.where(cols < n, key, -1)
 
 
-def count0_rows(key, row, counts_flat, n: int):
-    """Level 0 of several rows' keys at once: ``key`` [rows, m] (int32, -1 for none), ``row`` [rows, 1] the
-    rows, into ``counts_flat`` (``counts`` [rows, RADIX_SLOTS] flattened: a single gather index, n = rows * m
-    elements)."""
-    idx = (row * RADIX_SLOTS + (key >> LEVEL0_SHIFT)).reshape(n)
+def count0_rows(key, base, counts_flat, n: int):
+    """Level 0 of several rows' keys at once: ``key`` [rows, m] (int32, -1 for none) into ``counts_flat``
+    (``counts`` [rows, level0_width(copies)] flattened: a single gather index, n = rows * m elements) from
+    ``base`` [rows, 1]: each row's first word plus the task's copy (``copy * LEVEL0_BINS``)."""
+    idx = (base + (key >> LEVEL0_SHIFT)).reshape(n)
     hl.atomic_add(counts_flat, [idx], idx * 0 + 1, extra_mask=(key >= 0).reshape(n))
+
+
+def level0_hist(counts, row, copies: int):
+    """Row ``row``'s level-0 histogram [LEVEL0_BINS]: the sum of its ``copies`` copies in ``counts``."""
+    h = hl.load(
+        counts, [row, hl.arange(2048)]
+    )  # (LEVEL0_BINS: a module constant is no kernel constant)
+    for c in range(1, copies):
+        h = h + hl.load(counts, [row, c * 2048 + hl.arange(2048)])
+    return h
 
 
 def ordered(bits):
