@@ -2278,8 +2278,8 @@ def _grouped_worklist_nm_ab_config_mismatch(
             if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
             else (2,)
         )
-        and block_sizes[m_index] == TCGEN05_TWO_CTA_BLOCK_M
-        and block_sizes[n_index] == 128
+        and block_sizes[m_index] == state.grouped_carrier_bm
+        and block_sizes[n_index] in (state.grouped_carrier_bn, 128)
     ):
         return TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
     if (
@@ -2340,6 +2340,7 @@ def _grouped_worklist_nm_ab_config_mismatch(
         else None
     )
     immutable_tensormaps = _grouped_worklist_immutable_smem(state, config)
+    orient_str = str(config.get("tcgen05_grouped_worklist_orientation", "nm"))
     required_bytes = tcgen05_grouped_worklist_smem_bytes(
         group_count=smem_facts.group_count,
         device_split_sizes=smem_facts.device_split_sizes,
@@ -2353,11 +2354,16 @@ def _grouped_worklist_nm_ab_config_mismatch(
         acc_stages=2,
         c_stages=cast("int", config.get("tcgen05_c_stages", 2)),
         cluster_m=profile.cluster_m,
-        orientation=str(config.get("tcgen05_grouped_worklist_orientation", "nm")),
+        orientation=orient_str,
         epi_tile_shape=epi_tile_shape,
         immutable_ab_tensormaps=immutable_tensormaps,
         immutable_d_tensormap=immutable_tensormaps,
         output_staging=smem_facts.output_staging,
+        mailbox_clc=(
+            config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+            == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        ),
+        grouped_dual_b=state.grouped_dual_b,
     )
     if required_bytes <= target_capacity_bytes:
         return None

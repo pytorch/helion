@@ -43,6 +43,8 @@ from ...grouped_row_union import STARTUP_PREFILL_KEY
 from ...grouped_row_union import TRANSPOSED_SCHEDULE
 from ...split_k_cluster_config import FINALIZER_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..config_keys import GRID_INIT_KEY
 from ..config_keys import INDEXED_ROW_EPILOGUE_KEY
@@ -834,6 +836,21 @@ def postprocess_seed_configs(
         configs.extend(thread_tiles)
         env.config_spec.autotuner_heuristics.append(CuteThreadTileHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
+    # On grouped dual-B binds where at least one worklist seed survived,
+    # ``surface.py`` locks ``tcgen05_grouped_mode`` to ``worklist_nm``. Drop
+    # earlier non-worklist seeds so ``ConfigGeneration`` does not place a
+    # non-worklist seed at index 0.
+    if env.config_spec.tcgen05.grouped_dual_b and any(
+        seed.config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        for seed in configs
+    ):
+        configs = [
+            seed
+            for seed in configs
+            if seed.config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ]
     return configs
 
 

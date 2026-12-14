@@ -79,6 +79,7 @@ from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import float_literal
 from .tcgen05.pointwise_epilogue import PointwiseInputSpec
 from .tcgen05.pointwise_epilogue import lower_pointwise_to_tensorssa
+from .tcgen05.pointwise_epilogue import silu_div_step_template
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 
 if TYPE_CHECKING:
@@ -732,16 +733,6 @@ _SIGMOID_TEMPLATE = SIGMOID_TEMPLATE.format(x="{inner}")
 # resolves to a single SSA name (no source-size blowup).
 # ``x * sigmoid(x)``: the sigmoid contract, with or without ``fast_math``.
 _SILU_SIGMOID_TEMPLATE = f"(({{inner}}) * {_SIGMOID_TEMPLATE})"
-# ``x / (1 + exp(-x))`` without ``fast_math``: packed ``_exp_f32x2_parts_ptx``
-# plus conditional ``d > 2**126`` scaling and ``rcp.approx.ftz`` matching
-# ``div.full.f32`` bit for bit (or ``x / d`` under ``exact_div=True`` for
-# ``Settings.cute_exact_division`` / ``div.rn.f32``).
-_SILU_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner})"
-_SILU_EXACT_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, exact_div=True)"
-# ``x / (1 + exp(-x))`` under ``fast_math``: the pointwise quotient is
-# ``div.approx.ftz``, the product with ``rcp.approx.ftz`` of the
-# ``ex2.approx.ftz`` denominator (``_silu_step``).
-_SILU_FAST_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, fastmath=True)"
 
 
 def _add_const_template(scalar: float) -> str:
@@ -2436,21 +2427,12 @@ def _silu_step(*, division: bool) -> _UnaryOp:
     settings = CompileEnvironment.current().settings
     if not division:
         template = _SILU_SIGMOID_TEMPLATE
-    elif settings.fast_math:
-        # ``_cute_silu_exact_f32x2(..., fastmath=True)`` uses mul/ex2/add/rcp/mul
-        # with no explicit FMA, so it already obeys ``fp_contraction=False`` and
-        # matches pointwise ``div.approx.ftz``.
-        template = _SILU_FAST_DIVISION_TEMPLATE
-    elif not settings.fp_contraction:
-        # Non-fast ``_cute_silu_exact_f32x2`` emits an explicit
-        # ``fma_packed_f32x2`` for ``1 + exp(-x)`` that ``-fma=0`` does not
-        # split; keep plain separate ops so ``fp_contraction=False`` matches
-        # the pointwise lowering.
-        template = "(({inner}) / (1.0 + cute.math.exp(-({inner}))))"
-    elif settings.cute_exact_division:
-        template = _SILU_EXACT_DIVISION_TEMPLATE
     else:
-        template = _SILU_DIVISION_TEMPLATE
+        template = silu_div_step_template(
+            fast_math=settings.fast_math,
+            exact_division=settings.cute_exact_division,
+            fp_contraction=settings.fp_contraction,
+        ).replace("{x}", "{inner}")
     return _UnaryOp(op_name="silu", template=template, transcendental=True)
 
 

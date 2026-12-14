@@ -519,6 +519,7 @@ def emit_grouped_static_persistent(
         Tcgen05GroupedSchedulerMode.RUNTIME_CLC,
     )
     runtime_direct_clc = scheduler_mode is Tcgen05GroupedSchedulerMode.RUNTIME_CLC
+    grouped_mailbox_clc = bool(plan.get("grouped_mailbox_clc"))
     if quota_args:
         problem_shapes = cast(
             "tuple[tuple[int, int, int], ...]", plan["static_problem_shapes"]
@@ -533,7 +534,7 @@ def emit_grouped_static_persistent(
             bk=ctx.plan_int("bk"),
             max_active_clusters=max_active_clusters,
         )
-    if runtime_direct_clc and resident_grid:
+    if (runtime_direct_clc or grouped_mailbox_clc) and resident_grid:
         raise exc.BackendUnsupported(
             "cute",
             "a CLC request grid launches a cluster per work item, which the "
@@ -551,6 +552,23 @@ def emit_grouped_static_persistent(
                 f"    grid_z = {total_clusters_arg}",
             )
         )
+    elif grouped_mailbox_clc:
+        # Launch the sound worst-case cluster grid for device-offsets CLC.
+        # Every z in [0, total_clusters) runs or is cancelled once; clusters
+        # whose bidz exceeds the runtime tile count skip publication.
+        ctx.body.extend(
+            (
+                (
+                    f"    {sched_params_arg} = cutlass.utils.PersistentTileSchedulerParams("
+                    f"({cluster_m}, {cluster_n}, {total_clusters_arg}), "
+                    f"({cluster_m}, {cluster_n}, 1))"
+                ),
+                f"    grid_x = cutlass.Int32({cluster_m})",
+                f"    grid_y = cutlass.Int32({cluster_n})",
+                f"    grid_z = {total_clusters_arg}",
+            )
+        )
+        ctx.call_args.append(sched_params_arg)
     else:
         ctx.body.append(
             f"    {sched_params_arg} = cutlass.utils.PersistentTileSchedulerParams("
@@ -756,12 +774,22 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and not lhs_rank3_grouped_nt
         and rhs_rank3_grouped_nt
         and a_k_major
-        and b_k_major
+        and (b_k_major or full_allocation_b_rank3)
         and not shared_rhs
-        and cluster_m == 2
-        and cluster_n in (1, 2)
-        and bm in (128, 256)
-        and bn in (128, 192, 224, 256)
+        and (
+            (
+                cluster_m == 2
+                and cluster_n in (1, 2)
+                and bm in (128, 256)
+                and bn in (128, 192, 224, 256)
+            )
+            or (
+                cluster_m == 1
+                and cluster_n == 1
+                and bm in (64, 128)
+                and bn in (128, 256)
+            )
+        )
         and plan.get("source_m_tile") == bm
         and plan.get("device_split_sizes") is True
         and plan.get("device_layout_kind") in ("offsets", "split_sizes")
@@ -811,6 +839,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     lhs_member_idxs = cast("list[int] | None", plan.get("lhs_member_idxs"))
     # 2-CTA dual-B specialization (CTA 0 loads B0, CTA 1 loads B1 — 1 B copy/CTA).
     dual_b = bool(plan.get("dual_b"))
+    grouped_dual_b = bool(plan.get("grouped_dual_b"))
     raw_slot_axis = plan.get("rhs_slot_axis")
     rhs_slot_axis: int | None = (
         int(cast("int", raw_slot_axis)) if raw_slot_axis is not None else None
@@ -1281,6 +1310,56 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                     ),
                 )
                 if dual_b
+                else (
+                    (
+                        f"    {tma_atom_b}_sub_mma = "
+                        "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
+                        f"{input_dtype}, {input_dtype}, "
+                        + (
+                            "cute.nvgpu.OperandMajorMode.K, "
+                            if a_k_major
+                            else "cute.nvgpu.OperandMajorMode.MN, "
+                        )
+                        + (
+                            "cute.nvgpu.OperandMajorMode.K, "
+                            if b_k_major
+                            else "cute.nvgpu.OperandMajorMode.MN, "
+                        )
+                        + f"{acc_dtype}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
+                        f"({bm // 2 if cluster_m == 2 else bm}, {bn // 2}), "
+                        "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                    ),
+                    *(
+                        (
+                            (
+                                f"    {tma_atom_b}_smem_half = "
+                                "cutlass.utils.blackwell_helpers.make_smem_layout_b("
+                                f"{tma_atom_b}_sub_mma, "
+                                f"({bm}, {bn // 2}, {bk}), "
+                                f"{input_dtype}, 1, is_k_major={b_k_major})"
+                            ),
+                        )
+                        if cluster_m == 1
+                        else ()
+                    ),
+                    (
+                        f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
+                        "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+                        f"{cluster_shape}, {tiled_mma}.thr_id), "
+                        f"{rhs_tma}, "
+                        + (
+                            f"cute.slice_({tma_atom_b}_smem_half, (None, None, None, 0))"
+                            if cluster_m == 1
+                            else tcgen05_smem_stage_expr(
+                                smem_b_layout,
+                                select=bool(plan.get("b_stage_select")),
+                            )
+                        )
+                        + f", ({bm // 2 if cluster_m == 2 else bm}, {bn // 2}, {bk}), "
+                        f"{tma_atom_b}_sub_mma, (1, 1, 1, 1){tma_internal_type_arg})"
+                    ),
+                )
+                if grouped_dual_b
                 else (
                     (
                         f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("

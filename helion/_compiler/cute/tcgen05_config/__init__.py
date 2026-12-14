@@ -457,6 +457,12 @@ class CuteTcgen05Config:
         self.grouped_source128_search_enabled: bool = False
         self.grouped_ab_k_fusion_supported: bool = False
         self.grouped_d_shift_supported: bool = False
+        self.grouped_dual_b: bool = False
+        # The single logical (M, N) carrier tile admitted for grouped worklist
+        # configs on this bind (256x128 by default; narrower only when the bind
+        # explicitly caps axis 0/1 via ``hl.register_block_size``).
+        self.grouped_carrier_bm: int = 256
+        self.grouped_carrier_bn: int = 128
         # The shift as a search proposal: compiler seeds that carry it and
         # the knob as a search coordinate (``grouped_d_shift.d_shift_searched``).
         # ``grouped_d_shift_supported`` alone admits a config that names it.

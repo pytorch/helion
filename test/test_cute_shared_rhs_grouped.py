@@ -1308,7 +1308,10 @@ def test_the_worklists_b_is_held_to_the_axis_its_bind_stages(
             if along in planned:
                 sources[along] = bound[along].to_code(make_config())
             else:
-                with pytest.raises(BackendUnsupported, match="K-major grouped weights"):
+                with pytest.raises(
+                    BackendUnsupported,
+                    match="full-allocation physical A requires contiguous grouped weights",
+                ):
                     bound[along].to_code(make_config())
     mock_cute_launcher_runtime(
         monkeypatch, lambda dtype, address, space, *, assumed_align: address

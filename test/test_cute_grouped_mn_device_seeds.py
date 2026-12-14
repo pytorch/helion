@@ -1616,7 +1616,7 @@ def test_sampled_orientation_crossings_project_onto_a_physical_mn_worklist(
         )
         # (start, the sampled coordinates, the projected coordinates)
         cases: list[tuple[helion.Config, dict[str, object], dict[str, object]]] = [
-            # Only the N,M worklist issues a row tile from one CTA.
+            # Width 224 requires a 2-CTA M,N cluster (1-CTA M,N admits 128/256).
             (mn, {"tcgen05_cluster_m": 1}, {"tcgen05_cluster_m": 2, WIDTH: 224}),
             # ``None`` is the N,M orientation's inactive width.
             (mn, {WIDTH: None}, {WIDTH: 256, "tcgen05_cluster_n": 1}),
@@ -1639,8 +1639,8 @@ def test_sampled_orientation_crossings_project_onto_a_physical_mn_worklist(
             ),
             (
                 nm_one_cta,
-                {ORIENTATION: "mn"},
-                {ROW_TILE: 128, "tcgen05_cluster_m": 2, WIDTH: 256},
+                {ORIENTATION: "mn", WIDTH: 224},
+                {ROW_TILE: 128, "tcgen05_cluster_m": 2, WIDTH: 224},
             ),
         ]
         for start, sampled, projected in cases:
@@ -1653,6 +1653,25 @@ def test_sampled_orientation_crossings_project_onto_a_physical_mn_worklist(
             assert {key: repaired.get(key) for key in projected} == projected, sampled
             assert gen.unflatten(gen.flatten(repaired)) == repaired, sampled
             assert NATIVE_WORKLIST in bound.to_code(repaired), sampled
+        # 1-CTA source_m=128 (and 64) with width in (128, 256) is now a valid
+        # 1-CTA M,N worklist and names device_layout_dtype.
+        one_cta_mn = helion.Config.from_dict(nm_one_cta.config | {ORIENTATION: "mn"})
+        one_cta_src = bound.to_code(one_cta_mn)
+        assert NATIVE_WORKLIST in one_cta_src
+        assert "'device_layout_dtype': 'torch.int32'" in one_cta_src
+        one_cta_repaired = gen.unflatten(gen.flatten(one_cta_mn))
+        assert one_cta_repaired[ORIENTATION] == "mn"
+        assert one_cta_repaired["tcgen05_cluster_m"] == 1
+        assert one_cta_repaired[ROW_TILE] == 128
+        assert one_cta_repaired[WIDTH] == 256
+        assert gen.unflatten(gen.flatten(one_cta_repaired)) == one_cta_repaired
+        assert NATIVE_WORKLIST in bound.to_code(one_cta_repaired)
+        one_cta_64 = helion.Config.from_dict(
+            one_cta_repaired.config | {ROW_TILE: 64, WIDTH: 128}
+        )
+        one_cta_64_src = bound.to_code(one_cta_64)
+        assert NATIVE_WORKLIST in one_cta_64_src
+        assert "'device_layout_dtype': 'torch.int32'" in one_cta_64_src
         with pytest.raises(exc.InvalidConfig, match="requires an N,M worklist"):
             spec.normalized_config(helion.Config.from_dict(mn.config | {FUSED_K: 128}))
 

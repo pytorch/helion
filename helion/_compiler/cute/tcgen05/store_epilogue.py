@@ -1597,6 +1597,8 @@ def _codegen_cute_store_tcgen05_tile(
     member_share = (
         f" // {tcgen05_value.member_count}"
         if tcgen05_value.member_count > 1 and not tcgen05_value.member_major
+        else " // 2"
+        if tcgen05_value.grouped_dual_b
         else ""
     )
     acc_subtile = tcgen05_value.member_acc_subtile("_tcgen05_subtile", subtile_count)
@@ -2264,7 +2266,11 @@ def _codegen_cute_store_tcgen05_tile(
     # pair stays identical to the layout-plan side in ``cute_mma.py``.
     tcgen05_store_tile_m, tcgen05_store_epi_tile_expr = tcgen05_resolve_epilogue_tile(
         bm=tcgen05_value.bm,
-        bn=tcgen05_value.bn,
+        bn=(
+            tcgen05_value.source_tile_n
+            if tcgen05_value.grouped_dual_b
+            else tcgen05_value.bn
+        ),
         is_two_cta=tcgen05_lifecycle.is_two_cta,
         elem_dtype=epi_tile_dtype,
         c_layout=tcgen05_d_store_layout,
@@ -5090,7 +5096,9 @@ def _codegen_cute_store_tcgen05_tile(
         static_setup = [
             (
                 f"{kernel_desc} = type('Tcgen05KernelDesc', (), {{"
-                f"'cta_tile_shape_mnk': ({tcgen05_store_tile_m}, {tcgen05_bn}, {tcgen05_bk}), "
+                f"'cta_tile_shape_mnk': ({tcgen05_store_tile_m}, "
+                f"{tcgen05_value.source_tile_n if tcgen05_value.grouped_dual_b else tcgen05_bn}, "
+                f"{tcgen05_bk}), "
                 f"'c_layout': {tcgen05_d_store_layout}, "
                 f"'c_dtype': {target_dtype}, "
                 "'acc_dtype': cutlass.Float32, "
@@ -5591,9 +5599,22 @@ def _codegen_cute_store_tcgen05_tile(
     grouped_d_tensormap_update: list[str] = []
 
     def dynamic_d_initializer(source: str) -> str:
-        if grouped_full_coverage_predicate is None:
-            return source
-        return f"if not {grouped_full_coverage_predicate}:\n    {source}"
+        # Only warp 0 reads or updates ``grouped_d_tensormap_smem_ptr``. On
+        # role-local M,N device-layout worklists without full-coverage gating,
+        # gating descriptor initialization and ``fence_tensormap_initialization()``
+        # to warp 0 keeps TMA-load, MMA, scheduler, and A-producer warps off
+        # the prologue tensormap fence.
+        if grouped_full_coverage_predicate is not None:
+            return f"if not {grouped_full_coverage_predicate}:\n    {source}"
+        if (
+            tcgen05_value.use_role_local_epi
+            and grouped_tail is not None
+            and grouped_tail.device_split_sizes
+            and grouped_tail.orientation is Tcgen05Orientation.MN
+            and not grouped_direct_pointer_metadata
+        ):
+            return f"if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n    {source}"
+        return source
 
     if grouped_dynamic_d_tensormap:
         index_dtype = CompileEnvironment.current().index_type()
@@ -7046,6 +7067,50 @@ def _codegen_cute_store_tcgen05_tile(
             pre_cast_stored=rider_pre_cast_var,
         )
 
+    ttr_racc_2 = (
+        df.new_var("tcgen05_tTR_rAcc_2") if tcgen05_value.grouped_dual_b else None
+    )
+    ttr_tacc_mn_2 = (
+        df.new_var("tcgen05_tTR_tAcc_mn_2") if tcgen05_value.grouped_dual_b else None
+    )
+    grouped_dual_b_dag_prelude = ""
+    grouped_dual_b_dag_result = ""
+    if (
+        tcgen05_value.grouped_dual_b
+        and tcgen05_value.grouped_dual_b_dag is not None
+        and tcgen05_value.grouped_dual_b_acc_nodes is not None
+        and tcgen05_value.grouped_dual_b_output_node is not None
+    ):
+        from .pointwise_epilogue import LoweredFxDag
+        from .pointwise_epilogue import emit_fx_dag
+
+        assert ttr_racc_2 is not None
+        dag = cast("LoweredFxDag", tcgen05_value.grouped_dual_b_dag)
+        acc0_node, acc1_node = tcgen05_value.grouped_dual_b_acc_nodes
+        out_node = tcgen05_value.grouped_dual_b_output_node
+        acc0_v = df.new_var("tcgen05_dual_acc0")
+        acc1_v = df.new_var("tcgen05_dual_acc1")
+        dag_lines: list[str] = [
+            f"        {acc0_v} = {ttr_racc}.load()",
+            f"        {acc1_v} = {ttr_racc_2}.load()",
+        ]
+        bound = emit_fx_dag(
+            dag,
+            {acc0_node: acc0_v, acc1_node: acc1_v},
+            df.new_var,
+            dag_lines,
+            indent="        ",
+            prefix="tcgen05_gpw",
+        )
+        res_v = bound[out_node]
+        out_spec = dag.output_specs[out_node]
+        if out_spec.actual_dtype != tensor.dtype:
+            cast_v = df.new_var("tcgen05_gpw_out")
+            dag_lines.append(f"        {cast_v} = {res_v}.to({target_dtype})")
+            res_v = cast_v
+        grouped_dual_b_dag_prelude = "".join(f"{line}\n" for line in dag_lines)
+        grouped_dual_b_dag_result = res_v
+
     def tma_store_acc_t2r_region_body(
         *, acc_wait: str, allow_aux_chain: bool = False
     ) -> str:
@@ -7095,7 +7160,13 @@ def _codegen_cute_store_tcgen05_tile(
         pre_wait_aux = (
             tcgen05_aux_load_placement == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
         )
-        if worklist_nm_identity_store:
+        if grouped_dual_b_dag_result:
+            store_source = (
+                f"{grouped_dual_b_dag_prelude}"
+                f"{acc_release}"
+                f"        {ttr_rd}.store({grouped_dual_b_dag_result})\n"
+            )
+        elif worklist_nm_identity_store:
             # Identity-store means the epilogue chain is empty, so
             # ``_splice_acc_vec`` returns no auxiliary-load prelude by
             # construction.
@@ -7165,6 +7236,13 @@ def _codegen_cute_store_tcgen05_tile(
             if chain_reads_accumulator
             else ""
         )
+        if tcgen05_value.grouped_dual_b and ttr_racc_2 is not None:
+            assert ttr_tacc_mn_2 is not None
+            tmem_read += (
+                f"        {ttr_tacc_mn_2} = {ttr_tacc}[(None, None, None, "
+                f"{acc_subtile} + {subtile_count})]\n"
+                f"        cute.copy({tiled_copy_t2r}, {ttr_tacc_mn_2}, {ttr_racc_2})\n"
+            )
         if tcgen05_value.split_k_addend:
             # The persistent split's reducer: the other splits' parts of
             # this subtile, from their slabs, into the fragment just read
@@ -7563,8 +7641,10 @@ def _codegen_cute_store_tcgen05_tile(
         """Whether the store converts the accumulator alone (no chain step,
         such as ``(acc * scale_a * scale_b).to(...)``, and no fragment
         epilogue)."""
-        return fragment_epilogue is None and (
-            epilogue_chain is None or not epilogue_chain.steps
+        return (
+            fragment_epilogue is None
+            and not tcgen05_value.grouped_dual_b
+            and (epilogue_chain is None or not epilogue_chain.steps)
         )
 
     def _round_names() -> Tcgen05EpilogueRoundNames:
@@ -8240,6 +8320,13 @@ def _codegen_cute_store_tcgen05_tile(
                 else []
             ),
             f"{ttr_rd} = cute.make_rmem_tensor({ttr_racc}.shape, {target_dtype})",
+            *(
+                [
+                    f"{ttr_racc_2} = cute.make_rmem_tensor({ttr_racc}.shape, cutlass.Float32)"
+                ]
+                if ttr_racc_2 is not None
+                else []
+            ),
             (
                 f"{tiled_copy_r2s}, {trs_rd}, {trs_sd} = "
                 "cutlass.utils.gemm.sm100.epilogue_smem_copy_and_partition("

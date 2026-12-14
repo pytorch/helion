@@ -168,6 +168,7 @@ from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+from ...tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ...tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ...tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -9087,6 +9088,169 @@ def _block_size_value_reachable(
     return fragment.low <= value <= fragment.high
 
 
+def _tcgen05_grouped_worklist_carrier_bm(
+    spec: ConfigSpec, *, allow_narrow: bool = True
+) -> int | None:
+    """Logical M carrier tile for grouped worklist configs (256 by default;
+    narrower only when ``allow_narrow`` holds and axis 0 was explicitly capped
+    below 256 via ``hl.register_block_size(...)``).
+
+    Narrow carriers stay within the authored ceiling (never reopening
+    ``axis.max_size`` past ``registered_bounds[1]``) consistently across all
+    row counts when ``static_shapes`` and ``owns_every_write`` hold."""
+    if _block_size_value_reachable(spec, 0, TCGEN05_TWO_CTA_BLOCK_M):
+        return TCGEN05_TWO_CTA_BLOCK_M
+    if (
+        allow_narrow
+        and spec.block_sizes
+        and spec.block_sizes[0].registered_bounds is not None
+        and spec.block_sizes[0].registered_bounds[1] < TCGEN05_TWO_CTA_BLOCK_M
+    ):
+        for candidate in (TCGEN05_ONE_CTA_MAX_BLOCK_M, 64, 32):
+            if _block_size_value_reachable(spec, 0, candidate):
+                return candidate
+    return None
+
+
+def _tcgen05_grouped_worklist_carrier_bn(
+    spec: ConfigSpec, *, allow_narrow: bool = True
+) -> int | None:
+    """Logical N carrier tile for grouped worklist configs (128, or 64 when
+    ``allow_narrow`` holds, axis 0 was explicitly capped below 256, and axis 1
+    was explicitly registered with 128 unreachable, e.g. N=2880)."""
+    if _block_size_value_reachable(spec, 1, 128):
+        return 128
+    if (
+        allow_narrow
+        and len(spec.block_sizes) >= 2
+        and spec.block_sizes[0].registered_bounds is not None
+        and spec.block_sizes[0].registered_bounds[1] < TCGEN05_TWO_CTA_BLOCK_M
+        and spec.block_sizes[1].registered_bounds is not None
+        and _block_size_value_reachable(spec, 1, 64)
+    ):
+        return 64
+    return None
+
+
+def _with_grouped_worklist_carrier_bm(
+    configs: Sequence[Config],
+    carrier_bm: int,
+    carrier_bn: int = 128,
+) -> list[Config]:
+    """Rewrite ``block_sizes[0:2]`` on grouped worklist configs to the
+    reachable carrier tile ``(carrier_bm, carrier_bn)``."""
+    if carrier_bm == TCGEN05_TWO_CTA_BLOCK_M and carrier_bn == 128:
+        return list(configs)
+    rewritten: list[Config] = []
+    for config in configs:
+        if (
+            config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ):
+            rewritten.append(config)
+            continue
+        block_sizes = config.config.get("block_sizes")
+        if (
+            isinstance(block_sizes, list)
+            and len(block_sizes) >= 2
+            and (block_sizes[0] != carrier_bm or block_sizes[1] != carrier_bn)
+        ):
+            updated = deepcopy(config)
+            bs = cast("list[int]", updated.config["block_sizes"])
+            bs[0] = carrier_bm
+            bs[1] = carrier_bn
+            rewritten.append(updated)
+        else:
+            rewritten.append(config)
+    return rewritten
+
+
+def _tcgen05_grouped_dual_b_seeds(
+    spec: ConfigSpec,
+    analysis: Tcgen05GroupedWorklistAnalysis,
+    *,
+    capacity_bytes: int,
+) -> list[Config]:
+    """Table-driven M,N worklist seeds for grouped dual-B shared-A kernels."""
+    hints = analysis.seed_facts
+    carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+    carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
+    if not all(
+        _block_size_value_reachable(spec, index, size)
+        for index, size in enumerate((carrier_bm, carrier_bn, 64))
+    ):
+        return []
+    output_dtype_bytes = (
+        analysis.output_dtype.itemsize if analysis.output_dtype is not None else 2
+    )
+    groups = max(hints.groups_hint, 1)
+    avg_rows = hints.packed_m_hint / groups
+    # Table entries: (cluster_m, cluster_n, source_m, mma_n, c_stages)
+    one_cta_entries: tuple[tuple[int, int, int, int, int], ...] = (
+        (1, 1, 64, 128, 2),
+        (1, 1, 64, 256, 2),
+        (1, 1, 128, 256, 2),
+        (1, 1, 128, 128, 2),
+    )
+    two_cta_entries: tuple[tuple[int, int, int, int, int], ...] = (
+        (2, 1, 256, 256, 2),
+        (2, 2, 256, 256, 2),
+        (2, 1, 256, 128, 2),
+        (2, 2, 256, 128, 2),
+    )
+    ordered = (
+        (*one_cta_entries, *two_cta_entries)
+        if avg_rows <= 160.0
+        else (*two_cta_entries, *one_cta_entries)
+    )
+    out: list[Config] = []
+    for cm, cn, smt, mma_n, c_stages in ordered:
+        if cn == 2 and hints.n_hint % (mma_n * 2) != 0:
+            continue
+        stages = TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
+        while stages >= 2 and (
+            tcgen05_grouped_worklist_smem_bytes(
+                group_count=groups,
+                device_split_sizes=True,
+                sched_stage_count=2,
+                bm=smt,
+                bn=mma_n,
+                bk=64,
+                dtype_bytes=2,
+                ab_stages=stages,
+                acc_stages=2,
+                c_stages=c_stages,
+                cluster_m=cm,
+                output_dtype_bytes=output_dtype_bytes,
+                orientation="mn",
+                output_staging=analysis.output_staging,
+                grouped_dual_b=True,
+            )
+            > capacity_bytes
+        ):
+            stages -= 1
+        if stages < 2:
+            continue
+        cfg: dict[str, object] = {
+            "block_sizes": [carrier_bm, carrier_bn, 64],
+            "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+            TCGEN05_GROUPED_MODE_CONFIG_KEY: TCGEN05_GROUPED_MODE_WORKLIST_NM,
+            "tcgen05_grouped_worklist_orientation": "mn",
+            TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY: smt,
+            TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY: mma_n,
+            "tcgen05_cluster_m": cm,
+            "tcgen05_cluster_n": cn,
+            "tcgen05_ab_stages": stages,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": c_stages,
+            TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY: 2 if cm == 1 else 1,
+        }
+        if cm == 1:
+            cfg[TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY] = False
+        out.append(Config(**cast("Any", cfg)))
+    return dedupe_configs(out)
+
+
 def _filter_reachable_block_size_configs(
     spec: ConfigSpec,
     configs: Sequence[Config],
@@ -9164,9 +9328,27 @@ def _tcgen05_grouped_worklist_structural_fact(
 ) -> MatmulFact | None:
     """Return structural grouped facts before dynamic shape hints are frozen."""
     spec = env.config_spec
-    if len(spec.matmul_facts) != 1 or len(spec.block_sizes) != 3:
+    if len(spec.matmul_facts) not in (1, 2) or len(spec.block_sizes) != 3:
         return None
-    fact = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[0])
+    if len(spec.matmul_facts) == 2:
+        f0 = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[0])
+        f1 = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[1])
+        if (
+            f0.lhs_ndim != f1.lhs_ndim
+            or f0.rhs_ndim != f1.rhs_ndim
+            or f0.m_block_id != f1.m_block_id
+            or f0.n_block_id != f1.n_block_id
+            or f0.k_block_id != f1.k_block_id
+            or f0.static_m != f1.static_m
+            or f0.static_n != f1.static_n
+            or f0.static_k != f1.static_k
+            or f0.lhs_dtype != f1.lhs_dtype
+            or f0.rhs_dtype != f1.rhs_dtype
+        ):
+            return None
+        fact = f0
+    else:
+        fact = _tcgen05_fact_with_static_provenance(spec, spec.matmul_facts[0])
     if (
         fact.lhs_dtype not in (torch.float16, torch.bfloat16)
         or fact.rhs_dtype != fact.lhs_dtype
@@ -10156,7 +10338,19 @@ def _tcgen05_grouped_device_tile_seeds(
                         TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
                     ] = True
                     result.append(resident_immutable)
-    return _filter_reachable_block_size_configs(spec, dedupe_configs(result))
+    carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+    carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
+    if not (
+        _block_size_value_reachable(spec, 0, carrier_bm)
+        and _block_size_value_reachable(spec, 1, carrier_bn)
+    ):
+        return []
+    return _filter_reachable_block_size_configs(
+        spec,
+        dedupe_configs(
+            _with_grouped_worklist_carrier_bm(result, carrier_bm, carrier_bn)
+        ),
+    )
 
 
 def _tcgen05_grouped_mn_device_tile_seeds(
@@ -10221,8 +10415,9 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     every tensor proven within the reach of the row indices, a destination
     whose base is proved and whose last row is known to fit the index type,
     and no statement of the kernel's own beside the worklist) and none
-    elsewhere: the launch reads such weights through the descriptor
-    it rewrites for every group and refuses the immutable ones beside them.
+    elsewhere: plain M,N seeds here keep the per-group descriptors, while
+    explicit immutable M,N configs and grouped epilogue / gathered-A seeds
+    compile immutable MN-major weights via rank-3 B when proved.
     A stage of those weights is a column tile to a row of shared memory, so
     only the column tiles that are whole 128-byte swizzle units are seeded
     (a condition of ``tcgen05_grouped_mn_tile_unseeded``, which the proofs
@@ -10297,6 +10492,8 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     )
     # (the M,N worklist on weights stored along N: where the bind is offered it)
     mn_major_b_offered = spec._cute_tcgen05_config.grouped_device_mn_major_b_offered
+    carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+    carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
         or not spec._cute_tcgen05_config.matmul_operands_tma_provable
@@ -10313,7 +10510,7 @@ def _tcgen05_grouped_mn_device_tile_seeds(
         is not None
         or not all(
             _block_size_value_reachable(spec, index, size)
-            for index, size in enumerate((256, 128, 64))
+            for index, size in enumerate((carrier_bm, carrier_bn, 64))
         )
     ):
         return []
@@ -11303,6 +11500,14 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             analysis.ab_k_fusion_supported
         )
         spec._cute_tcgen05_config.grouped_d_shift_supported = analysis.d_shift_supported
+        spec._cute_tcgen05_config.grouped_dual_b = analysis.dual_b
+        narrow_ok = env.settings.static_shapes and analysis.owns_every_write
+        carrier_bm = _tcgen05_grouped_worklist_carrier_bm(spec, allow_narrow=narrow_ok)
+        carrier_bn = _tcgen05_grouped_worklist_carrier_bn(spec, allow_narrow=narrow_ok)
+        if carrier_bm is not None:
+            spec._cute_tcgen05_config.grouped_carrier_bm = carrier_bm
+        if carrier_bn is not None:
+            spec._cute_tcgen05_config.grouped_carrier_bn = carrier_bn
         spec._cute_tcgen05_config.grouped_operand_row_view = analysis.operand_row_view
         spec._cute_tcgen05_config.grouped_d_shift_search_enabled = (
             analysis.d_shift_supported
@@ -11358,16 +11563,18 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             and seed_facts.b_major == "k"
         )
         # A config may also name the panel where the proof holds behind the
-        # launch guard, and on transposed weights (MN-major B): the order of
-        # the tiles reads neither operand's layout, with a program in the
-        # epilogue as without one. The seeds and the panel policies stay
-        # those of the pure worklist on K-major weights.
+        # launch guard, on transposed weights (MN-major B), or on full-
+        # allocation gathered-A / epilogue worklists: the order of the tiles
+        # reads neither operand's layout. Plain panel policies stay those of
+        # the pure worklist on K-major weights; gathered-A wide-N CLC seeds
+        # also use this flag to offer swizzle-8 panel rastering.
         spec._cute_tcgen05_config.grouped_named_mn_panel_supported = (
             panels_added
             and (
                 analysis.guarded_k64_supported
                 or analysis.d_shift_supported
                 or analysis.program_k64_supported
+                or analysis.mn_full_allocation_supported
             )
             and analysis.device_layout_kind == "offsets"
             and seed_facts.device_split_sizes
@@ -11549,14 +11756,16 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
     ) -> tuple[MatmulFact, Tcgen05GroupedWorklistAnalysis] | None:
         spec = env.config_spec
         fact = _tcgen05_grouped_worklist_fact(env)
+        carrier_bm = _tcgen05_grouped_worklist_carrier_bm(spec)
+        carrier_bn = _tcgen05_grouped_worklist_carrier_bn(spec)
         if (
             fact is None
             or (fact.static_n is not None and fact.static_n % 32 != 0)
             or spec.target_device_capability is None
             or f"sm{spec.target_device_capability[0]}{spec.target_device_capability[1]}"
             not in _TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
-            or not _block_size_value_reachable(spec, 0, 256)
-            or not _block_size_value_reachable(spec, 1, 128)
+            or carrier_bm is None
+            or carrier_bn is None
             or not any(
                 _block_size_value_reachable(spec, 2, block_k)
                 for block_k in TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
@@ -11593,6 +11802,14 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 )
             )
         ):
+            return None
+        if (carrier_bm < TCGEN05_TWO_CTA_BLOCK_M or carrier_bn < 128) and not (
+            env.settings.static_shapes and analysis.owns_every_write
+        ):
+            # Narrow carriers are admitted only when
+            # ``analyze_tcgen05_grouped_worklist`` evaluates side-statement
+            # branches at the narrow carrier tile (``static_shapes`` and
+            # ``owns_every_write``).
             return None
         if (
             not tcgen05_runtime_n_ptx_compatible()
@@ -11725,7 +11942,14 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 % cast("list[int]", config.config["block_sizes"])[2]
                 == 0
             )
+            carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+            carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
+            family = _with_grouped_worklist_carrier_bm(family, carrier_bm, carrier_bn)
             family = _filter_reachable_block_size_configs(spec, family)
+            if family_target_seed is not None:
+                family_target_seed = _with_grouped_worklist_carrier_bm(
+                    [family_target_seed], carrier_bm, carrier_bn
+                )[0]
             if (
                 preferred_target_seed is None
                 and family_target_seed is not None
@@ -11764,7 +11988,33 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         fact, analysis = eligible
         spec = env.config_spec
         seed_facts = analysis.seed_facts
+        carrier_bm = spec._cute_tcgen05_config.grouped_carrier_bm
+        carrier_bn = spec._cute_tcgen05_config.grouped_carrier_bn
         at_a_k_block_that_stands = partial(cls._at_a_k_block_that_stands, analysis)
+        if analysis.dual_b:
+            from ...cute_mma import worklist_schedule_reads_layout
+
+            dual_b_reads_layout = worklist_schedule_reads_layout(
+                env,
+                analysis.metadata_tensor.dtype,
+                host_worklist=not seed_facts.device_split_sizes,
+            )
+            if not (
+                dual_b_reads_layout
+                and env.settings.static_shapes
+                and analysis.owns_every_write
+            ):
+                spec._cute_tcgen05_config.grouped_worklist_seed_ranked = False
+                return []
+            dual_seeds = at_a_k_block_that_stands(
+                _tcgen05_grouped_dual_b_seeds(
+                    spec,
+                    analysis,
+                    capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+                )
+            )
+            spec._cute_tcgen05_config.grouped_worklist_seed_ranked = bool(dual_seeds)
+            return dual_seeds
         source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
             env, analysis
         )
@@ -11889,10 +12139,20 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             # Larger routed-row profiles need the same resource-checked
             # device pipelines as source128, including immutable K-major
             # weights. Append them after the established seed/default prefix.
-            for source_m_tile in (
+            # Small-group MoE decode workloads (>= 16 experts, avg <= 16
+            # rows/group) also seed compact 1-CTA source-16 and source-8
+            # profiles to avoid padding short expert groups to 32 rows.
+            device_tile_sources: list[int] = [
                 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,
                 TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+            ]
+            if (
+                not analysis.program
+                and seed_facts.groups_hint >= 16
+                and seed_facts.packed_m_hint <= seed_facts.groups_hint * 16
             ):
+                device_tile_sources.extend((16, 8))
+            for source_m_tile in device_tile_sources:
                 seeds = dedupe_configs(
                     [
                         *seeds,
@@ -12059,7 +12319,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     ),
                 )
             state.grouped_worklist_seed_ranked = bool(seeds)
-        return seeds
+        return _with_grouped_worklist_carrier_bm(seeds, carrier_bm, carrier_bn)
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:

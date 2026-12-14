@@ -205,6 +205,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_
 from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CHOICES
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES
@@ -2829,6 +2830,7 @@ def _standalone_clc_launched_clusters(
         != Tcgen05PersistenceModel.CLC_PERSISTENT.value
         or state.grouped_worklist_smem_facts is not None
         or _is_grouped_runtime_direct_clc_config(config)
+        or _is_grouped_mailbox_clc_config(config)
         or state.matmul_compile_time_static_extents is None
     ):
         return None
@@ -3662,8 +3664,8 @@ def _fix_cluster_m2_search_config(
                     is not None
                 )
             )
-            and block_sizes[m_index] == TCGEN05_TWO_CTA_BLOCK_M
-            and block_sizes[n_index] == 128
+            and block_sizes[m_index] == state.grouped_carrier_bm
+            and block_sizes[n_index] in (state.grouped_carrier_bn, 128)
             and block_sizes[k_index] in TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
             and config.get(
                 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY,
@@ -4084,8 +4086,29 @@ def _fix_grouped_mn_worklist_search_config(
         }
         if rows:
             config[row_key] = min(rows, key=lambda value: (abs(value - row), value))
-    # Only the N,M worklist issues a row tile from a single CTA.
-    config["tcgen05_cluster_m"] = 2
+    width_key = TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
+    raw_width = config.get(width_key, 256)
+    if width_key in config and config[width_key] is None:
+        seeded_widths = surface.grouped_mn_search_widths(state)
+        effective_width = max(seeded_widths) if seeded_widths else 256
+    else:
+        effective_width = raw_width
+    one_cta_mn = (
+        config.get("tcgen05_cluster_m") == 1
+        and config.get(row_key, 128)
+        in (
+            TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
+            TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+        )
+        and effective_width in (128, 256)
+    )
+    if one_cta_mn:
+        config["tcgen05_cluster_m"] = 1
+        config["tcgen05_cluster_n"] = 1
+    else:
+        config["tcgen05_cluster_m"] = 2
+        if config.get(row_key) == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE:
+            config[row_key] = TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
     view = facts._matmul_config_view(state, config)
     if view is None:
         return
@@ -4111,7 +4134,6 @@ def _fix_grouped_mn_worklist_search_config(
             )
         )
 
-    width_key = TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
     if width_key in config and config[width_key] is None:
         # ``None`` is the N,M orientation's inactive width. Take a width the
         # compiler seeded here, one that keeps a sampled N pair if any does.
@@ -4217,12 +4239,13 @@ def _fix_grouped_worklist_search_config(
     if config_view is None:
         return
     block_sizes, m_index, n_index, k_index = config_view
-    block_sizes[m_index] = TCGEN05_TWO_CTA_BLOCK_M
-    block_sizes[n_index] = _GROUPED_WORKLIST_BLOCK_N
+    block_sizes[m_index] = state.grouped_carrier_bm
+    block_sizes[n_index] = state.grouped_carrier_bn
     sampled_bk = block_sizes[k_index]
     block_k_choices = (
         (128,)
         if source_m_tile == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
         else TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
     )
     known_static_ks = {
@@ -4282,6 +4305,26 @@ def _fix_grouped_worklist_search_config(
     # The projections of this pass read the cluster as well; an M,N sample
     # keeps its CTA pair and complete N clusters through all of them.
     _fix_grouped_mn_worklist_search_config(state, config)
+    # Worklist schedules require acc_stages == 2 (smem.py) and only admit a
+    # scheduler warp under CLC persistence (clearing stale scheduler-warp state
+    # when search mutates persistence_model back to static_persistent).
+    if config.get("tcgen05_acc_stages", 2) != 2:
+        config["tcgen05_acc_stages"] = 2
+    if (
+        config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        != Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        and config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) == 0
+        and config.get(TCGEN05_WARP_SPEC_STORE_WARPS_KEY, 0) == 0
+        and (
+            config.get(TCGEN05_STRATEGY_CONFIG_KEY)
+            == Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+            or config.get(TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY, 0) != 0
+        )
+    ):
+        config[TCGEN05_STRATEGY_CONFIG_KEY] = (
+            Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+        )
+        config[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 0
 
 
 def _grouped_worklist_search_projection(
@@ -4317,6 +4360,16 @@ def _is_grouped_runtime_direct_clc_config(config: dict[str, object]) -> bool:
     )
 
 
+def _is_grouped_mailbox_clc_config(config: dict[str, object]) -> bool:
+    return (
+        _is_grouped_clc_config(config)
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY) is not True
+        and TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY not in config
+    )
+
+
 def _normalize_grouped_full_coverage(
     state: CuteTcgen05Config,
     config: dict[str, object],
@@ -4329,6 +4382,7 @@ def _normalize_grouped_full_coverage(
     source_m_tile = config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY)
     if (
         source_m_tile == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
         and value != TCGEN05_GROUPED_FULL_COVERAGE_DENSE_LOCAL
     ):
         raise InvalidConfig("source64 requires the proved grouped dense-local profile")
@@ -4410,7 +4464,10 @@ def _normalize_grouped_full_coverage(
                 )
     if valid:
         return
-    if fix_invalid and source_m_tile != TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE:
+    if fix_invalid and (
+        source_m_tile != TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+        or config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+    ):
         config.pop(key, None)
     else:
         raise InvalidConfig(
@@ -6209,6 +6266,98 @@ def _normalize_grouped_prefix_adaptive_n(
     )
 
 
+def _normalize_grouped_dual_b(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    fix_invalid: bool,
+) -> None:
+    """Validate and repair grouped dual-B shared-A worklist configs."""
+    if not state.grouped_dual_b:
+        return
+    if config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM:
+        return
+    if config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn":
+        if fix_invalid:
+            config["tcgen05_grouped_worklist_orientation"] = "mn"
+        else:
+            raise InvalidConfig(
+                "grouped dual-B worklist requires "
+                "tcgen05_grouped_worklist_orientation='mn'"
+            )
+    cluster_m = config.get("tcgen05_cluster_m", 1)
+    smt = config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY, 128)
+    mma_n = config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY, 256)
+    mma_m = config.get(TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY)
+    block_sizes: list[object] | None = None
+    k_index: int | None = None
+    config_view = facts._matmul_config_view(state, config)
+    if config_view is not None:
+        block_sizes, _m_idx, _n_idx, k_index = config_view
+    else:
+        raw_bs = config.get("block_sizes")
+        if (
+            state.matmul_block_ids is None
+            and isinstance(raw_bs, list)
+            and len(raw_bs) == 3
+        ):
+            block_sizes = raw_bs
+            k_index = 2
+    block_k = (
+        block_sizes[k_index]
+        if block_sizes is not None
+        and k_index is not None
+        and isinstance(block_sizes[k_index], int)
+        else 64
+    )
+    valid_tile = (
+        block_k == 64
+        and mma_n in (128, 256)
+        and mma_m in (None, smt)
+        and (
+            (cluster_m == 2 and smt == 256)
+            or (
+                cluster_m == 1
+                and smt
+                in (
+                    TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
+                    TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+                )
+                and config.get("tcgen05_cluster_n", 1) == 1
+            )
+        )
+    )
+    if valid_tile:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(
+            "grouped dual-B worklist requires (cluster_m=2, source_m=256) "
+            "or (cluster_m=1, cluster_n=1, source_m in (64, 128)) with mma_n in "
+            "(128, 256), mma_m in (None, source_m), and block_k=64"
+        )
+    if cluster_m == 1:
+        config["tcgen05_cluster_m"] = 1
+        config["tcgen05_cluster_n"] = 1
+        target_smt = (
+            TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+            if smt == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+            else TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
+        )
+        config[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY] = target_smt
+    else:
+        config["tcgen05_cluster_m"] = 2
+        config[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY] = 256
+        target_smt = 256
+    if mma_n not in (128, 256):
+        config[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = 256
+    if mma_m not in (None, target_smt):
+        config.pop(TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY, None)
+    if block_k != 64 and block_sizes is not None and k_index is not None:
+        repaired_bs = list(block_sizes)
+        repaired_bs[k_index] = 64
+        config["block_sizes"] = repaired_bs
+
+
 def _normalize_grouped_ab_tile_k(
     state: CuteTcgen05Config,
     config: dict[str, object],
@@ -6236,8 +6385,8 @@ def _normalize_grouped_ab_tile_k(
         # the fused tile on any other schedule than N,M).
         and judged.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
         and view is not None
-        and view[0][view[1]] == TCGEN05_TWO_CTA_BLOCK_M
-        and view[0][view[2]] == 128
+        and view[0][view[1]] == state.grouped_carrier_bm
+        and view[0][view[2]] in (state.grouped_carrier_bn, 128)
         and view[0][view[3]] == 64
         and profile is not None
         and judged.get("tcgen05_cluster_n", 1) == 1
@@ -8502,6 +8651,32 @@ def _fix_clc_persistence_search_config(
         return
     if _is_grouped_runtime_direct_clc_config(config):
         return
+    if (
+        _is_grouped_mailbox_clc_config(config)
+        and state.grouped_device_worklist_supported
+    ):
+        # Grouped mailbox CLC seeds and search mutations omit sched_stage_count
+        # on the flat search surface; without a multi-stage mailbox (2 stages
+        # for 1-CTA, TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT=4 for 2-CTA matching
+        # batched CLC below) every cluster stalls synchronously at each tile
+        # boundary.
+        if (
+            TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY not in config
+            and config.get("tcgen05_cluster_n", 1) == 1
+            and config.get("tcgen05_cluster_m", 1) in (1, 2)
+        ):
+            candidates = (
+                (2,)
+                if config.get("tcgen05_cluster_m", 1) == 1
+                else (TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT, 2)
+            )
+            for cand_sched in candidates:
+                probe = dict(config)
+                probe[TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY] = cand_sched
+                if not smem.grouped_worklist_nm_ring_exceeds_footprint(state, probe):
+                    config[TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY] = cand_sched
+                    break
+        return
     if _is_validated_clc_persistence_search_candidate(state, config):
         if (
             state.matmul_has_leading_passthrough
@@ -8613,6 +8788,13 @@ def _validate_sched_stage_count_config(
         and config.get("tcgen05_cluster_n", 1) == 1
         and config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY, False) is False
     )
+    if (
+        _is_grouped_mailbox_clc_config(config)
+        and state.grouped_device_worklist_supported
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and config.get("tcgen05_cluster_m", 1) in (1, 2)
+    ):
+        is_staged_mailbox_clc_shape = True
     if is_grouped_worklist_nm_one_cta and config.get(
         TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1
     ) not in (1, 2):

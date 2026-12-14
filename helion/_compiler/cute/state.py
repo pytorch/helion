@@ -605,6 +605,12 @@ class CuteTcgen05State:
     # and the anchor dot FX nodes whose earlier K-parts were absorbed.
     k_parts_absorbed_loops: set[Node] = dataclasses.field(default_factory=set)
     k_parts_active_anchors: set[Node] = dataclasses.field(default_factory=set)
+    # Grouped dual-B shared-A worklist: primary addmm FX node -> result var,
+    # kept separate from ``member_owner_results`` so ordinary two-member GEMMs
+    # stay untouched.
+    grouped_dual_b_owner_results: dict[Node, str] = dataclasses.field(
+        default_factory=dict
+    )
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``

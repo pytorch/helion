@@ -1244,6 +1244,147 @@ class LoweredFxDag:
     transcendental_count: int
 
 
+_SILU_EXACT_TEMPLATE = "_cute_silu_exact_f32x2({x})"
+_SILU_EXACT_DIV_TEMPLATE = "_cute_silu_exact_f32x2({x}, exact_div=True)"
+_SILU_FAST_TEMPLATE = "_cute_silu_exact_f32x2({x}, fastmath=True)"
+_SILU_NO_FMA_TEMPLATE = "(({x}) / (1.0 + cute.math.exp(-({x}))))"
+
+
+def silu_div_step_template(
+    *,
+    fast_math: bool,
+    exact_division: bool,
+    fp_contraction: bool = True,
+) -> str:
+    """Return the CuTe template for explicit-division SiLU ``x / (1 + exp(-x))``.
+
+    Shared by ``cute_epilogue._silu_step`` and ``lower_fx_dag_to_tensorssa``.
+    - Without ``fast_math`` and with ``fp_contraction=True``: packed
+      ``_exp_f32x2_parts_ptx`` plus conditional ``d > 2**126`` scaling and
+      ``rcp.approx.ftz`` matching ``div.full.f32`` bit for bit (or ``x / d``
+      under ``exact_div=True`` for ``Settings.cute_exact_division`` /
+      ``div.rn.f32``).
+    - Without ``fast_math`` and with ``fp_contraction=False``: emit plain
+      separate ops so ``-fma=0`` is honored (non-fast ``_cute_silu_exact_f32x2``
+      contains an explicit ``fma_packed_f32x2``).
+    - Under ``fast_math=True``: ``div.approx.ftz``, the product with
+      ``rcp.approx.ftz`` of the ``ex2.approx.ftz`` denominator.
+    """
+    if fast_math:
+        return _SILU_FAST_TEMPLATE
+    if not fp_contraction:
+        return _SILU_NO_FMA_TEMPLATE
+    if exact_division:
+        return _SILU_EXACT_DIV_TEMPLATE
+    return _SILU_EXACT_TEMPLATE
+
+
+def _is_literal_one(arg: object) -> bool:
+    if isinstance(arg, (int, float)) and not isinstance(arg, bool):
+        return float(arg) == 1.0
+    if (
+        isinstance(arg, torch.fx.Node)
+        and arg.op == "call_function"
+        and arg.target is torch.ops.aten.scalar_tensor.default
+        and not arg.kwargs
+        and arg.args
+        and isinstance(arg.args[0], (int, float))
+        and not isinstance(arg.args[0], bool)
+    ):
+        return float(arg.args[0]) == 1.0
+    return False
+
+
+def match_silu_div_node(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, frozenset[torch.fx.Node]] | None:
+    """Match an fp32 explicit-division SiLU FX subgraph ``x / (1 + exp(-x))``."""
+    if (
+        node.op != "call_function"
+        or node.target is not torch.ops.aten.div.Tensor
+        or len(node.args) != 2
+        or node.kwargs
+    ):
+        return None
+    out_val = node.meta.get("val")
+    a0, a1 = node.args
+    if not (
+        isinstance(out_val, torch.Tensor)
+        and out_val.dtype is torch.float32
+        and isinstance(a0, torch.fx.Node)
+        and isinstance(a1, torch.fx.Node)
+        and a1.op == "call_function"
+        and a1.target is torch.ops.aten.add.Tensor
+        and len(a1.args) == 2
+        and not a1.kwargs
+    ):
+        return None
+    exp_node: torch.fx.Node | None = None
+    one_node: torch.fx.Node | None = None
+    for cand_one, cand_exp in ((a1.args[1], a1.args[0]), (a1.args[0], a1.args[1])):
+        if _is_literal_one(cand_one) and isinstance(cand_exp, torch.fx.Node):
+            exp_node = cand_exp
+            one_node = cand_one if isinstance(cand_one, torch.fx.Node) else None
+            break
+    if (
+        exp_node is None
+        or exp_node.op != "call_function"
+        or exp_node.target is not torch.ops.aten.exp.default
+        or len(exp_node.args) != 1
+        or exp_node.kwargs
+        or not isinstance(exp_node.args[0], torch.fx.Node)
+    ):
+        return None
+    neg_node = exp_node.args[0]
+    if (
+        neg_node.op != "call_function"
+        or neg_node.target is not torch.ops.aten.neg.default
+        or len(neg_node.args) != 1
+        or neg_node.kwargs
+        or neg_node.args[0] is not a0
+    ):
+        return None
+    x_val = a0.meta.get("val")
+    if not isinstance(x_val, torch.Tensor) or x_val.dtype is not torch.float32:
+        return None
+    internal = {a1, exp_node, neg_node}
+    if one_node is not None:
+        internal.add(one_node)
+    return a0, frozenset(internal)
+
+
+def _lower_unary_fp32_template(
+    op_name: str,
+    template: str,
+    src_spec: PointwiseInputSpec,
+    *,
+    out_dtype: torch.dtype = torch.float32,
+) -> LoweredPointwiseProgram:
+    x_expr = (
+        "{arg0}"
+        if src_spec.actual_dtype == torch.float32
+        else "{arg0}.to(cutlass.Float32)"
+    )
+    res_expr = template.format(x=x_expr, inner=x_expr)
+    if out_dtype in (torch.float16, torch.bfloat16):
+        cutlass_dt = (
+            "cutlass.Float16" if out_dtype is torch.float16 else "cutlass.BFloat16"
+        )
+        # Preserve eager 16-bit rounding (``to_dtype`` widens back to fp32 for
+        # downstream TensorSSA math, matching ``lower_pointwise_to_tensorssa``).
+        res_expr = f"(({res_expr}).to({cutlass_dt})).to(cutlass.Float32)"
+    return LoweredPointwiseProgram(
+        op_name=op_name,
+        program=(),
+        result_expr=res_expr,
+        result_dtype=out_dtype,
+        actual_dtype=torch.float32,
+        is_tensor_ssa=True,
+        transcendental_count=1,
+        uses_tensor_only_ops=True,
+    )
+
+
 def _is_transparent_broadcast_subscript(node: torch.fx.Node) -> bool:
     """True for ``view_ops.subscript`` (or ``memory_ops.load`` on a non-host
     register tensor, such as ``tile_n.index[None, :]``) that only inserts
@@ -1535,6 +1676,33 @@ def lower_fx_dag_to_tensorssa(
                 )
                 specs[node] = out_spec
                 return out_spec
+
+            # Packed SiLU ``x / (1 + exp(-x))``: lower directly via the shared
+            # op-major packed PTX/TensorSSA template. Scalar inputs fall
+            # through to the generic ``PointwiseLowering`` path below.
+            silu_match = match_silu_div_node(node)
+            if silu_match is not None:
+                x_node, _internal = silu_match
+                x_spec = _visit(x_node)
+                if x_spec is not None and x_spec.is_tensor:
+                    settings = CompileEnvironment.current().settings
+                    tmpl = silu_div_step_template(
+                        fast_math=settings.fast_math,
+                        exact_division=settings.cute_exact_division,
+                        fp_contraction=settings.fp_contraction,
+                    )
+                    prog = _lower_unary_fp32_template("silu", tmpl, x_spec)
+                    transcendentals += 1
+                    steps.append(FxDagStep(node, (aliases.get(x_node, x_node),), prog))
+                    out_spec = PointwiseInputSpec(
+                        name=node.name,
+                        fx_dtype=torch.float32,
+                        actual_dtype=torch.float32,
+                        is_tensor=True,
+                        operand_index=None,
+                    )
+                    specs[node] = out_spec
+                    return out_spec
 
             # General Inductor PointwiseLowering node.
             lowering = node.meta.get("lowering")

@@ -9654,11 +9654,16 @@ these labelled lines.
   the type; explicit unmarked configs preserve the original route), and an
   M,N worklist of a held bind with static shapes whose
   worklist owns its root loop and has no fresh-output proof, an M,N
-  worklist over weights stored along N and a worklist whose panels hold
+  worklist over weights stored along N, a 1-CTA M,N worklist
+  (`cluster_m=1, source_m in (64, 128)`), an unpadded-offset worklist
+  (`offsets_implicit_zero`), a `GROUPED_MAILBOX` CLC worklist
+  (`mailbox_clc`), a grouped dual-B worklist (1-CTA or 2-CTA),
+  any worklist on a narrow-carrier bind (`grouped_carrier_bm < 256` or
+  `grouped_carrier_bn < 128`), and a worklist whose panels hold
   mixed rows (`tcgen05_grouped_mixed_rows`), each with that proof too
   (`cute_mma._worklist_names_layout_type`), and every config of a
   ragged-K grouped GEMM, whose rewritten launch plan names the type
-  (`ragged_k_gemm_codegen.rewrite_plans`). A worklist on the 64-row
+  (`ragged_k_gemm_codegen.rewrite_plans`). An N,M worklist on the 64-row
   source tile does not reach it either: its launch takes an int32 layout
   alone ("source64 device offsets require the proved Int32 layout
   dtype"). Every other worklist config reaches it, the default and the
@@ -9670,7 +9675,8 @@ these labelled lines.
   the code of an int32 bind). Two kinds of entry become another number.
   One that the bind's type does not hold, in a wider type: the launcher's
   own check takes an int32 and an int64 layout for any worklist but the
-  one on the 64-row source tile. And one
+  N,M one on the 64-row source tile (and every worklist whose plan names
+  `device_layout_dtype`). And one
   in the upper half of an unsigned type: the two row unions, whose launch
   takes every integer type that the launcher has a pointer type for, read
   128 of eight unsigned bits as -128. And where every entry converts
@@ -14473,9 +14479,11 @@ these labelled lines.
     `_tcgen05_grouped_static_size_arg`). A layout is held to the bind's
     type in the launches that
     cute-grouped-launch-reads-offsets-of-another-integer-type lists: a
-    worklist whose plan names the type (`device_layout_dtype`), a
-    worklist on the 64-row source tile, and what the launch's guard
-    compares. The two tables of external
+    worklist whose plan names the type (`device_layout_dtype`, including
+    1-CTA M,N, unpadded-offset, `GROUPED_MAILBOX` CLC, grouped dual-B, and
+    narrow-carrier worklists),
+    an N,M worklist on the 64-row source
+    tile, and what the launch's guard compares. The two tables of external
     direct pointers are not among them: the launcher holds them to int64
     and int32 on every such launch
     (`_tcgen05_grouped_external_direct_metadata_args`). Nor are the two
