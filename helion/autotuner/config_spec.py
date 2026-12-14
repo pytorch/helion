@@ -1018,6 +1018,9 @@ DEFAULT_NUM_STAGES = 1
 TILEIR_MAX_NUM_WARPS = 32
 # setmaxnreg's per-thread register range (``worker_registers``).
 MIN_REGISTERS, MAX_REGISTERS = 24, 256
+# A Gluon ring producer partition's warps (``producer_warps``): the default
+# (no entry) and the searched powers of two.
+DEFAULT_PRODUCER_WARPS, MAX_PRODUCER_WARPS = 2, 8
 VALID_CROSS_LOOP_PIPELINES = ("barrier", "static", "dynamic")
 # Upper bound (power of two) that a matmul tile dimension's block size may reach
 # even when the dimension itself is smaller. Applied only to dimensions that
@@ -1083,6 +1086,7 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "cross_loop_dsmem",
         "cross_loop_transport",
         "worker_registers",
+        "producer_warps",
         "cross_loop_claim_groups",
         "cross_loop_body_groups",
         "cross_loop_mma_issue",
@@ -4041,6 +4045,34 @@ class ConfigSpec:
                 )
             config["advanced_controls_file"] = value
 
+        # ``producer_warps``: every Gluon ring producer partition's warps (the
+        # body's stay ``num_warps``); the default is no entry.  An entry
+        # without a ring refuses the config (a search's is dropped); one the
+        # ring cannot use (no producer, out of warps or registers) refuses it
+        # at codegen.
+        if "producer_warps" in config:
+            warps = config["producer_warps"]
+            if (
+                type(warps) is not int
+                or not 1 <= warps <= MAX_PRODUCER_WARPS
+                or warps & (warps - 1)
+            ):
+                raise InvalidConfig(
+                    "producer_warps must be a power of two from 1 to "
+                    f"{MAX_PRODUCER_WARPS}, got {warps!r}"
+                )
+            if warps == DEFAULT_PRODUCER_WARPS:
+                config.pop("producer_warps")
+            elif not ring_depth(config, self.backend_name) or not any(
+                cast("list[bool | None]", config.get("range_warp_specializes", []))
+            ):
+                if not _fix_invalid:
+                    raise InvalidConfig(
+                        f"producer_warps={warps}: this config lowers no Gluon ring "
+                        "(no warp-specialized loop with tensor-descriptor loads)"
+                    )
+                config.pop("producer_warps")
+
         if "worker_registers" in config:
             regs = config["worker_registers"]
             if regs is None or (isinstance(regs, (list, tuple)) and not regs):
@@ -4896,6 +4928,13 @@ class ConfigSpec:
             and self.async_release_candidate
         ):
             fields["cross_loop_async_release"] = BooleanFragment()
+        if (
+            self.supports_config_key("producer_warps")
+            and len(self.range_warp_specialize) > 0
+        ):
+            fields["producer_warps"] = PowerOfTwoFragment(
+                1, MAX_PRODUCER_WARPS, DEFAULT_PRODUCER_WARPS
+            )
         if self.supports_config_key("num_threads"):
             fields["num_threads"] = self.num_threads
         if is_tileir:

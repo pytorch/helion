@@ -3510,6 +3510,33 @@ class TestGluonRing(TestCase):
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
+    def test_producer_warps(self) -> None:
+        """``producer_warps`` sets the ring producer's warps (the chunk gathers'
+        issue spread over them): bitwise the default's 2 at 1, 4 and 8."""
+        torch.manual_seed(0)
+        cache = torch.randn([4096, 576], device=DEVICE).to(torch.float8_e4m3fn)
+        rows = torch.randint(0, 4096, [300, 128], device=DEVICE, dtype=torch.int32)
+        rows[0, :5] = -3
+        q = (0.05 * torch.randn([300, 16, 576], device=DEVICE)).to(torch.float8_e4m3fn)
+        args = (cache, rows, q)
+        code, out, _ = self._ring_gathers(
+            chunked_gathered_attention, args, "tensor_descriptor", num_stages=5
+        )
+        self.assertRegex(code, r"warp_specialize\(.*\], \[2\], \[")
+        for warps in (1, 4, 8):
+            with self.subTest(producer_warps=warps):
+                code, other, _ = self._ring_gathers(
+                    chunked_gathered_attention,
+                    args,
+                    "tensor_descriptor",
+                    num_stages=5,
+                    producer_warps=warps,
+                )
+                self.assertRegex(code, rf"warp_specialize\(.*\], \[{warps}\], \[")
+                self.assertTrue(torch.equal(out, other))
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
     def test_ring_gathers_of_paged_rows(self) -> None:
         """A paged indexer's keys (``paged_logits``: rows a page table load's
         pages times 16 plus the row in the page) as ring loads in its key loop,

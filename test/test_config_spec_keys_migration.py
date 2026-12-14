@@ -256,6 +256,7 @@ _BASE_VALID_KEYS = """
     cross_loop_dsmem
     cross_loop_transport
     worker_registers
+    producer_warps
     cross_loop_claim_groups
     cross_loop_body_groups
     cross_loop_mma_issue
@@ -478,6 +479,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cross_loop_dsmem
     cross_loop_transport
     worker_registers
+    producer_warps
     cross_loop_claim_groups
     cross_loop_body_groups
     cross_loop_mma_issue
@@ -789,17 +791,17 @@ _BASE_TRITON_ACCEPTED = """
 # ignores (``maxnreg``, ``range_flattens``, ``range_multi_buffers``), and its
 # own: ``cross_loop_body_groups``, ``cross_loop_claim_groups``,
 # ``cross_loop_dsmem``, ``cross_loop_tmem_prefetch`` and ``worker_registers``
-# (hand overrides the search never proposes), ``cross_loop_mma_issue`` and
-# ``cross_loop_async_release``.
+# (hand overrides the search never proposes), ``cross_loop_mma_issue``,
+# ``cross_loop_async_release`` and ``producer_warps``.
 _BASE_GLUON_ACCEPTED = """
     advanced_controls_file atomic_indexing block_sizes cross_loop_async_release
     cross_loop_body_groups cross_loop_claim_groups cross_loop_dsmem
     cross_loop_transport cross_loop_mma_issue cross_loop_pipeline
     cross_loop_tmem_prefetch epilogue_subtile flatten_loops indexing l2_groupings load_cache_modifiers
     load_eviction_policies loop_orders num_sm_multiplier num_stages num_warps
-    pallas_internal_scratch pid_type prefetch_indexing range_num_stages
-    range_unroll_factors range_warp_specializes reduction_fusion reduction_loops
-    static_ranges store_cache_modifiers worker_registers
+    pallas_internal_scratch pid_type prefetch_indexing producer_warps
+    range_num_stages range_unroll_factors range_warp_specializes reduction_fusion
+    reduction_loops static_ranges store_cache_modifiers worker_registers
 """
 
 # The same census for ``TileIRBackend``.

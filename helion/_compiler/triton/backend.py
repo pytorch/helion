@@ -1439,6 +1439,7 @@ class GluonBackend(TritonBackend):
             "cross_loop_tmem_prefetch",
             "cross_loop_dsmem",
             "worker_registers",
+            "producer_warps",
             "cross_loop_claim_groups",
             "cross_loop_body_groups",
             "cross_loop_mma_issue",
