@@ -108,6 +108,21 @@ def test_nvfp4_w13_clamp_coefficients_select_the_measured_preset() -> None:
     assert table.find(ordinary.name, *arguments[:-2], 1.702, 5.0) is None
 
 
+def test_clamped_bf16_training_uses_its_preset_with_compact_gather_pointers() -> None:
+    original = next(row for row in ROWS if row.binding == "ed3d04dd256779b0ef5762c4")
+    arguments = bindings.Arguments(original, "cpu")
+    values = list(arguments.values)
+    # The public router allocates one int64 pointer per received row.
+    compact = arguments["ptrs"][: arguments["capacity"]]
+    values[2] = torch.from_numpy(compact.numpy())
+
+    selected = TABLES["sm103"].find(original.name, *values)
+    assert selected is not None
+    assert selected.binding == "1236754cde810a20144334cd"
+    assert selected.config == original.config
+    assert selected.settings == original.settings
+
+
 def test_a_layout_the_tables_do_not_hold_finds_nothing() -> None:
     table = TABLES["sm103"]
     row = next(row for row in ROWS if row.name == "helion_grouped._project_mma")
