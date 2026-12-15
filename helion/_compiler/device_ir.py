@@ -5833,10 +5833,6 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 )
             device_ir.tile_dependency_graph = graph
             cross_rank = device_ir.tile_dependency_graph.crosses_ranks()
-            config_spec.async_release_candidate = (
-                cross_rank
-                and config_spec.supports_config_key("cross_loop_async_release")
-            )
             if config_spec.supports_config_key("cross_loop_transport"):
                 # A mirror is polled by a Gluon ring's producers only.
                 entries = device_ir.tile_dependency_graph.transport_entries(

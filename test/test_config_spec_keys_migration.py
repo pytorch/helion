@@ -258,7 +258,6 @@ _BASE_VALID_KEYS = """
     worker_registers
     cross_loop_claim_groups
     cross_loop_mma_issue
-    cross_loop_async_release
     cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 
@@ -479,7 +478,6 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     worker_registers
     cross_loop_claim_groups
     cross_loop_mma_issue
-    cross_loop_async_release
     cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 
@@ -787,10 +785,9 @@ _BASE_TRITON_ACCEPTED = """
 # ignores (``maxnreg``, ``range_flattens``, ``range_multi_buffers``), and its
 # own: ``cross_loop_claim_groups``, ``cross_loop_dsmem``,
 # ``cross_loop_tmem_prefetch`` and ``worker_registers``
-# (hand overrides the search never proposes), ``cross_loop_mma_issue`` and
-# ``cross_loop_async_release``.
+# (hand overrides the search never proposes) and ``cross_loop_mma_issue``.
 _BASE_GLUON_ACCEPTED = """
-    advanced_controls_file atomic_indexing block_sizes cross_loop_async_release
+    advanced_controls_file atomic_indexing block_sizes
     cross_loop_claim_groups cross_loop_dsmem
     cross_loop_transport cross_loop_mma_issue cross_loop_pipeline
     cross_loop_tmem_prefetch epilogue_subtile flatten_loops indexing l2_groupings load_cache_modifiers

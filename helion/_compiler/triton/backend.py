@@ -1445,7 +1445,6 @@ class GluonBackend(TritonBackend):
             "worker_registers",
             "cross_loop_claim_groups",
             "cross_loop_mma_issue",
-            "cross_loop_async_release",
         ):
             return True
         return key not in self._IGNORED_KEYS and super().supports_config_key(key)

@@ -1006,8 +1006,8 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
     def test_async_release_publishes_keyed_counters(self) -> None:
-        """``cross_loop_async_release``: the ring body posts its dot tiles' keyed
-        peer releases to the publisher partition, which issues them in batches
+        """A ring kernel's body posts its dot tiles' keyed peer releases to the
+        publisher partition, which issues them in batches
         (most workers run two tasks, on a ring of two posts: it wraps and the
         body waits for slots); every rank's tiles land exactly across skewed
         launches."""
@@ -1032,7 +1032,6 @@ class TestDistributed(TestCase, MultiProcessTestCase):
             "num_warps": 4,
             "num_stages": 2,
             "cross_loop_transport": ["counter"],
-            "cross_loop_async_release": True,
         }
         bound.set_config(helion.Config(**config))
         with patch.object(gluon_ring, "_RELEASE_DEPTH", 2):

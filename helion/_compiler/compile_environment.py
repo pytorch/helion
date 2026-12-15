@@ -998,6 +998,10 @@ class CompileEnvironment:
         # Set while ``generate_ast`` regenerates a kernel whose ring's operand
         # fills the lowering rejected (``RingFillFallback``): the reason.
         self.ring_fills_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel whose ring has no free
+        # warp for the publisher of its keyed peer releases (``ReleasesInline``):
+        # the reason; the body issues those releases inline.
+        self.releases_inline: str | None = None
         # Set while ``generate_ast`` regenerates a kernel whose shared ring slots
         # (an operand several dots read, ``RingShareFallback``) the lowering
         # rejected: the reason; each reader then takes a slot of its own.

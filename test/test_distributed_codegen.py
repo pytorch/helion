@@ -28,6 +28,7 @@ import helion
 from helion._compat import gluon_api_available
 from helion._compiler import tile_dependency
 from helion._compiler.cross_loop_timeline import PART_NAMES
+from helion._compiler.device_function import ReleasesInline
 from helion._testing import TestCase
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
@@ -1305,13 +1306,14 @@ class TestInbandCodegen(TestCase):
 
     @unittest.skipUnless(gluon_api_available(), "native gluon kernels: Triton >= 3.8")
     def test_async_release_posts_to_a_publisher(self) -> None:
-        """``cross_loop_async_release``: the ring body posts each task's keyed
-        peer release (the counter word) after its drain and CTA barrier, and
-        its end word last; a one-warp publisher partition issues them, one
-        system fence a batch.  The CTA never grows: the publisher takes its
-        padding warp (beside the 1-warp producer), else the gated producer's
-        second warp (producers holding tensors, as Muse's: forced here), else
-        the config is invalid.  Checked on the TTGIR compiled on the CPU."""
+        """A ring kernel's body posts each task's keyed peer release (the
+        counter word) after its drain and CTA barrier, and its end word last; a
+        one-warp publisher partition issues them, one system fence a batch.
+        The CTA never grows: the publisher takes its padding warp (beside the
+        1-warp producer), else the gated producer's second warp (producers
+        holding tensors, as Muse's: forced here), else none and the kernel
+        regenerates with its releases inline (``ReleasesInline``), as without
+        a ring.  Checked on the TTGIR compiled on the CPU."""
         from helion._compiler.triton import gluon_ring
 
         world, m, k, n = 4, 1024, 64, 128
@@ -1326,7 +1328,6 @@ class TestInbandCodegen(TestCase):
             "num_stages": 2,
             "cross_loop_transport": ["counter"],
         }
-        on = {"cross_loop_async_release": True}
 
         def workers(code: str) -> list[int]:
             found = re.search(
@@ -1361,22 +1362,26 @@ class TestInbandCodegen(TestCase):
                 "block_sizes": [64, 64, 64, 64, 64],
                 **ring,
             }
-            inline = bound.to_triton_code(helion.Config(**config))
-            code = bound.to_triton_code(helion.Config(**config, **on))
-            self.assertTrue(spec.async_release_candidate)
-            with self.assertRaisesRegex(helion.exc.InvalidConfig, "must be a bool"):
-                spec.normalize({**config, "cross_loop_async_release": 1})
-            plain = {**config, **on, "num_stages": 1}
-            spec.normalize(plain)
-            self.assertNotIn("cross_loop_async_release", plain)
+            # (Without a ring the body releases inline.)
+            inline = bound.to_triton_code(helion.Config(**{**config, "num_stages": 1}))
+            code = bound.to_triton_code(helion.Config(**config))
             with self.assertRaisesRegex(helion.exc.InvalidConfig, "2 workers"):
-                bound.to_triton_code(
-                    helion.Config(**config, **on, worker_registers=[48])
-                )
+                bound.to_triton_code(helion.Config(**config, worker_registers=[48]))
+            # No free warp: the ring stays, its releases inline.
+            with patch.object(
+                gluon_ring,
+                "_publisher_warp",
+                side_effect=ReleasesInline("no free warp (forced)"),
+            ):
+                full = bound.to_triton_code(helion.Config(**config))
         keyed = "_add_on_every_rank(tile_dependency_peer_keys_ptrs, "
         self.assertEqual(inline.count(keyed), 1)
         self.assertNotIn("_publisher(", inline)
         self.assertNotIn(keyed, code)
+        self.assertEqual(full.count(keyed), 1)
+        self.assertNotIn("_publisher(", full)
+        self.assertNotIn("release_post(", full)
+        self.assertIn("_helion_ring.ring_put(", full)
         body = code[code.index("_body(") : code.index("_publisher(")]
         posts = re.findall(
             r"_helion_ring\.release_post\(.*, tl\.cast\((.*), tl\.uint64\)\)", body
@@ -1390,8 +1395,8 @@ class TestInbandCodegen(TestCase):
         self.assertIn(
             "_helion_ring.publish_releases(tile_dependency_peer_keys_ptrs, ", code
         )
-        self.assertEqual((workers(inline), workers(code)), ([1], [1, 1]))
-        self.assertEqual(cta_warps(code), cta_warps(inline))
+        self.assertEqual((workers(full), workers(code)), ([1], [1, 1]))
+        self.assertEqual(cta_warps(code), cta_warps(full))
         self.assertEqual(ttgir_warps(code, args), ["1", "1"])
         # Producers of 2 warps fill a warpgroup: the gated one gives a warp.
         args = (symm, x, w, w2, group)
@@ -1406,10 +1411,9 @@ class TestInbandCodegen(TestCase):
                 "block_sizes": [64] * 8,
                 **ring,
             }
-            inline = bound.to_triton_code(helion.Config(**config))
-            code = bound.to_triton_code(helion.Config(**config, **on))
-            self.assertEqual((workers(inline), workers(code)), ([2, 2], [2, 1, 1]))
-            self.assertEqual(cta_warps(code), cta_warps(inline))
+            code = bound.to_triton_code(helion.Config(**config))
+            self.assertEqual(workers(code), [2, 1, 1])
+            self.assertEqual(cta_warps(code), 8)
             self.assertEqual(ttgir_warps(code, args), ["1", "1", "2"])
             # Profiled (megakernel_timeline_steps): each post stamps the task's
             # released word; the partitions compile.
@@ -1421,9 +1425,7 @@ class TestInbandCodegen(TestCase):
                 megakernel_timeline=os.path.join(os.getcwd(), "unused"),
                 megakernel_timeline_steps=2,
             )
-            stamped = cpu_bind(profiled, args).to_triton_code(
-                helion.Config(**config, **on)
-            )
+            stamped = cpu_bind(profiled, args).to_triton_code(helion.Config(**config))
             self.assertIn("stamp_dot(", stamped)
             released = (
                 f"tile_dependency_timeline_task + {PART_NAMES.index('released')})"
@@ -1436,12 +1438,13 @@ class TestInbandCodegen(TestCase):
             self.assertIn(released, posts[0])
             self.assertNotIn(released, posts[1])  # (the end word's)
             self.assertEqual(ttgir_warps(stamped, args), ["1", "1", "2"])
-        # Else invalid: a gated producer polling tagged words, or none.
+        # Else none (the releases go inline): a gated producer polling tagged
+        # words, or none.
         whole = [(2, False), (2, False), (4, True)]
         roles = ["producer0", "producer1", "mma"]
-        with self.assertRaisesRegex(helion.exc.InvalidConfig, "polling tagged"):
+        with self.assertRaisesRegex(ReleasesInline, "polling tagged"):
             gluon_ring._publisher_warp(whole, roles, [False, True, False])
-        with self.assertRaisesRegex(helion.exc.InvalidConfig, "no gated producer"):
+        with self.assertRaisesRegex(ReleasesInline, "no gated producer"):
             gluon_ring._publisher_warp(
                 whole, ["producer0", "mma", "claimer"], [False] * 3
             )

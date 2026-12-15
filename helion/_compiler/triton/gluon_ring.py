@@ -77,6 +77,7 @@ from ..cross_loop_dsmem import config_refusal
 from ..cross_loop_dsmem import dsmem_transports
 from ..device_function import AccRingsShort
 from ..device_function import DeviceFunction
+from ..device_function import ReleasesInline
 from ..device_function import RingFallback
 from ..device_function import RingFillFallback
 from ..device_function import RingShareFallback
@@ -805,10 +806,10 @@ def task_pace(empty, step, S: gl.constexpr, idle):
         mbarrier.wait(empty.index(before % S), (before // S) & 1)
 
 
-# Asynchronous releases (``cross_loop_async_release``): the body posts each
-# keyed peer release's counter word on a ring a one-warp publisher partition
-# drains, so the release's system fence stalls the publisher, not the body.
-# The body's last post is the end word, which stops the publisher.
+# Asynchronous releases: a ring kernel's body posts each keyed peer release's
+# counter word on a ring a one-warp publisher partition drains, so the
+# release's system fence stalls the publisher, not the body.  The body's last
+# post is the end word, which stops the publisher.
 RELEASE_END = gl.constexpr(1 << 62)
 
 
@@ -1047,11 +1048,12 @@ def _floor(stores: bool, polls: bool, tensors: bool) -> int:
 def _publisher_warp(
     workers: list[tuple[int, bool]], roles: list[str], polls: list[bool]
 ) -> int | None:
-    """The warp the publisher of ``cross_loop_async_release`` runs on, never a
+    """The warp the publisher of the keyed peer releases runs on, never a
     warpgroup more: the CTA's padding warp (its workers' warps short of whole
     warpgroups: None), else the gated producer's second warp (its index: it
-    runs on one of its two, polling no tagged words); else the config is
-    invalid."""
+    runs on one of its two, polling no tagged words); else none
+    (``ReleasesInline``: the kernel regenerates with the releases inline, its
+    warps and registers as they were)."""
     if sum(w for w, _ in workers) % 4:
         return None
     gated = f"producer{_GATED}"
@@ -1064,11 +1066,10 @@ def _publisher_warp(
         why = f"the gated producer runs on {workers[donor][0]} warp(s)"
         if polls[donor]:
             why += " polling tagged words"
-    raise exc.InvalidConfig(
-        "cross_loop_async_release: the publisher takes the CTA's padding warp, "
-        "else the gated producer's second warp (of 2, polling no tagged words); "
-        f"here the workers' warps {[w for w, _ in workers]} fill whole "
-        f"warpgroups and {why}"
+    raise ReleasesInline(
+        "the publisher takes the CTA's padding warp, else the gated producer's "
+        "second warp (of 2, polling no tagged words); here the workers' warps "
+        f"{[w for w, _ in workers]} fill whole warpgroups and {why}"
     )
 
 
@@ -1164,7 +1165,7 @@ _TASKS, _TASK_FULL, _TASK_EMPTY, _TASK_STEP = (
 _TASK_DEPTH = "_helion_task_S"
 # The claiming producer's ring steps when it put its last ticket (``task_pace``).
 _TASK_MARK = "_helion_task_mark"
-# The ring of asynchronous releases (``cross_loop_async_release``): its counter
+# The ring of asynchronous releases (``release_post``): its counter
 # words, barriers, count of posts and the body's step, ``_RELEASE_DEPTH`` posts.
 _RELEASE_WORDS, _RELEASE_FULL, _RELEASE_EMPTY, _RELEASE_COUNT, _RELEASE_STEP = (
     f"_helion_release{k}" for k in ("_words", "_full", "_empty", "_count", "_step")
@@ -3499,7 +3500,7 @@ class RingLowering:
     # -- the ring kernel
 
     def release_post(self, word: str, ptrs: str, world: int, lanes: int) -> ast.stmt:
-        """``cross_loop_async_release``: the body's post of a keyed peer release
+        """The body's post of a keyed peer release
         (``word``: its counter word in the ``ptrs`` table, added on ``world``
         ranks over ``lanes``), which the publisher partition issues."""
         assert self.releases in (None, (ptrs, world, lanes))
@@ -3900,11 +3901,6 @@ class RingLowering:
         body.body = _without_waits(_without_mma(body.body, mma), df, frozenset())
         roles = [role for role, _ in slices]
         publisher = None
-        if self.releases is None and df.config.config.get("cross_loop_async_release"):
-            raise exc.InvalidConfig(
-                "cross_loop_async_release: this kernel's ring body issues no "
-                "keyed peer release"
-            )
         if self.releases is not None:
             polls = [bool(_ring_calls(p, "tagged_load")) for p in partitions]
             if (donor := _publisher_warp(workers, roles, polls)) is not None:
@@ -7049,6 +7045,8 @@ class GluonRegeneration(RetryPolicy):
       short, they merge per row class (``env.acc_merged``); still short, or
       where no merge holds them, the per-step dots issue from the body
       (``env.acc_steps_body``) and the rest merge again.
+    - Keyed peer releases whose publisher finds no free warp
+      (``ReleasesInline``) issue inline from the body (``env.releases_inline``).
 
     Each fires at most once per ``generate_ast`` call (its repair switches off
     what raised it), ``AccRingsShort`` at most four times (step groups off,
@@ -7058,6 +7056,7 @@ class GluonRegeneration(RetryPolicy):
 
     signals: tuple[type[BaseException], ...] = (
         AccRingsShort,
+        ReleasesInline,
         RingFallback,
         RingFillFallback,
         RingShareFallback,
@@ -7075,6 +7074,7 @@ class GluonRegeneration(RetryPolicy):
             env.acc_groups_disabled,
             env.acc_merged,
             env.acc_steps_body,
+            env.releases_inline,
         )
         try:
             yield
@@ -7087,6 +7087,7 @@ class GluonRegeneration(RetryPolicy):
                 env.acc_groups_disabled,
                 env.acc_merged,
                 env.acc_steps_body,
+                env.releases_inline,
             ) = saved
 
     def repair(
@@ -7118,6 +7119,12 @@ class GluonRegeneration(RetryPolicy):
                 return None
             log.info("gluon ring shared slots disabled: %s", signal)
             env.ring_shares_disabled = str(signal) or "rejected"
+            return config
+        if isinstance(signal, ReleasesInline):
+            if env.releases_inline:
+                return None
+            log.info("gluon ring releases inline: %s", signal)
+            env.releases_inline = str(signal) or "no free warp"
             return config
         if isinstance(signal, RingFillFallback):
             if env.ring_fills_disabled:
@@ -7170,11 +7177,6 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
                 "cross_loop_mma_issue",
                 "dot issue",
                 bool(config.get("cross_loop_mma_issue")),
-            ),
-            (
-                "cross_loop_async_release",
-                "publisher of keyed peer releases",
-                bool(config.get("cross_loop_async_release")),
             ),
         ):
             if given:
