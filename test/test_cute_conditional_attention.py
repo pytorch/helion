@@ -94,7 +94,9 @@ def test_conditional_attention_prefix_contract_and_capacity(tmp_path):
             assert len(regions.regions) == 8
             assert len(regions.branches) == 6
             assert len(regions.carries) == 3
-            assert len(regions.unjoined) == 21
+            # Names bound in one branch only are not branch outputs, so no
+            # output goes unjoined.
+            assert len(regions.unjoined) == 0
             result["region_certificate"] = {
                 "regions": len(regions.regions),
                 "branch_joins": len(regions.branches),
