@@ -561,6 +561,15 @@ class _Operand:
     #: threadgroup tile whose fragment loads widen them
     #: (``fragment_mma.can_stage``).
     widened: View | None = None
+    #: The float32 device view a 16-bit operand rounds (``x.to(float16)``,
+    #: each element to nearest even, :func:`_narrowed_view`).  The fragment
+    #: lowering holds the operand as that view (``view``), rounding each
+    #: element as a lane reads it or as the threads copy it into a tile
+    #: (``fragment_mma``); MPP stages the operand, and a grid run reads the
+    #: view instead, rounding each element as a lane reads it
+    #: (``mpp_registers``).  On a staged operand (MPP's, or a view
+    #: :func:`_order_memory` stages again) it is that record alone.
+    narrowed: View | None = None
     #: A load before its loop: the view a pass that reads invariant loads at
     #: the op takes instead (:func:`_invariant_view`), on a staged operand,
     #: or, on a view, the view such a pass takes.
@@ -598,6 +607,13 @@ class MppGroup:
     #: Values the op updates in place: a reader other than the update needs a
     #: snapshot taken where the value is defined.
     old: set[Node] = dataclasses.field(default_factory=set)
+    #: The computed lhs a fragment group falls back to from the float32 view
+    #: its lhs rounds (``_Operand.narrowed``), where that view transposes the
+    #: group (:func:`_keep_rows`); None where it doesn't, or can't be.
+    computed_lhs: _Operand | None = None
+    #: Whether something besides the group's element loops reads its result
+    #: (:func:`_reads_result`).
+    reads_result: bool = False
     #: The current values: the op's result and each level's exit.
     cur: set[Node] = dataclasses.field(default_factory=set)
     #: ``(value, user)`` pairs that pass the storage along.
@@ -1301,6 +1317,7 @@ def _operand(
     invariant_views: bool = False,
     nibbles: bool = False,
     left: _Operand | None = None,
+    narrow: bool = False,
 ) -> _Operand:
     """A device view when the operand is one, else staged.  The threads
     compute a staged operand in the Scalar layout, one element per block
@@ -1317,7 +1334,9 @@ def _operand(
     (:func:`_invariant_view`).  With ``nibbles`` (a right operand, on MPP's
     cooperative ops, beside the left operand ``left``), 4-bit codes
     unpacked from bytes along K are the 4-bit view of the bytes
-    (:func:`_nibble_view`)."""
+    (:func:`_nibble_view`).  A staged 16-bit operand that rounds a float32
+    view (:func:`_narrowed_view`) records the view (``narrowed``), and is
+    that view with ``narrow`` (the fragment lowering)."""
     try:
         view = _view(node, dims, batch, graphs)
     except _NotAView as not_a_view:
@@ -1332,6 +1351,9 @@ def _operand(
         widened = _widened_view(node, dims, batch, graphs)
         if widened is not None and widen and _few_rows(widened):
             return _Operand(val.dtype, widened, few_rows=True)
+        narrowed = _narrowed_view(node, dims, batch, graphs)
+        if narrowed is not None and narrow:
+            return _Operand(val.dtype, narrowed, narrowed=narrowed)
         if val.dtype not in _OPERAND_DTYPES:
             raise metal_unsupported(f"an MPP operand of dtype {val.dtype}") from None
         invariant = _invariant_view(node, dims, batch, graphs)
@@ -1345,7 +1367,11 @@ def _operand(
             name, strided = not_a_view.strides
             seen[name] = tuple(sorted({*seen.get(name, ()), *strided}))
         return _Operand(
-            val.dtype, widened=widened, invariant=invariant, odd_codes=odd_codes
+            val.dtype,
+            widened=widened,
+            narrowed=narrowed,
+            invariant=invariant,
+            odd_codes=odd_codes,
         )
     return _Operand(view.tensor.dtype, view)
 
@@ -1432,17 +1458,51 @@ def _widened_view(
 ) -> View | None:
     """The 16-bit device view a float32 operand widens (``x.to(float32)``),
     exactly, or None."""
+    return _converted_view(
+        node, (torch.float32,), (torch.float16, torch.bfloat16), dims, batch, graphs
+    )
+
+
+def _narrowed_view(
+    node: Node,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    batch: int | None,
+    graphs: Graphs,
+) -> View | None:
+    """The float32 device view a 16-bit operand rounds (``x.to(float16)``),
+    or None.  Only a view over tiles (or ``:`` slices): a view's element
+    past its extent reads 0, which along a ``base + hl.arange`` dim is the
+    tensor's end or the load's bound, where the computed operand is 0 past
+    its K loop's end (the run's ``k_live``)."""
+    view = _converted_view(
+        node, (torch.float16, torch.bfloat16), (torch.float32,), dims, batch, graphs
+    )
+    if view is None or any(
+        d.iota is not None or d.base is not None or d.bound is not None or d.factor != 1
+        for d in view.dims
+    ):
+        return None
+    return view
+
+
+def _converted_view(
+    node: Node,
+    to: tuple[torch.dtype, ...],
+    of: tuple[torch.dtype, ...],
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    batch: int | None,
+    graphs: Graphs,
+) -> View | None:
+    """The device view of a dtype in ``of`` that ``node`` converts to a dtype
+    in ``to``, or None."""
     val = node.meta["val"]
-    if node.target not in WIDENING or val.dtype != torch.float32:
+    if node.target not in CONVERSIONS or val.dtype not in to:
         return None
     source = node.args[0]
     if not isinstance(source, Node):
         return None
     source_val = source.meta.get("val")
-    if not isinstance(source_val, torch.Tensor) or source_val.dtype not in (
-        torch.float16,
-        torch.bfloat16,
-    ):
+    if not isinstance(source_val, torch.Tensor) or source_val.dtype not in of:
         return None
     try:
         return _view(source, dims, batch, graphs)
@@ -1450,8 +1510,8 @@ def _widened_view(
         return None
 
 
-#: Conversions whose result holds its input's values exactly.
-WIDENING = (
+#: The ops of a dtype conversion (``x.to(dtype)``).
+CONVERSIONS = (
     torch.ops.prims.convert_element_type.default,
     torch.ops.aten._to_copy.default,
 )
@@ -2111,6 +2171,7 @@ def _plan_matmuls(
                 invariant_views=views,
                 nibbles=nibbles,
                 take_links=fragment is None and matmul.target in ATEN_MATMULS,
+                narrow=fragment is not None and fragment.narrow,
             )
         else:
             group = _plan_full_k(
@@ -2121,6 +2182,7 @@ def _plan_matmuls(
                 widen,
                 views,
                 nibbles,
+                narrow=fragment is not None and fragment.narrow,
             )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
@@ -2169,6 +2231,10 @@ def _plan_matmuls(
             _classify_partner_uses(plan, known)
         else:
             fragment.plan_lines(plan, known)
+            # Before any planning reads a group's orientation: the line
+            # planner reads none (``fragment_lines.line_rows`` checks it at
+            # codegen), and narrowing is off under sharing.
+            _keep_rows(plan)
             # A fragment group's accumulator elements sit at fixed lane slots
             # of its grid, so an element-wise op over two groups of one
             # layout reads both at one slot, as a fold's update reads its
@@ -2554,12 +2620,15 @@ def _plan_group(
     invariant_views: bool = False,
     nibbles: bool = False,
     take_links: bool = False,
+    narrow: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``take_links``: whether the matmuls chained ahead of it on
     its accumulator (:func:`_chain_links`) join it as links, whose first
     acc then is the group's; ``widen``: whether a fragment group may read a few-row
-    activation as the 16-bit view it widens (:func:`_widen`).  ``defer_vecs``
+    activation as the 16-bit view it widens (:func:`_widen`); ``narrow``:
+    whether its operands may be the float32 views they round
+    (:func:`_operand`).  ``defer_vecs``
     (a fragment plan, or an MPP plan with lines) leaves the update's
     operands that no element recomputes unstaged, in ``pending_vecs``: they
     may be row values ``fragment_lines`` keeps in registers.  ``invariant_views``: see
@@ -2604,7 +2673,13 @@ def _plan_group(
     if not (isinstance(fill, (int, float)) and math.isfinite(fill)):
         seed = _scalar_seed(outer, m, n, batch, graphs)
     lhs_operand = _operand(
-        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+        lhs,
+        ((m, 1), kdim),
+        batch,
+        graphs,
+        _widen(widen, rhs, graphs),
+        invariant_views,
+        narrow=narrow,
     )
     group = MppGroup(
         gid,
@@ -2625,6 +2700,7 @@ def _plan_group(
                 invariant_views=invariant_views,
                 nibbles=nibbles,
                 left=lhs_operand,
+                narrow=narrow,
             ),
         ),
         k_factor=kdim[1],
@@ -2658,6 +2734,19 @@ def _plan_group(
     group.plumbing.add((group.upd or acc, ops[0]))
     group.plumbing |= set(itertools.pairwise(ops))
     _classify_uses(group, graphs)
+    if narrow:
+        _note_rows(
+            group,
+            graphs,
+            lambda: _operand(
+                lhs,
+                ((m, 1), kdim),
+                batch,
+                graphs,
+                _widen(widen, rhs, graphs),
+                invariant_views,
+            ),
+        )
     return group
 
 
@@ -2991,12 +3080,14 @@ def _plan_full_k(
     widen: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
+    narrow: bool = False,
 ) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
     the op emits itself.  Also a matmul with no acc in the loop over its
     tiled K (:func:`_tile_product_k`): one op per K tile, from zeros.
-    ``invariant_views``: see :func:`plan_mpp_matmuls`."""
+    ``invariant_views``: see :func:`plan_mpp_matmuls`; ``widen`` and
+    ``narrow``: see :func:`_plan_group`."""
     acc, lhs, rhs = matmul_operands(matmul)
     m, n, kdim, batch = _mnk(matmul, k_block)
     seed = acc
@@ -3019,7 +3110,13 @@ def _plan_full_k(
         matmul.replace_input_with(acc, seed)
         acc = seed
     lhs_operand = _operand(
-        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+        lhs,
+        ((m, 1), kdim),
+        batch,
+        graphs,
+        _widen(widen, rhs, graphs),
+        invariant_views,
+        narrow=narrow,
     )
     group = MppGroup(
         gid,
@@ -3040,6 +3137,7 @@ def _plan_full_k(
                 invariant_views=invariant_views,
                 nibbles=nibbles,
                 left=lhs_operand,
+                narrow=narrow,
             ),
         ),
         batch_block=batch,
@@ -3048,7 +3146,84 @@ def _plan_full_k(
     _storage(group, acc)
     group.recomputable = Recomputable(group, graphs)
     _classify_uses(group, graphs)
+    if narrow:
+        _note_rows(
+            group,
+            graphs,
+            lambda: _operand(
+                lhs,
+                ((m, 1), kdim),
+                batch,
+                graphs,
+                _widen(widen, rhs, graphs),
+                invariant_views,
+            ),
+        )
     return group
+
+
+def _note_rows(
+    group: MppGroup, graphs: Graphs, computed: Callable[[], _Operand]
+) -> None:
+    """Record whether something besides the group's element loops reads its
+    result (:func:`_reads_result`), and, where its lhs is the float32 view
+    it rounds (``_Operand.narrowed``) beside a computed rhs, which
+    transposes the group (``fragment_mma.transposed``: its accumulator's
+    rows then hold N), the computed lhs ``computed()`` builds, as a plan
+    without such views builds it (:func:`_keep_rows`)."""
+    group.reads_result = _reads_result(group, graphs)
+    lhs, rhs = group.lhs, group.rhs
+    if (
+        lhs.view is None
+        or lhs.narrowed is None
+        or not rhs.staged
+        or group.k_factor != 1
+    ):
+        return
+    try:
+        group.computed_lhs = computed()
+    except exc.BackendUnsupported:
+        # Then a plan without such views refuses the group anyway.
+        group.computed_lhs = None
+
+
+def _reads_result(group: MppGroup, graphs: Graphs) -> bool:
+    """Whether something besides the group's element loops reads its
+    result: what :func:`_finalize` materializes, or what later planning
+    takes from its rows (a reduction's row values, another matmul's
+    operand, a partner's element-wise op, a fold, a carried seed)."""
+    keep = group.cur | group.derived | set(group.stores) | set(group.update)
+    for node in group.old | group.cur | group.derived:
+        for user in node.users:
+            if not (
+                (node, user) in group.plumbing
+                or user in keep
+                or user.target is torch.ops.aten.sym_size.int
+                or (user.op == "output" and not _live_exit(node, user, graphs))
+            ):
+                return True
+    return False
+
+
+def _keep_rows(plan: MppPlan) -> None:
+    """Plan every fragment group's lhs that its float32 view would transpose
+    computed, as before such views were read (:func:`_note_rows`), when the
+    kernel holds row values (``fragment_lines.plan_lines``' lines, whether
+    or not they read a matmul's result) or some group's result is read
+    besides by its element loops: the fragment forms that take values over
+    a group's rows (lines, chains, partners, folds, carried seeds) need
+    every group over those rows untransposed (``fragment_lines.line_rows``,
+    ``fragment_mma.check_fragment_group``)."""
+    groups = list(plan.by_matmul.values())
+    if (
+        plan.lines
+        or plan.line_seeds
+        or plan.line_reds
+        or any(g.reads_result for g in groups)
+    ):
+        for group in groups:
+            if group.computed_lhs is not None:
+                group.lhs = group.computed_lhs
 
 
 def _plan_fold(
@@ -4150,7 +4325,7 @@ def _operand_key(
 ) -> tuple[object, ...] | None:
     """What decides how the group's op takes an operand, whichever way
     codegen takes it: a view's dtype, dims and strides (the descriptor's
-    transposes); a computed operand's dtype, widened view and K-major
+    transposes); a computed operand's dtype, widened or narrowed view and K-major
     staging (``_Operand.k_major``: the descriptor reads such a tile
     transposed), and under register runs what decides theirs
     (``RegisterLowering.operand_key``).
@@ -4184,6 +4359,7 @@ def _operand_key(
             view.strides,
             operand.few_rows,
             view.nibbles,
+            operand.narrowed is not None,
         )
     if (
         loop is None
@@ -4191,12 +4367,13 @@ def _operand_key(
         or not _reloaded(node, loop, graphs)
     ):
         return None
-    widened = operand.widened
+    widened, narrowed = operand.widened, operand.narrowed
     key: tuple[object, ...] = (
         operand.dtype,
         None
         if widened is None
         else (widened.tensor.dtype, widened.positions, widened.strides),
+        None if narrowed is None else (narrowed.positions, narrowed.strides),
         operand.few_rows,
         # The descriptor reads a K-major tile transposed.
         operand.k_major,

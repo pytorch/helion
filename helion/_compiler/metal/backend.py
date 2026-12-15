@@ -1592,7 +1592,17 @@ class MetalBackend(Backend):
                     fragment_graphs, set(), FragmentLowering(hoist=True)
                 )
             except exc.BackendUnsupported:
-                plan = None
+                # Reading rounded float32 loads as views must not cost a
+                # kernel the fragment search it had with them computed.
+                fragment_graphs = [i.copy() for i in device_ir.graphs]
+                try:
+                    plan = plan_mpp_matmuls(
+                        fragment_graphs,
+                        set(),
+                        FragmentLowering(hoist=True, narrow=False),
+                    )
+                except exc.BackendUnsupported:
+                    plan = None
             splits = plan is not None and split_refusal(plan, fragment_graphs) is None
             # Register runs exist under an MPP config only, whose plan decides
             # whether their K loops split (``mpp_registers.register_split``),
@@ -1611,8 +1621,27 @@ class MetalBackend(Backend):
                 register_runs = all(
                     takes_register_runs(g, mpp, known) for g in mpp.by_matmul.values()
                 )
+            # The plan with every rounded float32 load computed
+            # (``FragmentLowering.narrow``), where this plan reads some as
+            # the views they round: a config that splits the grid rows takes
+            # it, so the row and share facts come from it, and so do the K
+            # loops' stage slots, which count as they did before views were
+            # read so.
+            row_plan, row_graphs = plan, fragment_graphs
+            if plan is not None and any(
+                o.view is not None and o.narrowed is not None
+                for g in plan.by_matmul.values()
+                for o in (g.lhs, g.rhs)
+            ):
+                row_graphs = [i.copy() for i in device_ir.graphs]
+                try:
+                    row_plan = plan_mpp_matmuls(
+                        row_graphs, set(), FragmentLowering(hoist=True, narrow=False)
+                    )
+                except exc.BackendUnsupported:
+                    row_plan = None
             row_splits = (
-                plan is not None and row_split_refusal(plan, fragment_graphs) is None
+                row_plan is not None and row_split_refusal(row_plan, row_graphs) is None
             )
             free = free_arange_blocks()
         # The MPP matmuls that stage an operand per K tile, which the staged
@@ -1706,8 +1735,10 @@ class MetalBackend(Backend):
         # hoisted one, which loads per lane where hoisting is off).
         bounds = _loop_bounds(device_ir)
 
+        pipe_groups = groups if row_plan is None else list(row_plan.by_matmul.values())
+
         def tiles_pipe(block: int) -> bool:
-            runs = [g for g in groups if g.k_block == block]
+            runs = [g for g in pipe_groups if g.k_block == block]
             return all(
                 any(can_stage(g, side) for side in (0, 1))
                 and all(
@@ -1721,7 +1752,10 @@ class MetalBackend(Backend):
         tile_pipes = {b for b in carried - known if tiles_pipe(b)}
         # The row block and its static extent, which an op over it cuts the
         # block to (``mpp_matmul.op_dims``).
-        rows = row_block(plan) if row_splits else None
+        rows = None
+        if row_splits:
+            assert row_plan is not None
+            rows = row_block(row_plan)
         row_extent = (
             None
             if rows is None
@@ -1759,11 +1793,15 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     for side in (0, 1)
                 ),
-                fragment_sharing=any(can_share(g) for g in plan.by_matmul.values()),
-                fragment_share_rows=_share_rows(plan),
-                fragment_share_tiles=tuple(
+                # Sharing needs split rows (``metal_fragment_share``).
+                fragment_sharing=row_plan is not None
+                and any(can_share(g) for g in row_plan.by_matmul.values()),
+                fragment_share_rows=None if row_plan is None else _share_rows(row_plan),
+                fragment_share_tiles=()
+                if row_plan is None
+                else tuple(
                     (g.n_block, None if whole_k(g) else g.k_block, g.k_factor)
-                    for g in plan.by_matmul.values()
+                    for g in row_plan.by_matmul.values()
                 ),
                 tile_pipelined_loops=frozenset(tile_pipes),
                 fragment_hoists=any(
@@ -2067,6 +2105,8 @@ class MetalBackend(Backend):
                 FragmentLowering(
                     hoist=metal_fragment_hoist(config),
                     share=metal_fragment_share(config),
+                    narrow=metal_fragment_row_split(config) == 1
+                    and not metal_fragment_share(config),
                 )
                 if metal_matmul(config) == "fragment"
                 else None,

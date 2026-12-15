@@ -63,6 +63,72 @@ def k_from_16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def narrowed_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x @ w.T for a float32 x rounded at each tile to w's 16-bit dtype
+    (``x.to(w.dtype)``), which the fragment lowering reads as the float32
+    view it rounds (``mpp_matmul._Operand.narrowed``); a float32 result."""
+    m, k = x.size()
+    n = w.size(0)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k].to(w.dtype), w[tile_n, tile_k].T)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def narrowed_codes_mm(
+    x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """x @ (codes * scales[:, None]).T: int8 codes scaled per row in the
+    scales' 16-bit dtype, beside a float32 x rounded to that dtype, whose
+    view the transposed fragment group (``fragment_mma.transposed``) and
+    MPP's grid run (``mpp_registers._grid_layout``) read as they read a
+    16-bit x; a float32 result."""
+    m, k = x.size()
+    n = codes.size(0)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            w = codes[tile_n, tile_k].to(scales.dtype) * scales[tile_n, None]
+            acc = torch.addmm(acc, x[tile_m, tile_k].to(scales.dtype), w.T)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def narrowed_offset_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x[:, kx - k:] @ w.T, x's K read at an offset (``tile_k.index + kx -
+    k``) and rounded to w's 16-bit dtype: a view along a dim other than a
+    tile (or a ``:`` slice) stays a computed operand
+    (``mpp_matmul._narrowed_view``)."""
+    m, kx = x.size()
+    n, k = w.size()
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            xs = x[tile_m, tile_k.index + (kx - k)].to(w.dtype)
+            acc = torch.addmm(acc, xs, w[tile_n, tile_k].T)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+def narrowed_reference(args: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """:func:`narrowed_mm`'s (two arguments) or :func:`narrowed_codes_mm`'s
+    (three) result in float64 from x rounded as the kernel rounds it."""
+    if len(args) == 2:
+        x, w = args
+        return x.cpu().to(w.dtype).double() @ w.cpu().double().T
+    x, codes, scales = (a.cpu() for a in args)
+    w = codes.to(scales.dtype) * scales[:, None]
+    return x.to(scales.dtype).double() @ w.double().T
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def nvfp4_rows(x: torch.Tensor, wq: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """nvfp4 x @ W.T: an E2M1 code (nibble k % 8 of word k // 8) through
     half bits, times its E4M3 group scale; bf16 result."""
