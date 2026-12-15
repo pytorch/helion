@@ -11,7 +11,10 @@ C entry point launches the kernel on a CUDA stream, and what every call must
 match (a :class:`CuteKernelExport`): of fixed shapes, or by ranges of one
 runtime size M given :func:`symbolic_arguments`.  The program links the
 objects with the CUDA runtime forwards :func:`build_cuda_runtime_forwards`
-builds.
+builds.  A C++ program calls an export through the checked launcher
+:meth:`CuteKernelExport.write_c_launcher` writes; a C program calls each
+launch's entry point itself, after the checks :meth:`CuteKernelExport.check`
+makes.
 
 ``import helion`` does not import this module; the CuTe DSL is imported when
 a launch is compiled, not when the module is imported.  See the experimental
