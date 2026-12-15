@@ -504,9 +504,10 @@ def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
         ),
         "",
         (
-            f"Pins: Helion {req['helion_head']}; hub {pins.HUB['url']} at {pins.HUB['commit']}; "
-            f"llama.cpp {pins.LLAMA_CPP['tag']} ({pins.LLAMA_CPP['commit'][:9]}, Metal); "
-            f"transformers {pins.VERSIONS['transformers']}, kernels {pins.VERSIONS['kernels']}; "
+            f"Pins: Helion {req['helion_head']}; hub {settings['hub']['url']} at "
+            f"{settings['hub']['commit']}; llama.cpp {settings['llama_cpp']['tag']} "
+            f"({settings['llama_cpp']['commit'][:9]}, Metal); transformers "
+            f"{settings['versions']['transformers']}, kernels {settings['versions']['kernels']}; "
             f"mlx-lm and MLX as Tracks 1-3. Stock Transformers is absent: {STOCK_ABSENT}."
         ),
         "",
@@ -614,6 +615,14 @@ def check_notes(checks: list[dict[str, Any]], settings: dict[str, Any]) -> list[
     """What the check's numbers rest on, for the report beside its table: the definition gate,
     the KL estimator, and which precision each path's numbers show."""
     chip = settings.get("chip") or ""
+    float16 = settings["hub"].get("gguf_float16_activations")
+    hub_gguf = (
+        ""
+        if float16 is None or not any(c["reference"] == "llamacpp" for c in checks)
+        else ": GGUF linears take float16 activations past 16 rows"
+        if float16
+        else ": GGUF linears take float32 operands"
+    )
     m5 = (
         "pass activations to matmul2d as float with relaxed precision, which the hardware "
         "truncates to a 10-bit mantissa (round toward zero, float32's exponent range; a probe of "
@@ -654,7 +663,7 @@ def check_notes(checks: list[dict[str, Any]], settings: dict[str, Any]) -> list[
                 else ""
             )
             + "; Transformers + Helion's is the default of the pinned hub "
-            f"({settings['hub']['commit'][:9]})."
+            f"({settings['hub']['commit'][:9]}{hub_gguf})."
         ),
     ]
 

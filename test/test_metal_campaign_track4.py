@@ -390,6 +390,28 @@ class TestCheck(unittest.TestCase):
         got = engines.compare(engines.kld_logprobs(stored(other), lp.shape[1]), lp)
         self.assertAlmostEqual(got["kl_mean"] / true, 1.0, delta=0.05)
 
+    def test_dense_rows(self) -> None:
+        # A packed embedding's rows by transformers' unpacking of the gathered blocks: the
+        # rows of the whole table unpacked, in the ids' order and shape.  Only where
+        # transformers (with its GGUF integration) is installed, as the Track 4 venv has it.
+        dequant = pytest.importorskip("transformers.integrations.gguf.dequant")
+        utils = pytest.importorskip("transformers.integrations.gguf.utils")
+        GgufEmbedding = utils.GgufEmbedding
+
+        q8_0 = 8  # blocks of 32 int8 values after a float16 scale
+        table = GgufEmbedding(5, 64, q8_0)
+        gen = torch.Generator().manual_seed(0)
+        blocks = torch.randint(-127, 128, (5, 2, 34), generator=gen).to(torch.int8)
+        blocks = blocks.view(torch.uint8)
+        scales = torch.rand(5, 2, generator=gen).to(torch.float16).view(torch.uint8)
+        blocks[:, :, :2] = scales.view(5, 2, 2)
+        table.weight.data = blocks.reshape(5, 68)
+        ids = torch.tensor([[3, 0], [4, 3]])
+        whole = dequant.dequantize(table.weight.data, q8_0, torch.float32).reshape(
+            5, 64
+        )
+        torch.testing.assert_close(engines.dense_rows(table, ids), whole[ids])
+
     def test_unpack_affine(self) -> None:
         # mlx's layout: eight 4-bit codes per uint32, the first in the low bits; one scale
         # and bias per group of 64 inputs.
@@ -440,17 +462,18 @@ class TestLinearInputs(unittest.TestCase):
         self.assertEqual(other.result()["max"], float("inf"))
 
     def test_float16_operands(self) -> None:
-        # A model computed in float16, or GGUF linears on a hub that rounds to float16 there;
-        # not a bfloat16 mlx checkpoint, nor GGUF linears at this pin.
+        # A model computed in float16, or GGUF linears on a hub that rounds their activations
+        # to float16 there; not a bfloat16 mlx checkpoint, nor GGUF linears on a hub that
+        # keeps float32 operands.
         mlx = pins.CHECKPOINTS["qwen35-27b-mlx4"]
         gguf = pins.CHECKPOINTS["llama31-8b-gguf"]
         self.assertTrue(engines.float16_operands(mlx, "torch.float16"))
         self.assertFalse(engines.float16_operands(mlx, "torch.bfloat16"))
-        self.assertEqual(
-            engines.float16_operands(gguf, "torch.float32"), pins.HUB_GGUF_FLOAT16
-        )
         with patch.object(pins, "HUB_GGUF_FLOAT16", True):
             self.assertTrue(engines.float16_operands(gguf, "torch.float32"))
+            self.assertFalse(engines.float16_operands(mlx, "torch.bfloat16"))
+        with patch.object(pins, "HUB_GGUF_FLOAT16", False):
+            self.assertFalse(engines.float16_operands(gguf, "torch.float32"))
 
     def test_record_merges_the_fills(self) -> None:
         # The record: the largest input over the prefill path and the fills; the coverage of the
@@ -515,9 +538,10 @@ def _run_dir(test: unittest.TestCase, name: str, rounds: int, **over: object) ->
                 "reps": 3,
             },
             "checkpoints": {},
-            "llama_cpp": pins.LLAMA_CPP,
-            "hub": pins.HUB,
-            "versions": pins.VERSIONS,
+            # Pins of another run than the checkout's: the report names the run's.
+            "llama_cpp": {**pins.LLAMA_CPP, "tag": "b99999", "commit": "1" * 40},
+            "hub": {**pins.HUB, "commit": "2" * 40},
+            "versions": {**pins.VERSIONS, "transformers": "9.9.9", "kernels": "8.8.8"},
             "text": pins.TEXT,
         },
     )
@@ -681,6 +705,12 @@ class TestReduction(unittest.TestCase):
         self.assertIn("| Llama-3.1-8B Q4_K_M | 255 | 0 | 100.0% |", summary["markdown"])
         self.assertTrue((out / "report" / "t4_cells.csv").exists())
         self.assertIn("| Llama-3.1-8B Q4_K_M | pp512 |", summary["markdown"])
+        # The run's pins, not the checkout's.
+        self.assertIn(
+            f"at {'2' * 40}; llama.cpp b99999 (111111111, Metal); transformers 9.9.9, "
+            "kernels 8.8.8;",
+            summary["markdown"],
+        )
 
     def test_mlx_definition(self) -> None:
         # mlx-lm's definition is checked with its model cast to float32: a bfloat16 checkpoint
@@ -821,6 +851,29 @@ class TestReduction(unittest.TestCase):
             "(Apple M5 Max): llama.cpp's matrix kernels pass activations to matmul2d",
             m5,
         )
+        commit = pins.HUB["commit"][:9]
+        self.assertIn(
+            f"default of the pinned hub ({commit}: GGUF linears take float16 activations "
+            "past 16 rows).",
+            m5,
+        )
+        off = {
+            "hub": {**pins.HUB, "gguf_float16_activations": False},
+            "chip": "Apple M5 Max",
+        }
+        self.assertIn(
+            f"({commit}: GGUF linears take float32 operands).",
+            reduction.check_notes(checks, off)[-1],
+        )
+        unstated = {
+            k: v for k, v in pins.HUB.items() if k != "gguf_float16_activations"
+        }
+        self.assertIn(
+            f"default of the pinned hub ({commit}).",
+            reduction.check_notes(checks, {"hub": unstated, "chip": "Apple M5 Max"})[
+                -1
+            ],
+        )
         m4 = reduction.check_notes(checks, {**hub, "chip": "Apple M4 Max"})[-1]
         self.assertIn(
             "(Apple M4 Max): llama.cpp's matrix kernels stage activations as half;", m4
@@ -942,13 +995,14 @@ class TestReduction(unittest.TestCase):
             "than 16 rows, >= 30000 (float16 activations)",
         )
 
-        # float32 operands (the pinned hub's GGUF linears, or a bfloat16 model): no limit.
-        def float32_operands(rec: dict) -> dict:
+        # Operands that are not float16 (GGUF linears on a hub that keeps float32, or a
+        # bfloat16 model, whose range is float32's): no range limit.
+        def not_float16(rec: dict) -> dict:
             rec = large_input(rec)
             rec["result"]["linear_inputs"]["float16"] = False
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": float32_operands})
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": not_float16})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "ok")
 

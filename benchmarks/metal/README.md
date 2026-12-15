@@ -113,7 +113,7 @@ are in `campaign/supervisor.py` and in the report).
    ```bash
    uv pip install transformers==5.27.0 kernels==0.19.1 gguf==0.19.0 accelerate==1.16.0 cmake ninja
    git clone https://github.com/aditvenk/transformers-helion-kernels-hub ../transformers-helion-kernels-hub
-   git -C ../transformers-helion-kernels-hub checkout b58b9615a75ffe8a0bb43d580893798bfa9a8eb0
+   git -C ../transformers-helion-kernels-hub checkout fe9781317a7123455c9dc92d84894dc953af8076
    uv pip install --no-deps -e ../transformers-helion-kernels-hub   # builds its kernels from the clone
    git clone --branch b13311 https://github.com/ggml-org/llama.cpp ../llama.cpp
    (cd ../llama.cpp && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON \
@@ -307,12 +307,19 @@ python -m benchmarks.metal.campaign.track3 reduce OUT/t3 --to OUT/report
 Each checkpoint runs in Transformers 5.27 with the Helion kernels of
 [transformers-helion-kernels-hub](https://github.com/aditvenk/transformers-helion-kernels-hub)
 (Hugging Face Kernels Hub packages; `helionize()` with its defaults: Helion's
-linears, gated MLPs, RMSNorms, attention and gated delta net, and an in-place
-KV cache, float16 for the GGUF checkpoints and in the model's dtype for the
-mlx ones), and in the engine whose format it
-is, reading the same bytes. Transformers computes a GGUF model in float32 (as
-it loads one; the cache keeps keys and values in float16, as llama.cpp's
-does), with what its GGUF loading drops added back as llama.cpp computes it
+linears, gated MLPs, RMSNorms, RoPE, attention and gated delta net, an
+in-place KV cache, float16 for the GGUF checkpoints and in the model's dtype
+for the mlx ones, and the last layer's prefill work for the kept positions
+only, below), and in the engine whose format it is, reading the same bytes.
+Transformers computes a GGUF model in float32 (as it loads one; the cache
+keeps keys and values in float16, as llama.cpp's does), its linears at
+llama.cpp's operand precision per row count (the hub's default: float32 up to
+16 rows, as llama.cpp's matrix-vector kernels; past 16 rows float16
+activations times float16 weights, accumulated in float32, where llama.cpp's
+matrix kernels hold activations to a 10-bit mantissa: the hub rounds them to
+nearest within float16's range, llama.cpp's M5 kernel truncates them within
+float32's range and its M1-M4 kernel rounds them to float16), with what its GGUF
+loading drops added back as llama.cpp computes it
 (the hub's `gguf_archs.complete`: the file's RoPE frequency factors, Llama
 3.1's scaling, and its linear RoPE scaling, Gemma 3's global layers), and an
 mlx 4-bit model in the dtype its scales are stored in (the hub's `load_mlx`
@@ -369,6 +376,22 @@ What is measured, batch 1, as llama-bench defines it for every engine:
   reads its stop condition a step late. The report takes each engine in its
   faster mode (the higher median over the rounds) and gives both.
 
+What each engine leaves out of a prefill, for the positions whose logits it
+drops (all but the last): llama.cpp keeps only the output rows after the last
+layer's attention (`ggml_get_rows`), so the last layer's work after its
+attention (its residual add, norms and FFN), the output norm and the LM head
+run on the last position alone (for Qwen3.5, the last layer's attention
+output gate and projection too);
+mlx-lm's prompt loop evaluates only the KV cache of the positions it caches,
+so the last layer's queries, attention, output projection and MLP, the final
+norm and the LM head never run for them (lazy evaluation); Transformers +
+Helion computes the LM head for the kept position alone (`logits_to_keep`),
+and the hub (008b96b) runs the last decoder layer's work past its attention
+(the residual add, the post-attention norm, the MLP and the second residual
+add, then the final norm) for the kept position alone in Llama-family layers
+(Llama 3.1 here); its attention and output projection run on every position,
+and Gemma 3's and Qwen3.5's layers run in full.
+
 The protocol: per checkpoint, a tune phase (the hub's runtime autotune at
 quick effort over every shape the measurements reach, into the run's own
 cache, without the hub's shipped tables: `HELION_HUB_SHIPPED_CONFIGS=0`, so
@@ -398,7 +421,8 @@ with the reference engine's (top-1 agreement: at least 95 %;
 llama-perplexity's `--kl-divergence-base` files hold llama.cpp's) and both
 with a dense fp32 reference's (top-1 agreement and KL divergence): the
 checkpoint in Transformers with every quantized weight unpacked to float32
-when its linear runs (transformers' GGUF unpacking; mlx's affine formula)
+when its linear or embedding runs (transformers' GGUF unpacking; mlx's affine
+formula)
 and everything in float32, one batched forward per window, so even Qwen3.5
 27B fits a 64 GB Mac. Top-1 agreement compares the full rows; every KL
 divergence sums over the tokens within 16 nats of the largest log probability

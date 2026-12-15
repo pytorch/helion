@@ -9,8 +9,8 @@ ENGINE and PHASE:
   measurements reach), ``time`` (the measurements) or ``check`` (its log probabilities over the
   check's windows, on both paths, against ``--reference`` and ``--dense``);
 - ``dense`` (the dense fp32 reference: the checkpoint in Transformers with every quantized
-  linear unpacked to float32 and multiplied in float32, one batched forward per window):
-  ``dense``;
+  linear and embedding unpacked to float32 and computed in float32, one batched forward per
+  window): ``dense``;
 - ``llamacpp`` and ``mlxlm`` (the reference engines): ``time`` or ``reference`` (their log
   probabilities over the check's windows, on both paths; mlx-lm's also with its model cast to
   float32, one token per call, which checks the model's definition apart from its precision).
@@ -68,6 +68,9 @@ from . import pins
 
 if TYPE_CHECKING:
     import torch
+    from transformers.integrations.gguf.utils import (  # pyrefly: ignore[missing-import]
+        GgufEmbedding,
+    )
     from transformers.integrations.gguf.utils import (  # pyrefly: ignore[missing-import]
         GgufLinear,
     )
@@ -337,8 +340,8 @@ class Transformers:
 
 class Helion(Transformers):
     """Transformers + Helion: the hub's ``helionize()`` with its defaults (Helion's linears,
-    MLPs, norms, attention and gated delta net; the in-place KV cache; float16 KV for float32
-    models)."""
+    MLPs, norms, RoPE, attention and gated delta net; the in-place KV cache; float16 KV for
+    float32 models; the last layer's work past attention for the kept positions only)."""
 
     def __init__(self, checkpoint: pins.Checkpoint) -> None:
         super().__init__(checkpoint)
@@ -571,10 +574,26 @@ class Helion(Transformers):
             return time.perf_counter() - t0
 
 
+def dense_rows(self: GgufEmbedding, input_ids: torch.Tensor) -> torch.Tensor:
+    """A packed GGUF embedding's rows for ``input_ids`` in float32, by transformers' own
+    unpacking of the gathered blocks (the dense reference's ``GgufEmbedding.forward``: the
+    hub's stand-in would look them up with Helion's row kernels)."""
+    import torch
+    from transformers.integrations.gguf import (  # pyrefly: ignore[missing-import]
+        dequant,
+    )
+
+    flat = input_ids.reshape(-1)
+    rows = dequant.dequantize(
+        self.weight.index_select(0, flat), self.ggml_type, torch.float32
+    )
+    return rows.reshape(*input_ids.shape, self.embedding_dim)
+
+
 class Dense(Transformers):
-    """The dense fp32 reference: the packed model with every quantized linear unpacked to
-    float32 when it runs (transformers' own GGUF unpacking; mlx's affine formula) and
-    multiplied in float32, the rest of the model in float32: the dense model's function,
+    """The dense fp32 reference: the packed model with every quantized linear and embedding
+    unpacked to float32 when it runs (transformers' own GGUF unpacking; mlx's affine formula)
+    and computed in float32, the rest of the model in float32: the dense model's function,
     without holding it (Qwen3.5 27B would not fit a 64 GB Mac in float32)."""
 
     def __init__(self, checkpoint: pins.Checkpoint) -> None:
@@ -593,8 +612,13 @@ class Dense(Transformers):
                 dequant,
             )
             from transformers.integrations.gguf.utils import (  # pyrefly: ignore[missing-import]
+                GgufEmbedding,
+            )
+            from transformers.integrations.gguf.utils import (  # pyrefly: ignore[missing-import]
                 GgufLinear,
             )
+
+            GgufEmbedding.forward = dense_rows
 
             def forward(self: GgufLinear, x: torch.Tensor) -> torch.Tensor:
                 w = dequant.dequantize(self.weight, self.ggml_type, torch.float32)
