@@ -447,7 +447,17 @@ decodes at about P9 and 23 W, in its own benchmark tool (`python -m
 mlx_lm.benchmark -p 16 -g 128`: 116 tok/s at P9.5 and 24 W) as in this
 harness, whatever the warm-up; Transformers + Helion runs at P13 and 50 W
 cooled and sags under sustained load (P11.4-12.3). The report's appendix
-gives each engine's decode clock from each run's diagnostics.
+gives each engine's decode clock from each run's diagnostics. Each timed
+decode keeps its first 32 greedy tokens (the Transformers engines and
+mlx-lm; llama-bench feeds random tokens, so llama.cpp has none), read back
+after the timed repetitions, and the report compares Transformers + Helion's
+decodes, in both modes, and mlx-lm's synced decodes with stock Transformers'
+first timed decode for the same prompt, in every counted round and
+repetition, as the tokens they share before they first part: a check that
+catches a timed decode whose numbers changed its kept greedy tokens (not an
+error that leaves every argmax as it was, or one that shows only past the
+kept tokens). mlx-lm's own loop is left out of it: stream_generate may pick
+an end-of-sequence token that generate, with min_new_tokens, never does.
 
 Verify and prefill compute the logits of the last position only, as a
 llama-bench `pp` test does (a batch that asks for no other output):

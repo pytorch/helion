@@ -287,6 +287,8 @@ class Transformers:
 
         self.torch = torch
         self.c = checkpoint
+        # Per decode, a function reading back its first greedy tokens (``decoded``).
+        self.decoded: list[Callable[[], list[int]]] = []
         root = pins.checkpoint_dir(checkpoint)
         assert root is not None, f"{checkpoint.repo} is not downloaded"
         t0 = time.time()
@@ -393,6 +395,7 @@ class Transformers:
                 )
                 cache = self._cache_of(out)
             nxt = torch.tensor([[ids[depth]]], device="mps")
+            picked = []
             self.sync()
             t0 = time.perf_counter()
             for _ in range(steps):
@@ -401,8 +404,12 @@ class Transformers:
                 )
                 cache = self._cache_of(out)
                 nxt = out.logits[:, -1].argmax(-1, keepdim=True)
+                picked.append(nxt)
                 self.sync()
-            return time.perf_counter() - t0
+            elapsed = time.perf_counter() - t0
+            kept = picked[: pins.DECODE_TOKENS_KEPT]
+            self.decoded.append(lambda: torch.cat(kept).flatten().tolist())
+            return elapsed
 
     def verify(self, ids: list[int], depth: int, tokens: int) -> float:
         """One synchronized forward over ``tokens`` new tokens (the last position's logits)
@@ -459,9 +466,12 @@ class Transformers:
             prompt = torch.tensor([ids[:n]], device="mps")
             self.sync()
             t0 = time.perf_counter()
-            self.model.generate(prompt, **kw)
+            seq = self.model.generate(prompt, **kw)
             self.sync()
-            return time.perf_counter() - t0
+            elapsed = time.perf_counter() - t0
+            kept = seq[0, n : n + pins.DECODE_TOKENS_KEPT]
+            self.decoded.append(kept.tolist)
+            return elapsed
 
 
 class Helion(Transformers):
@@ -863,6 +873,8 @@ class MlxLm:
         )
 
         self.mx, self.make_cache = mx, make_prompt_cache
+        # Per decode, a function reading back its first greedy tokens (``decoded``).
+        self.decoded: list[Callable[[], list[int]]] = []
         root = pins.checkpoint_dir(checkpoint)
         assert root is not None, f"{checkpoint.repo} is not downloaded"
         t0 = time.time()
@@ -936,12 +948,17 @@ class MlxLm:
             self._fill(ids[:depth], cache)
         nxt = mx.array(ids[depth : depth + 1])
         mx.eval(nxt)
+        picked = []
         t0 = time.perf_counter()
         for _ in range(steps):
             logits = self.model(nxt[None], cache=cache)[:, -1, :]
             nxt = mx.argmax(logits, axis=-1)
             mx.eval(nxt)
-        return time.perf_counter() - t0
+            picked.append(nxt)
+        elapsed = time.perf_counter() - t0
+        kept = picked[: pins.DECODE_TOKENS_KEPT]
+        self.decoded.append(lambda: [int(t.item()) for t in kept])
+        return elapsed
 
     def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
         """``stream_generate``'s time for ``steps`` tokens (greedy, its default sampler;
@@ -954,8 +971,9 @@ class MlxLm:
         self._fill(ids[:depth], cache)
         self.tok._eos_token_ids = set()
         count = 0
+        picked = []
         t0 = time.perf_counter()
-        for _ in stream_generate(
+        for response in stream_generate(
             self.model,
             self.tok,
             ids[depth : depth + 1],
@@ -963,8 +981,11 @@ class MlxLm:
             prompt_cache=cache,
         ):
             count += 1
+            if count <= pins.DECODE_TOKENS_KEPT:
+                picked.append(response.token)
         elapsed = time.perf_counter() - t0
         assert count == steps, f"stream_generate yielded {count} tokens"
+        self.decoded.append(lambda: [int(t) for t in picked])
         return elapsed
 
     def logprobs(self, chunks: list[list[int]]) -> np.ndarray:
@@ -1637,6 +1658,12 @@ def measure(
             runs.append(
                 [(key(m), partial(engine.prefill, ids[: m["tokens"]]), m["tokens"], 1)]
             )
+    decode_labels = {
+        key(m, mode)
+        for m in pins.MEASUREMENTS
+        if m["phase"] == "decode"
+        for mode in pins.MODES
+    }
     out: dict[str, dict[str, Any]] = {}
     for run_block in runs:
         cooled = cool() if cool is not None else None
@@ -1644,7 +1671,12 @@ def measure(
             out[run_block[0][0]] = {"cooldown": cooled}
             break
         for label, run, tokens, warm in run_block:
+            engine.decoded.clear()
             out[label] = {**timed_reps(run, reps, tokens, warm), "cooldown": cooled}
+            if label in decode_labels:
+                # Each timed decode's first greedy tokens (``pins.DECODE_TOKENS_KEPT``), read
+                # back after the repetitions, so no timed span holds the readback.
+                out[label]["token_ids"] = [read() for read in engine.decoded[-reps:]]
     return out
 
 

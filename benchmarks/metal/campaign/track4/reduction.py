@@ -31,6 +31,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import operator
 import os
 import re
 import statistics
@@ -140,6 +141,11 @@ def merged(results: list[dict[str, Any]]) -> dict[str, Any]:
             "ms_median": math.prod(m["ms_median"] for m in each) ** (1 / len(each)),
             "tokens": first["tokens"],
             "units": [m["tps_median"] for m in each],
+            # Every unit's timed decodes' first greedy tokens (None from runs before they
+            # were kept).
+            "token_ids": [ids for m in each for ids in m["token_ids"]]
+            if all(m.get("token_ids") for m in each)
+            else None,
         }
     return out
 
@@ -530,6 +536,55 @@ def decode_clocks(
     return out
 
 
+def shared_prefix(a: list[int], b: list[int]) -> int:
+    """How many tokens two greedy decodes agree on before they first part (after that, their
+    histories differ and a match is coincidence)."""
+    return next(
+        (i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y),
+        min(len(a), len(b)),
+    )
+
+
+def decode_tokens(name: str, rounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per counted round, decode mode and engine other than stock that keeps them, its timed
+    decodes' first greedy tokens against stock Transformers' first timed decode for the same
+    prompt: per comparison, the timed repetitions compared, the tokens kept (``of``), and the
+    fewest any repetition shares with stock before it first parts (``shared``), with whether
+    stock's own repetitions agree.  llama.cpp keeps none (llama-bench feeds random tokens);
+    mlx-lm's own loop is left out: stream_generate may pick an end-of-sequence token that
+    generate (with min_new_tokens) never does, so the two would part by policy."""
+    c = pins.CHECKPOINTS[name]
+    decode = next(m for m in pins.MEASUREMENTS if m["phase"] == "decode")
+    out = []
+    for x in rounds:
+        for mode in pins.MODES:
+            label = result_key(decode, mode)
+            stock = x["stock"][label].get("token_ids")
+            for side, engine in (("helion", "helion"), ("reference", c.reference)):
+                reps = x[side][label].get("token_ids")
+                if (
+                    not stock
+                    or not reps
+                    or (engine == "mlxlm" and mode != pins.MODES[0])
+                ):
+                    continue
+                shared = [shared_prefix(stock[0], r) for r in reps]
+                out.append(
+                    {
+                        "round": x["round"],
+                        "mode": mode,
+                        "engine": engine,
+                        "reps": len(reps),
+                        "of": min(len(stock[0]), *(len(r) for r in reps)),
+                        "shared": min(shared),
+                        # The repetition (from 1) that shares the fewest.
+                        "rep": shared.index(min(shared)) + 1,
+                        "stock_reps_agree": all(r == stock[0] for r in stock),
+                    }
+                )
+    return out
+
+
 def side_tps(x: dict[str, Any], side: str, keys: dict[str, str]) -> float:
     """A round's tokens per second of ``side`` at its key (``keys``: side -> key)."""
     return x[side][keys[side]]["tps_median"]
@@ -606,6 +661,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
     )
     effect = foreign_effect(name, recs, rounds)
     clocks = decode_clocks(name, recs, rounds)
+    agreement = decode_tokens(name, rounds)
     rows = []
     for m in pins.MEASUREMENTS:
         decode = m["phase"] == "decode"
@@ -684,6 +740,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "check": check,
         "foreign_effect": effect,
         "decode_clocks": clocks,
+        "decode_tokens": agreement,
         "units": units,
         "tuned_keys": tuned_count(recs.get("tune")),
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
@@ -928,6 +985,7 @@ def markdown(
                 else ". Each decode window follows a GPU cooldown and one untimed repetition."
             ),
         ]
+    lines += ["", tokens_text(per)]
     below = below_stock(per)
     lines += [
         "",
@@ -1202,6 +1260,52 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
     )
 
 
+def tokens_text(per: list[dict[str, Any]]) -> str:
+    """The appendix's line on the engines' decode tokens against stock Transformers'
+    (``decode_tokens``): per checkpoint and engine, how many comparisons, and all the kept
+    tokens shared, or the fewest a repetition shared before it parted and where; the checkpoints
+    without a counted comparison (no tokens kept, or no counted round) are named."""
+    parts, missing = [], []
+    for p in per:
+        by_engine: dict[str, list[dict[str, Any]]] = {}
+        for t in p["decode_tokens"]:
+            by_engine.setdefault(t["engine"], []).append(t)
+        if not by_engine:
+            missing.append(p["check"]["model"])
+            continue
+        said = []
+        for engine, ts in by_engine.items():
+            worst = min(ts, key=operator.itemgetter("shared", "round"))
+            reps = sum(t["reps"] for t in ts)
+            said.append(
+                f"{ENGINE_NAMES[engine]} "
+                + (
+                    f"all {worst['of']} in all {reps} timed decodes"
+                    if worst["shared"] == worst["of"]
+                    else f"the first {worst['shared']} of {worst['of']} at the fewest of "
+                    f"{reps} timed decodes (round {worst['round']}, {worst['mode']}, "
+                    f"repetition {worst['rep']}; they part at token {worst['shared'] + 1})"
+                )
+                + (
+                    ""
+                    if all(t["stock_reps_agree"] for t in ts)
+                    else " (stock Transformers' own repetitions disagree)"
+                )
+            )
+        parts.append(f"{p['check']['model']}: " + ", ".join(said))
+    return (
+        "Decode tokens (each counted round's timed decodes' first greedy tokens, against stock "
+        "Transformers' first timed decode for the same prompt, as the tokens both share before "
+        "they first part; "
+        "llama-bench feeds random tokens, so llama.cpp has none, and mlx-lm's own loop, which "
+        "may pick an end-of-sequence token that generate never does, is left out): "
+        + "; ".join(parts)
+        + ("; " if parts and missing else "")
+        + (f"no counted comparison for {', '.join(missing)}" if missing else "")
+        + "."
+    )
+
+
 def msl_identity_text(identity: dict[str, Any]) -> str:
     """The appendix's sentence for an MSL-identity record: {"heads": [Helion heads], "kernels":
     how many tuned kernels were rendered at every head, "differing": the ones whose MSL differs,
@@ -1460,6 +1564,8 @@ def reduce(
             "foreign_effect": {p["checkpoint"]: p["foreign_effect"] for p in per},
             # Each engine's GPU clock over its decode windows (``decode_clocks``).
             "decode_clocks": {p["checkpoint"]: p["decode_clocks"] for p in per},
+            # The engines' decode tokens against stock Transformers' (``decode_tokens``).
+            "decode_tokens": {p["checkpoint"]: p["decode_tokens"] for p in per},
             # Reference engines below stock Transformers, to be looked at (``below_stock``).
             "below_stock": [
                 {

@@ -715,12 +715,27 @@ class TestWindows(unittest.TestCase):
                 calls.append(f"v{tokens}@{depth}")
                 return 0.1
 
+            def __init__(self) -> None:
+                self.decoded: list = []
+
+            def picked(self, last: int) -> None:
+                # The call's own index as its first token; the readback marks when it runs.
+                n = len(calls)
+
+                def read() -> list[int]:
+                    calls.append(f"read{n}")
+                    return [n, last - 1, last]
+
+                self.decoded.append(read)
+
             def decode(self, ids: list[int], depth: int, steps: int) -> float:
                 calls.append(f"sync{depth}")
+                self.picked(3)
                 return 0.1
 
             def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
                 calls.append(f"own{depth}")
+                self.picked(6)
                 return 0.1
 
         def cool() -> dict:
@@ -729,17 +744,43 @@ class TestWindows(unittest.TestCase):
 
         out = engines.measure(Engine(), list(range(3000)), 1, cool)  # type: ignore[arg-type]
         # Verify and prefill run twice (the untimed repetition, then one timed); each decode
-        # mode DECODE_WARM untimed repetitions back to back, then the timed one.
+        # mode DECODE_WARM untimed repetitions back to back, then the timed one, whose tokens
+        # are read back after the mode's calls.
         warm = pins.DECODE_WARM
+        own = 1 + (warm + 1) + 1 + 1 + (warm + 1)  # the timed own-loop call's index
         self.assertEqual(
             calls,
             [
-                "cool", *["sync0"] * (warm + 1), "cool", *["own0"] * (warm + 1),
+                "cool", *["sync0"] * (warm + 1), f"read{warm + 2}",
+                "cool", *["own0"] * (warm + 1), f"read{own}",
                 "cool", "v1@1024", "v1@1024", "v4@1024", "v4@1024", "v16@1024", "v16@1024",
                 "cool", "pp2048", "pp2048",
             ],
         )  # fmt: skip
         self.assertEqual(out["verify16"]["cooldown"], {"cooled": True, "idle_s": 90.0})
+        # Each decode mode keeps its timed decodes' tokens; the others keep none.
+        self.assertEqual(
+            (out["tg128|synced"]["token_ids"], out["tg128|own loop"]["token_ids"]),
+            ([[warm + 2, 2, 3]], [[own, 5, 6]]),
+        )
+        self.assertNotIn("token_ids", out["verify1"])
+        # Two timed repetitions: both kept (not the untimed ones), read back after the calls.
+        calls.clear()
+        two = engines.measure(Engine(), list(range(3000)), 2, cool)  # type: ignore[arg-type]
+        self.assertEqual(
+            two["tg128|synced"]["token_ids"], [[warm + 2, 2, 3], [warm + 3, 2, 3]]
+        )
+        synced = calls[: calls.index("cool", 1)]
+        self.assertEqual(
+            synced,
+            ["cool", *["sync0"] * (warm + 2), f"read{warm + 2}", f"read{warm + 3}"],
+        )
+        # The own loop's two timed calls follow the synced block and the cooldown.
+        own_first = len(synced) + 1 + warm + 1
+        self.assertEqual(
+            two["tg128|own loop"]["token_ids"],
+            [[own_first, 5, 6], [own_first + 1, 5, 6]],
+        )
         plain = engines.measure(Engine(), list(range(3000)), 1)  # type: ignore[arg-type]
         self.assertIsNone(plain["pp2048"]["cooldown"])
         # A cooldown that gave up ends the measurements.
@@ -1735,6 +1776,56 @@ class TestReduction(unittest.TestCase):
             "1024) (whether its forward was timed warm is not recorded for this run)",
             legacy,
         )
+
+    def test_decode_tokens(self) -> None:
+        # Each engine's timed decodes' tokens against stock Transformers' for the same prompt,
+        # in every counted round and mode, as the tokens they share before they first part;
+        # llama.cpp keeps none, mlx-lm's own loop is left out; a run without them says so.
+        ref = list(range(32))
+
+        def keep(*reps: list[int]):
+            def apply(rec: dict) -> dict:
+                for mode in pins.MODES:
+                    rec["result"]["measurements"][f"tg128|{mode}"]["token_ids"] = list(
+                        reps
+                    )
+                return rec
+
+            return apply
+
+        off = [*ref[:5], 99, *ref[6:]]
+        slots = {1: "abc", 2: "cab", 3: "bca"}  # helion, stock, mlx-lm per round
+        over = {}
+        for r, order in slots.items():
+            for slot, engine in zip(order, ("helion", "stock", "mlxlm"), strict=True):
+                # mlx-lm parts from stock in round 2's second repetition only.
+                reps = (ref, off) if (engine, r) == ("mlxlm", 2) else (ref,)
+                over[f"time-r{r}{slot}-{engine}"] = keep(*reps)
+        out = _run_dir(self, "llama31-8b-mlx4", 3, **over)
+        summary = reduction.reduce(out, _tmpdir(self) / "report")
+        got = summary["numbers"]["decode_tokens"]["llama31-8b-mlx4"]
+        by = {(t["engine"], t["round"], t["mode"]): t for t in got}
+        self.assertEqual(
+            (by[("mlxlm", 2, "synced")]["shared"], by[("mlxlm", 2, "synced")]["of"]),
+            (5, 32),
+        )
+        # mlx-lm's own loop is left out (its end-of-sequence policy is not generate's).
+        self.assertNotIn(("mlxlm", 1, "own loop"), by)
+        self.assertTrue(all(t["shared"] == 32 for t in got if t["engine"] == "helion"))
+        self.assertIn(
+            "Llama-3.1-8B 4-bit: Transformers + Helion all 32 in all 6 timed decodes, mlx-lm "
+            "the first 5 of 32 at the fewest of 4 timed decodes (round 2, synced, repetition "
+            "2; they part at token 6).",
+            summary["markdown"],
+        )
+        bare = reduction.reduce(_run_dir(self, "llama31-8b-gguf", 3), _tmpdir(self))
+        self.assertEqual(bare["numbers"]["decode_tokens"]["llama31-8b-gguf"], [])
+        self.assertIn(
+            "is left out): no counted comparison for Llama-3.1-8B Q4_K_M.",
+            bare["markdown"],
+        )
+        self.assertEqual(reduction.shared_prefix([1, 2, 3], [1, 2, 4]), 2)
+        self.assertEqual(reduction.shared_prefix([1, 2], [1, 2, 3]), 2)
 
     def test_several_run_directories(self) -> None:
         # Run directories with different checkpoints, the same recorded protocol and pins but
