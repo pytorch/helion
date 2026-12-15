@@ -7,17 +7,24 @@ MoE's input, as one persistent Gluon megakernel.
 
 Per rank: 16 heads. The roots:
 
-- splits: per (token, split of 64 top-k picks; 128 past 4 rows), the sparse
-  MLA over the picked slots of the raw FP8 MLA cache (``_setup``) with swapped
-  operands (slots as the MMA rows, heads as its columns): QK over the 576 dims,
-  the softmax (log2 domain), P (E4M3, times 256; 448 for 128 picks) V over the
-  512 latent dims; BF16 partials and the log2-sum-exp2 per head (FP32): stock's
-  trtllm-gen sparse MLA stores its multi-CTA KV-split partials so too.
-- value up-projection with the splits' merge: per (head, 128 value rows, up to
-  128 split columns: 8 tokens of 16 splits, 1 of 64), W_UV over the 512 latent
-  dims of the tokens' split partials (the MMA's columns, token-major), then each token's splits combined by their normalized
-  log2-sum-exp2 weights (computed from the splits' log2-sum-exp2s under the
-  MMAs), BF16 (SGLang's bmm output; the merged latent is not rounded first).
+- sparse MLA chunks: per (token, chunk), the sparse MLA over the picked slots
+  of the raw FP8 MLA cache (``_setup``) with swapped operands (slots as the
+  MMA rows, heads as its columns), in splits of 64 top-k picks (32 at one row;
+  128 past 4 rows): QK over the 576 dims, the softmax (log2 domain), P in E4M3
+  against the 512 latent dims. One split a chunk (``_sparse_mla.split``, P
+  times 256, 448 for 128 picks), or with ``chunked`` (the windows in
+  ``CHUNKED_ROWS``) a row's splits in as many chunks as keep the tasks within
+  one wave (48 rows: 3 chunks of 5-6 splits, as stock's trtllm-gen spreads a
+  row's KV over 3 CTAs), a chunk's splits folded online (``_sparse_mla``'s
+  chunk recipe); BF16 partials and the log2-sum-exp2 per head (FP32), as stock
+  stores its multi-CTA KV-split partials.
+- value up-projection with the chunks' merge: per (head, 128 value rows, a
+  group of tokens: up to 128 chunk columns, 8 tokens of 16 chunks, 1 of 64;
+  with ``chunked`` at least 8 tokens, its tasks within one wave), W_UV over the 512 latent dims of
+  the tokens' chunk partials (the MMA's columns, token-major), then each
+  token's chunks combined by their normalized log2-sum-exp2 weights (computed
+  from the chunks' log2-sum-exp2s under the MMAs), BF16 (SGLang's bmm output;
+  the merged latent is not rounded first).
 - o_proj: BF16 [6144, 4096] in three K chunks (5, 5 and 6 heads), a root each:
   the first two store FP32 partials, the last chunk's task adds them to its own
   in chunk order and publishes the BF16 sum (SGLang's BF16 o_proj output) into
@@ -45,7 +52,7 @@ Per rank: 16 heads. The roots:
   same.
 
 It serves the target's verify window and the MTP draft's attention (one row a
-decode step: 32-pick splits; the window in the draft extend). The splits are
+decode step: 32-pick splits; the window in the draft extend). The chunks are
 merged and the partials summed in a fixed order (no float atomics): the outputs
 are run-to-run deterministic.
 
@@ -60,11 +67,13 @@ with cold weights::
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import sys
 from typing import Any
 
+from pretuned_kernels.megakernels import _flash_decode as fd
 from pretuned_kernels.megakernels._qwen3_5_tp4 import all_reduce_norm
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
@@ -76,6 +85,10 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
+from pretuned_kernels.megakernels._sparse_mla import NO_MAX
+from pretuned_kernels.megakernels._sparse_mla import keys as sparse_keys
+from pretuned_kernels.megakernels._sparse_mla import queries as sparse_queries
+from pretuned_kernels.megakernels._sparse_mla import raw_scores as sparse_scores
 from pretuned_kernels.megakernels._sparse_mla import split as sparse_split
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
@@ -113,6 +126,15 @@ GATHER_LOADS = ("kv_cache",)
 # tasks' waits, the router fold's attention term's not (the candidates: W_UV, the
 # o_proj chunks, that term): tiles a loop, by (T, heads); else 8 each. W_UV's
 # are all 8 of its K steps (its slots then hold no weight box).
+# The windows (row counts) that run the sparse MLA chunks (``chunked``, set by
+# ``launch_args``): local 1-rank us/launch base -> chunks, 128K / 8K (GB300, 12-15): 18 rows
+# 39.1 -> 38.0 / 36.4 -> 35.6, 30: 45.6 -> 45.7 / 41.85 -> 41.3, 36: 54.3 -> 49.8
+# / 50.0 -> 44.85, 42: 65.4 -> 58.3 / 60.0 -> 52.3, 48: 66.25 -> 59.1 / 60.2 ->
+# 52.9. Off at 12 and 24 rows (+1.2 / +3.0 and +0.8 / +2.85: every chunk task
+# ends together, so the W_UV, o_proj and router weight streams start together,
+# where one split a task's light last wave started them early) and up to 9 rows
+# (one split a chunk: the same code).
+CHUNKED_ROWS = frozenset({18, 30, 36, 42, 48})
 TAIL_TILES = {
     (1, 16): [8, 11, 11, 11, 0],
     (6, 8): [8, 8, 8, 11, 0],
@@ -210,6 +232,7 @@ def glm5_3_attn_out_tp4(
     rank: int,  # this rank's index in the group: its residual slice r
     group_name: hl.ProcessGroupName,
     route: hl.constexpr = True,  # False: a dense layer (no fold, routing, NVFP4)
+    chunked: hl.constexpr = False,  # the sparse MLA chunks (``CHUNKED_ROWS``)
 ):
     hl.specialize(q.size())
     hl.specialize(q.stride())
@@ -245,6 +268,10 @@ def glm5_3_attn_out_tp4(
     hl.specialize(input_scale.size())
     hl.specialize(input_scale.stride())
 
+    # The persistent workers (the MK's grid, num_sm_multiplier 1): the chunk tasks and
+    # W_UV's tasks each take one wave of them. (A host call ahead of every tensor
+    # the kernel derives: one after them would cost those their TMA.)
+    workers = helion.runtime.get_num_sm(residual.device)
     rows, heads, qk_dim = q.shape
     top_k = topk.size(1)
     v_head, kv_lora = w_uv.shape[1:]
@@ -258,31 +285,50 @@ def glm5_3_attn_out_tp4(
     # Splits of 64 picks (32 a token) up to 4 tokens; past 4, 128 picks (16 a
     # token): one window's split tasks stay within one wave of workers. One
     # token (the MTP draft's decode step): 32 picks (64 splits), its gathers
-    # latency bound (W=1: 26.8 us vs 31.3 at 64, 33.2 at 128). P's E4M3 scale:
-    # the format's maximum for the longer splits (their smaller probabilities
-    # keep more mantissa bits). (Arithmetic on the specialized row count: a
-    # branch merges into a symbol.)
+    # latency bound (W=1: 26.8 us vs 31.3 at 64, 33.2 at 128). (Arithmetic on
+    # the specialized row count: a branch merges into a symbol.)
     longer = 1 - 1 // (1 + rows // 5)
     split_n = 64 * (1 + longer) // (1 + 2 // (rows + 1))
     splits = top_k // split_n
-    p_scale = 256.0 + 192.0 * longer
     assert splits * split_n == top_k
-    # Token-major split outputs (latent contiguous): W_UV reads a head's rows of
-    # a group of tokens' (token, split)s as its MMA's columns, the tokens padded
-    # to a power of two (up to 128 columns: one window's padded rows x splits =
-    # 64 or 128; the padding rows, which no split writes, are masked off).
-    # Token-major, a token's splits are adjacent columns of W_UV's accumulator,
-    # which a thread holds in one piece (at 8 warps too, where each warpgroup
-    # loads half the columns), so the merge stays in registers (split-major, it
-    # is a cross-warpgroup reduction through shared memory).
+    # Chunks: one split each, or with ``chunked`` each (row, chunk) task folds a
+    # balanced run of a row's splits online into one partial, as many chunks a row
+    # as keep the tasks within one wave of the workers (GB300's 152): 48 rows 3 chunks of 5-6 splits (144
+    # tasks, as stock's trtllm-gen spreads a row's KV over 3 CTAs; one split a
+    # task was 768 tasks, 5.05 waves), 30 rows 5 of 3-4; up to 9 rows every split
+    # is its own chunk. The runs' lengths differ by at most one: a shorter run's
+    # worker starts the next roots early. The partials' slots (the merge's
+    # columns) round the chunks up to a power of two. W_UV's tasks take one wave
+    # too (below).
+    chunks = max(1, min(splits, workers // rows)) if chunked else splits
+    chunk_run = -(-splits // chunks)
+    slots = 1 << (chunks - 1).bit_length()
+    # Token-major chunk partials (latent contiguous): W_UV reads a head's rows of
+    # a group of tokens' (token, slot)s as its MMA's columns, the tokens padded
+    # to a power of two (the padding rows and a token's slots past its chunks,
+    # which no chunk writes, are masked off): up to 128 columns (one window's
+    # padded rows x splits = 64 or 128). With ``chunked``, a group is at least one
+    # window's padded rows (8), and as few tokens as keep its tasks (heads x 2 x
+    # groups) within one wave: 8 at 6 rows (one window: 4 tokens +3.3 us) to 30
+    # rows, 16 at 36-48 rows (8 tokens: 192 tasks, +2.6 us at 48 rows).
+    # Token-major, a token's chunks are adjacent columns
+    # of W_UV's accumulator, which a thread holds in one piece (at 8 warps too,
+    # where each warpgroup loads half the columns), so the merge stays in
+    # registers (chunk-major, it is a cross-warpgroup reduction through shared
+    # memory).
     padded_rows = 1 << (rows - 1).bit_length()
-    uv_tokens = min(padded_rows, 128 // splits)
+    uv_groups = workers // (heads * (v_head // 128))
+    uv_tokens = (
+        min(padded_rows, max(8, 1 << (-(-rows // uv_groups) - 1).bit_length()))
+        if chunked
+        else min(padded_rows, 128 // splits)
+    )
     uv_rows = (rows + uv_tokens - 1) // uv_tokens * uv_tokens
     att_ws = torch.empty(
-        (padded_rows, splits, heads, kv_lora), dtype=torch.bfloat16, device=dev
+        (padded_rows, slots, heads, kv_lora), dtype=torch.bfloat16, device=dev
     )
-    att_rows = att_ws.view(padded_rows * splits, heads, kv_lora)
-    lse_ws = torch.empty((padded_rows, splits, heads), dtype=torch.float32, device=dev)
+    att_rows = att_ws.view(padded_rows * slots, heads, kv_lora)
+    lse_ws = torch.empty((padded_rows, slots, heads), dtype=torch.float32, device=dev)
     attn_v = torch.empty((rows, heads, v_head), dtype=torch.bfloat16, device=dev)
     # o_proj in three K chunks of 5, 5 and 6 heads: 3 x 48 tasks fit one per
     # worker (4 x 48 left 40 of them a second task, after the attention).
@@ -339,29 +385,69 @@ def glm5_3_attn_out_tp4(
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # Sparse MLA splits (``_sparse_mla.split``) per (row, split): one row a task,
-    # as every row is live with its own top-k list (a row group shares no keys).
-    for sp_t, sp_s in hl.tile([rows, splits], block_size=[1, 1]):
-        sp_out, sp_lse = sparse_split(
-            q,
-            sp_t.begin,
-            kv_cache,
-            topk,
-            sp_t.begin,
-            sp_s.begin,
-            split_n=split_n,
-            top_k=top_k,
-            kv_lora=kv_lora,
-            rope_dim=rope_dim,
-            scale_log2=scale_log2,
-            p_scale=p_scale,
-            mask_unused=False,
-        )
-        att_ws[sp_t.begin, sp_s.begin, :, :] = sp_out.T.to(torch.bfloat16)
-        lse_ws[sp_t.begin, sp_s.begin, :] = sp_lse
+    # Sparse MLA chunks per (row, chunk): one row a task, as every row is live with its own
+    # top-k list (a row group shares no keys). One split a chunk (up to 9 rows): the split
+    # itself (``_sparse_mla.split``); past it the chunk's splits online (``_sparse_mla``'s
+    # chunk recipe). (``chunk_run`` is a trace-time int: one branch is compiled.)
+    for ck_t, ck_c in hl.tile([rows, chunks], block_size=[1, 1]):
+        if chunk_run == 1:
+            sp_out, sp_lse = sparse_split(
+                q,
+                ck_t.begin,
+                kv_cache,
+                topk,
+                ck_t.begin,
+                ck_c.begin,
+                split_n=split_n,
+                top_k=top_k,
+                kv_lora=kv_lora,
+                rope_dim=rope_dim,
+                scale_log2=scale_log2,
+                p_scale=256.0 + 192.0 * longer,
+                mask_unused=False,
+            )
+            att_ws[ck_t.begin, ck_c.begin, :, :] = sp_out.T.to(torch.bfloat16)
+            lse_ws[ck_t.begin, ck_c.begin, :] = sp_lse
+        else:
+            ck_lo = ck_c.begin * splits // chunks
+            ck_hi = (ck_c.begin + 1) * splits // chunks
+            ck_ql, ck_qr = sparse_queries(
+                q, ck_t.begin, kv_lora=kv_lora, rope_dim=rope_dim
+            )
+            ck_max = hl.full([heads], NO_MAX, dtype=torch.float32)
+            ck_sum = hl.zeros([heads], dtype=torch.float32)
+            ck_acc = hl.zeros([kv_lora, heads], dtype=torch.float32)
+            for ck_i in hl.grid(ck_lo, ck_hi):
+                ck_key, ck_rope, ck_valid = sparse_keys(
+                    kv_cache,
+                    topk,
+                    ck_t.begin,
+                    ck_i * split_n,
+                    split_n=split_n,
+                    kv_lora=kv_lora,
+                    rope_dim=rope_dim,
+                )
+                ck_s = fd.masked(
+                    sparse_scores(ck_key, ck_rope, ck_ql, ck_qr), ck_valid[:, None]
+                )
+                ck_max, ck_sum, ck_acc = fd.fused_step(
+                    [ck_s],
+                    [ck_key],
+                    ck_max,
+                    ck_sum,
+                    ck_acc,
+                    scale_log2,
+                    True,
+                    swap=True,
+                )
+            ck_out, ck_lse = fd.split_finish(
+                ck_acc, ck_max, ck_sum, 1.0 / fd.P_SCALE_FP8, swap=True
+            )
+            att_ws[ck_t.begin, ck_c.begin, :, :] = ck_out.T
+            lse_ws[ck_t.begin, ck_c.begin, :] = ck_lse
 
     # Value up-projection per (head, 128 value rows, group of tokens) over the
-    # tokens' split partials, then each token's splits merged. Their normalized
+    # tokens' chunk partials, then each token's chunks merged. Their normalized
     # weights (from the log2-sum-exp2s) come first: the loads and math run
     # under the MMAs, not after the accumulator lands.
     for uv_h, uv_n, uv_t in hl.tile(
@@ -371,24 +457,33 @@ def glm5_3_attn_out_tp4(
         uv_lse = torch.where(
             uv_live[:, None], lse_ws[uv_t, :, uv_h.begin], float("-inf")
         )
+        if chunks < slots:
+            # (a token's slots past its chunks hold no partial)
+            uv_lse = torch.where(
+                (hl.arange(slots) < chunks)[None, :], uv_lse, float("-inf")
+            )
         uv_best = torch.amax(uv_lse, dim=1)
         uv_best = torch.where(uv_best == float("-inf"), 0.0, uv_best)
         uv_w = torch.exp2(uv_lse - uv_best[:, None])
         uv_den = torch.sum(uv_w, dim=1)
         uv_w = uv_w / torch.where(uv_den > 0, uv_den, 1.0)[:, None]
-        uv_acc = hl.zeros([uv_n, splits * uv_tokens], dtype=torch.float32)
+        uv_acc = hl.zeros([uv_n, slots * uv_tokens], dtype=torch.float32)
         for uv_k in hl.tile(kv_lora):
             uv_acc = hl.dot(
                 w_uv[uv_h.begin, uv_n, uv_k],
                 att_rows[
-                    uv_t.begin * splits + hl.arange(uv_tokens * splits),
+                    uv_t.begin * slots + hl.arange(uv_tokens * slots),
                     uv_h.begin,
                     uv_k,
                 ].T,
                 acc=uv_acc,
             )
-        uv_parts = uv_acc.reshape(uv_acc.size(0), uv_tokens, splits)
+        uv_parts = uv_acc.reshape(uv_acc.size(0), uv_tokens, slots)
         uv_parts = torch.where(uv_live[None, :, None], uv_parts, 0.0)
+        if chunks < slots:
+            uv_parts = torch.where(
+                (hl.arange(slots) < chunks)[None, None, :], uv_parts, 0.0
+            )
         uv_out = torch.sum(uv_parts * uv_w[None, :, :], dim=2)
         hl.store(
             attn_v_rows,
@@ -556,10 +651,22 @@ def glm5_3_attn_out_tp4(
     return output, residual_output, attn_v, router_logits
 
 
+# ``route``'s place in the kernel's arguments (``chunked`` follows it).
+ROUTE_ARG = list(inspect.signature(glm5_3_attn_out_tp4.fn).parameters).index("route")
+
+
+def launch_args(args: tuple) -> tuple:
+    """``args`` with ``route`` (its default unless given) and ``chunked`` (the
+    window's row count in ``CHUNKED_ROWS``) filled in."""
+    route = args[ROUTE_ARG] if len(args) > ROUTE_ARG else True
+    return (*args[:ROUTE_ARG], route, int(args[0].size(0)) in CHUNKED_ROWS)
+
+
 def compile_kernel(args: tuple):
-    """``glm5_3_attn_out_tp4`` compiled for ``args`` with ``mk_config`` (once per
-    binding)."""
-    return compiled(glm5_3_attn_out_tp4, mk_config, args)
+    """``glm5_3_attn_out_tp4`` compiled for ``args`` (``launch_args``) with
+    ``mk_config`` (once per binding); the callable takes ``args`` as given."""
+    kernel = compiled(glm5_3_attn_out_tp4, mk_config, launch_args(args))
+    return lambda *call: kernel(*launch_args(call))
 
 
 def router_fold_weights(

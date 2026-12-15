@@ -97,3 +97,86 @@ def split(
     out_t = acc / (p_scale * safe_sum.unsqueeze(0))
     lse = torch.where(seen, safe_max + torch.log2(safe_sum), float("-inf"))
     return out_t, lse
+
+
+# ----------------------------------------------------------------------------------------------
+# Chunks: a task's run of blocks, online
+# ----------------------------------------------------------------------------------------------
+#
+# A chunk is a run of ``split_n``-pick blocks of one row, folded with the online softmax
+# (``_flash_decode.fused_step``, swap-AB: the picks as the MMA's rows) into ONE partial: a row
+# takes as many tasks as fill one wave of the workers, as stock's trtllm-gen sparse MLA spreads
+# a row's KV over 3 CTAs, instead of one task (and one stored partial) a block. The plan, in the
+# kernel's host code (a helper call there would drop its TMA descriptors): the most chunks a row
+# that keep the tasks in one wave of the workers (balanced runs, lengths differing by at most
+# one), the partials' slots (the merge's columns) a power of two:
+#
+#     chunks = max(1, min(blocks, workers // rows))
+#     slots = 1 << (chunks - 1).bit_length()
+#
+# and the root (device loops live in the kernel's own source):
+#
+#     for ck_t, ck_c in hl.tile([rows, chunks], block_size=[1, 1]):
+#         ck_lo = ck_c.begin * blocks // chunks          # balanced runs of blocks
+#         ck_hi = (ck_c.begin + 1) * blocks // chunks
+#         ck_ql, ck_qr = queries(q, ck_t.begin, kv_lora=..., rope_dim=...)
+#         ck_max = hl.full([heads], NO_MAX, dtype=torch.float32)
+#         ck_sum = hl.zeros([heads], dtype=torch.float32)
+#         ck_acc = hl.zeros([kv_lora, heads], dtype=torch.float32)
+#         for ck_i in hl.grid(ck_lo, ck_hi):
+#             ck_key, ck_rope, ck_valid = keys(kv_cache, topk, ck_t.begin, ck_i * split_n, ...)
+#             ck_s = fd.masked(raw_scores(ck_key, ck_rope, ck_ql, ck_qr), ck_valid[:, None])
+#             ck_max, ck_sum, ck_acc = fd.fused_step(
+#                 [ck_s], [ck_key], ck_max, ck_sum, ck_acc, scale_log2, True, swap=True)
+#         ck_out, ck_lse = fd.split_finish(ck_acc, ck_max, ck_sum, 1 / fd.P_SCALE_FP8, swap=True)
+#
+# The running max starts at NO_MAX, finite, not -inf: a block whose picks are all unused (-1:
+# rows with fewer keys than the top-k width) leaves it there, its correction exp2(0) = 1 on a zero
+# accumulator and its P exp2(-inf) = 0, where -inf - -inf would be NaN.
+NO_MAX = -1.0e30
+
+
+def queries(
+    q: torch.Tensor, q_row: torch.Tensor | int, *, kv_lora: int, rope_dim: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Row ``q_row``'s queries: (latent [16, kv_lora], rope [16, rope_dim] or None)."""
+    q_lat = hl.load(q, [q_row, ALL, slice(None, kv_lora)])
+    if not rope_dim:
+        return q_lat, None
+    return q_lat, hl.load(q, [q_row, ALL, slice(kv_lora, None)])
+
+
+def keys(
+    kv_cache: torch.Tensor,
+    topk: torch.Tensor,
+    row: torch.Tensor | int,
+    first: torch.Tensor | int,
+    *,
+    split_n: int,
+    kv_lora: int,
+    rope_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Top-k row ``row``'s picks ``first .. first + split_n``: (latent keys [split_n, kv_lora],
+    rope keys or None, valid [split_n]). An unused pick (-1) reads the slot at its own top-k
+    position (in bounds, no hot spot; the gather stays a TMA gather) and is masked by ``valid``."""
+    cols = first + hl.arange(split_n)
+    slot = hl.load(topk, [row, cols])
+    valid = slot >= 0
+    safe = torch.where(valid, slot, cols)
+    key = hl.load(kv_cache, [safe, hl.arange(kv_lora)])
+    if not rope_dim:
+        return key, None, valid
+    return key, hl.load(kv_cache, [safe, kv_lora + hl.arange(rope_dim)]), valid
+
+
+def raw_scores(
+    key: torch.Tensor,
+    key_rope: torch.Tensor | None,
+    q_lat: torch.Tensor,
+    q_rope: torch.Tensor | None,
+) -> torch.Tensor:
+    """``S^T = K q^T`` [split_n, 16] over the latent and the rope dims (unscaled, unmasked)."""
+    scores = hl.dot(key, q_lat.T, out_dtype=torch.float32)
+    if key_rope is None:
+        return scores
+    return hl.dot(key_rope, q_rope.T, acc=scores, out_dtype=torch.float32)
