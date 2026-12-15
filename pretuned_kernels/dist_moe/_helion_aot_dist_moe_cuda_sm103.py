@@ -4,14 +4,12 @@ expert-parallel MoE layer (``helion.dist_moe.kernels``) on the Helion
 CuTe backend.
 Backend: explicit per-binding tables (``bindings/<module>.json``)
 
-The 362 bindings were captured on an NVIDIA GB300 (sm103) in two-rank
-BF16, MXFP8 and NVFP4 inference and training runs. Searches selected the configs
-for 282 bindings in their benchmark cells' cache regimes. Of these, 281
-bindings still use their original selections. The BF16 decode W2 weight-gradient binding now uses two
-A/B stages following a later comparison of balanced and concentrated
-two-rank training. The other 80 bindings still use their original
-unsearched configs, 52 declared by the kernel and 28 selected by
-Helion's default. ``helion.dist_moe._bindings`` describes the tables.
+The initial 362 bindings came from two-rank BF16, MXFP8 and NVFP4 runs
+on NVIDIA GB300 (sm103). Those runs recorded 282 search selections, 52
+kernel-declared configs and 28 Helion defaults. Subsequent measurements
+selected two A/B stages for the BF16 decode W2 weight gradient and tuned
+the G8 MXFP8 W13 projection for smoke and decode inference.
+``helion.dist_moe._bindings`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment
 of an argument, another scalar) has no config here: ``autotune_dist_moe``
