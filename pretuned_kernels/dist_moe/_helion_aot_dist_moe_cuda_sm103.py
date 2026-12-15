@@ -8,8 +8,9 @@ The initial 362 bindings came from two-rank BF16, MXFP8 and NVFP4 runs
 on NVIDIA GB300 (sm103). Those runs recorded 282 search selections, 52
 kernel-declared configs and 28 Helion defaults. Subsequent measurements
 selected two A/B stages for the BF16 decode W2 weight gradient and tuned
-the G8 MXFP8 W13 projection for smoke and decode inference. An additional
-128-token-per-rank binding tunes the clamped NVFP4 G8 W13 projection.
+the G8 MXFP8 W13 projection for smoke and decode inference. The G8 W13
+that reads prepared SiTU factors has smoke, decode and large-batch presets.
+The clamped NVFP4 G8 W13 has a 128-token-per-rank binding.
 The BF16 clamped SwiGLU training projection also has a binding for a
 compact gather table with one pointer per received row.
 ``helion.dist_moe._bindings`` describes the tables.
