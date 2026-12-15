@@ -585,9 +585,10 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             for peer_part in remote_opart:
                 total_e = total_e + peer_part[ar_t, ar_s.begin, :].to(torch.float32)
             branch[ar_t, ar_s.begin, :] = total_e.to(torch.bfloat16)
-        elif one_stream:
-            # The norms' moments: here with one stream (the rstd root's whole-row tasks spill: +4.1 us/layer at r8),
-            # in the rstd root with two (-0.9 us/layer at r4).
+        elif one_stream or requests == 1:
+            # The norms' moments: here with one stream (the rstd root's whole-row tasks spill: +4.1 us/layer at r8)
+            # and at one request (the rstd root's whole rows after its wait are on the router's path: -2.2 us/layer
+            # on the R=1 chain at 3000), in the rstd root with two streams at 2 / 4 requests (-0.9 us/layer at r4).
             gated_a = alpha[ar_s.begin, :][None, :] * stream[ar_t, ar_s.begin, :]
             beta_a = beta[ar_s.begin, :][None, :]
             # (the stream's moment before the peers' partials arrive: off the all-reduce's path)
@@ -601,6 +602,10 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             gb = beta_a * brf
             m4 = hl.arange(4)[None, :]
             moments[ar_s.begin, ar_t, :] = torch.where(m4 == 0, torch.sum(brf * brf, dim=1)[:, None], 0.0) + torch.where(m4 == 1, stream_sq_a[:, None], 0.0) + torch.where(m4 == 2, torch.sum(gated_a * gb, dim=1)[:, None], 0.0) + torch.where(m4 == 3, torch.sum(gb * gb, dim=1)[:, None], 0.0)
+            if not one_stream:  # (two streams: the router and P1 read act2[0..1])
+                pre = pre_w[ar_s.begin, :].to(torch.float32)[None, :]
+                act2[0, ar_t, ar_s.begin, :] = (gated_a * pre).to(torch.bfloat16)
+                act2[1, ar_t, ar_s.begin, :] = (gb * pre).to(torch.bfloat16)
         else:
             # (two streams: the rstd root reads each token's whole row for the moments; this task keeps no row
             # reductions on the path to the router)
@@ -616,10 +621,11 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             act2[0, ar_t, ar_s.begin, :] = (gated_a * pre).to(torch.bfloat16)
             act2[1, ar_t, ar_s.begin, :] = (gb * pre).to(torch.bfloat16)
     # The rstd root: rs_blk segments a task (the configs: half rows with one stream, so 2 x tokens CTAs that each
-    # recompute their row's rstd and write the same rstd row; whole rows with two).
+    # recompute their row's rstd and write the same rstd row; whole rows otherwise).
     for mm_t, mm_s in hl.tile([tokens, s_p], block_size=[1, rs_blk]):
-        if not entry and not one_stream:
-            # (two streams: the token's whole row, the stream's moments before the all-reduce's rows are ready)
+        if not entry and not one_stream and requests > 1:
+            # (two streams at 2 / 4 requests: the token's whole row, the stream's moments before the all-reduce's
+            # rows are ready)
             gated_x = alpha[:, :] * stream[mm_t.begin, :, :]
             stream_sq_x = torch.sum(torch.sum(gated_x * gated_x, dim=0), dim=0)
             beta_x = beta[:, :]
@@ -632,10 +638,11 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             pre_var_x = (stream_sq_x + 2.0 * post_rstd_x * cross_x + post_rstd_x * post_rstd_x * branch_sq_x) / full_hidden
             pre_rstd_x = torch.rsqrt(pre_var_x + pre_eps)
             rstd[mm_t, :] = torch.where(hl.arange(2) == 0, post_rstd_x, pre_rstd_x)[None, :]
-        if not entry and one_stream:
-            # (the all-reduce's outputs, the branch rows then the moments, loaded together after the wait; the rstd
-            # row's store after the act2 row's)
-            brf_h = branch[mm_t.begin, mm_s, :].to(torch.float32)
+        if not entry and (one_stream or requests == 1):
+            # (the all-reduce's moments after the wait; with one stream also its branch rows, loaded together, and
+            # the act2 row's store before the rstd row's)
+            if one_stream:
+                brf_h = branch[mm_t.begin, mm_s, :].to(torch.float32)
             total_m = torch.sum(moments[:, mm_t.begin, :], dim=0)
             mm = hl.arange(4)
             post_sq = torch.sum(torch.where(mm == 0, total_m, 0.0))
@@ -645,10 +652,11 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             post_rstd = torch.rsqrt(post_sq / full_hidden + post_eps)
             pre_var = (stream_sq + 2.0 * post_rstd * cross + post_rstd * post_rstd * branch_sq) / full_hidden
             pre_rstd = torch.rsqrt(pre_var + pre_eps)
-            # the new stream's pre-FFN norm (bf16): the router's and P1's rows
-            gated_x = alpha[mm_s, :] * stream[mm_t.begin, mm_s, :]
-            normed_x = (brf_h * post_rstd).to(torch.bfloat16).to(torch.float32)
-            act2[2, mm_t.begin, mm_s, :] = ((gated_x + beta[mm_s, :] * normed_x) * pre_rstd * pre_w[mm_s, :].to(torch.float32)).to(torch.bfloat16)
+            if one_stream:
+                # the new stream's pre-FFN norm (bf16): the router's and P1's rows
+                gated_x = alpha[mm_s, :] * stream[mm_t.begin, mm_s, :]
+                normed_x = (brf_h * post_rstd).to(torch.bfloat16).to(torch.float32)
+                act2[2, mm_t.begin, mm_s, :] = ((gated_x + beta[mm_s, :] * normed_x) * pre_rstd * pre_w[mm_s, :].to(torch.float32)).to(torch.bfloat16)
             rstd[mm_t, :] = torch.where(hl.arange(2) == 0, post_rstd, pre_rstd)[None, :]
     for r1_a, r1_e in hl.tile([s_own, num_experts], block_size=[1, 64]):
         if not entry:
