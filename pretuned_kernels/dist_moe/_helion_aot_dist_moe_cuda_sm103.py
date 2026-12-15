@@ -9,7 +9,9 @@ on NVIDIA GB300 (sm103). Those runs recorded 282 search selections, 52
 kernel-declared configs and 28 Helion defaults. Subsequent measurements
 selected two A/B stages for the BF16 decode W2 weight gradient and tuned
 the G8 MXFP8 W13 projection for smoke and decode inference. The G8 W13
-that reads prepared SiTU factors has smoke, decode and large-batch presets.
+that reads prepared SiTU factors has smoke, decode, upstream and large-batch
+presets. At 128 tokens per rank, Helion selected a five-stage schedule in a
+full search over six balanced, concentrated and padded rank inputs.
 Six input layouts use the W13 that reads an ordinary or clamped SwiGLU
 gate factor during smoke, decode and upstream inference. At 128 tokens per
 rank, the two upstream layouts reuse their direct G8 configurations, 7
