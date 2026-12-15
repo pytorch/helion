@@ -140,14 +140,17 @@ report's method section states them).
 
 In the output directory:
 
-- `report/report.md` with its charts (`fig3_shape_adaptivity.png`,
-  `fig4_handwritten_baselines.png`, `fig5_fusion.png`,
-  `int4_fixed_kn_sweep.png`): the TL;DR, the blog's Figures 3-5 with the
-  numbers it cites and the TorchInductor result, the draft's numbers beside
-  the new ones, Helion against every baseline, the findings, and an appendix
-  with the metric definitions, the method, the per-figure and per-operator
-  tables with raw times, the run's wake-up times, noise floor and cell
-  statuses;
+- `report/report.md` with its charts: the TL;DR and the four plots
+  (`plot1_operators.png`: torch eager, torch.compile and Helion against MLX
+  per operator; `plot2_fragments.png`: one Helion kernel against mlx-lm's
+  code; `plot3_inductor.png`: Helion as torch.compile's backend against stock
+  Inductor; `plot4_transformers.png`: Transformers + Helion against llama.cpp
+  and mlx-lm, from Track 4's `t4_summary.json` when that track ran), the
+  draft's numbers beside the new ones, the findings, and an appendix with the
+  metric definitions, the method, shape adaptivity
+  (`fig3_shape_adaptivity.png`, `int4_fixed_kn_sweep.png`), Plot 1 by GPU
+  time, the per-figure and per-operator tables with raw times, the run's
+  wake-up times, noise floor and cell statuses;
 - `report/t1_cells.csv` (one row per cell: every provider's latency, GPU time,
   synchronized wall time and wake-up, speedups per metric and per regime,
   dispatch counts, kernel names, configs, MSL hashes), `report/columns.md`

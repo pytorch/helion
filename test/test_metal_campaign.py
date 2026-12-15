@@ -566,39 +566,60 @@ class TestReport(unittest.TestCase):
         with patch.object(report, "generator_commit", return_value=("f" * 40, False)):
             report.main([*argv, "--out", str(out)])
         text = (out / "report.md").read_text()
-        # The blog's material first, everything else in the appendix.
+        # The four plots first, then the draft's numbers and the findings,
+        # everything else in the appendix.
         self.assertEqual(
             [line for line in text.splitlines() if line.startswith("## ")],
             [
                 "## TL;DR",
-                "## The blog's figures",
+                "## Plot 1. Operators: torch eager, torch.compile, MLX and Helion",
+                "## Plot 2. Model fragments: mlx-lm's code vs one Helion kernel",
+                "## Plot 3. Helion as torch.compile's backend vs stock Inductor",
+                "## Plot 4. Transformers + Helion vs llama.cpp and mlx-lm",
                 "## Numbers to update in the draft",
-                "## Helion against every baseline",
                 "## What changed since the draft",
                 "## Appendix",
             ],
         )
         head = text.split("## TL;DR")[0]
-        self.assertIn("at Helion commit aaaaaaaaa", head)
-        self.assertIn("dark bars, and the first number in the text, are latency", head)
+        self.assertIn("at Helion commit aaaaaaaaa.", head)
+        self.assertIn("above 1.00x is faster than the plot's baseline", head)
         tldr = text.split("## TL;DR")[1].split("\n## ")[0]
         bullets = [line for line in tldr.splitlines() if line.startswith("- ")]
-        self.assertLessEqual(len(bullets), 5)
-        self.assertTrue(bullets[0].startswith("- **Operator suite**"))
-        self.assertIn("hand-written kernels where it has one, composed ops", bullets[0])
-        self.assertIn("in wall time per call over batched calls", tldr)
-        figures = text.split("## The blog's figures")[1].split("\n## ")[0]
-        self.assertIn("### Figure 4: hand-written baselines", figures)
-        # The summary's own GPU figure; no t3_graphs.csv beside it, no family GPU.
-        self.assertIn("| all | 51 | 1.50x (1.80x) | 40 |", figures)
-        self.assertIn("| norms | 45 | 1.60x (–) | 35 |", figures)
-        self.assertNotIn("TRACK 3 DETAILS", figures)
+        self.assertEqual(
+            [b.split(" (Plot")[0] for b in bullets],
+            [
+                "- **Operators**",
+                "- **Model fragments**",
+                "- **Helion as torch.compile's backend**",
+                "- **Transformers + Helion**",
+            ],
+        )
+        # Track 1's three suite shapes: 2.0x, 0.5x and 4.0x against MLX.
+        self.assertIn("Helion **1.59x** (1.59x) over 3 shapes, 2 of them faster", tldr)
+        self.assertIn("Model fragments** (Plot 2): not measured in this run.", tldr)
+        self.assertIn("**1.50x** in wall time per call (1.80x)", tldr)
+        self.assertIn("Transformers + Helion** (Plot 4): measurement pending.", tldr)
+        plots = text.split("## Plot 1.")[1].split("## Numbers to update")[0]
+        self.assertIn("![Plot 1](plot1_operators.png)", plots)
+        self.assertIn("| Helion | 1.59x | 2/3 | 1.59x |", plots)
+        self.assertIn("below 1.00x: none.", plots)
+        self.assertIn("torch.compile and torch eager on gemm: no timing", plots)
+        # The summary's own GPU figure; no t3_graphs.csv beside it, so no
+        # family GPU and no per-graph chart.
+        self.assertIn("| all | 51 | 1.50x (1.80x) | 40 |", plots)
+        self.assertIn("| norms | 45 | 1.60x (–) | 35 |", plots)
+        self.assertNotIn("plot3_inductor.png", plots)
+        self.assertNotIn("TRACK 3 DETAILS", plots)
+        self.assertIn("Measurement pending: this run has no Track 4 records", plots)
         appendix = text.split("## Appendix")[1]
         for sub in (
             "### How to read the numbers",
             "### How the numbers were taken",
             "### Machine and software",
-            "### Figure 4: every operator against MLX",
+            "### Plot 1 by GPU time",
+            "### Operators against MLX, both mappings (the draft's Figure 4)",
+            "### Helion against every baseline\n",
             "### Helion against every baseline, per operator",
             "### TorchInductor details",
             "### Method",
@@ -606,6 +627,7 @@ class TestReport(unittest.TestCase):
         ):
             self.assertIn(sub, appendix)
         self.assertIn("TRACK 3 DETAILS", appendix)
+        self.assertNotIn("### Transformers + Helion details", appendix)
         # The commit that generated the report is named beside the measured one.
         self.assertIn(
             f"measured at Helion commit {'a' * 40}; this report was generated from "
@@ -614,20 +636,9 @@ class TestReport(unittest.TestCase):
         )
         with self.assertRaises(SystemExit):
             report.main([str(out), "--out", str(out), "--findings", str(tmp / "no.md")])
-        both = {"latency": "mlx", "GPU time": "mlx"}
-        self.assertEqual(report.rope_phrase(both), "; RoPE against MLX's composed ops")
-        self.assertEqual(
-            report.rope_phrase({"latency": "mlx", "GPU time": "mx.fast.rope"}),
-            "; RoPE against MLX's composed ops by latency, mx.fast.rope by GPU time",
-        )
-        self.assertEqual(report.rope_phrase({"latency": None}), "")
         self.assertEqual(
             report.table(["cell", "reason"], [["x:0", "TypeError: | for str"]]),
             "| cell | reason |\n|---|---|\n| x:0 | TypeError: \\| for str |",
-        )
-        self.assertEqual(
-            report.rope_phrase({"latency": None, "GPU time": "mx.fast.rope"}),
-            "; RoPE against mx.fast.rope by GPU time",
         )
         self.assertEqual(report.demote("## A\n### B\ntext"), "### A\n#### B\ntext")
         m5 = {
@@ -646,6 +657,157 @@ class TestReport(unittest.TestCase):
         self.assertIsNone(report.machine_short({"chassis": "unknown machine"}))
         cpu_only = {**m5, "soc": "Apple M1; 8 CPU cores)"}
         self.assertIn("Apple M1, 64 GB", report.machine_short(cpu_only) or "")
+
+
+@unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")
+class TestReportTrack4(unittest.TestCase):
+    def test_plot4_renders_from_track4_rows(self) -> None:
+        from benchmarks import run_metal_campaign
+        from benchmarks.metal.campaign import report
+
+        tmp = _synthetic_run(self)
+        out = tmp / "report"
+        reduce.main(["--t1", str(tmp / "t1"), "--out", str(out)])
+        pins = run_metal_campaign.pins_for_run(tmp)
+        pins["helion_commit"] = "a" * 40
+        (out / "pins.json").write_text(json.dumps(pins))
+
+        def row(panel: str, model: str, label: str, system: str, v: float | None):
+            return {
+                "panel": panel,
+                "model": model,
+                "phase": "prefill" if label.startswith("pp") else "decode",
+                "label": label,
+                "system": system,
+                "speedup": v,
+                "speedup_range": None if v is None else [v * 0.9, v * 1.1],
+                "status": "ok" if v is not None else "top1 91% < gate",
+            }
+
+        rows = [
+            row("gguf", "Llama Q4_K_M", "pp512", "helion", 2.0),
+            row("gguf", "Llama Q4_K_M", "tg128", "helion", 0.5),
+            row("gguf", "Llama Q4_K_M", "tg128@4096", "helion", 2.0),
+            row("gguf", "Llama Q4_K_M", "pp512", "stock", 0.25),
+            row("mlx4", "Llama 4-bit", "pp512", "helion", 1.5),
+            row("mlx4", "Llama 4-bit", "tg128", "helion", None),
+        ]
+        t4 = out / "t4_summary.json"
+        t4.write_text(
+            json.dumps(
+                {
+                    "markdown": "TRACK 4 DETAILS",
+                    "helion_commit": "b" * 40,
+                    "numbers": {"rows": rows},
+                }
+            )
+        )
+        report.main([str(out), "--t4", str(t4), "--out", str(out)])
+        self.assertTrue((out / "plot4_transformers.png").exists())
+        text = (out / "report.md").read_text()
+        self.assertIn("at Helion commit aaaaaaaaa (Plot 4 at bbbbbbbbb).", text)
+        tldr = text.split("## TL;DR")[1].split("\n## ")[0]
+        # Geomeans over models and measurements: GGUF decode 0.5x and 2.0x.
+        self.assertIn(
+            "against llama.cpp on GGUF checkpoints, prefill **2.00x** and decode "
+            "**1.00x**; against mlx-lm on MLX 4-bit checkpoints, prefill **1.50x** "
+            "(geomean over models and measurements)",
+            tldr,
+        )
+        plot4 = text.split("## Plot 4.")[1].split("## Numbers to update")[0]
+        self.assertIn("![Plot 4](plot4_transformers.png)", plot4)
+        self.assertIn("failed: Llama 4-bit tg128 (helion): top1 91% < gate.", plot4)
+        self.assertIn("Light bars: stock Transformers on the same checkpoints.", plot4)
+        self.assertIn("### Transformers + Helion details\n\nTRACK 4 DETAILS", text)
+        self.assertIn("Plot 4 comes from Track 4's summary", text.split("## TL;DR")[0])
+        self.assertIn("Plot 4 is drawn from Track 4's summary", text)
+        # This render had no Track 3 summary, so the call shown takes none.
+        self.assertIn("\n  --t4 t4_summary.json \\\n", text)
+        self.assertNotIn("--t3 OUT/report", text)
+        with patch.object(report, "generator_commit", return_value=None):
+            shown = report.reproduction_lines(
+                pins, None, {"numbers": {"rows": rows}}, True
+            )
+        self.assertIn(
+            "  --t3 OUT/report/t3_summary.json --t4 t4_summary.json \\", shown
+        )
+
+        # Every Helion row failed and stock was not run: the records are
+        # reported, not called pending.
+        failed = [r for r in rows if r["system"] == "helion"]
+        for r in failed:
+            r.update(speedup=None, status="top1 50% < gate")
+        t4.write_text(
+            json.dumps(
+                {
+                    "numbers": {"rows": failed},
+                    "stock_absent": "the stock Hub kernels have no torch 2.16 build.",
+                }
+            )
+        )
+        report.main([str(out), "--t4", str(t4), "--out", str(out)])
+        text = (out / "report.md").read_text()
+        self.assertIn("(Plot 4): no Helion row passed its checks", text)
+        plot4 = text.split("## Plot 4.")[1].split("## Numbers to update")[0]
+        self.assertNotIn("Measurement pending", plot4)
+        self.assertIn("No Transformers + Helion row passed its checks.", plot4)
+        self.assertIn("Llama Q4_K_M pp512 (helion): top1 50% < gate", plot4)
+        self.assertIn(
+            "No stock Transformers bar: the stock Hub kernels have no torch 2.16 "
+            "build.\n",
+            plot4,
+        )
+        # Stock rows that failed are said to have failed, not to be unmeasured.
+        stock_failed = {**failed[0], "system": "stock"}
+        t4.write_text(json.dumps({"numbers": {"rows": [*failed, stock_failed]}}))
+        report.main([str(out), "--t4", str(t4), "--out", str(out)])
+        self.assertIn(
+            "No stock Transformers bar: its rows failed (listed above).",
+            (out / "report.md").read_text(),
+        )
+        # A named summary that is not there is refused, not rendered as pending.
+        with self.assertRaises(SystemExit):
+            report.main([str(out), "--t4", str(tmp / "no.json"), "--out", str(out)])
+
+    def test_plot1_rope_baseline_follows_the_cells(self) -> None:
+        from benchmarks.metal.campaign import report
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        t1 = {
+            "cell": "rope:0",
+            "kernel": "rope",
+            "label": "a",
+            "status": "ok",
+            "supplementary": "False",
+            "mlx_issue": "2.0",
+            "torch_compile_issue": "4.0",
+            "torch_compile_status": "ok",
+        }
+        Path(tmp / "t1_cells.csv").write_text(
+            ",".join(t1) + "\n" + ",".join(t1.values()) + "\n"
+        )
+        # Without Track 2's cells, RoPE's 1x is Track 1's composed-op MLX arm.
+        (rope,) = report.operator_rows(tmp, "issue")
+        self.assertEqual(rope["baseline"], "MLX composed ops")
+        self.assertEqual(rope["values"], {"helion": [2.0], "torch_compile": [0.5]})
+        self.assertIn(
+            "its composed ops for RoPE (no mx.fast.rope timing from Track 2)",
+            report.mlx_meaning([rope]),
+        )
+        t2 = {"cell": "rope_fast:0", "kernel": "rope_fast", "status": "ok"}
+        t2 |= {"mlx_issue": "1.25"}
+        Path(tmp / "t2_cells.csv").write_text(
+            ",".join(t2) + "\n" + ",".join(t2.values()) + "\n"
+        )
+        (rope,) = report.operator_rows(tmp, "issue")
+        self.assertEqual(rope["baseline"], "mx.fast.rope")
+        self.assertEqual(rope["values"], {"helion": [1.25]})
+        self.assertEqual(rope["why"]["torch_compile"], "not timed against mx.fast.rope")
+        # Track 2 without this metric: Track 1's arm again, as reduce does.
+        self.assertEqual(
+            report.operator_rows(tmp, "gpu")[0]["baseline"], "MLX composed ops"
+        )
 
 
 class TestProvenance(unittest.TestCase):

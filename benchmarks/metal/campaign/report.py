@@ -1,18 +1,26 @@
-"""Charts and report.md from reduce's output (and Track 3's summary).
+"""Charts and report.md from reduce's output (and Tracks 3's and 4's summaries).
 
 usage: python -m benchmarks.metal.campaign.report REDUCED_DIR [--t3 JSON]
-           [--pins JSON] [--findings MD] [--session2 DIR] [--archive-url URL]
-           --out DIR
+           [--t4 JSON] [--pins JSON] [--findings MD] [--session2 DIR]
+           [--archive-url URL] --out DIR
 
-report.md leads with what the blog uses: a title and two sentences (what was
-measured, how to read a number), a TL;DR of at most five bullets, the blog's
-Figures 3-5 with the numbers it cites and the TorchInductor result, the
-draft's numbers beside the new ones, one table of Helion against every
-baseline, and the findings ("What changed since the draft", from
-``--findings``; default REDUCED_DIR/findings.md when it exists).  An appendix
-holds the rest: the metric definitions, the method notes (report_notes.md
-beside this module), the machine, the per-figure and per-operator tables with
-raw times, Track 3's details and charts, statuses and failures, and how to
+report.md leads with four plots, each a speedup against one baseline: a
+title, what was measured and how to read a number, a TL;DR of one bullet per
+plot, then
+
+1. operators: Helion, torch.compile and torch eager against MLX per operator
+   (MLX as reduce's compiled mapping takes it), with a suite table;
+2. model fragments: Track 2's cells, one Helion kernel against mlx-lm's code;
+3. Helion as torch.compile's backend against stock Inductor (``--t3``);
+4. Transformers + Helion against llama.cpp and mlx-lm (``--t4``), or a line
+   saying the measurement is pending.
+
+Then the draft's numbers beside the new ones and the findings ("What changed
+since the draft", from ``--findings``; default REDUCED_DIR/findings.md when it
+exists).  An appendix holds the rest: the metric definitions, the method notes
+(report_notes.md beside this module), the machine, Plot 1 by GPU time, the
+draft's Figure 3 and the Figure 4/5 tables with raw times, Helion against
+every baseline, Tracks 3's and 4's details, statuses and failures, and how to
 reproduce the run.
 
 The headline metric is latency per call (call to completion: from the host
@@ -20,8 +28,18 @@ call to the GPU's end of the call's last command buffer, so Python, launch
 and GPU time together); GPU time per call (the span of the call's command
 buffers) stands beside it, in parentheses in the text, to separate kernel
 quality from launch cost; the suite aggregates add synchronized wall time.
-Every chart is a speedup (> 1: Helion faster) against one baseline per panel:
-dark bars latency, light bars GPU time, red where Helion is slower.
+Plot 1 gives each system its own color; Plots 2 and 3 draw latency (or wall
+time) dark and GPU time light; Plot 4 draws Transformers + Helion dark and
+stock Transformers light; red marks Helion slower.
+
+Track 4's summary (``--t4``, t4_summary.json) holds ``numbers.rows``, one per
+(panel, model, label, system): ``panel`` "gguf" (llama.cpp = 1x) or "mlx4"
+(mlx-lm = 1x), ``model``, ``phase`` "prefill" or "decode", ``label`` (pp512,
+pp2048, tg128, tg128@4096), ``system`` "helion" or "stock", ``speedup`` (the
+engine's time over the system's), ``speedup_range`` [min, max] over rounds
+and ``status`` ("ok", or why the row failed); and at the top level
+``markdown`` (the appendix's details), ``helion_commit`` and, when no stock
+Transformers row exists, ``stock_absent`` (why).
 """
 
 from __future__ import annotations
@@ -29,7 +47,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 from pathlib import Path
 import re
 import statistics
@@ -43,6 +60,7 @@ matplotlib.use("Agg")
 
 import operator
 
+from matplotlib.lines import Line2D  # pyrefly: ignore[missing-import]
 from matplotlib.patches import Patch  # pyrefly: ignore[missing-import]
 import matplotlib.pyplot as plt  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import FixedLocator  # pyrefly: ignore[missing-import]
@@ -89,13 +107,21 @@ LEGEND = [
     Patch(color=LOSS_C, label="red: Helion slower"),
 ]
 LOG_TICKS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 10, 20, 30, 50, 100]
+WIDE_TICKS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100]
 SHOW = {"helion": "Helion", "mlx": "MLX", "mlx_compile": "mx.compile"}
+
+
+def log_ticks(lo: float, hi: float) -> list[float]:
+    """Speedup ticks between lo and hi, 1x always among them; 1-2-5 per
+    decade when the range spans more than a decade and a half."""
+    base = LOG_TICKS if hi / lo < 30 else WIDE_TICKS
+    return sorted({1, *(t for t in base if lo * 0.8 <= t <= hi * 1.25)})
 
 
 def log_axis(ax: Axes, lo: float, hi: float) -> None:
     ax.set_xscale("log")
     # 1x, the baseline, is always on the axis.
-    ticks = sorted({1, *(t for t in LOG_TICKS if lo * 0.8 <= t <= hi * 1.25)})
+    ticks = log_ticks(lo, hi)
     ax.xaxis.set_major_locator(FixedLocator(ticks))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}x"))
     ax.xaxis.set_minor_formatter(NullFormatter())
@@ -242,195 +268,661 @@ def fig3(red: dict[str, Any], out: Path, chip: str) -> str | None:
     return path.name
 
 
-def hbar(
-    ax: Axes,
-    rows: list[dict[str, Any]],
-    title: str,
-    baseline_label: str,
-    legend: bool = True,
+# A color per system, Helion's the strongest; stock Transformers is Plot 4's
+# light reference.
+SYSTEM_C = {
+    "helion": "#1546b8",
+    "torch_compile": "#f28e2b",
+    "torch_eager": "#3f9b8f",
+    "stock": "#c4c4c4",
+}
+SYSTEM_NAME = {
+    "helion": "Helion",
+    "torch_compile": "torch.compile",
+    "torch_eager": "torch eager",
+    "stock": "stock Transformers",
+}
+OPERATOR_SYSTEMS = ("helion", "torch_compile", "torch_eager")
+
+
+def log_yaxis(ax: Axes, lo: float, hi: float, baseline: str, room: float = 1.6) -> None:
+    """A log speedup axis on y that always shows 1x, labelled with the
+    plot's baseline."""
+    ax.set_yscale("log")
+    ax.yaxis.set_major_locator(FixedLocator(log_ticks(lo, hi)))
+    ax.yaxis.set_major_formatter(
+        FuncFormatter(lambda v, _: f"{baseline} = 1x" if v == 1 else f"{v:g}x")
+    )
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    ax.set_ylim(min(lo, 1) / 1.6, max(hi, 1) * room)
+
+
+def group_labels(
+    ax: Axes, spans: list[tuple[float, float, str, str]], first: float = -0.07
 ) -> None:
-    rows = sorted(rows, key=lambda r: r["lat"]["geomean"] or 0)
-    ys = list(range(len(rows)))
-    h = 0.38
-    for y, r in zip(ys, rows, strict=True):
-        w, g = r["lat"], r["gpu"]
-        if w["geomean"]:
-            c = LAT_C if w["geomean"] >= 1 else LOSS_C
-            ax.barh(y + h / 2, w["geomean"], h, color=c)
-            ax.plot([w["min"], w["max"]], [y + h / 2] * 2, color="black", lw=1.5)
-            ax.text(
-                max(w["max"], w["geomean"]) * 1.03,
-                y + h / 2,
-                f"{w['geomean']:.2f}x",
-                va="center",
-                fontsize=15,
-                fontweight="bold",
+    """Under a vertical bar chart: each group's name (bold) and a detail
+    line, centred under its bars, with a dotted line between groups."""
+    for i, (a, b, name, detail) in enumerate(spans):
+        mid = (a + b) / 2
+        ax.text(
+            mid,
+            first,
+            name,
+            transform=ax.get_xaxis_transform(),
+            ha="center",
+            va="top",
+            fontsize=15,
+            fontweight="bold",
+        )
+        ax.text(
+            mid,
+            first - (0.11 if "\n" in name else 0.065),
+            detail,
+            transform=ax.get_xaxis_transform(),
+            ha="center",
+            va="top",
+            fontsize=14,
+        )
+        if i:
+            ax.axvline((spans[i - 1][1] + a) / 2, color="#999", lw=1, ls=":")
+
+
+def bar_from_one(
+    ax: Axes,
+    x: float,
+    v: float,
+    w: float,
+    color: str,
+    bold: bool,
+    horizontal: bool,
+    spread: tuple[float, float] | None = None,
+) -> None:
+    """A speedup bar drawn from 1x (left or down when below 1x), with its
+    value beyond its end (and beyond its spread's line, when given)."""
+    text = f"{v:.2f}" if horizontal is False else f"{v:.2f}x"
+    style = {
+        "fontsize": 14 if bold else 13,
+        "fontweight": "bold" if bold else "normal",
+        "color": "black" if bold else GPU_TEXT,
+    }
+    if horizontal:
+        ax.barh(x, v - 1, w, left=1, color=color)
+        ax.text(
+            v * 1.05 if v >= 1 else v / 1.05,
+            x,
+            text,
+            va="center",
+            ha="left" if v >= 1 else "right",
+            **style,
+        )
+    else:
+        ax.bar(x, v - 1, w, bottom=1, color=color)
+        end = v
+        if spread is not None:
+            ax.vlines(x, spread[0], spread[1], color="black", lw=1.6)
+            end = max(v, spread[1]) if v >= 1 else min(v, spread[0])
+        ax.text(
+            x,
+            end * 1.04 if v >= 1 else end / 1.04,
+            text,
+            ha="center",
+            va="bottom" if v >= 1 else "top",
+            rotation=90,
+            **style,
+        )
+
+
+def speedup_over(
+    r: dict[str, Any], base: str, system: str, metric: str
+) -> float | None:
+    """The system's speedup over the baseline in one cell, from the cell's
+    speedup columns (each a provider's time over Helion's): Helion's is the
+    baseline's column itself, as reduce takes it; another system's divides
+    the baseline's column by its own."""
+    b = cell_ratio(r, base, metric)
+    if b is None or system == "helion":
+        return b
+    own = cell_ratio(r, system, metric)
+    return b / own if own else None
+
+
+def operator_rows(rdir: Path, metric: str) -> list[dict[str, Any]]:
+    """Plot 1's data: per operator, each system's speedup over MLX per shape,
+    and why a system has none. MLX is what reduce's compiled mapping takes:
+    its hand-written kernel (llama.cpp's kernels for Q6_K), its composed ops
+    under mx.compile for the chains, and for RoPE mx.fast.rope from Track 2's
+    cells when they have this metric, else Track 1's MLX arm, composed ops."""
+    rope_fast = [
+        r
+        for r in load_csv(rdir / "t2_cells.csv")
+        if r.get("kernel") == "rope_fast"
+        and r.get("status") == "ok"
+        and cell_ratio(r, "mlx", metric)
+    ]
+    per: dict[str, list[dict[str, Any]]] = {"rope": []} if rope_fast else {}
+    for r in suite_cells(rdir):
+        per.setdefault(r["kernel"], []).append(r)
+    out = []
+    for k, rows in sorted(per.items()):
+        src, base = rows, "mlx_compile" if k in CHAINS else "mlx"
+        baseline = (
+            "mx.compile" if k in CHAINS else "llama.cpp" if k == "q6k_matmul" else "MLX"
+        )
+        if k == "rope":
+            src, baseline = (
+                (rope_fast, "mx.fast.rope") if rope_fast else (rows, "MLX composed ops")
             )
-        if g and g.get("geomean"):
-            c = GPU_C if g["geomean"] >= 1 else LOSS_L
-            ax.barh(y - h / 2, g["geomean"], h, color=c)
-            ax.plot([g["min"], g["max"]], [y - h / 2] * 2, color="#666", lw=1.2)
-            ax.text(
-                max(g["max"], g["geomean"]) * 1.03,
-                y - h / 2,
-                f"{g['geomean']:.2f}x",
-                va="center",
-                fontsize=14,
-                color=GPU_TEXT,
-            )
-    ax.set_yticks(ys)
-    ax.set_yticklabels([f"{r['label']} ({r['lat']['n']})" for r in rows])
-    ax.axvline(1.0, color="black", lw=1.2)
-    lo = min(min(r["lat"]["min"], (r["gpu"] or r["lat"])["min"]) for r in rows)
-    hi = max(max(r["lat"]["max"], (r["gpu"] or r["lat"])["max"]) for r in rows)
-    log_axis(ax, lo, hi)
-    if legend:
-        ax.legend(handles=LEGEND, loc="lower right")
-    ax.set_xlabel(
-        f"speedup over {baseline_label}\n"
-        "(x, log scale; bar = geomean over shapes, line = min-max)"
+        values: dict[str, list[float]] = {}
+        why: dict[str, str] = {}
+        for system in OPERATOR_SYSTEMS:
+            vals = [x for r in src if (x := speedup_over(r, base, system, metric))]
+            if vals:
+                values[system] = vals
+            elif any(r.get(f"{system}_status") == "failed_correctness" for r in src):
+                why[system] = "wrong results"
+            elif src is rope_fast:
+                why[system] = "not timed against mx.fast.rope"
+            else:
+                why[system] = "no timing"
+        out.append({"kernel": k, "baseline": baseline, "values": values, "why": why})
+    return out
+
+
+def operator_suite(
+    lat: list[dict[str, Any]], gpu: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Per system, over every shape it ran: the geomean speedup over MLX by
+    latency and by GPU time, and the shapes at 1.00x or more."""
+    out = {}
+    for system in OPERATOR_SYSTEMS:
+        lv = [v for o in lat for v in o["values"].get(system, [])]
+        gv = [v for o in gpu for v in o["values"].get(system, [])]
+        if lv:
+            out[system] = {
+                "geomean": gmean(lv),
+                "wins": sum(v > 1 for v in lv),
+                "n": len(lv),
+                "gpu": gmean(gv),
+            }
+    return out
+
+
+def plot_operators(
+    ops: list[dict[str, Any]], out: Path, chip: str, metric: str, name: str
+) -> str | None:
+    """Plot 1: per operator, Helion, torch.compile and torch eager against
+    MLX (1x), sorted by Helion's speedup."""
+    ops = sorted(
+        (o for o in ops if o["values"].get("helion")),
+        key=lambda o: gmean(o["values"]["helion"]) or 0,
     )
-    ax.set_title(title)
-
-
-def fig4_rows(red: dict[str, Any]) -> list[dict[str, Any]]:
-    """Figure 4's rows: the operators with a hand-written baseline."""
-    lt = {r["kernel"]: r for r in red["tables"].get(f"legacy_{LAT}", [])}
-    gt = {r["kernel"]: r for r in red["tables"].get(f"legacy_{GPU}", [])}
-    rows = []
-    # RoPE is a hand-written row only against mx.fast.rope (Track 2's cells),
-    # by both metrics; against Track 1's MLX arm it is composed ops, in the
-    # operator table.
-    fast = [t.get("rope", {}).get("baseline") == "mx.fast.rope" for t in (lt, gt)]
-    rope = ["rope"] if all(fast) else []
-    for k in [*HANDWRITTEN, *rope]:
-        if k in lt and lt[k]["geomean"]:
-            lab = k + (" vs mx.fast.rope" if k == "rope" else "")
-            lab = lab if k != "q6k_matmul" else "q6k_matmul (llama.cpp)"
-            rows.append({"kernel": k, "label": lab, "lat": lt[k], "gpu": gt.get(k)})
-    return rows
-
-
-def fig4(red: dict[str, Any], out: Path, chip: str) -> str | None:
-    rows = fig4_rows(red)
-    if not rows:
+    if not ops:
         return None
-    fig, ax = plt.subplots(figsize=(16, 0.7 * len(rows) + 2.8))
-    hbar(
-        ax,
-        rows,
-        f"Helion vs hand-written Metal kernels on {chip}",
-        "each operator's hand-written kernel\n"
-        "(MLX's; llama.cpp's for Q6_K; mx.fast.rope for RoPE)",
+    fig, ax = plt.subplots(figsize=(17, 0.9 * len(ops) + 3))
+    h = 0.27
+    offsets = {"helion": h, "torch_compile": 0.0, "torch_eager": -h}
+    seen = [1.0]
+    for y, o in enumerate(ops):
+        for system, dy in offsets.items():
+            vals = o["values"].get(system)
+            if not vals:
+                ax.text(
+                    1.07,
+                    y + dy,
+                    f"{SYSTEM_NAME[system]}: {o['why'][system]}",
+                    va="center",
+                    fontsize=12,
+                    style="italic",
+                    color="#222",
+                )
+                continue
+            v = gmean(vals) or 1.0
+            color = LOSS_C if system == "helion" and v < 1 else SYSTEM_C[system]
+            bar_from_one(ax, y + dy, v, h, color, system == "helion", True)
+            seen.append(v)
+    bracketed = sorted({o["baseline"] for o in ops} - {"MLX"})
+    ax.set_yticks(range(len(ops)))
+    ax.set_yticklabels(
+        [
+            o["kernel"] + ("" if o["baseline"] == "MLX" else f"  [{o['baseline']}]")
+            for o in ops
+        ],
+        fontsize=15,
     )
-    fig.tight_layout()
-    path = out / "fig4_handwritten_baselines.png"
+    ax.set_ylim(-0.6, len(ops) - 0.4)
+    log_axis(ax, min(seen), max(seen))
+    ax.set_xlim(min(*seen, 1) / 3.5, max(*seen, 1) * 2.4)
+    ax.axvline(1.0, color="black", lw=1.8)
+    ax.text(
+        1.0,
+        1.003,
+        "MLX = 1x",
+        transform=ax.get_xaxis_transform(),
+        ha="center",
+        va="bottom",
+        fontsize=15,
+        fontweight="bold",
+    )
+    # Under the axis: a legend inside it would cover a row's bars or notes.
+    fig.legend(
+        handles=[
+            *(Patch(color=SYSTEM_C[s], label=SYSTEM_NAME[s]) for s in OPERATOR_SYSTEMS),
+            Patch(color=LOSS_C, label="red: Helion slower than MLX"),
+        ],
+        loc="lower center",
+        ncol=4,
+        fontsize=15,
+    )
+    ax.set_xlabel(
+        f"speedup over MLX by {NAME[metric]} (geomean over the operator's shapes)"
+    )
+    ax.set_title(
+        f"Operators on {chip}: torch eager, torch.compile, MLX and Helion"
+        + (f" ({NAME[metric]})" if metric != LAT else "")
+        + "\n(MLX = 1x: its hand-written kernel"
+        + (f"; [bracketed]: {', '.join(bracketed)}" if bracketed else "")
+        + ")",
+        pad=28,
+    )
+    fig.tight_layout(rect=(0, 0.75 / (0.9 * len(ops) + 3), 1, 1))
+    path = out / name
     fig.savefig(path, dpi=110)
     plt.close(fig)
     return path.name
 
 
-# The model patterns that are attention (Figure 5's first caption line).
-ATTENTION_PATTERNS = ("gptoss", "gemma3", "gemma2")
-PATTERN_LABELS = {
-    "gptoss": "gpt-oss sliding window (128 keys)",
-    "gemma3": "Gemma 3 sliding window (1K keys)",
+# Track 2's cells in the order Plot 2 draws them; RoPE is mlx-lm's
+# mx.fast.rope.
+FRAGMENT_LABELS = {
+    "gptoss": "gpt-oss sliding window",
+    "gemma3": "Gemma 3 sliding window",
     "gemma2": "Gemma 2 softcapped attention",
     "conv": "Qwen3-Next short conv + SiLU",
     "gnn": "Nemotron-H gated RMSNorm",
     "gnq": "Qwen3-Next gated RMSNorm",
+    "rope_fast": "RoPE on q and k",
 }
 
 
-def agg(vals: list[float | None]) -> dict[str, Any] | None:
-    xs = [v for v in vals if v]
-    if not xs:
-        return None
-    return {
-        "geomean": math.exp(sum(map(math.log, xs)) / len(xs)),
-        "min": min(xs),
-        "max": max(xs),
-        "n": len(xs),
-    }
+def two_lines(label: str) -> str:
+    """A group label on two lines: the model (or the operation), then the
+    pattern."""
+    head, _, rest = label.partition(" ")
+    if head == "Gemma":
+        num, _, rest = rest.partition(" ")
+        head = f"{head} {num}"
+    return f"{head}\n{rest}" if rest else head
 
 
-def chain_agg(c: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not c:
-        return None
-    return {
-        "geomean": c["geomean"],
-        "min": c["min"][2],
-        "max": c["max"][2],
-        "n": c["n"],
-    }
+def label_key(label: object) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", str(label)))
 
 
-def fig5(
-    red: dict[str, Any], out: Path, chip: str
-) -> tuple[str | None, list[dict[str, Any]]]:
-    rows = []
-    pats = red["fig5"]["patterns"]
-    for case, label in PATTERN_LABELS.items():
-        cs = [p for p in pats if p["kernel"] == case and p["status"] == "ok"]
-        w = agg([p.get(f"mlx_{LAT}") for p in cs])
-        if not w:
+def kernel_count(rows: list[dict[str, Any]], provider: str) -> str:
+    """A provider's compute dispatches per call over a group's cells."""
+    counts = sorted(
+        {
+            int(v)
+            for r in rows
+            if isinstance(v := r.get(f"{provider}_compute_per_call"), float)
+        }
+    )
+    if not counts:
+        return "?"
+    return str(counts[0]) if len(counts) == 1 else f"{counts[0]}-{counts[-1]}"
+
+
+def cell_label(v: object) -> str:
+    """A cell's shape label as written (CSV reading turns "1" into 1.0)."""
+    return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+
+
+def fragment_groups(rdir: Path) -> list[dict[str, Any]]:
+    """Plot 2's data: Track 2's cells by pattern, with each side's kernels
+    per call."""
+    rows = [r for r in load_csv(rdir / "t2_cells.csv") if r.get("status") == "ok"]
+    out = []
+    for case, label in FRAGMENT_LABELS.items():
+        rs = sorted(
+            (r for r in rows if r.get("kernel") == case),
+            key=lambda r: label_key(r.get("label")),
+        )
+        if not rs:
             continue
-        rows.append(
+        theirs, ours = kernel_count(rs, "mlx"), kernel_count(rs, "helion")
+        noun = "kernel" if theirs == "1" else "kernels"
+        out.append(
             {
-                "label": label,
-                "lat": w,
-                "gpu": agg([p.get(f"mlx_{GPU}") for p in cs]),
-                "group": "mlx-lm",
                 "case": case,
+                "label": label,
+                "rows": rs,
+                "kernels": f"mlx-lm {theirs} {noun} -> Helion {ours}",
+                "lat": gmean([r.get(f"mlx_{LAT}") for r in rs]),
+                "gpu": gmean([r.get(f"mlx_{GPU}") for r in rs]),
             }
         )
-    chains = [c for c in red["fig5"]["chains"] if "metric" in c]
-    for k in ("gdn_fwd_h", "mamba2_chunk_scan", "jsd", "kl_div"):
-        w = next((c for c in chains if c["kernel"] == k and c["metric"] == LAT), None)
-        g = next((c for c in chains if c["kernel"] == k and c["metric"] == GPU), None)
-        if w:
-            rows.append(
-                {
-                    "label": k,
-                    "lat": chain_agg(w),
-                    "gpu": chain_agg(g),
-                    "group": "mx.compile",
-                }
-            )
-    if not rows:
-        return None, rows
-    # One baseline per panel: the patterns against mlx-lm's code, the chains
-    # against MLX under mx.compile.
-    panels = [
-        (
-            [r for r in rows if r["group"] == grp],
-            title,
-            baseline,
-        )
-        for grp, title, baseline in (
-            ("mlx-lm", "Model patterns", "mlx-lm's code"),
-            ("mx.compile", "Multi-op chains", "MLX under mx.compile"),
-        )
-    ]
-    panels = [p for p in panels if p[0]]
-    n = max(len(p[0]) for p in panels)
-    fig, axes = plt.subplots(
-        1,
-        len(panels),
-        figsize=(11.5 * len(panels), 0.95 * n + 3.6),
-        squeeze=False,
-        gridspec_kw={"width_ratios": [1.15] + [1] * (len(panels) - 1)},
+    return out
+
+
+def plot_fragments(groups: list[dict[str, Any]], out: Path, chip: str) -> str | None:
+    """Plot 2: every Track 2 cell, one Helion kernel against mlx-lm's code
+    (1x), grouped by pattern."""
+    if not groups:
+        return None
+    fig, ax = plt.subplots(figsize=(27, 11))
+    w = 0.4
+    x = 0.0
+    ticks: list[float] = []
+    ticklabels: list[str] = []
+    spans: list[tuple[float, float, str, str]] = []
+    seen = [1.0]
+    for g in groups:
+        start = x
+        for r in g["rows"]:
+            for metric, dx, c, cl in (
+                (LAT, -w / 2, LAT_C, LOSS_C),
+                (GPU, w / 2, GPU_C, LOSS_L),
+            ):
+                v = r.get(f"mlx_{metric}")
+                if v:
+                    bar_from_one(
+                        ax, x + dx, v, w, c if v >= 1 else cl, metric == LAT, False
+                    )
+                    seen.append(v)
+            ticks.append(x)
+            ticklabels.append(cell_label(r.get("label")))
+            x += 1
+        spans.append((start, x - 1, two_lines(g["label"]), g["kernels"]))
+        x += 1.1
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(ticklabels, fontsize=13, rotation=30, ha="right")
+    ax.set_xlim(-0.8, x - 1.1 + 0.2)
+    log_yaxis(ax, min(seen), max(seen), "mlx-lm", room=2.2)
+    ax.axhline(1.0, color="black", lw=1.8)
+    group_labels(ax, spans, first=-0.13)
+    ax.legend(handles=LEGEND, loc="upper right")
+    ax.set_ylabel("speedup over mlx-lm's code (x, log scale)")
+    ax.set_title(
+        f"Model fragments on {chip}: mlx-lm's code vs one Helion kernel "
+        "(mlx-lm = 1x; both in MLX's runtime)"
     )
-    for i, (ax, (prow, title, baseline)) in enumerate(
-        zip(axes[0], panels, strict=True)
-    ):
-        hbar(ax, prow, f"{title} vs {baseline}", baseline, legend=i == 0)
-    fig.suptitle(f"Where MLX lacks one fused kernel ({chip})", fontsize=22)
-    fig.tight_layout()
-    path = out / "fig5_fusion.png"
+    fig.subplots_adjust(left=0.07, right=0.99, top=0.93, bottom=0.27)
+    path = out / "plot2_fragments.png"
     fig.savefig(path, dpi=110)
     plt.close(fig)
-    return path.name, rows
+    return path.name
+
+
+def inductor_graphs(
+    t3: dict[str, Any] | None, graphs_csv: Path | None
+) -> list[dict[str, Any]]:
+    """Track 3's qualified graphs from the t3_graphs.csv beside its summary,
+    when it holds the summary's graphs."""
+    n = (t3 or {}).get("numbers") or {}
+    graphs = [
+        r
+        for r in (load_csv(graphs_csv) if graphs_csv else [])
+        if r.get("status") == "qualified"
+    ]
+    return graphs if graphs and len(graphs) == n.get("qualified") else []
+
+
+def plot_inductor(
+    t3: dict[str, Any] | None, graphs: list[dict[str, Any]], out: Path, chip: str
+) -> str | None:
+    """Plot 3: Track 3's graphs, Helion inside torch.compile against stock
+    torch.compile (1x), grouped by family with the family geomeans."""
+    n = (t3 or {}).get("numbers") or {}
+    if not graphs:
+        return None
+    fams = sorted(
+        (n.get("families") or {}).items(), key=lambda kv: -(kv[1]["geomean"] or 0)
+    )
+    fig, ax = plt.subplots(figsize=(25, 10))
+    w = 0.42
+    x = 0.0
+    spans: list[tuple[float, float, str, str]] = []
+    seen = [1.0]
+    for fam, fv in fams:
+        rs = sorted(
+            (r for r in graphs if r.get("family") == fam),
+            key=lambda r: -(r.get("speedup") or 0),
+        )
+        start = x
+        for r in rs:
+            for key, dx, c, cl in (
+                ("speedup", -w / 2, LAT_C, LOSS_C),
+                ("gpu_speedup", w / 2, GPU_C, LOSS_L),
+            ):
+                v = r.get(key)
+                if isinstance(v, float) and v > 0:
+                    ax.bar(x + dx, v - 1, w, bottom=1, color=c if v >= 1 else cl)
+                    seen.append(v)
+            x += 1
+        gw = fv.get("geomean")
+        gg = gmean([r.get("gpu_speedup") for r in rs])
+        for v, style, color in ((gw, "--", "black"), (gg, ":", "#333")):
+            if v:
+                ax.hlines(
+                    v, start - 0.5, x - 0.5, colors=color, linestyles=style, lw=2.4
+                )
+        if gw:
+            ax.text(
+                x - 0.5,
+                gw * 1.04,
+                f"{gw:.2f}x",
+                ha="right",
+                va="bottom",
+                fontsize=15,
+                fontweight="bold",
+            )
+        spans.append(
+            (
+                start,
+                x - 1,
+                fam,
+                f"{fv['n']} graphs: {fx(gw)} ({fx(gg)}), {fv['wins']} faster",
+            )
+        )
+        x += 1.6
+    ax.set_xticks([])
+    ax.set_xlim(-1, x - 1.6 + 0.5)
+    log_yaxis(ax, min(seen), max(seen), "stock", room=1.35)
+    ax.axhline(1.0, color="black", lw=1.8)
+    group_labels(ax, spans, first=-0.03)
+    ax.legend(
+        handles=[
+            Patch(color=LAT_C, label="wall time per call"),
+            Patch(color=GPU_C, label="GPU time per call"),
+            Patch(color=LOSS_C, label="red: Helion slower"),
+            Line2D(
+                [], [], color="black", ls="--", lw=2.4, label="family geomean (wall)"
+            ),
+            Line2D([], [], color="#333", ls=":", lw=2.4, label="family geomean (GPU)"),
+        ],
+        loc="upper right",
+        ncol=2,
+    )
+    ax.set_ylabel("speedup over stock torch.compile (x, log scale)")
+    ax.set_title(
+        f"Helion as torch.compile's backend vs stock Inductor on {chip}: "
+        f"{len(graphs)} memory-bound graphs (stock = 1x), by family"
+    )
+    fig.subplots_adjust(left=0.07, right=0.99, top=0.93, bottom=0.14)
+    path = out / "plot3_inductor.png"
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path.name
+
+
+# Track 4's panels, and the measurements of each model in the order Plot 4
+# draws them (prefill of 512 and 2048 prompt tokens; decode of 128 tokens
+# from a short context and at a depth of 4096 cached tokens).
+T4_PANELS = (
+    ("gguf", "GGUF checkpoints", "llama.cpp"),
+    ("mlx4", "MLX 4-bit checkpoints", "mlx-lm"),
+)
+# How the TL;DR names each panel's checkpoints.
+T4_SHORT = {"GGUF checkpoints": "GGUF", "MLX 4-bit checkpoints": "MLX 4-bit"}
+T4_LABELS = ("pp512", "pp2048", "tg128", "tg128@4096")
+
+
+def t4_rows(t4: dict[str, Any] | None) -> list[dict[str, Any]]:
+    rows = ((t4 or {}).get("numbers") or {}).get("rows") or []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def t4_ok(r: dict[str, Any]) -> bool:
+    v = r.get("speedup")
+    return r.get("status") == "ok" and isinstance(v, (int, float)) and v > 0
+
+
+def t4_summary(
+    t4: dict[str, Any] | None,
+) -> list[tuple[str, str, float | None, float | None, int]]:
+    """Per panel: (checkpoints, engine, Helion's prefill and decode geomeans
+    over models and measurements, models)."""
+    out = []
+    rows = [r for r in t4_rows(t4) if r.get("system") == "helion" and t4_ok(r)]
+    for key, title, base in T4_PANELS:
+        pr = [r for r in rows if r.get("panel") == key]
+        if pr:
+            out.append(
+                (
+                    title,
+                    base,
+                    gmean(
+                        [float(r["speedup"]) for r in pr if r.get("phase") == "prefill"]
+                    ),
+                    gmean(
+                        [float(r["speedup"]) for r in pr if r.get("phase") == "decode"]
+                    ),
+                    len({r.get("model") for r in pr}),
+                )
+            )
+    return out
+
+
+def phases(prefill: float | None, decode: float | None, mark: str = "") -> str:
+    """'prefill X and decode Y', leaving out a phase without a result."""
+    return " and ".join(
+        f"{name} {mark}{fx(v)}{mark}"
+        for name, v in (("prefill", prefill), ("decode", decode))
+        if v is not None
+    )
+
+
+def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | None:
+    """Plot 4: Transformers + Helion against llama.cpp (GGUF checkpoints)
+    and mlx-lm (MLX 4-bit checkpoints), per model and measurement; stock
+    Transformers, when measured, as a light reference bar."""
+    rows = t4_rows(t4)
+    panels = [
+        (title, base, [r for r in rows if r.get("panel") == key])
+        for key, title, base in T4_PANELS
+    ]
+    panels = [p for p in panels if any(t4_ok(r) for r in p[2])]
+    if not panels:
+        return None
+    fig, axes = plt.subplots(
+        1, len(panels), figsize=(13 * len(panels), 9.5), squeeze=False
+    )
+    for ax, (title, base, prs) in zip(axes[0], panels, strict=True):
+        models = list(dict.fromkeys(str(r.get("model")) for r in prs))
+        found = {str(r.get("label")) for r in prs}
+        labels = [lab for lab in T4_LABELS if lab in found] + sorted(
+            found - set(T4_LABELS)
+        )
+        stock = any(r.get("system") == "stock" and t4_ok(r) for r in prs)
+        w = 0.38 if stock else 0.6
+        x = 0.0
+        ticks: list[float] = []
+        spans: list[tuple[float, float, str, str]] = []
+        seen = [1.0]
+        for model in models:
+            start = x
+            for lab in labels:
+                for system, dx in (
+                    ("helion", -w / 2 if stock else 0.0),
+                    ("stock", w / 2),
+                ):
+                    if system == "stock" and not stock:
+                        continue
+                    r = next(
+                        (
+                            r
+                            for r in prs
+                            if str(r.get("model")) == model
+                            and str(r.get("label")) == lab
+                            and r.get("system") == system
+                        ),
+                        None,
+                    )
+                    if r is None:
+                        continue
+                    if not t4_ok(r):
+                        ax.text(
+                            x + dx,
+                            1.02,
+                            str(r.get("status") or "no result"),
+                            rotation=90,
+                            ha="center",
+                            va="bottom",
+                            fontsize=12,
+                            style="italic",
+                        )
+                        continue
+                    v = float(r["speedup"])
+                    color = (
+                        SYSTEM_C["stock"]
+                        if system == "stock"
+                        else (SYSTEM_C["helion"] if v >= 1 else LOSS_C)
+                    )
+                    rng = r.get("speedup_range")
+                    spread = (
+                        (float(rng[0]), float(rng[1]))
+                        if isinstance(rng, list) and len(rng) == 2
+                        else None
+                    )
+                    bar_from_one(
+                        ax, x + dx, v, w, color, system == "helion", False, spread
+                    )
+                    seen += [v, *(spread or ())]
+                ticks.append(x)
+                x += 1
+            spans.append((start, x - 1, model, ""))
+            x += 0.8
+        ax.set_xticks(ticks)
+        ax.set_xticklabels(labels * len(models), fontsize=13)
+        ax.set_xlim(-0.7, x - 0.8 + 0.2)
+        log_yaxis(ax, min(seen), max(seen), base, room=1.8)
+        ax.axhline(1.0, color="black", lw=1.8)
+        group_labels(ax, spans, first=-0.08)
+        ax.set_ylabel(f"speedup over {base} (x, log scale)")
+        ax.set_title(f"{title}: Transformers + Helion vs {base}")
+    handles = [Patch(color=SYSTEM_C["helion"], label="Transformers + Helion")]
+    if any(r.get("system") == "stock" and t4_ok(r) for r in rows):
+        handles.append(Patch(color=SYSTEM_C["stock"], label="stock Transformers"))
+    handles += [
+        Patch(color=LOSS_C, label="red: Helion slower"),
+        Line2D([], [], color="black", lw=1.6, label="range over rounds"),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="upper center",
+        ncol=len(handles),
+        bbox_to_anchor=(0.5, 0.94),
+    )
+    fig.suptitle(
+        f"Transformers + Helion on {chip}: prefill (pp: prompt tokens) and decode "
+        "(tg: generated tokens, @: cached depth)",
+        fontsize=21,
+    )
+    fig.subplots_adjust(left=0.08, right=0.99, top=0.8, bottom=0.17, wspace=0.22)
+    path = out / "plot4_transformers.png"
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path.name
 
 
 def int4_sweep(red: dict[str, Any], out: Path) -> str | None:
@@ -647,19 +1139,6 @@ def gates_text(red: dict[str, Any]) -> str:
     )
 
 
-def rope_phrase(baselines: dict[str, str | None]) -> str:
-    """How the suite's RoPE baseline reads, given each metric's (by the
-    metric's words: "latency", "GPU time", ...)."""
-    name = {"mx.fast.rope": "mx.fast.rope", "mlx": "MLX's composed ops"}
-    known = {m: b for m, b in baselines.items() if b is not None}
-    if not known:
-        return ""
-    # One phrase only when every metric has RoPE against the same baseline.
-    if len(known) == len(baselines) and len(set(known.values())) == 1:
-        return f"; RoPE against {name[next(iter(known.values()))]}"
-    return "; RoPE against " + ", ".join(f"{name[b]} by {m}" for m, b in known.items())
-
-
 def later_side(red: dict[str, Any]) -> str:
     """The side whose wait woke up later in this run."""
     wk = red.get("wake") or {}
@@ -759,21 +1238,6 @@ def baseline_stats(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def suite_baseline(s: dict[str, Any]) -> str:
-    """What the suite's MLX figure compares against, RoPE's baseline per
-    metric included."""
-    rope = rope_phrase(
-        {
-            "latency": (s.get(f"legacy_{LAT}") or {}).get("rope_baseline"),
-            "GPU time": (s.get(f"legacy_{GPU}") or {}).get("rope_baseline"),
-        }
-    )
-    return (
-        "its hand-written kernels where it has one, composed ops otherwise, "
-        f"llama.cpp's kernels for Q6_K{rope}"
-    )
-
-
 def wins(st: tuple[float | None, int, int]) -> str:
     return f"{st[1]}/{st[2]}"
 
@@ -785,7 +1249,7 @@ def every_baseline_section(
     if not rows:
         return []
     lines = [
-        "## Helion against every baseline",
+        "### Helion against every baseline",
         "",
         (
             "The operator suite times Helion and four baselines in the same "
@@ -826,8 +1290,8 @@ def every_baseline_section(
     legacy = red["suite"].get(f"legacy_{LAT}") or {}
     if legacy.get("rope_baseline") == "mx.fast.rope" and legacy.get("geomean"):
         notes.append(
-            f"The TL;DR's {fx(legacy['geomean'])} takes RoPE against mx.fast.rope "
-            f"(Figure 4) instead of this arm's composed ops "
+            f"The suite aggregates' legacy figure ({fx(legacy['geomean'])}, above) "
+            f"takes RoPE against mx.fast.rope instead of this arm's composed ops "
             f"({fx(red['suite'].get(f'rope_composed_{LAT}'))} on RoPE)."
         )
     for st in stats:
@@ -922,10 +1386,6 @@ def say(cv: dict[str, tuple[str, str]], *claims_: str) -> list[tuple[str, str]] 
     return [v for v in vals if v is not None]
 
 
-def short_range(vals: list[float]) -> str:
-    return fx(vals[0]) if len(vals) == 1 else f"{min(vals):.2f}-{max(vals):.2f}x"
-
-
 def machine_short(m: dict[str, Any]) -> str | None:
     """The Mac in a few words: model, chip and GPU cores, memory, macOS;
     None when the run did not record it."""
@@ -943,118 +1403,117 @@ def machine_short(m: dict[str, Any]) -> str | None:
     return ", ".join(p for p in parts if p)
 
 
-def header_lines(pins: dict[str, Any], chip: str) -> list[str]:
-    """The title and two sentences: what was measured, how to read it."""
+def header_lines(
+    pins: dict[str, Any], chip: str, t4: dict[str, Any] | None
+) -> list[str]:
+    """The title, two sentences on what was measured, and how to read a
+    number."""
     commit = measured_commit(pins)
     short = machine_short(pins["machine"])
     where = f"a {short}" if short else "an unrecorded machine"
-    at = f", at Helion commit {commit[:9]}" if commit else ""
+    at = ""
+    if commit:
+        at = f", at Helion commit {commit[:9]}"
+        t4c = (t4 or {}).get("helion_commit")
+        if isinstance(t4c, str) and t4c and not t4c.startswith(commit[:9]):
+            at += f" (Plot 4 at {t4c[:9]})"
     return [
         f"# Helion on Metal on the {chip} (blog benchmarks)",
         "",
         (
-            f"Measured on {where}{at}, with one command: "
-            "`python benchmarks/run_metal_campaign.py run OUT` (Appendix: "
-            "Reproduction). Every number is a speedup, the baseline's time divided "
-            "by Helion's (above 1.00x Helion is faster): dark bars, and the first "
-            "number in the text, are latency per call, the headline (from the Python "
-            "call until the GPU finishes that call's work; for TorchInductor, wall "
-            "time per call over batched calls); light bars, and the number in "
-            "parentheses, are GPU time per call; red marks Helion slower."
+            f"Measured on {where}{at}. "
+            + (
+                "One command takes the numbers of Plots 1-3: `python "
+                "benchmarks/run_metal_campaign.py run OUT`; Plot 4 comes from Track "
+                "4's summary (Appendix: Reproduction)."
+                if t4_rows(t4)
+                else "One command takes every number here: `python "
+                "benchmarks/run_metal_campaign.py run OUT` (Appendix: Reproduction)."
+            )
+        ),
+        "",
+        (
+            "How to read a number: it is a speedup, the baseline's time divided by "
+            "the system's, so above 1.00x is faster than the plot's baseline (named "
+            "on each plot). Latency per call is the headline (from the Python call "
+            "until the GPU finishes that call's work; Plot 3: wall time per call; "
+            "Plot 4: time per prompt or generated token), with GPU time per call in "
+            "parentheses where it was measured. Plot 1 gives each system its own "
+            "color; Plots 2 and 3 draw the headline dark and GPU time light; red "
+            "marks Helion slower than the baseline."
         ),
         "",
     ]
 
 
 def tldr_lines(
-    red: dict[str, Any],
-    cv: dict[str, tuple[str, str]],
-    fig5_rows: list[dict[str, Any]],
+    op_suite: dict[str, dict[str, Any]],
+    groups: list[dict[str, Any]],
     t3: dict[str, Any] | None,
-    stats: list[dict[str, Any]],
+    t4: dict[str, Any] | None,
 ) -> list[str]:
-    """At most five bullets: the headline numbers, latency first, GPU time
-    in parentheses."""
-    s = red["suite"]
-    ll, lg = s.get(f"legacy_{LAT}") or {}, s.get(f"legacy_{GPU}") or {}
-    cl, cg = s.get(f"compiled_chain_{LAT}") or {}, s.get(f"compiled_chain_{GPU}") or {}
+    """Four bullets, one per plot, latency first and GPU time in
+    parentheses."""
     out = []
-    if ll.get("geomean"):
+    h = op_suite.get("helion")
+    if h:
+        others = ", ".join(
+            f"{SYSTEM_NAME[s]} {fx(v['geomean'])} ({fx(v['gpu'])})"
+            for s, v in op_suite.items()
+            if s != "helion"
+        )
         out.append(
-            f"**Operator suite**: **{fx(ll['geomean'])}** ({fx(lg.get('geomean'))}) "
-            f"over MLX across {plural(ll.get('shapes', 0), 'shape')} of "
-            f"{plural(ll.get('operators', 0), 'operator')}, "
-            f"{ll.get('at_or_above_1', 0)} of them at 1.00x or more "
-            f"({suite_baseline(s)}); {fx(cl.get('geomean'))} "
-            f"({fx(cg.get('geomean'))}) with MLX's composed-op operators under "
-            "mx.compile."
+            f"**Operators** (Plot 1): against MLX, Helion **{fx(h['geomean'])}** "
+            f"({fx(h['gpu'])}) over {plural(h['n'], 'shape')}, {h['wins']} of them "
+            f"faster" + (f"; {others}" if others else "") + "."
         )
-    best = say(cv, "multi-row decode attention, best case")
-    one = say(cv, "decode, 1 row (1K / 8K / 32K keys)")
-    if best:
+    else:
+        out.append("**Operators** (Plot 1): not measured in this run.")
+    cells = [r for g in groups for r in g["rows"]]
+    if cells:
+        best = max(cells, key=lambda r: r.get(f"mlx_{LAT}") or 0)
         out.append(
-            f"**Shape adaptivity** (Figure 3): decode attention with several query "
-            f"rows up to **{best[0][0]}** ({best[0][1]})"
-            + (
-                f"; with one row {one[0][0]} ({one[0][1]}) at 1K / 8K / 32K keys"
-                if one
-                else ""
-            )
-            + "."
+            f"**Model fragments** (Plot 2): one Helion kernel against mlx-lm's code, "
+            f"**{fx(gmean([r.get(f'mlx_{LAT}') for r in cells]))}** "
+            f"({fx(gmean([r.get(f'mlx_{GPU}') for r in cells]))}) over "
+            f"{plural(len(cells), 'shape')} of {plural(len(groups), 'pattern')}, up to "
+            f"{fx(best.get(f'mlx_{LAT}'))} ({FRAGMENT_LABELS[best['kernel']]}, "
+            f"{best.get('label')})."
         )
-    pats = [r for r in fig5_rows if r["group"] == "mlx-lm"]
-    chains = [r for r in fig5_rows if r["group"] == "mx.compile"]
-    parts = []
-    if pats:
-        lat = [r["lat"]["geomean"] for r in pats]
-        gpu = [(r["gpu"] or {}).get("geomean") for r in pats]
-        gpu = [g for g in gpu if g]
-        top = max(pats, key=lambda r: r["lat"]["geomean"])
-        parts.append(
-            f"mlx-lm model patterns **{short_range(lat)}** "
-            f"({short_range(gpu) if gpu else '–'}) against mlx-lm's code, "
-            f"{fx(top['lat']['geomean'])} for {top['label']}"
-        )
-    if chains:
-        lat = [r["lat"]["geomean"] for r in chains]
-        gpu = [g for r in chains if (g := (r["gpu"] or {}).get("geomean"))]
-        parts.append(
-            f"multi-op chains **{short_range(lat)}** "
-            f"({short_range(gpu) if gpu else '–'}) against MLX under mx.compile"
-        )
-    if parts:
-        out.append(f"**Fusion** (Figure 5): {'; '.join(parts)}.")
+    else:
+        out.append("**Model fragments** (Plot 2): not measured in this run.")
     n = (t3 or {}).get("numbers") or {}
     if n.get("geomean"):
         out.append(
-            f"**TorchInductor**: **{fx(n['geomean'])}** in wall time per call over "
-            f"batched calls ({fx((n.get('gpu') or {}).get('geomean'))}) over stock "
-            f"torch.compile on {n.get('graphs', 51)} memory-bound graphs, "
-            f"{n.get('wins')} of {n.get('qualified')} faster."
+            f"**Helion as torch.compile's backend** (Plot 3): **{fx(n['geomean'])}** "
+            f"in wall time per call ({fx((n.get('gpu') or {}).get('geomean'))}) over "
+            f"stock Inductor, {n.get('wins')} of {n.get('qualified')} graphs faster."
         )
-    torch_ = [st for st in stats if st["name"] in ("torch_eager", "torch_compile")]
-    if torch_:
+    else:
         out.append(
-            "**Against PyTorch on the same shapes**: "
-            + ", ".join(
-                f"{st['label']} {fx(st[LAT][0])} ({fx(st[GPU][0])})" for st in torch_
-            )
-            + "."
+            "**Helion as torch.compile's backend** (Plot 3): not measured in this run."
         )
-    return ["## TL;DR", "", *(f"- {b}" for b in out[:5]), ""]
+    t4s = t4_summary(t4)
+    out.append(
+        "**Transformers + Helion** (Plot 4): "
+        + (
+            "; ".join(
+                f"against {base} on {T4_SHORT[title]} checkpoints, "
+                + phases(p, d, "**")
+                for title, base, p, d, _ in t4s
+            )
+            + " (geomean over models and measurements)."
+            if t4s
+            else "no Helion row passed its checks (Plot 4 lists them)."
+            if t4_rows(t4)
+            else "measurement pending."
+        )
+    )
+    return ["## TL;DR", "", *(f"- {b}" for b in out), ""]
 
 
-def t3_family_rows(n: dict[str, Any], graphs_csv: Path | None) -> list[list[str]]:
-    """Track 3 by graph family: graphs, speedup (GPU time), Helion faster.
-    The families' GPU figures come from the summary's own t3_graphs.csv, and
-    only when it holds the summary's qualified graphs."""
-    graphs = [
-        r
-        for r in (load_csv(graphs_csv) if graphs_csv else [])
-        if r.get("status") == "qualified"
-    ]
-    if len(graphs) != n.get("qualified"):
-        graphs = []
+def t3_family_rows(n: dict[str, Any], graphs: list[dict[str, Any]]) -> list[list[str]]:
+    """Track 3 by graph family: graphs, speedup (GPU time), Helion faster."""
 
     def gpu(fam: str) -> str:
         return fx(
@@ -1078,54 +1537,253 @@ def t3_family_rows(n: dict[str, Any], graphs_csv: Path | None) -> list[list[str]
     return rows
 
 
-def figures_section(
-    red: dict[str, Any],
+def mlx_meaning(ops: list[dict[str, Any]]) -> str:
+    """Plot 1's caption on what MLX is, from the baselines its rows took."""
+    took = {o["baseline"] for o in ops}
+    parts = ["its hand-written kernel where it has one"]
+    if "llama.cpp" in took:
+        parts.append("llama.cpp's kernels for Q6_K")
+    if "mx.fast.rope" in took:
+        parts.append("mx.fast.rope for RoPE")
+    if "MLX composed ops" in took:
+        parts.append("its composed ops for RoPE (no mx.fast.rope timing from Track 2)")
+    if "mx.compile" in took:
+        parts.append("its composed ops under mx.compile for the fused chains")
+    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1])
+    if len(parts) > 1:
+        listed += (", and " if len(parts) > 2 else " and ") + parts[-1]
+    return (
+        f"MLX is {listed} (bracketed on the chart); the GPU-time chart is in the "
+        "Appendix."
+    )
+
+
+def plots_section(
     charts: dict[str, str | None],
-    cv: dict[str, tuple[str, str]],
-    fig5_rows: list[dict[str, Any]],
+    ops: list[dict[str, Any]],
+    op_suite: dict[str, dict[str, Any]],
+    groups: list[dict[str, Any]],
     t3: dict[str, Any] | None,
-    t3_graphs: Path | None,
+    graphs: list[dict[str, Any]],
+    t4: dict[str, Any] | None,
 ) -> list[str]:
-    """The draft's Figures 3-5, each with its numbers, and the TorchInductor
-    result."""
-    L = ["## The blog's figures", ""]
+    """The four plots, each with at most three caption bullets."""
+    L: list[str] = []
 
     def bullets(items: list[str | None]) -> None:
         L.extend(f"- {b}" for b in items if b)
         L.append("")
 
-    if charts.get("fig3"):
+    L += ["## Plot 1. Operators: torch eager, torch.compile, MLX and Helion", ""]
+    h = op_suite.get("helion")
+    if charts.get("plot1") and h:
+        L += [f"![Plot 1]({charts['plot1']})", ""]
         L += [
-            "### Figure 3: shape adaptivity",
-            "",
-            f"![Figure 3]({charts['fig3']})",
+            table(
+                [
+                    "system",
+                    "latency geomean vs MLX",
+                    "shapes faster than MLX",
+                    "GPU-time geomean vs MLX",
+                ],
+                [
+                    [
+                        SYSTEM_NAME[s],
+                        fx(v["geomean"]),
+                        f"{v['wins']}/{v['n']}",
+                        fx(v["gpu"]),
+                    ]
+                    for s, v in op_suite.items()
+                ],
+            ),
             "",
         ]
-        one = say(cv, "decode, 1 row (1K / 8K / 32K keys)")
-        multi = say(
-            cv,
-            "decode at 32K, 4 rows",
-            "decode at 32K, 16 rows",
-            "decode at 32K: Helion latency, 4 rows",
-            "decode at 32K: Helion latency, 16 rows",
-            "decode at 32K: MLX latency, 4 rows",
-            "decode at 32K: MLX latency, 16 rows",
+        per = sorted(
+            (
+                (o["kernel"], gmean(o["values"]["helion"]))
+                for o in ops
+                if o["values"].get("helion")
+            ),
+            key=lambda kv: -(kv[1] or 0),
         )
-        few = say(cv, "int4_gemm at 1-4 rows", "int4_gemm at M=16 (MLX cutover)")
-        big = say(cv, "int4_gemm at M=64 and 16K-65K prefill")
+        below = [f"{k} {fx(v)}" for k, v in per if v is not None and v < 1]
+        # Missing bars by reason and operators: which systems, and why.
+        gaps: dict[tuple[str, str], list[str]] = {}
+        for o in ops:
+            for system, reason in o["why"].items():
+                gaps.setdefault((reason, o["kernel"]), []).append(SYSTEM_NAME[system])
         bullets(
             [
                 (
-                    f"decode_attention, one query row at 1K / 8K / 32K cached keys: "
+                    f"Helion against MLX by operator: largest "
+                    f"{', '.join(f'{k} {fx(v)}' for k, v in per[:3])}; below 1.00x: "
+                    f"{', '.join(below) if below else 'none'}."
+                ),
+                (
+                    "Bars left out: "
+                    + "; ".join(
+                        f"{' and '.join(systems)} on {kernel}: {reason}"
+                        for (reason, kernel), systems in sorted(gaps.items())
+                    )
+                    + "."
+                )
+                if gaps
+                else None,
+                mlx_meaning([o for o in ops if o["values"].get("helion")]),
+            ]
+        )
+    else:
+        L += ["No operator-suite records in this run.", ""]
+
+    L += ["## Plot 2. Model fragments: mlx-lm's code vs one Helion kernel", ""]
+    if charts.get("plot2"):
+        L += [f"![Plot 2]({charts['plot2']})", ""]
+        bullets(
+            [
+                (
+                    "Per pattern, geomean over its shapes: "
+                    + "; ".join(
+                        f"{g['label']} {fx(g['lat'])} ({fx(g['gpu'])})" for g in groups
+                    )
+                    + "."
+                ),
+                (
+                    "Under each group, the kernels per call of mlx-lm's code and of "
+                    "Helion; mlx-lm's sliding-window attention is one SDPA kernel over a "
+                    "mask built once, outside the timing."
+                ),
+                (
+                    "Both arms run in MLX's runtime: Helion's kernel is exported through "
+                    "mx.fast.metal_kernel and completes through the same mx.eval."
+                ),
+            ]
+        )
+    else:
+        L += ["No model-fragment records in this run.", ""]
+
+    L += ["## Plot 3. Helion as torch.compile's backend vs stock Inductor", ""]
+    n = (t3 or {}).get("numbers") or {}
+    if n.get("geomean"):
+        if charts.get("plot3"):
+            L += [f"![Plot 3]({charts['plot3']})", ""]
+        L += [
+            table(
+                ["graph family", "graphs", "speedup: wall (GPU)", "Helion faster"],
+                t3_family_rows(n, graphs),
+            ),
+            "",
+        ]
+        tuned = n.get("tuned") or {}
+        bullets(
+            [
+                (
+                    f"Helion inside torch.compile against stock torch.compile, both "
+                    f"generating Metal kernels: **{fx(n['geomean'])}** in wall time per "
+                    f"call ({fx((n.get('gpu') or {}).get('geomean'))} in GPU time), "
+                    f"{n.get('wins')} of {n.get('qualified')} graphs faster."
+                ),
+                (
+                    f"Helion is autotuned on {tuned.get('n')} graphs (6 s each) and runs "
+                    f"its untuned default on the {(n.get('untuned') or {}).get('n')} "
+                    "largest."
+                )
+                if tuned.get("n")
+                else None,
+                (
+                    "Wall time per call over synchronized batches of back-to-back calls; "
+                    "both arms run in PyTorch and share the synchronize (per-graph chart "
+                    "and details: Appendix)."
+                ),
+            ]
+        )
+    else:
+        L += ["No TorchInductor records in this run.", ""]
+
+    L += ["## Plot 4. Transformers + Helion vs llama.cpp and mlx-lm", ""]
+    rows = t4_rows(t4)
+    if rows:
+        if charts.get("plot4"):
+            L += [f"![Plot 4]({charts['plot4']})", ""]
+        t4s = t4_summary(t4)
+        failed = sorted(
+            {
+                f"{r.get('model')} {r.get('label')} ({r.get('system')}): "
+                f"{r.get('status')}"
+                for r in rows
+                if not t4_ok(r)
+            }
+        )
+        stock = any(r.get("system") == "stock" and t4_ok(r) for r in rows)
+        absent = str((t4 or {}).get("stock_absent") or "").rstrip(".")
+        bullets(
+            [
+                "; ".join(
+                    f"{title} against {base} ({plural(m, 'model')}): {phases(p, d)}"
+                    for title, base, p, d, m in t4s
+                )
+                + " (geomean over models and measurements)."
+                if t4s
+                else "No Transformers + Helion row passed its checks.",
+                (
+                    "Each bar is the median over interleaved rounds (the line: their "
+                    "range), gated on top-1 agreement with the engine's output"
+                    + (f"; failed: {'; '.join(failed)}" if failed else "")
+                    + "."
+                ),
+                (
+                    "Light bars: stock Transformers on the same checkpoints."
+                    if stock
+                    else "No stock Transformers bar: its rows failed (listed above)."
+                    if any(r.get("system") == "stock" for r in rows)
+                    else f"No stock Transformers bar: {absent}."
+                    if absent
+                    else "Stock Transformers was not measured."
+                ),
+            ]
+        )
+    else:
+        L += [
+            (
+                "Measurement pending: this run has no Track 4 records (Transformers + "
+                "Helion against llama.cpp on GGUF checkpoints and against mlx-lm on MLX "
+                "4-bit checkpoints)."
+            ),
+            "",
+        ]
+    return L
+
+
+def figure_tables(
+    red: dict[str, Any],
+    charts: dict[str, str | None],
+    cv: dict[str, tuple[str, str]],
+) -> list[str]:
+    """The appendix's tables of the draft's Figures 3-5, raw times included,
+    with Figure 3's chart."""
+    L: list[str] = []
+    A = L.append
+    s = red["suite"]
+    if charts.get("fig3"):
+        A("### Shape adaptivity (the draft's Figure 3)")
+        A("")
+        A(f"![Shape adaptivity]({charts['fig3']})")
+        A("")
+        one = say(cv, "decode, 1 row (1K / 8K / 32K keys)")
+        multi = say(cv, "decode at 32K, 4 rows", "decode at 32K, 16 rows")
+        few = say(cv, "int4_gemm at 1-4 rows", "int4_gemm at M=16 (MLX cutover)")
+        big = say(cv, "int4_gemm at M=64 and 16K-65K prefill")
+        L.extend(
+            f"- {b}"
+            for b in (
+                (
+                    "decode_attention, one query row at 1K / 8K / 32K cached keys: "
                     f"{one[0][0]} ({one[0][1]})"
                 )
                 if one
                 else None,
                 (
                     f"decode_attention at 32K keys, 4 and 16 rows: {multi[0][0]} and "
-                    f"{multi[1][0]} ({multi[0][1]} and {multi[1][1]}); latency per "
-                    f"call Helion {multi[2][0]} and {multi[3][0]}, MLX {multi[4][0]} "
-                    f"and {multi[5][0]}"
+                    f"{multi[1][0]} ({multi[0][1]} and {multi[1][1]})"
                 )
                 if multi
                 else None,
@@ -1140,144 +1798,9 @@ def figures_section(
                 )
                 if big
                 else None,
-            ]
-        )
-    if charts.get("fig4"):
-        L += [
-            "### Figure 4: hand-written baselines",
-            "",
-            f"![Figure 4]({charts['fig4']})",
-            "",
-        ]
-        s = red["suite"]
-        ll, lg = s.get(f"legacy_{LAT}") or {}, s.get(f"legacy_{GPU}") or {}
-        shown = fig4_rows(red)
-
-        def op(r: dict[str, Any]) -> str:
-            name = r["kernel"]
-            if name == "q6k_matmul":
-                name = "q6k_matmul against llama.cpp"
-            gpu = (r["gpu"] or {}).get("geomean")
-            return f"{name} {fx(r['lat']['geomean'])} ({fx(gpu)})"
-
-        def over_shapes(metric: str) -> float | None:
-            # The geomean over the chart's shapes, from its rows' geomeans.
-            rows = [r[metric] for r in shown if r[metric] and r[metric].get("geomean")]
-            n = sum(r["n"] for r in rows)
-            if not n:
-                return None
-            return math.exp(sum(r["n"] * math.log(r["geomean"]) for r in rows) / n)
-
-        top = sorted(shown, key=lambda r: -r["lat"]["geomean"])[:3]
-        below = [r for r in shown if r["lat"]["geomean"] < 1]
-        shapes = plural(sum(r["lat"]["n"] for r in shown), "shape")
-        gpu_shapes = sum((r["gpu"] or {}).get("n", 0) for r in shown)
-        if gpu_shapes != sum(r["lat"]["n"] for r in shown):
-            shapes += f" ({gpu_shapes} by GPU time)"
-        bullets(
-            [
-                (
-                    f"The {plural(len(shown), 'operator')} with a hand-written "
-                    f"baseline: {fx(over_shapes('lat'))} ({fx(over_shapes('gpu'))}) "
-                    f"over their {shapes}, "
-                    f"{sum(r['lat']['at_or_above_1'] for r in shown)} at 1.00x or more"
-                )
-                if shown
-                else None,
-                f"Largest: {', '.join(op(r) for r in top)}" if top else None,
-                (
-                    f"Below 1.00x by latency: {', '.join(op(r) for r in below)}"
-                    if below
-                    else "No operator below 1.00x by latency"
-                )
-                if shown
-                else None,
-                (
-                    f"The whole suite, composed-op operators included: "
-                    f"{fx(ll['geomean'])} ({fx(lg.get('geomean'))}) against MLX "
-                    f"({suite_baseline(s)})"
-                )
-                if ll.get("geomean")
-                else None,
-            ]
-        )
-    if charts.get("fig5"):
-        L += [
-            "### Figure 5: fusion and model patterns",
-            "",
-            f"![Figure 5]({charts['fig5']})",
-            "",
-        ]
-
-        def row(r: dict[str, Any]) -> str:
-            return (
-                f"{r['label']} {fx(r['lat']['geomean'])} "
-                f"({fx((r['gpu'] or {}).get('geomean'))})"
             )
-
-        pats = [r for r in fig5_rows if r["group"] == "mlx-lm"]
-        attn = [r for r in pats if r.get("case") in ATTENTION_PATTERNS]
-        rest = [r for r in pats if r.get("case") not in ATTENTION_PATTERNS]
-        chains = [r for r in fig5_rows if r["group"] == "mx.compile"]
-        bullets(
-            [
-                (
-                    "Attention patterns against mlx-lm's code: "
-                    f"{', '.join(map(row, attn))}"
-                )
-                if attn
-                else None,
-                (
-                    "Norm and convolution patterns against mlx-lm's code: "
-                    f"{', '.join(map(row, rest))}"
-                )
-                if rest
-                else None,
-                (
-                    "Multi-op chains against MLX under mx.compile: "
-                    f"{', '.join(map(row, chains))}"
-                )
-                if chains
-                else None,
-                (
-                    "Both arms of a model pattern run in MLX's runtime (Helion's "
-                    "kernels exported through mx.fast.metal_kernel) and complete "
-                    "through the same mx.eval"
-                )
-                if pats
-                else None,
-            ]
+            if b
         )
-    n = (t3 or {}).get("numbers") or {}
-    if n.get("geomean"):
-        L += [
-            "### TorchInductor: memory-bound graphs",
-            "",
-            (
-                f"Helion through helion.inductor against stock torch.compile, both "
-                f"generating Metal kernels, on {n.get('graphs', 51)} memory-bound "
-                f"graphs: **{fx(n['geomean'])}** geometric-mean speedup in wall time "
-                f"per call ({fx((n.get('gpu') or {}).get('geomean'))} in GPU time), "
-                f"{n.get('wins')} of {n.get('qualified')} graphs faster (charts and "
-                "details: Appendix)."
-            ),
-            "",
-            table(
-                ["graph family", "graphs", "speedup: wall (GPU)", "Helion faster"],
-                t3_family_rows(n, t3_graphs),
-            ),
-            "",
-        ]
-    return L
-
-
-def figure_tables(red: dict[str, Any], charts: dict[str, str | None]) -> list[str]:
-    """The appendix's per-figure tables, raw times included."""
-    L: list[str] = []
-    A = L.append
-    s = red["suite"]
-    if charts.get("fig3"):
-        A("### Figure 3 per shape")
         A("")
         A("decode_attention against mx.fast SDPA:")
         A("")
@@ -1416,11 +1939,11 @@ def figure_tables(red: dict[str, Any], charts: dict[str, str | None]) -> list[st
                 return "MLX composed ops"
             return b
 
-        A("### Figure 4: every operator against MLX")
+        A("### Operators against MLX, both mappings (the draft's Figure 4)")
         A("")
         A(
-            f"All {len(lt)} operators against MLX (the suite's legacy mapping; "
-            "Figure 4 shows the hand-written rows):"
+            f"All {len(lt)} operators against MLX under the legacy mapping (MLX's "
+            "composed ops for the fused chains; Plot 1 takes mx.compile for them):"
         )
         A("")
         rows = []
@@ -1530,8 +2053,8 @@ def figure_tables(red: dict[str, Any], charts: dict[str, str | None]) -> list[st
                 )
             )
             A("")
-    if charts.get("fig5"):
-        A("### Figure 5: model patterns and chains per shape")
+    if red["fig5"]["patterns"] or red["fig5"]["chains"]:
+        A("### Model patterns and chains per shape (the draft's Figure 5)")
         A("")
         rows = [
             [
@@ -1798,7 +2321,12 @@ def status_lines(red: dict[str, Any]) -> list[str]:
     return L
 
 
-def reproduction_lines(pins: dict[str, Any], archive_url: str | None) -> list[str]:
+def reproduction_lines(
+    pins: dict[str, Any],
+    archive_url: str | None,
+    t4: dict[str, Any] | None = None,
+    with_t3: bool = False,
+) -> list[str]:
     L = [
         "### Reproduction",
         "",
@@ -1816,6 +2344,26 @@ def reproduction_lines(pins: dict[str, Any], archive_url: str | None) -> list[st
         "```",
         "",
     ]
+    if t4_rows(t4):
+        L += [
+            (
+                "Plot 4 is drawn from Track 4's summary (its commit, pins and method "
+                "are in Transformers + Helion details), which the report takes "
+                "directly, with the run's other inputs:"
+            ),
+            "",
+            "```",
+            "python -m benchmarks.metal.campaign.report OUT/report \\",
+            "  "
+            + " ".join(
+                (["--t3 OUT/report/t3_summary.json"] if with_t3 else [])
+                + ["--t4 t4_summary.json"]
+            )
+            + " \\",
+            "  [--findings MD] [--archive-url URL] --out OUT/report",
+            "```",
+            "",
+        ]
     measured, gen = measured_commit(pins), generator_commit()
     if measured and gen and (gen[1] or not gen[0].startswith(measured)):
         L += [
@@ -1847,25 +2395,32 @@ def write_md(
     rdir: Path,
     out: Path,
     charts: dict[str, str | None],
-    fig5_rows: list[dict[str, Any]],
+    data: dict[str, Any],
     t3: dict[str, Any] | None,
+    t4: dict[str, Any] | None,
     pins: dict[str, Any],
     findings: str | None,
     session2: Path | None,
     archive_url: str | None,
-    t3_graphs: Path | None = None,
 ) -> None:
-    """report.md: the blog's figures first, then the draft's numbers, every
-    baseline in one table, the findings, and an appendix with everything
-    else."""
+    """report.md: the four plots first, then the draft's numbers and the
+    findings, and an appendix with everything else."""
     chip = pins["machine"].get("chip") or "Apple silicon"
     evaluated = claims.evaluate(red, t3)
     cv = claims.values(evaluated)
     rows = suite_cells(rdir)
     stats = baseline_stats(rows) if rows else []
-    lines = header_lines(pins, chip)
-    lines += tldr_lines(red, cv, fig5_rows, t3, stats)
-    lines += figures_section(red, charts, cv, fig5_rows, t3, t3_graphs)
+    lines = header_lines(pins, chip, t4)
+    lines += tldr_lines(data["op_suite"], data["groups"], t3, t4)
+    lines += plots_section(
+        charts,
+        data["ops"],
+        data["op_suite"],
+        data["groups"],
+        t3,
+        data["graphs"],
+        t4,
+    )
     lines += [
         "## Numbers to update in the draft",
         "",
@@ -1878,7 +2433,6 @@ def write_md(
         claims.table(red, t3, evaluated),
         "",
     ]
-    lines += every_baseline_section(red, rows, stats)
     if findings:
         lines += [findings.rstrip(), ""]
     A = lines.append
@@ -1891,7 +2445,13 @@ def write_md(
     A("")
     A(machine_table(pins, red.get("roof")))
     A("")
-    lines += figure_tables(red, charts)
+    if charts.get("plot1_gpu"):
+        A("### Plot 1 by GPU time")
+        A("")
+        A(f"![Plot 1 by GPU time]({charts['plot1_gpu']})")
+        A("")
+    lines += figure_tables(red, charts, cv)
+    lines += every_baseline_section(red, rows, stats)
     if rows:
         A("### Helion against every baseline, per operator")
         A("")
@@ -1914,6 +2474,11 @@ def write_md(
         A("")
         A(t3.get("markdown", ""))
         A("")
+    if t4 and t4.get("markdown"):
+        A("### Transformers + Helion details")
+        A("")
+        A(str(t4["markdown"]))
+        A("")
     if session2 is not None:
         A("### Repeatability: second session")
         A("")
@@ -1923,7 +2488,7 @@ def write_md(
         triage_section(red, lines)
     lines += method_lines(red)
     lines += status_lines(red)
-    lines += reproduction_lines(pins, archive_url)
+    lines += reproduction_lines(pins, archive_url, t4, with_t3=t3 is not None)
     (out / "report.md").write_text("\n".join(lines) + "\n")
 
 
@@ -2039,10 +2604,16 @@ def triage_section(red: dict[str, Any], lines: list[str]) -> None:
         A("")
 
 
-def input_problem(findings: Path | None, session2: Path | None) -> str | None:
+def input_problem(
+    findings: Path | None,
+    session2: Path | None,
+    t3: Path | None = None,
+    t4: Path | None = None,
+) -> str | None:
     """Why an explicitly named input cannot be used, if it cannot."""
-    if findings is not None and not findings.is_file():
-        return f"--findings {findings} is not a file"
+    for flag, path in (("--findings", findings), ("--t3", t3), ("--t4", t4)):
+        if path is not None and not path.is_file():
+            return f"{flag} {path} is not a file"
     if session2 is not None:
         tables = [session2 / name for name in ("t1_cells.csv", "t2_cells.csv")]
         if not any(t.exists() for t in tables) or any(
@@ -2058,6 +2629,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     ap.add_argument("reduced", type=Path)
     ap.add_argument("--t3", type=Path, help="Track 3's t3_summary.json")
+    ap.add_argument(
+        "--t4",
+        type=Path,
+        help="Track 4's t4_summary.json (Transformers + Helion; Plot 4)",
+    )
     ap.add_argument(
         "--pins",
         type=Path,
@@ -2075,20 +2651,34 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--archive-url", help="the data archive's URL, for Reproduction")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
-    problem = input_problem(args.findings, args.session2)
+    problem = input_problem(args.findings, args.session2, args.t3, args.t4)
     if problem:
         raise SystemExit(f"report: {problem}")
     args.out.mkdir(parents=True, exist_ok=True)
     red = json.loads((args.reduced / "reduced.json").read_text())
     pins = json.loads((args.pins or args.reduced / "pins.json").read_text())
     chip = pins["machine"].get("chip") or "Apple silicon"
+    t3 = json.loads(args.t3.read_text()) if args.t3 else None
+    t4 = json.loads(args.t4.read_text()) if args.t4 else None
+    ops = operator_rows(args.reduced, LAT)
+    ops_gpu = operator_rows(args.reduced, GPU)
+    data = {
+        "ops": ops,
+        "op_suite": operator_suite(ops, ops_gpu),
+        "groups": fragment_groups(args.reduced),
+        "graphs": inductor_graphs(t3, args.t3.parent / "t3_graphs.csv" if t3 else None),
+    }
     charts = {
+        "plot1": plot_operators(ops, args.out, chip, LAT, "plot1_operators.png"),
+        "plot1_gpu": plot_operators(
+            ops_gpu, args.out, chip, GPU, "plot1_operators_gpu.png"
+        ),
+        "plot2": plot_fragments(data["groups"], args.out, chip),
+        "plot3": plot_inductor(t3, data["graphs"], args.out, chip),
+        "plot4": plot_transformers(t4, args.out, chip),
         "fig3": fig3(red, args.out, chip),
-        "fig4": fig4(red, args.out, chip),
         "int4_sweep": int4_sweep(red, args.out),
     }
-    charts["fig5"], fig5_rows = fig5(red, args.out, chip)
-    t3 = json.loads(args.t3.read_text()) if args.t3 and args.t3.exists() else None
     findings_path = args.findings or (args.reduced / "findings.md")
     findings = findings_path.read_text() if findings_path.exists() else None
     write_md(
@@ -2096,13 +2686,13 @@ def main(argv: list[str] | None = None) -> None:
         args.reduced,
         args.out,
         charts,
-        fig5_rows,
+        data,
         t3,
+        t4,
         pins,
         findings,
         args.session2,
         args.archive_url,
-        args.t3.parent / "t3_graphs.csv" if t3 is not None else None,
     )
     print(json.dumps(charts))
 
