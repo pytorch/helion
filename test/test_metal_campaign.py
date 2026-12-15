@@ -538,23 +538,82 @@ class TestReport(unittest.TestCase):
         self.assertEqual(
             pins["pinned_versions"]["helion_ref"], "unknown (no environment.json)"
         )
+        pins["helion_commit"] = "a" * 40
         (out / "pins.json").write_text(json.dumps(pins))
-        report.main([str(out), "--out", str(out)])
+        t3 = out / "t3_summary.json"
+        t3.write_text(
+            json.dumps(
+                {
+                    "headline": "**1.50x** over stock torch.compile",
+                    "markdown": "TRACK 3 DETAILS",
+                    "numbers": {
+                        "graphs": 51,
+                        "qualified": 51,
+                        "geomean": 1.5,
+                        "wins": 40,
+                        "gpu": {"n": 51, "geomean": 1.8, "wins": 50},
+                        "families": {
+                            "pointwise": {"n": 6, "geomean": 1.1, "wins": 5},
+                            "norms": {"n": 45, "geomean": 1.6, "wins": 35},
+                        },
+                    },
+                }
+            )
+        )
+        findings = tmp / "findings.md"
+        findings.write_text("## What changed since the draft\n\nFINDINGS\n")
+        argv = [str(out), "--t3", str(t3), "--findings", str(findings)]
+        with patch.object(report, "generator_commit", return_value=("f" * 40, False)):
+            report.main([*argv, "--out", str(out)])
         text = (out / "report.md").read_text()
-        for heading in (
-            "## How to read the numbers",
-            "## TL;DR",
-            "## Numbers to update in the draft",
-            "## Every Track 1 baseline",
-            "## Method",
+        # The blog's material first, everything else in the appendix.
+        self.assertEqual(
+            [line for line in text.splitlines() if line.startswith("## ")],
+            [
+                "## TL;DR",
+                "## The blog's figures",
+                "## Numbers to update in the draft",
+                "## Helion against every baseline",
+                "## What changed since the draft",
+                "## Appendix",
+            ],
+        )
+        head = text.split("## TL;DR")[0]
+        self.assertIn("at Helion commit aaaaaaaaa", head)
+        self.assertIn("dark bars, and the first number in the text, are latency", head)
+        tldr = text.split("## TL;DR")[1].split("\n## ")[0]
+        bullets = [line for line in tldr.splitlines() if line.startswith("- ")]
+        self.assertLessEqual(len(bullets), 5)
+        self.assertTrue(bullets[0].startswith("- **Operator suite**"))
+        self.assertIn("hand-written kernels where it has one, composed ops", bullets[0])
+        self.assertIn("in wall time per call over batched calls", tldr)
+        figures = text.split("## The blog's figures")[1].split("\n## ")[0]
+        self.assertIn("### Figure 4: hand-written baselines", figures)
+        # The summary's own GPU figure; no t3_graphs.csv beside it, no family GPU.
+        self.assertIn("| all | 51 | 1.50x (1.80x) | 40 |", figures)
+        self.assertIn("| norms | 45 | 1.60x (–) | 35 |", figures)
+        self.assertNotIn("TRACK 3 DETAILS", figures)
+        appendix = text.split("## Appendix")[1]
+        for sub in (
+            "### How to read the numbers",
+            "### How the numbers were taken",
+            "### Machine and software",
+            "### Figure 4: every operator against MLX",
+            "### Helion against every baseline, per operator",
+            "### TorchInductor details",
+            "### Method",
+            "### Reproduction",
         ):
-            self.assertIn(heading, text)
+            self.assertIn(sub, appendix)
+        self.assertIn("TRACK 3 DETAILS", appendix)
+        # The commit that generated the report is named beside the measured one.
+        self.assertIn(
+            f"measured at Helion commit {'a' * 40}; this report was generated from "
+            f"those records by commit {'f' * 40},",
+            appendix,
+        )
         with self.assertRaises(SystemExit):
             report.main([str(out), "--out", str(out), "--findings", str(tmp / "no.md")])
-        # Latency leads; no RoPE cell, so no RoPE baseline is named.
-        tldr = text.split("## TL;DR")[1].splitlines()[2]
-        self.assertIn("by latency", tldr)
-        self.assertNotIn("RoPE", tldr)
         both = {"latency": "mlx", "GPU time": "mlx"}
         self.assertEqual(report.rope_phrase(both), "; RoPE against MLX's composed ops")
         self.assertEqual(
@@ -570,6 +629,23 @@ class TestReport(unittest.TestCase):
             report.rope_phrase({"latency": None, "GPU time": "mx.fast.rope"}),
             "; RoPE against mx.fast.rope by GPU time",
         )
+        self.assertEqual(report.demote("## A\n### B\ntext"), "### A\n#### B\ntext")
+        m5 = {
+            "chassis": "MacBook Pro, Mac17,7",
+            "chip": "Apple M5 Max",
+            "soc": "Apple M5 Max (40-core GPU; 18 CPU cores)",
+            "ram_gb": 64,
+            "macos": "27.2.1 (26B131)",
+        }
+        self.assertEqual(
+            report.machine_short(m5),
+            "MacBook Pro, Apple M5 Max (40-core GPU), 64 GB, macOS 27.2.1",
+        )
+        gpu_only = {**m5, "soc": "Apple M5 Max (40-core GPU)"}
+        self.assertIn("(40-core GPU), 64 GB", report.machine_short(gpu_only) or "")
+        self.assertIsNone(report.machine_short({"chassis": "unknown machine"}))
+        cpu_only = {**m5, "soc": "Apple M1; 8 CPU cores)"}
+        self.assertIn("Apple M1, 64 GB", report.machine_short(cpu_only) or "")
 
 
 class TestProvenance(unittest.TestCase):
