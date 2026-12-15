@@ -401,6 +401,8 @@ class ConfigGeneration:
                 assert len(indices) == 1
                 field = self.flat_spec[indices[0]]
                 if isinstance(field, ListOf):
+                    if isinstance(value, tuple) and field._tuple_is_per_slot(value):
+                        value = list(value)
                     if not isinstance(value, list):
                         value = [
                             _copy_config_structure(value) for _ in range(field.length)
