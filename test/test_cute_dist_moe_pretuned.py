@@ -134,6 +134,42 @@ def test_canonical_mxfp8_projection_reference_preserves_expert_tails() -> None:
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize("record_owners", [False, True])
+def test_mxfp8_peer_projection_only_writes_owned_slots(record_owners: bool) -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_peer_rows"
+    row = _smallest(name)
+    arguments = bindings.Arguments(row, "cpu")
+    captured = arguments["owners"].clone()
+    if not record_owners:
+        tensors = list(row.tensors)
+        index = row.args[6]["id"]
+        owner = tensors[index]
+        assert owner is not None and "values" in owner
+        tensors[index] = {key: value for key, value in owner.items() if key != "values"}
+        arguments = bindings.Arguments(replace(row, tensors=tuple(tensors)), "cpu")
+
+    reference = entry.REFERENCES[name]
+    reference.fill(arguments, entry.SEED)
+    torch.testing.assert_close(arguments["owners"], captured)
+    a, w, sa, sw = arguments.values[:4]
+    a.fill_(1)
+    for expert in range(w.size(0)):
+        w[expert].fill_(expert + 1)
+    sa.view(torch.uint8).fill_(127)
+    sw.view(torch.uint8).fill_(127)
+
+    owners, routes = arguments["owners"], arguments["routes"]
+    expert, source_row = divmod(int(owners[1, 1]), a.size(1))
+    a[expert, source_row].fill_(2)
+    routes.view(-1)[int(owners[0, 0])] = 2 * owners.size(1)
+    owners[1, 0] = -1
+    dest0, dest1 = reference.eager(arguments)()
+    assert (dest0[0] == 37).all() and (dest1[0] == -37).all()
+    assert (dest0[1] == 2 * a.size(-1)).all()
+    assert (dest1[1] == 4 * a.size(-1)).all()
+    assert (dest1[2] == 3 * a.size(-1)).all()
+
+
 def test_canonical_mxfp8_training_timings_use_the_captured_padded_counts() -> None:
     name = "helion_mxfp8_batched._mxfp8_batched_rows"
     reference = entry.REFERENCES[name]
