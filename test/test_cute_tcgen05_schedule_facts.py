@@ -239,9 +239,14 @@ def test_unaligned_operand_does_not_restore_persistence() -> None:
     args = list(scaled_args(*shape))
     storage = torch.empty(shape[0] * shape[2] + 1, dtype=torch.float8_e4m3fn)
     args[0] = storage[1:].view(shape[0], shape[2])
-    state = vector_scaled_mm._bind_isolated(
-        tuple(args)
-    ).config_spec._cute_tcgen05_config
+    # Disable host staging to exercise the unstaged unaligned-base TMA refusal.
+    unstaged = helion.kernel(
+        vector_scaled_mm.fn,
+        backend="cute",
+        static_shapes=True,
+        cute_stage_unaligned_operands=False,
+    )
+    state = unstaged._bind_isolated(tuple(args)).config_spec._cute_tcgen05_config
     assert not state.matmul_operands_tma_provable
     assert state.full_tile_schedule_facts is None
 
@@ -3012,7 +3017,10 @@ def test_untma_operand_batched_default_stays_flat() -> None:
         return_value=148,
     ):
         bound = helion.kernel(
-            batched_gemm, backend="cute", static_shapes=True
+            batched_gemm,
+            backend="cute",
+            static_shapes=True,
+            cute_stage_unaligned_operands=False,
         )._bind_isolated(
             (
                 storage[1:].view(256, 64, 512),
@@ -3991,7 +3999,10 @@ def test_one_tile_batched_matrices_keep_one_cta_where_pairs_cannot_run() -> None
     b = torch.empty((512, 128, 64), dtype=torch.bfloat16)
     with gb300_target(), forbid_cuda_work():
         unaligned = helion.kernel(
-            batched_gemm, backend="cute", static_shapes=True
+            batched_gemm,
+            backend="cute",
+            static_shapes=True,
+            cute_stage_unaligned_operands=False,
         )._bind_isolated((storage[1:].view(512, 128, 128), b))
         radix = helion.kernel(
             _batch_split_bmm, backend="cute", static_shapes=True

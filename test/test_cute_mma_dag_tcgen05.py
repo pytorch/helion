@@ -92,6 +92,9 @@ from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag import run_cute
 from helion._testing.cute_mma_dag import run_triton
 from helion._testing.cute_mma_dag import tensors
+from helion._testing.cute_mma_dag_stored import rope_pair_qk
+from helion._testing.cute_mma_dag_stored import scale_qk_bmm
+from helion._testing.cute_mma_dag_stored import seeded_carry_dot
 from helion._testing.cute_mma_dag_views import pair_load_columns
 from helion._testing.cute_mma_dag_views import transposed_grad_seed_dx
 from helion._testing.cute_mma_dag_views import transposed_gram_wy
@@ -12300,3 +12303,165 @@ def test_the_mma_warp_owns_no_packet_outside_its_loop_on_device(
     else:
         for lhs, rhs in zip(out, ref, strict=True):
             assert torch.equal(lhs, rhs)
+
+
+def test_same_batch_exchange_ragged_seeds_and_no_invalid_register_chain() -> None:
+    bf = torch.bfloat16
+    # 1. Two derived A operands feeding two in-place addmms in one batch
+    #    must get distinct SMEM exchange addresses under tcgen05 exchange,
+    #    and must emit zero cute_register_chain=True seeds.
+    q = torch.empty((1, 256, 4, 128), dtype=bf)
+    cos = torch.empty((256, 64), dtype=bf)
+    sin = torch.empty((256, 64), dtype=bf)
+    kt = torch.empty((4, 128, 256), dtype=bf)
+    bk = helion.kernel(rope_pair_qk, backend="cute", static_shapes=True)._bind_isolated(
+        (q, cos, sin, kt)
+    )
+    seeds = bk.config_spec.compiler_seed_configs
+    assert not any(s.config.get("cute_register_chain") for s in seeds)
+    ex_seed = next(
+        s
+        for s in seeds
+        if s.config.get("cute_mma_dag") == "tcgen05"
+        and s.config.get("cute_mma_dag_derived") == "exchange"
+    )
+    code = bk.to_code(ex_seed)
+    m0 = re.search(r"md_da0 = .*?Tcgen05SmemDesc\.build\((md_s0(?:\s*\+\s*\d+)?)", code)
+    m1 = re.search(r"md_da1 = .*?Tcgen05SmemDesc\.build\((md_s0(?:\s*\+\s*\d+)?)", code)
+    assert m0 is not None and m1 is not None
+    assert m0.group(1) != m1.group(1), (
+        f"same-batch exchange operands aliased at {m0.group(1)}"
+    )
+
+    # 2. Ragged extent > 128 with no divisor in {16, 32, 64, 128} (e.g. 200)
+    #    still seeds legal cute_mma_dag="warp" configs and zero register-chain seeds.
+    qr = torch.empty((1, 200, 4, 64), dtype=bf)
+    cos_r = torch.empty((200, 32), dtype=bf)
+    sin_r = torch.empty((200, 32), dtype=bf)
+    kt_r = torch.empty((4, 64, 200), dtype=bf)
+    bk_r = helion.kernel(
+        rope_pair_qk, backend="cute", static_shapes=True
+    )._bind_isolated((qr, cos_r, sin_r, kt_r))
+    seeds_r = bk_r.config_spec.compiler_seed_configs
+    assert any(s.config.get("cute_mma_dag") == "warp" for s in seeds_r)
+    assert not any(s.config.get("cute_register_chain") for s in seeds_r)
+    assert bk_r.config_spec.default_config().config.get("cute_mma_dag") == "warp"
+
+    # 3. Deferred store + pass-chain derived operand P feeding dot2, followed
+    #    by dot3 accumulating in place onto dot2 while reading dot1's fragment:
+    #    dot2 and dot3 share one batch under derived="exchange", so P's tile
+    #    and dot1's tile must stay disjoint in exchange_phases.
+    def _deferred_pass_chain_inplace_kernel(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        c: torch.Tensor,
+        f: torch.Tensor,
+        d: torch.Tensor,
+        e: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = a.size()
+        n = d.size(1)
+        tmp = torch.empty((m, n), dtype=torch.float32, device=a.device)
+        out = torch.empty((m, n), dtype=torch.float32, device=a.device)
+        for tm, tn in hl.tile([m, n]):
+            for tk in hl.tile(k):
+                x = hl.dot(a[tm, tk], b[tk, :])
+                tmp[tm, :] = x
+                p = c[tm, tk] + f[tm, tk]
+                y = hl.dot(p, d[tk, tn])
+                out[tm, tn] = hl.dot(x, e[:, tn], acc=y)
+        return out, tmp
+
+    fp = torch.float32
+    bk_c = helion.kernel(
+        _deferred_pass_chain_inplace_kernel, backend="cute", static_shapes=True
+    )._bind_isolated(
+        (
+            torch.empty((64, 128), dtype=fp),
+            torch.empty((128, 64), dtype=fp),
+            torch.empty((64, 128), dtype=fp),
+            torch.empty((64, 128), dtype=fp),
+            torch.empty((128, 64), dtype=fp),
+            torch.empty((64, 64), dtype=fp),
+        )
+    )
+    cfg_c = helion.Config(
+        block_sizes=[64, 64, 64],
+        cute_mma_dag="tcgen05",
+        cute_mma_dag_stages=2,
+        cute_mma_dag_derived="exchange",
+        cute_mma_dag_exchange="smem",
+    )
+    code_c = bk_c.to_code(cfg_c)
+    da_addrs = re.findall(
+        r"md_da\d+ = .*?Tcgen05SmemDesc\.build\((md_s0(?:\s*\+\s*\d+)?)", code_c
+    )
+    assert len(da_addrs) >= 2
+    assert len(set(da_addrs)) == len(da_addrs), (
+        f"same-batch exchange operands aliased: {da_addrs}"
+    )
+
+
+def test_mma_dag_tcgen05_zero_init_skip_and_wide_n_seed() -> None:
+    """Single-step zero-initialized TMEM carries skip ``tcgen05_st(0.0)`` in
+    favor of ``accumulate=False`` on step 0, and non-region tcgen05 seeds
+    include the 256-wide N tile; multi-step K loops keep TMEM zero-seeding
+    and fragment-seeded carries decline the single-loop tcgen05 renderer."""
+    bf = torch.bfloat16
+    q = torch.empty((16, 512, 8, 64), dtype=bf)
+    k = torch.empty((16, 512, 8, 64), dtype=bf)
+    bk = helion.kernel(scale_qk_bmm, backend="cute", static_shapes=True)._bind_isolated(
+        (q, k)
+    )
+    seeds = bk.config_spec.compiler_seed_configs
+    wide = [
+        s
+        for s in seeds
+        if s.config.get("cute_mma_dag") == "tcgen05"
+        and s.config.get("block_sizes") == [128, 256, 64]
+    ]
+    assert wide, f"expected 256-wide N tcgen05 seed, got {seeds}"
+    code_single = bk.to_code(wide[0])
+    assert "tcgen05_st(" not in code_single
+    assert ", False)" in code_single
+
+    # Multi-step K loop (d=128 with bk=64 -> trip_static=2) keeps TMEM zero init.
+    q2 = torch.empty((16, 512, 8, 128), dtype=bf)
+    k2 = torch.empty((16, 512, 8, 128), dtype=bf)
+    bk2 = helion.kernel(
+        scale_qk_bmm, backend="cute", static_shapes=True
+    )._bind_isolated((q2, k2))
+    cfg2 = helion.Config(
+        block_sizes=[128, 256, 64],
+        cute_mma_dag="tcgen05",
+        cute_mma_dag_stages=2,
+    )
+    code_multi = bk2.to_code(cfg2)
+    assert "tcgen05_st(" in code_multi
+
+
+def test_mma_dag_tcgen05_seeded_carry_routes_to_regions() -> None:
+    """Carries seeded by an earlier dot's fragment (init_frag != None) route
+    to the region renderer (tcgen05.regions=True) so the pre-loop dot is
+    preserved rather than zero-skipped by the single-loop emitter."""
+    bf = torch.bfloat16
+    bk_seed = helion.kernel(
+        seeded_carry_dot, backend="cute", static_shapes=True
+    )._bind_isolated(
+        (
+            torch.empty((2, 64, 128), dtype=bf),
+            torch.empty((2, 64, 128), dtype=bf),
+            torch.empty((2, 1, 64, 128), dtype=bf),
+            torch.empty((2, 1, 64, 128), dtype=bf),
+        )
+    )
+    facts_seed = bk_seed.config_spec.cute_mma_dag_facts
+    assert facts_seed is not None and facts_seed.tcgen05 is not None
+    assert facts_seed.tcgen05.regions is True
+    cfg_seed = next(
+        s
+        for s in bk_seed.config_spec.compiler_seed_configs
+        if s.config.get("cute_mma_dag") == "tcgen05"
+    )
+    code_seed = bk_seed.to_code(cfg_seed)
+    assert code_seed.count("tcgen05_mma(") >= 2

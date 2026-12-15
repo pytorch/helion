@@ -910,17 +910,19 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 )
                 return [str(union.n // plan.bm), str(rows), "1"]
             return [str(union.m // plan.bm), str(union.n // plan.bn), "1"]
-        assert len(self.pid_info) <= 3, (
-            "tcgen05 persistent scheduler supports at most 3 PID dimensions"
+        assert len(self.pid_info) <= 4, (
+            "tcgen05 persistent scheduler supports at most 4 PID dimensions"
         )
         dims = [pid.num_pids_expr(is_device=is_device) for pid in self.pid_info]
+        if len(dims) == 4:
+            dims = [f"({dims[0]}) * ({dims[1]})", dims[2], dims[3]]
         while len(dims) < 3:
             dims.append("1")
         return dims
 
     def _tcgen05_batched_grid(self) -> bool:
-        """Batched (leading passthrough) tcgen05 grid: PID axes (batch, m, n)."""
-        if len(self.pid_info) != 3:
+        """Batched (leading passthrough) tcgen05 grid: PID axes (batch..., m, n)."""
+        if len(self.pid_info) not in (3, 4):
             return False
         plan = self._tcgen05_plan()
         return plan is None or plan.row_union is None
@@ -967,7 +969,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         PID order.  ``cluster_n`` may be passed by builders that run without
         an active device function (the persistent-loop unit tests).
         """
-        identity = tuple(range(len(self.pid_info)))
+        n_sched = 3 if self._tcgen05_batched_grid() else len(self.pid_info)
+        identity = tuple(range(n_sched))
         if not self._tcgen05_batched_grid():
             plan = self._tcgen05_plan()
             if (
@@ -1012,7 +1015,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
     ) -> list[str]:
         dims = self._tcgen05_output_tile_dims_expr(is_device=is_device)
         axes = self._tcgen05_scheduler_axes(cluster_n=cluster_n)
-        if axes != tuple(range(len(self.pid_info))):
+        if axes != tuple(range(len(axes))):
             dims[: len(axes)] = [dims[axis] for axis in axes]
         if self._tcgen05_is_two_cta():
             # CtaGroup.TWO uses two CTAs (V=2) to produce one logical tile along
@@ -1150,7 +1153,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         if len(self.pid_info) < 2:
             static_tiles: int | None = 1
         else:
-            pid = self.pid_info[self._tcgen05_scheduler_axes(cluster_n=cluster_n)[1]]
+            sched_idx = self._tcgen05_scheduler_axes(cluster_n=cluster_n)[1]
+            # For 4-PID batched grids, scheduler axis 1 is always M or N
+            # (never the collapsed batch axis 0), so its PID sits at sched_idx + 1.
+            pid_idx = sched_idx + 1 if len(self.pid_info) == 4 else sched_idx
+            pid = self.pid_info[pid_idx]
             static_tiles = None
             if isinstance(pid.numel, (int, sympy.Integer)):
                 block_size = (
@@ -1418,7 +1425,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         ``_tcgen05_linear_virtual_pid_from_coords_expr``.
         """
         axes = self._tcgen05_scheduler_axes()
-        return [slots[axes.index(i)] for i in range(len(self.pid_info))], axes[0]
+        return [slots[axes.index(i)] for i in range(len(axes))], axes[0]
 
     def _tcgen05_linear_virtual_pid_from_coords_expr(
         self, coords: list[str], *, count_dtype: str | None, pair_axis: int = 0
@@ -1474,7 +1481,13 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             if split > 1 and len(self.pid_info) > 1
             else None
         )
-        for i, coord in enumerate(coords[: len(self.pid_info)]):
+        collapsed_4d = (
+            len(self.pid_info) == 4
+            and self._tcgen05_batched_grid()
+            and len(coords) == 3
+        )
+        coord_count = 3 if collapsed_4d else len(self.pid_info)
+        for i, coord in enumerate(coords[:coord_count]):
             if i == pair_axis and not (plan is not None and plan.row_union is not None):
                 coord = self._tcgen05_logical_m_coord_expr(coord)
             elif i == split_axis:
@@ -1484,9 +1497,10 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             if i == 0:
                 terms.append(coord)
                 continue
+            prefix_end = i + 1 if collapsed_4d else i
             stride = " * ".join(
                 f"({pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
-                for pid in self.pid_info[:i]
+                for pid in self.pid_info[:prefix_end]
             )
             terms.append(f"({coord}) * ({stride})")
         return " + ".join(terms) if terms else "cutlass.Int32(0)"
@@ -1595,15 +1609,28 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         n_pid = self.pid_info[-1]
         virtual_pid = self._tcgen05_linear_virtual_pid_expr(work_tile_var, count_dtype)
         if self._tcgen05_batched_grid():
-            batch_pid = self.pid_info[0]
-            batch_m_tiles = (
-                f"({batch_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
-                f" * ({m_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
-            )
-            _, m_coord = grouped_pair_coords(
-                f"({virtual_pid}) % ({batch_m_tiles})", batch_pid, m_pid
-            )
-            n_coord = f"({virtual_pid}) // ({batch_m_tiles})"
+            if len(self.pid_info) == 4:
+                b0_pid, b1_pid = self.pid_info[0], self.pid_info[1]
+                batch_tiles = (
+                    f"({b0_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                    f" * ({b1_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                )
+                batch_m_tiles = (
+                    f"({batch_tiles})"
+                    f" * ({m_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                )
+                m_coord = f"(({virtual_pid}) % ({batch_m_tiles})) // ({batch_tiles})"
+                n_coord = f"({virtual_pid}) // ({batch_m_tiles})"
+            else:
+                batch_pid = self.pid_info[0]
+                batch_m_tiles = (
+                    f"({batch_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                    f" * ({m_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                )
+                _, m_coord = grouped_pair_coords(
+                    f"({virtual_pid}) % ({batch_m_tiles})", batch_pid, m_pid
+                )
+                n_coord = f"({virtual_pid}) // ({batch_m_tiles})"
         else:
             m_coord, n_coord = grouped_pair_coords(virtual_pid, m_pid, n_pid)
 
@@ -3348,10 +3375,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
 
         def linear_pid_expr_for(work: str) -> str:
             return self._tcgen05_linear_virtual_pid_from_coords_expr(
-                [
-                    f"{work}.tile_idx[{axes.index(i)}]"
-                    for i in range(len(self.pid_info))
-                ],
+                [f"{work}.tile_idx[{axes.index(i)}]" for i in range(len(axes))],
                 pair_axis=axes[0],
                 count_dtype=self.grouped_count_dtype(self.l2_group_size),
             )
@@ -3453,7 +3477,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             valid_var = device_function.new_var(f"{scheduler_var_prefix}_clc_valid")
             tile_coord_vars = [
                 device_function.new_var(f"{scheduler_var_prefix}_tile_{axis_idx}")
-                for axis_idx in range(len(self.pid_info))
+                for axis_idx in range(len(axes))
             ]
             uses_tile_coords = any(
                 self.virtual_pid_var in _stmt_name_uses(stmt)[0]
@@ -4752,11 +4776,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # work_tile object.
         # A persistent split also reads the unit's split, the work tile's
         # dim 2, which the scheduler warp publishes in mailbox slot 2.
+        sched_axis_count = len(self._tcgen05_scheduler_axes())
         split = self._tcgen05_persistent_split_k() > 1
         snapshot = _SchedMailboxSnapshot.create(
             device_function,
             scheduler_var_prefix,
-            tuple(range(max(len(self.pid_info), 3 if split else 0))),
+            tuple(range(max(sched_axis_count, 3 if split else 0))),
             remote_release=self._tcgen05_sched_releases_to_leader(),
         )
         handshake = self._sched_consumer_handshake(layout, valid_var, snapshot)
@@ -4764,7 +4789,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             snapshot.fields[i]
             if snapshot is not None
             else self._tcgen05_work_tile_slot(layout, i)
-            for i in range(len(self.pid_info))
+            for i in range(sched_axis_count)
         ]
         split_stmts = (
             self._tcgen05_persistent_split_k_stmts(
@@ -6593,6 +6618,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         aux_requires_full_tile = plan.tma_store_full_tiles_only
 
         valid_var = device_function.new_var("tcgen05_c_input_warp_valid")
+        c_input_axis_count = len(self._tcgen05_scheduler_axes())
         snapshot = (
             None
             if inline_aux_only
@@ -6601,7 +6627,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 "tcgen05_c_input_warp",
                 ()
                 if aux_requires_full_tile and tile_phase == "edge"
-                else tuple(range(len(self.pid_info))),
+                else tuple(range(c_input_axis_count)),
                 remote_release=self._tcgen05_sched_releases_to_leader(),
             )
         )
@@ -6626,7 +6652,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             snapshot.fields[i]
             if snapshot is not None
             else self._tcgen05_work_tile_slot(layout, i)
-            for i in range(len(self.pid_info))
+            for i in range(c_input_axis_count)
         ]
         coord_terms, pair_axis = self._tcgen05_mailbox_coord_terms(mailbox_slots)
         linear_pid_expr = self._tcgen05_linear_virtual_pid_from_coords_expr(

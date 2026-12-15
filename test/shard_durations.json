@@ -464,6 +464,7 @@
  "test/test_cute_tcgen05_one_cta_cluster_split_k.py": 18.1,
  "test/test_cute_tcgen05_persistent_residual.py": 0.6,
  "test/test_cute_tcgen05_persistent_split_k_gpu.py": 44.1,
+ "test/test_cute_tcgen05_rank4_batch_and_transpose_gpu.py": 16.3,
  "test/test_cute_tcgen05_region_aligned_n.py": 18.2,
  "test/test_cute_tcgen05_region_colvec_aux.py": 24.0,
  "test/test_cute_tcgen05_row_reduction_gpu.py": 27.2,

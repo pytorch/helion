@@ -53,6 +53,7 @@ class CuteRegisterChainHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
         from ...collective_matmul import has_collective_native_seed_candidate
+        from ...collective_matmul import has_register_chain_seed_candidate
 
         spec = env.config_spec
         if spec.tcgen05.search_enabled or spec.cute_flash_search_enabled:
@@ -66,6 +67,8 @@ class CuteRegisterChainHeuristic(AutotunerHeuristic):
             for item in spec.block_sizes
             if len(item.block_ids) == 1 and item.block_id not in axis_ids
         ):
+            return []
+        if not has_register_chain_seed_candidate(env, device_ir):
             return []
         return cls._register_chain_seeds(
             env, device_ir, axes, has_collective_native_seed_candidate(env, device_ir)

@@ -1877,6 +1877,7 @@ class Tcgen05UnaryEpilogueChain:
     """
 
     steps: tuple[_AuxiliaryTensorExprStep, ...]
+    store_transposed: bool = False
 
     @property
     def reads_accumulator(self) -> bool:

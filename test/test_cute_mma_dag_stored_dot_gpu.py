@@ -15,12 +15,17 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_mma_dag_stored import bmm_read
 from helion._testing.cute_mma_dag_stored import bmm_stored
 from helion._testing.cute_mma_dag_stored import mm_read
 from helion._testing.cute_mma_dag_stored import mm_stored
+from helion._testing.cute_mma_dag_stored import rope_pair_qk
+from helion._testing.cute_mma_dag_stored import scale_qk_bmm
+from helion._testing.cute_mma_dag_stored import seeded_carry_dot
+from helion._testing.cute_sm120 import not_sm100
 import helion.language as hl
 
 pytestmark = skipUnlessBackends(["cute"])
@@ -176,4 +181,113 @@ def test_a_padded_k_row_in_a_tile_loop(k: int) -> None:
     bound(a, b, out)
     torch.testing.assert_close(
         out.float(), torch.exp(a.float()) @ b.float(), atol=0.15, rtol=0.02
+    )
+
+
+def _rope_pair_ref(
+    q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, kt: torch.Tensor
+) -> torch.Tensor:
+    b, sq, h, d = q.size()
+    half = d // 2
+    q1 = q[..., :half].float()
+    q2 = q[..., half:].float()
+    c = cos[None, :, None, :].float()
+    s = sin[None, :, None, :].float()
+    o1 = (q1 * c - q2 * s).to(q.dtype)
+    o2 = (q2 * c + q1 * s).to(q.dtype)
+    qr = torch.cat([o1, o2], dim=-1).permute(0, 2, 1, 3).reshape(b * h, sq, d)
+    return torch.bmm(qr, kt)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((8, 0))
+def test_ragged_rope_qk_uses_warp_dag() -> None:
+    torch.manual_seed(0)
+    bf = torch.bfloat16
+    qr = torch.randn(1, 200, 4, 64, device=DEVICE, dtype=bf) * 0.25
+    cos_r = torch.randn(200, 32, device=DEVICE, dtype=bf) * 0.5
+    sin_r = torch.randn(200, 32, device=DEVICE, dtype=bf) * 0.5
+    kt_r = torch.randn(4, 64, 200, device=DEVICE, dtype=bf) * 0.25
+    bk_r = helion.kernel(rope_pair_qk, backend="cute", static_shapes=True).bind(
+        (qr, cos_r, sin_r, kt_r)
+    )
+    dc_r = bk_r.config_spec.default_config()
+    if torch.cuda.get_device_capability()[0] == 10:
+        assert dc_r.config.get("cute_mma_dag") == "warp"
+    out_r = bk_r.compile_config(dc_r)(qr, cos_r, sin_r, kt_r)
+    torch.testing.assert_close(
+        out_r.float(),
+        _rope_pair_ref(qr, cos_r, sin_r, kt_r).float(),
+        atol=0.1,
+        rtol=0.02,
+    )
+
+
+@skipIfNotCUDA()
+@skipIfFn(not_sm100, reason="tcgen05 requires SM100")
+def test_same_batch_derived_exchange_rope_qk_sm100() -> None:
+    torch.manual_seed(0)
+    bf = torch.bfloat16
+    q = torch.randn(1, 256, 4, 128, device=DEVICE, dtype=bf) * 0.25
+    cos = torch.randn(256, 64, device=DEVICE, dtype=bf) * 0.5
+    sin = torch.randn(256, 64, device=DEVICE, dtype=bf) * 0.5
+    kt = torch.randn(4, 128, 256, device=DEVICE, dtype=bf) * 0.25
+    bk = helion.kernel(rope_pair_qk, backend="cute", static_shapes=True).bind(
+        (q, cos, sin, kt)
+    )
+    ex_seed = next(
+        s
+        for s in bk.config_spec.compiler_seed_configs
+        if s.config.get("cute_mma_dag") == "tcgen05"
+        and s.config.get("cute_mma_dag_derived") == "exchange"
+    )
+    out = bk.compile_config(ex_seed)(q, cos, sin, kt)
+    torch.testing.assert_close(
+        out.float(), _rope_pair_ref(q, cos, sin, kt).float(), atol=0.1, rtol=0.02
+    )
+
+
+@skipIfNotCUDA()
+@skipIfFn(not_sm100, reason="tcgen05 requires SM100")
+def test_scale_qk_zero_init_skip_and_wide_n_sm100() -> None:
+    torch.manual_seed(0)
+    bf = torch.bfloat16
+    qs = torch.randn(4, 512, 4, 64, device=DEVICE, dtype=bf) * 0.25
+    ks = torch.randn(4, 512, 4, 64, device=DEVICE, dtype=bf) * 0.25
+    bks = helion.kernel(scale_qk_bmm, backend="cute", static_shapes=True).bind((qs, ks))
+    wide_seed = next(
+        s
+        for s in bks.config_spec.compiler_seed_configs
+        if s.config.get("cute_mma_dag") == "tcgen05"
+        and s.config.get("block_sizes") == [128, 256, 64]
+    )
+    out_s = bks.compile_config(wide_seed)(qs, ks)
+    ref_s = torch.einsum("bqhd,bkhd->bhqk", qs.float(), ks.float()).reshape(
+        16, 512, 512
+    ) * (1.0 / (64.0**0.5))
+    torch.testing.assert_close(out_s.float(), ref_s, atol=0.1, rtol=0.02)
+
+
+@skipIfNotCUDA()
+@skipIfFn(not_sm100, reason="tcgen05 requires SM100")
+def test_seeded_carry_dot_sm100() -> None:
+    bf = torch.bfloat16
+    a0 = torch.ones((2, 64, 128), device=DEVICE, dtype=bf)
+    b0 = torch.ones((2, 64, 128), device=DEVICE, dtype=bf)
+    k_in = torch.ones((2, 1, 64, 128), device=DEVICE, dtype=bf)
+    v_in = torch.ones((2, 1, 64, 128), device=DEVICE, dtype=bf)
+    bk_sc = helion.kernel(seeded_carry_dot, backend="cute", static_shapes=True).bind(
+        (a0, b0, k_in, v_in)
+    )
+    cfg_sc = next(
+        s
+        for s in bk_sc.config_spec.compiler_seed_configs
+        if s.config.get("cute_mma_dag") == "tcgen05"
+    )
+    out_sc = bk_sc.compile_config(cfg_sc)(a0, b0, k_in, v_in)
+    torch.testing.assert_close(
+        out_sc.float(),
+        torch.full((2, 128, 128), 128.0, device=DEVICE),
+        atol=1e-2,
+        rtol=1e-2,
     )

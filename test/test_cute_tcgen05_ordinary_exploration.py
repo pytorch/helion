@@ -191,9 +191,10 @@ def test_reshape_view_lhs_keeps_ffi_seed() -> None:
 @pytest.mark.parametrize("misalignment", ["stride", "base"])
 def test_unaligned_input_declines_ffi_seed(misalignment: str) -> None:
     # A 772-element bf16 row stride is 1544 bytes and a 4-element storage
-    # offset is 8 bytes: neither is 16-byte aligned, so the live TensorMap
-    # alignment classifier declines exactly as codegen would, and the plain
-    # cluster_m=1 default is projected instead of the TMA-only FFI seed.
+    # offset is 8 bytes: neither is 16-byte aligned. By default the staging
+    # pass relays both into a 128-byte-stride copy so the TMA proof and FFI
+    # seed hold; with staging disabled, the live TensorMap alignment classifier
+    # declines and projects the plain cluster_m=1 default instead.
     if misalignment == "stride":
         lhs = torch.empty((8192, 772), dtype=torch.bfloat16, device=CPU_DEVICE)[:, :768]
     else:
@@ -202,21 +203,20 @@ def test_unaligned_input_declines_ffi_seed(misalignment: str) -> None:
         ].view(8192, 768)
     args = (lhs, torch.empty((768, 1024), dtype=torch.bfloat16, device=CPU_DEVICE))
     kernel = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
-    if misalignment == "stride":
-        # A statically under-aligned stride is relaid out by the staging pass
-        # (``stage_aligned_operands.py``: the host pads the operand into a
-        # 128-byte-stride copy), so the TMA proof and the FFI seed hold; the
-        # classifier declines only with the pass disabled.
-        staged = kernel.bind(args)
-        with staged.env:
-            assert staged.config_spec._cute_tcgen05_config.matmul_operands_tma_provable
-        assert staged.host_function.backend_rewrote_ast
-        kernel = helion.kernel(
-            _ordinary_gemm,
-            backend="cute",
-            static_shapes=True,
-            cute_stage_unaligned_operands=False,
-        )
+    # Both an under-aligned stride and a misaligned bound base are relaid out by
+    # the staging pass (``stage_aligned_operands.py``: the host pads the operand
+    # into a 128-byte-stride copy), so the TMA proof and the FFI seed hold; the
+    # classifier declines only with the pass disabled.
+    staged = kernel.bind(args)
+    with staged.env:
+        assert staged.config_spec._cute_tcgen05_config.matmul_operands_tma_provable
+    assert staged.host_function.backend_rewrote_ast
+    kernel = helion.kernel(
+        _ordinary_gemm,
+        backend="cute",
+        static_shapes=True,
+        cute_stage_unaligned_operands=False,
+    )
     _assert_ffi_seed_declined(kernel.bind(args))
     # The identical GEMM over aligned inputs keeps the validated FFI default.
     bound = _bind(torch.bfloat16, (8192, 1024, 768))

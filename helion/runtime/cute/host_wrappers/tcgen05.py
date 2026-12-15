@@ -316,31 +316,38 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             )
     elif bool(plan.get("d_leading_passthrough")):
         d_tensor_name = f"{kernel_args[0]}_d_tma"
+        d_lp_count = int(cast("int", plan.get("d_leading_passthrough_count", 1)))
+        d_batch_dim = int(cast("int", plan.get("d_batch_dim", 0)))
+        d_order: tuple[int, ...] = (
+            (2, 3, 1, 0)
+            if d_lp_count == 2
+            else ((0, 2, 1) if d_batch_dim == 1 else (1, 2, 0))
+        )
         if (d_extents := plan.get("d_extents")) is None:
             if d_bool_storage:
+                shape_expr = ", ".join(f"arg{d_idx}_shape{a}" for a in d_order)
+                stride_expr = ", ".join(f"arg{d_idx}_stride{a}" for a in d_order)
                 ctx.body.append(
                     f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
-                    f"layout=cute.make_layout("
-                    f"(arg{d_idx}_shape1, arg{d_idx}_shape2, arg{d_idx}_shape0), "
-                    f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
-                    f"arg{d_idx}_stride0)))"
+                    f"layout=cute.make_layout(({shape_expr}), "
+                    f"stride=({stride_expr})))"
                 )
             else:
-                ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, (1, 2, 0))
+                ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, d_order)
         else:
-            # A batched destination larger than the GEMM: its (M, N, L) view
+            # A batched destination larger than the GEMM: its (M, N, L...) view
             # stops at the GEMM's (M, N), as a rank-2 one's does below. Keep
             # size-1 extents dynamic (``cutlass.Int32(1)``) so CuTe does not
             # collapse the coordinate mode on SM100 CtaGroup.TWO TMA stores.
             rows, cols = cast("list[int]", d_extents)
             rows_expr = _dynamic_size_one_extent(rows)
             cols_expr = _dynamic_size_one_extent(cols)
+            batch_shapes = ", ".join(f"arg{d_idx}_shape{a}" for a in d_order[2:])
+            stride_expr = ", ".join(f"arg{d_idx}_stride{a}" for a in d_order)
             ctx.body.append(
                 f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
-                f"layout=cute.make_layout(({rows_expr}, {cols_expr}, "
-                f"arg{d_idx}_shape0), "
-                f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
-                f"arg{d_idx}_stride0)))"
+                f"layout=cute.make_layout(({rows_expr}, {cols_expr}, {batch_shapes}), "
+                f"stride=({stride_expr})))"
             )
     elif (chunk_slot := plan.get("d_chunk_slot")) is not None:
         # Chunk pre-activation destination [M, 2, I]: expose slot 0 or 1 as
@@ -955,6 +962,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     cluster_layout_vmnk = f"{tma_atom_a}_cluster_layout_vmnk"
     smem_a_layout = f"{tma_atom_a}_smem_layout"
     smem_b_layout = f"{tma_atom_b}_smem_layout"
+    lhs_hier_k_view = plan.get("lhs_hier_k_view")
+    lhs_flat_view = plan.get("lhs_flat_view")
     lhs_tma = f"{tma_atom_a}_lhs_tma"
     lhs_tma_arg = (
         lhs_tma
@@ -964,6 +973,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or swapped_nm
             or lhs_tma_order is not None
             or lhs_tma_flat is not None
+            or lhs_hier_k_view is not None
+            or lhs_flat_view is not None
         )
         else f"arg{lhs_idx}"
     )
@@ -1137,6 +1148,51 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         swizzle_override=smem_swizzle_b,
         k_major=b_k_major,
     )
+
+    def _append_hier_k_view(target: str, arg_idx: int, view: dict[str, object]) -> None:
+        mn_sz = int(cast("int", view["mn_size"]))
+        k_in = int(cast("int", view["k_in"]))
+        k_out = int(cast("int", view["k_out"]))
+        mn_d = int(cast("int", view["mn_dim"]))
+        kin_d = int(cast("int", view["k_in_dim"]))
+        kout_d = int(cast("int", view["k_out_dim"]))
+        b_sz = view.get("batch_size")
+        b_d = view.get("batch_dim")
+        has_batch = isinstance(b_sz, int) and isinstance(b_d, int)
+        s_mn = f"arg{arg_idx}_stride{mn_d}"
+        s_kin = f"arg{arg_idx}_stride{kin_d}"
+        s_kout = f"arg{arg_idx}_stride{kout_d}"
+        if bool(view.get("padded")):
+            if has_batch:
+                shape_expr = f"({mn_sz}, {k_in}, ({k_out}, {b_sz}))"
+                stride_expr = f"({s_mn}, {s_kin}, ({s_kout}, arg{arg_idx}_stride{b_d}))"
+            else:
+                shape_expr = f"({mn_sz}, {k_in}, {k_out})"
+                stride_expr = f"({s_mn}, {s_kin}, {s_kout})"
+        elif has_batch:
+            shape_expr = f"({mn_sz}, ({k_in}, {k_out}), {b_sz})"
+            stride_expr = f"({s_mn}, ({s_kin}, {s_kout}), arg{arg_idx}_stride{b_d})"
+        else:
+            shape_expr = f"({mn_sz}, ({k_in}, {k_out}))"
+            stride_expr = f"({s_mn}, ({s_kin}, {s_kout}))"
+        ctx.body.append(
+            f"    {target} = cute.make_tensor(arg{arg_idx}.iterator, "
+            f"layout=cute.make_layout({shape_expr}, stride={stride_expr}))"
+        )
+
+    if isinstance(lhs_hier_k_view, dict):
+        _append_hier_k_view(lhs_tma, lhs_idx, lhs_hier_k_view)
+    rhs_hier_k_view = plan.get("rhs_hier_k_view")
+    if isinstance(rhs_hier_k_view, dict):
+        _append_hier_k_view(rhs_tma, rhs_idx, rhs_hier_k_view)
+    if isinstance(lhs_flat_view, dict):
+        lshape = cast("list[int]", lhs_flat_view["shape"])
+        lsdims = cast("list[int]", lhs_flat_view["stride_dims"])
+        ctx.body.append(
+            f"    {lhs_tma} = cute.make_tensor(arg{lhs_idx}.iterator, "
+            f"layout=cute.make_layout(({lshape[0]}, {lshape[1]}), "
+            f"stride=(arg{lhs_idx}_stride{lsdims[0]}, arg{lhs_idx}_stride{lsdims[1]})))"
+        )
     rhs_flat_view = plan.get("rhs_flat_view")
     if isinstance(rhs_flat_view, dict):
         rshape = cast("list[int]", rhs_flat_view["shape"])
@@ -1146,13 +1202,19 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"layout=cute.make_layout(({rshape[0]}, {rshape[1]}), "
             f"stride=(arg{rhs_idx}_stride{rsdims[0]}, arg{rhs_idx}_stride{rsdims[1]})))"
         )
-    if lhs_tma_order is not None and lhs_member_idxs is None:
+    if (
+        lhs_tma_order is not None
+        and lhs_member_idxs is None
+        and lhs_hier_k_view is None
+        and lhs_flat_view is None
+    ):
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
     if (
         rhs_tma_order is not None
         and member_idxs is None
         and rhs_slot_axis is None
         and rhs_flat_view is None
+        and rhs_hier_k_view is None
     ):
         ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)
     rhs2_tma = f"{tma_atom_b2}_rhs_tma" if dual_b else ""
@@ -1192,7 +1254,13 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         ctx.append_flat_matrix_view(rhs_tma, rhs_idx, rhs_tma_flat)
     lhs_tma_setup_lines = (
         ()
-        if lhs_tma_order is not None or lhs_tma_flat is not None or a_cp_async
+        if (
+            lhs_tma_order is not None
+            or lhs_tma_flat is not None
+            or lhs_hier_k_view is not None
+            or lhs_flat_view is not None
+            or a_cp_async
+        )
         else lhs_tma_setup
     )
     rhs_tma_setup_lines = (
@@ -1203,6 +1271,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         or rhs_flat_view is not None
         or b_cp_async
         or gather4_operand == "b"
+        or rhs_hier_k_view is not None
         else rhs_tma_setup
     )
     ctx.body.extend(

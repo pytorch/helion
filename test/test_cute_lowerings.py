@@ -1860,6 +1860,7 @@ class TestCuteLowerings(unittest.TestCase):
                         output_block_ids=(0, 1),
                         grid_block_ids=(0, 1),
                         k_block_id=2,
+                        requires_pure_tma_tcgen05=False,
                     ),
                 ),
             ),
@@ -13716,6 +13717,7 @@ class TestCuteLowerings(unittest.TestCase):
                     with_acc=True,
                     is_dot=False,
                     requires_scalar_fallback=False,
+                    operands=SimpleNamespace(requires_pure_tma_tcgen05=False),
                 ),
             ),
         ):

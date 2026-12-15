@@ -30,9 +30,13 @@ from helion._compiler.tile_dependency import TileDependency
 from helion._compiler.tile_dependency import TileDependencyKind
 from helion._compiler.tile_dependency import _access_region
 from helion._compiler.tile_dependency import _CoordinateRelationPiece
+from helion._compiler.tile_dependency import _inband_store_region
 from helion._compiler.tile_dependency import _interval_hull
 from helion._compiler.tile_dependency import _monotonicity
+from helion._compiler.tile_dependency import _region_must_cover
 from helion._compiler.tile_dependency import _simplify_logical_expression
+from helion._compiler.tile_dependency import _subtract_regions
+from helion._compiler.tile_dependency import _surely_read_in_full
 from helion._compiler.tile_dependency import allocation_regions_may_overlap
 from helion._compiler.tile_dependency import block_symbol
 from helion._compiler.tile_dependency import build_tile_dependency_graph
@@ -2508,3 +2512,208 @@ class TestTileDependency(TestCase):
             (((((10, 0, extent, 1), (11, 0, 0, 1)), (coordinate,))),),
         )
         self.assertIsNone(empty_relation.project_source(source))
+
+    @pytest.mark.cpu_only
+    def test_allocation_regions_may_overlap_disjoint_2d_column_slices(self) -> None:
+        """Disjoint 2-D row-major column slices of one matrix share overlapping
+        1-D address spans yet touch disjoint column bytes on every row; views
+        with different element sizes sharing element row strides must NOT be
+        declared disjoint."""
+        left = AllocationRegion(
+            address_interval=(0, 8192 * 6144),
+            is_exact_contiguous=False,
+            layout=((8192, 4096), (6144, 1), 0),
+            coordinate_bounds=((0, 8192), (0, 4096)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        right = AllocationRegion(
+            address_interval=(4096, 8192 * 6144),
+            is_exact_contiguous=False,
+            layout=((8192, 1024), (6144, 1), 4096),
+            coordinate_bounds=((0, 8192), (0, 1024)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        third = AllocationRegion(
+            address_interval=(5120, 8192 * 6144),
+            is_exact_contiguous=False,
+            layout=((8192, 1024), (6144, 1), 5120),
+            coordinate_bounds=((0, 8192), (0, 1024)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        overlap = AllocationRegion(
+            address_interval=(4095, 8192 * 6144),
+            is_exact_contiguous=False,
+            layout=((8192, 1024), (6144, 1), 4095),
+            coordinate_bounds=((0, 8192), (0, 1024)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        wrapping = AllocationRegion(
+            address_interval=(5600, 8192 * 6144),
+            is_exact_contiguous=False,
+            layout=((8192, 1024), (6144, 1), 5600),
+            coordinate_bounds=((0, 8192), (0, 1024)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        self.assertFalse(allocation_regions_may_overlap(left, right))
+        self.assertFalse(allocation_regions_may_overlap(left, third))
+        self.assertFalse(allocation_regions_may_overlap(right, third))
+        self.assertTrue(allocation_regions_may_overlap(left, overlap))
+        self.assertTrue(allocation_regions_may_overlap(left, wrapping))
+
+        # Mixed-dtype counterexample 1: int32 [4, 64][:, 16:32] vs int16 [8, 64][:, 32:48]
+        # both start at byte 64 despite equal element row stride 64.
+        i32_view = AllocationRegion(
+            address_interval=(16, 4 * 64),
+            is_exact_contiguous=False,
+            layout=((4, 16), (64, 1), 16),
+            coordinate_bounds=((0, 4), (0, 16)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=4,
+        )
+        i16_view = AllocationRegion(
+            address_interval=(32, 8 * 64),
+            is_exact_contiguous=False,
+            layout=((8, 16), (64, 1), 32),
+            coordinate_bounds=((0, 8), (0, 16)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        self.assertTrue(allocation_regions_may_overlap(i32_view, i16_view))
+
+        # Mixed-dtype counterexample 2: bf16 [2m, n][:, :n//2] vs int32 [m, n][:, n//2:]
+        bf16_half = AllocationRegion(
+            address_interval=(0, 8 * 64),
+            is_exact_contiguous=False,
+            layout=((8, 32), (64, 1), 0),
+            coordinate_bounds=((0, 8), (0, 32)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        i32_half = AllocationRegion(
+            address_interval=(32, 4 * 64),
+            is_exact_contiguous=False,
+            layout=((4, 32), (64, 1), 32),
+            coordinate_bounds=((0, 4), (0, 32)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=4,
+        )
+        self.assertTrue(allocation_regions_may_overlap(bf16_half, i32_half))
+
+        # Missing element_size declines the column-slice proof conservatively.
+        unknown_es = AllocationRegion(
+            address_interval=(0, 8192 * 6144),
+            is_exact_contiguous=False,
+            layout=((8192, 4096), (6144, 1), 0),
+            coordinate_bounds=((0, 8192), (0, 4096)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=None,
+        )
+        self.assertTrue(allocation_regions_may_overlap(unknown_es, right))
+
+        # Mixed-dtype interval counterexample: int32 [4, 64][:, 16:24] has
+        # element interval [16, 216) (bytes [64, 864)), while int16
+        # [8, 64][4:5, 32:48] has element interval [288, 304) (bytes [576, 608)).
+        # Element intervals are disjoint, yet byte intervals overlap at byte 576.
+        i32_span = AllocationRegion(
+            address_interval=(16, 216),
+            is_exact_contiguous=False,
+            layout=((4, 8), (64, 1), 16),
+            coordinate_bounds=((0, 4), (0, 8)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=4,
+        )
+        i16_span = AllocationRegion(
+            address_interval=(288, 304),
+            is_exact_contiguous=True,
+            layout=((1, 16), (64, 1), 288),
+            coordinate_bounds=((0, 1), (0, 16)),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        self.assertTrue(allocation_regions_may_overlap(i32_span, i16_span))
+
+        # Mixed-dtype cover/subtract counterexample: bf16 [0, 64) (128 bytes)
+        # must NOT cover int32 [0, 64) (256 bytes); subtracting leaves bytes [128, 256).
+        bf16_write = AllocationRegion(
+            address_interval=(0, 64),
+            is_exact_contiguous=True,
+            layout=((64,), (1,), 0),
+            coordinate_bounds=((0, 64),),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=2,
+        )
+        i32_read = AllocationRegion(
+            address_interval=(0, 64),
+            is_exact_contiguous=True,
+            layout=((64,), (1,), 0),
+            coordinate_bounds=((0, 64),),
+            coordinates_are_exact=True,
+            injective=True,
+            element_size=4,
+        )
+        self.assertFalse(_region_must_cover(bf16_write, i32_read))
+        uncovered = _subtract_regions(i32_read, (bf16_write,))
+        self.assertEqual(len(uncovered), 1)
+        self.assertEqual(uncovered[0].address_interval, (128, 256))
+        self.assertEqual(uncovered[0].element_size, 1)
+
+    @pytest.mark.cpu_only
+    def test_inband_scatter_store_is_surely_read_in_full_with_element_size(
+        self,
+    ) -> None:
+        """Scatter inband stores preserve ``element_size`` so typed peer loads
+        covering the full buffer satisfy ``_surely_read_in_full``."""
+        rows = sympy.Integer(16)
+        cols = sympy.Integer(32)
+        store_family = TaskFamily((TaskAxis(0, rows), TaskAxis(1, cols)))
+        load_family = TaskFamily((TaskAxis(2, rows), TaskAxis(3, cols)))
+        scatter_store = dataclasses.replace(
+            _access(
+                0,
+                root=0,
+                kind="store",
+                shape=(16, 32),
+                strides=(32, 1),
+                block_ids=(None, 1),
+                tensor_name="buf",
+            ),
+            dtype=torch.float32,
+        )
+        peer_load = dataclasses.replace(
+            _access(
+                1,
+                root=1,
+                kind="load",
+                shape=(16, 32),
+                strides=(32, 1),
+                block_ids=(2, 3),
+                tensor_name="buf",
+                owner_rank=0,
+            ),
+            dtype=torch.float32,
+        )
+        region = _inband_store_region(scatter_store, store_family)
+        self.assertEqual(region.element_size, 4)
+        self.assertTrue(
+            _surely_read_in_full(
+                [scatter_store, peer_load], (store_family, load_family)
+            )
+        )

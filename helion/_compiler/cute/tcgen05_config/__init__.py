@@ -258,6 +258,7 @@ class CuteTcgen05Config:
         )
         self.matmul_input_dtype: torch.dtype | None = None
         self.matmul_has_leading_passthrough: bool = False
+        self.matmul_rhs_is_grouped: bool = False
         # Product of the leading passthrough (batch) extents: the work-tile
         # multiplier of every (m, n) tile grid.
         self.matmul_leading_work_multiplier: int = 1
@@ -641,6 +642,9 @@ class CuteTcgen05Config:
         # (``search_plan.batched_pair128_matrix``): the paired pipeline
         # searches and seeds them.
         self.batched_pair128_matrix: bool = False
+        # Ragged 16-bit batched GEMM (whole N >= 64, M edge and/or K tail > 64)
+        # admitted to the 1-CTA role-local persistent pipeline (bm=128).
+        self.batched_one_cta_ragged_persistent: bool = False
         # An unbatched plain 16-bit GEMM with N = 64 whose M ends in a partial
         # 128-row CTA pair tile (e.g. a transposed decode projection
         # 8256x64x4096 or 8200x64x4096): the paired pipeline seeds and samples

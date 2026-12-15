@@ -1,7 +1,8 @@
 """Independent GEMM roots of a kernel, each on its own tcgen05 launch.
 
 A kernel whose top-level ``hl.tile`` loops are independent GEMMs (no
-``hl.barrier()``, no root touching the storage another root writes) is
+``hl.barrier()``, every cross-root access pair involving a write either on
+distinct storage or on provably disjoint static slices of one storage) is
 planned per launch like an ordered barrier chain: each root owns its tile
 triple and may run the static persistent two-CTA pipeline
 (``tcgen05_region_pid_types``), instead of one shared launch whose program
@@ -60,6 +61,11 @@ from helion._compiler.cute import merged_roots
 from helion._compiler.cute.autotune.heuristics.cute_materialized import (
     CuteMaterializedMmaHeuristic,
 )
+from helion._compiler.cute.ordered_phases import _UNKNOWN_STORAGE
+from helion._compiler.cute.ordered_phases import _root_accesses_provably_disjoint
+from helion._compiler.cute.ordered_phases import _RootStorageAccess
+from helion._compiler.cute.ordered_phases import independent_roots
+from helion._compiler.cute.ordered_phases import independent_roots_supported
 from helion._compiler.cute.promote_output_axis import _fresh_tensors
 from helion._compiler.cute.tcgen05.merged_phase_sync import build_stage_sync_plans
 from helion._compiler.cute.tcgen05.merged_phase_sync import emit_epi_sync_lines
@@ -67,6 +73,7 @@ from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import stage_sources
 from helion.autotuner.config_generation import ConfigGeneration
@@ -2825,3 +2832,287 @@ def test_merged_barrier_with_biased_producer_and_cp_async_aux_refusal() -> None:
                 has_cp_async_aux=True,
                 has_store_fanout=False,
             )
+
+
+def test_independent_roots_disjoint_output_slices_and_chained_views() -> None:
+    """Disjoint row/column output slices (``out[:m0]``/``out[m0:]`` and
+    ``out[:, :n0]``/``out[:, n0:]``) and chained host views
+    (``dq.permute(...).reshape(...)``) qualify as independent GEMM roots, while
+    overlapping column slices and mixed-dtype views are rejected."""
+
+    @helion.kernel(static_shapes=True)
+    def _disjoint_rows(
+        x0: torch.Tensor, x1: torch.Tensor, w: torch.Tensor
+    ) -> torch.Tensor:
+        m0, k = x0.size()
+        m1 = x1.size(0)
+        n = w.size(1)
+        out = torch.empty([m0 + m1, n], dtype=w.dtype, device=w.device)
+        o0 = out[:m0]
+        o1 = out[m0:]
+        for tm, tn in hl.tile([m0, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x0[tm, tk], w[tk, tn])
+            o0[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([m1, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x1[tm, tk], w[tk, tn])
+            o1[tm, tn] = acc.to(out.dtype)
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _disjoint_cols(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        n0 = w0.size(0)
+        n1 = w1.size(0)
+        out = torch.empty([m, n0 + n1], dtype=x.dtype, device=x.device)
+        o0 = out[:, :n0]
+        o1 = out[:, n0:]
+        for tm, tn in hl.tile([m, n0]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w0[tn, tk].T)
+            o0[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([m, n1]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w1[tn, tk].T)
+            o1[tm, tn] = acc.to(out.dtype)
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _chained_permute_reshape(
+        dq: torch.Tensor, dk: torch.Tensor, x: torch.Tensor
+    ) -> torch.Tensor:
+        _b, h, _s, d = dq.size()
+        t, c = x.size()
+        w = h * d
+        aq = dq.permute(0, 2, 1, 3).reshape(t, w)
+        ak = dk.permute(0, 2, 1, 3).reshape(t, w)
+        out = torch.empty([2 * w, c], dtype=x.dtype, device=x.device)
+        oq = out[:w]
+        ok = out[w:]
+        for tm, tn in hl.tile([w, c]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(t):
+                acc = torch.addmm(acc, aq[tk, tm].T, x[tk, tn])
+            oq[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([w, c]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(t):
+                acc = torch.addmm(acc, ak[tk, tm].T, x[tk, tn])
+            ok[tm, tn] = acc.to(out.dtype)
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _overlapping_cols(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        n0 = w0.size(0)
+        n1 = w1.size(0)
+        out = torch.empty([m, n0 + n1], dtype=x.dtype, device=x.device)
+        o0 = out[:, :n0]
+        o1 = out[:, n0 - 1 : n0 - 1 + n1]
+        for tm, tn in hl.tile([m, n0]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w0[tn, tk].T)
+            o0[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([m, n1]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w1[tn, tk].T)
+            o1[tm, tn] = acc.to(out.dtype)
+        return out
+
+    b_rows = cpu_bind(
+        _disjoint_rows,
+        (
+            torch.empty((256, 128), dtype=torch.bfloat16),
+            torch.empty((256, 128), dtype=torch.bfloat16),
+            torch.empty((128, 256), dtype=torch.bfloat16),
+        ),
+    )
+    with b_rows.env, b_rows.host_function:
+        assert independent_roots(b_rows.host_function.device_ir)
+        assert independent_roots_supported(
+            b_rows.host_function, b_rows.host_function.device_ir
+        )
+
+    b_cols = cpu_bind(
+        _disjoint_cols,
+        (
+            torch.empty((256, 128), dtype=torch.bfloat16),
+            torch.empty((256, 128), dtype=torch.bfloat16),
+            torch.empty((256, 128), dtype=torch.bfloat16),
+        ),
+    )
+    with b_cols.env, b_cols.host_function:
+        assert len(b_cols.host_function.device_ir.phases) == 1
+        assert not b_cols.host_function.device_ir.implicit_dependency_starts
+        assert independent_roots(b_cols.host_function.device_ir)
+        assert independent_roots_supported(
+            b_cols.host_function, b_cols.host_function.device_ir
+        )
+
+    dq_base = torch.empty((4, 32, 4, 64), dtype=torch.bfloat16)
+    dq = dq_base.permute(0, 2, 1, 3)
+    dk = torch.empty((4, 32, 4, 64), dtype=torch.bfloat16).permute(0, 2, 1, 3)
+    b_chain = cpu_bind(
+        _chained_permute_reshape,
+        (dq, dk, torch.empty((128, 256), dtype=torch.bfloat16)),
+    )
+    with b_chain.env, b_chain.host_function:
+        assert independent_roots(b_chain.host_function.device_ir)
+        assert independent_roots_supported(
+            b_chain.host_function, b_chain.host_function.device_ir
+        )
+
+    with pytest.raises(helion.exc.LoopDependencyError):
+        cpu_bind(
+            _overlapping_cols,
+            (
+                torch.empty((256, 128), dtype=torch.bfloat16),
+                torch.empty((256, 128), dtype=torch.bfloat16),
+                torch.empty((256, 128), dtype=torch.bfloat16),
+            ),
+        )
+
+    # Direct unit tests of _root_accesses_provably_disjoint rejection paths.
+    base = torch.empty((16, 64), dtype=torch.bfloat16)
+    sid = base.untyped_storage()._cdata
+    acc_r0 = _RootStorageAccess(sid, base[:8], True)
+    acc_r1_ok = _RootStorageAccess(sid, base[8:], True)
+    acc_r1_ov = _RootStorageAccess(sid, base[7:], True)
+    acc_c0 = _RootStorageAccess(sid, base[:, :32], True)
+    acc_c1_ok = _RootStorageAccess(sid, base[:, 32:], True)
+    acc_c1_ov = _RootStorageAccess(sid, base[:, 31:], True)
+    acc_wrap = _RootStorageAccess(
+        sid, torch.as_strided(base, (8, 32), (64, 1), 48), True
+    )
+    acc_diff_stride = _RootStorageAccess(
+        sid, torch.as_strided(base, (8, 16), (32, 1), 16), True
+    )
+    acc_mixed_dtype = _RootStorageAccess(
+        sid, base.view(torch.int32).view(8, 64)[:, 32:], True
+    )
+    acc_oob = _RootStorageAccess(sid, base[8:], False)
+    acc_unk = _RootStorageAccess(_UNKNOWN_STORAGE, None, False)
+    assert _root_accesses_provably_disjoint(acc_r0, acc_r1_ok)
+    assert not _root_accesses_provably_disjoint(acc_r0, acc_r1_ov)
+    assert _root_accesses_provably_disjoint(acc_c0, acc_c1_ok)
+    assert not _root_accesses_provably_disjoint(acc_c0, acc_c1_ov)
+    assert not _root_accesses_provably_disjoint(acc_c0, acc_wrap)
+    assert not _root_accesses_provably_disjoint(acc_c0, acc_diff_stride)
+    assert not _root_accesses_provably_disjoint(acc_c0, acc_mixed_dtype)
+    assert not _root_accesses_provably_disjoint(acc_r0, acc_oob)
+    assert not _root_accesses_provably_disjoint(acc_r0, acc_unk)
+
+
+def test_merged_roots_full_height_256x128_seed() -> None:
+    """Three 768x768x4096 roots (54 pairs at 256x128 vs 216 at 128x64) also
+    seed the full-height 256x128 two-CTA merged orientation."""
+
+    @helion.kernel(static_shapes=True)
+    def _three_768(
+        a0: torch.Tensor,
+        a1: torch.Tensor,
+        a2: torch.Tensor,
+        b: torch.Tensor,
+    ) -> torch.Tensor:
+        c, k = a0.size()
+        n = b.size(1)
+        out = torch.empty([3 * c, n], dtype=a0.dtype, device=a0.device)
+        o0 = out[:c]
+        o1 = out[c : 2 * c]
+        o2 = out[2 * c :]
+        for tm, tn in hl.tile([c, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a0[tm, tk], b[tk, tn])
+            o0[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([c, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a1[tm, tk], b[tk, tn])
+            o1[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([c, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a2[tm, tk], b[tk, tn])
+            o2[tm, tn] = acc.to(out.dtype)
+        return out
+
+    with cpu_target():
+        bound = cpu_bind(
+            _three_768,
+            (
+                torch.empty((768, 4096), dtype=torch.bfloat16),
+                torch.empty((768, 4096), dtype=torch.bfloat16),
+                torch.empty((768, 4096), dtype=torch.bfloat16),
+                torch.empty((4096, 768), dtype=torch.bfloat16),
+            ),
+        )
+        merged = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_merge_roots") is True
+        ]
+        assert any(
+            s.config.get("block_sizes") == [256, 128, 64] * 3
+            and s.config.get("tcgen05_region_ab_stages") == [8, 8, 8]
+            for s in merged
+        )
+        assert any(s.config.get("block_sizes") == [256, 128, 128] * 3 for s in merged)
+
+
+def test_merged_roots_2x1_allows_n_fastest_loop_orders_and_seeds_large_a() -> None:
+    @helion.kernel(static_shapes=True)
+    def _cat_m_two(a0: torch.Tensor, a1: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        m0, k = a0.size()
+        m1 = a1.size(0)
+        n = b.size(1)
+        out = torch.empty([m0 + m1, n], dtype=b.dtype, device=b.device)
+        o0 = out[:m0]
+        o1 = out[m0:]
+        for tm, tn in hl.tile([m0, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a0[tm, tk], b[tk, tn])
+            o0[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([m1, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a1[tm, tk], b[tk, tn])
+            o1[tm, tn] = acc.to(out.dtype)
+        return out
+
+    with cpu_target():
+        bound = cpu_bind(
+            _cat_m_two,
+            (
+                torch.empty((8192, 4096), dtype=torch.bfloat16),
+                torch.empty((64, 4096), dtype=torch.bfloat16),
+                torch.empty((4096, 4096), dtype=torch.bfloat16),
+            ),
+        )
+        n_fast_seeds = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+            and s.config.get("loop_orders") == [[1, 0], [1, 0]]
+        ]
+        assert len(n_fast_seeds) == 1
+        cfg = dict(n_fast_seeds[0].config)
+        # Normalization must accept non-default loop_orders on (2, 1) merged launches
+        # and codegen must emit the merged 2-CTA kernel cleanly.
+        bound.config_spec.normalize(cfg, _fix_invalid=False)
+        assert cfg["loop_orders"] == [[1, 0], [1, 0]]
+        code = bound.to_triton_code(n_fast_seeds[0])
+        assert "CtaGroup.TWO" in code
+        assert "tcgen05_merged_tile" in code

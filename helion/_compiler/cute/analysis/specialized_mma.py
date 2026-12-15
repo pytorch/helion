@@ -18,6 +18,7 @@ from typing import Sequence
 import torch
 
 from ..tcgen05.knobs import cluster_m_knob
+from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ..tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
@@ -148,7 +149,7 @@ def _specialized_mma_root_mn_block_ids(
             != operands.output_block_ids
         ):
             return None
-    if (leading_id := operands.leading_passthrough_block_id) is not None:
+    for leading_id in operands.leading_passthrough_block_ids:
         block_size = (
             CompileEnvironment.current().block_sizes[leading_id].from_config(config)
         )
@@ -287,6 +288,7 @@ def _analyzed_specialized_mma_plan(
     from ..cute_mma import _tcgen05_grouped_dual_b_planned
     from ..cute_mma import _tcgen05_k_parts_planned
     from ..cute_mma import _tcgen05_member_group_planned
+    from ..cute_mma import _tcgen05_padded_operand_planned
     from ..cute_mma import analyze_cute_mma_node
     from ..cute_mma import ensure_tcgen05_fragment_epilogue_plan
 
@@ -327,11 +329,20 @@ def _analyzed_specialized_mma_plan(
     if (
         candidate.operands.has_leading_passthrough
         and not _mma_tiles_are_static_full(candidate.operands, bm=bm, bn=bn, bk=bk)
-        # (the persistent pairs over ragged matrices: ``cute_mma``'s
-        # ``_ragged_batched_tcgen05_config``; the flat one-CTA pipeline keeps
-        # its generic thread layout)
+        # (the persistent pairs or one-CTA role-local producer over ragged
+        # matrices, plus flat ``batched_unit_n`` tiles narrower than
+        # ``RAGGED_BATCHED_MIN_BLOCK_N`` whose generic root thread layout would
+        # exceed the 16-column tile: ``cute_mma``'s
+        # ``_ragged_batched_tcgen05_config``; wider flat one-CTA pipelines keep
+        # their generic thread layout)
         and not (
-            _is_persistent_pid_config(config)
+            (
+                _is_persistent_pid_config(config)
+                or (
+                    env.config_spec._cute_tcgen05_config.batched_unit_n
+                    and bn < RAGGED_BATCHED_MIN_BLOCK_N
+                )
+            )
             and _ragged_batched_tcgen05_config(
                 config, candidate.operands, bm=bm, bn=bn, bk=bk
             )
@@ -377,6 +388,20 @@ def _analyzed_specialized_mma_plan(
         return None
     if candidate.grouped_dual_b_chains and not _tcgen05_grouped_dual_b_planned(
         fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
+        return None
+    if candidate.operands.requires_pure_tma_tcgen05 and (
+        not _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+        or (
+            lhs_val.dtype == torch.float32
+            and _tcgen05_fp32_lowering_blocked(
+                fn.codegen,
+                node,
+                lhs_operand=candidate.operands.lhs,
+                rhs_operand=candidate.operands.rhs,
+                config=config,
+            )
+        )
     ):
         return None
     if (
