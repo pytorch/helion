@@ -84,7 +84,10 @@ from .reduce import gmean
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes  # pyrefly: ignore[missing-import]
+    from matplotlib.backend_bases import RendererBase  # pyrefly: ignore[missing-import]
     from matplotlib.figure import Figure  # pyrefly: ignore[missing-import]
+    from matplotlib.text import Text  # pyrefly: ignore[missing-import]
+    from matplotlib.transforms import Bbox  # pyrefly: ignore[missing-import]
 
 LAT_C = "#1f6fd1"
 GPU_C = "#8fbcf0"
@@ -192,6 +195,10 @@ CHART_W = 12.0
 CHART_H = 12.7
 VALUE_PT = 11
 TICK_PT = 11.5
+# Every value label and in-place note sits on a white box above the bars and
+# lines, so that a geomean line or a neighbouring bar never runs through it.
+LABEL_BOX = {"facecolor": "white", "edgecolor": "none", "pad": 1.0}
+LABEL_Z = 7
 
 
 def chart_height(rows: float, extra: float, per_row: float = 0.32) -> float:
@@ -277,7 +284,8 @@ def hbar_rows(
                 va="center",
                 ha="left",
                 fontsize=VALUE_PT,
-                zorder=6,
+                zorder=LABEL_Z,
+                bbox=LABEL_BOX,
             )
         elif row.get("note") or stock:
             ax.text(
@@ -288,7 +296,8 @@ def hbar_rows(
                 ha="left",
                 fontsize=VALUE_PT,
                 style="italic",
-                zorder=6,
+                zorder=LABEL_Z,
+                bbox=LABEL_BOX,
             )
     ax.set_yticks(ticks)
     ax.set_yticklabels(labels, fontsize=TICK_PT)
@@ -416,11 +425,13 @@ QUANTIZED = ("q6k_matmul", "qmv_affine4", "qmm_affine4", "int4_gemm")
 
 def bar_from_one(
     ax: Axes, y: float, v: float, h: float, color: str, bold: bool
-) -> None:
+) -> Text:
     """A horizontal speedup bar drawn from 1x (left when below 1x), with its
-    value at the end."""
+    value at the end; returns the value's label. Bars this close together
+    get no label box: ``clear_labels`` moves a label off its neighbour's
+    instead."""
     ax.barh(y, v - 1, h, left=1, color=color)
-    ax.text(
+    return ax.text(
         v * 1.04 if v >= 1 else v / 1.04,
         y,
         f"{v:.2f}x",
@@ -429,6 +440,7 @@ def bar_from_one(
         fontsize=VALUE_PT,
         fontweight="bold" if bold else "normal",
         color="black" if bold else GPU_TEXT,
+        zorder=LABEL_Z,
     )
 
 
@@ -613,6 +625,7 @@ def plot_operators(
     offsets = dict(zip(systems, (h, 0.0, -h), strict=True))
     seen = [1.0]
     notes: list[tuple[float, str]] = []
+    labels: dict[int, list[Text]] = {}
     for y, o in enumerate(ops):
         for system, dy in offsets.items():
             vals = o["values"].get(system)
@@ -621,7 +634,9 @@ def plot_operators(
                 continue
             v = gmean(vals) or 1.0
             color = LOSS_C if system == "helion" and v < 1 else SYSTEM_C[system]
-            bar_from_one(ax, y + dy, v, h, color, system == "helion")
+            labels.setdefault(y, []).append(
+                bar_from_one(ax, y + dy, v, h, color, system == "helion")
+            )
             seen.append(v)
     # The bracket names how MLX is taken where it is not its own kernel: as
     # the baseline against MLX, as its bar against another baseline.
@@ -636,21 +651,10 @@ def plot_operators(
     ax.set_yticklabels([o["kernel"] + bracket(o) for o in ops], fontsize=TICK_PT)
     ax.set_ylim(-0.6, len(ops) - 0.4)
     log_axis(ax, min(seen), max(seen))
-    lo, hi = min(*seen, 1) / 3.5, max(*seen, 1) * 2.4
+    # Room right of the longest bar for its value, and for a missing bar's
+    # note beside its neighbours' values.
+    lo, hi = min(*seen, 1) / 3.5, max(*seen, 1) * (3.2 if notes else 2.4)
     ax.set_xlim(lo, hi)
-    # A missing bar's note goes on the side of 1x with more room.
-    left = math.log(1 / lo) > math.log(hi)
-    for y, note in notes:
-        ax.text(
-            1 / 1.07 if left else 1.07,
-            y,
-            note,
-            va="center",
-            ha="right" if left else "left",
-            fontsize=VALUE_PT,
-            style="italic",
-            color="#222",
-        )
     ax.tick_params(axis="x", labelsize=VALUE_PT)
     ax.axvline(1.0, color="black", lw=1.6)
     ax.text(
@@ -695,7 +699,148 @@ def plot_operators(
         pad=20,
     )
     fig.tight_layout(rect=(0, 0.4 / height, 1, 1))
+    clear_labels(ax, labels)
+    place_notes(ax, notes, labels, lo, hi)
     return save(fig, out, name)
+
+
+def extent(text: Text, renderer: RendererBase) -> Bbox:
+    """A label's or note's footprint in display space: its white box when it
+    has one (the padding included), else its text."""
+    patch = text.get_bbox_patch()
+    if patch is None:
+        return text.get_window_extent(renderer)
+    text.update_bbox_position_size(renderer)
+    return patch.get_window_extent(renderer)
+
+
+def clear_labels(ax: Axes, labels: dict[int, list[Text]]) -> None:
+    """Within each operator's group of bars, move a value label that would
+    overlap the one above it along its row, away from 1x, until it clears;
+    a label that would leave the axes stays where it was."""
+    renderer = ax.figure.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
+    frame = ax.get_window_extent(renderer)
+    for texts in labels.values():
+        placed: list[Text] = []
+        for t in sorted(texts, key=lambda t: -t.get_position()[1]):
+            start = t.get_position()[0]
+            moved = True
+            while moved:
+                moved = False
+                box = extent(t, renderer)
+                for other in placed:
+                    o = extent(other, renderer)
+                    if box.overlaps(o):
+                        right = t.get_horizontalalignment() == "left"
+                        moved = shift_past(ax, t, box, o.x1 + 4 if right else o.x0 - 4)
+                        break
+            box = extent(t, renderer)
+            if box.x0 < frame.x0 or box.x1 > frame.x1:
+                t.set_x(start)
+            placed.append(t)
+
+
+# How far a note may move up or down from its row, in rows, nearest first.
+NOTE_SHIFTS = (0.0, -0.04, 0.04, -0.08, 0.08, -0.12, 0.12, -0.16, 0.16)
+
+
+def place_notes(
+    ax: Axes,
+    notes: list[tuple[float, str]],
+    labels: dict[int, list[Text]],
+    lo: float,
+    hi: float,
+) -> None:
+    """Each missing bar's note, on a white box, inside the axes and clear of
+    every value label and earlier note: beside 1x on the side with more
+    room, else on the other; in its row, else moved up or down within a
+    sixth of a row, else pushed along its row past what it meets. Failing
+    all of those, beside 1x in its row on the side with more room."""
+    first = "right" if math.log(hi) >= math.log(1 / lo) else "left"
+    sides = (first, "left" if first == "right" else "right")
+    others = [t for texts in labels.values() for t in texts]
+    for y, note in notes:
+        text = ax.text(
+            1.0,
+            y,
+            note,
+            va="center",
+            fontsize=VALUE_PT,
+            style="italic",
+            color="#222",
+            zorder=LABEL_Z,
+            bbox=LABEL_BOX,
+        )
+        if not place_note(ax, text, y, sides, others):
+            set_beside_one(text, first, y)
+        others.append(text)
+
+
+def set_beside_one(text: Text, side: str, y: float) -> None:
+    text.set_x(1.07 if side == "right" else 1 / 1.07)
+    text.set_horizontalalignment("left" if side == "right" else "right")
+    text.set_y(y)
+
+
+def place_note(
+    ax: Axes, text: Text, y: float, sides: tuple[str, str], others: list[Text]
+) -> bool:
+    """Move ``text`` to the first spot ``place_notes`` names where its box is
+    inside the axes and meets none of ``others`` and no bar; False when
+    there is none."""
+    renderer = ax.figure.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
+    frame = ax.get_window_extent(renderer)
+    bars = [p.get_window_extent(renderer) for p in ax.patches]
+
+    def met() -> list[Bbox]:
+        box = extent(text, renderer)
+        boxes = [extent(t, renderer) for t in others] + bars
+        return [b for b in boxes if b.overlaps(box)]
+
+    def inside() -> bool:
+        box = extent(text, renderer)
+        return (
+            frame.x0 + 4 <= box.x0
+            and box.x1 <= frame.x1 - 4
+            and frame.y0 <= box.y0
+            and box.y1 <= frame.y1
+        )
+
+    for side in sides:
+        for dy in NOTE_SHIFTS:
+            set_beside_one(text, side, y + dy)
+            if inside() and not met():
+                return True
+        set_beside_one(text, side, y)
+        while (boxes := met()) and inside():
+            edge = (
+                max(b.x1 for b in boxes) + 6
+                if side == "right"
+                else min(b.x0 for b in boxes) - 6
+            )
+            if not shift_past(ax, text, extent(text, renderer), edge):
+                break
+        if inside() and not met():
+            return True
+    return False
+
+
+def shift_past(ax: Axes, text: Text, box: Bbox, edge: float) -> bool:
+    """Move ``text`` along its row so that its drawn box (``box``, padding
+    included) starts at display x ``edge`` (a left-aligned text) or ends
+    there (a right-aligned one); False when that would not move it away
+    from 1x, so that a caller's loop always ends."""
+    anchor = ax.transData.transform(text.get_position())[0]
+    if text.get_horizontalalignment() == "left":
+        target = edge + (anchor - box.x0)
+        if target <= anchor:
+            return False
+    else:
+        target = edge - (box.x1 - anchor)
+        if target >= anchor:
+            return False
+    text.set_x(ax.transData.inverted().transform((target, 0))[0])
+    return True
 
 
 # Track 2's cells in the order Plot 2 draws them; RoPE is mlx-lm's

@@ -33,6 +33,9 @@ def gmean(xs: list[Any]) -> float | None:
 
 # The files ``reduce`` writes into its output directory.
 OUTPUTS = ("t3_graphs.csv", "t3_summary.json", "t3_speedup.png", "t3_roofline.png")
+# The charts' value labels sit on a white box above the bars and lines, as in
+# the campaign report's charts.
+LABEL_BOX = {"facecolor": "white", "edgecolor": "none", "pad": 1.0}
 
 
 def reduce(t3_dir: Path, roof_gbps: float | None, out_dir: Path) -> dict[str, Any]:
@@ -303,7 +306,8 @@ def _charts(
             va="center",
             ha="left",
             fontsize=11,
-            zorder=4,
+            zorder=7,
+            bbox=LABEL_BOX,
         )
     ax.set_yticks(ys)
     ax.set_yticklabels([r["id"][:30] for r in q2], fontsize=11)
@@ -376,6 +380,8 @@ def _charts(
             va="center",
             ha="left",
             fontsize=11,
+            zorder=7,
+            bbox=LABEL_BOX,
         )
         tops += [h, st]
     ax.set_yticks(yl)

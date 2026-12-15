@@ -758,6 +758,81 @@ class TestReport(unittest.TestCase):
 
 @unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")
 class TestReportTrack4(unittest.TestCase):
+    def test_operator_chart_labels_and_notes_clear_each_other(self) -> None:
+        from benchmarks.metal.campaign import report
+        import matplotlib
+        import matplotlib.pyplot as plt
+
+        def op(kernel: str, why: dict[str, str], **values: float) -> dict:
+            return {
+                "kernel": kernel,
+                "mlx_as": "MLX",
+                "shapes": 1,
+                "values": {k: [v] for k, v in values.items()},
+                "why": why,
+            }
+
+        # Close bars and missing ones, as in Plot 1: labels of near-equal
+        # bars, and notes in place of a missing bar between two labelled ones.
+        ops = [
+            op("q6k", {}, helion=89.92, torch_compile=11.57, mlx=38.39),
+            op("jsd", {}, helion=14.13, torch_compile=14.03, mlx=6.87),
+            op("rope", {"mlx": report.ROPE_NOT_TIMED}, helion=3.95, torch_compile=3.29),
+            op("int4", {"torch_compile": "wrong results"}, helion=3.83, mlx=3.59),
+            op("norm", {}, helion=2.70, torch_compile=2.62, mlx=2.56),
+            op("gemm", {}, helion=1.02, torch_compile=0.98, mlx=1.01),
+        ]
+        figs = []
+
+        def keep(fig: object, out: Path, name: str) -> str:
+            figs.append(fig)
+            return name
+
+        # At the default DPI, and at one where a box's padding (dpi/72 px)
+        # exceeds the placement's 6 px step.
+        for dpi in (100, 600):
+            with (
+                matplotlib.rc_context({"figure.dpi": dpi}),
+                patch.object(report, "save", keep),
+            ):
+                report.plot_operators(
+                    ops, Path("."), "M5", report.LAT, "x.png", "torch_eager"
+                )
+            fig = figs[-1]
+            self.addCleanup(plt.close, fig)
+            (ax,) = fig.axes
+            renderer = fig.canvas.get_renderer()
+            frame = ax.get_window_extent(renderer)
+            texts = [t for t in ax.texts if t.get_text() != "torch eager = 1x"]
+            notes = [t for t in texts if ":" in t.get_text()]
+            self.assertEqual(len(notes), 2)
+            # Boxes as drawn: a note's white box with its padding.
+            boxes = [report.extent(t, renderer) for t in texts]
+            for i, a in enumerate(boxes):
+                for b in boxes[i + 1 :]:
+                    self.assertFalse(a.overlaps(b), (dpi, a, b))
+            bars = [p.get_window_extent(renderer) for p in ax.patches]
+            for t in notes:
+                box = report.extent(t, renderer)
+                where = (dpi, t.get_text())
+                self.assertTrue(frame.x0 <= box.x0 and box.x1 <= frame.x1, where)
+                self.assertTrue(frame.y0 <= box.y0 and box.y1 <= frame.y1, where)
+                self.assertFalse(any(box.overlaps(b) for b in bars), where)
+                face = t.get_bbox_patch().get_facecolor()[:3]
+                self.assertEqual(face, (1.0, 1.0, 1.0))
+
+    def test_value_labels_sit_on_white_boxes_above_lines(self) -> None:
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots()
+        self.addCleanup(plt.close, fig)
+        report.hbar_rows(ax, [{"label": "a", "lat": 1.5, "gpu": 1.7}], "x")
+        (label,) = [t for t in ax.texts if t.get_text().startswith("1.50")]
+        self.assertEqual(label.get_bbox_patch().get_facecolor()[:3], (1.0, 1.0, 1.0))
+        # Above the 1x line and the family geomean lines (zorder 5).
+        self.assertGreater(label.get_zorder(), 5)
+
     def test_plot4_renders_from_track4_rows(self) -> None:
         from benchmarks import run_metal_campaign
         from benchmarks.metal.campaign import report
