@@ -306,6 +306,12 @@ class MetalKernelFacts:
     #: in threadgroup tiles, whose memory a large tile would overflow
     #: (``mpp_matmul_heuristic``).
     mpp_unstaged: bool = False
+    #: Whether, where SIMD groups can split an MPP config's K loops
+    #: (``register_splits``), every MPP matmul's op takes a register run
+    #: (``mpp_registers.takes_register_runs``), which an MPP config
+    #: launching one SIMD group splits (``fragment_matmul_heuristic``'s MPP
+    #: twins).
+    register_runs: bool = False
     #: The K-loop matmuls the fragment lowering takes: ``(m, n, k)`` blocks
     #: of each (``fragment_matmul_heuristic``).
     fragment_blocks: tuple[tuple[int, int, int], ...] = ()
@@ -545,8 +551,10 @@ def parts_unseeded(config_spec: ConfigSpec) -> bool:
     code once for all of a tile's rows, where each SIMD group's fragment run
     decodes its own; its seeds, which then compile, spend a slow kernel's
     tuning budget (``fragment_matmul_heuristic`` gives the measurements).  A
-    literal M block is the kernel's own choice, and its seeds stay.  The
-    search still draws fragment configs from ``metal_matmul``."""
+    run sharing its rhs decodes it once for the threadgroup too, and
+    ``share_matmul_heuristic`` seeds it there.  A literal M block is the
+    kernel's own choice, and its seeds stay.  The search still draws
+    fragment configs from ``metal_matmul``."""
     facts = kernel_facts(config_spec)
     if facts.fragment_k_factor == 1 or not facts.fragment_blocks:
         return False
@@ -897,7 +905,7 @@ def fits_row_split(
     return rows > 0 and rows % split == 0
 
 
-def _rows_fastest(config_spec: ConfigSpec, block: int) -> list[list[int]] | None:
+def rows_fastest(config_spec: ConfigSpec, block: int) -> list[list[int]] | None:
     """The default ``loop_orders`` with ``block``'s dim of its loop first,
     the dim its tiles' program ids run fastest over, or None when no
     searched loop order holds it."""
@@ -1222,7 +1230,7 @@ class MetalSearchSurface(BackendSearchSurface):
                 seed.config[METAL_FRAGMENT_HOIST] = True
             if nax:
                 assert block is not None
-                orders = _rows_fastest(config_spec, block)
+                orders = rows_fastest(config_spec, block)
                 if orders is not None:
                     seed.config["loop_orders"] = orders
             seeds.append(seed)

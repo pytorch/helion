@@ -902,6 +902,8 @@ class MetalBackend(Backend):
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic
+        from .merge_rows_heuristic import MetalMergeRowsHeuristic
+        from .mpp_chain_heuristic import MetalMppChainHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .nibble_stage_heuristic import MetalNibbleStageHeuristic
@@ -915,6 +917,7 @@ class MetalBackend(Backend):
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .row_reduction_heuristic import MetalStreamingReductionHeuristic
         from .row_reduction_heuristic import MetalStrictRowScanHeuristic
+        from .share_matmul_heuristic import MetalShareMatmulHeuristic
         from .slice_epilogue_heuristic import MetalSliceEpilogueHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
@@ -940,11 +943,14 @@ class MetalBackend(Backend):
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
             MetalNaxMatmulHeuristic,
+            MetalShareMatmulHeuristic,
             MetalMppMatmulHeuristic,
+            MetalMppChainHeuristic,
             MetalSplitReductionHeuristic,
             MetalSliceEpilogueHeuristic,
             MetalThreadedPartialReductionHeuristic,
             MetalRowCarryHeuristic,
+            MetalMergeRowsHeuristic,
         )
 
     _ACC_TYPE: ClassVar[dict[torch.dtype, str]] = {
@@ -1517,9 +1523,11 @@ class MetalBackend(Backend):
         from .fragment_mma import row_split_refusal
         from .fragment_mma import whole_k
         from .free_arange import free_arange_blocks
+        from .mpp_matmul import Graphs
         from .mpp_matmul import has_matmuls
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
+        from .mpp_registers import takes_register_runs
         from .operand_elements import split_refusal
         from .search_surface import FragmentNumStagesSpec
         from .search_surface import MetalKernelFacts
@@ -1582,6 +1590,15 @@ class MetalBackend(Backend):
                 and bool(mpp.by_matmul)
                 and split_refusal(mpp, mpp_graphs) is None
             )
+            # Every group's op takes a register run, which an MPP config
+            # launching one SIMD group splits (``mpp_registers``).
+            register_runs = False
+            if register_splits:
+                assert mpp is not None
+                known = Graphs(mpp_graphs)
+                register_runs = all(
+                    takes_register_runs(g, mpp, known) for g in mpp.by_matmul.values()
+                )
             row_splits = (
                 plan is not None and row_split_refusal(plan, fragment_graphs) is None
             )
@@ -1596,6 +1613,7 @@ class MetalBackend(Backend):
             and not any(
                 op.staged for g in mpp.by_matmul.values() for op in (g.lhs, g.rhs)
             ),
+            register_runs=register_runs,
             nibble_matmuls=()
             if mpp is None
             else tuple(
