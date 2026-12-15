@@ -186,6 +186,9 @@ def glmf_mla_frontidx_tp4(
     reqs = (rows + 7) // 8  # requests_of
     win = rows - 8 * (reqs - 1)  # window_of
     tn = max(16, ak_parts.size(1))  # the projections' token tile
+    # the projections' K step: 64 past 32 lanes (their ring slot's bytes halve, so the
+    # shared memory takes 3 slots: the logits' pages keep 3 in flight, not 2)
+    k_step = 128 if tn <= 32 else 64
     assert ak_rows == a_rows + 384 and q_rows == iq_rows + heads * nope
     assert head_dim == 128 and nope == 2 * head_dim
     # (4 <= win: a dead lane's dense row stays inside the cache slots)
@@ -220,7 +223,7 @@ def glmf_mla_frontidx_tp4(
     # / compress gate
     for a_n, a_c, a_t in hl.tile([ak_rows, a_chunks, rows], block_size=[128, 1, tn]):
         a_acc = hl.zeros([a_n, a_t], dtype=torch.float32)
-        for a_kk in hl.tile(a_k, block_size=128):
+        for a_kk in hl.tile(a_k, block_size=k_step):
             a_acc = hl.dot(
                 w_ak[a_n, a_c.begin, a_kk], x_a[a_t, a_c.begin, a_kk].T, acc=a_acc
             )
@@ -381,7 +384,7 @@ def glmf_mla_frontidx_tp4(
     # 6. wq_b | q_b: FP32 partials of its K chunks of q_lora
     for q_n, q_c, q_t in hl.tile([q_rows, b_chunks, rows], block_size=[128, 1, tn]):
         q_acc = hl.zeros([q_n, q_t], dtype=torch.float32)
-        for q_k in hl.tile(b_k, block_size=128):
+        for q_k in hl.tile(b_k, block_size=k_step):
             q_acc = hl.dot(
                 w_q[q_n, q_c.begin, q_k], q_lora_c[q_t, q_c.begin, q_k].T, acc=q_acc
             )
@@ -512,14 +515,14 @@ def mk_config(bound) -> helion.Config:
     """The weights and their activation operands through the TMA ring; the dot roots
     warp-specialized. No tensor-memory prefetch: neither K loop takes one (q's
     [128, 1, 128] BF16 weight tiles have 256-byte rows, a tail 128-byte ones; the
-    absorb's dot issues from the body). 3 ring stages up to 32 rows' lanes, 2 at 64
-    (3 exceed the shared memory)."""
+    absorb's dot issues from the body). 3 ring stages at every row count (at 64 lanes
+    the projections' K step halves to 64, so 3 slots fit the shared memory)."""
     fields = ring_config_fields(bound, RING_LOADS)
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=3 if lanes(bound.fake_args[0].size(0)) <= 32 else 2,
+        num_stages=3,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
