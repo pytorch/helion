@@ -89,6 +89,11 @@ ENGINE_NAMES = {
     "llamacpp": "llama.cpp",
     "mlxlm": "mlx-lm",
 }
+# A unit whose largest foreign process passed this share of a core counts as one with high foreign
+# CPU in ``foreign_effect``: the default of the campaign's per-process limit
+# (METAL_CAMPAIGN_FOREIGN_PROC_PCT, protocol.PROTOCOL["foreign_proc_pct"]), which a run may
+# raise.  A literal: importing ``protocol`` here would load torch into every Track 4 process.
+HIGH_FOREIGN_PCT = 80.0
 # Differences of the window's KL estimator from the KL over every token that the notes report
 # pair by pair (``estimator_note``), nats.
 ESTIMATOR_TOLERANCE = 1e-8
@@ -436,6 +441,57 @@ def engine_problem(rec: dict[str, Any] | None, engine: str) -> str | None:
     return (result.get("stock") or {}).get("problem") if engine == "stock" else None
 
 
+def foreign_effect(
+    name: str, recs: dict[str, Any], rounds: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Per engine and measurement (each mode of a decode), its clean rounds' tokens per second
+    split by whether the measurement's timed window (its spans and the reading after each,
+    ``monitor.window``; the whole unit for a measurement without spans, ``peak``) saw a foreign
+    process above ``HIGH_FOREIGN_PCT`` of a core: each side's
+    median and the round-to-round range of the side with two or more rounds (the rounds without,
+    when both have), ``flagged`` when the medians differ by more than that range.  With one round
+    on each side there is no range: ``range`` None, never flagged."""
+    out = []
+    counted = [x["round"] for x in rounds]
+    for engine in engines_of(name):
+        units = [(recs["time"][r][engine] or [None])[-1] for r in counted]
+        if not units or None in units:
+            continue
+        for label in units[0]["result"]["measurements"]:
+            tps = [u["result"]["measurements"][label]["tps_median"] for u in units]
+            high = [peak(u, label) > HIGH_FOREIGN_PCT for u in units]
+            hi = [v for v, h in zip(tps, high, strict=True) if h]
+            lo = [v for v, h in zip(tps, high, strict=True) if not h]
+            if not hi or not lo:
+                continue
+            base = lo if len(lo) > 1 else hi if len(hi) > 1 else None
+            spread = max(base) - min(base) if base else None
+            diff = statistics.median(hi) - statistics.median(lo)
+            out.append(
+                {
+                    "engine": engine,
+                    "label": label,
+                    "high_rounds": len(hi),
+                    "low_rounds": len(lo),
+                    "high_median": statistics.median(hi),
+                    "low_median": statistics.median(lo),
+                    "range": spread,
+                    "flagged": spread is not None and abs(diff) > spread,
+                }
+            )
+    return out
+
+
+def peak(unit: dict[str, Any], label: str) -> float:
+    """The largest foreign process's CPU use over a measurement's timed window, or over the
+    whole unit for a measurement without spans (as ``campaign.spoiled`` judges it), 0 without a
+    reading."""
+    diag = unit.get("diagnostics") or {}
+    window = (diag.get("measurements") or {}).get(label)
+    top = (window or diag).get("foreign_max_proc")
+    return top[0] if top else 0.0
+
+
 def side_tps(x: dict[str, Any], side: str, keys: dict[str, str]) -> float:
     """A round's tokens per second of ``side`` at its key (``keys``: side -> key)."""
     return x[side][keys[side]]["tps_median"]
@@ -510,6 +566,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         ),
         key=lambda u: (u["round"], u["slot"] or 0, u["attempt"] or 0),
     )
+    effect = foreign_effect(name, recs, rounds)
     rows = []
     for m in pins.MEASUREMENTS:
         decode = m["phase"] == "decode"
@@ -586,6 +643,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "checkpoint": name,
         "rows": rows,
         "check": check,
+        "foreign_effect": effect,
         "units": units,
         "tuned_keys": tuned_count(recs.get("tune")),
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
@@ -758,6 +816,41 @@ def markdown(
                     + " | ".join(cells)
                     + " |"
                 )
+    effects = [(p["check"]["model"], e) for p in per for e in p["foreign_effect"]]
+    flagged = [(model, e) for model, e in effects if e["flagged"]]
+    ranged = [e for _, e in effects if e["range"] is not None]
+    lines += [
+        "",
+        "Foreign CPU: each unit's diagnostics give each foreign process name's peak CPU use "
+        "among the readings' top five. "
+        + (
+            "Measurements whose timed window saw a foreign process above "
+            f"{HIGH_FOREIGN_PCT:g} % (the whole unit's peak, for a measurement without spans) "
+            "against the rest, per engine and measurement where both occur, measured against "
+            "the range of the side with two or more rounds (the rounds without, when both have): "
+            + (
+                "; ".join(
+                    f"{model} {ENGINE_NAMES[e['engine']]} {e['label']}: "
+                    f"{e['high_median']:.1f} vs {e['low_median']:.1f} tok/s "
+                    f"(range {e['range']:.1f})"
+                    for model, e in flagged
+                )
+                + " differ by more than that range"
+                if flagged
+                else f"none of {len(ranged)} differs by more than that range"
+            )
+            + (
+                f"; {len(effects) - len(ranged)} with one round on each side have no range."
+                if len(ranged) < len(effects)
+                else "."
+            )
+            if effects
+            else (
+                "Measurements whose timed window saw a foreign process above "
+                f"{HIGH_FOREIGN_PCT:g} %: no engine had both kinds among its counted rounds."
+            )
+        ),
+    ]
     units = [unit_line(p["check"]["model"], u) for p in per for u in p["units"]]
     if units:
         lines += [
@@ -1034,6 +1127,8 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
             "checks": {p["checkpoint"]: p["check"] for p in per},
             # Every timing unit's attempts with their diagnostics (spoiled ones included).
             "units": {p["checkpoint"]: p["units"] for p in per},
+            # Units with high foreign CPU against the rest (``foreign_effect``).
+            "foreign_effect": {p["checkpoint"]: p["foreign_effect"] for p in per},
             "tuning": {
                 p["checkpoint"]: {"keys": p["tuned_keys"], "seconds": p["tune_s"]}
                 for p in per

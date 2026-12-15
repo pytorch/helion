@@ -564,29 +564,41 @@ passed 80 % CPU, nor all of them together 300 % (the limits in force, which
 the run's settings keep), in any reading during one of its timed
 repetitions, in the first reading after each, or right after the run; what
 it does outside them (loading the model, compiling, warming up, filling a
-cache before a timed decode) is not timed. Each engine records its timed
-repetitions' wall-clock spans: the Python engines from each repetition's own
-time, llama-bench from its `--progress` lines, which mark each timed
-repetition's start. A run that did not pass; whose cooldown gave up after
-300 seconds (the engine then stops) or one of whose prefill measurements
-averaged, over its first second of timed repetitions, more than one P-state
-below the probe (a decode's P-state also follows its load, a host sync every
-step, so decode is not judged by it); that started before both gates
-cleared; or that ended with the thermal state not nominal, is redone (up to
-four times) and never counts, and a round counts only with all three of its
-runs clean. Each run's record keeps those readings and its diagnostics: its
-place in the round, the run before it and the seconds since that run ended,
-the thermal state at its start and end, the GPU's time off and active and
-its mean power since the previous run, the paging from its first prefill
-repetition to its last (`vm_stat`'s counters, read with the CPU), and per
-measurement its cooldown, the GPU's P-state and power over its first second,
-and its mean performance state, mean power, time under a thermal cap, and
-the largest foreign CPU use over its timed repetitions. The report gives
-each engine's median over rounds with its range, its value in every round,
-and every run's diagnostics; each speedup is the median over rounds of each
-round's ratio of tokens per second to stock Transformers', with its range,
-and Transformers + Helion over the format's engine is the appendix's table.
-A unit that failed is
+cache before a timed decode) is not timed. A run may raise the per-process
+limit (`METAL_CAMPAIGN_FOREIGN_PROC_PCT`, which its settings record) for a
+background agent it cannot stop: on an M5 Max two attempts of the same
+Transformers + Helion unit, spoiled by a backup agent at 146 % and 200 %
+CPU, matched (tg128 99/103, verify 97/299/754, pp2048 3668 tok/s, every
+block starting at P12.7-13.0), and on an M4 Max up to 8 busy loops moved no
+engine by more than about 3 %; this was the evidence for running Plot 4's M5
+Max run at 250 %. The report compares, per engine and measurement, the
+rounds whose timed window saw a foreign process above 80 % (the whole unit's
+peak, for a measurement without spans) with the rest, and flags a difference
+larger than the round-to-round range of the side with two or more rounds
+(the rounds without, when both have). Each run's diagnostics give each
+foreign process name's peak CPU use among the readings' top five. Each
+engine records its timed repetitions' wall-clock spans: the Python engines
+from each repetition's own time, llama-bench from its `--progress` lines,
+which mark each timed repetition's start. A run that did not pass; whose
+cooldown gave up after 300 seconds (the engine then stops) or one of whose
+prefill measurements averaged, over its first second of timed repetitions,
+more than one P-state below the probe (a decode's P-state also follows its
+load, a host sync every step, so decode is not judged by it); that started
+before both gates cleared; or that ended with the thermal state not nominal,
+is redone (up to four times) and never counts, and a round counts only with
+all three of its runs clean. Each run's record keeps those readings and its
+diagnostics: its place in the round, the run before it and the seconds since
+that run ended, the thermal state at its start and end, the GPU's time off
+and active and its mean power since the previous run, the paging from its
+first prefill repetition to its last (`vm_stat`'s counters, read with the
+CPU), and per measurement its cooldown, the GPU's P-state and power over its
+first second, and its mean performance state, mean power, time under a
+thermal cap, and the largest foreign CPU use over its timed repetitions. The
+report gives each engine's median over rounds with its range, its value in
+every round, and every run's diagnostics; each speedup is the median over
+rounds of each round's ratio of tokens per second to stock Transformers',
+with its range, and Transformers + Helion over the format's engine is the
+appendix's table. A unit that failed is
 not run again (delete its record under `t4/` to run it again). Track 4 runs
 on its own too (resumable; `--budget-seconds` ends it after the unit running
 when the budget runs out, exit status 3, to be resumed):

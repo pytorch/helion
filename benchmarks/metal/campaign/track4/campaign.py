@@ -440,6 +440,8 @@ def diagnostics(
         },
         "foreign_max_proc": mon["foreign_max_proc"],
         "foreign_max_total": mon["foreign_max_total"],
+        # Each foreign process name's peak CPU use among the readings' top five.
+        "foreign_by_process": mon["foreign_by_process"],
         "measurements": {
             label: {
                 **monitor.window(mon, ss),

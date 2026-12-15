@@ -283,8 +283,20 @@ class Monitor:
             "foreign": self.foreign,
             "foreign_max_proc": top,
             "foreign_max_total": max((f["total_pct"] for f in readings), default=None),
+            "foreign_by_process": by_process(readings),
             "flag": any(f.get("flag", True) for f in self.foreign) or not self.foreign,
         }
+
+
+def by_process(readings: list[dict[str, Any]]) -> dict[str, float]:
+    """The largest CPU use of each foreign process name among the readings' top five (the
+    name's last path component), largest first."""
+    out: dict[str, float] = {}
+    for f in readings:
+        for pct, _pid, name in f.get("top") or []:
+            short = name.rsplit("/", 1)[-1]
+            out[short] = max(out.get(short, 0.0), pct)
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
 def window(record: dict[str, Any], spans: list[list[float]]) -> dict[str, Any]:

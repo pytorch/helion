@@ -590,6 +590,26 @@ class TestMonitor(unittest.TestCase):
         # 0.6 s at P13 and 0.4 s at P9 (the second span cut at 1.9).
         self.assertAlmostEqual(got["start_pstate"], (13.0 * 0.6 + 9.0 * 0.4) / 1.0)
 
+    def test_by_process(self) -> None:
+        # Each foreign process's largest CPU use among the readings' top five, by name.
+        readings = [
+            {
+                "top": [
+                    [120.0, 9, "/Library/CrashPlan/CrashPlanService"],
+                    [30.0, 1, "/sbin/launchd"],
+                ]
+            },
+            {
+                "top": [
+                    [97.0, 1, "/sbin/launchd"],
+                    [40.0, 9, "/Library/CrashPlan/CrashPlanService"],
+                ]
+            },
+        ]
+        self.assertEqual(
+            monitor.by_process(readings), {"CrashPlanService": 120.0, "launchd": 97.0}
+        )
+
     def test_record_flags(self) -> None:
         # Flagged when a reading passed the limits or failed, or when there was none.
         watch = monitor.Monitor(None)
@@ -637,6 +657,7 @@ class TestMonitor(unittest.TestCase):
             ],
             "foreign_max_proc": [30.0, 5, "x"],
             "foreign_max_total": 40.0,
+            "foreign_by_process": {"x": 30.0},
         }
         result = {
             "measurements": {
@@ -671,6 +692,7 @@ class TestMonitor(unittest.TestCase):
         self.assertAlmostEqual(d["measurements"]["pp512"]["seconds"], 0.9)
         self.assertEqual(d["measurements"]["pp512"]["foreign_max_total"], 40.0)
         self.assertEqual(d["prefill_vm"]["pageins"], 7)  # from 9.0 to 13.0
+        self.assertEqual(d["foreign_by_process"], {"x": 30.0})
         empty = campaign.diagnostics(
             u, None, {**mon, "gpu_before": None}, ("nominal",) * 2
         )
@@ -1609,6 +1631,75 @@ class TestReduction(unittest.TestCase):
         row = reduction.reduce(out, out / "report")["numbers"]["rows"][0]
         self.assertEqual(
             row["status"], "round 1: stock Transformers: the stock kernel loaded from x"
+        )
+
+    def test_foreign_effect(self) -> None:
+        # Measurements whose timed window saw a foreign process above 80 % against the rest:
+        # flagged when the medians differ by more than the range of the side with two rounds.
+        # A peak between the campaign's 80 % and the fixture's 150 % gate (a clean unit),
+        # during pp2048's timed window alone: the other measurements' windows were quiet,
+        # whatever the unit-wide peak.
+        def busy(rec: dict, slow: float = 1.0) -> dict:
+            windows = {
+                k: {"foreign_max_proc": [10.0, 9, "x"]}
+                for k in rec["result"]["measurements"]
+            }
+            windows["pp2048"] = {"foreign_max_proc": [120.0, 9, "x"]}
+            rec["diagnostics"] = {
+                "foreign_max_proc": [120.0, 9, "CrashPlanService"],
+                "measurements": windows,
+            }
+            rec["result"]["measurements"]["pp2048"]["tps_median"] *= slow
+            return rec
+
+        def effect(over: dict) -> list:
+            out = _run_dir(self, "llama31-8b-gguf", 3, **over)
+            summary = reduction.reduce(out, out / "report")
+            self.markdown = summary["markdown"]
+            return summary["numbers"]["foreign_effect"]["llama31-8b-gguf"]
+
+        # One busy round, as fast: compared with the two quiet rounds' range, not flagged;
+        # the unit-wide maximum alone does not make the other measurements busy.
+        got = effect({"time-r3c-stock": busy})
+        self.assertEqual(
+            [(e["engine"], e["label"], e["flagged"]) for e in got],
+            [("stock", "pp2048", False)],
+        )
+        self.assertIn("none of 1 differs by more than that range.", self.markdown)
+        # One busy round, at half speed: flagged against the quiet rounds' range (0).
+        got = effect({"time-r3c-stock": lambda r: busy(r, 0.5)})
+        self.assertEqual([e["flagged"] for e in got], [True])
+        self.assertIn(
+            "Llama-3.1-8B Q4_K_M stock Transformers pp2048: 500.0 vs 1000.0 tok/s (range 0.0) "
+            "differ by more than that range.",
+            self.markdown,
+        )
+        # Two busy rounds at half speed, one quiet: measured against the busy rounds' range.
+        got = effect(
+            {
+                "time-r2a-stock": lambda r: busy(r, 0.5),
+                "time-r3c-stock": lambda r: busy(r, 0.5),
+            }
+        )
+        self.assertEqual([(e["range"], e["flagged"]) for e in got], [(0.0, True)])
+        # A measurement without spans counts by the whole unit's peak, as the spoil rule
+        # judges it.
+        unit = {
+            "diagnostics": {"foreign_max_proc": [120.0, 9, "x"], "measurements": {}}
+        }
+        self.assertEqual(reduction.peak(unit, "pp2048"), 120.0)
+        self.assertEqual(reduction.peak({}, "pp2048"), 0.0)
+        # One round on each side (2 rounds): no range, never flagged, counted apart.
+        out = _run_dir(
+            self, "llama31-8b-gguf", 2, **{"time-r2a-stock": lambda r: busy(r, 0.5)}
+        )
+        summary = reduction.reduce(out, out / "report")
+        got = summary["numbers"]["foreign_effect"]["llama31-8b-gguf"]
+        self.assertEqual([(e["range"], e["flagged"]) for e in got], [(None, False)])
+        self.assertIn(
+            "none of 0 differs by more than that range; 1 with one round on each side have no "
+            "range.",
+            summary["markdown"],
         )
 
     def test_rows_wait_for_the_check(self) -> None:
