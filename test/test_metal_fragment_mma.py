@@ -10,6 +10,7 @@ with no ``matmul2d`` and no threadgroup tile.
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 import re
 import sys
@@ -699,17 +700,23 @@ class TestFragmentMma(unittest.TestCase):
     def test_rows_past_end(self) -> None:
         """Rows past M's end and columns past N's read at their tile's first
         and are never stored (``test_metal_fragment_rows``): computed
-        operands with tails along M, N and K, also split over two SIMD
-        groups, and 4 rows of a dequantizing matmul's 8-row tile."""
-        x = torch.randn(13, 40, device=DEVICE)
-        y = torch.randn(40, 20, device=DEVICE)
-        ref = x.half().cpu().double()[:, 16:] @ y.half().cpu().double()[16:]
-        for num_warps in (1, 2):
-            with self.subTest(num_warps=num_warps):
+        operands (and the float32 views half operands round) with tails
+        along M, N and K, also split over two SIMD groups, and 4 rows of a
+        dequantizing matmul's 8-row tile."""
+        # bfloat inputs cast to half stay computed operands; float32 ones are
+        # the views they round (``test_metal_narrowed_operands``).
+        for dtype, num_warps in itertools.product(
+            (torch.bfloat16, torch.float32), (1, 2)
+        ):
+            with self.subTest(dtype=dtype, num_warps=num_warps):
+                x = torch.randn(13, 40, device=DEVICE).to(dtype)
+                y = torch.randn(40, 20, device=DEVICE).to(dtype)
+                ref = x.half().cpu().double()[:, 16:] @ y.half().cpu().double()[16:]
                 config = fragment_config([16, 16, 16], num_warps=num_warps)
                 out, msl = _run(k_from_16, (x, y), config)
                 self._close(out, ref)
-                self.assertIn("_clamped_indices_0", msl)
+                if dtype == torch.bfloat16:
+                    self.assertIn("_clamped_indices_0", msl)
         (xq, wq, s), ref = _quantized("nvfp4", 8, 48, 256)
         out, msl = _run(
             nvfp4_rows, (xq[:4], wq, s), fragment_config([8, 16, 64], [1, 1, 512])
@@ -1421,22 +1428,27 @@ class TestFragmentMma(unittest.TestCase):
         """A K loop from 16 under 2 stages loads its first tile, K 16 to 48,
         before the loop, and the next at the top of the iteration before:
         the result is x[:, 16:] @ y[16:]."""
-        x = torch.randn(16, 80, device=DEVICE)
-        y = torch.randn(80, 16, device=DEVICE)
-        a, b = x.half().cpu().double(), y.half().cpu().double()
-        config = fragment_config([16, 16, 32], [1, 1, 32], range_num_stages=[2])
-        out, msl = _run(k_from_16, (x, y), config)
-        self._close(out, a[:, 16:] @ b[16:])
-        # The first tile's loads, before the loop, read from K = 16: column
-        # 16 of x's row, row 16 of y (16 * 16 elements in).
-        self.assertRegex(
-            msl,
-            r"auto _early_0_next = x\[_fm \* 80 \+ _fn \* 4 \+ offset_\d+ \* 80 \+ 16\];",
-        )
-        self.assertRegex(
-            msl, r"auto _early_\d+_next = y\[_fm \* 64 \+ _fn \+ offset_\d+ \+ 256\];"
-        )
-        self.assertRegex(msl, r"for \(int offset_\d+ = 16;")
+        # bfloat inputs are computed operands, float32 ones the views they
+        # round to half (``test_metal_narrowed_operands``): both load ahead.
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(16, 80, device=DEVICE).to(dtype)
+                y = torch.randn(80, 16, device=DEVICE).to(dtype)
+                a, b = x.half().cpu().double(), y.half().cpu().double()
+                config = fragment_config([16, 16, 32], [1, 1, 32], range_num_stages=[2])
+                out, msl = _run(k_from_16, (x, y), config)
+                self._close(out, a[:, 16:] @ b[16:])
+                # The first tile's loads, before the loop, read from K = 16:
+                # column 16 of x's row, row 16 of y (16 * 16 elements in).
+                self.assertRegex(
+                    msl,
+                    r"auto _early_0_next = x\[_fm \* 80 \+ _fn \* 4 \+ offset_\d+ \* 80 \+ 16\];",
+                )
+                self.assertRegex(
+                    msl,
+                    r"auto _early_\d+_next = y\[_fm \* 64 \+ _fn \+ offset_\d+ \+ 256\];",
+                )
+                self.assertRegex(msl, r"for \(int offset_\d+ = 16;")
 
     def test_line_signed_zero_ties(self) -> None:
         """A row max and a row min over a tie of -0 and +0 (a zero
