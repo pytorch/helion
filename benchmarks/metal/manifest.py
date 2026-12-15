@@ -29,7 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4+mlx-compile+llm-4"
+VERSION = "nightly-17-v4+mlx-compile+llm-5"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
 PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
@@ -366,7 +366,8 @@ LLM_KERNELS: tuple[Kernel, ...] = (
     Kernel(
         name="q6k_matmul",
         module="q6k_matmul",
-        source="GGUF Q6_K linears (llama.cpp's block_q6_K), read as raw bytes",
+        source="GGUF Q6_K linears (llama.cpp's block_q6_K), read as raw bytes, "
+        "times fp32 activations as llama.cpp keeps them",
         available=6,
         num_inputs=20,
         rows=tuple(
@@ -374,10 +375,12 @@ LLM_KERNELS: tuple[Kernel, ...] = (
             for n, k in ((4096, 14336), (128256, 4096))
             for m in (1, 8, 64)
         ),
-        dtype="float16",
-        tolerance={"float16": (1e-2, 1e-2)},
+        dtype="float32",
+        tolerance=FP32,
+        # fp32's bound up to 16 rows, fp16's past them (q6k_matmul.tolerance).
+        op_tolerance=True,
         notes="down projection and output head; MLX has no Q6_K format, so "
-        "its column runs llama.cpp's Metal kernels.",
+        "its column runs llama.cpp b13311's Metal kernels.",
     ),
     Kernel(
         name="rms_norm_add_rms_norm",

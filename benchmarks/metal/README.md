@@ -20,7 +20,7 @@ Both use the same operators, inputs, references, tolerances and providers
 - **Track 1**, the operator suite: the 179 shapes of the 23 operators in
   `manifest.py`, plus an int4_gemm row sweep at fixed (K, N), each timed for
   Helion, MLX (its hand-written kernels where it has one, mx.fast.rope for
-  RoPE, composed ops otherwise; llama.cpp's kernels for Q6_K), mx.compile,
+  RoPE, composed ops otherwise; llama.cpp b13311's kernels for Q6_K), mx.compile,
   torch eager and torch.compile.
 - **Track 2**, mlx-lm's model patterns: 24 cells of attention (gpt-oss and
   Gemma 3 sliding windows, Gemma 2 softcapping), Qwen3-Next's short conv +
@@ -66,7 +66,9 @@ The published numbers come from a MacBook Pro with an M5 Max (40-core GPU)
 and 64 GB, on AC power, macOS 27.2.1, with the versions pinned in
 `benchmarks/metal/campaign/pins.json`. Any Apple-silicon Mac runs it; cells
 whose tensors do not fit a 64 GB machine are skipped by design (the reasons
-are in `campaign/supervisor.py` and in the report).
+are in `campaign/supervisor.py` and in the report). q6k_matmul's MLX column
+past 16 rows runs llama.cpp's tensor mat-mat, which needs the Metal 4 tensor
+API of macOS 26, as llama.cpp takes it on an M5.
 
 1. Xcode Command Line Tools (`xcode-select --install`): the first worker
    compiles `cbtrace.m` with clang into

@@ -21,7 +21,7 @@ block ratios over clean blocks.  The metrics:
 
 Operator summaries: geometric mean over shapes, exact min/max, count >= 1.00
 and the denominator.  Suite aggregates under the legacy mapping (native MLX,
-llama.cpp's kernels for Q6_K, and for RoPE mx.fast.rope: Track 1's own MLX
+llama.cpp b13311's kernels for Q6_K, and for RoPE mx.fast.rope: Track 1's own MLX
 arm from manifest llm-4 on; for earlier records, whose Track 1 arm is
 composed ops, Track 2's rope_fast cells when Track 2 timed them) and the
 compiled-chain mapping (mx.compile for the operators MLX writes as composed
@@ -43,11 +43,13 @@ import json
 import math
 import operator
 from pathlib import Path
+import re
 import statistics
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
 
+from ..manifest import VERSION
 from .protocol import block_value
 from .protocol import iqr_over_median
 from .protocol import timing_status
@@ -164,7 +166,7 @@ Columns (t1_cells.csv, t2_cells.csv):
 | `clean_block_dev`, `flagged_block_dev` | spread of the MLX wall ratio over clean blocks, and of flagged blocks against them |
 
 Operator tables: `t1_operators_<mapping>_<metric>.csv` for metric issue, gpu
-and wall (legacy mapping: MLX's native kernels, llama.cpp for Q6_K, and for
+and wall (legacy mapping: MLX's native kernels, llama.cpp b13311 for Q6_K, and for
 RoPE mx.fast.rope, Track 1's own arm from manifest llm-4 on, else Track 2's
 when it ran, else MLX's composed ops; compiled_chain: mx.compile for the
 composed-op operators).
@@ -478,6 +480,34 @@ def ok(r: dict[str, Any], base: str, metric: str) -> float | None:
     if r["status"] != "ok":
         return None
     return r.get(f"{base}_{metric}")
+
+
+#: Track 1's q6k_matmul MLX arm, as an operator chart brackets it: llama.cpp
+#: b13311's Q6_K kernels in records from manifest llm-5 on, ExecuTorch
+#: 8c3f75df's port of llama.cpp's earlier kernels before, and both for a set
+#: of records that mixes them.
+Q6K_B13311 = "llama.cpp b13311"
+Q6K_PORT = "llama.cpp (ExecuTorch port)"
+Q6K_MIXED = "llama.cpp (b13311 and ExecuTorch port)"
+
+
+def q6k_b13311(row: dict[str, Any]) -> bool:
+    """Whether a Track 1 row comes from manifest llm-5 on, whose q6k_matmul
+    MLX arm is llama.cpp b13311's Q6_K kernels."""
+    version = re.search(r"(?:^|\+)llm-(\d+)$", row.get("manifest_version") or "")
+    return version is not None and int(version[1]) >= 5
+
+
+def q6k_baseline(rows: list[dict[str, Any]]) -> str:
+    """The q6k_matmul MLX arm ``rows`` timed, from each q6k_matmul row's
+    manifest version (``Q6K_MIXED`` when they differ); without such rows,
+    this checkout's (``manifest.VERSION``)."""
+    arms = {q6k_b13311(r) for r in rows if r.get("kernel") == "q6k_matmul"}
+    if not arms:
+        arms = {q6k_b13311({"manifest_version": VERSION})}
+    if len(arms) > 1:
+        return Q6K_MIXED
+    return Q6K_B13311 if arms == {True} else Q6K_PORT
 
 
 def fast_rope(row: dict[str, Any]) -> bool:

@@ -1192,6 +1192,63 @@ class TestReportTrack4(unittest.TestCase):
             report.baseline_stats([old, untimed])[0]["issue"][0], 2.0
         )
 
+    def test_q6k_baseline_follows_the_cells(self) -> None:
+        """Track 1's q6k_matmul MLX arm is llama.cpp b13311's kernels in
+        records from manifest llm-5 on, ExecuTorch's port before, and both
+        for records that mix them; the charts, their notes and the machine
+        table say which, from a pins.json of either age."""
+        from benchmarks import run_metal_campaign
+        from benchmarks.metal.campaign import report
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pins = run_metal_campaign.pins_for_run(tmp)
+        pins["machine"] = {"chip": "M5 Max"}
+        old_pins = json.loads(json.dumps(pins))
+        versions = old_pins["pinned_versions"]
+        versions["llama_cpp_q6k"] = versions.pop("llama_cpp_q6k_until_llm4")
+        port = "nightly-17-v4+mlx-compile+llm-4"
+        new = "nightly-17-v4+mlx-compile+llm-5"
+        for found, token, phrase, pinned in (
+            ([port], reduce.Q6K_PORT, "ExecuTorch", ["8c3f75df"]),
+            ([new], reduce.Q6K_B13311, "b13311", ["b13311"]),
+            (["llm-12"], reduce.Q6K_B13311, "b13311", ["b13311"]),
+            ([port, new], reduce.Q6K_MIXED, "both", ["b13311", "8c3f75df"]),
+        ):
+            with self.subTest(found=found):
+                cells = [
+                    {
+                        "cell": f"q6k_matmul:{i}",
+                        "kernel": "q6k_matmul",
+                        "label": "a",
+                        "status": "ok",
+                        "supplementary": "False",
+                        "mlx_issue": "2.0",
+                        "manifest_version": version,
+                    }
+                    for i, version in enumerate(found)
+                ]
+                Path(tmp / "t1_cells.csv").write_text(
+                    "\n".join(
+                        [",".join(cells[0])] + [",".join(c.values()) for c in cells]
+                    )
+                    + "\n"
+                )
+                (q6k,) = report.operator_rows(tmp, "issue")
+                self.assertEqual(q6k["mlx_as"], token)
+                self.assertIn(phrase, report.mlx_meaning([q6k]))
+                rows = report.suite_cells(tmp)
+                self.assertEqual(reduce.q6k_baseline(rows), token)
+                table = report.machine_table(pins, None, token)
+                (line,) = [x for x in table.splitlines() if "llama.cpp Q6_K" in x]
+                for pin in pinned:
+                    self.assertIn(pin, line)
+        # A pins.json from before llm-5 names the port as llama_cpp_q6k.
+        table = report.machine_table(old_pins, None, reduce.Q6K_PORT)
+        self.assertIn("8c3f75df", table)
+        # No q6k_matmul rows: this checkout's manifest names the arm.
+        self.assertEqual(reduce.q6k_baseline([]), reduce.Q6K_B13311)
+
     def test_plot1_rope_baseline_follows_the_cells(self) -> None:
         from benchmarks.metal.campaign import report
 

@@ -83,8 +83,12 @@ from matplotlib.ticker import NullFormatter  # pyrefly: ignore[missing-import]
 from . import claims
 from .reduce import CHAINS
 from .reduce import HANDWRITTEN
+from .reduce import Q6K_B13311
+from .reduce import Q6K_MIXED
+from .reduce import Q6K_PORT
 from .reduce import fast_rope
 from .reduce import gmean
+from .reduce import q6k_baseline
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes  # pyrefly: ignore[missing-import]
@@ -471,7 +475,8 @@ def operator_rows(rdir: Path, metric: str, base: str = "mlx") -> list[dict[str, 
     """An operator chart's data: per operator, each system's speedup over
     the chart's baseline per shape, and why a system has none. MLX is what
     reduce's compiled mapping takes (``mlx_as`` names it): its hand-written
-    kernel (llama.cpp's kernels for Q6_K), its composed ops under mx.compile
+    kernel (llama.cpp's kernels for Q6_K: b13311's from manifest llm-5 on),
+    its composed ops under mx.compile
     for the chains, and for RoPE mx.fast.rope. Track 1's rope rows time
     mx.fast.rope from manifest llm-4 on (``reduce.fast_rope``); earlier rows
     time composed ops. RoPE's comparisons with MLX take only the
@@ -503,7 +508,11 @@ def operator_rows(rdir: Path, metric: str, base: str = "mlx") -> list[dict[str, 
     for k, rows in sorted(per.items()):
         mlx_col = "mlx_compile" if k in CHAINS else "mlx"
         mlx_as = (
-            "mx.compile" if k in CHAINS else "llama.cpp" if k == "q6k_matmul" else "MLX"
+            "mx.compile"
+            if k in CHAINS
+            else q6k_baseline(rows)
+            if k == "q6k_matmul"
+            else "MLX"
         )
         src, base_col = rows, mlx_col if base == "mlx" else base
         if k == "rope" and base == "mlx":
@@ -1757,7 +1766,7 @@ def every_baseline_section(
     notes = [
         (
             "MLX is the suite's own MLX arm: its hand-written kernels where it has "
-            "one, composed ops otherwise, llama.cpp's kernels for Q6_K."
+            f"one, composed ops otherwise, {q6k_kernels(q6k_baseline(rows))} for Q6_K."
         )
     ]
     legacy = red["suite"].get(f"legacy_{LAT}") or {}
@@ -2026,12 +2035,25 @@ def t3_family_rows(n: dict[str, Any], graphs: list[dict[str, Any]]) -> list[list
     return rows
 
 
+def q6k_kernels(baseline: str) -> str:
+    """The Q6_K kernels ``reduce.q6k_baseline`` named, as a phrase."""
+    if baseline == Q6K_B13311:
+        return "llama.cpp b13311's kernels"
+    if baseline == Q6K_PORT:
+        return "ExecuTorch 8c3f75df's port of llama.cpp's kernels"
+    return (
+        "llama.cpp b13311's kernels and ExecuTorch 8c3f75df's port of llama.cpp's "
+        "earlier kernels (records of both manifests)"
+    )
+
+
 def mlx_meaning(ops: list[dict[str, Any]]) -> str:
     """What MLX is on an operator chart, from how its rows took it."""
     took = {o["mlx_as"] for o in ops}
     parts = ["its hand-written kernel where it has one"]
-    if "llama.cpp" in took:
-        parts.append("llama.cpp's kernels for Q6_K")
+    for baseline in (Q6K_B13311, Q6K_PORT, Q6K_MIXED):
+        if baseline in took:
+            parts.append(f"{q6k_kernels(baseline)} for Q6_K")
     if "mx.fast.rope" in took:
         parts.append("mx.fast.rope for RoPE")
     if "MLX composed ops" in took:
@@ -2492,9 +2514,11 @@ def figure_tables(
     red: dict[str, Any],
     charts: dict[str, str | None],
     cv: dict[str, tuple[str, str]],
+    q6k: str,
 ) -> list[str]:
     """The appendix's tables of the draft's Figures 3-5, raw times included,
-    with Figure 3's chart."""
+    with Figure 3's chart; ``q6k`` is the Q6_K baseline the run timed
+    (``reduce.q6k_baseline``)."""
     L: list[str] = []
     A = L.append
     s = red["suite"]
@@ -2667,7 +2691,10 @@ def figure_tables(
             if b == "mx.fast.rope":
                 return "mx.fast.rope"
             if k == "q6k_matmul":
-                return "llama.cpp Q6_K kernels"
+                return {
+                    Q6K_B13311: "llama.cpp b13311 Q6_K kernels",
+                    Q6K_PORT: "ExecuTorch 8c3f75df's port of llama.cpp Q6_K kernels",
+                }.get(q6k, "llama.cpp Q6_K kernels (b13311 and ExecuTorch port)")
             if k in HANDWRITTEN:
                 return "MLX hand-written kernel"
             if k in CHAINS or k == "rope":
@@ -2889,7 +2916,21 @@ def figure_tables(
     return L
 
 
-def machine_table(pins: dict[str, Any], roof: dict[str, Any] | None) -> str:
+def q6k_pin(versions: dict[str, Any], q6k: str) -> str:
+    """The pin of the Q6_K kernels ``q6k`` (``reduce.q6k_baseline``) names.
+    A pins.json from before manifest llm-5 names the port as
+    ``llama_cpp_q6k`` and has no ``llama_cpp_q6k_until_llm4``."""
+    port = versions.get("llama_cpp_q6k_until_llm4", versions["llama_cpp_q6k"])
+    if q6k == Q6K_PORT:
+        return port
+    if q6k == Q6K_B13311:
+        return versions["llama_cpp_q6k"]
+    return f"{versions['llama_cpp_q6k']}; earlier records: {port}"
+
+
+def machine_table(pins: dict[str, Any], roof: dict[str, Any] | None, q6k: str) -> str:
+    """The run's machine and pins; ``q6k`` is the Q6_K baseline the run timed
+    (``reduce.q6k_baseline``), whose kernels the pins name by manifest."""
     m, v = pins["machine"], pins["pinned_versions"]
     rt = pins.get("runtime_versions") or {}
     return table(
@@ -2904,7 +2945,7 @@ def machine_table(pins: dict[str, Any], roof: dict[str, Any] | None) -> str:
             ],
             ["MLX", v["mlx"] + (f" (ran {rt['mlx']})" if rt.get("mlx") else "")],
             ["mlx-lm", v["mlx_lm"]],
-            ["llama.cpp Q6_K", v["llama_cpp_q6k"]],
+            ["llama.cpp Q6_K", q6k_pin(v, q6k)],
             [
                 "Python",
                 v["python"] + (f" (ran {rt['python']})" if rt.get("python") else ""),
@@ -3188,7 +3229,7 @@ def write_md(
     A("")
     A("### Machine and software")
     A("")
-    A(machine_table(pins, red.get("roof")))
+    A(machine_table(pins, red.get("roof"), q6k_baseline(rows)))
     A("")
     if charts.get("plot1_gpu"):
         A("### Plot 1 by GPU time")
@@ -3198,7 +3239,7 @@ def write_md(
     lines += mlx_operator_lines(
         charts, data["ops_mlx"], data["mlx_suite"], data.get("rope_accuracy")
     )
-    lines += figure_tables(red, charts, cv)
+    lines += figure_tables(red, charts, cv, q6k_baseline(rows))
     lines += every_baseline_section(red, rows, stats)
     if rows:
         A("### Helion against every baseline, per operator")

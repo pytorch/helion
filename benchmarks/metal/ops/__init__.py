@@ -53,11 +53,15 @@ qmv_affine4's runs that kernel too rather than the LLM study's
 ``affine_qmv``, so that its 4-row cells leave the mat-vec form as MLX's
 dispatch does (see ``qmv_affine4.py``); int4_gemm's runs
 ``_int4_gemm_metal``, the example's kernel without the zero fill of its
-output; and q6k_matmul's ``q6k_qmm`` takes the LLM study's form, weights
-rounded to fp16, only from two rows, and at one row keeps every product
-exact and scales each 16-weight group's float32 sum once, as its llama.cpp
-baseline's mat-vec keeps them exact and scales partial sums (see its
-docstring); and rope's ``reference`` is RoPE as exact math (float64 angles)
+output; and q6k_matmul's ``q6k_qmm`` takes fp32 activations and computes
+at the precision of its llama.cpp b13311 baseline for each row count: at
+one row each 16-weight group's float32 sum of products scaled once, as
+llama.cpp's mat-vec scales partial sums; at 2 to 16 rows the weights exact
+in float32, as its few-row MMA kernels; past 16 rows the LLM study's form,
+weights rounded to fp16, with the activations rounded to fp16 where
+llama.cpp's tensor mat-mat truncates them to TF32, as Helion's MPP matmul
+has no relaxed-precision setting (see its docstring); and rope's
+``reference`` is RoPE as exact math (float64 angles)
 rather than the float64 product of the fp32 tables, with every provider
 checked at the contract's bound for fp32 angles, so that MLX's
 ``mx.fast.rope``, which computes its angles in the kernel, is held to the

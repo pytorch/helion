@@ -245,6 +245,79 @@ class TestManifest(unittest.TestCase):
             manifest.tolerance(softmax, "mlx", softmax.dtype),
         )
 
+    def test_q6k_bound_follows_llama_cpp_precision(self) -> None:
+        """Every provider takes fp32's bound up to 16 rows, where llama.cpp
+        b13311 multiplies in float32, and fp16's past them, where it rounds
+        the weights to half, each scaled by a bound of the products' size;
+        the float64 reference covers every weight row when it takes them a
+        few at a time."""
+        from benchmarks.metal.ops import q6k_matmul
+
+        kernel = manifest.kernel("q6k_matmul")
+        self.assertTrue(kernel.op_tolerance)
+        self.assertEqual(kernel.dtype, "float32")
+        k = 512
+        for m in (1, 16, 17):
+            case = Case("q6k_matmul", 0, "", "float32", {"M": m, "N": 3, "K": k})
+            host = q6k_matmul.inputs(case, generator(case))
+            x, weight = host["x"], host["weight"]
+            self.assertEqual(x.dtype, torch.float32)
+            # The size bound holds the products' root-sum-square.
+            w = q6k_matmul.dequantize(weight, torch.float64)
+            size = ((x.double() ** 2) @ (w**2).T).sqrt().max().item()
+            scale = q6k_matmul.magnitude(x, weight)
+            self.assertLessEqual(size, scale)
+            expected = (
+                (0.0, 2.0**-23 * k**0.5 * scale)
+                if m <= 16
+                else (2.0**-10, 2.0**-9 * scale)
+            )
+            for provider in ("helion", "mlx", "torch_eager"):
+                self.assertEqual(
+                    harness.check_tolerance(
+                        kernel, q6k_matmul, provider, "float32", host
+                    ),
+                    expected,
+                )
+        whole = x.double() @ w.T
+        with patch.object(q6k_matmul, "REFERENCE_WEIGHTS", 512):
+            stepped = q6k_matmul.reference(x, weight)
+        torch.testing.assert_close(stepped, whole, rtol=1e-12, atol=1e-12)
+
+    def test_q6k_baseline_is_llama_cpp_b13311(self) -> None:
+        """The Q6_K port names the llama.cpp release Track 4 pins, takes its
+        16-row cutoff where the cell's bound does, and tiles the 8-row cells
+        as b13311's host code does."""
+        from benchmarks.metal.ops import _llama_q6k
+        from benchmarks.metal.ops import q6k_matmul
+
+        pins = json.loads(
+            (Path(manifest.__file__).parent / "campaign" / "pins.json").read_text()
+        )
+        llama = pins["install_track4"]["llama_cpp"]
+        self.assertEqual(
+            (llama["tag"], llama["commit"]),
+            (_llama_q6k.LLAMA_CPP_TAG, _llama_q6k.LLAMA_CPP_COMMIT),
+        )
+        self.assertIn(
+            _llama_q6k.LLAMA_CPP_COMMIT, pins["pinned_versions"]["llama_cpp_q6k"]
+        )
+        self.assertEqual(_llama_q6k.MMA_ROWS_MAX, q6k_matmul.FP32_ROWS)
+        self.assertEqual(_llama_q6k.mma_tiling(4096, 14336, 8), (16, 4, 1))
+        self.assertEqual(_llama_q6k.mma_tiling(128256, 4096, 8), (8, 4, 1))
+        self.assertEqual(_llama_q6k.mma_tiling(4096, 14336, 16), (16, 2, 2))
+
+    @_requires_mlx
+    def test_q6k_mat_vec_takes_n_a_multiple_of_4(self) -> None:
+        """The mat-vec reads its threadgroup's every row, which an MLX array
+        whose N is not a multiple of 4 does not hold: it is refused."""
+        from benchmarks.metal.ops import _llama_q6k
+        import mlx.core as mx
+
+        x = mx.zeros((1, 256), dtype=mx.float32)
+        with self.assertRaisesRegex(ValueError, "multiple of 4"):
+            _llama_q6k.q6k_linear(x, mx.zeros((6, 210), dtype=mx.uint8))
+
     def test_mlx_compile_takes_mlx_tolerance(self) -> None:
         welford = manifest.kernel("welford")
         self.assertEqual(
@@ -321,7 +394,7 @@ class TestInputs(unittest.TestCase):
         codes16 = (halves[..., None] >> (4 * torch.arange(4))) & 0xF
         self.assertTrue(torch.equal(codes16.reshape(3, 128), codes.reshape(3, 128)))
 
-        case = Case("q6k_matmul", 0, "", "float16", {"M": 1, "N": 2, "K": 512})
+        case = Case("q6k_matmul", 0, "", "float32", {"M": 1, "N": 2, "K": 512})
         weight = q6k_matmul.inputs(case, generator(case))["weight"]
         got = q6k_matmul.dequantize(weight, torch.float64)
         raw = weight.reshape(2, 2, 210)
@@ -884,9 +957,14 @@ _TINY_ROWS = {
     # Both forms of the provider's kernel (qmm_affine4's): the mat-vec one at
     # 1 row, the product one from 4.
     "qmv_affine4": [{"M": 1, "N": 64, "K": 128}, {"M": 4, "N": 64, "K": 128}],
-    # Two super-blocks per row; one row runs llama.cpp's mat-vec kernel and
-    # q6k_qmm's mat-vec form.
-    "q6k_matmul": [{"M": 2, "N": 32, "K": 512}, {"M": 1, "N": 32, "K": 512}],
+    # Two super-blocks per row, at each of llama.cpp b13311's forms and
+    # q6k_qmm's: the mat-vecs at one row, the few-row MMA kernel and the
+    # float32 matmul at 2, the tensor mat-mat and the half matmul at 17.
+    "q6k_matmul": [
+        {"M": 2, "N": 32, "K": 512},
+        {"M": 1, "N": 32, "K": 512},
+        {"M": 17, "N": 32, "K": 512},
+    ],
     "rms_norm_add_rms_norm": [{"M": 4, "H": 64}],
     "qk_norm_rope": [{"R": 4, "H": 2, "D": 32, "start": 5}],
     "decode_attention": [
