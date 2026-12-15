@@ -531,22 +531,23 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             else:
                 m_req = 0
                 m_at = mt
-                w_cache_end = seq_lens[0] - win
             w_new = hl.arange(win)
             w_row = w_new + m_req * win
             w_q = _merge_queries(qkv_flat, positions, cos_sin_flat, mt, heads, head_dim, qkv_width, eps, use_rope)
             k_new, v_new = _window_kv(qkv_flat, positions, cos_sin_flat, w_row, mg, win, head_dim, qkv_width, q_width, kv_width, eps, use_rope)
-            w_dead = cache_loc[w_row] == 0
-            w_pos = w_cache_end + w_new
             if requests > 1:
+                w_dead = cache_loc[w_row] == 0
+                w_pos = w_cache_end + w_new
                 w_page = hl.load(table_flat, [(w_pos >> page_shift) + m_req * table_w], extra_mask=w_dead).to(torch.int64)
-            else:
-                w_page = hl.load(table_flat, [w_pos >> page_shift], extra_mask=w_dead).to(torch.int64)
-            w_in_page = ((w_pos & page_size - 1) * kv_width + mg * head_dim)[:, None] + m_cols[None, :]
-            old_k = hl.load(k_cache, [w_page[:, None] * k_page_stride + w_in_page], extra_mask=w_dead[:, None])
-            old_v = hl.load(v_cache, [w_page[:, None] * v_page_stride + w_in_page], extra_mask=w_dead[:, None])
-            w_key = torch.where(w_dead[:, None], old_k.to(torch.float32), k_new.to(torch.float32)).to(torch.float8_e4m3fn)
-            w_value = torch.where(w_dead[:, None], old_v.to(torch.float32), v_new.to(torch.float32))
+                w_in_page = ((w_pos & page_size - 1) * kv_width + mg * head_dim)[:, None] + m_cols[None, :]
+                old_k = hl.load(k_cache, [w_page[:, None] * k_page_stride + w_in_page], extra_mask=w_dead[:, None])
+                old_v = hl.load(v_cache, [w_page[:, None] * v_page_stride + w_in_page], extra_mask=w_dead[:, None])
+                w_key = torch.where(w_dead[:, None], old_k.to(torch.float32), k_new.to(torch.float32)).to(torch.float8_e4m3fn)
+                w_value = torch.where(w_dead[:, None], old_v.to(torch.float32), v_new.to(torch.float32))
+            else:  # (one request: every row is the request's own (the graph's filler requests exist only above one
+                # request), so the window's keys are its new rows, with no cache_loc -> page -> old row loads)
+                w_key = k_new
+                w_value = v_new.to(torch.float32)
             w_part, w_lse = _fd.window_partial(w_q, w_key, w_value, (w_new <= m_at)[None, :], scaled_log2, 1.0 / _fd.P_SCALE_FP8, True)
             if requests > 1:  # the row's request's splits
                 m_lse = lse_ws[m_req, mg, :, m_at, m_h]
