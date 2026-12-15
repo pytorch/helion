@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import json
 import math
 from pathlib import Path
@@ -1063,8 +1064,8 @@ T4_PANELS = (
     ("mlx4", "mlx-lm 4-bit checkpoints", "mlx-lm"),
 )
 T4_ROW_NOTE = {
-    "gguf": "all three configurations use the same GGUF file",
-    "mlx4": "same checkpoint",
+    "gguf": "All three configurations use the same GGUF file",
+    "mlx4": "All three configurations use the same checkpoint",
 }
 T4_ORDER = {
     "gguf": ("qwen35-27b-gguf", "llama31-8b-gguf", "gemma3-12b-gguf"),
@@ -1082,18 +1083,26 @@ T4_SHORT = {"GGUF Q4_K_M": "GGUF Q4_K_M", "mlx-lm 4-bit checkpoints": "MLX 4-bit
 T4_LABELS = ("tg128", "verify1", "verify4", "verify16", "pp2048")
 T4_LABEL_NAME = {
     "tg128": "Decode",
-    "verify1": "Verify 1",
-    "verify4": "Verify 4",
-    "verify16": "Verify 16",
-    "pp2048": "Prefill 2,048",
+    "verify1": "Verify\n1 token",
+    "verify4": "Verify\n4 tokens",
+    "verify16": "Verify\n16 tokens",
+    "pp2048": "Prefill\n2,048",
 }
-# The format engines' colors (the owner's figure: llama.cpp orange, mlx-lm
-# purple); Transformers + Helion is blue.
-T4_ENGINE_C = {"llamacpp": "#f28e2b", "mlxlm": "#8e44ad"}
-T4_HELION_C = "#1f6fd1"
+# The figure's colors: Transformers + Helion blue, llama.cpp orange, mlx-lm
+# purple (each row's header in its engine's color), text in a dark slate.
+T4_ENGINE_C = {"llamacpp": "#c47a3a", "mlxlm": "#8a5aad"}
+T4_HELION_C = "#3a6bc5"
+T4_INK = "#1c2b3a"
+T4_NOTE_C = "#5a6470"
 T4_FOOTNOTE = (
-    "Decode: time per generated token. Verify: one forward pass over new tokens "
-    "with a 1,024-token context. Prefill: one 2,048-token prompt."
+    (
+        "Decode: time per generated token.  Verify: one forward pass over new "
+        "tokens with a 1,024-token context."
+    ),
+    (
+        "Prefill: one 2,048-token prompt.  The y-axis scale is shared within "
+        "each row, not between rows."
+    ),
 )
 
 
@@ -1177,39 +1186,135 @@ def t4_panel_rows(
     }
 
 
+def t4_value(v: float) -> str:
+    """A Plot 4 bar's value as the figure writes it: two decimals below 2x, one
+    from 2x up ("1.13×", "6.8×")."""
+    return f"{v:.2f}×" if v < 2 else f"{v:.1f}×"
+
+
+def t4_unclash(fig: Figure, labels: list[Text]) -> None:
+    """Raise a bar's value label above its left neighbour's when the two would
+    overlap (pairs of near-equal bars), from left to right."""
+    renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
+    for left, right in itertools.pairwise(labels):
+        a = extent(left, renderer)
+        b = extent(right, renderer)
+        ax = right.axes
+        if ax is None or left.axes is not ax:
+            continue
+        if a.x1 > b.x0 and a.y0 < b.y1 and b.y0 < a.y1:
+            inv = ax.transData.inverted()
+            x, y = right.get_position()
+            lift = inv.transform((0, a.y1 + 1))[1] - inv.transform((0, b.y0))[1]
+            right.set_position((x, y + lift))
+
+
 def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | None:
-    """Plot 4, in the owner's layout: one row per checkpoint format (GGUF Q4_K_M;
-    mlx-lm 4-bit checkpoints), one panel per checkpoint, and per measurement
-    (Decode, Verify 1, 4 and 16, Prefill 2,048) a pair of vertical bars: the
-    format's engine (llama.cpp orange, mlx-lm purple) and Transformers + Helion
-    (blue), each its speedup over stock Transformers in the same format (the
-    dashed 1x line), with its value and a thin line for its range over rounds.
-    The y scale is shared within a row. A vertical small-multiples chart by
-    design: the owner gave this figure as the example."""
+    """Plot 4, in the owner's figure's layout: a bold title and subtitle, one
+    legend line, then one row per checkpoint format (GGUF Q4_K_M; mlx-lm 4-bit
+    checkpoints) under a header in its engine's color, one panel per
+    checkpoint, and per measurement (Decode, Verify 1, 4 and 16 tokens, Prefill
+    2,048) a pair of vertical bars: the format's engine (llama.cpp orange,
+    mlx-lm purple), then Transformers + Helion (blue), each its speedup over
+    stock Transformers in the same format (the dashed 1× line), its value in its
+    color and a thin line for its range over rounds. The y scale is shared
+    within a row. A vertical small-multiples chart by design: the owner gave
+    this figure as the example. The footnote gives the definitions, then the
+    chip, the decode rule and the rounds."""
     rows_all = t4_rows(t4)
     if not any(t4_ok(r) for r in rows_all):
         return None
-    fig, axes = plt.subplots(
-        len(T4_PANELS), 3, figsize=(CHART_W * 1.25, 9.6), squeeze=False
+    fig = plt.figure(figsize=(13.4, 7.8), dpi=DPI)
+    fig.text(
+        0.054,
+        0.945,
+        "Transformers on Metal: speedups by checkpoint format",
+        fontsize=21,
+        fontweight="bold",
+        color=T4_INK,
+        ha="left",
+        va="center",
     )
+    fig.text(
+        0.054,
+        0.895,
+        "Speedup over stock Transformers in the same checkpoint format",
+        fontsize=13,
+        color=T4_NOTE_C,
+        ha="left",
+        va="center",
+    )
+    handles = [
+        Patch(color=T4_HELION_C, label="Transformers + Helion"),
+        Patch(color=T4_ENGINE_C["llamacpp"], label="llama.cpp"),
+        Patch(color=T4_ENGINE_C["mlxlm"], label="mlx-lm"),
+        Line2D(
+            [], [], color="#555555", lw=1.2, ls="--", label="Stock Transformers (1×)"
+        ),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="center left",
+        bbox_to_anchor=(0.048, 0.848),
+        ncol=4,
+        frameon=False,
+        fontsize=11,
+        handlelength=1.6,
+        columnspacing=2.2,
+    )
+    for y in (0.818, 0.448, 0.108):
+        fig.add_artist(Line2D([0.054, 0.95], [y, y], color="#dddddd", lw=1.0))
     x = list(range(len(T4_LABELS)))
-    width = 0.38
-    engines_drawn = set()
-    for (key, title, _), ax_row in zip(T4_PANELS, axes, strict=True):
+    width = 0.42
+    lefts = (0.054, 0.364, 0.674)
+    labels: list[Text] = []
+    drawn: list[dict[str, Any]] = []
+    ranges = False
+    for (key, title, _), (head_y, bottom) in zip(
+        T4_PANELS, ((0.795, 0.545), (0.425, 0.175)), strict=True
+    ):
+        engine_c = T4_ENGINE_C["llamacpp" if key == "gguf" else "mlxlm"]
+        fig.text(
+            0.054,
+            head_y,
+            title,
+            fontsize=15,
+            fontweight="bold",
+            color=engine_c,
+            ha="left",
+            va="center",
+        )
+        fig.text(
+            0.95,
+            head_y,
+            T4_ROW_NOTE[key],
+            fontsize=11,
+            color=T4_NOTE_C,
+            ha="right",
+            va="center",
+        )
+        axes = [fig.add_axes((left, bottom, 0.276, 0.185)) for left in lefts]
         top = 1.0
-        for name, ax in zip(T4_ORDER[key], ax_row, strict=True):
+        row_labels: list[Text] = []
+        for name, ax in zip(T4_ORDER[key], axes, strict=True):
             found = t4_panel_rows(rows_all, name)
             model = T4_MODEL.get(name.rsplit("-", 1)[0], name)
-            ax.set_title(model, fontsize=13)
-            ax.axhline(1.0, color="#555555", lw=1.2, ls="--", zorder=1)
+            ax.set_title(
+                model, loc="left", fontsize=13, fontweight="bold", color=T4_INK
+            )
+            for side in ("top", "right", "left"):
+                ax.spines[side].set_visible(False)
+            ax.spines["bottom"].set_color("#bbbbbb")
+            ax.axhline(1.0, color="#555555", lw=1.1, ls="--", zorder=4)
             ax.set_xticks(x)
             ax.set_xticklabels(
-                [T4_LABEL_NAME[lab].replace(" ", "\n", 1) for lab in T4_LABELS],
-                fontsize=10,
+                [T4_LABEL_NAME[lab] for lab in T4_LABELS], fontsize=10, color=T4_INK
             )
-            ax.tick_params(axis="y", labelsize=10)
-            ax.grid(axis="y", color="#e6e6e6", lw=0.8, zorder=0)
+            ax.tick_params(axis="both", length=0, labelsize=10, colors=T4_INK)
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}×"))
+            ax.grid(axis="y", color="#eeeeee", lw=0.8, zorder=0)
             ax.set_axisbelow(True)
+            ax.set_xlim(-0.6, len(T4_LABELS) - 0.4)
             drew = False
             for i, lab in enumerate(T4_LABELS):
                 for side, dx in (("engine", -width / 2), ("helion", width / 2)):
@@ -1222,30 +1327,34 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
                         if side == "helion"
                         else T4_ENGINE_C.get(str(r.get("system")), "#888888")
                     )
-                    if side == "engine":
-                        engines_drawn.add(str(r.get("system")))
-                    ax.bar(i + dx, v, width, color=color, zorder=3)
+                    ax.bar(i + dx, v, width * 0.94, color=color, zorder=3)
+                    drawn.append(r)
                     hi = v
                     rng = r.get("speedup_range")
                     if isinstance(rng, list) and len(rng) == 2:
                         lo_r, hi_r = float(rng[0]), float(rng[1])
-                        ax.plot(
-                            [i + dx, i + dx],
-                            [lo_r, hi_r],
-                            color="black",
-                            lw=0.9,
-                            zorder=4,
-                        )
+                        if hi_r > lo_r:
+                            ax.plot(
+                                [i + dx, i + dx],
+                                [lo_r, hi_r],
+                                color="#333333",
+                                lw=0.8,
+                                zorder=5,
+                            )
+                            ranges = True
                         hi = max(hi, hi_r)
-                    ax.text(
-                        i + dx,
-                        hi,
-                        f"{v:.1f}x" if v >= 10 else f"{v:.2f}x",
-                        ha="center",
-                        va="bottom",
-                        fontsize=7.5,
-                        rotation=90 if v >= 10 else 0,
-                        zorder=LABEL_Z,
+                    row_labels.append(
+                        ax.text(
+                            i + dx,
+                            hi,
+                            t4_value(v),
+                            ha="center",
+                            va="bottom",
+                            fontsize=7.5,
+                            fontweight="bold",
+                            color=color,
+                            zorder=LABEL_Z,
+                        )
                     )
                     top = max(top, hi)
                     drew = True
@@ -1258,52 +1367,31 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
                     ha="center",
                     va="center",
                     fontsize=11,
-                    color="#777777",
+                    color="#999999",
                 )
-        for ax in ax_row:
-            ax.set_ylim(0, top * 1.22)
-        ax_row[0].set_ylabel(
-            f"{title}\n({T4_ROW_NOTE[key]})\nspeedup over stock", fontsize=11
-        )
-    handles = [
-        Patch(color=T4_ENGINE_C[e], label=SYSTEM_NAME_T4[e])
-        for e in ("llamacpp", "mlxlm")
-        if e in engines_drawn
-    ]
-    handles += [
-        Patch(color=T4_HELION_C, label="Transformers + Helion"),
-        Line2D(
-            [], [], color="#555555", lw=1.2, ls="--", label="stock Transformers = 1x"
-        ),
-        Line2D([], [], color="black", lw=0.9, label="range over rounds"),
-    ]
-    fig.legend(
-        handles=handles,
-        loc="lower center",
-        ncol=len(handles),
-        fontsize=10,
-        bbox_to_anchor=(0.5, 0.045),
-    )
+        for ax in axes:
+            ax.set_ylim(0, top * 1.28)
+        labels += row_labels
+    t4_unclash(fig, labels)
     rule = str((t4 or {}).get("decode_rule") or "").strip()
-    fig.text(
-        0.5,
-        0.006,
-        T4_FOOTNOTE + (f"\n{rule}" if rule else ""),
-        ha="center",
-        va="bottom",
-        fontsize=9.5,
-        color="#333333",
+    # The rounds, when every drawn bar records its count; the range lines' meaning, when
+    # one was drawn.
+    counts = sorted({int(r.get("rounds") or 0) for r in drawn})
+    rounds = (
+        ""
+        if not counts or counts[0] == 0
+        else f"  Each bar: the median of {plural(counts[0], 'round')}."
+        if len(counts) == 1
+        else f"  Each bar: the median of {counts[0]}-{counts[-1]} rounds."
     )
-    fig.suptitle(
-        f"Transformers on Metal ({chip}): speedups by checkpoint format\n"
-        "Speedup over stock Transformers in the same checkpoint format",
-        fontsize=14,
-    )
-    fig.tight_layout(rect=(0, 0.09, 1, 1))
+    lines = [
+        *T4_FOOTNOTE,
+        f"{chip}." + (f"  {rule}" if rule else ""),
+        (rounds + ("  Thin lines span the rounds." if ranges else "")).strip(),
+    ]
+    for y, line in zip((0.086, 0.062, 0.038, 0.014), lines, strict=True):
+        fig.text(0.054, y, line, fontsize=10, color=T4_NOTE_C, ha="left", va="center")
     return save(fig, out, "plot4_transformers.png")
-
-
-SYSTEM_NAME_T4 = {"llamacpp": "llama.cpp", "mlxlm": "mlx-lm"}
 
 
 T4_CHECK_PATHS = ("prefill", "decode")

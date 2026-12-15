@@ -833,6 +833,75 @@ class TestReportTrack4(unittest.TestCase):
         # Above the 1x line and the family geomean lines (zorder 5).
         self.assertGreater(label.get_zorder(), 5)
 
+    def test_plot4_values_and_label_clearance(self) -> None:
+        # Values as the figure writes them, and a label over its neighbour raised clear.
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        self.assertEqual(
+            [report.t4_value(v) for v in (1.004, 1.134, 1.999, 2.04, 6.84)],
+            ["1.00×", "1.13×", "2.00×", "2.0×", "6.8×"],
+        )
+        fig = plt.figure(figsize=(4, 3), dpi=report.DPI)
+        self.addCleanup(plt.close, fig)
+        ax = fig.add_axes((0.1, 0.1, 0.8, 0.8))
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 2)
+        a = ax.text(0.50, 1.0, "1.13×", ha="center", va="bottom", fontsize=8)
+        b = ax.text(0.52, 1.0, "1.14×", ha="center", va="bottom", fontsize=8)
+        c = ax.text(0.95, 1.0, "2.0×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [a, b, c])
+        renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
+        self.assertFalse(
+            report.extent(a, renderer).overlaps(report.extent(b, renderer))
+        )
+        self.assertEqual(c.get_position()[1], 1.0)
+
+    def test_plot4_footnote(self) -> None:
+        # The footnote's run line: the chip, the summary's decode rule (none without it),
+        # the rounds the bars took (none when a bar has no count) and the range lines.
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        row = {
+            "panel": "gguf",
+            "checkpoint": "llama31-8b-gguf",
+            "label": "pp2048",
+            "system": "helion",
+            "baseline": "stock Transformers",
+            "speedup": 2.0,
+            "rounds": 3,
+            "status": "ok",
+        }
+        seen: list[list[str]] = []
+
+        def capture(fig: object, out: Path, name: str) -> str:
+            seen.append([t.get_text() for t in fig.texts])  # type: ignore[attr-defined]
+            plt.close(fig)  # pyrefly: ignore[bad-argument-type]
+            return name
+
+        ranged = {**row, "label": "tg128", "rounds": 5, "speedup_range": [1.5, 2.5]}
+        with patch.object(report, "save", side_effect=capture):
+            report.plot_transformers(
+                {"numbers": {"rows": [row]}, "decode_rule": "DECODE RULE."},
+                Path("."),
+                "CHIP",
+            )
+            report.plot_transformers(
+                {"numbers": {"rows": [row, ranged]}}, Path("."), "CHIP"
+            )
+            report.plot_transformers(
+                {"numbers": {"rows": [{**row, "rounds": None}]}}, Path("."), "CHIP"
+            )
+        self.assertIn("CHIP.  DECODE RULE.", seen[0])
+        self.assertIn("Each bar: the median of 3 rounds.", seen[0])
+        self.assertIn("CHIP.", seen[1])
+        self.assertIn(
+            "Each bar: the median of 3-5 rounds.  Thin lines span the rounds.", seen[1]
+        )
+        self.assertIn("CHIP.", seen[2])
+        self.assertFalse(any("the median" in t for t in seen[2]))
+
     def test_plot4_renders_from_track4_rows(self) -> None:
         from benchmarks import run_metal_campaign
         from benchmarks.metal.campaign import report
