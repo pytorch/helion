@@ -637,3 +637,23 @@ when the budget runs out, exit status 3, to be resumed):
 python -m benchmarks.metal.campaign.track4 run OUT/t4 --expected-head $(git rev-parse HEAD)
 python -m benchmarks.metal.campaign.track4 reduce OUT/t4 --to OUT/report
 ```
+
+`reduce` also takes several run directories, as one report: their checkpoints
+must differ, and each must record the same protocol, machine and Python side
+(rounds, repetitions, warm-ups, the foreign-CPU limits, machine, Python and
+torch) and the same pins but its Helion head (hub, llama.cpp, versions, stock
+kernels, text). The appendix gives each directory's checkpoints, Helion head,
+hub cache seed and GPU probe. Directories at different Helion heads join only
+with a record that the earlier directories' tuned kernels render the same MSL
+at every head (`--msl-identity FILE`, a JSON object with `heads` covering every
+directory's, `kernels` at least the earlier directories' tuned kernels, an
+empty `differing`, `how` and `file`), which the appendix cites; a record given
+is checked whatever the heads. `run_metal_campaign.py report` keeps a summary
+that joins directories, never reducing over it, when OUT/t4 is among them and
+matches the run's environment, and otherwise leaves Plot 4 out (the report
+module itself takes any summary: `--t4 OUT/report/t4_summary.json`):
+
+```bash
+python -m benchmarks.metal.campaign.track4 reduce OUT/t4 B/t4 --to OUT/report \
+  --msl-identity OUT/msl_identity.json
+```

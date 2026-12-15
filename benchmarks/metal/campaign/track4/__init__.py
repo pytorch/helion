@@ -2,7 +2,7 @@
 mlx-lm (on mlx 4-bit checkpoints), each on the other engine's own checkpoint.
 
   python -m benchmarks.metal.campaign.track4 run OUT/t4 --expected-head SHA [--checkpoints A,B] [--rounds 5]
-  python -m benchmarks.metal.campaign.track4 reduce OUT/t4 --to OUT/report
+  python -m benchmarks.metal.campaign.track4 reduce OUT/t4 [OUT2/t4 ...] --to OUT/report [--msl-identity F]
 
 ``pins`` holds what is measured, ``engines`` one engine run, ``campaign`` the resumable
 driver, ``reduction`` the report's summary.

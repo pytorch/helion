@@ -20,9 +20,17 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--rounds", type=int, default=3)
     r.add_argument("--reps", type=int, default=3)
     r.add_argument("--budget-seconds", type=float, default=24 * 3600)
-    d = sub.add_parser("reduce", help="the report's summary of a run")
-    d.add_argument("out", type=Path)
+    d = sub.add_parser(
+        "reduce", help="the report's summary of a run (several directories: one report)"
+    )
+    d.add_argument("out", type=Path, nargs="+")
     d.add_argument("--to", type=Path, required=True)
+    d.add_argument(
+        "--msl-identity",
+        type=Path,
+        help="the record that the earlier directories' kernels render the same MSL at "
+        "every directory's Helion head",
+    )
     a = ap.parse_args(argv)
     if a.command == "run":
         return run(
@@ -33,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
             reps=a.reps,
             budget_s=a.budget_seconds,
         )
-    reduce(a.out, a.to)
+    reduce(a.out, a.to, a.msl_identity)
     return 0
 
 

@@ -53,7 +53,9 @@ correctness against a dense fp32 reference: ``panel``, ``model``,
 and ``status`` (the check's verdict: "ok" or why it does not count).
 At the top level: ``markdown`` (the appendix's details), ``helion_commit``,
 ``decode_rule``, ``check_paths`` ({path: what it runs}), ``check_notes``
-(sentences on what the check's numbers rest on).
+(sentences on what the check's numbers rest on), ``runs`` (each Track 4 run
+directory's ``checkpoints`` and ``helion_head``; several when the summary
+joins directories) and ``msl_identity`` (the record that joins them).
 """
 
 from __future__ import annotations
@@ -65,6 +67,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
 from typing import TYPE_CHECKING
@@ -2041,6 +2044,20 @@ def machine_short(m: dict[str, Any]) -> str | None:
     return ", ".join(p for p in parts if p)
 
 
+def t4_heads(t4: dict[str, Any] | None) -> dict[str, list[str]]:
+    """Track 4's Helion heads, each with its run directories' checkpoints, in order."""
+    out: dict[str, list[str]] = {}
+    for run in (t4 or {}).get("runs") or []:
+        out.setdefault(run["helion_head"], []).extend(run["checkpoints"])
+    return out
+
+
+def t4_checkpoint_label(name: str) -> str:
+    """A Track 4 checkpoint as the report names it: "Llama 3.1 8B GGUF"."""
+    model = T4_MODEL.get(name.rsplit("-", 1)[0], name)
+    return f"{model} {'GGUF' if name.endswith('gguf') else 'MLX 4-bit'}"
+
+
 def header_lines(
     pins: dict[str, Any], chip: str, t4: dict[str, Any] | None
 ) -> list[str]:
@@ -2049,19 +2066,35 @@ def header_lines(
     commit = measured_commit(pins)
     short = machine_short(pins["machine"])
     where = f"a {short}" if short else "an unrecorded machine"
-    at = ""
-    if commit:
-        at = f", at Helion commit {commit[:9]}"
-        t4c = (t4 or {}).get("helion_commit")
-        if isinstance(t4c, str) and t4c and not t4c.startswith(commit[:9]):
-            at += f" (Plot 4 at {t4c[:9]})"
+    at = f", at Helion commit {commit[:9]}" if commit else ""
+    t4c = (t4 or {}).get("helion_commit")
+    joined = t4_heads(t4)
+    directories = len((t4 or {}).get("runs") or [])
+    if len(joined) > 1:
+        at += (
+            " (Plot 4 at "
+            + " and ".join(
+                f"{head[:9]} for {', '.join(t4_checkpoint_label(n) for n in names)}"
+                for head, names in joined.items()
+            )
+            + ")"
+        )
+    elif isinstance(t4c, str) and t4c and not (commit and t4c.startswith(commit[:9])):
+        at += f" (Plot 4 at {t4c[:9]})"
     return [
         f"# Helion on Metal on the {chip} (blog benchmarks)",
         "",
         (
             f"Measured on {where}{at}. One command takes every number here: "
             "`python benchmarks/run_metal_campaign.py run OUT` (Appendix: "
-            "Reproduction)."
+            "Reproduction)"
+            + (
+                f", except Plot 4, which joins {directories} Track 4 run directories, each "
+                "run on its own"
+                if directories > 1
+                else ""
+            )
+            + "."
         ),
         "",
         (
@@ -3272,7 +3305,49 @@ def reproduction_lines(
         "```",
         "",
     ]
-    if t4_present(t4):
+    joined = (t4 or {}).get("runs") or []
+    if t4_present(t4) and len(joined) > 1:
+        L += [
+            (
+                f"Plot 4 joins {len(joined)} Track 4 run directories, each run on its own "
+                "(`python -m benchmarks.metal.campaign.track4 run DIR --expected-head SHA "
+                "--checkpoints ...`), into one summary; their checkpoints and heads"
+                + (
+                    ", and the MSL-identity record that joins them,"
+                    if t4.get("msl_identity")
+                    else ""
+                )
+                + " are in Transformers + Helion details. `run_metal_campaign.py report` "
+                "keeps that summary when the campaign's OUT/t4 is one of its directories and "
+                "matches the run's environment (it leaves Plot 4 out otherwise); the report "
+                "module renders any joined summary. To make the summary and the report "
+                "again:"
+            ),
+            "",
+            "```",
+            "python -m benchmarks.metal.campaign.track4 reduce "
+            + " ".join(f"DIR{i + 1}" for i in range(len(joined)))
+            + " --to OUT/report"
+            + (" --msl-identity MSL_IDENTITY.json" if t4.get("msl_identity") else ""),
+            "python -m benchmarks.metal.campaign.report OUT/report \\",
+            "  "
+            + " ".join(
+                (["--t3 OUT/report/t3_summary.json"] if with_t3 else [])
+                + ["--t4 OUT/report/t4_summary.json"]
+            )
+            + " \\",
+            "  [--findings MD] [--archive-url URL] --out OUT/report",
+            "```",
+            "",
+            "where "
+            + "; ".join(
+                f"DIR{i + 1} is {shlex.quote(run['dir'])}"
+                for i, run in enumerate(joined)
+            )
+            + ".",
+            "",
+        ]
+    elif t4_present(t4):
         details = bool((t4 or {}).get("markdown"))
         L += [
             (
@@ -3303,8 +3378,14 @@ def reproduction_lines(
     if measured and gen and (gen[1] or not gen[0].startswith(measured)):
         L += [
             (
-                f"The numbers were measured at Helion commit {measured}; this report "
-                f"was generated from those records by commit {gen[0]}"
+                f"The numbers were measured at Helion commit {measured}"
+                + (
+                    " (Plot 4's at its run directories' heads: Transformers + Helion "
+                    "details)"
+                    if len(joined) > 1
+                    else ""
+                )
+                + f"; this report was generated from those records by commit {gen[0]}"
                 + (" with local changes" if gen[1] else "")
                 + ", whose reduction and report code made the tables and charts."
             ),

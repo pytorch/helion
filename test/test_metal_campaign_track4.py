@@ -1736,6 +1736,143 @@ class TestReduction(unittest.TestCase):
             legacy,
         )
 
+    def test_several_run_directories(self) -> None:
+        # Run directories with different checkpoints, the same recorded protocol and pins but
+        # Helion make one summary, each directory's record and the MSL-identity record cited.
+        def run(name: str, rounds: int = 3, head: str = "f", **change: object) -> Path:
+            out = _run_dir(self, name, rounds)
+            settings = json.loads((out / "settings.json").read_text())
+            settings["request"] |= {
+                "helion_head": head * 40,
+                "machine_id": "m5",
+                "python": "3.14.10",
+                "torch": "2.16.0",
+            }
+            settings["checkpoints"] = {name: {"files": name}}
+            settings |= change
+            (out / "settings.json").write_text(json.dumps(settings))
+            return out
+
+        def record(**change: object) -> Path:
+            path = _tmpdir(self) / "msl_identity.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "heads": ["f" * 40, "e" * 40],
+                        "kernels": 12,
+                        "differing": [],
+                        "how": "rendered on the M5 Max",
+                        "file": "msl/",
+                    }
+                    | change
+                )
+            )
+            return path
+
+        a = run("llama31-8b-gguf")
+        b = run("gemma3-12b-gguf", head="e")
+        (b / "gpu_probe.json").write_text(json.dumps({"pstate_first_s": 12.71}))
+        report_dir = _tmpdir(self) / "report"
+        summary = reduction.reduce([a, b], report_dir, record())
+        self.assertEqual(
+            {r["checkpoint"] for r in summary["numbers"]["rows"]},
+            {"llama31-8b-gguf", "gemma3-12b-gguf"},
+        )
+        self.assertEqual(
+            [(r["checkpoints"], r["helion_head"]) for r in summary["runs"]],
+            [(["llama31-8b-gguf"], "f" * 40), (["gemma3-12b-gguf"], "e" * 40)],
+        )
+        self.assertEqual(summary["helion_commit"], "f" * 40)
+        # Each path relative to the summary's directory, so the report step resolves it
+        # from anywhere and no local absolute path is published.
+        self.assertEqual(
+            [(report_dir / r["path"]).resolve() for r in summary["runs"]],
+            [a.resolve(), b.resolve()],
+        )
+        self.assertFalse(any(Path(r["path"]).is_absolute() for r in summary["runs"]))
+        self.assertEqual(
+            summary["pins"]["checkpoints"],
+            {
+                "llama31-8b-gguf": {"files": "llama31-8b-gguf"},
+                "gemma3-12b-gguf": {"files": "gemma3-12b-gguf"},
+            },
+        )
+        md = summary["markdown"]
+        self.assertIn("Run directories (one report: the same protocol, machine", md)
+        self.assertIn(
+            f"{a} (Llama-3.1-8B Q4_K_M): Helion fffffffff, no GPU probe kept", md
+        )
+        self.assertIn(
+            f"{b} (Gemma-3-12B Q4_K_M): Helion eeeeeeeee, GPU probe P12.71",
+            md,
+        )
+        self.assertIn("Pins: Helion per run directory (above); hub", md)
+        self.assertIn(
+            "MSL identity: 12 tuned kernels of the earlier directories' checkpoints rendered "
+            "at Helion fffffffff and eeeeeeeee (rendered on the M5 Max): every one's MSL is "
+            "identical; msl/.",
+            md,
+        )
+        self.assertIn(
+            "A run directory's probe (above) read its cooled GPU; once it was kept, a unit "
+            "of that directory",
+            md,
+        )
+        self.assertIn("(a directory with no probe kept had no such check)", md)
+        # One directory: as before, with no run-directory line.
+        single = reduction.reduce(a, _tmpdir(self) / "report1")
+        self.assertNotIn("Run directories", single["markdown"])
+        self.assertIn("Pins: Helion " + "f" * 40, single["markdown"])
+        self.assertEqual(len(single["runs"]), 1)
+        # Refused: different heads without a record, or with one that does not hold; the same
+        # checkpoint twice; another or an unrecorded protocol; other pins.
+        refusals = [
+            ([a, b], None, "only with an MSL-identity record"),
+            ([a, b], record(heads=["f" * 40]), "does not cover Helion eeeeeeeee"),
+            (
+                [a, b],
+                record(differing=["attn_split|rows16"]),
+                "MSL differs: attn_split",
+            ),
+            (
+                [a, b],
+                record(kernels=0),
+                "rendered 0 kernels; the earlier directories tuned 2",
+            ),
+            (
+                [a, b],
+                record(kernels=1),
+                "rendered 1 kernels; the earlier directories tuned 2",
+            ),
+            ([a, b], record(kernels="12"), "rendered '12' kernels"),
+            ([a, b], record(differing=None), "heads and differing must be lists"),
+            ([a, b], _tmpdir(self) / "empty.json", "lacks heads"),
+            ([a, run("llama31-8b-gguf")], None, "llama31-8b-gguf is in both"),
+            (
+                [a, run("gemma3-12b-gguf", 4)],
+                None,
+                "another protocol or pins .*: rounds",
+            ),
+            ([a, run("gemma3-12b-gguf", hub={"commit": "x"})], None, "pins .*: hub"),
+        ]
+        null = _tmpdir(self) / "null.json"
+        null.write_text("null")
+        refusals.append(([a, b], null, "does not hold an MSL-identity record"))
+        for dirs, identity, message in refusals:
+            if identity is not None and not identity.exists():
+                identity.write_text("{}")
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                reduction.reduce(dirs, _tmpdir(self), identity)
+        unrecorded = run("gemma3-12b-gguf")
+        settings = json.loads((unrecorded / "settings.json").read_text())
+        del settings["request"]["verify_warm"]
+        (unrecorded / "settings.json").write_text(json.dumps(settings))
+        with self.assertRaisesRegex(ValueError, "does not record verify_warm"):
+            reduction.reduce([a, unrecorded], _tmpdir(self))
+
     def test_below_stock(self) -> None:
         # A reference engine below stock Transformers is listed for a look, in the summary
         # and the markdown; none in the default run (the engine at 1.2x).

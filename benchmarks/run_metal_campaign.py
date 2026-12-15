@@ -385,6 +385,47 @@ def writing_supervisor(out: Path, held: list[IO[str]]) -> Path | None:
     return None
 
 
+def joined_run_directories(summary: Path) -> list[str]:
+    """The run directories ``summary``, a Track 4 summary, joins (empty when it holds one, or
+    is missing or unreadable: the report step then reduces OUT/t4 again)."""
+    try:
+        runs = json.loads(summary.read_text()).get("runs") or []
+    except (FileNotFoundError, ValueError):
+        return []
+    # A recorded path is relative to the summary's directory (track4's reduce writes it so).
+    return (
+        [
+            str((summary.parent / r["path"]).resolve()) if r.get("path") else r["dir"]
+            for r in runs
+        ]
+        if len(runs) > 1
+        else []
+    )
+
+
+def joined_entry_problem(summary: Path, t4: Path) -> str | None:
+    """Why the entry of ``summary`` (a Track 4 summary joining run directories) for ``t4`` is
+    not that run as its settings now hold it (Helion head, checkpoints, Python, torch, chip),
+    so that a summary copied from another campaign is not kept; None when it is."""
+    settings = json.loads((t4 / "settings.json").read_text())
+    have = {
+        "helion_head": settings["request"].get("helion_head"),
+        "checkpoints": settings["request"].get("checkpoints"),
+        "python": settings["request"].get("python"),
+        "torch": settings["request"].get("torch"),
+        "chip": settings.get("chip"),
+    }
+    for run in json.loads(summary.read_text()).get("runs") or []:
+        if run.get("path") and (summary.parent / run["path"]).resolve() == t4.resolve():
+            differ = [k for k, v in have.items() if run.get(k) != v]
+            return (
+                f"{summary}'s entry for {t4} differs from it: {', '.join(differ)}"
+                if differ
+                else None
+            )
+    return f"{summary} records no path to {t4}"
+
+
 def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     held: list[IO[str]] = []
     busy = writing_supervisor(out, held)
@@ -452,12 +493,40 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
             if rc:
                 return rc
             reduced_t3 = True
-    # Track 4 likewise.
-    for name in track4_reduction.OUTPUTS:
-        (rdir / name).unlink(missing_ok=True)
+    # Track 4 likewise, but a summary that joins several run directories (made by
+    # track4's reduce of them) is kept: reducing OUT/t4 alone would drop the join.
+    joined = rdir / "t4_summary.json"
+    dirs = joined_run_directories(joined)
+    env_path = out / "environment.json"
     reduced_t4 = False
-    if (out / "t4" / "settings.json").exists():
-        env_path = out / "environment.json"
+    if dirs:
+        # A joined summary is kept, never reduced over: it counts with OUT/t4 among its
+        # directories (which agree on machine and Python side: track4's reduce) and OUT/t4
+        # matching this run's environment; otherwise Plot 4 is left out, and the summary kept.
+        problem = (
+            f"{joined} joins run directories without {out / 't4'}"
+            if (out / "t4").resolve() not in {Path(d).resolve() for d in dirs}
+            else f"{out / 't4'} has no settings.json to check against"
+            if not (out / "t4" / "settings.json").exists()
+            else joined_entry_problem(joined, out / "t4")
+            or (
+                track4.provenance_problem(out / "t4", json.loads(env_path.read_text()))
+                if env_path.exists()
+                else f"{out} has no environment.json to check Track 4 against"
+            )
+        )
+        if problem:
+            steps.say(f"t4 reduce: REFUSED: {problem}")
+            steps.failed.append("t4 reduce")
+        else:
+            steps.say(
+                f"t4 reduce: kept {joined}, which joins {len(dirs)} run directories"
+            )
+            reduced_t4 = True
+    else:
+        for name in track4_reduction.OUTPUTS:
+            (rdir / name).unlink(missing_ok=True)
+    if not dirs and (out / "t4" / "settings.json").exists():
         t4_problem = (
             track4.provenance_problem(out / "t4", json.loads(env_path.read_text()))
             if env_path.exists()

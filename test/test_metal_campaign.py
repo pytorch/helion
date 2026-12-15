@@ -1035,6 +1035,29 @@ class TestReportTrack4(unittest.TestCase):
         self.assertTrue((out / "plot4_transformers.png").exists())
         text = (out / "report.md").read_text()
         self.assertIn("at Helion commit aaaaaaaaa (Plot 4 at bbbbbbbbb).", text)
+        # Track 4 from several run directories at different heads names each.
+        two = {
+            "helion_commit": "b" * 40,
+            "runs": [
+                {"helion_head": "b" * 40, "checkpoints": ["llama31-8b-gguf"]},
+                {"helion_head": "c" * 40, "checkpoints": ["qwen35-27b-gguf"]},
+            ],
+        }
+        header = "\n".join(report.header_lines(pins, "Apple M5 Max", two))
+        self.assertIn(
+            "(Plot 4 at bbbbbbbbb for Llama 3.1 8B GGUF and ccccccccc for Qwen3.5-27B "
+            "GGUF). One command takes every number here: `python "
+            "benchmarks/run_metal_campaign.py run OUT` (Appendix: Reproduction), except "
+            "Plot 4, which joins 2 Track 4 run directories, each run on its own.",
+            header,
+        )
+        # The Plot 4 heads show without the report's own commit too.
+        bare = "\n".join(
+            report.header_lines(
+                {**pins, "helion_commit": None, "pinned_versions": {}}, "M5", two
+            )
+        )
+        self.assertIn("(Plot 4 at bbbbbbbbb for Llama 3.1 8B GGUF and", bare)
         tldr = text.split("## TL;DR")[1].split("\n## ")[0]
         # Geomeans over models: Helion's per phase, the engine's over every measurement.
         self.assertIn(
@@ -1400,6 +1423,110 @@ class TestReportTrack4(unittest.TestCase):
         (rope,) = report.operator_rows(tmp, "issue", "torch_eager")
         self.assertNotIn("mlx", rope["values"])
         self.assertEqual(rope["why"]["mlx"], "wrong results")
+
+
+class TestJoinedTrack4(unittest.TestCase):
+    def test_a_joined_summary_is_recognized(self) -> None:
+        # The report step keeps a Track 4 summary that joins run directories; one directory,
+        # a missing or an unreadable summary is reduced again.
+        from benchmarks import run_metal_campaign as rmc
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        summary = tmp / "t4_summary.json"
+        self.assertEqual(rmc.joined_run_directories(summary), [])
+        summary.write_text(json.dumps({"runs": [{"dir": "a"}]}))
+        self.assertEqual(rmc.joined_run_directories(summary), [])
+        summary.write_text('{"runs": [')
+        self.assertEqual(rmc.joined_run_directories(summary), [])
+        summary.write_text(json.dumps({"runs": [{"dir": "a"}, {"dir": "b c"}]}))
+        self.assertEqual(rmc.joined_run_directories(summary), ["a", "b c"])
+        # A recorded path is relative to the summary's directory.
+        summary.write_text(
+            json.dumps(
+                {"runs": [{"dir": "a", "path": "../a"}, {"dir": "b", "path": "b"}]}
+            )
+        )
+        self.assertEqual(
+            rmc.joined_run_directories(summary),
+            [str((tmp / ".." / "a").resolve()), str((tmp / "b").resolve())],
+        )
+
+    def test_a_joined_summary_matches_its_own_run(self) -> None:
+        # The report step keeps a joined summary only if its entry for OUT/t4 is that run as
+        # its settings hold it: a summary copied from another campaign is refused.
+        from benchmarks import run_metal_campaign as rmc
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        t4 = tmp / "t4"
+        t4.mkdir()
+        (t4 / "settings.json").write_text(
+            json.dumps(
+                {
+                    "request": {
+                        "helion_head": "a" * 40,
+                        "checkpoints": ["llama31-8b-gguf"],
+                        "python": "3.14.10",
+                        "torch": "2.16.0",
+                    },
+                    "chip": "Apple M5 Max",
+                }
+            )
+        )
+        (tmp / "report").mkdir()
+        summary = tmp / "report" / "t4_summary.json"
+        ours = {
+            "path": "../t4",
+            "helion_head": "a" * 40,
+            "checkpoints": ["llama31-8b-gguf"],
+            "python": "3.14.10",
+            "torch": "2.16.0",
+            "chip": "Apple M5 Max",
+        }
+        other = {**ours, "path": "../b"}
+        summary.write_text(json.dumps({"runs": [ours, other]}))
+        self.assertIsNone(rmc.joined_entry_problem(summary, t4))
+        summary.write_text(
+            json.dumps({"runs": [{**ours, "chip": "Apple M4 Max"}, other]})
+        )
+        self.assertIn(
+            "differs from it: chip", rmc.joined_entry_problem(summary, t4) or ""
+        )
+        summary.write_text(json.dumps({"runs": [other, {**other, "path": "../c"}]}))
+        self.assertIn("records no path to", rmc.joined_entry_problem(summary, t4) or "")
+
+    def test_reproduction_of_a_joined_summary(self) -> None:
+        # The Reproduction appendix gives the multi-directory reduce (the record's flag only
+        # when the summary has one; paths quoted).
+        from benchmarks.metal.campaign import report
+
+        t4 = {
+            "numbers": {
+                "rows": [
+                    {"baseline": "stock Transformers", "status": "ok", "speedup": 1.5}
+                ]
+            },
+            "runs": [
+                {"dir": "A/t4", "helion_head": "a" * 40, "checkpoints": ["x"]},
+                {"dir": "B dir/t4", "helion_head": "b" * 40, "checkpoints": ["y"]},
+            ],
+            "msl_identity": {"heads": []},
+        }
+        pins = {"helion_commit": "c" * 40, "machine": {}, "pinned_versions": {}}
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn("Plot 4 joins 2 Track 4 run directories", text)
+        self.assertIn(
+            "reduce DIR1 DIR2 --to OUT/report --msl-identity MSL_IDENTITY.json", text
+        )
+        self.assertIn("where DIR1 is A/t4; DIR2 is 'B dir/t4'.", text)
+        self.assertIn("--t4 OUT/report/t4_summary.json", text)
+        self.assertIn("the report module renders any joined summary", text)
+        same_head = {**t4, "msl_identity": None}
+        self.assertIn(
+            "reduce DIR1 DIR2 --to OUT/report\n",
+            "\n".join(report.reproduction_lines(pins, None, same_head, False)),
+        )
 
 
 class TestProvenance(unittest.TestCase):

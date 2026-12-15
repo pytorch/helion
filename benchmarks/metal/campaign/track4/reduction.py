@@ -31,6 +31,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 import re
 import statistics
 from typing import TYPE_CHECKING
@@ -721,7 +722,12 @@ def markdown(
     settings: dict[str, Any],
     per: list[dict[str, Any]],
     probe: dict[str, Any] | None = None,
+    heads: list[dict[str, Any]] | None = None,
+    identity: dict[str, Any] | None = None,
 ) -> str:
+    """The appendix's Track 4 section.  ``settings`` are the first run directory's (the
+    protocol every directory shares); ``heads``, each directory's own heads when there are
+    several (``run_heads``), and ``identity`` the MSL-identity record that joins them."""
     req = settings["request"]
     limits = req.get("foreign_limits")
     gate_text = (
@@ -790,8 +796,41 @@ def markdown(
             "resolve: a model Transformers builds differently from the engine's."
         ),
         "",
+        *(
+            [
+                "Run directories (one report: the same protocol, machine, Python side and pins "
+                "but Helion): "
+                + "; ".join(
+                    f"{h['dir']} "
+                    f"({', '.join(pins.CHECKPOINTS[n].label for n in h['checkpoints'])}): "
+                    f"Helion {h['helion_head'][:9]}"
+                    + (
+                        f", hub cache seeded from {h['hub_cache_seed']['source']}"
+                        if h.get("hub_cache_seed")
+                        else ""
+                    )
+                    + (
+                        f", GPU probe P{h['probe']['pstate_first_s']:.2f}"
+                        if (h.get("probe") or {}).get("pstate_first_s") is not None
+                        else ", no GPU probe kept"
+                    )
+                    for h in heads
+                )
+                + "."
+                + (f" {msl_identity_text(identity)}" if identity else ""),
+                "",
+            ]
+            if heads and len(heads) > 1
+            else []
+        ),
         (
-            f"Pins: Helion {req['helion_head']}; hub {settings['hub']['url']} at "
+            "Pins: Helion "
+            + (
+                "per run directory (above)"
+                if heads and len(heads) > 1
+                else req["helion_head"]
+            )
+            + f"; hub {settings['hub']['url']} at "
             f"{settings['hub']['commit']}; llama.cpp {settings['llama_cpp']['tag']} "
             f"({settings['llama_cpp']['commit'][:9]}, Metal); transformers "
             f"{settings['versions']['transformers']}, kernels {settings['versions']['kernels']}; "
@@ -813,7 +852,7 @@ def markdown(
                     else ""
                 )
                 + "); shapes it lacked were tuned in this run."
-                if settings.get("hub_cache_seed")
+                if settings.get("hub_cache_seed") and not (heads and len(heads) > 1)
                 else ""
             )
         ),
@@ -982,9 +1021,18 @@ def markdown(
                 "start; and the GPU's time off and active, and its mean power, between the "
                 "previous unit and its start (in the same driver process)."
                 + (
-                    f" The run's probe read P{probe['pstate_first_s']:.2f} on a cooled GPU; once "
-                    "it was kept, a unit with a prefill measurement starting more than "
-                    f"{PROBE_MARGIN:g} below it is spoiled."
+                    " A run directory's probe (above) read its cooled GPU; once it was kept, "
+                    "a unit of that directory with a prefill measurement starting more than "
+                    f"{PROBE_MARGIN:g} below it is spoiled (a directory with no probe kept had "
+                    "no such check)."
+                    if heads
+                    and len(heads) > 1
+                    and any((h.get("probe") or {}).get("pstate_first_s") for h in heads)
+                    else ""
+                    if heads and len(heads) > 1
+                    else f" The run's probe read P{probe['pstate_first_s']:.2f} on a cooled "
+                    "GPU; once it was kept, a unit with a prefill measurement starting more "
+                    f"than {PROBE_MARGIN:g} below it is spoiled."
                     if probe and probe.get("pstate_first_s") is not None
                     else ""
                 )
@@ -1154,6 +1202,24 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
     )
 
 
+def msl_identity_text(identity: dict[str, Any]) -> str:
+    """The appendix's sentence for an MSL-identity record: {"heads": [Helion heads], "kernels":
+    how many tuned kernels were rendered at every head, "differing": the ones whose MSL differs,
+    "how": how they were rendered, "file": where the record and the MSL are}."""
+    differing = identity.get("differing") or []
+    return (
+        f"MSL identity: {identity['kernels']} tuned kernels of the earlier directories' "
+        f"checkpoints rendered at Helion {' and '.join(h[:9] for h in identity['heads'])} "
+        f"({identity['how']}): "
+        + (
+            f"{len(differing)} differ ({', '.join(differing)})"
+            if differing
+            else "every one's MSL is identical"
+        )
+        + f"; {identity['file']}."
+    )
+
+
 def check_notes(checks: list[dict[str, Any]], settings: dict[str, Any]) -> list[str]:
     """What the check's numbers rest on, for the report beside its table: the definition gate,
     the KL estimator, and which precision each path's numbers show."""
@@ -1211,26 +1277,177 @@ def check_notes(checks: list[dict[str, Any]], settings: dict[str, Any]) -> list[
     ]
 
 
-def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
-    settings = json.loads((t4 / "settings.json").read_text())
-    names = settings["request"]["checkpoints"]
-    per = [reduce_checkpoint(t4, n) for n in names]
+# What every run directory of one report must have recorded, and recorded alike: the protocol,
+# the machine and the Python side (a directory's Helion head is its own).
+PROTOCOL_KEYS = (
+    "rounds",
+    "reps",
+    "decode_warm",
+    "verify_warm",
+    "foreign_limits",
+    "machine_id",
+    "python",
+    "torch",
+)
+
+
+# The pins every run directory of one report must share: only the Helion head may differ.
+SHARED_PINS = ("hub", "llama_cpp", "versions", "stock_kernels", "text")
+# The keys an MSL-identity record holds (``msl_identity_text``).
+IDENTITY_KEYS = ("heads", "kernels", "differing", "how", "file")
+
+
+def protocol(settings: dict[str, Any]) -> dict[str, Any]:
+    """A run's protocol keys, a missing decode warm-up as the one untimed repetition it was."""
+    req = settings["request"]
+    return {k: req.get(k, 1 if k == "decode_warm" else None) for k in PROTOCOL_KEYS}
+
+
+def load_runs(t4s: list[Path]) -> list[tuple[Path, dict[str, Any]]]:
+    """Each run directory with its settings.  With several, refuses a checkpoint two directories
+    hold, a directory whose protocol (``PROTOCOL_KEYS``) is unrecorded or differs from the
+    first's, and one whose pins other than its Helion head (``SHARED_PINS``) differ."""
+    runs = [(t4, json.loads((t4 / "settings.json").read_text())) for t4 in t4s]
+    if len(runs) == 1:
+        return runs
+    held: dict[str, Path] = {}
+    for t4, settings in runs:
+        for name in settings["request"]["checkpoints"]:
+            if name in held:
+                raise ValueError(f"{name} is in both {held[name]} and {t4}")
+            held[name] = t4
+        unknown = [k for k, v in protocol(settings).items() if v is None]
+        if unknown:
+            raise ValueError(f"{t4} does not record {', '.join(unknown)}")
+    first = runs[0][1]
+    for t4, settings in runs[1:]:
+        differ = [k for k, v in protocol(settings).items() if v != protocol(first)[k]]
+        differ += [k for k in SHARED_PINS if settings.get(k) != first.get(k)]
+        if differ:
+            raise ValueError(
+                f"{t4} measured with another protocol or pins than {runs[0][0]}: "
+                + ", ".join(differ)
+            )
+    return runs
+
+
+def identity_problem(
+    identity: dict[str, Any], heads: list[str], earlier_kernels: int
+) -> str | None:
+    """Why an MSL-identity record cannot join run directories at ``heads``: keys missing, heads
+    it does not cover, fewer kernels rendered than the earlier directories tuned
+    (``earlier_kernels``: the directories not at the last head), or kernels whose MSL differs."""
+    missing = [k for k in IDENTITY_KEYS if k not in identity]
+    if missing:
+        return f"the MSL-identity record lacks {', '.join(missing)}"
+    if not isinstance(identity["heads"], list) or not isinstance(
+        identity["differing"], list
+    ):
+        return "the MSL-identity record's heads and differing must be lists"
+    uncovered = sorted(set(heads) - set(identity["heads"]))
+    if uncovered:
+        return f"the MSL-identity record does not cover Helion {', '.join(uncovered)}"
+    kernels = identity["kernels"]
+    if (
+        not isinstance(kernels, int)
+        or isinstance(kernels, bool)
+        or kernels < max(1, earlier_kernels)
+    ):
+        return (
+            f"the MSL-identity record rendered {kernels!r} kernels; the earlier directories "
+            f"tuned {earlier_kernels}"
+        )
+    if identity["differing"]:
+        return "the MSL-identity record has kernels whose MSL differs: " + ", ".join(
+            identity["differing"]
+        )
+    return None
+
+
+def run_heads(t4: Path, settings: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    """A run directory's own record: its checkpoints, Helion head, hub cache seed and GPU probe,
+    with the hub, llama.cpp and versions it shares with the report's other directories."""
     probe_path = t4 / "gpu_probe.json"
-    probe = json.loads(probe_path.read_text()) if probe_path.exists() else None
+    return {
+        "dir": str(t4),
+        # The same directory relative to the summary's own directory (``out_dir``), for checks
+        # made from another working directory, without publishing a local absolute path.
+        "path": os.path.relpath(t4.resolve(), out_dir.resolve()),
+        "checkpoints": settings["request"]["checkpoints"],
+        "helion_head": settings["request"]["helion_head"],
+        "hub": settings["hub"]["commit"],
+        "llama_cpp": {k: settings["llama_cpp"][k] for k in ("tag", "commit")},
+        "versions": settings["versions"],
+        "hub_cache_seed": settings.get("hub_cache_seed"),
+        "probe": json.loads(probe_path.read_text()) if probe_path.exists() else None,
+        # What tells the directory's Mac and Python side apart (its machine id stays
+        # unpublished), for the report step's check of a summary against its own run.
+        "python": settings["request"].get("python"),
+        "torch": settings["request"].get("torch"),
+        "chip": settings.get("chip"),
+    }
+
+
+def reduce(
+    t4s: Path | list[Path], out_dir: Path, msl_identity: Path | None = None
+) -> dict[str, Any]:
+    """The report's summary of one run directory or of several, whose checkpoints differ and
+    whose protocol is the same (``load_runs``); ``msl_identity``: a JSON record that the
+    checkpoints of the earlier directories render the same MSL at every directory's Helion
+    head, cited in the appendix."""
+    runs = load_runs(t4s if isinstance(t4s, list) else [t4s])
+    t4, settings = runs[0]
+    per = [
+        reduce_checkpoint(d, n) for d, s in runs for n in s["request"]["checkpoints"]
+    ]
+    identity = json.loads(msl_identity.read_text()) if msl_identity else None
+    if msl_identity and not isinstance(identity, dict):
+        raise ValueError(
+            f"{msl_identity} does not hold an MSL-identity record (a JSON object)"
+        )
+    heads = [run_heads(d, s, out_dir) for d, s in runs]
+    probe = heads[0]["probe"]
+    distinct = sorted({h["helion_head"] for h in heads})
+    # The tuned kernels of the directories measured before the last directory's head.
+    earlier = {
+        n
+        for h in heads
+        if h["helion_head"] != heads[-1]["helion_head"]
+        for n in h["checkpoints"]
+    }
+    earlier_kernels = sum(
+        p["tuned_keys"] or 0 for p in per if p["checkpoint"] in earlier
+    )
+    problem = (
+        identity_problem(identity, distinct, earlier_kernels)
+        if identity is not None
+        else "run directories at different Helion heads join only with an MSL-identity record "
+        "(--msl-identity)"
+        if len(distinct) > 1
+        else None
+    )
+    if problem:
+        raise ValueError(problem)
     rows = [r for p in per for r in p["rows"]]
     summary = {
-        "markdown": markdown(settings, per, probe),
+        "markdown": markdown(settings, per, probe, heads, identity),
         "helion_commit": settings["request"]["helion_head"],
+        # Each run directory's checkpoints and heads (one entry for a single directory).
+        "runs": heads,
+        "msl_identity": identity,
         "decode_rule": DECODE_RULE,
         "check_paths": CHECK_PATHS,
         "definition_gate": DEFINITION_GATE,
         "check_notes": check_notes([p["check"] for p in per], settings),
         "pins": {
-            "checkpoints": settings["checkpoints"],
+            "checkpoints": {k: v for _, s in runs for k, v in s["checkpoints"].items()},
             "llama_cpp": settings["llama_cpp"],
             "hub": settings["hub"],
             "stock_kernels": settings.get("stock_kernels"),
-            "hub_cache_seed": settings.get("hub_cache_seed"),
+            # One directory's seed; with several, each directory's (runs).
+            "hub_cache_seed": settings.get("hub_cache_seed")
+            if len(runs) == 1
+            else None,
             "versions": settings["versions"],
             "text": settings["text"],
         },
