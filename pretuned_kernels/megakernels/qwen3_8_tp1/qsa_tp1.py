@@ -1495,11 +1495,16 @@ def _env(name, default):
 # and the top-512 the most; 8 warps take 168 registers and spill nothing, the SMEM is unchanged)
 FRONT_WARPS = _env("Q38_QSA_FWARPS", "8")
 # (cross_loop_pipeline "dynamic" = claimed dispatch for the multi-wave guarded roots; "static": none)
+# (the narrow front's two producers at 48 registers too: at the rule's 40, with the F38 store layouts, B=2 reloads its
+# spilled entry values as 36 LDL + 4 LDL.LU where 48 keeps 30 LDL.64 + 10 LDL: B=2 front 131K / 256K 53.40 / 60.46 ->
+# 52.80 / 59.40 us/layer (chain 65.38 / 73.63 -> 64.86 / 72.59), below the pre-F38 60.09 at 256K; B=1 8K / 131K
+# 37.35 / 42.21 -> 37.33 / 42.16 (stack 24 -> 8 B); 12-15, GB300, ABBA)
 front_config = _mk_config(
     FRONT_RING,
     _env("Q38_QSA_FSTAGES", "4"),
     warps=FRONT_WARPS,
     pipeline=os.environ.get("Q38_QSA_FPIPELINE", "dynamic"),
+    worker_registers=[_env("Q38_QSA_FWREGS", "48")] * 2,
 )
 # (the wide front's two producers at 48 registers, not the rule's 40: at 40, with the F38 store layouts, ptxas spills
 # one more entry value (stack 8 -> 16 B) and reloads it in the body's inner loops: B=8 131K / 256K front 128.3 / 160.1
