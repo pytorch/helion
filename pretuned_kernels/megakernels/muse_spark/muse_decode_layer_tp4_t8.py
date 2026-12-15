@@ -473,16 +473,19 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
                     run_max, run_sum, acc = _softmax_step_p8(q_tile, k_tiles[t_page, t_sub, :, g, :], v_tiles[t_page, t_sub, :, g, :], valid, run_max, run_sum, acc, scaled_log2)
             else:
                 # Global images: the shared block's split loop (pretuned_kernels/megakernels/_flash_decode.py; the build
-                # passes key_tile == page_size: one TMA box per page). Two pages a step, the scale folded into the
-                # exponent (attend_step -> fused_step: one FFMA and one MUFU.EX2 per score, P x 256), and the masks
-                # only on a split's tail step (peeled at interior_end; most splits have none). acc stays x 256 and
+                # passes key_tile == page_size: one TMA box per page). Mask-free page pairs two pages a step, the scale
+                # folded into the exponent (attend_step -> fused_step: one FFMA and one MUFU.EX2 per score, P x 256),
+                # and the masks only on a split's tail pages (peeled at interior_end). acc stays x 256 and
                 # run_sum the true sum, so the partial / lse below are unchanged. (attnroot s48, split + merge roots
                 # alone, us at 8K / 32K / 128K: R=1 8.3 / 13.0 / 25.7, R=4 13.8 / 27.4 / 76.8, R=8 18.6 / 47.3 / 161.9
                 # vs the 64-key tile loop's 8.8 / 16.1 / 44.0, 18.8 / 46.1 / 157.5, 30.6 / 93.1 / 343.3.)
+                # The pages go to the splits one at a time (below a page per split, a page each): a short context still
+                # fills the splits (3000 keys = 24 pages: 24 splits of a page, not 12 of two). A split takes its
+                # mask-free page pairs two pages a step and the rest (an odd page, the page holding the cache end) a page
+                # a step, masked, so a long context keeps two-page steps.
                 n_pages = (cache_end + page_size - 1) >> page_shift
-                lo, hi, active = _fd.split_pages(split, num_splits, n_pages, 2)
+                lo, hi, active = _fd.split_pages(split, num_splits, n_pages, 1)
                 mid = _fd.interior_end(lo, hi, cache_end, page_size, 2)
-                last = torch.clamp_min(hi - 1, 0)
                 if requests > 1:
                     row0 = req * table_w
                 else:
@@ -491,13 +494,10 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
                     u_a = table_flat[blk + row0]
                     u_b = table_flat[blk + 1 + row0]
                     run_max, run_sum, acc = _fd.attend_step(q_tile, [k_tiles[u_a, 0, :, g, :], k_tiles[u_b, 0, :, g, :]], [v_tiles[u_a, 0, :, g, :], v_tiles[u_b, 0, :, g, :]], [None, None], run_max, run_sum, acc, scaled_log2, True)
-                for blk2 in hl.grid(mid, hi, 2):
+                for blk2 in hl.grid(mid, hi):
                     w_a = table_flat[blk2 + row0]
-                    w_b = table_flat[torch.minimum(last * 0 + blk2 + 1, last) + row0]
-                    key2 = blk2 * page_size + keys
-                    m2_a = (key2 < cache_end)[None, :]
-                    m2_b = ((key2 + page_size < cache_end) & (blk2 + 1 < hi))[None, :]
-                    run_max, run_sum, acc = _fd.attend_step(q_tile, [k_tiles[w_a, 0, :, g, :], k_tiles[w_b, 0, :, g, :]], [v_tiles[w_a, 0, :, g, :], v_tiles[w_b, 0, :, g, :]], [m2_a, m2_b], run_max, run_sum, acc, scaled_log2, True)
+                    m2_a = ((blk2 * page_size + keys) < cache_end)[None, :]
+                    run_max, run_sum, acc = _fd.attend_step(q_tile, [k_tiles[w_a, 0, :, g, :]], [v_tiles[w_a, 0, :, g, :]], [m2_a], run_max, run_sum, acc, scaled_log2, True)
             seen = run_sum > 0.0
             att_ws[a_g, a_s, :, :, :] = (acc * (1.0 / 256.0) / torch.where(seen, run_sum, 1.0)[:, None]).reshape(1, 1, win, heads_per_kv, head_dim)
             if requests > 1:

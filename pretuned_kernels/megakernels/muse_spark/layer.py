@@ -1291,10 +1291,11 @@ def _split_attention(
     window: int,
     splits: int,
 ) -> torch.Tensor:
-    """One KV head's attention [T, hpk, 64] the way a window_split kernel rounds it: ``splits`` partials over
-    KEY_TILE-key cache tiles (the kernel's split: the shared block's split_pages), each tile's probabilities x 256
-    rounded to e4m3 against the split's running max (their sum unrounded), the window rows' own partial (the MERGE
-    tasks' window_partial: e4m3 probabilities, rounded through bf16), then the lse-weighted merge."""
+    """One KV head's attention [T, hpk, 64] the way a window_split kernel rounds it: ``splits`` partials over the
+    cache (the kernel's split: the shared block's split_pages), each step's probabilities (a KEY_TILE-key tile in the
+    sliding-window images; a page pair, or a split's tail page, in the global images) x 256 rounded to e4m3 against
+    the split's running max (their sum unrounded), the window rows' own partial (the MERGE tasks' window_partial:
+    e4m3 probabilities, rounded through bf16), then the lse-weighted merge."""
     scale = SCALARS.attn_scale * LOG2E
     if window >= 0:
         first_key = max(cache_end - window, 0)
@@ -1311,49 +1312,60 @@ def _split_attention(
                     first + (lo + base + (split < extra)) * KEY_TILE,
                 )
             )
+        steps = [
+            [(k, min(k + tile, k_hi)) for k in range(k_lo, k_hi, tile)]
+            for k_lo, k_hi in ranges
+        ]
     else:
-        # Global images: the shared block's split_pages (balanced page runs over the active splits, two pages a
-        # step), each step's probabilities rounded against the split's running max at that step.
+        # Global images: the shared block's split_pages over every split (the pages one at a time; below a page per
+        # split, a page each), a split's mask-free page pairs two pages a step and the rest a page a step, each step's
+        # probabilities rounded against the split's running max at that step.
         n_pages = -(-cache_end // PAGE_SIZE)
-        active = max(1, min(splits, -(-n_pages // 2)))
-        base, extra = divmod(n_pages, active)
-        tile = 2 * PAGE_SIZE
-        ranges = []
+        if n_pages >= splits:
+            active = splits
+            base, extra = divmod(n_pages, splits)
+        else:
+            active, base, extra = max(n_pages, 1), 1, 0
+        steps = []
         for split in range(active):
             lo = split * base + min(split, extra)
-            ranges.append((lo * PAGE_SIZE, (lo + base + (split < extra)) * PAGE_SIZE))
+            hi = min(lo + base + (split < extra), n_pages)
+            mid = lo + max(min(hi, cache_end // PAGE_SIZE) - lo, 0) // 2 * 2
+            steps.append(
+                [(b * PAGE_SIZE, (b + 2) * PAGE_SIZE) for b in range(lo, mid, 2)]
+                + [(b * PAGE_SIZE, (b + 1) * PAGE_SIZE) for b in range(mid, hi)]
+            )
     outs, lses = [], []
-    for k_lo, k_hi in ranges:
-        if k_hi <= k_lo:
+    for split_steps in steps:
+        if not split_steps:
             continue
-        n_tiles = -(-(k_hi - k_lo) // tile)
-        pos = k_lo + torch.arange(n_tiles * tile, device=q.device)
-        live = (pos < cache_end) & (pos < k_hi)
-        page = table[torch.where(live, pos, 0) // PAGE_SIZE].long()
-        keys = k_cache[page, pos % PAGE_SIZE, cached].to(F64)
-        vals = torch.where(
-            live[:, None], v_cache[page, pos % PAGE_SIZE, cached].to(F64), 0.0
-        )
-        ok = live[None, :] & (pos[None, :] <= qpos[:, None])
-        if window >= 0:
-            ok &= qpos[:, None] - pos[None, :] <= window
-        s = torch.einsum("thd,kd->thk", q, keys) * scale
-        s = torch.where(ok[:, None, :], s, float("-inf"))
-        tiles = s.view(*s.shape[:2], n_tiles, tile)
-        run = torch.cummax(
-            tiles.amax(-1).clamp_min(-1e30), dim=-1
-        ).values  # each tile's running max
-        p = torch.exp2(tiles - run[..., None])
-        p8 = (p * 256.0).to(torch.float8_e4m3fn).to(F64) / 256.0
-        rescale = torch.exp2(run - run[..., -1:])
-        acc = torch.einsum(
-            "thjk,jkd->thd", p8 * rescale[..., None], vals.view(n_tiles, tile, -1)
-        )
-        total = (p.sum(-1) * rescale).sum(-1)
+        run, ps, runs, vs = None, [], [], []
+        for k_lo, k_hi in split_steps:
+            pos = torch.arange(k_lo, k_hi, device=q.device)
+            live = pos < cache_end
+            page = table[torch.where(live, pos, 0) // PAGE_SIZE].long()
+            keys = k_cache[page, pos % PAGE_SIZE, cached].to(F64)
+            vals = torch.where(
+                live[:, None], v_cache[page, pos % PAGE_SIZE, cached].to(F64), 0.0
+            )
+            ok = live[None, :] & (pos[None, :] <= qpos[:, None])
+            if window >= 0:
+                ok &= qpos[:, None] - pos[None, :] <= window
+            s = torch.einsum("thd,kd->thk", q, keys) * scale
+            s = torch.where(ok[:, None, :], s, float("-inf"))
+            m = s.amax(-1).clamp_min(-1e30)
+            run = m if run is None else torch.maximum(run, m)  # the step's running max
+            ps.append(torch.exp2(s - run[..., None]))
+            runs.append(run)
+            vs.append(vals)
+        acc, total = 0.0, 0.0
+        for p, r, vals in zip(ps, runs, vs, strict=True):
+            p8 = (p * 256.0).to(torch.float8_e4m3fn).to(F64) / 256.0
+            rescale = torch.exp2(r - run)
+            acc = acc + torch.einsum("thk,kd->thd", p8, vals) * rescale[..., None]
+            total = total + p.sum(-1) * rescale
         outs.append(acc / total.clamp_min(1e-300)[..., None])
-        lses.append(
-            torch.where(total > 0, run[..., -1] + torch.log2(total), float("-inf"))
-        )
+        lses.append(torch.where(total > 0, run + torch.log2(total), float("-inf")))
     s = torch.einsum("thd,kd->thk", q, k_new) * scale
     s = torch.where((qpos[None, :] <= qpos[:, None])[:, None, :], s, float("-inf"))
     m = s.amax(-1, keepdim=True)
