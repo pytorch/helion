@@ -67,6 +67,7 @@ from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_mm
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import stacked_page_runs
 from helion._testing.gluon_kernels import stacked_page_scores
 from helion._testing.gluon_kernels import step_scaled_mm
 from helion._testing.gluon_kernels import summed_mm_then_ranged_attention
@@ -3852,6 +3853,56 @@ class TestStackedOperands(TestCase):
                     code.count("_helion_gluon.tmem_dot(ring_stacked"), groups
                 )
                 self.assertEqual(code.count("ring_commit("), int(groups > 1))
+
+    @skipIfRefEager("generates code")
+    def test_stacked_dot_from_mma_partition_waits_for_its_slot(self) -> None:
+        """Issued from an MMA partition (cross_loop_mma_issue), the stacked dot
+        still waits for its step's slot: with the queries held (read once a
+        task), the step opens with the stacked operand's first box, whose
+        acquire is the step's wait; the stacked view reads that box's slot, so
+        the MMA partition keeps the acquire (its consumer side: the wait) ahead
+        of the view, and the body keeps neither."""
+        args = (
+            torch.empty([64, 64, 64], dtype=torch.bfloat16),
+            torch.empty([16, 8], dtype=torch.int32),
+            torch.empty([16, 3, 32, 64], dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            bound = stacked_page_runs.bind(args)
+            lanes = {"cache": "tensor_descriptor", "q": "pointer"}
+            config = helion.Config(
+                **{
+                    **_RING,
+                    "block_sizes": [],
+                    "num_warps": 4,
+                    "num_stages": 3,
+                    "range_warp_specializes": [
+                        True for _ in bound.config_spec.range_warp_specialize
+                    ],
+                    "indexing": [
+                        lanes.get(f.tensor_name, "pointer")
+                        for f in bound.config_spec.memory_op_facts
+                    ],
+                    "cross_loop_mma_issue": ["mma"],
+                }
+            )
+            code = bound.to_triton_code(config)
+
+        def partition(role: str) -> str:
+            start = code.index(f"def _helion_stacked_page_runs_{role}(")
+            return code[start : code.index("\n@", start)]
+
+        mma, body = partition("mma"), partition("body")
+        stack = re.search(r"(\w+) = _helion_ring\.ring_stack\([^\n]*, (\w+)\)", mma)
+        assert stack is not None, mma
+        acquire = re.search(
+            rf"{stack.group(2)} = _helion_ring\.ring_acquire\(([^\n]*)\)", mma
+        )
+        assert acquire is not None, mma
+        self.assertLess(acquire.start(), stack.start())
+        self.assertIn("None, None, True", acquire.group(1))
+        self.assertNotIn("ring_stack(", body)
+        self.assertNotIn("ring_acquire(", body)
 
     @skipIfRefEager("generates code")
     def test_cat_joins_registers_where_boxes_do_not_stack(self) -> None:

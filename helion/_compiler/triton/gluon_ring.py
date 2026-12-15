@@ -198,9 +198,11 @@ def stack_view(lane, desc, N: gl.constexpr, BOXES: gl.constexpr):
 
 
 @gluon.jit
-def ring_stack(view, step, S: gl.constexpr, BOX: gl.constexpr):
+def ring_stack(view, step, S: gl.constexpr, BOX: gl.constexpr, after=None):
     """Step ``step``'s stacked operand: the stacked view's box ``BOX`` of the
-    step's slot (its boxes acquired, ``ring_acquire``)."""
+    step's slot (its boxes acquired, ``ring_acquire``).  ``after``: the slot of
+    the step's first box (the acquire that waits), which the view reads so that
+    a partition keeping the view keeps that wait (unused here)."""
     return view.index((step % S) * (view.shape[0] // S) + BOX)
 
 
@@ -953,6 +955,11 @@ _MMA_CALLS = (
         ["ring_acquire", "ring_commit", "tmem_dot", "tmem_dot_scaled", "tail_fill"]
     )
     | _ACC_CALLS
+)
+# Views of a slot's shared memory (a stacked operand's step view, a reshape or
+# permute of it): they compute a descriptor and write nothing.
+_SLOT_VIEW_CALLS = frozenset(
+    ["ring_stack", "view_reshape", "view_permute", "view_dtype"]
 )
 
 
@@ -1849,10 +1856,14 @@ class RingLowering:
             and dims[1] * tensor.element_size() <= 128
         )
 
-    def _stacked(self, cg: GenerateAST, cat: torch.fx.Node, sites: list[_Site]) -> str:
+    def _stacked(
+        self, cg: GenerateAST, cat: torch.fx.Node, sites: list[_Site], after: str
+    ) -> str:
         """Stacked operand ``cat``'s slot in its boxes' step, as the cat's value:
         the step's stacked view's box (``ring_stack``), one variable a step,
-        which a later reader of the shared boxes reads too."""
+        which a later reader of the shared boxes reads too.  ``after``: the slot
+        of its first box, whose acquire waits for the step (the view reads it:
+        the partition that issues the dot keeps that wait)."""
         first = sites[0]
         stack = cast("tuple[str, int, int]", first.stack)[0]
         key = (cat, first.dot)
@@ -1863,7 +1874,7 @@ class RingLowering:
                 statement_from_string(
                     f"{slot} = {ALIAS}.ring_stack({stack}, "
                     f"{_link(first.dot, first.group, 'step')}, "
-                    f"{_link(first.dot, first.group, 'depth')}, {stack}_box)"
+                    f"{_link(first.dot, first.group, 'depth')}, {stack}_box, {after})"
                 )
             )
             box = list(first.slot_type[1])
@@ -1890,7 +1901,9 @@ class RingLowering:
             self.stack_values[name] = cat
             return SharedValue(expr_from_string(name))
         cg = cast("GenerateAST", interp.cg)
-        slot = self._stacked(cg, cat, [self.sites[p] for p in parts])
+        slot = self._stacked(
+            cg, cat, [self.sites[p] for p in parts], ast.unparse(values[0].expr)
+        )
         return SharedValue(expr_from_string(slot))
 
     def _descriptor(
@@ -3033,7 +3046,9 @@ class RingLowering:
                     ]
                     for b in boxes
                 ]
-                slots[name] = self._stacked(cg, self.stack_values[name], sites)
+                slots[name] = self._stacked(
+                    cg, self.stack_values[name], sites, slots[boxes[0]]
+                )
             if slots:
                 replaced[operand] = value
                 expr = cast("ast.AST", clone_ast(value.expr))
@@ -5849,7 +5864,7 @@ class _Slice:
             live |= _names(value)
             return statement
         for call in (n for n in ast.walk(value) if isinstance(n, ast.Call)):
-            if not _may_write(call):
+            if not _may_write(call) or _is_tl_call(call, _SLOT_VIEW_CALLS, _MODULES):
                 continue
             roles = self.device_function.sync_roles
             if isinstance(statement, ast.Assign) and all(
@@ -6405,13 +6420,31 @@ def _paced_fill(
     return [*inits, *kept]
 
 
-def _without_mma(body: list[ast.stmt], mma: set[str]) -> list[ast.stmt]:
-    """The body without the MMA partition's side of its dots."""
+def _without_mma(
+    body: list[ast.stmt], mma: set[str], dropped: set[str] | None = None
+) -> list[ast.stmt]:
+    """The body without the MMA partition's side of its dots: with them, the
+    views of the slots they acquire (a stacked operand's step view reads its
+    first box's slot, ``ring_stack``), the MMA side's too."""
+    dropped = set() if dropped is None else dropped
     kept: list[ast.stmt] = []
     for statement in body:
-        if nested := _rebuilt(statement, functools.partial(_without_mma, mma=mma)):
+        if nested := _rebuilt(
+            statement, functools.partial(_without_mma, mma=mma, dropped=dropped)
+        ):
             kept.append(nested)
-        elif not _mma_side(statement, mma) and not _ring_call(statement, "ring_skip"):
+        elif (
+            _mma_side(statement, mma)
+            or _ring_call(statement, "ring_skip")
+            or (
+                isinstance(statement, ast.Assign)
+                and _names(statement.value) & dropped
+                and isinstance(statement.value, ast.Call)
+                and _is_tl_call(statement.value, _SLOT_VIEW_CALLS, _MODULES)
+            )
+        ):
+            dropped |= _stored_names([statement])
+        else:
             kept.append(statement)
     return kept
 
