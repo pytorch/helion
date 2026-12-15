@@ -20,11 +20,11 @@ Per rank: 16 heads. The roots:
   stores its multi-CTA KV-split partials.
 - value up-projection with the chunks' merge: per (head, 128 value rows, a
   group of tokens: up to 128 chunk columns, 8 tokens of 16 chunks, 1 of 64;
-  with ``chunked`` at least 8 tokens, its tasks within one wave), W_UV over the 512 latent dims of
-  the tokens' chunk partials (the MMA's columns, token-major), then each
-  token's chunks combined by their normalized log2-sum-exp2 weights (computed
-  from the chunks' log2-sum-exp2s under the MMAs), BF16 (SGLang's bmm output;
-  the merged latent is not rounded first).
+  with ``chunked`` at least 8 tokens, its tasks within one wave), W_UV over
+  the 512 latent dims of the tokens' chunk partials (the MMA's columns,
+  token-major), then each token's chunks combined by their normalized
+  log2-sum-exp2 weights (computed from the chunks' log2-sum-exp2s under the
+  MMAs), BF16 (SGLang's bmm output; the merged latent is not rounded first).
 - o_proj: BF16 [6144, 4096] in three K chunks (5, 5 and 6 heads), a root each:
   the first two store FP32 partials, the last chunk's task adds them to its own
   in chunk order and publishes the BF16 sum (SGLang's BF16 o_proj output) into
@@ -122,27 +122,28 @@ RING_LOADS = (
 )
 GATHER_LOADS = ("kv_cache",)
 
+# The windows (row counts) that run the sparse MLA chunks (``chunked``, set by
+# ``launch_args``). Four ranks (GB300, 12-15), us/launch one split a task ->
+# chunks, 8K / 128K: 18 rows 37.0 -> 36.6 / 39.9 -> 39.5, 24 37.3 -> 35.8 /
+# 43.0 -> 39.3, 30 42.5 -> 41.2 / 47.1 -> 46.1, 36 49.3 -> 46.3 / 54.2 -> 51.6,
+# 42 60.4 -> 53.2 / 65.8 -> 59.6, 48 60.4 -> 53.6 / 67.1 -> 60.8. (24 rows
+# with the router fold's residual term right after the chunks: before, the
+# chunks lost there, as every chunk task ended together and the fold's chain
+# then held the routing.) Up to 9 rows a chunk is one split (the same code); at
+# 12 the chunks need a 7-slot ring and lose (+1.2 / +3.0 us, one rank).
+CHUNKED_ROWS = frozenset({18, 24, 30, 36, 42, 48})
 # W_UV's and o_proj's last weight tiles stream into tensor memory ahead of their
 # tasks' waits, the router fold's attention term's not (the candidates: W_UV, the
 # o_proj chunks, that term): tiles a loop, by (T, heads); else 8 each. W_UV's
 # are all 8 of its K steps (its slots then hold no weight box).
-# The windows (row counts) that run the sparse MLA chunks (``chunked``, set by
-# ``launch_args``): local 1-rank us/launch base -> chunks, 128K / 8K (GB300, 12-15): 18 rows
-# 39.1 -> 38.0 / 36.4 -> 35.6, 30: 45.6 -> 45.7 / 41.85 -> 41.3, 36: 54.3 -> 49.8
-# / 50.0 -> 44.85, 42: 65.4 -> 58.3 / 60.0 -> 52.3, 48: 66.25 -> 59.1 / 60.2 ->
-# 52.9. Off at 12 and 24 rows (+1.2 / +3.0 and +0.8 / +2.85: every chunk task
-# ends together, so the W_UV, o_proj and router weight streams start together,
-# where one split a task's light last wave started them early) and up to 9 rows
-# (one split a chunk: the same code).
-CHUNKED_ROWS = frozenset({18, 30, 36, 42, 48})
 TAIL_TILES = {
     (1, 16): [8, 11, 11, 11, 0],
     (6, 8): [8, 8, 8, 11, 0],
 }
 CONFIG = {
-    # W_UV's K, then per o_proj chunk its rows and K, then the router fold's
-    # residual and attention terms (rows, K).
-    "block_sizes": [64, 16, 64, 16, 64, 16, 64, 16, 64, 16, 64],
+    # The router fold's residual term (rows, K), W_UV's K, per o_proj chunk its
+    # rows and K, then the fold's attention term (rows, K).
+    "block_sizes": [16, 64, 64, 16, 64, 16, 64, 16, 64, 16, 64],
     "num_warps": 8,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
@@ -180,7 +181,7 @@ def mk_config(bound) -> helion.Config:
     )
     config = dict(CONFIG)
     config["block_sizes"] = [
-        lanes if i in (1, 3, 5, 7, 9) else b
+        lanes if i in (0, 3, 5, 7, 9) else b
         for i, b in enumerate(CONFIG["block_sizes"])
     ]
     if lanes > 16:
@@ -190,9 +191,9 @@ def mk_config(bound) -> helion.Config:
     config["cross_loop_transport"] = lamport_transports(bound)
     if len(default["block_sizes"]) < len(CONFIG["block_sizes"]):
         # ``route=False``: the router fold's roots are empty, so their K loops
-        # (block sizes 8 and 10) and its attention term's prefetch are gone.
+        # (block sizes 1 and 10) and its attention term's prefetch are gone.
         config["block_sizes"] = [
-            b for i, b in enumerate(config["block_sizes"]) if i not in (8, 10)
+            b for i, b in enumerate(config["block_sizes"]) if i not in (1, 10)
         ]
         tails = tails[:-1]
     return helion.Config(
@@ -292,14 +293,14 @@ def glm5_3_attn_out_tp4(
     splits = top_k // split_n
     assert splits * split_n == top_k
     # Chunks: one split each, or with ``chunked`` each (row, chunk) task folds a
-    # balanced run of a row's splits online into one partial, as many chunks a row
-    # as keep the tasks within one wave of the workers (GB300's 152): 48 rows 3 chunks of 5-6 splits (144
-    # tasks, as stock's trtllm-gen spreads a row's KV over 3 CTAs; one split a
-    # task was 768 tasks, 5.05 waves), 30 rows 5 of 3-4; up to 9 rows every split
-    # is its own chunk. The runs' lengths differ by at most one: a shorter run's
-    # worker starts the next roots early. The partials' slots (the merge's
-    # columns) round the chunks up to a power of two. W_UV's tasks take one wave
-    # too (below).
+    # balanced run of a row's splits online into one partial, as many chunks a
+    # row as keep the tasks within one wave of the workers (GB300's 152): 48 rows
+    # 3 chunks of 5-6 splits (144 tasks, as stock's trtllm-gen spreads a row's KV
+    # over 3 CTAs; one split a task was 768 tasks, 5.05 waves), 30 rows 5 of 3-4;
+    # up to 9 rows every split is its own chunk. The runs' lengths differ by at
+    # most one: a shorter run's worker starts the next roots early. The partials'
+    # slots (the merge's columns) round the chunks up to a power of two. W_UV's
+    # tasks take one wave too (below).
     chunks = max(1, min(splits, workers // rows)) if chunked else splits
     chunk_run = -(-splits // chunks)
     slots = 1 << (chunks - 1).bit_length()
@@ -385,10 +386,11 @@ def glm5_3_attn_out_tp4(
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # Sparse MLA chunks per (row, chunk): one row a task, as every row is live with its own
-    # top-k list (a row group shares no keys). One split a chunk (up to 9 rows): the split
-    # itself (``_sparse_mla.split``); past it the chunk's splits online (``_sparse_mla``'s
-    # chunk recipe). (``chunk_run`` is a trace-time int: one branch is compiled.)
+    # Sparse MLA chunks per (row, chunk): one row a task, as every row is live
+    # with its own top-k list (a row group shares no keys). One split a chunk: the
+    # split itself (``_sparse_mla.split``); else the chunk's splits online
+    # (``_sparse_mla``'s chunk recipe). (``chunk_run`` is a trace-time int: one
+    # branch is compiled.)
     for ck_t, ck_c in hl.tile([rows, chunks], block_size=[1, 1]):
         if chunk_run == 1:
             sp_out, sp_lse = sparse_split(
@@ -445,6 +447,30 @@ def glm5_3_attn_out_tp4(
             )
             att_ws[ck_t.begin, ck_c.begin, :, :] = ck_out.T
             lse_ws[ck_t.begin, ck_c.begin, :] = ck_lse
+
+    # The router fold's residual term per (64 experts, K chunk of this rank's
+    # slice), right after the chunks: it reads only the residual, so its tasks
+    # take the workers the chunks leave free (or follow a worker's chunk task),
+    # and the fold's last terms wait only on attention's (after o_proj, it held
+    # the per-token sums, the ranks' sums and the routing behind o_proj, and the
+    # all-reduce's tasks behind those waits: 4 ranks, 48 rows, -4.3 us at 8K,
+    # -5.4 at 128K; 12 rows -1.4 / -3.4; 1 row -2.3 / -3.0).
+    for rr_e, rr_c, rr_t in hl.tile(
+        [2 * experts, residual_chunks, rows], block_size=[128, 1, None]
+    ):
+        if route:
+            rr_acc = hl.zeros([rr_e, rr_t], dtype=torch.float32)
+            for rr_k in hl.tile(v_head):
+                rr_acc = hl.dot(
+                    router_chunks[rr_e, heads + rr_c.begin, rr_k],
+                    residual_rows[rr_t, rank * residual_chunks + rr_c.begin, rr_k].T,
+                    acc=rr_acc,
+                )
+            # hi + lo of the tile's 64 experts
+            rr_sum = torch.sum(rr_acc.reshape(2, 64, rr_acc.size(1)), dim=0)
+            router_parts[heads + rr_c.begin, rr_t, rr_e.begin // 2 + hl.arange(64)] = (
+                rr_sum.T
+            )
 
     # Value up-projection per (head, 128 value rows, group of tokens) over the
     # tokens' chunk partials, then each token's chunks merged. Their normalized
@@ -515,27 +541,6 @@ def glm5_3_attn_out_tp4(
         # order (SGLang's BF16 o_proj output).
         o2_sum = op_partials[0, o2_t, o2_n] + op_partials[1, o2_t, o2_n] + o2_acc.T
         symmetric_partial[o2_t, o2_n] = o2_sum.to(torch.bfloat16)
-
-    # The router fold, after o_proj in root order (its tasks then take workers
-    # past the o_proj chunks' placement, which earlier roots would shift; the
-    # logits are needed only after the all-reduce). The residual term per (64
-    # experts, K chunk of this rank's slice):
-    for rr_e, rr_c, rr_t in hl.tile(
-        [2 * experts, residual_chunks, rows], block_size=[128, 1, None]
-    ):
-        if route:
-            rr_acc = hl.zeros([rr_e, rr_t], dtype=torch.float32)
-            for rr_k in hl.tile(v_head):
-                rr_acc = hl.dot(
-                    router_chunks[rr_e, heads + rr_c.begin, rr_k],
-                    residual_rows[rr_t, rank * residual_chunks + rr_c.begin, rr_k].T,
-                    acc=rr_acc,
-                )
-            # hi + lo of the tile's 64 experts
-            rr_sum = torch.sum(rr_acc.reshape(2, 64, rr_acc.size(1)), dim=0)
-            router_parts[heads + rr_c.begin, rr_t, rr_e.begin // 2 + hl.arange(64)] = (
-                rr_sum.T
-            )
 
     # The router fold's attention term per (64 experts, head): Q_r over the
     # head's value rows.
