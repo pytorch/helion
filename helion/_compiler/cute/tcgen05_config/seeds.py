@@ -6944,7 +6944,7 @@ def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Confi
     return out
 
 
-def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Compiler seeds for unified operand-A / operand-B tcgen05 prologues."""
     if state.swap_ab:
         decode_seeds = swapped_decode_prologue_seed_configs(state)
@@ -6973,8 +6973,17 @@ def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         # Prefer N-paired wide_n=2 (block_n=512) and coop_n=2 (2x2 cluster when
         # eligible) so A-transform work is halved.
         ext = state.matmul_compile_time_static_extents
-        whole_k = ext is not None and isinstance(ext[2], int) and ext[2] % bk == 0
-        if ext is not None and isinstance(ext[1], int) and ext[1] % 512 != 0:
+        whole_k = (
+            state.prologue_raw_mode == "tma_shifted"
+            or ext is None
+            or (isinstance(ext[2], int) and ext[2] % 64 == 0)
+        )
+        if (
+            whole_k
+            and ext is not None
+            and isinstance(ext[1], int)
+            and ext[1] % 512 != 0
+        ):
             candidates.extend(
                 (
                     (256, 512, 2, 1, "persistent_blocked", 8),
@@ -6998,12 +7007,13 @@ def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 )
             if state.prologue_can_coop_n2:
                 candidates.append((256, 256, 2, 2, "persistent_blocked", 8))
-            candidates.extend(
-                (
-                    (256, 512, 2, 1, "persistent_blocked", 8),
-                    (256, 512, 2, 1, "persistent_blocked", 4),
+            if whole_k:
+                candidates.extend(
+                    (
+                        (256, 512, 2, 1, "persistent_blocked", 8),
+                        (256, 512, 2, 1, "persistent_blocked", 4),
+                    )
                 )
-            )
     candidates.extend(
         (
             (256, 256, 2, 1, "persistent_blocked", 4),
@@ -7025,7 +7035,7 @@ def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         ("batch_fastest", "batch_slowest") if state.prologue_is_batched else (None,)
     )
     for bm_req, bn_req, cm, cn, pid, xw in candidates:
-        if state.prologue_raw_mode == "row_gather":
+        if state.prologue_raw_mode in ("row_gather", "tma_shifted"):
             xw = 4
             if cn > 1 and state.prologue_side_2d_modes:
                 continue
@@ -7042,6 +7052,16 @@ def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         )
         if ab < 2:
             continue
+        swz_list = (
+            (8, 1)
+            if (
+                state.prologue_raw_mode == "tma_shifted"
+                and cm == 2
+                and cn == 1
+                and bn in (256, 512)
+            )
+            else (None,)
+        )
         for raster in rasters:
             cfg = dict(base)
             blocks = list(base_blocks)
@@ -7067,17 +7087,147 @@ def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             if bn == 512:
                 cfg["tcgen05_acc_stages"] = 2
             cfg[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = xw
-            try:
-                state.config_spec.normalize(cfg)
-                if cfg.get("pid_type") == "flat":
+            for swz in swz_list:
+                cand = dict(cfg)
+                if swz is not None:
+                    cand["tcgen05_l2_swizzle_size"] = swz
+                try:
+                    state.config_spec.normalize(cand)
+                    if cand.get("pid_type") == "flat":
+                        continue
+                    norm = Config.from_dict(cand)
+                except InvalidConfig:
                     continue
-                norm = Config.from_dict(cfg)
-            except InvalidConfig:
-                continue
-            key = repr(norm)
-            if key not in seen:
-                seen.add(key)
-                out.append(norm)
+                key = repr(norm)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(norm)
+            # For 2-CTA bk=64 tma_shifted prologues (pad_k_mm / misaligned
+            # slice_mm), also seed the (128, 32) explicit epilogue subtile
+            # (unlocks ab_stages=6 beside 2 C stages) and its CLC-persistent
+            # twin across L2 groupings [2, 4].
+            if (
+                state.prologue_raw_mode == "tma_shifted"
+                and cm == 2
+                and cn == 1
+                and bm == TCGEN05_TWO_CTA_BLOCK_M
+                and bn == TCGEN05_TWO_CTA_BLOCK_N
+                and eff_bk == 64
+            ):
+                tma_shifted_extras: list[dict[str, Any]] = []
+                ext_ts = state.matmul_compile_time_static_extents
+                k_tiles_ts = (
+                    -(-ext_ts[2] // eff_bk)
+                    if ext_ts is not None
+                    and isinstance(ext_ts[2], int)
+                    and ext_ts[2] > 0
+                    else 6
+                )
+                ab_epi32 = min(max(ab, 6), max(2, k_tiles_ts))
+                epi32_overrides: dict[str, Any] = {
+                    "tcgen05_layout_strategy": "explicit_epi_tile",
+                    "tcgen05_layout_overrides_epi_tile_m": 128,
+                    "tcgen05_layout_overrides_epi_tile_n": 32,
+                    "tcgen05_layout_overrides_d_store_box_n": 32,
+                    "tcgen05_ab_stages": ab_epi32,
+                    "tcgen05_c_stages": 2,
+                    "tcgen05_acc_stages": 2,
+                }
+                clc_overrides: dict[str, Any] = {
+                    TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                        Tcgen05PersistenceModel.CLC_PERSISTENT.value
+                    ),
+                    TCGEN05_STRATEGY_CONFIG_KEY: (
+                        Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+                    ),
+                    TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
+                }
+                # Seed CLC/static explicit (128, 32) epilogue subtiles at ab=6
+                # with L2 swizzle=8 first (l2_groupings=[1]), followed by
+                # L2-grouped swz=1 variants.
+                tma_shifted_extras.extend(
+                    (
+                        {
+                            **cfg,
+                            **epi32_overrides,
+                            **clc_overrides,
+                            "pid_type": "persistent_interleaved",
+                            "l2_groupings": [1],
+                            "tcgen05_l2_swizzle_size": 8,
+                        },
+                        {
+                            **cfg,
+                            **epi32_overrides,
+                            "pid_type": "persistent_interleaved",
+                            "l2_groupings": [1],
+                            "tcgen05_l2_swizzle_size": 8,
+                        },
+                        {
+                            **cfg,
+                            **clc_overrides,
+                            "pid_type": "persistent_interleaved",
+                            "tcgen05_ab_stages": min(ab, 5),
+                            "tcgen05_c_stages": 4,
+                            "tcgen05_acc_stages": 1,
+                            "l2_groupings": [1],
+                            "tcgen05_l2_swizzle_size": 8,
+                        },
+                    )
+                )
+                for l2_g in (2, 4):
+                    tma_shifted_extras.extend(
+                        (
+                            {
+                                **cfg,
+                                **epi32_overrides,
+                                "pid_type": "persistent_interleaved",
+                                "l2_groupings": [l2_g],
+                                "tcgen05_l2_swizzle_size": 1,
+                            },
+                            {
+                                **cfg,
+                                **epi32_overrides,
+                                **clc_overrides,
+                                "pid_type": "persistent_interleaved",
+                                "l2_groupings": [l2_g],
+                                "tcgen05_l2_swizzle_size": 1,
+                            },
+                            {
+                                **cfg,
+                                **clc_overrides,
+                                "pid_type": "persistent_interleaved",
+                                "tcgen05_ab_stages": min(ab, 5),
+                                "tcgen05_c_stages": 4,
+                                "tcgen05_acc_stages": 1,
+                                "l2_groupings": [l2_g],
+                                "tcgen05_l2_swizzle_size": 1,
+                            },
+                        )
+                    )
+                for cand_ts in tma_shifted_extras:
+                    if (
+                        cand_ts.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+                        == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+                    ):
+                        launched = repair._standalone_clc_launched_clusters(
+                            state, cand_ts
+                        )
+                        if (
+                            launched is not None
+                            and launched > TCGEN05_CLC_MAX_GRID_CLUSTERS
+                        ):
+                            continue
+                    try:
+                        state.config_spec.normalize(cand_ts)
+                        if cand_ts.get("pid_type") == "flat":
+                            continue
+                        norm_ts = Config.from_dict(cand_ts)
+                    except InvalidConfig:
+                        continue
+                    key_ts = repr(norm_ts)
+                    if key_ts not in seen:
+                        seen.add(key_ts)
+                        out.append(norm_ts)
     ext_t = state.matmul_compile_time_static_extents
     m_dim_t = ext_t[0] if ext_t is not None else None
     n_dim_t = ext_t[1] if ext_t is not None else None
@@ -7088,7 +7238,7 @@ def _prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if (
         not state.prologue_is_batched
         and not state.prologue_paired_k
-        and state.prologue_raw_mode != "row_gather"
+        and state.prologue_raw_mode not in ("row_gather", "tma_shifted")
         and isinstance(m_dim_t, int)
         and isinstance(n_dim_t, int)
         and isinstance(k_dim_t, int)
@@ -8085,7 +8235,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.has_col_reduction_sink:
         return [*tf_seeds, *_col_reduction_seed_configs(state)]
     if state.prologue_active:
-        return _prologue_seed_configs(state)
+        return prologue_seed_configs(state)
     if state.dual_b_count > 1:
         seeds = _dual_b_seed_configs(state)
         if surface._pdl_searched(state):
@@ -8790,3 +8940,6 @@ def dense_aligned_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         if facts._dense_aligned_n_plan(state, values) is not None:
             seeds.append(Config.from_dict(values))
     return seeds
+
+
+_prologue_seed_configs = prologue_seed_configs

@@ -191,17 +191,35 @@ def test_reshape_view_lhs_keeps_ffi_seed() -> None:
 @pytest.mark.parametrize("misalignment", ["stride", "base"])
 def test_unaligned_input_declines_ffi_seed(misalignment: str) -> None:
     # A 772-element bf16 row stride is 1544 bytes and a 4-element storage
-    # offset is 8 bytes: neither is 16-byte aligned. By default the staging
-    # pass relays both into a 128-byte-stride copy so the TMA proof and FFI
-    # seed hold; with staging disabled, the live TensorMap alignment classifier
-    # declines and projects the plain cluster_m=1 default instead.
+    # offset is 8 bytes: neither satisfies plain TensorMap alignment, so with
+    # staging disabled the ordinary direct-entry FFI seed is declined. A
+    # misaligned-base K-major A beside N-major B enters the boundary-masked
+    # ``tma_shifted`` prologue (still declining the ordinary FFI seed), while a
+    # misaligned-base B or an unaligned non-contiguous stride declines
+    # ``matmul_operands_tma_provable`` completely and projects the cluster_m=1
+    # default.
     if misalignment == "stride":
         lhs = torch.empty((8192, 772), dtype=torch.bfloat16, device=CPU_DEVICE)[:, :768]
+        rhs = torch.empty((768, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
     else:
-        lhs = torch.empty(8192 * 768 + 4, dtype=torch.bfloat16, device=CPU_DEVICE)[
+        # Misaligned-base A uses tma_shifted and still declines the FFI seed.
+        lhs_mis = torch.empty(8192 * 768 + 4, dtype=torch.bfloat16, device=CPU_DEVICE)[
             4:
         ].view(8192, 768)
-    args = (lhs, torch.empty((768, 1024), dtype=torch.bfloat16, device=CPU_DEVICE))
+        rhs_aligned = torch.empty((768, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+        shifted = helion.kernel(
+            _ordinary_gemm, backend="cute", static_shapes=True
+        ).bind((lhs_mis, rhs_aligned))
+        with shifted.env:
+            stc = shifted.config_spec._cute_tcgen05_config
+            assert stc.prologue_raw_mode == "tma_shifted"
+            assert not seeds.full_tile_direct_entry_seed_eligible(stc)
+        # Misaligned-base B has no shifted-TMA path and declines TMA completely.
+        lhs = torch.empty((8192, 768), dtype=torch.bfloat16, device=CPU_DEVICE)
+        rhs = torch.empty(768 * 1024 + 4, dtype=torch.bfloat16, device=CPU_DEVICE)[
+            4:
+        ].view(768, 1024)
+    args = (lhs, rhs)
     kernel = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
     # Both an under-aligned stride and a misaligned bound base are relaid out by
     # the staging pass (``stage_aligned_operands.py``: the host pads the operand

@@ -2897,15 +2897,22 @@ def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:
         return False
     if state.prologue_fixed_k:
         fixed_bk = specs[2][1]
-        return (
-            fixed_bk in (64, 128)
-            and isinstance(fixed_bk, int)
-            and k_dim % fixed_bk == 0
+        return fixed_bk in (64, 128) and (
+            state.prologue_raw_mode == "tma_shifted"
+            or (isinstance(fixed_bk, int) and k_dim % fixed_bk == 0)
         )
     if state.prologue_paired_k:
         hk = state.prologue_paired_half_k
-        return hk in (32, 64) and bool(_axis_admits(2, (hk,))) and k_dim % (2 * hk) == 0
-    valid_ks = [bk for bk in _axis_admits(2, (64, 128)) if k_dim % bk == 0]
+        return (
+            hk in (32, 64)
+            and bool(_axis_admits(2, (hk,)))
+            and (state.prologue_raw_mode == "tma_shifted" or k_dim % (2 * hk) == 0)
+        )
+    valid_ks = [
+        bk
+        for bk in _axis_admits(2, (64, 128))
+        if state.prologue_raw_mode == "tma_shifted" or k_dim % bk == 0
+    ]
     return bool(valid_ks)
 
 

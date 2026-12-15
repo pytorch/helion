@@ -45,11 +45,14 @@ global tensor (since globals sit outside ``env.input_sources``) and makes
 no unchecked host calls (callable arguments, global/nested Python helpers,
 or methods on non-tensor objects), so the
 copy inserted at ``host.body[:0]`` cannot hide host-body writes made through
-an alias. The exception is an
-M-contiguous 16-bit A of the kernel's only matmul beside an aligned B at
-most ``CP_ASYNC_MAX_N`` wide, on a 16-byte bound base: the flat one-CTA
-kernel's epilogue warps copy it with ``cp.async`` instead
-(``_cp_async_lhs_names``). Dynamic shapes are left alone;
+an alias. Two exceptions skip host staging for the kernel's only matmul:
+(1) an M-contiguous 16-bit A beside an aligned B at most ``CP_ASYNC_MAX_N``
+wide on a 16-byte bound base (the flat one-CTA kernel's epilogue warps copy it
+with ``cp.async``, ``_cp_async_lhs_names``), and (2) a K-major 16-bit A beside
+an N-major TMA-aligned B admitted by
+``tcgen05.operand_prologue.tma_shifted_spec_for_shape`` (misaligned-base or
+contiguous odd-K shapes served directly by the boundary-masked ``tma_shifted``
+prologue, ``_tma_shifted_lhs_names``). Dynamic shapes are left alone;
 ``cute_stage_unaligned_operands=False`` disables the pass.
 
 ``torch.constant_pad_nd`` fills the padded rows and then copies the operand
@@ -92,6 +95,7 @@ from .cp_async_operand import tcgen05_cp_async_a_strided_layout
 from .full_slice_matmul import _bound_names
 from .full_slice_matmul import _global_value
 from .memory_ops import dtype_has_vec_alignment_specialization
+from .tcgen05.operand_prologue import tma_shifted_spec_for_shape
 from .tcgen05_config.knobs import _tcgen05_mma_impl_allowed
 import helion.language as hl
 
@@ -507,8 +511,38 @@ def _cp_async_lhs_names(
     flat-edge TMA path (``cute_flat_edge_tma``); without that path A is
     staged.
     """
-    if len(matmuls) != 1 or len(matmuls[0]) != 2:
+    pair = _plain_unaligned_lhs_pair(host, matmuls, tensors, pads)
+    if pair is None:
         return set()
+    lhs, lhs_tensor, rhs_tensor = pair
+    bound = env.runtime_value_for_tensor(lhs_tensor)
+    if (
+        env.settings.cute_flat_edge_tma
+        # a GEMM, or a batched one over matrices of A and B alike
+        and rhs_tensor.ndim == lhs_tensor.ndim
+        and isinstance(rhs_tensor.size(-1), int)
+        and rhs_tensor.size(-1) <= CP_ASYNC_MAX_N
+        and isinstance(bound, torch.Tensor)
+        # a FakeTensor bind (Dynamo's output-spec capture) proves no pointer
+        and not isinstance(bound, FakeTensor)
+        and bound.data_ptr() % 16 == 0
+        and tcgen05_cp_async_a_strided_layout(lhs_tensor) is not None
+    ):
+        return {lhs}
+    return set()
+
+
+def _plain_unaligned_lhs_pair(
+    host: HostFunction,
+    matmuls: list[list[str | None]],
+    tensors: dict[str, torch.Tensor],
+    pads: dict[str, int],
+) -> tuple[str, torch.Tensor, torch.Tensor] | None:
+    """Shared guard for unaligned-A tcgen05 producers (``cp_async`` and
+    ``tma_shifted``): one zero-seeded matmul whose LHS needs staging beside a
+    TMA-aligned RHS."""
+    if len(matmuls) != 1 or len(matmuls[0]) != 2:
+        return None
     lhs, rhs = matmuls[0]
     if (
         lhs not in pads
@@ -527,20 +561,277 @@ def _cp_async_lhs_names(
         or _fixes_a_tile_block_size(host)
         or not _matmuls_are_zero_seeded_mmas(host)
     ):
-        return set()
-    lhs_tensor, rhs_tensor = tensors[lhs], tensors[rhs]
-    bound = env.runtime_value_for_tensor(lhs_tensor)
+        return None
+    return lhs, tensors[lhs], tensors[rhs]
+
+
+def _assigned_name_counts(host: HostFunction, module: ast.AST) -> dict[str, int]:
+    """Count every binding write to each name across ``host``: parameter
+    bindings in the signature count as one write, and every ``ast.Name`` in
+    ``ast.Store`` context anywhere in ``module`` (``Assign``, ``AnnAssign``,
+    ``AugAssign``, ``For``, ``With``, ``NamedExpr``, unpacking targets) adds
+    one (subscript mutations leave the base name in ``ast.Load``)."""
+    counts: dict[str, int] = dict.fromkeys(host.params.arguments, 1)
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            counts[node.id] = counts.get(node.id, 0) + 1
+    return counts
+
+
+def _is_tensor_dim_expr(expr: ast.expr, tensor_name: str, dim: int) -> bool:
+    """Whether ``expr`` is ``tensor_name.size(dim)`` or ``tensor_name.shape[dim]``."""
     if (
-        env.settings.cute_flat_edge_tma
-        # a GEMM, or a batched one over matrices of A and B alike
-        and rhs_tensor.ndim == lhs_tensor.ndim
-        and isinstance(rhs_tensor.size(-1), int)
-        and rhs_tensor.size(-1) <= CP_ASYNC_MAX_N
-        and isinstance(bound, torch.Tensor)
-        # a FakeTensor bind (Dynamo's output-spec capture) proves no pointer
+        isinstance(expr, ast.Call)
+        and len(expr.args) == 1
+        and isinstance(expr.args[0], ast.Constant)
+        and expr.args[0].value == dim
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "size"
+        and isinstance(expr.func.value, ast.Name)
+        and expr.func.value.id == tensor_name
+    ):
+        return True
+    return (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.slice, ast.Constant)
+        and expr.slice.value == dim
+        and isinstance(expr.value, ast.Attribute)
+        and expr.value.attr == "shape"
+        and isinstance(expr.value.value, ast.Name)
+        and expr.value.value.id == tensor_name
+    )
+
+
+def _dim_aliases(
+    stmts: list[ast.stmt],
+    tensor_name: str,
+    dim: int,
+    write_counts: dict[str, int],
+) -> set[str]:
+    """Single-assignment top-level local variable names bound before the output
+    allocation to ``tensor_name.size()[dim]``, ``tensor_name.shape[dim]``, or
+    ``tensor_name.size(dim)`` (never a parameter and never reassigned anywhere
+    in ``host.body``)."""
+    names: set[str] = set()
+    for stmt in stmts:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target = stmt.targets[0]
+        val = stmt.value
+        # ``m, k = x.size()`` or ``m, k = x.shape``
+        if isinstance(target, (ast.Tuple, ast.List)) and dim < len(target.elts):
+            elt = target.elts[dim]
+            if not isinstance(elt, ast.Name) or write_counts.get(elt.id, 0) != 1:
+                continue
+            is_size_call = (
+                isinstance(val, ast.Call)
+                and not val.args
+                and isinstance(val.func, ast.Attribute)
+                and val.func.attr == "size"
+                and isinstance(val.func.value, ast.Name)
+                and val.func.value.id == tensor_name
+            )
+            is_shape_attr = (
+                isinstance(val, ast.Attribute)
+                and val.attr == "shape"
+                and isinstance(val.value, ast.Name)
+                and val.value.id == tensor_name
+            )
+            if is_size_call or is_shape_attr:
+                names.add(elt.id)
+        # ``m = x.size(0)`` or ``m = x.shape[0]``
+        elif (
+            isinstance(target, ast.Name)
+            and write_counts.get(target.id, 0) == 1
+            and _is_tensor_dim_expr(val, tensor_name, dim)
+        ):
+            names.add(target.id)
+    return names
+
+
+def _matches_tensor_dim(
+    expr: ast.expr,
+    tensor_name: str,
+    dim: int,
+    expected_int: int,
+    aliases: set[str],
+) -> bool:
+    if isinstance(expr, ast.Constant) and type(expr.value) is int:
+        return expr.value == expected_int
+    if isinstance(expr, ast.Name):
+        return expr.id in aliases
+    return _is_tensor_dim_expr(expr, tensor_name, dim)
+
+
+def _has_plain_16bit_tma_gemm_store(
+    host: HostFunction,
+    lhs_name: str,
+    rhs_name: str,
+    m_size: int,
+    n_size: int,
+) -> bool:
+    """Whether ``host`` has exactly one subscript store, writing a zero-seeded
+    accumulator (or ``acc.to(...)``) directly into a freshly allocated
+    contiguous 2-D 16-bit ``torch.empty([M, N], ...)`` destination — matching
+    ``tma_shifted`` row-group's ``plain_row_major_tma_output`` predicate."""
+    local_names = _bound_names(host)
+    module = ast.Module(body=host.body, type_ignores=[])
+    write_counts = _assigned_name_counts(host, module)
+    accumulators: set[str] = set()
+    for node in ast.walk(module):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = _global_value(node.func, host, local_names)
+        for function, position, keyword in _MATMUL_ACCUMULATORS:
+            if callee is not function:
+                continue
+            acc_arg = (
+                node.args[position]
+                if position < len(node.args)
+                else next((kw.value for kw in node.keywords if kw.arg == keyword), None)
+            )
+            if isinstance(acc_arg, ast.Name):
+                accumulators.add(acc_arg.id)
+    stores: list[ast.Assign] = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Subscript)
+    ]
+    if len(stores) != 1:
+        return False
+    store_sub = stores[0].targets[0]
+    assert isinstance(store_sub, ast.Subscript)
+    if not isinstance(store_sub.value, ast.Name):
+        return False
+    out_name = store_sub.value.id
+    val = stores[0].value
+    if (
+        isinstance(val, ast.Call)
+        and isinstance(val.func, ast.Attribute)
+        and val.func.attr == "to"
+        and isinstance(val.func.value, ast.Name)
+    ):
+        val = val.func.value
+    if not (isinstance(val, ast.Name) and val.id in accumulators):
+        return False
+
+    # Prove ``out_name`` is bound exactly once in the entire host body (no
+    # AnnAssign, AugAssign, nested-block reassignment, or NamedExpr) to a
+    # top-level contiguous 2-D 16-bit ``torch.empty([M, N], dtype=...)``.
+    if write_counts.get(out_name, 0) != 1:
+        return False
+    out_defs = [
+        (idx, stmt.value)
+        for idx, stmt in enumerate(host.body)
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == out_name
+    ]
+    if len(out_defs) != 1 or not isinstance(out_defs[0][1], ast.Call):
+        return False
+    alloc_idx, alloc = out_defs[0]
+    if not isinstance(alloc, ast.Call):
+        return False
+    if _global_value(alloc.func, host, local_names) is not torch.empty:
+        return False
+    if len(alloc.args) == 1 and isinstance(alloc.args[0], (ast.List, ast.Tuple)):
+        shape_elts = alloc.args[0].elts
+    elif len(alloc.args) == 2:
+        shape_elts = list(alloc.args)
+    else:
+        return False
+    if len(shape_elts) != 2:
+        return False
+    preceding = host.body[:alloc_idx]
+    m_aliases = _dim_aliases(preceding, lhs_name, 0, write_counts)
+    n_aliases = _dim_aliases(preceding, rhs_name, 1, write_counts)
+    if not (
+        _matches_tensor_dim(shape_elts[0], lhs_name, 0, m_size, m_aliases)
+        and _matches_tensor_dim(shape_elts[1], rhs_name, 1, n_size, n_aliases)
+    ):
+        return False
+    dtype_kw = next((kw.value for kw in alloc.keywords if kw.arg == "dtype"), None)
+    if dtype_kw is None:
+        return False
+    is_16bit_attr = (
+        isinstance(dtype_kw, ast.Attribute)
+        and dtype_kw.attr == "dtype"
+        and isinstance(dtype_kw.value, ast.Name)
+        and dtype_kw.value.id in (lhs_name, rhs_name)
+    )
+    if is_16bit_attr:
+        return True
+    resolved_dt = _global_value(dtype_kw, host, local_names)
+    return resolved_dt in (torch.bfloat16, torch.float16)
+
+
+def _tma_shifted_lhs_names(
+    env: CompileEnvironment,
+    host: HostFunction,
+    matmuls: list[list[str | None]],
+    tensors: dict[str, torch.Tensor],
+    pads: dict[str, int],
+) -> set[str]:
+    """2-D K-major 16-bit A operands handled directly in hardware by the
+    ``tcgen05`` IEEE-754-exact ``tma_shifted`` producer (zero DRAM staging
+    copy, full TMA speed, boundary-masked ``inf``/``NaN`` safe), gated by
+    :func:`tma_shifted_spec_for_shape` so host staging and device matching stay
+    in lockstep."""
+    if (
+        env._binds_outer_trace_inputs
+        or env._binds_inductor_lowering
+        or env.inputs_are_graph_buffers
+    ):
+        return set()
+    pair = _plain_unaligned_lhs_pair(host, matmuls, tensors, pads)
+    if pair is None or len(tensors) != 2 or len(host.params.arguments) != 2:
+        return set()
+    lhs, lhs_tensor, rhs_tensor = pair
+    rhs = matmuls[0][1]
+    assert rhs is not None
+    bound = env.runtime_value_for_tensor(lhs_tensor)
+    rhs_bound = env.runtime_value_for_tensor(rhs_tensor)
+    if not (
+        isinstance(bound, torch.Tensor)
         and not isinstance(bound, FakeTensor)
-        and bound.data_ptr() % 16 == 0
-        and tcgen05_cp_async_a_strided_layout(lhs_tensor) is not None
+        and isinstance(rhs_bound, torch.Tensor)
+        and not isinstance(rhs_bound, FakeTensor)
+        and rhs_bound.data_ptr() % 16 == 0
+        and lhs_tensor.ndim == 2
+        and rhs_tensor.ndim == 2
+        and lhs_tensor.dtype in (torch.bfloat16, torch.float16)
+        and lhs_tensor.dtype is rhs_tensor.dtype
+        and lhs_tensor.stride(1) == 1
+        and rhs_tensor.stride(1) == 1
+        and type(lhs_tensor.stride(0)) is int
+        and type(rhs_tensor.stride(0)) is int
+        and type(lhs_tensor.size(0)) is int
+        and type(lhs_tensor.size(1)) is int
+        and type(rhs_tensor.size(1)) is int
+        and (int(rhs_tensor.stride(0)) * 2) % 16 == 0
+    ):
+        return set()
+    m_size = int(lhs_tensor.size(0))
+    k_size = int(lhs_tensor.size(1))
+    n_size = int(rhs_tensor.size(1))
+    ptr_mod16 = bound.data_ptr() % 16
+    s0 = int(lhs_tensor.stride(0))
+    plain_output = ptr_mod16 == 0 and _has_plain_16bit_tma_gemm_store(
+        host, lhs, rhs, m_size, n_size
+    )
+    if (
+        tma_shifted_spec_for_shape(
+            m_size,
+            n_size,
+            k_size,
+            stride0=s0,
+            base_ptr_mod16=ptr_mod16,
+            plain_row_major_tma_output=plain_output,
+        )
+        is not None
     ):
         return {lhs}
     return set()
@@ -817,6 +1108,7 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     matmuls = _matmul_operand_roots(host, local_names)
     operands = _matmul_operand_names(matmuls)
     cp_async = _cp_async_lhs_names(env, host, matmuls, tensors, pads)
+    tma_shifted = _tma_shifted_lhs_names(env, host, matmuls, tensors, pads)
     benign_by_name = {
         name: _uses_are_benign(host, name, local_names) for name in tensors
     }
@@ -868,7 +1160,9 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     env.config_spec.tcgen05.cp_async_a_unstaged = any(
         name in cp_async for name in stageable
     )
-    staged = [name for name in stageable if name not in cp_async]
+    staged = [
+        name for name in stageable if name not in cp_async and name not in tma_shifted
+    ]
     if not staged:
         return False
     if checked_disjoint:

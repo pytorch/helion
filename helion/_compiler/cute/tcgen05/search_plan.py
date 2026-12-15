@@ -3453,7 +3453,7 @@ def enable_cute_tcgen05_search(
         and not prologue_paired_k
         and static_k is not None
         and static_k >= 64
-        and static_k % 64 == 0
+        and (prologue_raw_mode == "tma_shifted" or static_k % 64 == 0)
     ):
         k_block_idx = env.get_block_id(plan.k)
         if k_block_idx is not None:

@@ -241,6 +241,7 @@ def record_host_structural_facts(
     tc_pro = config_spec.tcgen05
     if (
         tc_pro.prologue_active
+        and not (tc_pro.prologue_raw_mode == "tma_shifted" and tc_pro.warp_mma_admitted)
         and len(host_function.device_ir.root_ids) == 1
         and not tc_pro.kernel_has_atomics
         and not tc_pro.has_col_reduction_sink

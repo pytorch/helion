@@ -73,6 +73,7 @@ from ..variable_origin import GridOrigin
 from ..variable_origin import TileBeginOrigin
 from ..variable_origin import TileEndOrigin
 from ..variable_origin import TileIdOrigin
+from . import memory_ops as cute_memory_ops
 from . import target_facts
 from .admission import Declined
 from .admission import refused
@@ -227,6 +228,7 @@ from .tcgen05.operand_prologue import dtype_str as _prologue_cutlass_dtype_str
 from .tcgen05.operand_prologue import match_doubled_k_iota
 from .tcgen05.operand_prologue import match_operand_prologue
 from .tcgen05.operand_prologue import match_paired_k_slot_prologue
+from .tcgen05.operand_prologue import match_tma_shifted_prologue
 from .tcgen05.operand_prologue import prologue_effective_bk
 from .tcgen05.operand_prologue import xform_groups
 from .tcgen05.operand_row_view import OperandRowView
@@ -3148,7 +3150,17 @@ def host_function_matmul_operands_tma_provable(
                 candidate = analyze_cute_mma_node(node, device_ir=device_ir)
                 if candidate is None:
                     continue
-                for operand in (candidate.operands.lhs, candidate.operands.rhs):
+                for side_name, operand in (
+                    ("A", candidate.operands.lhs),
+                    ("B", candidate.operands.rhs),
+                ):
+                    p = candidate.operands.prologue
+                    if (
+                        p is not None
+                        and p.side == side_name
+                        and p.skips_standard_tma_proof
+                    ):
+                        continue
                     if not _tcgen05_tma_operand_is_aligned(env, operand):
                         return False
                 if not all(
@@ -7633,7 +7645,8 @@ def _analyze_mma_operands(
             )
     prologue_match: OperandPrologueMatch | None = None
     secondary_prologue_match: OperandPrologueMatch | None = None
-    if (lhs is None or rhs is None) and mma_node is not None:
+    if mma_node is not None:
+        from ...language import memory_ops
         from ..device_ir import ForLoopGraphInfo
         from ..device_ir import RootGraphInfo
 
@@ -7916,6 +7929,156 @@ def _analyze_mma_operands(
                                             k_stride_factor=2,
                                         )
                                         prologue_match = pk_match
+                elif (
+                    lhs is not None
+                    and rhs is not None
+                    and env.settings.static_shapes
+                    and lhs.source_fake.ndim == 2
+                    and rhs.source_fake.ndim == 2
+                    and lhs.mma_dtype in (torch.bfloat16, torch.float16)
+                    and lhs.mma_dtype == rhs.mma_dtype
+                    and lhs.matrix_major == "row"
+                    and not lhs.is_leading_passthrough
+                    and not rhs.is_leading_passthrough
+                    and lhs.k_stride_factor == 1
+                    and rhs.k_stride_factor == 1
+                    and lhs.rhs_group_index is None
+                    and rhs.rhs_group_index is None
+                    and isinstance(lhs.matrix_rows, int)
+                    and isinstance(lhs.matrix_cols, int)
+                    and isinstance(rhs.matrix_cols, int)
+                    and lhs.matrix_rows >= 64
+                    and lhs.matrix_cols >= 64
+                    and rhs.matrix_cols >= 64
+                    and lhs.load.op == "call_function"
+                    and lhs.load.target is memory_ops.load
+                    and lhs.load.args
+                    and isinstance(lhs.load.args[0], Node)
+                    and type(lhs.source_fake.stride(0)) is int
+                    and lhs.source_fake.stride(1) == 1
+                    and _operand_load_path_exclusive(lhs, mma_node)
+                    and _operand_load_path_exclusive(rhs, mma_node)
+                ):
+                    # Cheap pre-filter so aligned 2-D GEMMs skip proof scopes.
+                    lhs_s0 = int(lhs.source_fake.stride(0))
+                    base_mod16 = cute_memory_ops.cute_tensor_base_mod16(
+                        env, lhs.source_fake
+                    )
+                    if (lhs_s0 * 2) % 16 != 0 or base_mod16 != 0:
+                        host_fn_u = (
+                            resolved_dir.host_function
+                            if resolved_dir is not None
+                            and resolved_dir.host_function is not None
+                            else (
+                                HostFunction.current()
+                                if HostFunction.has_current()
+                                else None
+                            )
+                        )
+                        if host_fn_u is not None:
+                            with _host_function_tma_proof_scope(
+                                env, host_fn_u, keep_recorded=True
+                            ):
+                                lhs_tma_ok = _tcgen05_tma_operand_is_aligned(env, lhs)
+                                rhs_tma_ok = _tcgen05_tma_operand_is_aligned(env, rhs)
+                                base_mod16 = cute_memory_ops.cute_tensor_base_mod16(
+                                    env, lhs.source_fake
+                                )
+                        else:
+                            lhs_tma_ok = _tcgen05_tma_operand_is_aligned(env, lhs)
+                            rhs_tma_ok = _tcgen05_tma_operand_is_aligned(env, rhs)
+                        if not lhs_tma_ok and rhs_tma_ok:
+                            host_src = lhs.load.args[0]
+                            t_name = (
+                                str(host_src.args[0])
+                                if host_src.op == "call_function"
+                                and host_src.target is _tracing_ops._host_tensor
+                                and host_src.args
+                                else host_src.name
+                            )
+                            traced_stores = _trace_mma_to_stores(
+                                mma_node, list(search_graphs)
+                            )
+                            plain_rm_tma_out = False
+                            if traced_stores is not None and len(traced_stores) == 1:
+                                st = traced_stores[0]
+                                st_val = st.args[2] if len(st.args) > 2 else None
+                                if (
+                                    isinstance(st_val, Node)
+                                    and st_val.op == "call_function"
+                                    and st_val.target
+                                    is torch.ops.prims.convert_element_type.default
+                                    and st_val.args
+                                    and isinstance(st_val.args[0], Node)
+                                ):
+                                    st_val = st_val.args[0]
+                                st_is_identity = (
+                                    isinstance(st_val, Node)
+                                    and st_val.op == "call_function"
+                                    and st_val.target
+                                    in (_tracing_ops._phi, operator.getitem)
+                                )
+                                st_target = st.args[0] if st.args else None
+                                st_fake = (
+                                    st_target.meta.get("val")
+                                    if isinstance(st_target, Node)
+                                    else None
+                                )
+                                if (
+                                    st_is_identity
+                                    and isinstance(st_fake, torch.Tensor)
+                                    and st_fake.ndim == 2
+                                    and st_fake.dtype in (torch.bfloat16, torch.float16)
+                                    and tuple(st_fake.shape)
+                                    == (lhs.matrix_rows, rhs.matrix_cols)
+                                    and st_fake.stride(1) == 1
+                                    and type(st_fake.stride(0)) is int
+                                    and (int(st_fake.stride(0)) * 2) % 16 == 0
+                                ):
+                                    if host_fn_u is not None:
+                                        with _host_function_tma_proof_scope(
+                                            env, host_fn_u, keep_recorded=True
+                                        ):
+                                            st_mod16 = (
+                                                cute_memory_ops.cute_tensor_base_mod16(
+                                                    env, st_fake
+                                                )
+                                            )
+                                    else:
+                                        st_mod16 = (
+                                            cute_memory_ops.cute_tensor_base_mod16(
+                                                env, st_fake
+                                            )
+                                        )
+                                    plain_rm_tma_out = st_mod16 == 0
+                            u_match = match_tma_shifted_prologue(
+                                load_node=lhs.load,
+                                terminal_node=lhs_node,
+                                mma_node=mma_node,
+                                tensor=lhs.source_fake,
+                                tensor_name=t_name,
+                                mma_dtype=lhs.mma_dtype,
+                                mn_block_id=lhs.matrix_row_block_id,
+                                k_block_id=lhs.matrix_col_block_id,
+                                mn_size=lhs.matrix_rows,
+                                k_size=lhs.matrix_cols,
+                                n_size=rhs.matrix_cols,
+                                b_is_n_major=(rhs.matrix_major == "row"),
+                                base_ptr_mod16=base_mod16,
+                                plain_row_major_tma_output=plain_rm_tma_out,
+                            )
+                            if u_match is not None:
+                                lhs = _synthetic_prologue_operand_info(
+                                    u_match,
+                                    terminal=lhs_node,
+                                    mn_block_id=lhs.matrix_row_block_id,
+                                    k_block_id=lhs.matrix_col_block_id,
+                                    batch_block_ids=(),
+                                    batch_sizes=(),
+                                    device=lhs.source_fake.device,
+                                    env=env,
+                                )
+                            prologue_match = u_match
     if lhs is None or rhs is None:
         return None
     return _build_mma_operand_analysis(
@@ -20440,8 +20603,9 @@ def _tcgen05_operand_prologue_planned(
         return False
     secondary = candidate.operands.secondary_prologue
     is_row_gather = match.row_gather is not None
+    is_tma_shifted = match.raw_mode == "tma_shifted"
     eff_bk = prologue_effective_bk(match, bk)
-    if eff_bk not in (64, 128) or match.k_size % eff_bk != 0:
+    if eff_bk not in (64, 128) or (not is_tma_shifted and match.k_size % eff_bk != 0):
         return False
     if match.paired_k is not None and match.paired_k.half_k * 2 != eff_bk:
         return False
@@ -20513,7 +20677,7 @@ def _tcgen05_operand_prologue_planned(
         and match.side == "A"
         and secondary is None
         and not is_row_gather
-        and match.k_size % eff_bk == 0
+        and (is_tma_shifted or match.k_size % eff_bk == 0)
     )
     mma_bn = 256 if wide_n else bn
     if wide_n and not is_two_cta:
@@ -20537,7 +20701,10 @@ def _tcgen05_operand_prologue_planned(
     ):
         return False
     cta_mn = (bm if match.side == "A" else mma_bn) // (2 if is_two_cta else 1)
-    if is_row_gather and cta_mn not in (64, 128):
+    if (is_row_gather or is_tma_shifted) and cta_mn not in (
+        64,
+        128,
+    ):
         return False
     if cta_mn not in (8, 16, 32, 64, 128, 256):
         return False
@@ -20591,6 +20758,7 @@ def _tcgen05_operand_prologue_planned(
             and (
                 wide_n
                 or is_row_gather
+                or match.raw_mode == "tma_shifted"
                 or match.paired_k is not None
                 or m_size % bm != 0
                 or n_size % bn != 0
@@ -20642,7 +20810,15 @@ def _tcgen05_operand_prologue_planned(
         ):
             return False
     xw = cfg.get(TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY, 4)
-    if is_row_gather:
+    if (
+        is_tma_shifted
+        and match.tma_shifted is not None
+        and match.tma_shifted.row_group > 1
+    ):
+        rg_g = match.tma_shifted.row_group
+        if (m_size // rg_g) % bm != 0 or n_size % bn != 0:
+            return False
+    if is_row_gather or is_tma_shifted:
         if xw != 4:
             return False
     elif xw not in TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES:
@@ -21457,6 +21633,8 @@ def plan_tcgen05_pipeline(
     if k_loop_info is None:
         return _unsupported_schedule("K loop analysis failed")
     device_loop, k_block_id, k_offset_var, bk = k_loop_info
+    if prologue_match is not None and prologue_match.tma_shifted is not None:
+        k_total_size = prologue_match.tma_shifted.effective_k_total_size(bk)
     if prologue_match is not None:
         bk = prologue_effective_bk(prologue_match, bk)
     tcgen05_k_parts = (
@@ -22274,9 +22452,13 @@ def plan_tcgen05_pipeline(
             # shape transforms; the generic CuTe reshape lowering owns them.
             return Declined("the search preflight declined the fragment epilogue")
     mma_tiles_are_static_full = (
-        _mma_tiles_are_static_full(analysis, bm=bm, bn=bn, bk=bk)
-        if analysis is not None
-        else m_size % bm == 0 and n_size % bn == 0 and k_total_size % bk == 0
+        m_size % bm == 0 and n_size % bn == 0
+        if (prologue_match is not None and prologue_match.tma_shifted is not None)
+        else (
+            _mma_tiles_are_static_full(analysis, bm=bm, bn=bn, bk=bk)
+            if analysis is not None
+            else m_size % bm == 0 and n_size % bn == 0 and k_total_size % bk == 0
+        )
     )
     if (
         analysis is not None
@@ -23988,7 +24170,10 @@ def plan_tcgen05_pipeline(
         xw_raw = df.config.get(TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY, 4)
         xw_val = (
             4
-            if prologue_match.row_gather is not None
+            if (
+                prologue_match.row_gather is not None
+                or prologue_match.raw_mode == "tma_shifted"
+            )
             else (int(xw_raw) if isinstance(xw_raw, int) else 4)
         )
         sec_prologue_match = candidate.operands.secondary_prologue
@@ -24164,6 +24349,17 @@ def plan_tcgen05_pipeline(
                 "cute",
                 "padded hierarchical-K TMA loading is only supported on plain "
                 "single-operand tcgen05 pipelines (no members or dual-B)",
+            )
+        )
+    if (
+        tcgen05_prologue is not None
+        and tcgen05_prologue.match.tma_shifted is not None
+        and tcgen05_prologue.match.tma_shifted.row_group > 1
+        and not (tcgen05_use_tma_store_epilogue and not output_column_major)
+    ):
+        return refused(
+            exc.InvalidConfig(
+                "tma_shifted row_group requires a plain 2-D row-major TMA store epilogue"
             )
         )
     # A proven compact fragment destination can use the same SMEM-staged TMA
@@ -29239,6 +29435,9 @@ def _emit_mma_pipeline(
         # from layout baking alone, plus -0.21 us burst / -0.26 us sustained
         # once bulk TMA L2 prefetch runs over the baked 32-bit coordinates).
         tcgen05_tma_clipped_edges = (
+            plan.tcgen05_prologue is not None
+            and plan.tcgen05_prologue.match.tma_shifted is not None
+        ) or (
             plan.tcgen05_k_parts is None
             and not plan.tcgen05_static_full_tiles
             and plan.tcgen05_use_tma_store_epilogue
@@ -32259,9 +32458,8 @@ def _emit_mma_pipeline(
     prologue_row_gather = (
         prologue_plan is not None and prologue_plan.match.raw_mode == "row_gather"
     )
-    prologue_no_tma = prologue_plan is not None and prologue_plan.match.raw_mode in (
-        "ldg",
-        "row_gather",
+    prologue_no_tma = (
+        prologue_plan is not None and not prologue_plan.match.uses_tma_load
     )
     prologue_compact_tma = (
         prologue_plan is not None and prologue_plan.match.raw_mode == "compact_tma"
@@ -33590,6 +33788,11 @@ def _emit_mma_pipeline(
                     ]
                 ab_wrapper_plan["prologue_is_packed_int4"] = pm.is_packed_int4
                 ab_wrapper_plan["prologue_coop_n"] = prologue_plan.coop_n
+                if pm.tma_shifted is not None:
+                    ab_wrapper_plan["prologue_tma_row_group"] = pm.tma_shifted.row_group
+                    ab_wrapper_plan["prologue_tma_base_shift"] = (
+                        pm.tma_shifted.base_shift
+                    )
                 if prologue_secondary is not None:
                     sb = prologue_secondary.match
                     sb_order = _prologue_leaf_tma_order(
@@ -34553,6 +34756,50 @@ def _emit_mma_pipeline(
             # paths qualify; grouped allocations, runtime-N descriptors,
             # leading passthroughs and paired M subtiles keep the per-tile
             # partition.
+            if (
+                prologue_plan is not None
+                and prologue_plan.match.tma_shifted is not None
+            ):
+                ts = prologue_plan.match.tma_shifted
+                # Extend the MMA + TMA lookahead K-loop end bound to cover the
+                # shifted K tiles (``ceil((K + max_shift) / bk) * bk``).
+                k_iter_node = plan.device_loop.for_node.iter
+                assert isinstance(k_iter_node, ast.Call) and len(k_iter_node.args) >= 2
+                k_iter_node.args[1] = cast(
+                    "ast.expr",
+                    expr_from_string(f"cutlass.Int32({plan.k_total_size})"),
+                )
+                if ts.row_group == 1:
+                    tma_b_sh = df.new_var("tcgen05_tma_b_shifted")
+                    emitted.per_tile_stmt(
+                        f"{tma_b_sh} = cute.domain_offset((0, cutlass.Int32({-ts.base_shift})), {gmem_b_tma_tensor})",
+                        tma_load=plan.tcgen05_use_role_local_tma_producer,
+                    )
+                    gmem_b_tma_tensor = tma_b_sh
+                else:
+                    assert a_tile_index_expr is not None
+                    n_gb = (plan.m_size // ts.row_group) // plan.tcgen05_mma_bm
+                    ts_rj = df.new_var("tcgen05_ts_rj")
+                    ts_gb = df.new_var("tcgen05_ts_gb")
+                    ts_e0 = df.new_var("tcgen05_ts_e0")
+                    ts_dsh = df.new_var("tcgen05_ts_dsh")
+                    tma_a_sh = df.new_var("tcgen05_tma_a_shifted")
+                    tma_b_sh = df.new_var("tcgen05_tma_b_shifted")
+                    for ts_line in (
+                        f"{ts_rj} = ({a_tile_index_expr}) // cutlass.Int32({n_gb})",
+                        f"{ts_gb} = ({a_tile_index_expr}) - {ts_rj} * cutlass.Int32({n_gb})",
+                        f"{ts_e0} = {ts_rj} * cutlass.Int32({ts.k_extent})",
+                        f"{ts_dsh} = {ts_e0} % cutlass.Int32(8)",
+                        f"{tma_a_sh} = cute.domain_offset((0, {ts_e0} - {ts_dsh}), {gmem_a_tma_tensor})",
+                        f"{tma_b_sh} = cute.domain_offset((0, -{ts_dsh}), {gmem_b_tma_tensor})",
+                    ):
+                        emitted.per_tile_stmt(
+                            ts_line,
+                            tma_load=plan.tcgen05_use_role_local_tma_producer,
+                        )
+                    gmem_a_tma_tensor = tma_a_sh
+                    gmem_b_tma_tensor = tma_b_sh
+                    a_tile_coord = f"({ts_gb}, None)"
             tcgen05_hoist_tma_partitions = (
                 plan.tcgen05_use_role_local_tma_producer
                 and plan.tcgen05_pid_is_persistent
@@ -35970,7 +36217,11 @@ def _emit_mma_pipeline(
                     )
                 )
                 prologue_raw_tx_bytes = primary_tx + side_tx
-                p_xform_groups = xform_groups(prologue_plan.xform_warps)
+                p_xform_groups = (
+                    1
+                    if prologue_plan.match.raw_mode == "tma_shifted"
+                    else xform_groups(prologue_plan.xform_warps)
+                )
                 p_ready_count = (
                     (2 if plan.tcgen05_is_two_cta else 1)
                     if p_coop_n > 1
@@ -37788,7 +38039,7 @@ def _emit_mma_pipeline(
                                 coop_rx_mbar=prologue_coop_rx_mbar,
                                 ready_mbar=prologue_ready_mbar,
                                 fwd_cons_state=prologue_coop_fwd_state,
-                                k_tiles=plan.k_total_size // plan.bk,
+                                k_tiles=(plan.k_total_size + plan.bk - 1) // plan.bk,
                                 is_two_cta=plan.tcgen05_is_two_cta,
                             )
                             prefix.extend(p_coop_fwd_stmts)
@@ -38509,6 +38760,19 @@ def _emit_mma_pipeline(
                     plan.analysis.leading_passthrough_count
                     if plan.analysis is not None
                     else 0
+                ),
+                tma_shifted_row_group=(
+                    prologue_plan.match.tma_shifted.row_group
+                    if prologue_plan is not None
+                    and prologue_plan.match.tma_shifted is not None
+                    else 1
+                ),
+                tma_shifted_m_size=(
+                    plan.m_size
+                    if prologue_plan is not None
+                    and prologue_plan.match.tma_shifted is not None
+                    and prologue_plan.match.tma_shifted.row_group > 1
+                    else None
                 ),
                 col_major_hybrid_32_16=tcgen05_col_major_hybrid_32_16,
                 mma_slice_tidx=mma_slice_linear or "",

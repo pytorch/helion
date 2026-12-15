@@ -833,6 +833,39 @@ def tensor_has_specialized_stride_multiple(
     )
 
 
+def cute_tensor_base_mod16(
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+) -> int | None:
+    """Cache-key-backed ``data_ptr % 16`` residue of ``tensor``, or ``None``
+    when the base alignment is unproven (e.g. ``FakeTensor`` or dynamic stride).
+
+    Reads only ``_bound_vec_alignment_signature`` and compiler-allocation facts,
+    so the result is invariant after the example inputs are garbage-collected.
+    """
+    if not env.traced_strides_hold(tensor):
+        return None
+    owner = env.tensor_alignment_owner(tensor)
+    if owner is not None:
+        if (
+            env._binds_outer_trace_inputs
+            or env._binds_inductor_lowering
+            or env.inputs_are_graph_buffers
+            or not env.input_residues_hold_modulo(16)
+        ):
+            return None
+        source, offset_bytes = owner
+        signature = _bound_vec_alignment_signature(env, source)
+        if signature is None:
+            return None
+        return (signature[0] + offset_bytes) % 16
+    if env.tensor_storage_is_compiler_allocated(tensor):
+        offset = tensor.storage_offset()
+        if isinstance(offset, int):
+            return (offset * tensor.dtype.itemsize) % 16
+    return None
+
+
 def cute_tensor_base_is_aligned(
     env: CompileEnvironment,
     tensor: torch.Tensor,
