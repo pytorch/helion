@@ -94,6 +94,7 @@ from .benchmarking import PRELUDE_REGIMES
 from .benchmarking import SEARCH_REPLAY_BATCH_US
 from .benchmarking import KernelTraceUnreadable
 from .benchmarking import ReplayTimerArgs
+from .benchmarking import _cudagraph_unavailable_reason
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import clear_jit_fast_path_caches
 from .benchmarking import do_bench
@@ -103,6 +104,7 @@ from .benchmarking import final_selection_second_regime
 from .benchmarking import interleaved_bench
 from .benchmarking import l2_flush_sweep_enabled
 from .benchmarking import synchronize_device
+from .handoff import _active_handoff
 from .input_banks import InputBankError
 from .input_banks import InputBankMemoryError
 from .input_banks import _tensor_operands
@@ -467,12 +469,42 @@ class _MultiShapeAutotuneArgs:
     defer_selected_log: bool = False
     search_started: bool = False
     found_valid_config: bool = False
+    allow_resident_timing: bool = False
+    # A later search stage reuses both the shape's reference and its clock.
+    batched_reference_cases: tuple[int, ...] = ()
 
     def __len__(self) -> int:
         return len(self.cases[0][1])
 
     def __getitem__(self, index: int | slice) -> object:
         return self.cases[0][1][index]
+
+
+class _RetryMultiShapeOnEvents(BaseException):
+    """A valid candidate could not use the shape's clock. Unwind the search
+    without candidate-error suppression or writing a provisional winner."""
+
+
+def _resident_baseline_graphs(
+    settings: Settings, device: torch.device, backend: Backend | None
+) -> bool:
+    """Whether a short multi-input baseline can use resident, in-process CUDA replays."""
+    return (
+        settings.autotune_benchmark_subprocess is False
+        and device.type == "cuda"
+        # A capture miss can restart the search. Keep budgeted searches on
+        # their ordinary timer, including backends' implicit cheaper efforts.
+        and settings.autotune_effort == "full"
+        and settings.autotune_budget_seconds is None
+        and not settings.autotune_handoff
+        and not settings.autotune_l2_flush_sweep
+        and _resolve_l2_flush_mode(None) == "off"
+        # Respect an explicit choice of ordinary events or global graph timing.
+        and _BENCHMARK_CUDAGRAPH_ENV not in os.environ
+        and (backend is None or backend.get_do_bench() in (None, do_bench))
+        and _active_handoff.get() is None
+        and _cudagraph_unavailable_reason() is None
+    )
 
 
 def _aggregate_values(
@@ -775,6 +807,13 @@ IsolatedBenchmarkTiming = float | None | IsolatedBenchmarkFailure
 # with ``relative_to="baseline"`` times in it the baseline its candidates'
 # readings are divided by (``MultiShapeBenchmarkProvider._measure_reference``).
 CANDIDATE_WINDOW_MS = 50
+
+
+_RESIDENT_BATCH: ReplayTimerArgs = {
+    "default_cudagraph": True,
+    "replay_batch_us": SEARCH_REPLAY_BATCH_US,
+    "replay_batch_only": True,
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1182,6 +1221,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # around one launch also holds the launch's time on the host, which a
     # replay leaves out. False: CUDA events time them.
     replay_search_candidates: bool = False
+    # This shape's multi-input baseline was measured in a resident graph.
+    # Its candidates must all give comparable readings.
+    resident_baseline: bool = False
     # Whether the benchmark worker was asked for a profiling session (the
     # trace probe, a traced window, a ``kernel`` window) since
     # ``restart_profiled_benchmark_worker`` last gave it a new process. A
@@ -4829,14 +4871,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "rotating input banks cannot fall back to in-process benchmarking"
             )
 
-        if len(self.mutated_arg_indices) > 0:
-            working_args = _clone_args(
-                self.args,
-                self.kernel.env.process_group_name,
-                idx_to_clone=self.mutated_arg_indices,
-            )
-        else:
-            working_args = self.args
+        working_args = self.fresh_benchmark_args()
 
         # precompile in the current process for distributed kernels.
         # The reason we need this is due to some tricky distributed kernels
@@ -4938,7 +4973,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 benchmark_callable = functools.partial(
                     benchmark_function, *working_args
                 )
-                if benchmark_runner in (do_bench, do_bench_generic):
+                if self.resident_baseline:
+                    res = self.resident_batch_latency(benchmark_function)
+                    if not 0 < res < inf:
+                        raise _RetryMultiShapeOnEvents
+                elif benchmark_runner in (do_bench, do_bench_generic):
                     # The exact callable ran immediately above.
                     res = benchmark_runner(
                         benchmark_callable,
@@ -5466,6 +5505,30 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f"falling back in-process: {error}"
         )
 
+    def fresh_benchmark_args(self) -> Sequence[object]:
+        if self.mutated_arg_indices:
+            return _clone_args(
+                self.args,
+                self.kernel.env.process_group_name,
+                idx_to_clone=self.mutated_arg_indices,
+            )
+        return self.args
+
+    def resident_batch_latency(self, fn: Callable[..., object]) -> float:
+        """Try an independent resident batch, preserving the ordinary timer's inputs."""
+        try:
+            value = do_bench(
+                functools.partial(fn, *self.fresh_benchmark_args()),
+                return_mode="median",
+                warmup=1,
+                rep=CANDIDATE_WINDOW_MS,
+                probe_long_kernel=self._probe_long_kernel(),
+                **_RESIDENT_BATCH,
+            )
+        except torch.OutOfMemoryError:
+            return inf
+        return float(value[0] if isinstance(value, tuple) else value)
+
     def replay_timer_kwargs(
         self, timer: object, *, candidate: bool = False
     ) -> ReplayTimerArgs:
@@ -5982,6 +6045,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             for index, child in enumerate(self.children):
                 case_index = index
                 child.setup()
+                child.resident_baseline = index in self.args.batched_reference_cases
             if (
                 self.args.relative_to is not None
                 and self.args.reference_latencies is None
@@ -5995,6 +6059,11 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                         "Multi-shape reference timings must be finite and positive"
                     )
                 self.args.reference_latencies = references
+                self.args.batched_reference_cases = tuple(
+                    i
+                    for i, child in enumerate(self.children)
+                    if child.resident_baseline
+                )
         except Exception as error:
             self._cleanup_children()
             if f"arg_sets[{case_index}]" in str(error):
@@ -6054,21 +6123,13 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 "relative_to='baseline' requires autotune_baseline_fn for "
                 f"arg_sets[{case_index}]"
             )
-        if child.mutated_arg_indices:
-            reference_args = _clone_args(
-                child.args,
-                child.kernel.env.process_group_name,
-                idx_to_clone=child.mutated_arg_indices,
-            )
-        else:
-            reference_args = child.args
         backend = getattr(child.config_spec, "backend", None)
         benchmark_runner = (
             backend.get_do_bench() if backend is not None else None
         ) or do_bench
         try:
             timing = benchmark_runner(
-                functools.partial(baseline_fn, *reference_args),
+                functools.partial(baseline_fn, *child.fresh_benchmark_args()),
                 return_mode="median",
                 warmup=1,
                 rep=CANDIDATE_WINDOW_MS,
@@ -6081,6 +6142,20 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         if isinstance(timing, tuple):
             timing = timing[0]
         timing = float(timing)
+        if (
+            self.args.allow_resident_timing
+            and 0 < timing * 1000 < SEARCH_REPLAY_BATCH_US
+        ):
+            # The baseline can call a Python wrapper around the very
+            # kernel that a candidate launches directly. With resident
+            # inputs a short event window measures both host dispatches.
+            # Move this case's candidates and reference together, only
+            # if the baseline actually produced a batched device timing.
+            batched = child.resident_batch_latency(baseline_fn)
+            if 0 < batched < inf:
+                child.resident_baseline = True
+                self.log(f"Timing arg_sets[{case_index}] with batched CUDA graphs")
+                timing = batched
         if not math.isfinite(timing) or timing <= 0:
             raise exc.AutotuneError(
                 "Baseline reference benchmark returned invalid timing "
