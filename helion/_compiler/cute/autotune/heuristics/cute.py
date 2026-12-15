@@ -271,9 +271,8 @@ def _seq_config_list(
     overrides: Mapping[int, object],
 ) -> list[object]:
     """Build a full-length config list for a BlockIdSequence, filling
-    non-overridden slots with each spec's default.  Seeds must match the
-    live spec length exactly (``_encode_flat_values`` asserts on it), and
-    slot order varies (e.g. ``num_threads`` registers tile slots first
+    non-overridden slots with each spec's default. Slot order varies
+    (e.g. ``num_threads`` registers tile slots first
     while ``cute_vector_widths`` keeps the rdim slot at index 0), so build
     by block id instead of by position."""
     return [

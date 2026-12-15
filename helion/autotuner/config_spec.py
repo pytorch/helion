@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from typing import SupportsIndex
 
     import sympy
 
@@ -2733,6 +2734,10 @@ class ConfigSpec:
     def is_supported_config(self, config: Mapping[str, object]) -> bool:
         return not self.unsupported_config_keys(config)
 
+    @staticmethod
+    def _config_from_requested_values(values: dict[str, object]) -> helion.Config:
+        return helion.Config(**values)  # pyrefly: ignore[bad-argument-type]
+
     def normalized_config(
         self,
         config: helion.Config | Mapping[str, object],
@@ -2746,9 +2751,7 @@ class ConfigSpec:
         copied_values = {
             key: _copy_config_structure(value) for key, value in values.items()
         }
-        normalized = helion.Config(
-            **copied_values  # pyrefly: ignore[bad-argument-type]
-        )
+        normalized = self._config_from_requested_values(copied_values)
         self.normalize(
             normalized,
             _cute_register_tiles=_cute_register_tiles,
@@ -3276,7 +3279,20 @@ class ConfigSpec:
             config.pop("prefetch_indexing", None)
 
         if self.supports_config_key("num_warps"):
-            config.setdefault("num_warps", DEFAULT_NUM_WARPS)
+            num_warps = config.get("num_warps")
+            try:
+                warps = (
+                    DEFAULT_NUM_WARPS
+                    if num_warps is None
+                    else operator.index(cast("SupportsIndex", num_warps))
+                )
+            except TypeError:
+                warps = 0
+            if warps <= 0:
+                raise InvalidConfig(
+                    f"num_warps must be a positive integer, got {num_warps!r}"
+                )
+            config["num_warps"] = warps
         if self.supports_config_key("num_stages"):
             config.setdefault("num_stages", self._default_num_stages())
         if self.supports_config_key("host_tensor_descriptors"):
