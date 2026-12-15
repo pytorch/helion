@@ -1,5 +1,5 @@
-"""The structural proof the SM120 KV-cache prefill attention plans share (``nvfp4_attention_sm120``,
-``bf16_kv_attention_sm120``).
+"""The structural proof the KV-cache prefill attention plans share (``nvfp4_attention_sm120``,
+``bf16_kv_attention``).
 
 Both sources are GQA-packed flash attentions of one form: one program owns one kv head and a tile of query positions
 for all ``G = H_q / H_kv`` q heads, reads its positions at run time from an int32 device tensor, and sweeps the keys it

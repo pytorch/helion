@@ -769,7 +769,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "tma_store_commit_group",
     ),
     "partial_sum_runtime": ("ldcg_f32", "ldcg_v4_f32"),
-    "sm120_bf16_kv_attention_runtime": ("cp_async_8_zfill", "stg_lo_b16"),
+    "bf16_kv_attention_runtime": ("cp_async_8_zfill", "stg_lo_b16"),
     # Rows generated kernels import from ``device.ptx`` itself
     # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them), and
     # the rows the SM120 W4A8 host entry calls as ``ptx.<row>``

@@ -2058,7 +2058,7 @@ these labelled lines.
   Measured in PyTorch's fakeification alone (the reproducer below); that the
   CuTe backend's q4_gs32_zpf16 KV attention proof, which reads the inputs'
   offset symbols and their guards
-  (`bf16_kv_attention_sm120._input_offsets_free`), misses such a comparison
+  (`bf16_kv_attention._input_offsets_free`), misses such a comparison
   is inferred from it, not run.
 - What is wrong: with `static_shapes=False` the environment's ShapeEnv keeps
   0 symbolic (`specialize_zero_one=False`), and PyTorch's fakeification
@@ -14596,7 +14596,7 @@ these labelled lines.
     when this entry was written, and the three that the SM120
     block-scaled and attention lowerings have added since,
     `block_scaled_warp_mma_sm120`, `nvfp4_attention_sm120` and
-    `bf16_kv_attention_sm120`. Those three are in none of the kind sets
+    `bf16_kv_attention`. Those three are in none of the kind sets
     whose tensors a launch compares (`TCGEN05_OPERAND_PLAN_KINDS`,
     `ATTENTION_PLAN_KINDS` and `ATTENTION_BACKWARD_PLAN_KINDS` of
     `helion/runtime/cute/launch_descriptor.py`), so the gap reaches

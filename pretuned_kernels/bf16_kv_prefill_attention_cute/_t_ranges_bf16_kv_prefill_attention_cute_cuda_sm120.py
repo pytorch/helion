@@ -7,10 +7,10 @@ size) on RTX 50-series (sm120), picked on the RTX 5090, with a sweep of the RTX
 Maps a pool (sliding, rows, H_kv) to ((last T, config), ..., (None, config)):
 the config of each range of T, ranges in ascending T. The block sizes are
 ignored while the plan is taken: they size the lowering it displaces. Each
-config is one of 12 sets of the SM120 BF16-KV attention plan's knobs (keys per
-block, newest keys first, warps, CTAs per SM, tail split). A config's regret at
-a point is its time over the best candidate's there; the points of a range are
-T = 256, 320, 512 and 768 (the first range) and 1024, 1536, 2048, 3072 and 4096
+config is one of 12 sets of the BF16-KV attention plan's knobs (keys per block,
+newest keys first, warps, CTAs per SM, tail split). A config's regret at a
+point is its time over the best candidate's there; the points of a range are T
+= 256, 320, 512 and 768 (the first range) and 1024, 1536, 2048, 3072 and 4096
 (the second), each at several histories, a sliding layer at kv_end = T and 4096
 + T over a 6143-row two-column ring (window 2048), a global layer at kv_end =
 T, 8192 + T, 65536 + T and 126976 + T over a 131072-row one-column flat history

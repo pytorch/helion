@@ -1,4 +1,4 @@
-"""The NVFP4 KV storage format the SM120 BF16-KV attention plan's NVFP4 mode reads: its layout and its exact decode, a
+"""The NVFP4 KV storage format the BF16-KV attention plan's NVFP4 mode reads: its layout and its exact decode, a
 PTX row its runtime uses.
 
 The format is ExecuTorch's off-graph KV cache's (``backends/cuda/triton/kernels/nvfp4_kv.py``, and the cache layer's
@@ -17,7 +17,7 @@ value has at most 2 significant bits and an E4M3 value at most 4, and their nonz
 
 ``decode_chunk`` decodes the 8 elements of one 32-bit code word (dims ``8j .. 8j + 7`` of a row, all in block
 ``j // 2``) under their block's scale byte to the 4 bf16x2 words a 16-byte BF16 row chunk holds, for the runtime to
-store as a BF16 tile's chunk (``sm120_bf16_kv_attention_runtime``'s NVFP4 mode).  Each code pair widens to fp16
+store as a BF16 tile's chunk (``bf16_kv_attention_runtime``'s NVFP4 mode).  Each code pair widens to fp16
 exactly (``cvt.rn.f16x2.e2m1x2``), the scale too (``cvt.rn.f16x2.e4m3x2``), their product is exact in fp16
 (``mul.rn.f16x2``: at most 6 significant bits, within fp16's normal range), and it widens to fp32 and rounds to BF16
 exactly: the PyTorch definition's value, bit for bit, signed zeros included, for every code and every scale byte but

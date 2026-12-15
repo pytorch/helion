@@ -3247,10 +3247,10 @@ class CuteBackend(Backend):
         )
         if device_function.cute_state.root_plans.nvfp4_attention_plan is not None:
             return
-        from .bf16_kv_attention_sm120 import plan_bf16_kv_attention_sm120
+        from .bf16_kv_attention import plan_bf16_kv_attention
 
         device_function.cute_state.root_plans.bf16_kv_attention_plan = (
-            plan_bf16_kv_attention_sm120(graphs)
+            plan_bf16_kv_attention(graphs)
         )
         if device_function.cute_state.root_plans.bf16_kv_attention_plan is not None:
             return
@@ -3555,7 +3555,7 @@ class CuteBackend(Backend):
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
 
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
-        from .q4_kv_attention_sm120 import check_q4_views_follow_their_storage
+        from .q4_kv_attention import check_q4_views_follow_their_storage
 
         check_q4_views_follow_their_storage(bound, args)
 

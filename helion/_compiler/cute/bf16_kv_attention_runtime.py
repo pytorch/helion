@@ -2,7 +2,7 @@
 # ruff: noqa: ANN001, ANN202
 """CuTe-DSL runtime: BF16-KV pool prefill attention on sm_120 (mma.sync bf16, fp32 accumulate).
 
-Semantics (those of the Helion source ``bf16_kv_attention_sm120`` proves, ExecuTorch's ``triton::sdpa_varlen`` on BF16
+Semantics (those of the Helion source ``bf16_kv_attention`` proves, ExecuTorch's ``triton::sdpa_varlen`` on BF16
 storage):
   * The segments come at run time from the rows ``(q_start, q_len, col, kv_end)`` of the int32 ``seq_info``: query
     row ``q_start + i`` (``i < q_len``) of a segment is absolute position ``kv_end - q_len + i`` of the sequence in

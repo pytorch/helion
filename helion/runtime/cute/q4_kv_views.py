@@ -1,4 +1,4 @@
-"""The host code's per-call check of the packed KV views of the SM120 BF16-KV attention plan's q4_gs32_zpf16 and NVFP4
+"""The host code's per-call check of the packed KV views of the BF16-KV attention plan's q4_gs32_zpf16 and NVFP4
 modes (``checked_q4_kv_views``, ``checked_nvfp4_kv_views``).
 
 The plan proves, at bind time, a source whose host code takes views of each packed KV storage, and its launch takes

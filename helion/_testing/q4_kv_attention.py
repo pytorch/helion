@@ -14,7 +14,7 @@ The format stores a global layer's flat history (key ``p`` at row ``p``); its sl
 
 ``q4_gs32_zpf16_tile`` is the one spelling of a tile's decode the q4-KV attention sources use and the plans'
 proofs check (``helion._compiler.cute.q4_gs32_zpf16_proof.decoded_tile``).  ``q4_kv_prefill_attention`` is the Helion source
-the CuTe SM120 lowering ``helion._compiler.cute.q4_kv_attention_sm120`` proves: ``bf16_kv_prefill_attention`` (the
+the CuTe SM120 lowering ``helion._compiler.cute.q4_kv_attention`` proves: ``bf16_kv_prefill_attention`` (the
 segmented BF16-KV source, every row ``(q_start, q_len, col, kv_end)`` of ``seq_info`` a segment) over a global
 layer's flat history, line for line, with each K and V tile decoded from the pool's packed rows.  Its output is the
 BF16-KV source's over the decoded pool.

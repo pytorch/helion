@@ -1,7 +1,7 @@
 """GQA-packed prefill attention over a BF16 KV pool in the batched-sequence layout, and its test inputs and reference.
 
 ``bf16_kv_prefill_attention`` is the Helion source the CuTe SM120 lowering
-``helion._compiler.cute.bf16_kv_attention_sm120`` proves (its structural matcher
+``helion._compiler.cute.bf16_kv_attention`` proves (its structural matcher
 follows this kernel op for op).  It computes the prefill attention of a packed
 step of sequences over a KV pool in the layout of ExecuTorch's off-graph KV
 cache: each sequence keeps its keys and values in its own column of a

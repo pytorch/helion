@@ -1,4 +1,4 @@
-"""SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``): the structural proof, the whole-root plan and
+"""BF16-KV pool prefill attention (``bf16_kv_attention``): the structural proof, the whole-root plan and
 the CuTe-DSL runtime.
 
 The source, ``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention``, attends a packed step of sequences over
@@ -40,13 +40,13 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.bf16_kv_attention import BF16_KV_ATTENTION_KIND
 from helion._compiler.cute.bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
 from helion._compiler.cute.bf16_kv_attention_config import KV_FORMAT_BF16
 from helion._compiler.cute.bf16_kv_attention_config import bf16_kv_attention_knobs
 from helion._compiler.cute.bf16_kv_attention_config import (
     normalize_bf16_kv_attention_config,
 )
-from helion._compiler.cute.bf16_kv_attention_sm120 import BF16_KV_ATTENTION_KIND
 from helion._compiler.cute.target_facts import RTX5090
 from helion._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
 from helion._testing import DEVICE
@@ -68,7 +68,7 @@ from helion._testing.cute_sm120 import sm89_render_target
 from helion._testing.cute_sm120 import sm100_as_sm120
 from helion._testing.cute_sm120 import sm120_render_target
 from helion.autotuner.config_generation import ConfigGeneration
-from helion.runtime.cute.host_wrappers.bf16_kv_attention_sm120 import (
+from helion.runtime.cute.host_wrappers.bf16_kv_attention import (
     bf16_kv_attention_host_call,
 )
 
@@ -542,9 +542,7 @@ def test_runtime_length_needs_a_fresh_output(
     # fixes: the runtime-length launch takes only the source's fresh output.  The dynamic variant keys the output's
     # other dims and gives it the query's length, so the freshness check is what refuses it.  With
     # static_shapes=True the binding keys the output's exact layout, and the plan takes such an output.
-    caplog.set_level(
-        logging.DEBUG, logger="helion._compiler.cute.bf16_kv_attention_sm120"
-    )
+    caplog.set_level(logging.DEBUG, logger="helion._compiler.cute.bf16_kv_attention")
     args = bf16_kv_attention_args(256, 1000, 256, 1024)
     out = torch.empty(2, 16, 256, 128, dtype=torch.bfloat16)
     argument_output = (

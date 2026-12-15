@@ -1,4 +1,4 @@
-"""SM120 prefill attention over a q4_gs32_zpf16 KV pool (``q4_kv_attention_sm120``): the proof of the source and the
+"""SM120 prefill attention over a q4_gs32_zpf16 KV pool (``q4_kv_attention``): the proof of the source and the
 BF16-KV plan's q4 mode.
 
 The source, ``helion._testing.q4_kv_attention.q4_kv_prefill_attention``, is the segmented BF16-KV pool attention over a
@@ -38,13 +38,11 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 import helion
 from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
 from helion._compiler.compile_environment import CompileEnvironment
-from helion._compiler.cute.bf16_kv_attention_sm120 import BF16_KV_ATTENTION_KIND
-from helion._compiler.cute.bf16_kv_attention_sm120 import _input_offsets_free
-from helion._compiler.cute.bf16_kv_attention_sm120 import (
-    _offset_guards_hold_when_aligned,
-)
-from helion._compiler.cute.bf16_kv_attention_sm120 import _storage_offset_symbols
-from helion._compiler.cute.q4_kv_attention_sm120 import plan_q4_kv_attention_sm120
+from helion._compiler.cute.bf16_kv_attention import BF16_KV_ATTENTION_KIND
+from helion._compiler.cute.bf16_kv_attention import _input_offsets_free
+from helion._compiler.cute.bf16_kv_attention import _offset_guards_hold_when_aligned
+from helion._compiler.cute.bf16_kv_attention import _storage_offset_symbols
+from helion._compiler.cute.q4_kv_attention import plan_q4_kv_attention
 from helion._compiler.variable_origin import ArgumentOrigin
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -471,7 +469,7 @@ def test_views_check() -> None:
 
 def test_plan_probe() -> None:
     # ExecuTorch's attention swap probes for this name to know that Helion serves q4_gs32_zpf16 storage
-    assert callable(plan_q4_kv_attention_sm120)
+    assert callable(plan_q4_kv_attention)
 
 
 # Packed steps of the GPU tests: one segment with a long history; four segments of mixed lengths, two of a column's

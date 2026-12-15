@@ -1,4 +1,4 @@
-"""The SM120 BF16-KV attention plan's autotuner knobs (``bf16_kv_attention_sm120``), in a module of their own.
+"""The BF16-KV attention plan's autotuner knobs (``bf16_kv_attention``), in a module of their own.
 
 The planner, the autotuner surface (``autotune.config_keys``, ``autotune.search_surface``), the host wrapper and the
 runtime read this one table, and this module imports nothing of the compiler, so none of them imports the planner
@@ -114,7 +114,7 @@ def normalize_bf16_kv_attention_config(
         selected = BF16_KV_ATTENTION_CONFIG_KEYS.intersection(config)
         if selected and not fix_invalid:
             raise InvalidConfig(
-                f"{', '.join(sorted(selected))}: the SM120 BF16-KV attention knobs need a proved attention kernel"
+                f"{', '.join(sorted(selected))}: the BF16-KV attention knobs need a proved attention kernel"
             )
         for key in selected:
             config.pop(key)

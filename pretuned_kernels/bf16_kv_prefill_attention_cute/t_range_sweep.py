@@ -4,7 +4,7 @@ Check and redo the T-range table of the runtime-length BF16-KV attention entry
 configs.
 
 ``sweep`` runs on one GPU: for each layer kind (``POOLS``) it times each of the
-twelve ``CANDIDATES`` (the SM120 BF16-KV attention plan's knobs) as the entry's
+twelve ``CANDIDATES`` (the BF16-KV attention plan's knobs) as the entry's
 runtime-length kernel (``dynamic_kernel``) at every T of ``TS`` and every
 history of ``HISTORIES``, each output checked against the fp32 reference first
 (relative error below the entry's ``TOLERANCE``), with
@@ -323,7 +323,7 @@ def render(
     method = (
         "the config of each range of T, ranges in ascending T. The block sizes are"
         " ignored while the plan is taken: they size the lowering it displaces."
-        f" Each config is one of {len(CANDIDATES)} sets of the SM120 BF16-KV attention plan's"
+        f" Each config is one of {len(CANDIDATES)} sets of the BF16-KV attention plan's"
         " knobs (keys per block, newest keys first, warps, CTAs per SM, tail"
         " split). A config's regret at a point is its time over the best"
         " candidate's there; the points of a range are T ="

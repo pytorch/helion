@@ -33,7 +33,7 @@ loads of ``seq_info`` and the rows of the segment (``r < q_len``) in the mask.  
 exactly ``[H_kv, S, Lq]`` (``[H_kv, Lq]`` in the earlier spelling) from 0 with one kv head and one segment per
 program, and the output must be a fresh allocation (the source's ``torch.zeros_like(q)``) or a kernel argument, its
 storage disjoint from the inputs'.  The plan then replaces the root
-with one launch of the standalone CuTe-DSL kernel (``sm120_bf16_kv_attention_runtime``): mma.sync bf16 with the 16 q
+with one launch of the standalone CuTe-DSL kernel (``bf16_kv_attention_runtime``): mma.sync bf16 with the 16 q
 heads of a kv head as the M rows, one query position per warp, the K and V rows of a CTA's positions' key blocks
 staged through shared memory, each row computed over exactly its visible keys.
 
@@ -57,14 +57,14 @@ is the segmented source over a flat history with each K and V tile decoded from 
 ``uint8 [LK, C, Hkv, D/2 + D/8]`` storage inputs (``_q4_layout_holds``).  Its match has ``kv_format``
 ``KV_FORMAT_Q4_GS32_ZPF16``, the codes views as ``k`` and ``v`` and the scales and offsets views beside them; its
 launch takes the codes views only, reads each row's pairs 64 bytes past its codes, and decodes each block's packed
-rows into the BF16 tiles the compute reads (``sm120_bf16_kv_attention_runtime``'s ``Q4``), the values the rows hold,
+rows into the BF16 tiles the compute reads (``bf16_kv_attention_runtime``'s ``Q4``), the values the rows hold,
 bit for bit, so the output is the BF16 plan's over the decoded pool.  A binding keys the views' sizes and strides, not
 their storage offsets: the generated host code checks, before every launch, that the scales and offsets views start
 where the launch reads the pairs, and stages a storage whose codes are not 16-byte aligned whole
 (``helion.runtime.cute.q4_kv_views``, ``_check_q4_kv_views_in_host_code``), into host variables of the compiler's
 own.  The scales and offsets views are not
 launch operands, so a caller that lowers the call into a graph (ExecuTorch) computes no dtype view there.
-``q4_kv_attention_sm120.plan_q4_kv_attention_sm120`` is that plan.
+``q4_kv_attention.plan_q4_kv_attention`` is that plan.
 
 It serves a global layer's NVFP4 pool the same way (``kv_format`` ``KV_FORMAT_NVFP4``):
 ``helion._testing.nvfp4_pool_attention.nvfp4_pool_prefill_attention`` decodes each tile from ``uint8 [LK, C, Hkv,
@@ -72,7 +72,7 @@ D/2 + D/16]`` rows, D/2 bytes of E2M1 codes then D/16 E4M3 scales (``nvfp4_pool_
 ``_Nvfp4Proof``); the match has the codes views as ``k`` and ``v`` and the float8_e4m3fn scales views as ``ks`` and
 ``vs``; the launch reads each row's scales 64 bytes past its codes, in 8-byte packets (a row's kv heads lie 72 bytes
 apart), and the host code checks the four views (``checked_nvfp4_kv_views``).
-``nvfp4_pool_attention_sm120.plan_nvfp4_pool_attention_sm120`` is that plan.
+``nvfp4_pool_attention.plan_nvfp4_pool_attention`` is that plan.
 
 The caller keeps the positions below 2^30, ``col`` in ``[0, C)``, every segment's rows ``[q_start, q_start + q_len)``
 within ``[0, Lq)`` and disjoint from the others' (``sdpa_varlen``'s contract: the runtime writes such a ``seq_info``).
@@ -148,15 +148,15 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 _aten = torch.ops.aten
 
-BF16_KV_ATTENTION_KIND = "bf16_kv_attention_sm120"
+BF16_KV_ATTENTION_KIND = "bf16_kv_attention"
 # The compute capabilities the plan matches a BF16 pool on (``kv_attention_candidate``): SM120 and, from the same
 # runtime (cp.async, bf16 mma.sync, cvt.rn.bf16x2: sm_80 instructions), SM89.  The packed pools' spellings stay
 # SM120's: their chunk decodes use sm_100 instructions (the q4_gs32_zpf16 decode's ``add.f32.f16``, the NVFP4
 # decode's ``cvt.rn.f16x2.e2m1x2``).
 PLAN_CAPABILITIES = ((12, 0), (8, 9))
 _ROLES = ("k", "v", "q", "info", "out")
-# Host tensors of the q4_gs32_zpf16 pool's spelling (``q4_kv_attention_sm120``): the codes, scales and offsets views of
-# the K and V storage in place of the BF16 pool's K and V; and of the NVFP4 pool's (``nvfp4_pool_attention_sm120``):
+# Host tensors of the q4_gs32_zpf16 pool's spelling (``q4_kv_attention``): the codes, scales and offsets views of
+# the K and V storage in place of the BF16 pool's K and V; and of the NVFP4 pool's (``nvfp4_pool_attention``):
 # the codes and scales views.  ``Bf16KvAttentionMatch.kv_format`` (``KV_FORMAT_*``): the pool's storage format.
 _Q4_ROLES = ("kc", "ks", "ko", "vc", "vs", "vo", "q", "info", "out")
 _NVFP4_ROLES = ("kc", "ks", "vc", "vs", "q", "info", "out")
@@ -415,7 +415,7 @@ def _offset_from_base(x: torch.Tensor, base: torch.Tensor) -> int | None:
     offset static) is at the offset it was traced at, which the binding does not key, so the difference is the one the
     source's views give there; the host code checks it in every call (``_check_q4_kv_views_in_host_code``), and the
     binding is probed again with such inputs at symbolic storage offsets, where it is an expression in them as above
-    (``q4_kv_attention_sm120.check_q4_views_follow_their_storage``)."""
+    (``q4_kv_attention.check_q4_views_follow_their_storage``)."""
     rel = x.storage_offset() * x.element_size() - base.storage_offset()
     if isinstance(rel, int):
         return rel
@@ -575,7 +575,7 @@ class Bf16KvAttentionMatch:
     # first row only, a segment that starts at row 0 and whose launch also writes the rows past it (zeros)
     segmented: bool
     # the storage: KV_FORMAT_BF16 (``k`` / ``v`` the pool views above), KV_FORMAT_Q4_GS32_ZPF16
-    # (``q4_kv_attention_sm120``) or KV_FORMAT_NVFP4 (``nvfp4_pool_attention_sm120``): for the packed formats ``k`` /
+    # (``q4_kv_attention``) or KV_FORMAT_NVFP4 (``nvfp4_pool_attention``): for the packed formats ``k`` /
     # ``v`` the codes views ``uint8 [LK * C, Hkv, D/2]`` of the packed storage
     kv_format: int = 0
     # the views the host code checks against the codes views (not launch operands): q4_gs32_zpf16's scales and offsets
@@ -595,7 +595,7 @@ class Bf16KvAttentionMatch:
         }
 
 
-def match_bf16_kv_attention_sm120(
+def match_bf16_kv_attention(
     device_ir: DeviceIR,
 ) -> Bf16KvAttentionMatch | None:
     env = CompileEnvironment.current()
@@ -606,7 +606,7 @@ def match_bf16_kv_attention_sm120(
     try:
         proof, sliding = _prove_source(device_ir)
     except MatchFailure as error:
-        # the packed pools' spellings of the source (``q4_kv_attention_sm120``, ``nvfp4_pool_attention_sm120``)
+        # the packed pools' spellings of the source (``q4_kv_attention``, ``nvfp4_pool_attention``)
         failures = [f"not the BF16-KV attention source: {error}"]
         proved = None
         for fmt, prove, fmt_roles in (
@@ -914,9 +914,9 @@ def _private_outputs(match: Bf16KvAttentionMatch, *, bound: bool) -> bool:
     return private_outputs(match.tensors(), _OUTPUT_ROLES, bound=bound)
 
 
-def expose_bf16_kv_attention_sm120(device_ir: DeviceIR) -> bool:
+def expose_bf16_kv_attention(device_ir: DeviceIR) -> bool:
     env = CompileEnvironment.current()
-    match = match_bf16_kv_attention_sm120(device_ir)
+    match = match_bf16_kv_attention(device_ir)
     if match is not None and not _private_outputs(match, bound=False):
         log.debug(
             "the output is not a fresh allocation or argument disjoint from the inputs"
@@ -945,7 +945,7 @@ class Bf16KvAttentionPlan:
     fast_math: bool
 
 
-def plan_bf16_kv_attention_sm120(
+def plan_bf16_kv_attention(
     graphs: Sequence[GraphInfo],
 ) -> Bf16KvAttentionPlan | None:
     """The whole-root plan of a proved attention, when the binding's exact input sizes and strides hold in every
@@ -1070,7 +1070,7 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
 __all__ = [
     "BF16_KV_ATTENTION_CHOICES",
     "codegen_bf16_kv_attention",
-    "expose_bf16_kv_attention_sm120",
-    "match_bf16_kv_attention_sm120",
-    "plan_bf16_kv_attention_sm120",
+    "expose_bf16_kv_attention",
+    "match_bf16_kv_attention",
+    "plan_bf16_kv_attention",
 ]
