@@ -1326,6 +1326,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         if not spec.tcgen05.search_enabled or state.device_sm_count <= 0:
             return None
         if not spec.tcgen05.matmul_operands_tma_provable:
+            if state.prologue_active and state.swap_ab and not state.kernel_has_atomics:
+                decode_pro = seeds.swapped_decode_prologue_seed_configs(state)
+                if decode_pro:
+                    return Config(**_promoted_values(decode_pro[0]))
             if state.cp_async_a_provable:
                 return cls._cp_async_a_default(env)
             small = cls._small_matrix_batch_default(env)
@@ -1356,6 +1360,25 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         if extents is None or not all(isinstance(v, int) and v > 0 for v in extents):
             return None
         m, n, k = cast("tuple[int, int, int]", extents)
+        decode_pro = seeds.swapped_decode_prologue_seed_configs(state)
+        if decode_pro:
+            return Config(**_promoted_values(decode_pro[0]))
+        if state.prologue_active and state.prologue_raw_mode in (
+            "tma_shifted",
+            "compact_tma",
+            "ldg",
+        ):
+            pro_seeds = seeds._prologue_seed_configs(state)
+            if pro_seeds:
+                pref = next(
+                    (
+                        s
+                        for s in pro_seeds
+                        if s.config.get("block_sizes") == [256, 256, 64]
+                    ),
+                    pro_seeds[0],
+                )
+                return Config(**_promoted_values(pref))
         unit_n = seeds.batched_unit_n_seed_configs(state)
         if unit_n:
             # A batched single column (a decode bmm computed transposed): its
@@ -1373,6 +1396,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             and (min(m, n) < 128 or k % 64 or m % 64 or n % 32)
             and not small_grid
         ):
+            if state.prologue_active and radix is None:
+                pro_seeds = seeds._prologue_seed_configs(state)
+                if pro_seeds:
+                    return Config(**_promoted_values(pro_seeds[0]))
             # A head merge fused into a batched store renders from a one-CTA
             # tile's store boxes (the 128-row pairs' epilogue subtiles do
             # not; the direct-entry 256x256 pair, when its seed takes a
@@ -1383,6 +1410,19 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # 64 over whole tiles).
             return cls._narrow_batched_default(env, m, n, k, radix)
         if small_grid:
+            if state.prologue_active:
+                for candidate_seed in (
+                    *seeds._prologue_seed_configs(state),
+                    *seeds.autotune_seed_configs(state),
+                ):
+                    cand_view = _promotable_seed_view(state, candidate_seed.config)
+                    if cand_view is None:
+                        continue
+                    cand_blocks, _cmi, _cni, cki = cand_view
+                    cand_bk = cast("int", cand_blocks[cki])
+                    if k % cand_bk == 0:
+                        return Config(**_promoted_values(candidate_seed))
+                return None
             # Fewer 128x128 tiles than SMs: the 128-row pair with the fewest
             # waves, then the most CTAs (``_small_grid_pair_default``); where
             # no pair serves, the persistent one-CTA tile of a skinny GEMM

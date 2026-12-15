@@ -811,6 +811,12 @@ class Backend(abc.ABC):
         return self.binds_inductor_call_facts
 
     @property
+    def isolates_unaligned_lowering_binds(self) -> bool:
+        """Whether Inductor lowering binds with an unaligned example input
+        must run isolated rather than sharing the kernel's eager bind cache."""
+        return False
+
+    @property
     def supports_inductor_fusion(self) -> bool:
         """Whether generated kernels apply Inductor's prologue/epilogue hooks.
 
@@ -3619,6 +3625,16 @@ class Backend(abc.ABC):
         Called from ``BoundKernel.__init__`` after its ``CompileEnvironment``
         exists and before the host function is traced; ``rewrite_ast`` is the
         bind's flag of the same name.
+        """
+        return None
+
+    def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        """Check a traced binding against ``args``, outside its compile environment.
+
+        Called once at the end of ``BoundKernel.__init__``, after the host
+        function is traced and the compiler seeds are generated, with no compile
+        environment active (a check may bind the kernel again in an environment of
+        its own); it may raise to refuse the binding.
         """
         return None
 

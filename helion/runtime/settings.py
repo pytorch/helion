@@ -1174,15 +1174,18 @@ class Settings(_Settings):
         ),
         "cute_stage_unaligned_operands": (
             "If True (the default), the CuTe backend copies a static-shape "
-            "matmul operand whose outer strides are not 16-byte multiples "
-            "(e.g. odd-sized bf16 rows; a misaligned base offset is not "
-            "visible to the pass) into a padded row-major buffer on the host "
-            "before the launch, so the tcgen05 pipeline keeps its TMA "
-            "producers instead of the scalar shared-memory producers; an "
-            "M-major A of a GEMM at most 256 wide stays in place for the "
-            "flat one-CTA kernel's cp.async producer instead. Set False "
-            "(HELION_CUTE_STAGE_UNALIGNED_OPERANDS=0) to run such operands "
-            "in place."
+            "matmul operand that fails the TensorMap alignment rule — outer "
+            "strides not 16-byte multiples (e.g. odd-sized bf16 rows), "
+            "non-unit inner strides (e.g. x[:, ::2]), or a concrete bound "
+            "base pointer off a 16-byte boundary (e.g. x[:, 1:], skipped "
+            "under Dynamo capture / Inductor lowering and for dtypes without "
+            "a vec-alignment specialization) — into a padded row-major buffer "
+            "on the host before the launch, so the tcgen05 pipeline keeps its "
+            "TMA producers instead of the scalar shared-memory producers; an "
+            "M-major A of a GEMM at most 256 wide stays in place for the flat "
+            "one-CTA kernel's cp.async producer instead. Set False "
+            "(HELION_CUTE_STAGE_UNALIGNED_OPERANDS=0) to run such operands in "
+            "place."
         ),
         "cute_flat_edge_tma": (
             "If True (the default), flat one-CTA tcgen05 matmul kernels load "

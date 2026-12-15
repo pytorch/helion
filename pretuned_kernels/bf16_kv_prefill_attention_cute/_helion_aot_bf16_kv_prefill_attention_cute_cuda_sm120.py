@@ -2,7 +2,7 @@
 Pretuned configs for the BF16-KV pool prefill attention ``bf16_kv_prefill_attention_cute`` (Helion CuTe backend).
 Backend: explicit per-shape table (tuned (layer kind, Lq, rows, H_kv) -> config)
 
-Every config takes the whole-root SM120 BF16-KV attention plan (``bf16_kv_attention_sm120``), which picks its own
+Every config takes the whole-root BF16-KV attention plan (``bf16_kv_attention``), which picks its own
 launch from its knobs: the other entries (block sizes, the generic CuTe lowering's keys) only size the lowering it
 displaces.  The configs are stored normalized on the modelled RTX 5090.  The plan's knobs are at their defaults (32
 keys per block, newest keys first, 4 warps and 3 CTAs per SM) except ``cute_bf16_kv_attn_tail``, the position groups

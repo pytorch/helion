@@ -1,4 +1,4 @@
-"""SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``): the structural proof, the whole-root plan and
+"""BF16-KV pool prefill attention (``bf16_kv_attention``): the structural proof, the whole-root plan and
 the CuTe-DSL runtime.
 
 The source, ``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention``, attends a packed step of sequences over
@@ -9,9 +9,11 @@ CPU tests bind them for a modelled RTX 5090 (capability 12.0): both layer kinds
 over several pool, ring, column and window sizes take the plan with the constants of their shapes, and kernels that
 differ from the source in one captured scalar, the positions or the segment they read, the pool addressing, the
 softmax base, the masks, the root grid or the head tile are not proved; the knobs of the lowering the plan displaces
-collapse to their defaults.  The CPU tests also compile the kernels the GPU tests run for sm_120a without a device.
-The GPU tests (SM120, and SM100, where the kernels bind as for SM120 and the plan's runtime, which has no SM120-only
-instruction, compiles for the device) compare the plan with an fp32 reference of ``triton::sdpa_varlen``'s semantics
+collapse to their defaults.  A modelled RTX 4090 (capability 8.9) takes the plan too, as its runtime's cp.async,
+bf16 ``mma.sync`` and ``cvt.rn.bf16x2`` are sm_80 instructions; other capabilities do not.  The CPU tests also compile
+the kernels the GPU tests run for sm_120a without a device.
+The GPU tests (SM120, SM89, and SM100, where the kernels bind as for SM120 and the plan's runtime, which has no
+SM120-only instruction, compiles for the device) compare the plan with an fp32 reference of ``triton::sdpa_varlen``'s semantics
 and with eager Helion, at the model's shapes too (Lq 4096, a 6143-slot ring for window 2048, a flat history of
 16384), and run one compiled kernel at several positions, columns and segment lengths, and over packed steps of several
 segments; the two spellings give the same bits on a step of one segment; the pool rows that hold no
@@ -38,14 +40,18 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.bf16_kv_attention import BF16_KV_ATTENTION_KIND
 from helion._compiler.cute.bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
+from helion._compiler.cute.bf16_kv_attention_config import KV_FORMAT_BF16
 from helion._compiler.cute.bf16_kv_attention_config import bf16_kv_attention_knobs
 from helion._compiler.cute.bf16_kv_attention_config import (
     normalize_bf16_kv_attention_config,
 )
-from helion._compiler.cute.bf16_kv_attention_sm120 import BF16_KV_ATTENTION_KIND
+from helion._compiler.cute.target_facts import RTX5090
+from helion._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
 from helion._testing import DEVICE
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfFn
 from helion._testing.bf16_kv_attention import bf16_kv_attention_args
@@ -57,11 +63,12 @@ from helion._testing.bf16_kv_attention import bf16_kv_prefill_attention_one_segm
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_sm120_offline
-from helion._testing.cute_sm120 import not_sm100_or_sm120
+from helion._testing.cute_sm120 import not_sm89_sm100_or_sm120
+from helion._testing.cute_sm120 import sm89_render_target
 from helion._testing.cute_sm120 import sm100_as_sm120
 from helion._testing.cute_sm120 import sm120_render_target
 from helion.autotuner.config_generation import ConfigGeneration
-from helion.runtime.cute.host_wrappers.bf16_kv_attention_sm120 import (
+from helion.runtime.cute.host_wrappers.bf16_kv_attention import (
     bf16_kv_attention_host_call,
 )
 
@@ -179,6 +186,32 @@ def test_both_spellings_take_the_plan(dynamic: bool) -> None:
             (plan,) = _plans(bound.to_code(bound.config_spec.default_config()))
         assert (plan["segments"], plan["segmented"]) == (32, segmented)
         assert plan["lq"] == (None if dynamic else 256)
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "runtime_length"])
+def test_sm89_takes_the_plan(dynamic: bool) -> None:
+    args = bf16_kv_attention_args(256, 1000, 256, 1024, segments=4)
+    with sm89_render_target():
+        kernel = (_dynamic_kernel if dynamic else _kernel)(autotune_effort="none")
+        bound = kernel._bind_isolated(args)
+        assert bound.config_spec.cute_bf16_kv_attention_available
+        (plan,) = _plans(bound.to_code(bound.config_spec.default_config()))
+    assert (plan["kv_format"], plan["window"], plan["segments"]) == (
+        KV_FORMAT_BF16,
+        256,
+        4,
+    )
+    assert plan["lq"] == (None if dynamic else 256)
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (9, 0)])
+def test_other_capabilities_are_not_proved(capability: tuple[int, int]) -> None:
+    args = bf16_kv_attention_args(256, 1000, 0, 1024)
+    with cpu_render_target(
+        RTX5090, capability=capability, smem_budget_bytes=SM12X_MAX_SMEM_PER_BLOCK
+    ):
+        bound = _kernel(autotune_effort="none")._bind_isolated(args)
+        assert not bound.config_spec.cute_bf16_kv_attention_available
 
 
 def _tensor_only(
@@ -509,9 +542,7 @@ def test_runtime_length_needs_a_fresh_output(
     # fixes: the runtime-length launch takes only the source's fresh output.  The dynamic variant keys the output's
     # other dims and gives it the query's length, so the freshness check is what refuses it.  With
     # static_shapes=True the binding keys the output's exact layout, and the plan takes such an output.
-    caplog.set_level(
-        logging.DEBUG, logger="helion._compiler.cute.bf16_kv_attention_sm120"
-    )
+    caplog.set_level(logging.DEBUG, logger="helion._compiler.cute.bf16_kv_attention")
     args = bf16_kv_attention_args(256, 1000, 256, 1024)
     out = torch.empty(2, 16, 256, 128, dtype=torch.bfloat16)
     argument_output = (
@@ -843,7 +874,7 @@ _Case = tuple[tuple[int, int, int, int], int, bool, int, bool, int, int | None]
 
 
 @pytest.mark.cuda
-@skipIfFn(not_sm100_or_sm120, reason="needs SM120 or SM100 hardware")
+@skipIfFn(not_sm89_sm100_or_sm120, reason="needs SM120, SM100 or SM89 hardware")
 @onlyBackends(["cute"])
 class TestBf16KvAttentionSm120(TestCase):
     def setUp(self) -> None:

@@ -1393,6 +1393,12 @@ TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
 # cluster is gang-scheduled, so a CTA that waits for its peers' partials
 # never waits on a CTA that has not started.
 TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
+# Dedicated transform-warp count (4 or 8) for unified operand-A / operand-B
+# pointwise and weight-dequant prologues.
+TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY = "tcgen05_prologue_xform_warps"
+TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES: tuple[int, ...] = (4, 8)
+# Upper M bound for bind-time swap-AB on decode operand prologues (1 <= M <= 32).
+TCGEN05_PROLOGUE_SWAP_AB_MAX_M = 32
 # The splits a one-CTA K-split cluster takes: power-of-two cluster sizes up to
 # SM100's 16-CTA cluster (non-portable above 8, enabled by the CuTe launcher).
 TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES: tuple[int, ...] = (2, 4, 8, 16)
@@ -3101,3 +3107,34 @@ def tcgen05_col_reduction_exchange_bytes(bn: int, col_sink_count: int) -> int:
     1024-byte base buffer.
     """
     return max(TCGEN05_COL_REDUCTION_EXCHANGE_BYTES, 4 * bn * 4 * col_sink_count)
+
+
+# Named barrier ids 8 and 9 sync the 1 or 2 transform warpgroups in coop_n=2
+# (disjoint from TMEM=1, epi=2, pipe_init=3, row_union=4, clc=5, split_k=7, and
+# multi-group epi barriers 6..9 since coop_n=2 requires epi_warp_groups=1 and
+# split_k=1).
+TCGEN05_PROLOGUE_XFORM_BARRIER_ID = 8
+
+
+def tcgen05_swapped_prologue_padded_n(
+    *,
+    is_swapped_prologue: bool,
+    is_two_cta: bool,
+    m: int,
+    n: int,
+    k: int,
+    bm: int,
+    bn: int,
+    bk: int,
+) -> bool:
+    """Whether a 1-CTA swapped decode prologue tile covers a narrow N extent
+    (``0 < n < bn`` with ``bn in (8, 16, 32)``) via zero-filled TMA loads and
+    hardware-clipped TMA D stores over whole M and K tiles."""
+    return (
+        is_swapped_prologue
+        and not is_two_cta
+        and bn in (8, 16, 32)
+        and m % bm == 0
+        and 0 < n < bn
+        and k % bk == 0
+    )

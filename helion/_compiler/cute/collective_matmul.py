@@ -252,6 +252,50 @@ def has_collective_native_seed_candidate(
     return False
 
 
+def has_register_chain_seed_candidate(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> bool:
+    """Whether ``device_ir`` has at least two accumulating contractions and
+    every accumulating contraction passes ``_k_structure_admits`` so all
+    placements can lower as collective MMA sites in a warp register chain.
+
+    Unlike ``fact_admits_collective_site``, this does not replay a non-zero
+    entry accumulator through ``_has_scalar_recipe`` (a chained K-loop's entry
+    seed comes from the preceding contraction's accumulator), while still
+    rejecting shared K-loops carrying multiple contractions (which fail
+    ``_mma_loop_is_exclusive`` and never form collective MMA sites).
+    """
+    graphs = device_ir.graphs
+    total = 0
+    for graph in graphs:
+        for node in graph.graph.nodes:
+            acc_node = _contraction_accumulator(node)
+            if acc_node is None or _contraction_operands(node) is None:
+                continue
+            total += 1
+            value = acc_node.meta.get("val")
+            k_block_id = _contraction_k_block_id(env, device_ir, node)
+            if (
+                not isinstance(value, torch.Tensor)
+                or value.dtype != torch.float32
+                or k_block_id is None
+            ):
+                return False
+            full_slice = env.block_sizes[k_block_id].reduction
+            zero_seed = _is_direct_zero_seed(graphs, node, acc_node, k_block_id)
+            if not _k_structure_admits(
+                graphs,
+                node,
+                acc_node,
+                k_block_id,
+                k_factor=1,
+                full_slice=full_slice,
+                zero_seed=zero_seed,
+            ):
+                return False
+    return total >= 2
+
+
 def _contraction_operands(node: Node) -> tuple[Node, Node] | None:
     """The A and B operands a collective marker would stage, if both are nodes."""
     operands = (

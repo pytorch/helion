@@ -25,6 +25,9 @@ from ..pipeline_smem import max_pipeline_ab_stages
 from ..pipeline_smem import one_cta_pipeline_tile_modeled
 from ..pipeline_smem import paired_pipeline_max_ab_stages
 from ..pipeline_smem import pipeline_smem_bytes
+from ..pipeline_smem import prologue_coop_n_for_shape
+from ..pipeline_smem import prologue_mbar_smem_bytes
+from ..pipeline_smem import prologue_stage_and_align_smem_bytes
 from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
@@ -263,6 +266,7 @@ def _paired_pipeline_stage_limit(
             else 0
         ),
         epilogue_layout=epilogue_layout_knob(config),
+        cluster_n=cast("int", config.get("tcgen05_cluster_n", 1)),
     )
 
 
@@ -1814,6 +1818,7 @@ def _region_arena_bytes(
                 TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
             ),
         ),
+        cluster_n=cast("int", launch.get("tcgen05_cluster_n", 1)),
     )
 
 
@@ -2730,7 +2735,9 @@ def max_ab_stages_that_fit(
     bn: int,
     bk: int,
     cluster_m: int,
+    cluster_n: int = 1,
     hard_cap: int | None = None,
+    split_k_cluster_splits: int = 1,
 ) -> int:
     """Compute maximum ab_stages that fits in per-CTA SMEM budget.
 
@@ -2785,6 +2792,43 @@ def max_ab_stages_that_fit(
         cluster_m=cluster_m,
     )
     budget_bytes = constraints.per_cta_smem_budget_bytes
+    if split_k_cluster_splits > 1:
+        budget_bytes -= tcgen05_cluster_split_k_exchange_smem_bytes(
+            bm=bm,
+            bn=bn,
+            splits=split_k_cluster_splits,
+            one_cta=(cluster_m == 1),
+        )
+    if state.prologue_active:
+        coop_n = prologue_coop_n_for_shape(
+            can_coop_n2=state.prologue_can_coop_n2,
+            is_two_cta=cluster_m == 2,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            bm=bm,
+            bk=bk,
+            bn=bn,
+            fixed_k=state.prologue_fixed_k,
+        )
+        extra_per_stage, align_slack = prologue_stage_and_align_smem_bytes(
+            prologue_active=True,
+            prologue_side=state.prologue_side,
+            prologue_raw_mode=state.prologue_raw_mode,
+            prologue_raw_itemsize=state.prologue_raw_itemsize,
+            prologue_is_packed_int4=state.prologue_is_packed_int4,
+            prologue_side_2d_modes=state.prologue_side_2d_modes,
+            prologue_side_2d_itemsizes=state.prologue_side_2d_itemsizes,
+            prologue_side_2d_sides=state.prologue_side_2d_sides,
+            input_dtype_bytes=constraints.dtype_bytes,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=cluster_m,
+            coop_n=coop_n,
+        )
+        bytes_per_stage += extra_per_stage
+        # Reserve alignment slack + prologue mbarriers up to max stage count (16).
+        budget_bytes -= align_slack + prologue_mbar_smem_bytes(16, coop_n=coop_n)
     if state.dual_b_count > 1:
         epi_m = bm // 2 if cluster_m == 2 else bm
         out_elem_bytes = constraints.output_dtype_bytes or constraints.dtype_bytes
@@ -2847,7 +2891,14 @@ def pair_ab_stage_fit(
     proof = _paired_pipeline_stage_limit(state, config)
     if proof is not None:
         return proof
-    return max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m)
+    return max_ab_stages_that_fit(
+        state,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=cluster_m,
+        cluster_n=cast("int", config.get("tcgen05_cluster_n", 1)),
+    )
 
 
 def epi_tma_ab_stage_limit(

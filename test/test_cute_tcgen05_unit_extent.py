@@ -133,6 +133,23 @@ def test_an_unpadded_tile_over_a_unit_extent_broadcasts_it() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True)
+def _batched_into_n8(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    batch, m, k = a.size()
+    for tile_b, tile_m, tile_n in hl.tile(
+        [batch, m, b.size(2)], block_size=[1, None, 8]
+    ):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        out[tile_b, tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
 def _batched_into_n16(
     a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
@@ -182,9 +199,9 @@ def _mm_row_block_of_one(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def test_a_single_column_keeps_its_scalar_lowering_off_the_padded_tile() -> None:
     """A single row or column runs the zero-filled tile only where its block
     may take that tile (a row block fixed at 1 may not; a batched N block
-    fixed at 16 may not, one fixed at 32 does) and a single column's B passes
-    the TensorMap proof of every axis (a contiguous column x.view(-1, 1) has
-    two unit strides; strides (1, 3) are 6 bytes)."""
+    fixed at 8 may not, ones fixed at 16 and 32 do) and a single column's B
+    passes the TensorMap proof of every axis (a contiguous column x.view(-1, 1)
+    has two unit strides; strides (1, 3) are 6 bytes)."""
     bound = _mm_row_block_of_one._bind_isolated((_bf16(1, 4096), _bf16(4096, 4096)))
     assert not bound.config_spec.tcgen05.search_enabled
     for column in (
@@ -199,9 +216,10 @@ def test_a_single_column_keeps_its_scalar_lowering_off_the_padded_tile() -> None
     bound = kernel._bind_isolated((_bf16(64, 128, 512), _bf16(64, 512).unsqueeze(-1)))
     assert not bound.config_spec.tcgen05.search_enabled
     args = (_bf16(64, 128, 512), _bf16(64, 1, 512).mT, _bf16(64, 128, 1))
-    bound = _batched_into_n16._bind_isolated(args)
+    bound = _batched_into_n8._bind_isolated(args)
     assert not bound.config_spec.tcgen05.search_enabled
-    bound = _batched_into_n32._bind_isolated(args)
-    assert bound.config_spec.tcgen05.search_enabled
-    code = bound.to_code(bound.config_spec.default_config())
-    assert "make_trivial_tiled_mma" in code
+    for batched_kernel in (_batched_into_n16, _batched_into_n32):
+        bound = batched_kernel._bind_isolated(args)
+        assert bound.config_spec.tcgen05.search_enabled
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "make_trivial_tiled_mma" in code

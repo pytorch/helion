@@ -93,7 +93,7 @@ _BAKING_PLAN_KINDS = frozenset(
         # metadata the plan requires: the kernel's (empty) device body reads no layout (a runtime-length launch,
         # which takes the query's length and the query's and output's strides as arguments, never bakes:
         # ``can_bake_tensor_shapes``)
-        "bf16_kv_attention_sm120",
+        "bf16_kv_attention",
         "ragged_k_sm100",
     }
 )
@@ -115,15 +115,14 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "attn_mx_scales_name",
     "attn_k_name",
     "attn_v_name",
-    # with attn_ks / attn_vs: the scales and offsets views of q4_gs32_zpf16 KV storage
-    "attn_ko_name",
-    "attn_vo_name",
     "attn_info_name",
     "attn_scale_name",
     "lhs_name",
     "rhs_name",
     "rhs2_name",
     "rhs1_name",
+    "prologue_raw_arg_name",
+    "prologue_b_raw_arg_name",
     "lhs_scale_name",
     "rhs1_scale_name",
     "row_prefix_name",
@@ -200,7 +199,7 @@ def can_bake_tensor_shapes(cg: GenerateAST) -> bool:
     lowered collective register chain, or complete static collectives."""
     state = cute_codegen_state(cg)
     if any(
-        plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("lq") is None
+        plan.get("kind") == "bf16_kv_attention" and plan.get("lq") is None
         for plan in state.wrapper_plans
     ):
         # the runtime-length BF16-KV attention launch reads the query's length and the query's and output's
@@ -451,5 +450,16 @@ def _resolve_plan_arg_positions(
             resolved["a_prologue_aux_idxs"] = [
                 launcher_arg_positions[str(name)] for name in a_prologue_aux_names
             ]
+        side_2d_entries = resolved.get("prologue_side_2d")
+        if isinstance(side_2d_entries, list):
+            resolved_sides: list[dict[str, object]] = []
+            for entry in side_2d_entries:
+                if isinstance(entry, dict):
+                    s_copy = dict(entry)
+                    arg_name = s_copy.pop("arg_name", None)
+                    if arg_name is not None:
+                        s_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
+                    resolved_sides.append(s_copy)
+            resolved["prologue_side_2d"] = resolved_sides
         resolved_plans.append(resolved)
     return resolved_plans

@@ -29,6 +29,18 @@ def plan_int_value(plan: dict[str, object], key: str) -> int:
     return value
 
 
+def plan_optional_merge_k_dims(
+    plan: dict[str, object], key: str
+) -> tuple[int, int] | None:
+    """Read an optional ``[slot_dim, k_dim]`` merged-K pair from a wrapper plan."""
+    value = plan.get(key)
+    if value is None:
+        return None
+    assert isinstance(value, (list, tuple)) and len(value) == 2
+    assert type(value[0]) is int and type(value[1]) is int
+    return (int(value[0]), int(value[1]))
+
+
 def plan_str_value(plan: dict[str, object], key: str) -> str:
     value = plan[key]
     assert isinstance(value, str)
@@ -179,6 +191,13 @@ class Tcgen05StaticTensorMap:
         ]
         | None
     ) = None
+    # Minimum required sizes per tensor dim ``(dim, min_size)`` for views that
+    # bake compile-time extents (e.g. ``lhs_hier_k_view`` / ``rhs_hier_k_view``).
+    hier_min_sizes: tuple[tuple[int, int], ...] = ()
+    # Matrix dim indices checked against ``extents`` (default trailing two dims;
+    # ``(0, 2)`` when a rank-3 batched destination places its batch axis at dim 1).
+    extent_dims: tuple[int, int] = (-2, -1)
+    merge_k_dims: tuple[int, int] | None = None
 
     def refuse_unless_described(
         self,
@@ -339,20 +358,68 @@ class Tcgen05StaticTensorMap:
                     "and 16-byte-aligned outer stride",
                 )
             return
+        if self.merge_k_dims is not None:
+            slot_dim, k_dim = self.merge_k_dims
+            if (
+                len(layout) != self.rank
+                or not (0 <= slot_dim < self.rank)
+                or not (0 <= k_dim < self.rank)
+                or slot_dim == k_dim
+                or layout[slot_dim][0] != 2
+                or layout[slot_dim][2] != layout[k_dim][0] * layout[k_dim][2]
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"tcgen05 {self.maps} paired-K TensorMaps require a rank-{self.rank} "
+                    f"tensor with size-2 slot axis {slot_dim} contiguous with K axis {k_dim}",
+                )
+            merged_layout = tuple(
+                (layout[slot_dim][0] * size, unit, stride_bytes)
+                if d == k_dim
+                else (size, unit, stride_bytes)
+                for d, (size, unit, stride_bytes) in enumerate(layout)
+                if d != slot_dim
+            )
+            adj_contig = (
+                self.contiguous - 1 if self.contiguous > slot_dim else self.contiguous
+            )
+            if not Tcgen05StaticTensorMap(
+                self.maps, self.index, adj_contig, self.rank - 1
+            )._takes(alignment, merged_layout, baked):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"tcgen05 {self.maps} paired-K TensorMaps require a contiguous "
+                    f"axis {self.contiguous} and 16-byte-aligned non-contiguous strides",
+                )
+            return
         if not self._takes(alignment, layout, baked):
             raise exc.BackendUnsupported(
                 "cute",
                 f"tcgen05 {self.maps} TensorMaps require the binding's contiguous "
                 "axis and 16-byte-aligned outer strides",
             )
-        if self.extents is not None and any(
-            size < fewest for size, fewest in zip(sizes[-2:], self.extents, strict=True)
+        if self.extents is not None:
+            actual_extents = (
+                sizes[self.extent_dims[0]],
+                sizes[self.extent_dims[1]],
+            )
+            if any(
+                size < fewest
+                for size, fewest in zip(actual_extents, self.extents, strict=True)
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"tcgen05 {self.maps} TensorMaps over a destination larger than "
+                    f"the GEMM require one that holds the GEMM's {self.extents} rows "
+                    f"and columns, not {actual_extents}",
+                )
+        if self.hier_min_sizes and any(
+            sizes[dim] < fewest for dim, fewest in self.hier_min_sizes
         ):
             raise exc.BackendUnsupported(
                 "cute",
-                f"tcgen05 {self.maps} TensorMaps over a destination larger than "
-                f"the GEMM require one that holds the GEMM's {self.extents} rows "
-                f"and columns, not {sizes[-2:]}",
+                f"tcgen05 {self.maps} hierarchical-K TensorMaps require extents "
+                f"at least {self.hier_min_sizes}, not {sizes}",
             )
         if not self._encodes(layout, baked):
             raise exc.BackendUnsupported(
@@ -426,13 +493,28 @@ def tcgen05_static_tensor_maps(
         rhs_view = _plan_order(plan, "rhs_tma_order") or (
             (1, 2, 0) if plan.get("rhs_rank3_grouped_nt") else (1, 0)
         )
+        prologue_side = plan.get("prologue_side")
+        prologue_raw_mode = plan.get("prologue_raw_mode") or "inplace"
+        skip_a = bool(plan.get("a_cp_async")) or (
+            prologue_side == "A"
+            and prologue_raw_mode in ("ldg", "row_gather", "tma_shifted")
+        )
+        skip_b = prologue_side == "B" and prologue_raw_mode in (
+            "ldg",
+            "row_gather",
+            "tma_shifted",
+        )
         operands = (
             *(
                 ()
-                if plan.get("a_cp_async")
+                if skip_a or prologue_side in ("A", "AB")
                 else (("lhs_idx", lhs_view, bool(plan.get("a_k_major", True))),)
             ),
-            ("rhs_idx", rhs_view, bool(plan.get("b_k_major"))),
+            *(
+                ()
+                if skip_b or prologue_side in ("B", "AB")
+                else (("rhs_idx", rhs_view, bool(plan.get("b_k_major"))),)
+            ),
             *(
                 (("rhs2_idx", rhs_view, bool(plan.get("b_k_major"))),)
                 if plan.get("rhs2_idx") is not None
@@ -442,11 +524,45 @@ def tcgen05_static_tensor_maps(
         slot_axis = plan.get("rhs_slot_axis")
         slot_rank = plan.get("rhs_slot_rank")
         maps: list[Tcgen05StaticTensorMap] = []
+        lhs_flat_view = plan.get("lhs_flat_view")
         rhs_flat_view = plan.get("rhs_flat_view")
+        lhs_hier_k_view = plan.get("lhs_hier_k_view")
+        rhs_hier_k_view = plan.get("rhs_hier_k_view")
         for key, view, k_major in operands:
             index = _plan_argument(plan, key)
             if index is not None:
-                if key == "rhs_idx" and isinstance(slot_axis, int):
+                hier_view = (
+                    lhs_hier_k_view
+                    if key == "lhs_idx"
+                    else rhs_hier_k_view
+                    if key == "rhs_idx"
+                    else None
+                )
+                if isinstance(hier_view, dict):
+                    staged = int(
+                        hier_view["k_in_dim"] if k_major else hier_view["mn_dim"]
+                    )
+                    min_dims: list[tuple[int, int]] = [
+                        (int(hier_view["mn_dim"]), int(hier_view["mn_size"])),
+                        (int(hier_view["k_in_dim"]), int(hier_view["k_in"])),
+                        (int(hier_view["k_out_dim"]), int(hier_view["k_out"])),
+                    ]
+                    if isinstance(hier_view.get("batch_dim"), int) and isinstance(
+                        hier_view.get("batch_size"), int
+                    ):
+                        min_dims.append(
+                            (int(hier_view["batch_dim"]), int(hier_view["batch_size"]))
+                        )
+                    maps.append(
+                        Tcgen05StaticTensorMap(
+                            "A/B",
+                            index,
+                            staged,
+                            int(hier_view["rank"]),
+                            hier_min_sizes=tuple(min_dims),
+                        )
+                    )
+                elif key == "rhs_idx" and isinstance(slot_axis, int):
                     assert isinstance(slot_rank, int), (
                         "rhs_slot_rank is required whenever rhs_slot_axis is set"
                     )
@@ -459,34 +575,60 @@ def tcgen05_static_tensor_maps(
                             rhs_slot_axis=slot_axis,
                         )
                     )
-                elif key == "rhs_idx" and isinstance(rhs_flat_view, dict):
-                    sdims = cast("Sequence[int]", rhs_flat_view["stride_dims"])
+                elif isinstance(
+                    (
+                        flat_view := (
+                            lhs_flat_view
+                            if key == "lhs_idx"
+                            else rhs_flat_view
+                            if key == "rhs_idx"
+                            else None
+                        )
+                    ),
+                    dict,
+                ):
+                    sdims = cast("Sequence[int]", flat_view["stride_dims"])
                     checks = tuple(
                         (int(c[0]), int(c[1]), int(c[2]))
                         for c in cast(
                             "Sequence[Sequence[int]]",
-                            rhs_flat_view.get("contig_checks", ()),
+                            flat_view.get("contig_checks", ()),
                         )
                     )
-                    outer_d, inner_d = int(sdims[0]), int(sdims[1])
+                    outer_d, inner_d = (
+                        (int(sdims[0]), int(sdims[1]))
+                        if k_major
+                        else (int(sdims[1]), int(sdims[0]))
+                    )
                     min_sizes = tuple(
                         int(s)
-                        for s in cast(
-                            "Sequence[int]", rhs_flat_view.get("min_sizes", ())
-                        )
+                        for s in cast("Sequence[int]", flat_view.get("min_sizes", ()))
                     )
                     maps.append(
                         Tcgen05StaticTensorMap(
                             "A/B",
                             index,
                             inner_d,
-                            int(rhs_flat_view["rank"]),
+                            int(flat_view["rank"]),
                             flat_view=(outer_d, inner_d, checks, min_sizes),
                         )
                     )
                 else:
                     staged = view[1 if k_major else 0]
-                    maps.append(Tcgen05StaticTensorMap("A/B", index, staged, len(view)))
+                    rhs_merge = (
+                        plan_optional_merge_k_dims(plan, "rhs_merge_k_dims")
+                        if key == "rhs_idx"
+                        else None
+                    )
+                    maps.append(
+                        Tcgen05StaticTensorMap(
+                            "A/B",
+                            index,
+                            staged,
+                            len(view) + (1 if rhs_merge is not None else 0),
+                            merge_k_dims=rhs_merge,
+                        )
+                    )
         # a members loop's (or 1-CTA dual-B's) own operands, one map each: its
         # B tensors (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``)
         b_staged = rhs_view[1 if plan.get("b_k_major") else 0]
@@ -517,6 +659,57 @@ def tcgen05_static_tensor_maps(
             Tcgen05StaticTensorMap("A/B", index, a_staged, len(lhs_view))
             for index in cast("Sequence[int]", plan.get("lhs_member_idxs") or ())
         )
+        if prologue_side in ("A", "B", "AB"):
+            if prologue_raw_mode not in ("ldg", "row_gather", "tma_shifted"):
+                raw_idx = _plan_argument(plan, "prologue_raw_arg_idx")
+                if raw_idx is not None:
+                    raw_order = _plan_order(plan, "prologue_raw_tma_order") or (0, 1)
+                    raw_staged = (
+                        raw_order[0]
+                        if (
+                            prologue_raw_mode == "inplace"
+                            and plan.get("prologue_raw_major") == "mn"
+                        )
+                        else raw_order[1]
+                    )
+                    raw_merge = plan_optional_merge_k_dims(
+                        plan, "prologue_raw_merge_k_dims"
+                    )
+                    maps.append(
+                        Tcgen05StaticTensorMap(
+                            "A/B",
+                            raw_idx,
+                            raw_staged,
+                            len(raw_order) + (1 if raw_merge is not None else 0),
+                            merge_k_dims=raw_merge,
+                        )
+                    )
+            if prologue_side == "AB":
+                b_raw_idx = _plan_argument(plan, "prologue_b_raw_arg_idx")
+                if b_raw_idx is not None:
+                    b_raw_order = _plan_order(plan, "prologue_b_raw_tma_order") or (
+                        0,
+                        1,
+                    )
+                    maps.append(
+                        Tcgen05StaticTensorMap(
+                            "A/B", b_raw_idx, b_raw_order[1], len(b_raw_order)
+                        )
+                    )
+            for s_entry in cast(
+                "Sequence[dict[str, object]]", plan.get("prologue_side_2d") or ()
+            ):
+                s_idx = _plan_argument(s_entry, "arg_idx")
+                if s_idx is not None:
+                    s_order = _plan_order(s_entry, "tma_order") or (0, 1)
+                    s_staged = (
+                        s_order[0]
+                        if (s_entry.get("mode") == "sw128" and s_entry.get("mn_major"))
+                        else s_order[1]
+                    )
+                    maps.append(
+                        Tcgen05StaticTensorMap("A/B", s_idx, s_staged, len(s_order))
+                    )
         return tuple(maps)
     if kind == "tcgen05_d_tma":
         # The view of ``emit_d_tma``: (M, N[, L]) of the MMA's orientation,
@@ -543,7 +736,11 @@ def tcgen05_static_tensor_maps(
                     "Sequence[Sequence[int]]", d_flat_view.get("contig_checks", ())
                 )
             )
-            outer_d, inner_d = int(sdims[0]), int(sdims[1])
+            outer_d, inner_d = (
+                (int(sdims[1]), int(sdims[0]))
+                if plan.get("d_column_major")
+                else (int(sdims[0]), int(sdims[1]))
+            )
             min_sizes = tuple(
                 int(s) for s in cast("Sequence[int]", d_flat_view.get("min_sizes", ()))
             )
@@ -584,16 +781,31 @@ def tcgen05_static_tensor_maps(
                 ),
             )
         elif plan.get("d_leading_passthrough"):
-            view = (1, 2, 0)
+            d_lp_count = int(cast("int", plan.get("d_leading_passthrough_count", 1)))
+            view = (
+                (2, 3, 1, 0)
+                if d_lp_count == 2
+                else ((0, 2, 1) if plan.get("d_batch_dim") == 1 else (1, 2, 0))
+            )
         else:
             view = (0, 1)
         along_m = nm or bool(plan.get("d_column_major"))
         # A destination larger than the GEMM, which the plan records in the
         # M,N orientation: the view stops at the GEMM's rows and columns.
         extents = cast("tuple[int, int] | None", _plan_order(plan, "d_extents"))
+        extent_dims = (
+            (0, 2)
+            if plan.get("d_leading_passthrough") and plan.get("d_batch_dim") == 1
+            else (-2, -1)
+        )
         return (
             Tcgen05StaticTensorMap(
-                "output", d_idx, view[0 if along_m else 1], len(view), extents
+                "output",
+                d_idx,
+                view[0 if along_m else 1],
+                len(view),
+                extents,
+                extent_dims=extent_dims,
             ),
         )
     if kind == "tcgen05_aux_tma":

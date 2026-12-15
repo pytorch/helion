@@ -426,7 +426,7 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "epilogue_subtile",
     }
 )
-# A proved SM120 KV-cache attention (``nvfp4_attention_sm120``, ``bf16_kv_attention_sm120``) replaces its whole root
+# A proved KV-cache attention plan (``nvfp4_attention_sm120``, ``bf16_kv_attention``) replaces its whole root
 # with one launch of a standalone runtime, which only its plan's ``cute_*_attn_*`` knobs (and the compile options)
 # change: the coordinates of the displaced lowering, its store policy included, cannot.
 _KV_ATTENTION_ROOT_LOWERING_KEYS = _CUTE_MXFP8_ROOT_LOWERING_KEYS | {
@@ -5228,7 +5228,7 @@ def _normalize_kv_attention_root_lowering(
     config_spec: ConfigSpec, config: dict[str, object]
 ) -> None:
     """Collapse the displaced lowering's choices for a proved KV-cache attention root: the plan replaces the
-    whole root (``plan_nvfp4_attention_sm120``, ``plan_bf16_kv_attention_sm120``), so they would only multiply
+    whole root (``plan_nvfp4_attention_sm120``, ``plan_bf16_kv_attention``), so they would only multiply
     configs that run one kernel."""
     if (
         config_spec.cute_nvfp4_attention_available
@@ -6776,7 +6776,7 @@ def normalize_after_defaults(
         config,
         available=config_spec.cute_bf16_kv_attention_available,
         fix_invalid=fix_invalid,
-        q4=config_spec.cute_bf16_kv_attention_q4,
+        kv_format=config_spec.cute_bf16_kv_attention_kv_format,
     )
     normalize_ragged_k_sm100_config(
         config,
@@ -8504,7 +8504,7 @@ def cute_flat_fields(
             for key, choices in NVFP4_ATTENTION_CHOICES.items()
         )
     if config_spec.cute_bf16_kv_attention_available:
-        # SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``)
+        # BF16-KV pool prefill attention (``bf16_kv_attention``)
         fields.update(
             (key, EnumFragment(choices=choices))
             for key, choices in BF16_KV_ATTENTION_CHOICES.items()

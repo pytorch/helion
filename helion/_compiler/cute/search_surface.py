@@ -77,8 +77,24 @@ def _cute_tcgen05_operands_tma_aligned(
     if not stores:
         return False
     operands = candidate.operands
+    prologue = operands.prologue
+    a_no_tma = (
+        prologue is not None
+        and prologue.side == "A"
+        and prologue.skips_standard_tma_proof
+    )
+    b_no_tma = (
+        prologue is not None
+        and prologue.side == "B"
+        and prologue.skips_standard_tma_proof
+    )
     tensors: list[torch.Tensor] = []
-    for source_fake in (operands.lhs.source_fake, operands.rhs.source_fake):
+    for skip, source_fake in (
+        (a_no_tma, operands.lhs.source_fake),
+        (b_no_tma, operands.rhs.source_fake),
+    ):
+        if skip:
+            continue
         if not isinstance(source_fake, torch.Tensor):
             return False
         tensors.append(source_fake)
@@ -112,7 +128,12 @@ def _cute_tcgen05_output_store_facts(
     return max(widths), len(stores)
 
 
-def _side_effect_reads_a_tile(device_ir: DeviceIR, matmul: torch.fx.Node) -> bool:
+def _side_effect_reads_a_tile(
+    device_ir: DeviceIR,
+    matmul: torch.fx.Node,
+    *,
+    ignored_if_nodes: frozenset[torch.fx.Node] = frozenset(),
+) -> bool:
     """Whether a retained effect needs tile coordinates across branch choices.
 
     A runtime branch can take either arm. For a configured branch, all its
@@ -189,6 +210,8 @@ def _side_effect_reads_a_tile(device_ir: DeviceIR, matmul: torch.fx.Node) -> boo
         for info in region:
             actions: set[object] = set()
             for node in info.graph.nodes:
+                if node in ignored_if_nodes:
+                    continue
                 if children := control_flow_child_graph_ids(node):
                     selectable = (
                         node.target is _tracing_ops._if and _config_picks_the_side(node)
@@ -462,6 +485,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
 
+    config_spec.tcgen05.multi_root_kernel = len(device_ir.root_ids) > 1
     register_row_schema(env, device_ir)
     indexed_sites = indexed_row_phases(env, device_ir)
     # Dependency phases are installed after static IR registration. Their real
@@ -768,6 +792,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import dual_b_base_aligned_provable
+        from .cute_mma import hier_k_max_bk
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
@@ -810,9 +835,19 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     and node in candidate.k_parts.absorbed_dots
                 ):
                     continue
+                side_store_ignored_ifs = (
+                    frozenset({candidate.operands.prologue.side_store.if_node})
+                    if (
+                        candidate.operands.prologue is not None
+                        and candidate.operands.prologue.side_store is not None
+                    )
+                    else frozenset()
+                )
                 if (
                     not candidate.operands.rhs.rhs_is_grouped
-                    and _side_effect_reads_a_tile(device_ir, node)
+                    and _side_effect_reads_a_tile(
+                        device_ir, node, ignored_if_nodes=side_store_ignored_ifs
+                    )
                     # A fragment program outside the ordinary store chains
                     # has its own ownership checks and diagnostics.
                     and analyze_tcgen05_matmul_store_chains(
@@ -891,7 +926,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # multiplies, which is what the program casts to.)
                 lhs = lhs.to(dtype=candidate.operands.lhs.mma_dtype)
                 rhs = rhs.to(dtype=candidate.operands.rhs.mma_dtype)
-                if (
+                if candidate.operands.prologue is None and (
                     candidate.operands.lhs.cast_dtype is not None
                     or candidate.operands.rhs.cast_dtype is not None
                 ):
@@ -947,7 +982,20 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         # newer persistent-only admissions skip it.
         from ..device_ir import IfGraphInfo
 
-        device_if = any(isinstance(graph, IfGraphInfo) for graph in device_ir.graphs)
+        side_store_if_gids = {
+            gid
+            for candidate, _lhs, _rhs, _node in mma_candidates
+            if candidate.operands.prologue is not None
+            and candidate.operands.prologue.side_store is not None
+            for gid in (
+                candidate.operands.prologue.side_store.if_graph_id,
+                candidate.operands.prologue.side_store.else_graph_id,
+            )
+        }
+        device_if = any(
+            isinstance(graph, IfGraphInfo) and graph.graph_id not in side_store_if_gids
+            for graph in device_ir.graphs
+        )
 
         def small_n_flags(
             candidates: list[tuple[_CuteMmaNode, torch.Tensor, torch.Tensor, object]],
@@ -975,6 +1023,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 lhs,
                 rhs,
                 has_leading_passthrough=(candidate.operands.has_leading_passthrough),
+                leading_passthrough_block_ids=(
+                    candidate.operands.leading_passthrough_block_ids
+                ),
                 contraction_under_device_if=device_if,
                 supports_small_n_role_local_tma=flags[0],
                 supports_small_n_scalar_fallback=flags[1],
@@ -982,10 +1033,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     candidate.operands.rhs.rhs_segment_group is not None
                     or candidate.operands.rhs.rhs_packed_group is not None
                 ),
-                lhs_source=candidate.operands.lhs.source_fake,
+                lhs_source=(
+                    candidate.operands.lhs.logical_fake
+                    if candidate.operands.lhs.hier_k is not None
+                    or candidate.operands.lhs.singleton_zero_view is not None
+                    else candidate.operands.lhs.source_fake
+                ),
                 rhs_source=(
                     candidate.operands.rhs.logical_fake
                     if candidate.operands.rhs.rhs_fixed_n is not None
+                    or candidate.operands.rhs.hier_k is not None
+                    or candidate.operands.rhs.singleton_zero_view is not None
                     else candidate.operands.rhs.source_fake
                 ),
                 rhs_is_grouped=(
@@ -1014,6 +1072,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     else None
                 ),
                 allow_small_m_sibling=multi_phase_swapped,
+                override_static_k=candidate.operands.hier_k_total,
+                prologue_static_k=(
+                    candidate.operands.prologue.k_size
+                    if candidate.operands.prologue is not None
+                    and candidate.operands.prologue.k_stride_factor > 1
+                    else None
+                ),
+                swapped_prologue=(
+                    candidate.operands.swapped
+                    and candidate.operands.prologue is not None
+                ),
             )
 
         multi_phase_swapped = False
@@ -1042,7 +1111,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # the root's (M, N) order; ``enable_cute_tcgen05_search`` offers
             # it for an admitted plan of one GEMM body): it stays plain.
             should_swap = plain_plan is None or not (
-                plain_plan.warp_mma_admitted and gemm_body
+                plain_plan.warp_mma_admitted
+                and gemm_body
+                and mma_candidates[0][0].operands.prologue is None
             )
         elif (
             not one_swap_group
@@ -1111,6 +1182,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     max_search_n=fn.width,
                     max_search_m=max(search_plan.max_search_m, max_m),
                 )
+            if candidate.operands.has_hier_k and search_plan is not None:
+                k_in = candidate.operands.hier_k_inner_size
+                assert k_in is not None
+                max_hier_bk = hier_k_max_bk(
+                    k_in,
+                    candidate.operands.lhs.mma_dtype,
+                    mma_k=search_plan.mma_k,
+                    max_search_k=search_plan.max_search_k,
+                )
+                if max_hier_bk < search_plan.mma_k:
+                    search_plan = None
+                else:
+                    search_plan = dataclasses.replace(
+                        search_plan,
+                        max_search_k=min(search_plan.max_search_k, max_hier_bk),
+                    )
             if search_plan is None or not candidate.supports_tcgen05_search_plan(
                 search_plan
             ):
@@ -1259,6 +1346,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                             search_plan,
                             max_search_n=max(search_plan.max_search_n, max_widened),
                         )
+            prologue = candidate.operands.prologue
+            is_prologue = prologue is not None
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1279,10 +1368,24 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # The register-MMA family replaces the whole device
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
-                warp_mma_plain_kernel=gemm_body and not is_dual_b and not is_k_parts,
-                dense_swap_ab_plain_kernel=dense_swap_ab_plain_kernel
-                and not is_dual_b
-                and not is_k_parts,
+                warp_mma_plain_kernel=(
+                    gemm_body
+                    and not is_dual_b
+                    and not is_k_parts
+                    and (
+                        not is_prologue
+                        or (
+                            candidate.operands.prologue is not None
+                            and candidate.operands.prologue.raw_mode == "tma_shifted"
+                        )
+                    )
+                ),
+                dense_swap_ab_plain_kernel=(
+                    dense_swap_ab_plain_kernel
+                    and not is_dual_b
+                    and not is_k_parts
+                    and not is_prologue
+                ),
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
                 plain_epilogue=(
@@ -1314,6 +1417,75 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     candidate.operands.rhs.rhs_fixed_n.width
                     if candidate.operands.rhs.rhs_fixed_n is not None
                     else None
+                ),
+                prologue_side=(
+                    "AB"
+                    if candidate.operands.secondary_prologue is not None
+                    else (prologue.side if prologue is not None else None)
+                ),
+                prologue_fixed_k=(
+                    prologue.fixed_k_block_size is not None
+                    if prologue is not None
+                    else False
+                ),
+                prologue_paired_k=(
+                    prologue.paired_k is not None if prologue is not None else False
+                ),
+                prologue_paired_half_k=(
+                    prologue.paired_k.half_k
+                    if prologue is not None and prologue.paired_k is not None
+                    else 0
+                ),
+                prologue_raw_mode=(
+                    prologue.raw_mode if prologue is not None else "inplace"
+                ),
+                prologue_raw_itemsize=(
+                    prologue.raw_dtype.itemsize if prologue is not None else 2
+                ),
+                prologue_is_packed_int4=(
+                    prologue.is_packed_int4 if prologue is not None else False
+                ),
+                prologue_is_mn_major=(
+                    prologue.is_mn_major if prologue is not None else False
+                ),
+                prologue_is_batched=(
+                    prologue.is_batched if prologue is not None else False
+                ),
+                prologue_can_coop_n2=(
+                    prologue.can_coop_n2()
+                    if (
+                        prologue is not None
+                        and candidate.operands.secondary_prologue is None
+                    )
+                    else False
+                ),
+                prologue_min_bn=(
+                    16
+                    if (
+                        prologue is not None
+                        and prologue.side == "B"
+                        and prologue.raw_mode == "compact_tma"
+                        and prologue.is_mn_major
+                        and prologue.raw_dtype.itemsize == 1
+                    )
+                    else 8
+                ),
+                prologue_side_2d_modes=tuple(
+                    s.mode for p in candidate.operands.all_prologues for s in p.side_2d
+                ),
+                prologue_side_2d_itemsizes=tuple(
+                    s.raw_dtype.itemsize
+                    for p in candidate.operands.all_prologues
+                    for s in p.side_2d
+                ),
+                prologue_side_2d_sides=tuple(
+                    p.side for p in candidate.operands.all_prologues for _s in p.side_2d
+                ),
+                prologue_has_group_vecs=(
+                    bool(prologue.group_vecs) if prologue is not None else False
+                ),
+                prologue_has_side_store=(
+                    prologue.side_store is not None if prologue is not None else False
                 ),
             )
             if config_spec.tcgen05.dense_swap_ab_eligible:

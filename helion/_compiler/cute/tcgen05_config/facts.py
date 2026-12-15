@@ -2860,6 +2860,62 @@ def _config_is_two_cta_mma(
     )
 
 
+PROLOGUE_PERSISTENT_PID_REASON = "operand prologues lower on persistent schedules"
+
+
+def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:
+    """Whether static extents and per-axis block bounds admit at least one
+    persistent operand-prologue tile supported by
+    ``_tcgen05_operand_prologue_planned``."""
+    specs = _matmul_axis_specs(state)
+    ext = state.matmul_compile_time_static_extents
+    mb = state.matmul_block_ids
+    if (
+        specs is None
+        or mb is None
+        or ext is None
+        or not all(isinstance(v, int) and v > 0 for v in ext)
+    ):
+        return False
+    _m_dim, _n_dim, k_dim = cast("tuple[int, int, int]", ext)
+
+    def _axis_admits(axis: int, candidates: tuple[int, ...]) -> list[int]:
+        raw_idx, fixed = specs[axis]
+        if raw_idx is None:
+            return [fixed] if fixed in candidates else []
+        try:
+            blk_spec = state.config_spec.block_sizes.block_id_lookup(mb[axis])
+        except KeyError:
+            return []
+        return [v for v in candidates if blk_spec.min_size <= v <= blk_spec.max_size]
+
+    valid_ms = _axis_admits(0, (64, 128, 256))
+    if not valid_ms:
+        return False
+    n_candidates = (64, 128, 256) if valid_ms == [256] else (8, 16, 32, 64, 128, 256)
+    if not _axis_admits(1, n_candidates):
+        return False
+    if state.prologue_fixed_k:
+        fixed_bk = specs[2][1]
+        return fixed_bk in (64, 128) and (
+            state.prologue_raw_mode == "tma_shifted"
+            or (isinstance(fixed_bk, int) and k_dim % fixed_bk == 0)
+        )
+    if state.prologue_paired_k:
+        hk = state.prologue_paired_half_k
+        return (
+            hk in (32, 64)
+            and bool(_axis_admits(2, (hk,)))
+            and (state.prologue_raw_mode == "tma_shifted" or k_dim % (2 * hk) == 0)
+        )
+    valid_ks = [
+        bk
+        for bk in _axis_admits(2, (64, 128))
+        if state.prologue_raw_mode == "tma_shifted" or k_dim % bk == 0
+    ]
+    return bool(valid_ks)
+
+
 def _tcgen05_min_block_n(state: CuteTcgen05Config) -> int:
     """The narrowest N tile the tcgen05 MMA takes for the GEMM's operands.
 

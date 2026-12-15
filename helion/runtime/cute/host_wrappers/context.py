@@ -90,6 +90,26 @@ def wrapped_grouped_descriptors(
     return descriptors
 
 
+def permuted_layout_shape_stride(
+    arg_idx: int,
+    order: Sequence[int],
+    *,
+    merge_k_dims: tuple[int, int] | None = None,
+) -> tuple[str, str]:
+    """Build ``(shape, stride)`` expression strings for a permuted (and
+    optionally slot+K-merged) CuTe tensor view."""
+    shape_parts = [
+        f"arg{arg_idx}_shape{merge_k_dims[0]} * arg{arg_idx}_shape{dim}"
+        if merge_k_dims is not None and dim == merge_k_dims[1]
+        else f"arg{arg_idx}_shape{dim}"
+        for dim in order
+    ]
+    return (
+        ", ".join(shape_parts),
+        ", ".join(f"arg{arg_idx}_stride{dim}" for dim in order),
+    )
+
+
 @dataclass
 class HostWrapperContext:
     """What a host wrapper emitter appends to and reads."""
@@ -118,14 +138,16 @@ class HostWrapperContext:
         assert value is None or isinstance(value, str)
         return value
 
-    def plan_optional_order(self, key: str) -> tuple[int, ...] | None:
+    def plan_optional_order(
+        self, key: str, *, skip_dims: tuple[int, ...] = ()
+    ) -> tuple[int, ...] | None:
         value = self.plan.get(key)
         if value is None:
             return None
         assert isinstance(value, (list, tuple))
         assert all(type(dim) is int for dim in value)
         order = tuple(int(dim) for dim in value)
-        assert sorted(order) == list(range(len(order)))
+        assert sorted((*order, *skip_dims)) == list(range(len(order) + len(skip_dims)))
         return order
 
     def append_permuted_cute_tensor_view(
@@ -133,9 +155,12 @@ class HostWrapperContext:
         name: str,
         arg_idx: int,
         order: tuple[int, ...],
+        *,
+        merge_k_dims: tuple[int, int] | None = None,
     ) -> None:
-        shape = ", ".join(f"arg{arg_idx}_shape{dim}" for dim in order)
-        stride = ", ".join(f"arg{arg_idx}_stride{dim}" for dim in order)
+        shape, stride = permuted_layout_shape_stride(
+            arg_idx, order, merge_k_dims=merge_k_dims
+        )
         self.body.append(
             f"    {name} = cute.make_tensor("
             f"arg{arg_idx}.iterator, "

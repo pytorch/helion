@@ -342,6 +342,27 @@ def _analyze_native_gemm_in(
     host = device_ir.host_function
     assert host is not None
     nodes = _tcgen05_aux_detector_mma_nodes(graphs)
+    k_parts_anchor: torch.fx.Node | None = None
+    if len(nodes) > 1:
+        with ExitStack() as kstack:
+            if CompileEnvironment.has_current():
+                assert CompileEnvironment.current() is env
+            else:
+                kstack.enter_context(env)
+            kstack.enter_context(host)
+            node_set = set(nodes)
+            for n in nodes:
+                cand_k = analyze_cute_mma_node(n, device_ir=device_ir)
+                if (
+                    cand_k is not None
+                    and cand_k.k_parts is not None
+                    and cand_k.k_parts.anchor_dot is n
+                    and ({n} | set(cand_k.k_parts.absorbed_dots)) == node_set
+                ):
+                    k_parts_anchor = n
+                    break
+        if k_parts_anchor is not None:
+            nodes = [k_parts_anchor]
     if len(nodes) != 1:
         return None
     (node,) = nodes
@@ -354,11 +375,28 @@ def _analyze_native_gemm_in(
         candidate = analyze_cute_mma_node(node, device_ir=device_ir)
         if (
             candidate is None
-            or candidate.requires_accumulator_seed
+            or (
+                candidate.requires_accumulator_seed
+                and not (
+                    k_parts_anchor is not None
+                    and candidate.k_parts is not None
+                    and candidate.k_parts.anchor_dot is node
+                )
+            )
             or candidate.operands.output_block_ids
             not in {tuple(ids) for ids in device_ir.grid_block_ids}
         ):
             return None
+        if (
+            k_parts_anchor is not None
+            and candidate.k_parts is not None
+            and candidate.k_parts.anchor_dot is node
+        ):
+            shape = (
+                shape[0],
+                shape[1],
+                sum(part.k_size for part in candidate.k_parts.parts),
+            )
         stores = analyze_tcgen05_matmul_store_chains(graphs, node)
         if not stores:
             return None
@@ -432,10 +470,17 @@ def _analyze_native_gemm_in(
             # specialization, recorded after seed registration: prove it as
             # the direct-entry seed gate does, over the active runtime
             # arguments.
+            is_store_transposed = (
+                candidate.output_store_analysis is not None
+                and candidate.output_store_analysis.store_transposed
+            )
             with _host_function_tma_proof_scope(env, host):
                 owns_output_ring = all(
                     _tcgen05_tma_destination_is_legal(
-                        env, s, output_column_major=candidate.output_column_major
+                        env,
+                        s,
+                        output_column_major=candidate.output_column_major,
+                        transposed=candidate.operands.swapped or is_store_transposed,
                     )
                     for s, _ in stores
                 )
@@ -443,6 +488,7 @@ def _analyze_native_gemm_in(
                     owns_output_ring
                     and output_count == 1
                     and not candidate.operands.swapped
+                    and not is_store_transposed
                 ):
                     transposed_output_ring = _tcgen05_tma_destination_is_legal(
                         env,

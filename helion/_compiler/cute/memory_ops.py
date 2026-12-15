@@ -394,6 +394,17 @@ def _persistent_vec_alignment_prepared_guard(
     return eval(f"lambda args: {' and '.join(checks) or 'True'}", namespace)
 
 
+def dtype_has_vec_alignment_specialization(dtype: torch.dtype) -> bool:
+    """Whether ``register_persistent_vec_alignment_specializations`` keys on
+    runtime pointer alignment for tensors of ``dtype``."""
+    return (
+        dtype in _CUTE_VECTOR_DTYPES
+        or dtype in _CUTE_BYTE_PACKED_DTYPES
+        or dtype in _CUTE_PACKET_STORE_DTYPES
+        or _cute_is_unroll_dtype(dtype)
+    )
+
+
 def register_persistent_vec_alignment_specializations(
     env: CompileEnvironment,
 ) -> None:
@@ -410,12 +421,7 @@ def register_persistent_vec_alignment_specializations(
     sources = tuple(
         source
         for tensor in env.input_sources
-        if (
-            tensor.dtype in _CUTE_VECTOR_DTYPES
-            or tensor.dtype in _CUTE_BYTE_PACKED_DTYPES
-            or tensor.dtype in _CUTE_PACKET_STORE_DTYPES
-            or _cute_is_unroll_dtype(tensor.dtype)
-        )
+        if dtype_has_vec_alignment_specialization(tensor.dtype)
         and (source := env.tensor_input_source(tensor)) is not None
     )
     if not sources:
@@ -825,6 +831,39 @@ def tensor_has_specialized_stride_multiple(
         and dim < len(signature[2])
         and signature[2][dim][1] % vector_bytes == 0
     )
+
+
+def cute_tensor_base_mod16(
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+) -> int | None:
+    """Cache-key-backed ``data_ptr % 16`` residue of ``tensor``, or ``None``
+    when the base alignment is unproven (e.g. ``FakeTensor`` or dynamic stride).
+
+    Reads only ``_bound_vec_alignment_signature`` and compiler-allocation facts,
+    so the result is invariant after the example inputs are garbage-collected.
+    """
+    if not env.traced_strides_hold(tensor):
+        return None
+    owner = env.tensor_alignment_owner(tensor)
+    if owner is not None:
+        if (
+            env._binds_outer_trace_inputs
+            or env._binds_inductor_lowering
+            or env.inputs_are_graph_buffers
+            or not env.input_residues_hold_modulo(16)
+        ):
+            return None
+        source, offset_bytes = owner
+        signature = _bound_vec_alignment_signature(env, source)
+        if signature is None:
+            return None
+        return (signature[0] + offset_bytes) % 16
+    if env.tensor_storage_is_compiler_allocated(tensor):
+        offset = tensor.storage_offset()
+        if isinstance(offset, int):
+            return (offset * tensor.dtype.itemsize) % 16
+    return None
 
 
 def cute_tensor_base_is_aligned(
@@ -4559,9 +4598,12 @@ def _try_splice_tcgen05_unary_epilogue(
                 for stmt in stmts:
                     state.add_statement(stmt)
                 return ast.Constant(value=None)
+    from .aux_tensor import unwrap_terminal_transpose_2d
+
+    unwrapped_value_node, is_store_transposed = unwrap_terminal_transpose_2d(value_node)
     analyzed = analyze_tcgen05_unary_epilogue_chain(
         state,
-        value_node,
+        unwrapped_value_node,
         output_global_shape=tuple(tensor.shape),
         store_index_nodes=(
             store_tile_index_nodes(state.fx_node) if state.fx_node is not None else None
@@ -4571,6 +4613,8 @@ def _try_splice_tcgen05_unary_epilogue(
         return None
     chain, anchor = analyzed
     if not chain.steps:
+        return None
+    if is_store_transposed and chain.auxiliary_tensor_loads:
         return None
     anchor_result_var = cute_state.tcgen05.matmul_fx_node_result_vars.get(anchor)
     if anchor_result_var is None:
@@ -4594,9 +4638,10 @@ def _try_splice_tcgen05_unary_epilogue(
     # splice inside the epilogue role, so their hoisted loads are dead too;
     # left in the prologue they are global reads ahead of every role wait and
     # force ``cute_pdl`` to wait at kernel entry instead of in the roles.
-    state.codegen.allow_dead_assignments_owned_by_nodes(
-        _spliced_value_nodes(value_node, chain)
-    )
+    spliced_nodes = _spliced_value_nodes(unwrapped_value_node, chain)
+    if is_store_transposed:
+        spliced_nodes = (value_node, *spliced_nodes)
+    state.codegen.allow_dead_assignments_owned_by_nodes(spliced_nodes)
     stmts = rewritten_stmt if isinstance(rewritten_stmt, list) else [rewritten_stmt]
     for stmt in stmts:
         state.add_statement(stmt)

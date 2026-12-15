@@ -151,7 +151,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
     their allowlists are not interchangeable (for example, partial TMA tiles).
     """
     kind = str(plan.get("kind", ""))
-    if kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+    if kind == "bf16_kv_attention" and plan.get("lq") is None:
         # A runtime-length launch takes the query's length and the query's and
         # output's strides from the runtime layout parameters.
         return False
@@ -175,7 +175,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         "block_scaled_warp_mma_sm120",
         # whole-root plan over exact input metadata (a static-length one, above); its standalone launch reads no
         # device-kernel layout
-        "bf16_kv_attention_sm120",
+        "bf16_kv_attention",
         "ragged_k_sm100",
     }:
         return True
@@ -265,7 +265,7 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("attn_out_idx", "attn_mx_codes_idx"),
     ),
     # 16-byte q / K / V loads and output stores (the int32 segment table is element-aligned)
-    "bf16_kv_attention_sm120": (
+    "bf16_kv_attention": (
         ("attn_q_idx", "attn_k_idx", "attn_v_idx"),
         ("attn_out_idx",),
     ),
@@ -333,17 +333,17 @@ def _staged_operands(
             roles = (block_scaled_aligned_inputs(plan), ())
             if plan.get("tma_output") is True:
                 roles = (roles[0], ("out_idx",))
-        elif kind == "bf16_kv_attention_sm120" and plan.get("q4"):
-            # q4_gs32_zpf16 K and V are the codes views of the packed storage, whose staged copies would not keep the
-            # pairs the launch reads past each row's codes (the launch checks the codes views' alignment and their
-            # scales and offsets views); a runtime-length launch reads the query and writes the output in 16-bit
-            # units
+        elif kind == "bf16_kv_attention" and plan.get("kv_format"):
+            # a packed storage's (q4_gs32_zpf16, NVFP4) K and V are the codes views of the storage, whose staged copies
+            # would not keep the pairs or scales the launch reads past each row's codes (the host code stages an
+            # under-aligned storage whole: ``q4_kv_views.checked_q4_kv_views``, ``checked_nvfp4_kv_views``); a
+            # runtime-length launch reads the query and writes the output in 16-bit units
             roles = (
                 ((), ())
                 if plan.get("lq") is None
                 else (("attn_q_idx",), ("attn_out_idx",))
             )
-        elif kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+        elif kind == "bf16_kv_attention" and plan.get("lq") is None:
             # a runtime-length launch reads the query and writes the output in 16-bit units
             roles = (("attn_k_idx", "attn_v_idx"), ())
         elif kind == "block_scaled_warp_mma_sm120":
@@ -436,7 +436,24 @@ def _compiled_dtypes(
                 operands = "cutlass.Float32"
             lhs_dtype = plan.get("a_source_dtype") or operands
             rhs_dtype = plan.get("b_source_dtype") or operands
-            named = [(plan.get("lhs_idx"), lhs_dtype), (plan.get("rhs_idx"), rhs_dtype)]
+            named = []
+            prologue_side = plan.get("prologue_side")
+            if prologue_side not in ("A", "AB"):
+                named.append((plan.get("lhs_idx"), lhs_dtype))
+            if prologue_side not in ("B", "AB"):
+                named.append((plan.get("rhs_idx"), rhs_dtype))
+            if prologue_side in ("A", "B", "AB"):
+                raw_dt = plan.get("prologue_raw_dtype") or operands
+                named.append((plan.get("prologue_raw_arg_idx"), raw_dt))
+                if prologue_side == "AB":
+                    b_raw_dt = plan.get("prologue_b_raw_dtype") or operands
+                    named.append((plan.get("prologue_b_raw_arg_idx"), b_raw_dt))
+                for s_entry in cast(
+                    "Sequence[dict[str, object]]", plan.get("prologue_side_2d") or ()
+                ):
+                    named.append(
+                        (s_entry.get("arg_idx"), s_entry.get("raw_dtype") or operands)
+                    )
             # a members loop's own operands: its B tensors
             # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``),
             # plus 2-CTA dual-B's second B tensor (``rhs2_idx``).
@@ -621,10 +638,6 @@ class CuteLaunchDescriptor:
     staged_input_alignment: int
     fastpath_excluded: bool
     static_tensor_maps: tuple[Tcgen05StaticTensorMap, ...]
-    # The positions of the codes, scales and offsets views of each q4_gs32_zpf16 KV storage a BF16-KV attention plan
-    # reads (``q4``), with the rows (``lk * columns``) and kv heads its launch was compiled for: the launcher checks the
-    # views against them and one another, and stages an under-aligned storage, on every call.
-    q4_kv_views: tuple[tuple[int, int, int, int, int], ...] = ()
 
     @staticmethod
     def of(
@@ -731,22 +744,7 @@ class CuteLaunchDescriptor:
                 else STAGED_OPERAND_ALIGNMENT
             ),
             fastpath_excluded=any(
-                plan.get("kind") in FASTPATH_EXCLUDED_KINDS
-                # the q4 views' checks run on every call (``q4_kv_views``)
-                or (plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("q4"))
-                for plan in plans
-            ),
-            q4_kv_views=tuple(
-                (
-                    cast("int", plan[f"attn_{codes}_idx"]),
-                    cast("int", plan[f"attn_{scales}_idx"]),
-                    cast("int", plan[f"attn_{offsets}_idx"]),
-                    cast("int", plan["lk"]) * cast("int", plan["columns"]),
-                    cast("int", plan["hkv"]),
-                )
-                for plan in plans
-                if plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("q4")
-                for codes, scales, offsets in (("k", "ks", "ko"), ("v", "vs", "vo"))
+                plan.get("kind") in FASTPATH_EXCLUDED_KINDS for plan in plans
             ),
             static_tensor_maps=(
                 ()

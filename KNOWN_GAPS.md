@@ -2050,6 +2050,52 @@ these labelled lines.
   by `test_a_dynamic_capture_refuses_a_dense_matrixs_contiguity` of that
   module; none for the data pointer and for the 16 second calls.
 
+## dynamic-storage-offset-symbol-assumed-positive
+
+- Area: tracing with dynamic shapes, every backend: the symbol of a tensor
+  argument's storage offset, on PyTorch releases without
+  pytorch/pytorch#208616 (2.15 and earlier; Helion's CI tests 2.13 and 2.14).
+  Measured in PyTorch's fakeification alone (the reproducer below); that the
+  CuTe backend's q4_gs32_zpf16 KV attention proof, which reads the inputs'
+  offset symbols and their guards
+  (`bf16_kv_attention._input_offsets_free`), misses such a comparison
+  is inferred from it, not run.
+- What is wrong: with `static_shapes=False` the environment's ShapeEnv keeps
+  0 symbolic (`specialize_zero_one=False`), and PyTorch's fakeification
+  creates a storage offset's symbol with `create_symbol`'s default
+  `positive=True`. A tensor that starts its storage is traced with a symbol
+  sympy treats as positive, so a comparison of its offset with 0 folds to
+  False without a guard:
+
+  ```python
+  env = ShapeEnv(specialize_zero_one=False)
+  mode = FakeTensorMode(shape_env=env)
+  t = torch.zeros(4, 3, 2, 80, dtype=torch.uint8)  # at offset 0
+  f = mode.fake_tensor_converter.from_real_tensor(mode, t, shape_env=env, source=LocalSource("k"))
+  bool(f.storage_offset() == 0)  # False, and env.guards stays empty
+  ```
+
+  A host value that branches on `x.storage_offset() == 0` (through
+  `torch.sym_ite`, for one) takes the nonzero arm for the very tensor the
+  binding was traced with, and a proof or a key that reads the guards to
+  learn which offsets the trace covered sees none. The reproducer was run on
+  CPU with PyTorch 2.15 at the commit that adds this entry; no kernel of the
+  tests reads it. With pytorch/pytorch#208616 (nightlies from 2026-12-11) the
+  same reproducer traces the offset as the constant 0, and a nonzero offset
+  gets a symbol that admits 0, so the fold is gone there; a dynamic binding
+  then holds such a tensor's offset as a constant, as a static one does
+  (tensor-storage-property-taken-at-trace-time; the q4 plan probes those
+  bindings at symbolic offsets).
+- Since: on `main` when this entry was added.
+- Why deferred: the symbol is created inside PyTorch's
+  `_create_symbolic_sizes_strides_storage_offset`, with no argument for its
+  positivity; Helion would have to recreate every dynamic input's storage
+  offset symbol on those releases (as
+  `CompileEnvironment._at_symbolic_storage_offset` does for the q4 plan's
+  probe, with `positive=None`), and the guards and keys of every dynamic
+  binding would change with it.
+- Pinned by: none.
+
 ## python-number-taken-at-a-hint
 
 - Area: tracing of scalars, every backend: a Python conversion or
@@ -14550,7 +14596,7 @@ these labelled lines.
     when this entry was written, and the three that the SM120
     block-scaled and attention lowerings have added since,
     `block_scaled_warp_mma_sm120`, `nvfp4_attention_sm120` and
-    `bf16_kv_attention_sm120`. Those three are in none of the kind sets
+    `bf16_kv_attention`. Those three are in none of the kind sets
     whose tensors a launch compares (`TCGEN05_OPERAND_PLAN_KINDS`,
     `ATTENTION_PLAN_KINDS` and `ATTENTION_BACKWARD_PLAN_KINDS` of
     `helion/runtime/cute/launch_descriptor.py`), so the gap reaches
@@ -15439,8 +15485,9 @@ these labelled lines.
 - Area: Metal backend, masked loads that `select_masked_loads`
   (`helion/_compiler/metal/msl_ast_walker.py`) makes unconditional, in a
   kernel whose launch plans don't key on `lane_arg_relations` (no lane
-  loops, slice epilogues, kept slice positions or visible-max replays,
-  `metal_jit._MetalKernel._plan_keys_relations`), called with tensors whose
+  loops, slice epilogues, kept slice positions, visible-max replays or
+  `metal_tile_stash`, `metal_jit._MetalKernel._plan_keys_relations`),
+  called with tensors whose
   storages the call cannot prove apart: any two MPS tensors on Torch 2.9 to 2.11, which lack
   `torch._C._mps_host_alias_storage`, or a foreign `MTLBuffer` that DLPack
   hands over on later Torch.
@@ -15470,7 +15517,9 @@ these labelled lines.
   four lanes at a time as their bits" loads such buffers under their masks
   in the kernels whose launch plans key on `lane_arg_relations`; a kernel
   whose masked loads keep their slice positions keys on them ("[metal] Deal
-  slice lanes in blocks; keep a masked load's unmasked positions").
+  slice lanes in blocks; keep a masked load's unmasked positions"), and so
+  does one whose config sets `metal_tile_stash` ("[metal] Read a tile
+  loop's loads from registers in a later loop over its tiles").
 - Why deferred: the same check in every kernel keys every kernel's launch
   plan on `lane_arg_relations` (about 2 us more host time a launch on an
   M4 Pro) and changes the generated code of masked loads in kernels that

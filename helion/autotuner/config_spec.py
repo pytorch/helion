@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from typing import SupportsIndex
 
     import sympy
 
@@ -1559,11 +1560,11 @@ class ConfigSpec:
         self.cute_sm120_w4a8_predecoded = False
         # Set by DeviceIR analysis (``nvfp4_attention_sm120``): a proved NVFP4-KV prefill attention on SM120.
         self.cute_nvfp4_attention_available = False
-        # Set by DeviceIR analysis (``bf16_kv_attention_sm120``): a proved BF16-KV pool prefill attention on SM120.
+        # Set by DeviceIR analysis (``bf16_kv_attention``): a proved BF16-KV pool prefill attention on SM120 or SM89.
         self.cute_bf16_kv_attention_available = False
-        # Set with it when that attention reads q4_gs32_zpf16 storage (``q4_kv_attention_sm120``): its CTAs take more
-        # shared memory, which bounds the CTAs per SM.
-        self.cute_bf16_kv_attention_q4 = False
+        # Set with it: the storage that attention reads (``bf16_kv_attention_config.KV_FORMAT_*``); a packed one's
+        # CTAs (q4_gs32_zpf16, NVFP4) take more shared memory, which bounds the CTAs per SM.
+        self.cute_bf16_kv_attention_kv_format = 0
         self.cute_mxfp8_partition_key: str | None = None
         self.cute_proven_bounds_enabled = False
         self.cute_rng_packet_enabled = False
@@ -2733,6 +2734,10 @@ class ConfigSpec:
     def is_supported_config(self, config: Mapping[str, object]) -> bool:
         return not self.unsupported_config_keys(config)
 
+    @staticmethod
+    def _config_from_requested_values(values: dict[str, object]) -> helion.Config:
+        return helion.Config(**values)  # pyrefly: ignore[bad-argument-type]
+
     def normalized_config(
         self,
         config: helion.Config | Mapping[str, object],
@@ -2746,9 +2751,7 @@ class ConfigSpec:
         copied_values = {
             key: _copy_config_structure(value) for key, value in values.items()
         }
-        normalized = helion.Config(
-            **copied_values  # pyrefly: ignore[bad-argument-type]
-        )
+        normalized = self._config_from_requested_values(copied_values)
         self.normalize(
             normalized,
             _cute_register_tiles=_cute_register_tiles,
@@ -3276,7 +3279,20 @@ class ConfigSpec:
             config.pop("prefetch_indexing", None)
 
         if self.supports_config_key("num_warps"):
-            config.setdefault("num_warps", DEFAULT_NUM_WARPS)
+            num_warps = config.get("num_warps")
+            try:
+                warps = (
+                    DEFAULT_NUM_WARPS
+                    if num_warps is None
+                    else operator.index(cast("SupportsIndex", num_warps))
+                )
+            except TypeError:
+                warps = 0
+            if warps <= 0:
+                raise InvalidConfig(
+                    f"num_warps must be a positive integer, got {num_warps!r}"
+                )
+            config["num_warps"] = warps
         if self.supports_config_key("num_stages"):
             config.setdefault("num_stages", self._default_num_stages())
         if self.supports_config_key("host_tensor_descriptors"):

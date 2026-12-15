@@ -33,6 +33,7 @@ def _metadata(
     )
     metadata.matmul_block_ids = (matmul_root, matmul_root + 1, matmul_root + 2)
     metadata.matmul_compile_time_static_extents = None
+    metadata.prologue_active = False
     monkeypatch.setattr(
         seeds, "full_tile_direct_entry_seed_eligible", lambda state: True
     )

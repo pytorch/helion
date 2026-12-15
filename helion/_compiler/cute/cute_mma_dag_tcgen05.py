@@ -537,6 +537,10 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         or (split is not None and split.extent > TCGEN05_MAX_N)
         or any(step.loop < 0 for step in program.derived)
         or any(loop.tile_end is not None for loop in program.loops)
+        or any(
+            carry.init_frag is not None or carry.init_value is not None
+            for carry in program.carries
+        )
     ):
         # The region renderer lowers the general shapes, a single-loop
         # program whose epilogue has vector values (row sums and the vector
@@ -544,7 +548,8 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # epilogue derived values the emitter below has no place for, a
         # full-slice fragment axis wider than one tcgen05 tile, which only
         # the renderer's cluster split (``cute_mma_dag_cluster``) can hold,
-        # and the varying-bound loops (per-CTA trip counts).  Vector values
+        # the varying-bound loops (per-CTA trip counts), and fragment- or
+        # value-seeded carries (``init_frag`` / ``init_value``).  Vector values
         # inside the loop stay declined.
         from .cute_mma_dag_tcgen05_regions import region_facts
 
@@ -1107,7 +1112,9 @@ def region_iterations(
 def _ladder_for(facts: CuteMmaDagFacts, index: int) -> tuple[int, ...]:
     """The seed ladder of tunable axis ``index``: fragment rows take the
     {64, 128} M ladder, the cluster-split axis its per-CTA slices (the
-    extent over every cluster size), everything else the N ladder."""
+    extent over every cluster size), non-region non-derived non-loop fragment
+    column axes take ``(256, *TCGEN05_N_LADDER)``, and everything else takes
+    ``TCGEN05_N_LADDER``."""
     if index == facts.split_axis:
         from .cute_mma_dag import MMA_DAG_CLUSTER_CHOICES
         from .cute_mma_dag import MMA_DAG_CLUSTER_MAX
@@ -1122,6 +1129,15 @@ def _ladder_for(facts: CuteMmaDagFacts, index: int) -> tuple[int, ...]:
         )
     if any(rows == index for rows, _cols in facts.frags):
         return TCGEN05_TILE_LADDER
+    tc = facts.tcgen05
+    if (
+        tc is not None
+        and not tc.regions
+        and not tc.derived_cols
+        and facts.axes[index].kind != AXIS_LOOP
+        and any(cols == index for _rows, cols in facts.frags)
+    ):
+        return (256, *TCGEN05_N_LADDER)
     return TCGEN05_N_LADDER
 
 
@@ -1378,8 +1394,9 @@ def tcgen05_seed_configs(
     lookahead: str = MMA_DAG_LOOKAHEAD_OFF,
 ) -> list[tuple[dict[int, int], int, int]]:
     """Ranked tcgen05 ``(sizes, warps, stages)`` seeds: fragment rows from
-    the {64, 128} ladder, other tunable axes from {64, 128, 32, 16}, four
-    warps then eight, stages 8 then 4 (a tile loop: also 2 and 1, never
+    the {64, 128} ladder, non-region non-derived non-loop fragment columns
+    from {256, 64, 128, 32, 16}, other tunable axes from {64, 128, 32, 16},
+    four warps then eight, stages 8 then 4 (a tile loop: also 2 and 1, never
     deeper than its trip count).  Under ``epilogue='split'`` the seeds are
     the eight-warp configs legal for the split epilogue (empty where the
     program has no subject for it).
@@ -1985,6 +2002,10 @@ def plan_tcgen05(
     if any(route == ROUTE_DERIVED for route in routes.values()):
         # (Pass chains are tile-only derived values: never a simple program.)
         raise _decline("the single-loop emitter has no derived operand pass")
+    assert not any(
+        carry.init_frag is not None or carry.init_value is not None
+        for carry in program.carries
+    ), "fragment- and value-seeded carries must route to region_facts"
     tma: list[TmaSpec] = []
 
     def tma_spec(
@@ -2640,6 +2661,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         # ``prefetched``; every vector load keeps its global read.
         self.ring_aliases = {}
         self.ring_ready = set()
+        self.zero_init_first_dots: set[Node] = set()
         # Line indices splitting a persistent launch's render into the
         # once-per-CTA setup, the tile body and the teardown.
         self.setup_end = 0
@@ -4149,10 +4171,61 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             f"{name}[0:{self.chunk_cols(slot, chunk)}]{self.ld_offset(slot)})"
         )
 
-    def emit_carry_init(self) -> None:
+    def zero_init_skip_dots(
+        self, trip_static: int | None
+    ) -> tuple[set[int], set[Node]]:
+        """Carries of a single-iteration loop whose TMEM zero-seeding can be
+        skipped in favor of compile-time ``accumulate=False`` on step 0."""
+        if self.general_loop or trip_static != 1:
+            return set(), set()
+        program = self.program
+        loop_dots = program.dots_in("loop")
+        if not loop_dots:
+            return set(), set()
+        carry_in_slots = {
+            program.frag_slots[s.frag] for s in program.stores if s.source == "carry_in"
+        }
+        prepared_slots = {d.slot for d in loop_dots if self.prepares(d)}
+        skipped_slots: set[int] = set()
+        first_dots: set[Node] = set()
+        for carry in program.carries:
+            if (
+                carry.init is not None
+                or carry.init_frag is not None
+                or carry.init_value is not None
+            ):
+                continue
+            slot = carry.slot
+            if slot in carry_in_slots or slot in prepared_slots:
+                continue
+            first_dot: Dot | None = None
+            read_before_write = False
+            for dot in loop_dots:
+                if any(
+                    op.kind == "frag" and self.tc.tile(dot, op).source_slot == slot
+                    for op in (dot.a, dot.b)
+                ):
+                    read_before_write = True
+                    break
+                if dot.acc_slot == slot and dot.slot != slot:
+                    read_before_write = True
+                    break
+                if dot.slot == slot:
+                    if dot.acc is not None:
+                        first_dot = dot
+                    break
+            if not read_before_write and first_dot is not None:
+                skipped_slots.add(slot)
+                first_dots.add(first_dot.node)
+        return skipped_slots, first_dots
+
+    def emit_carry_init(self, skipped_slots: set[int]) -> None:
         """Seed the TMEM carries: zeros, or this thread's row of the init tile."""
+        carries = [c for c in self.program.carries if c.slot not in skipped_slots]
+        if not carries:
+            return
         with self.block("if md_epi:"):
-            for carry in self.program.carries:
+            for carry in carries:
                 slot = carry.slot
                 self.slot(slot)
                 init = carry.init
@@ -4700,8 +4773,11 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         if not persistent:
             self.emit_instr_descs()
         self.define_iteration_bases(in_loop=False)
-        self.emit_carry_init()
         begin, end, trip_static = self.loop_bounds()
+        skipped_carries, self.zero_init_first_dots = self.zero_init_skip_dots(
+            trip_static
+        )
+        self.emit_carry_init(skipped_carries)
         # Side loads of the first iteration; the loop refills them one
         # iteration ahead (dependent global loads would otherwise sit on
         # the serial chain).
@@ -5270,7 +5346,12 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 if tc.pass_warps:
                     self.emit(f"{_RT}.mbar_wait(md_pass + md_stage, md_round)")
                 for dot in loop_dots:
-                    self.emit_dot_mmas(dot, "md_stage", accumulate=dot.acc is not None)
+                    self.emit_dot_mmas(
+                        dot,
+                        "md_stage",
+                        accumulate=dot.acc is not None
+                        and dot.node not in self.zero_init_first_dots,
+                    )
                 with self.nest(f"if {_PRIMS}.elect_sync():"):
                     self.emit(
                         f"{_PRIMS}.tcgen05_commit(md_accb, group={_PRIMS}.CTAGroup.CTA_1)"
@@ -5356,7 +5437,12 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 if tc.pass_warps:
                     self.emit(f"{_RT}.mbar_wait(md_pass + md_stage, md_round)")
                 for dot in loop_dots:
-                    self.emit_dot_mmas(dot, "md_stage", accumulate=dot.acc is not None)
+                    self.emit_dot_mmas(
+                        dot,
+                        "md_stage",
+                        accumulate=dot.acc is not None
+                        and dot.node not in self.zero_init_first_dots,
+                    )
                 if tma_stores:
                     with self.nest(f"if md_tidx == {TMA_STORE_THREAD}:"):
                         self.emit_tma_stores(tma_stores, "md_parity", loop)

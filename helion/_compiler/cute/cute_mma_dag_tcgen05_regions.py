@@ -988,19 +988,9 @@ def region_live_slots(program: MmaDagProgram) -> tuple[tuple[int, ...], ...]:
     )
 
 
-def step_depends(program: MmaDagProgram, later: Dot | Derived, earlier: Dot) -> bool:
-    """Whether ``later`` reads ``earlier``'s result (through fragments,
-    accumulators or derived chains): the block builder then flushes the
-    pending batch ahead of it, so the two never share a batch."""
-    if isinstance(later, Derived):
-        pending = [*later.frags, *later.vecs]
-    else:
-        pending = [
-            operand.frag for operand in (later.a, later.b) if operand.frag is not None
-        ]
-        if later.acc_frag is not None:
-            pending.append(later.acc_frag)
-        pending.extend(later.acc_vecs)
+def _walk_depends(program: MmaDagProgram, pending: list[Node], earlier: Dot) -> bool:
+    """Whether any node in ``pending`` transitively reaches ``earlier.node``
+    through derived, reduction, or vector ops (without crossing dots)."""
     derived_by_node = {step.node: step for step in program.derived}
     reduce_by_node = {step.node: step for step in program.reduces}
     vec_by_node = {step.node: step for step in program.vec_ops}
@@ -1027,15 +1017,52 @@ def step_depends(program: MmaDagProgram, later: Dot | Derived, earlier: Dot) -> 
     return False
 
 
+def step_depends(program: MmaDagProgram, later: Dot | Derived, earlier: Dot) -> bool:
+    """Whether ``later`` reads ``earlier``'s result (through fragments,
+    accumulators or derived chains): the block builder then flushes the
+    pending batch ahead of it, so the two never share a batch."""
+    if isinstance(later, Derived):
+        pending = [*later.frags, *later.vecs]
+    else:
+        pending = [
+            operand.frag for operand in (later.a, later.b) if operand.frag is not None
+        ]
+        if later.acc_frag is not None:
+            pending.append(later.acc_frag)
+        pending.extend(later.acc_vecs)
+    return _walk_depends(program, pending, earlier)
+
+
+def _exchange_depends(program: MmaDagProgram, later: Dot, earlier: Dot) -> bool:
+    """Whether ``later`` reads ``earlier``'s result in a way that unconditionally
+    forces ``region_block_steps`` to flush the pending batch ahead of ``later``
+    under every config (operand fragments, a prepared accumulator, accumulator
+    vectors, or derived chains over ``earlier``'s fragment).
+
+    Unlike ``step_depends``, plain in-place accumulation onto an accumulator
+    (``not dot_prepares(later)``) is excluded because ``region_block_steps``
+    may issue both dots in the same MMA batch with no commit wait between them,
+    and absorbing pass-chain steps cannot remove any fragment-reading flush.
+    """
+    pending = [
+        operand.frag for operand in (later.a, later.b) if operand.frag is not None
+    ]
+    if later.acc_frag is not None and dot_prepares(later):
+        pending.append(later.acc_frag)
+    pending.extend(later.acc_vecs)
+    return _walk_depends(program, pending, earlier)
+
+
 def exchange_phases(program: MmaDagProgram) -> dict[tuple[object, ...], int]:
     """The batch phase of the exchange tiles written inside a loop body
     (tile key -> phase); tiles of different phases of one loop share their
     bytes.  A tile's exchange is written in the block of its first consumer
     dot behind the previous batch's commit wait, and read by that batch's
-    MMAs only, so two tiles may share bytes when every consumer of the
-    later one depends on every consumer of the earlier one: the later
-    exchange then runs behind the wait for the batch that read the earlier
-    tile, and the earlier tile is never read again in the iteration.  The
+    MMAs only, so two tiles may share bytes only when every consumer of the
+    later one has a batch-flushing dependency (``_exchange_depends``) on every
+    consumer of the earlier one: plain in-place accumulations into the same
+    slot can share one batch with no commit wait between them and therefore
+    keep distinct bytes.  The
     tiles are grouped in order of their first consumer: a tile that
     depends on every tile of every group opens a new phase; one that
     depends on every tile of every group but the last joins the last;
@@ -1074,7 +1101,7 @@ def exchange_phases(program: MmaDagProgram) -> dict[tuple[object, ...], int]:
 
         def after(later: tuple[object, ...], earlier: tuple[object, ...]) -> bool:
             return all(
-                step_depends(program, y, x)
+                _exchange_depends(program, y, x)
                 for x in consumers[earlier]
                 for y in consumers[later]
             )

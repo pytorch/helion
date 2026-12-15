@@ -21,6 +21,7 @@ from helion._testing import default_cute_mma_support
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import patch_target_facts
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 import helion.language as hl
@@ -245,3 +246,44 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
                 and seed["block_sizes"][2] != 128
             ]
         )
+
+    def test_declined_tcgen05_fallback_preserves_reduction_launch_dims(self) -> None:
+        """When a tcgen05-predicted config declines tcgen05 and falls back to
+        universal lowering with a root reduction, the launcher must preserve
+        the reduction thread axis instead of replacing it with root_static_dims."""
+
+        @helion.kernel(backend="cute", static_shapes=True, dot_precision="tf32")
+        def _fp32_mm_plus_f16_red(
+            d: torch.Tensor, wt: torch.Tensor, part: torch.Tensor
+        ) -> torch.Tensor:
+            m, hd = d.size()
+            _, n = wt.size()
+            out = torch.empty([m, n], dtype=d.dtype, device=d.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(hd):
+                    acc = torch.addmm(acc, d[tm, tk], wt[tk, tn])
+                s = torch.sum(part[tm, :].to(torch.float32), dim=-1)
+                out[tm, tn] = acc + s[:, None]
+            return out
+
+        with _gb300():
+            bound = cpu_bind(
+                _fp32_mm_plus_f16_red,
+                (
+                    torch.empty(256, 256, dtype=torch.float32),
+                    torch.empty(256, 256, dtype=torch.float32).T,
+                    torch.empty(256, 16, dtype=torch.float16),
+                ),
+            )
+            nt_map = {0: 8, 1: 8, 2: 1, 3: 0}
+            cfg = helion.Config(
+                block_sizes=[128, 128, 64],
+                reduction_loops=[None],
+                num_threads=[
+                    nt_map[sp.block_id] for sp in bound.config_spec.num_threads
+                ],
+            )
+            src = bound.to_code(cfg)
+        self.assertIn("warp_reduction_sum", src)
+        self.assertIn("block=(16, 8, 8)", src)

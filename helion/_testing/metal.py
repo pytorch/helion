@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 from typing import TYPE_CHECKING
+from typing import TypeVar
+from typing import overload
 from unittest import mock
 
 import torch
@@ -17,10 +20,15 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Sequence
     from types import ModuleType
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
+    from helion._compiler.metal.metal_jit import LaunchPlan
+    from helion._compiler.metal.metal_jit import _MetalKernel
     from helion.runtime.kernel import BoundKernel
+
+_T = TypeVar("_T")
 
 
 def _load(
@@ -36,20 +44,6 @@ def _load(
     args = kernel.normalize_args(*args)
     code = kernel.bind(args).to_code(config)
     return PyCodeCache.load(code, module_key), code, args
-
-
-def _compiled_msl(module: ModuleType) -> str:
-    """The MSL the generated ``module``'s Metal kernel compiled."""
-    # Imported here, on macOS: Linux CI imports the Metal test modules only to
-    # skip them, and they import metal_jit behind a darwin check.
-    from .._compiler.metal.metal_jit import _MetalKernel
-
-    (msl,) = [
-        obj.msl_source
-        for obj in vars(module).values()
-        if isinstance(obj, _MetalKernel) and obj.msl_source is not None
-    ]
-    return msl
 
 
 @helion.kernel(backend="metal", static_shapes=True, fp_contraction=False)
@@ -203,6 +197,18 @@ def msl_renderer(
     return code, render
 
 
+def direct_argument(index: int) -> Callable[[Sequence[object]], object]:
+    """A source projection of argument ``index`` that carries the index, as
+    the prepared call's projections of direct arguments do
+    (``_helion_arg_index``), for tests of prepared guard factories."""
+
+    def extract(args: Sequence[object]) -> object:  # noqa: FURB118
+        return args[index]
+
+    extract._helion_arg_index = index  # pyrefly: ignore[missing-attribute]
+    return extract
+
+
 def run_with_msl(
     kernel: helion.Kernel,
     args: tuple[object, ...],
@@ -212,12 +218,70 @@ def run_with_msl(
     """Compile and run ``kernel`` on ``args`` at ``config`` (None: as
     ``BoundKernel.to_code`` picks one, the kernel's own config if it has
     one) through the normal Helion pipeline;
-    return its result, its generated Python and the MSL it compiled.  A new
-    ``module_key`` loads a fresh module, whose MSL is generated anew."""
+    return its result, its generated Python and the MSL of the plan the
+    call dispatched, which an earlier call of the module may have compiled.
+    A new ``module_key`` loads a fresh module, whose MSL is generated anew."""
+    # Imported here, on macOS: Linux CI imports the Metal test modules only to
+    # skip them, and they import metal_jit behind a darwin check.
+    from .._compiler.metal.metal_jit import _MetalKernel
+
     module, code, args = _load(kernel, args, config, module_key)
-    result = getattr(module, kernel.fn.__name__)(*args)
+    recorded = {
+        obj: _RecordedPlans(obj._plans)
+        for obj in vars(module).values()
+        if isinstance(obj, _MetalKernel)
+    }
+    for metal_kernel, plans in recorded.items():
+        metal_kernel._plans = plans
+    try:
+        result = getattr(module, kernel.fn.__name__)(*args)
+    finally:
+        for metal_kernel, plans in recorded.items():
+            metal_kernel._plans = dict(plans)
     torch.mps.synchronize()
-    return result, code, _compiled_msl(module)
+    ((key, plans),) = [(p.key, p) for p in recorded.values() if p.key is not None]
+    return result, code, plans[key][2]
+
+
+class _RecordedPlans(dict["tuple[object, ...]", "LaunchPlan"]):
+    """A Metal kernel's plans, which note the key of the last plan a launch
+    looked up or stored: the plan that launch dispatched."""
+
+    key: tuple[object, ...] | None = None
+
+    @overload
+    def get(
+        self, key: tuple[object, ...], default: None = None, /
+    ) -> LaunchPlan | None: ...
+
+    @overload
+    def get(self, key: tuple[object, ...], default: LaunchPlan, /) -> LaunchPlan: ...
+
+    @overload
+    def get(self, key: tuple[object, ...], default: _T, /) -> LaunchPlan | _T: ...
+
+    def get(self, key: tuple[object, ...], default: object = None, /) -> object:
+        self.key = key
+        return super().get(key, default)
+
+    def __setitem__(self, key: tuple[object, ...], value: LaunchPlan, /) -> None:
+        self.key = key
+        super().__setitem__(key, value)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def subtract_row_max(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``y = x - max(x, dim=1)``: a loop over a row's tiles for its max, then
+    another, on tiles of its own block, that reads them again
+    (``tile_stash``).  ``y`` may be ``x``."""
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        mi = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            mi = torch.maximum(mi, torch.amax(x[tile_m, tile_n].float(), dim=1))
+        for tile_n in hl.tile(n):
+            y[tile_m, tile_n] = (x[tile_m, tile_n].float() - mi[:, None]).to(y.dtype)
+    return y
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -1325,3 +1389,84 @@ def w4a8_rows_args(
         torch.rand(m, generator=gen),
     )
     return tuple(a.to(device) for a in args)
+
+
+#: The block dims and runtime-scalar positions of :func:`launch_key_cases`.
+LAUNCH_KEY_DIMS = (64, 1, 1)
+LAUNCH_KEY_BY_VALUE = (3,)
+
+
+def _five_parameters(a: object, b: object, c: object, d: object, e: object) -> None:
+    """The body of :func:`flagged_launch_kernel`: five parameters, one per
+    argument of :func:`launch_key_cases` (the run facts zip the parameter
+    names with the arguments)."""
+
+
+def flagged_launch_kernel(
+    *,
+    relations: bool,
+    atomic: bool,
+    overlaps: bool,
+    visible_max: bool,
+    tiles: bool,
+    spans: bool,
+) -> _MetalKernel:
+    """A kernel whose flags, read from its body otherwise, say which facts
+    of the arguments its launch key holds (``_MetalKernel._launch_key``)."""
+    from .._compiler.metal.metal_jit import _MetalKernel
+
+    kernel = _MetalKernel(_five_parameters)
+    kernel.__dict__.update(
+        _plan_keys_relations=relations,
+        _has_atomic_add=atomic,
+        _may_replay_visible_max=visible_max,
+        _keys_spans=spans,
+    )
+    kernel._keys_overlaps = overlaps
+    kernel._keys_tiles = tiles
+    return kernel
+
+
+def launch_key_cases(device: str | torch.device) -> dict[str, tuple[object, ...]]:
+    """Launch arguments on ``device`` that a launch key tells apart: distinct
+    tensors, views of one storage that overlap and that do not, one tensor
+    twice, empty views, a parameter, with a runtime scalar at
+    :data:`LAUNCH_KEY_BY_VALUE` and baked values elsewhere."""
+    buf = torch.empty(64, device=device)
+
+    def empty(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        return torch.empty(*shape, dtype=dtype, device=device)
+
+    return {
+        "distinct": (empty(16), empty(4, 4), empty(0), 2.0, 3),
+        "overlapping views": (buf[:32], buf[16:48], empty(8), 2.0, 3),
+        "disjoint views": (buf[:32], buf[32:], buf[::2], 2.0, "baked"),
+        "one tensor twice": (buf, buf, empty(8), 1, None),
+        "empty views": (buf[:0], buf[:0], empty(8, dtype=torch.half), 2.0, 3),
+        "parameter": (torch.nn.Parameter(empty(8)), buf, buf[1:], 2.0, 3),
+    }
+
+
+def walked_launch_key(
+    kernel: _MetalKernel, args: tuple[object, ...], *, keys_runs: bool
+) -> tuple[object, ...]:
+    """``kernel``'s key for a launch of ``args`` from the walks of the
+    arguments alone, without the one pass (``metal_jit._launch_facts``)."""
+    from .._compiler.metal import metal_jit
+
+    with mock.patch.object(metal_jit, "_launch_facts", return_value=None):
+        return kernel._launch_key(
+            LAUNCH_KEY_DIMS, args, LAUNCH_KEY_BY_VALUE, keys_runs=keys_runs
+        )
+
+
+def bf16_conversions_unread(msl: str, value: str) -> bool:
+    """Whether ``msl`` converts ``value`` to bfloat through float
+    (``static_cast<bfloat>`` or a lane copy's ``helion_bf16_cast``) and never
+    widens such a conversion back to float (``metal/exact_int_bf16.py``)."""
+    names = re.findall(
+        r"auto (\w+) = (?:static_cast<bfloat>|helion_bf16_cast)\("
+        rf"static_cast<float>\({re.escape(value)}\)\);",
+        msl,
+    )
+    return bool(names) and all(f"static_cast<float>({n})" not in msl for n in names)

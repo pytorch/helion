@@ -1,9 +1,8 @@
 """pretuned_kernels/dist_moe: a call finds its stored binding, and every stored
 binding binds on the CPU with its settings and config.
 
-The tables hold 362 bindings of the 59 kernels (``helion.dist_moe._bindings``).  A
-bind is rendered for the device its heuristic file is for: the GB300 for the
-sm103 file, the entry's only one.
+The tests load every binding from ``helion.dist_moe._bindings`` and render it
+for the device named by its heuristic file.
 """
 
 from __future__ import annotations
@@ -25,11 +24,14 @@ from helion._hardware import HardwareInfo
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_path
+from helion._testing import skipIfRefEager
 from helion.dist_moe import _bindings as presets
 from helion.dist_moe import _grouped_default
 from helion.dist_moe import grouped_bf16_gemm
 from helion.dist_moe.kernels import helion_grouped
 from helion.dist_moe.kernels import run_kernel
+from helion.dist_moe.weighted_return import _weighted_return_pair
+from helion.dist_moe.weighted_return import weighted_return_pair
 from helion.language.constexpr import ConstExpr
 from helion.runtime.ref_mode import RefMode
 
@@ -192,7 +194,7 @@ def test_the_check_compares_bits_and_the_bytes_outside_the_fields() -> None:
     assert not entry._inside(memory, torch.zeros(2, dtype=torch.bfloat16))
 
 
-# One case per stored binding and file (362 under the GB300 model): each
+# One case per stored binding and file: each
 # binding is its own program and config, so none stands in for another.  55
 # run on a pull request; see ``_cases``.
 @pytest.mark.parametrize(("compute", "row"), _cases())
@@ -315,6 +317,112 @@ def test_grouped_bf16_gemm_checks_worklist_codegen_at_int64_index_width() -> Non
         assert bound.to_code(kernel.configs[0])
 
 
+@pytest.mark.parametrize("target", ["B200", "GB300"])
+def test_weighted_return_renders_for_blackwell(target: str) -> None:
+    """Both Blackwell targets render the masked packed reduction with singleton strides."""
+    columns = 1026
+    rows = torch.empty((2, columns), dtype=torch.bfloat16).as_strided(
+        (1, 2, columns), (1, columns, 1)
+    )
+    out = torch.empty((columns, 1), dtype=torch.bfloat16).T
+    args = (rows, torch.ones((1, 2)), torch.ones((1, 2), dtype=torch.int64), out)
+    kernel = helion.kernel(
+        _weighted_return_pair.fn,
+        backend="cute",
+        static_shapes=True,
+        fast_math=False,
+        ref_mode=RefMode.OFF,
+        config=_weighted_return_pair.configs[0],
+    )
+    facts = getattr(target_facts, target)
+    with cpu_render_target(facts, fake_device_sm_count=facts.num_sm):
+        code = kernel._bind_isolated(args).to_code(kernel.configs[0])
+    assert "mul.rn.f32x2" in code
+    assert "fma.rn.f32x2" in code
+
+
+def test_weighted_return_rejects_incompatible_output_and_scores() -> None:
+    """Reject inconsistent tensor contracts before selecting a device program."""
+    rows = torch.empty((1, 2, 128), dtype=torch.bfloat16)
+    scores = torch.empty((1, 2))
+    ids = torch.empty((1, 2), dtype=torch.int64)
+    with pytest.raises(ValueError, match="output must match"):
+        weighted_return_pair(
+            rows, scores, ids, torch.empty((1, 126), dtype=torch.bfloat16)
+        )
+    out = torch.empty((1, 128), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="scores and expert IDs"):
+        weighted_return_pair(rows, scores[:, :1], ids, out)
+    with pytest.raises(TypeError, match="bfloat16"):
+        weighted_return_pair(rows.half(), scores, ids, out)
+
+
+@pytest.mark.cuda
+@skipIfRefEager("inline_asm_elementwise has no ref-mode implementation")
+def test_weighted_return_preserves_paired_rounding_masks_and_output_guards() -> None:
+    """Cancellation distinguishes which FP32 product is fused in each BF16 column."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("the packed FP32 instructions require a Blackwell data-center GPU")
+    device = torch.device("cuda")
+    values = torch.tensor([1.375, -1.375, 1.15625, -1.15625], dtype=torch.bfloat16)
+    columns = 1026
+    pattern = values.repeat((columns + 3) // 4)[:columns].clone()
+    pattern[-2:] = torch.tensor([11.125, -4.375], dtype=torch.bfloat16)
+    left = pattern.repeat(4, 1)
+    rows = torch.stack((left, -left), dim=1)
+    ids = torch.tensor([[0, 1], [-1, 1], [0, -1], [-1, -1]], dtype=torch.int64)
+    scores = torch.tensor([[0.1, 0.1], [0.0, 0.25], [0.75, 0.0], [0.0, 0.0]])
+    rows.masked_fill_((ids < 0).unsqueeze(-1), float("nan"))
+    scores.masked_fill_(ids < 0, float("nan"))
+
+    # Widening these small operands to FP64 gives their exact products.
+    # Round one product to FP32 and add the opposite exact product before BF16.
+    valid = ids >= 0
+    products = (
+        torch.where(valid[..., None], rows.double(), 0.0)
+        * torch.where(valid, scores.double(), 0.0)[..., None]
+    )
+    first, second = products.unbind(dim=1)
+    even = (first.float().double() + second).float().bfloat16()
+    odd = (first + second.float().double()).float().bfloat16()
+    assert torch.any(even[0] != odd[0])
+    reference = torch.where(torch.arange(left.size(1)) % 2 == 0, even, odd)
+    backing = torch.full(
+        (reference.numel() + 256,), 37, device=device, dtype=torch.bfloat16
+    )
+    out = backing[128:-128].view_as(reference)
+    weighted_return_pair(
+        rows.to(device),
+        scores.to(device),
+        ids.to(device),
+        out,
+    )
+    torch.testing.assert_close(
+        out.cpu().view(torch.int16), reference.view(torch.int16), rtol=0, atol=0
+    )
+    assert torch.all(backing[:128] == 37)
+    assert torch.all(backing[-128:] == 37)
+
+    # A unit token dimension may have stride one even when its buffer is contiguous.
+    single = rows[:1].to(device).as_strided((1, 2, columns), (1, columns, 1))
+    single_out = torch.empty((columns, 1), device=device, dtype=torch.bfloat16).T
+    weighted_return_pair(
+        single,
+        scores[:1].to(device),
+        ids[:1].to(device),
+        single_out,
+    )
+    torch.testing.assert_close(
+        single_out.cpu().view(torch.int16),
+        reference[:1].view(torch.int16),
+        rtol=0,
+        atol=0,
+    )
+
+
 @pytest.mark.cuda
 def test_grouped_bf16_gemm_writes_only_live_rows() -> None:
     """Both forward and transposed weights respect expert boundaries and output ownership."""
@@ -340,7 +448,7 @@ def _smallest(name: str) -> object:
     return min((row for row in ROWS if row.name == name), key=lambda row: row.nbytes)
 
 
-# One case per kernel that has a reference (8): each reference is its own
+# One case per kernel that has a reference: each reference is its own
 # program.  The kernels themselves need a GPU; this runs what does not.
 @pytest.mark.parametrize("name", sorted(entry.REFERENCES))
 def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
@@ -381,7 +489,42 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
     assert written, name
     for tensor in written:
         assert tensor.float().isfinite().all(), name
-    assert any(bool(tensor.count_nonzero()) for tensor in written), name
+    assert any(bool(tensor.float().count_nonzero()) for tensor in written), name
+
+
+def test_mxfp8_gate_reference_writes_only_live_payload_and_scales() -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_gated_rows"
+    arguments = bindings.Arguments(_smallest(name), "cpu")
+    reference = entry.REFERENCES[name]
+    reference.fill(arguments, entry.SEED)
+    # One live row for the first expert and none for the other experts.
+    arguments["edges"][0] = 0
+    arguments["edges"][1:] = 1
+    q = arguments["q"].view(torch.uint8)
+    sf = arguments["sf"]
+    before_q, before_sf = q.clone(), sf.clone()
+    reference.eager(arguments)()
+
+    changed = q != before_q
+    assert changed[0, 0].any()
+    changed[0, 0] = False
+    assert not changed.any()
+    # Row zero occupies the first four bytes of each 512-byte scale tile.
+    groups = torch.arange(q.size(-1) // 32)
+    indices = (groups // 4) * 512 + groups % 4
+    changed = sf != before_sf
+    assert changed[0, indices].any()
+    changed[0, indices] = False
+    assert not changed.any()
+
+
+def test_mxfp8_reference_rounds_small_scale_ratios_upward() -> None:
+    reference = import_path(ENTRY / "_dist_moe_ref_mxfp8.py")
+    tiny = torch.finfo(torch.float32).tiny
+    peaks = torch.tensor([0.0, 224.0, 384.0, 448.0], dtype=torch.float32) * tiny
+    payload, scales = reference._encode(peaks[:, None].expand(-1, 32))
+    assert scales.flatten().tolist() == [0, 0, 1, 1]
+    assert payload[:, 0].float().tolist() == [0.0, 448.0, 384.0, 448.0]
 
 
 def test_the_pointer_slots_of_built_arguments_are_zero() -> None:

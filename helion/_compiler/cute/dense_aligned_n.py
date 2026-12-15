@@ -1155,12 +1155,22 @@ def dense_aligned_n_plan(
         pinned.pop("l2_groupings")
         n_tiles = -(-n // width)
         double_edge = facts.rhs_k_major and m % bm != 0
+        # Clipped N over whole K tiles on the 256-row CTA pair: K-major-B
+        # double-edge admits 2x1 CLC at any N-tile count (and 2x2 when
+        # ``n_tiles`` is even), while whole-M grids (both B orientations)
+        # admit 2x2 and CLC when ``n_tiles`` is even so every peer's tile
+        # origin stays in bounds (TMA loads zero-fill past N and the 2-D TMA
+        # store clips the partial last N tile).
+        clipped_n_clc_ok = (
+            block_m == TCGEN05_TWO_CTA_BLOCK_M
+            and k % bk == 0
+            and (double_edge or (m % bm == 0 and n_tiles % 2 == 0))
+        )
         # N pairing (A multicast) takes evenly split whole N tiles, or evenly
-        # split partial-N double-edge tiles over K-major B (whole K is already
-        # required above whenever ``m % bm != 0``, and ``pinned`` keeps
-        # ``tcgen05_l2_swizzle_size=1``). A column-major output keeps one N
-        # tile per cluster, as the power-of-two pairs do
-        # (``seeds._paired_pipeline_parameters``).
+        # split partial-N whole-K 256-row tiles (whole M or K-major-B
+        # double-edge; ``pinned`` keeps ``tcgen05_l2_swizzle_size=1``). A
+        # column-major output keeps one N tile per cluster, as the power-of-two
+        # pairs do (``seeds._paired_pipeline_parameters``).
         if (
             config.get("tcgen05_cluster_n") == 2
             and not n_paired_tile
@@ -1171,7 +1181,7 @@ def dense_aligned_n_plan(
             # width was measured under)
             and facts.batch is None
             and n_tiles % 2 == 0
-            and (n % width == 0 or double_edge)
+            and (n % width == 0 or clipped_n_clc_ok)
         ):
             pinned.pop("tcgen05_cluster_n")
         # M pairing (B multicast across two CTA pairs: cluster_m=4, cluster_n=1)
@@ -1206,7 +1216,7 @@ def dense_aligned_n_plan(
             and not facts.output_column_major
             and not facts.row_reduction_partials
             and k % bk == 0
-            and (n % width == 0 or double_edge)
+            and (n % width == 0 or clipped_n_clc_ok)
             and clc_clusters <= TCGEN05_CLC_MAX_GRID_CLUSTERS
             and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
             == Tcgen05PersistenceModel.CLC_PERSISTENT.value

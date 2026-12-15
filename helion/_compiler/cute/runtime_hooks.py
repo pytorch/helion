@@ -62,6 +62,7 @@ from .block_scaled_dot import batched_dot_shape
 from .split_k_exchange import host_function_has_plain_store_body
 from .state import cute_env_state
 from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
+from .tcgen05_config import facts as tcgen05_facts
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -237,6 +238,32 @@ def record_host_structural_facts(
     config_spec.tcgen05.col_reduction_sink_count = (
         host_function_tcgen05_col_reduction_sink_count(host_function)
     )
+    tc_pro = config_spec.tcgen05
+    if (
+        tc_pro.prologue_active
+        and not (tc_pro.prologue_raw_mode == "tma_shifted" and tc_pro.warp_mma_admitted)
+        and len(host_function.device_ir.root_ids) == 1
+        and not tc_pro.kernel_has_atomics
+        and not tc_pro.has_col_reduction_sink
+        and not tc_pro.contraction_under_device_if
+        and any(
+            pid_type.startswith("persistent")
+            for pid_type in config_spec.allowed_pid_types
+        )
+        and tcgen05_facts.prologue_tile_bounds_admit_persistent(tc_pro)
+    ):
+        # Unified operand prologues and side K-reductions lower through
+        # tcgen05 only on persistent schedules; disallowing flat (after
+        # multi-root, atomic, and block-bound checks) keeps the autotuner's
+        # fragment default and random samples off slow scalar SIMT fallbacks.
+        config_spec.disallow_pid_type(
+            "flat",
+            reason=tcgen05_facts.PROLOGUE_PERSISTENT_PID_REASON,
+        )
+        config_spec.disallow_pid_type(
+            "xyz",
+            reason=tcgen05_facts.PROLOGUE_PERSISTENT_PID_REASON,
+        )
     if (
         config_spec.tcgen05.has_col_reduction_sink
         and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128

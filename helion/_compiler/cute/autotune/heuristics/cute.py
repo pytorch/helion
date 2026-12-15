@@ -271,9 +271,8 @@ def _seq_config_list(
     overrides: Mapping[int, object],
 ) -> list[object]:
     """Build a full-length config list for a BlockIdSequence, filling
-    non-overridden slots with each spec's default.  Seeds must match the
-    live spec length exactly (``_encode_flat_values`` asserts on it), and
-    slot order varies (e.g. ``num_threads`` registers tile slots first
+    non-overridden slots with each spec's default. Slot order varies
+    (e.g. ``num_threads`` registers tile slots first
     while ``cute_vector_widths`` keeps the rdim slot at index 0), so build
     by block id instead of by position."""
     return [
@@ -14764,6 +14763,10 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
         if spec.tcgen05.dual_b_count > 1:
             return False
         constraints = spec.tcgen05.cluster_m2_search_constraints
+        if spec.tcgen05.prologue_active:
+            # Operand prologues emit their own normalized schedules via
+            # ``_prologue_seed_configs`` and forbid flat role coordinates.
+            return False
         if constraints is None or constraints.one_wave_only:
             # One-wave-only shapes seed their narrow tiles from the config
             # spec; the 256x256 two-CTA seed would idle most SMs there.

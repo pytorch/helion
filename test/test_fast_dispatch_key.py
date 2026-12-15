@@ -63,6 +63,7 @@ import torch.distributed._symmetric_memory as symm_mem
 import helion
 from helion._argument_device import _ArgumentDeviceResolver
 from helion._argument_device import _find_argument_device
+from helion._compiler.compile_environment import RuntimeInputSpecialization
 from helion._compiler.compile_environment import (
     _concrete_tensor_satisfies_alignment_guard,
 )
@@ -3850,6 +3851,111 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
         self.assertFalse(add._fast_dispatch_schemas)  # type: ignore[attr-defined]
         with self.assertRaises(KeyError):
             _unmemoized_key(add, (x,))
+
+    def test_prepared_guard_may_assume_a_specialization_the_call_checks(
+        self,
+    ) -> None:
+        """A specialization's ``prepared_guard_given`` factory builds its
+        guard, from the other specialization's expected result, where the
+        call checks that one too and that one assumes none in turn; its
+        standalone factory does elsewhere, where the given factory does not
+        apply, and where the given guard rejects the arguments it was built
+        from."""
+        args = (torch.empty(4), torch.empty(4))
+        sources = (LocalSource("x", is_input=True), LocalSource("y", is_input=True))
+        built: list[object] = []
+
+        def standalone(
+            extractors: Sequence[Callable[[Sequence[object]], Hashable]],
+            expected: Hashable,
+        ) -> Callable[[Sequence[object]], bool]:
+            built.append("standalone")
+            return lambda _args: True
+
+        def given(
+            extractors: Sequence[Callable[[Sequence[object]], Hashable]],
+            expected: Hashable,
+            other_extractors: Sequence[Callable[[Sequence[object]], Hashable]],
+            other_expected: Hashable,
+        ) -> Callable[[Sequence[object]], bool]:
+            built.append(("given", other_expected, len(other_extractors)))
+            return lambda _args: other_expected == "m"
+
+        def extractor(
+            key: str, specialization: RuntimeInputSpecialization
+        ) -> _RuntimeInputSpecializationExtractor:
+            return _RuntimeInputSpecializationExtractor(
+                (operator.itemgetter(0), operator.itemgetter(1)),
+                specialization.classifier,
+                frozenset(),
+                key,
+                specialization.prepared_guard_factory,
+                specialization,
+            )
+
+        assumed = extractor(
+            "assumed",
+            RuntimeInputSpecialization(
+                sources=sources,
+                classifier_identity="assumed",
+                classifier=lambda _values: "m",
+                prepared_guard_factory=lambda _extractors, _expected: lambda _a: True,
+            ),
+        )
+        assuming = extractor(
+            "assuming",
+            RuntimeInputSpecialization(
+                sources=sources,
+                classifier_identity="assuming",
+                classifier=lambda _values: "r",
+                prepared_guard_factory=standalone,
+                prepared_guard_given=("assumed", given),
+            ),
+        )
+        # One that assumes another in turn is not whole on its own, nor is a
+        # factory that does not apply used.
+        cyclic = extractor(
+            "assumed",
+            RuntimeInputSpecialization(
+                sources=sources,
+                classifier_identity="assumed",
+                classifier=lambda _values: "m",
+                prepared_guard_factory=lambda _extractors, _expected: lambda _a: True,
+                prepared_guard_given=("assuming", given),
+            ),
+        )
+
+        def inapplicable(
+            *_args: object,
+        ) -> Callable[[Sequence[object]], bool]:
+            built.append("inapplicable")
+            raise ValueError("does not apply")
+
+        refusing = extractor(
+            "assuming",
+            RuntimeInputSpecialization(
+                sources=sources,
+                classifier_identity="assuming",
+                classifier=lambda _values: "r",
+                prepared_guard_factory=standalone,
+                prepared_guard_given=("assumed", inapplicable),
+            ),
+        )
+        for extras, expected_built in (
+            (((assumed, "m"), (assuming, "r")), [("given", "m", 2)]),
+            (((assuming, "r"),), ["standalone"]),
+            # The given guard rejects its own arguments: the standalone one.
+            (((assumed, "n"), (assuming, "r")), [("given", "n", 2), "standalone"]),
+            (((cyclic, "m"), (assuming, "r")), ["standalone"]),
+            (((assumed, "m"), (refusing, "r")), ["inapplicable", "standalone"]),
+        ):
+            built.clear()
+            always_check, fact_guards = kernel_module._partition_prepared_extra_guards(
+                args, extras
+            )
+            self.assertEqual(built, expected_built)
+            self.assertEqual(always_check, ())
+            self.assertEqual(len(fact_guards), len(extras))
 
     def test_prepared_guards_keep_facts_exact_metadata_does_not_imply(
         self,

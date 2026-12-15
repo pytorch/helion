@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import TileStrategy
     from ..tile_strategy import VecLaneWrapper
     from .attention_plan import AttentionScorePlan
+    from .cute_mma import _CuteMmaNode
     from .device_state import CuteDeviceFunctionState
     from .lane_loops.statements import LanePlacement
     from .lane_loops.statements import LaneScope
@@ -297,6 +298,12 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_ctc_ldg_f32x2_to_bf16x2",
         "_cute_ctc_ldg_f32x2_to_fp16x2",
         "_cute_ctc_stg_u32x4",
+        "_cute_i8x8_to_bf16x8",
+        "_cute_u4sym_x8_to_bf16x8",
+        "_cute_u4_x8_to_bf16x8_bias128",
+        "_cute_e4m3x8_to_f32x8",
+        "_cute_f32x8_to_bf16x8",
+        "_cute_cpasync_bulk_s2cluster",
     }
 )
 # The ``cute`` entry points through which a body partitions a tile across
@@ -654,6 +661,26 @@ def _pointwise_grid_thread_dims(
     return dims[0], dims[1], dims[2]
 
 
+def _padded_operand_mma_admitted(fn: DeviceFunction, candidate: _CuteMmaNode) -> bool:
+    """Whether a candidate's resolved ``(bm, bn, bk)`` passes the pure-TMA
+    tcgen05 gate when it requires pure tcgen05 TMA (bounds-padded,
+    hierarchical-K, or singleton-0 operand/output view)."""
+    from .cute_mma import _tcgen05_padded_operand_planned
+
+    if not candidate.operands.requires_pure_tma_tcgen05:
+        return True
+    op = candidate.operands
+    bm = fn.resolved_block_size(op.m_block_id)
+    bn = fn.resolved_block_size(op.n_block_id)
+    bk = fn.resolved_block_size(op.k_block_id)
+    return (
+        isinstance(bm, int)
+        and isinstance(bn, int)
+        and isinstance(bk, int)
+        and _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+    )
+
+
 def _detect_mma_loop(
     fn: DeviceFunction,
     block_ids: list[int],
@@ -671,6 +698,7 @@ def _detect_mma_loop(
     """
     from ..device_ir import ForLoopGraphInfo
     from ..host_function import HostFunction
+    from .cute_mma import _tcgen05_operand_prologue_planned
     from .cute_mma import analyze_cute_mma_node
 
     # MMA lowering currently relies on a single grid state that carries
@@ -714,6 +742,21 @@ def _detect_mma_loop(
                 and candidate.operands.k_block_id in block_ids
                 and (candidate.with_acc or candidate.is_dot)
             ):
+                if not _padded_operand_mma_admitted(fn, candidate):
+                    continue
+                if candidate.operands.prologue is not None:
+                    bm = fn.resolved_block_size(candidate.operands.m_block_id)
+                    bn = fn.resolved_block_size(candidate.operands.n_block_id)
+                    bk = fn.resolved_block_size(candidate.operands.k_block_id)
+                    if not (
+                        isinstance(bm, int)
+                        and isinstance(bn, int)
+                        and isinstance(bk, int)
+                        and _tcgen05_operand_prologue_planned(
+                            fn, candidate, bm=bm, bn=bn, bk=bk
+                        )
+                    ):
+                        continue
                 return True
     return False
 
@@ -929,6 +972,8 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_grouped_dual_b_planned
     from .cute_mma import _tcgen05_k_parts_planned
     from .cute_mma import _tcgen05_member_group_planned
+    from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_padded_operand_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
@@ -1037,16 +1082,27 @@ def _detect_specialized_mma_loop(
     if not isinstance(bk, int):
         return False
     # Ragged batched tiles take the flat one-CTA tcgen05 pipeline (TMA
-    # zero-fill, predicated stores) or the persistent CTA pairs' TMA producer
+    # zero-fill, predicated stores) or a role-local persistent TMA producer
     # (``_ragged_batched_tcgen05_config``); the launch geometry must agree
     # with ``plan_tcgen05_pipeline``'s admission or the MMA warp never exists.
+    from .tcgen05.operand_prologue import prologue_effective_bk
+
     candidates = [
         (node, candidate)
         for node, candidate in candidates
         if not candidate.operands.has_leading_passthrough
-        or _mma_tiles_are_static_full(candidate.operands, bm=bm, bn=bn, bk=bk)
+        or _mma_tiles_are_static_full(
+            candidate.operands,
+            bm=bm,
+            bn=bn,
+            bk=prologue_effective_bk(candidate.operands.prologue, bk),
+        )
         or _ragged_batched_tcgen05_config(
-            config, candidate.operands, bm=bm, bn=bn, bk=bk
+            config,
+            candidate.operands,
+            bm=bm,
+            bn=bn,
+            bk=prologue_effective_bk(candidate.operands.prologue, bk),
         )
     ]
     if not candidates:
@@ -1063,8 +1119,8 @@ def _detect_specialized_mma_loop(
     k_subrange_in_root = k_subrange_parent is None or k_subrange_parent in root_grid_ids
     fp32_exact = not cute_fp32_dot_uses_tf32()
     for node, candidate in candidates:
+        cand_bk = prologue_effective_bk(candidate.operands.prologue, bk)
         lhs_val = candidate.operands.lhs.source_fake
-        cand_bk = bk
         k_parts_planned = False
         if candidate.k_parts is not None:
             primary_bk = fn.resolved_block_size(candidate.k_parts.primary_k_block_id)
@@ -1077,7 +1133,7 @@ def _detect_specialized_mma_loop(
                     k_parts_planned = True
                     cand_bk = primary_bk
         mma_impl = _choose_mma_impl(
-            lhs_val.dtype,
+            candidate.operands.lhs.mma_dtype,
             # the cp.async-A kernel's 256-row tile runs 128-row subtiles
             bm=_tcgen05_cp_async_a_mma_bm(
                 env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
@@ -1115,7 +1171,28 @@ def _detect_specialized_mma_loop(
             fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             continue
-        if lhs_val.dtype == torch.int8 and (
+        if candidate.operands.requires_pure_tma_tcgen05 and (
+            not _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=cand_bk)
+            or (
+                lhs_val.dtype == torch.float32
+                and _tcgen05_fp32_lowering_blocked(
+                    fn.codegen,
+                    node,
+                    lhs_operand=candidate.operands.lhs,
+                    rhs_operand=candidate.operands.rhs,
+                    config=config,
+                )
+            )
+        ):
+            continue
+        if (
+            candidate.operands.prologue is not None
+            and not _tcgen05_operand_prologue_planned(
+                fn, candidate, bm=bm, bn=bn, bk=cand_bk
+            )
+        ):
+            continue
+        if candidate.operands.lhs.mma_dtype == torch.int8 and (
             mma_impl != "warp" or candidate.requires_accumulator_seed
         ):
             # ``plan_tcgen05_pipeline`` declines it to the scalar path (a
@@ -1612,6 +1689,7 @@ def _loop_may_use_mma(
     """Whether the device loop over ``block_ids`` (nested for-loops included)
     has a matmul the MMA lowering admits."""
     from ..device_ir import iter_loop_graph_nodes
+    from .cute_mma import _tcgen05_operand_prologue_planned
     from .cute_mma import analyze_cute_mma_node
 
     for node in iter_loop_graph_nodes(fn, block_ids):
@@ -1621,6 +1699,21 @@ def _loop_may_use_mma(
             and not candidate.requires_scalar_fallback
             and (candidate.with_acc or candidate.is_dot)
         ):
+            if not _padded_operand_mma_admitted(fn, candidate):
+                continue
+            if candidate.operands.prologue is not None:
+                bm = fn.resolved_block_size(candidate.operands.m_block_id)
+                bn = fn.resolved_block_size(candidate.operands.n_block_id)
+                bk = fn.resolved_block_size(candidate.operands.k_block_id)
+                if not (
+                    isinstance(bm, int)
+                    and isinstance(bn, int)
+                    and isinstance(bk, int)
+                    and _tcgen05_operand_prologue_planned(
+                        fn, candidate, bm=bm, bn=bn, bk=bk
+                    )
+                ):
+                    continue
             return True
     return False
 
@@ -2204,6 +2297,12 @@ class CuteBackend(Backend):
         # traced strides (``keyed_hint``, ``traced_strides_hold``).
         return True
 
+    @property
+    def isolates_unaligned_lowering_binds(self) -> bool:
+        # Unaligned lowering examples skip runtime-only bound-base staging
+        # so they match Dynamo capture without polluting eager cache entries.
+        return True
+
     def render_checked_static_aot(
         self,
         bound: BoundKernel[Any],
@@ -2690,12 +2789,17 @@ class CuteBackend(Backend):
         node: torch.fx.Node,
         operand_env: Mapping[torch.fx.Node, object],
     ) -> object | None:
+        from ...language import _tracing_ops
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
         from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
         from .tcgen05.row_reduction import TCGEN05_2D_SINK_OWNER_KEY
 
         cute_state = cg.device_function.cute_state
+        if node in cute_state.tcgen05.prologue_suppressed_nodes:
+            if node.op == "call_function" and node.target is _tracing_ops._if:
+                return []
+            return expr_from_string("cutlass.Float32(0.0)")
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
             staged = cute_state.tcgen05_staged_epilogue(
                 cg.device_function.codegen.codegen_graphs, node
@@ -3053,6 +3157,15 @@ class CuteBackend(Backend):
                 and isinstance(n_block_size, int)
                 else num_threads_config[n_axis]
             )
+            if (
+                env.config_spec.tcgen05.prologue_active
+                and original_num_threads_config[n_axis] == 0
+                and isinstance(n_block_size, int)
+            ):
+                # Operand prologues launch up to 16 warps (4 epi + 4 ctrl + up to 8
+                # transform warps); widen the auto SIMT N axis to 16 so the final
+                # compact launch check never rejects a 12- or 16-warp role launch.
+                root_n_threads = min(int(n_block_size), max(root_n_threads, 16))
             result[n_axis] = root_n_threads
         return result
 
@@ -3075,8 +3188,8 @@ class CuteBackend(Backend):
             are independent and compile to a more efficient layout on
             the CuTe backend.
           * ``stage_unaligned_matmul_operands`` pads matmul operands whose
-            strides fail the TensorMap proof through a host copy so the
-            tcgen05 pipeline keeps its TMA producers.
+            strides or bound base pointers fail the TensorMap proof through
+            a host copy so the tcgen05 pipeline keeps its TMA producers.
         """
         from .online_to_3pass import rewrite_online_to_3pass
 
@@ -3247,10 +3360,10 @@ class CuteBackend(Backend):
         )
         if device_function.cute_state.root_plans.nvfp4_attention_plan is not None:
             return
-        from .bf16_kv_attention_sm120 import plan_bf16_kv_attention_sm120
+        from .bf16_kv_attention import plan_bf16_kv_attention
 
         device_function.cute_state.root_plans.bf16_kv_attention_plan = (
-            plan_bf16_kv_attention_sm120(graphs)
+            plan_bf16_kv_attention(graphs)
         )
         if device_function.cute_state.root_plans.bf16_kv_attention_plan is not None:
             return
@@ -3553,6 +3666,11 @@ class CuteBackend(Backend):
 
         remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
+
+    def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        from .q4_kv_attention import check_q4_views_follow_their_storage
+
+        check_q4_views_follow_their_storage(bound, args)
 
     def guard_launches(
         self, bound: BoundKernel[Any], run: Callable[..., Any]
@@ -4122,6 +4240,30 @@ class CuteBackend(Backend):
                 "from helion._compiler.cute.device.ptx import "
                 "stg_v2_f32 as _cute_stg_v2_f32"
             ),
+            "_cute_i8x8_to_bf16x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x8_to_bf16x8 as _cute_i8x8_to_bf16x8"
+            ),
+            "_cute_u4sym_x8_to_bf16x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4sym_x8_to_bf16x8 as _cute_u4sym_x8_to_bf16x8"
+            ),
+            "_cute_u4_x8_to_bf16x8_bias128": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4_x8_to_bf16x8_bias128 as _cute_u4_x8_to_bf16x8_bias128"
+            ),
+            "_cute_e4m3x8_to_f32x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x8_to_f32x8 as _cute_e4m3x8_to_f32x8"
+            ),
+            "_cute_f32x8_to_bf16x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "f32x8_to_bf16x8 as _cute_f32x8_to_bf16x8"
+            ),
+            "_cute_cpasync_bulk_s2cluster": (
+                "from helion._compiler.cute._flash_runtime import "
+                "cpasync_bulk_s2cluster as _cute_cpasync_bulk_s2cluster"
+            ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "gelu_erf_exact_f32x2 as _cute_gelu_erf_exact_f32x2"
@@ -4162,8 +4304,12 @@ class CuteBackend(Backend):
             "_cute_ring_lds_b32": "from helion._compiler.cute._mma_dag_runtime import lds_b32 as _cute_ring_lds_b32",
             "_cute_ring_lds_f32": "from helion._compiler.cute._flash_row_mma_runtime import lds_f32 as _cute_ring_lds_f32",
             "_cute_ring_sts_f32": "from helion._compiler.cute._flash_row_mma_runtime import sts_f32 as _cute_ring_sts_f32",
+            "_cute_lds_v2_b32": "from helion._compiler.cute._warp_mma_runtime import lds_v2_b32 as _cute_lds_v2_b32",
             "_cute_lds_v4_b32": "from helion._compiler.cute._warp_mma_runtime import lds_v4_b32 as _cute_lds_v4_b32",
             "_cute_sts_v4_b32": "from helion._compiler.cute._warp_mma_runtime import sts_v4_b32 as _cute_sts_v4_b32",
+            "_cute_mask_bool_zero_true_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_bool_zero_true_u4_b16 as _cute_mask_bool_zero_true_u4_b16",
+            "_cute_mask_bool_zero_false_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_bool_zero_false_u4_b16 as _cute_mask_bool_zero_false_u4_b16",
+            "_cute_mask_range_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_range_u4_b16 as _cute_mask_range_u4_b16",
             "_cute_grouped_reduce_shared_tree": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_tree",
             "_cute_grouped_reduce_shared_two_stage": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_two_stage",
             "_cute_grouped_reduce_shared_two_stage_fragment": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_two_stage_fragment",
@@ -6505,7 +6651,10 @@ class CuteBackend(Backend):
 
         recorded_tcgen05_block_shape = device_function.cute_state.tcgen05.block_shape
         specialized_root_tcgen05 = recorded_tcgen05_block_shape is not None or (
-            _kernel_specialized_mma_impl(device_function, config=device_function.config)
+            bool(device_function.cute_state.tcgen05.matmul_fx_nodes)
+            and _kernel_specialized_mma_impl(
+                device_function, config=device_function.config
+            )
             == "tcgen05"
             and root_static_dims != (1, 1, 1)
             and root_static_threads <= MAX_THREADS_PER_BLOCK

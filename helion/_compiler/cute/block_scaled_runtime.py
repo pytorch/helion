@@ -3455,11 +3455,10 @@ class Sm100BlockScaledGemm:
                 # producer_try_acquire so ready stages skip the suspending
                 # mbarrier wait.
                 direct_tma_peek = self.direct_unfolded
-                peek_empty = (
-                    ab_pipe.producer_try_acquire(state)
-                    if cutlass.const_expr(direct_tma_peek)
-                    else cutlass.Boolean(False)
-                )
+                peek_empty = cutlass.Boolean(False)
+                if cutlass.const_expr(direct_tma_peek):
+                    if k_count > 0:
+                        peek_empty = ab_pipe.producer_try_acquire(state)
                 for ki in cutlass.range(k_count, unroll=1):
                     if cutlass.const_expr(self.fused):
                         raw_pipe.producer_acquire(state)
@@ -3813,11 +3812,11 @@ class Sm100BlockScaledGemm:
                     )
                     mma.set(tcgen05.Field.ACCUMULATE, False)
                     direct_mma_peek = self.direct_unfolded
-                    peek_full = (
-                        ab_pipe.consumer_try_wait(state)
-                        if cutlass.const_expr(direct_mma_peek)
-                        else cutlass.Boolean(False)
-                    )
+                    peek_full = cutlass.Boolean(False)
+                    if cutlass.const_expr(direct_mma_peek):
+                        # An empty reduction has no operand stage to wait for.
+                        if k_count > 0:
+                            peek_full = ab_pipe.consumer_try_wait(state)
                     for _ki in cutlass.range(k_count, unroll=1):
                         if cutlass.const_expr(
                             self.paired_direct

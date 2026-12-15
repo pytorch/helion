@@ -1152,7 +1152,7 @@ class TestAutotunerHeuristic(TestCase):
         spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
         good = helion.Config(block_sizes=[64])
         # A value normalization rejects, and the structure of another layout
-        # (``flatten`` checks the number of per-block values).
+        # with more per-block values than can fit the live layout.
         bad = [
             helion.Config(block_sizes=["invalid"]),
             helion.Config(block_sizes=[8, 8]),
@@ -4589,10 +4589,14 @@ class TestHeuristicRegistry(TestCase):
                 "metal_staged_matmul",
                 "metal_fragment_matmul",
                 "metal_nax_matmul",
+                "metal_share_matmul",
                 "metal_mpp_matmul",
+                "metal_mpp_chain",
                 "metal_split_reduction",
                 "metal_slice_epilogue",
                 "metal_threaded_partial_reduction",
+                "metal_row_carry",
+                "metal_merge_rows",
             ),
         }
         for backend, names in expected.items():

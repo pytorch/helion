@@ -962,6 +962,7 @@ def render_split_k_cluster_thread_exchange(
     epi_threads: int,
     splits: int,
     direct_store_align_bytes: int | None,
+    store_copy_lines: str | None = None,
 ) -> str:
     """Thread-owned DSMEM reduce-scatter and direct ``CopyR2GOp`` store for a
     one-CTA K-split cluster (``tcgen05_one_cta_cluster_split_k_thread_owned``).
@@ -1096,7 +1097,17 @@ def render_split_k_cluster_thread_exchange(
             f"{names.ttr_gc_grouped}[(None, None, None, cutlass.Int32(skc_s))]"
         ),
         *align_lines,
-        f"        cute.copy({names.simt_atom}, {names.ttr_rd}, {names.ttr_gc_subtile})",
+        *(
+            [
+                f"        {line}"
+                for line in textwrap.dedent(store_copy_lines).splitlines()
+                if line.strip()
+            ]
+            if store_copy_lines is not None
+            else [
+                f"        cute.copy({names.simt_atom}, {names.ttr_rd}, {names.ttr_gc_subtile})"
+            ]
+        ),
         f"{names.acc_consumer_state}.advance()",
     ]
     return f"if {names.epi_active}:\n" + "".join(f"    {line}\n" for line in body)

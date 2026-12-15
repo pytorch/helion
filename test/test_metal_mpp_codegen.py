@@ -22,6 +22,7 @@ from helion._compiler.metal import coop_layout
 from helion._compiler.metal.lane_fold import MSL_SCALAR_BYTES
 from helion._compiler.metal.metal_jit import least_threadgroup_buffers
 from helion._compiler.metal.metal_jit import least_threadgroup_bytes
+from helion._compiler.metal.mpp_matmul import INVARIANT_VIEWS_GLOBAL
 from helion._compiler.metal.mpp_matmul import stride_hint
 from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
 from helion._testing import skipUnlessBackends
@@ -714,14 +715,16 @@ class TestMppCodegen(unittest.TestCase):
 
 
 @functools.cache
-def _q_before_loop(block_sizes: tuple[int, ...], num_warps: int = 4) -> tuple[str, str]:
+def _q_before_loop(
+    block_sizes: tuple[int, ...], num_warps: int = 4, keys: int = 256
+) -> tuple[str, str]:
     """``attention_q_before_loop``'s generated module and MSL at
-    ``block_sizes`` and ``num_warps``."""
+    ``block_sizes`` and ``num_warps``, over ``keys`` keys."""
     h = torch.float16
     args = (
         torch.randn(2, 64, 128, dtype=h),
-        torch.randn(2, 256, 128, dtype=h),
-        torch.randn(2, 256, 128, dtype=h),
+        torch.randn(2, keys, 128, dtype=h),
+        torch.randn(2, keys, 128, dtype=h),
     )
     config = helion.Config(
         block_sizes=list(block_sizes), num_warps=num_warps, metal_matmul="mpp"
@@ -729,11 +732,123 @@ def _q_before_loop(block_sizes: tuple[int, ...], num_warps: int = 4) -> tuple[st
     return render_code_and_msl(attention_q_before_loop, args, config)
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def chunk_keys(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, chunks: int
+) -> torch.Tensor:
+    """Each of ``chunks`` (a constant) chunks of keys' unnormalized partial
+    attention (flash decoding), its key loop bounded by the chunk's span."""
+    g, r, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    chunks = hl.specialize(chunks)
+    span = (n + chunks - 1) // chunks
+    o = torch.empty([chunks, g, r, d], dtype=torch.float32, device=q.device)
+    for tile_c, tile_g, tile_r in hl.tile([chunks, g, r], block_size=[1, None, None]):
+        begin = tile_c.begin * span
+        end = min(begin + span, n)
+        m_i = hl.full([tile_g, tile_r], float("-inf"), dtype=torch.float32)
+        acc = hl.zeros([tile_g, tile_r, d], dtype=torch.float32)
+        qt = q[tile_g, tile_r, :]
+        for tile_n in hl.tile(begin, end):
+            qk = torch.bmm(
+                qt, k[tile_g, tile_n, :].transpose(1, 2), out_dtype=torch.float32
+            )
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_ij[:, :, None])
+            acc = acc * torch.exp2(m_i - m_ij)[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_g, tile_n, :])
+            m_i = m_ij
+        o[tile_c.begin, tile_g, tile_r, :] = acc
+    return o
+
+
+GLOBAL_OUT = torch.empty(2, 64, 128, dtype=torch.float16)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_global_out(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``attention_q_before_loop`` writing a module global, a tensor a call
+    can't keep apart from q's storage."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = GLOBAL_OUT
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_b, tile_n, :])
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def joined_q(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, flag: bool
+) -> torch.Tensor:
+    """``attention_q_before_loop`` over a q that a run-time ``flag`` joins
+    with a scratch tensor the kernel zeroes before the key loop."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    scratch = torch.ones_like(q)
+    src = scratch if flag else q
+    out = torch.empty_like(q)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = src[tile_b, tile_m, :]
+        scratch[tile_b, tile_m, :] = 0
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_b, tile_n, :])
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def descending_grid(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """x[0]'s tile, loaded before a descending grid over the batch, times
+    each batch's y."""
+    b, m, _ = x.shape
+    _, _, n = y.shape
+    out = torch.empty([b, m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        xt = x[0, tm, :]
+        for bi in hl.grid(b - 1, -1, -1):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            acc = torch.addmm(acc, xt, y[bi, :, tn])
+            out[bi, tm, tn] = acc
+    return out
+
+
 class TestMppInvariantViews(unittest.TestCase):
     """A load before its loop that an MPP op takes is staged once, before
-    the loop, unless that tile is what leaves too little threadgroup memory:
-    then the op reads it as its device view (``mpp_matmul._invariant_view``,
-    ``MetalRetry``)."""
+    the loop, unless that tile is what leaves too little threadgroup memory,
+    or the loop runs at most one trip in a kernel that writes only its own
+    allocations: then the op reads it as its device view
+    (``mpp_matmul._invariant_view``, ``MetalRetry``, ``_once_views``)."""
 
     def test_read_at_the_op_when_staging_leaves_too_little(self) -> None:
         """32 x 128 on 8 SIMD groups, whose S keeps its rows in the Scalar
@@ -789,6 +904,78 @@ class TestMppInvariantViews(unittest.TestCase):
         self.assertNotRegex(msl, Q_VIEW)
         self.assertRegex(msl, r"threadgroup half _mpp_tile\w*\[4096\]")
         self.assertRegex(msl, r"\{ _mpp_tile\w*\[[\s\S]*for \(int offset_")
+
+    def test_read_at_the_op_when_the_loop_runs_once(self) -> None:
+        """64 keys in one 64-key tile: the key loop runs once, so the op
+        reads q at the op (``mpp_matmul._once_views``), with no staging,
+        and records no call to refuse: the kernel writes only its own out."""
+        code, msl = _q_before_loop((32, 64), keys=64)
+        self.assertRegex(msl, Q_VIEW)
+        self.assertNotRegex(msl, r"threadgroup half _mpp_tile\w*\[4096\]")
+        self.assertNotIn(INVARIANT_VIEWS_GLOBAL, code)
+
+    def test_staged_once_when_an_argument_is_written(self) -> None:
+        """The same loop writing an out argument keeps q staged: a call
+        could pass an out that shares q's storage."""
+        h = torch.float16
+        q, k, v = (torch.randn(2, 64, 128, dtype=h) for _ in range(3))
+        config = helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp")
+        _, msl = render_code_and_msl(
+            attention_q_before_loop_into, (q, k, v, torch.empty_like(q)), config
+        )
+        self.assertNotRegex(msl, Q_VIEW)
+        self.assertRegex(msl, r"threadgroup half _mpp_tile\w*\[4096\]")
+
+    def test_staged_once_when_a_global_is_written(self) -> None:
+        """The once-run loop of a kernel that writes a module global keeps q
+        staged: only a fresh allocation is known apart from q's storage."""
+        q, k, v = (torch.randn(2, 64, 128, dtype=torch.float16) for _ in range(3))
+        config = helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp")
+        msl = render_msl(attention_global_out, (q, k, v), config)
+        self.assertNotRegex(msl, Q_VIEW)
+        self.assertRegex(msl, r"threadgroup half _mpp_tile\w*\[4096\]")
+
+    def test_staged_once_when_a_join_may_read_a_written_tensor(self) -> None:
+        """q joined on host with a scratch tensor the kernel writes before
+        the key loop: the once-run loop keeps the loaded tile staged, which
+        holds what the load read before the write."""
+        q, k, v = (torch.randn(2, 64, 128, dtype=torch.float16) for _ in range(3))
+        config = helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp")
+        msl = render_msl(joined_q, (q, k, v, True), config)
+        self.assertRegex(msl, r"threadgroup half _mpp_tile\w*\[4096\]")
+        self.assertNotRegex(msl, r"device half, extents<int32_t, 128, 32>")
+
+    def test_descending_grid_keeps_its_tile(self) -> None:
+        """A descending ``hl.grid`` over 8 batches, whose step is -1, runs 8
+        trips: x's tile stays staged once before it."""
+        x = torch.randn(8, 32, 64, dtype=torch.float16)
+        y = torch.randn(8, 64, 32, dtype=torch.float16)
+        config = helion.Config(block_sizes=[16, 32], metal_matmul="mpp", num_warps=1)
+        msl = render_msl(descending_grid, (x, y), config)
+        self.assertNotRegex(msl, r"device half[^;]*\(x \+")
+        self.assertRegex(msl, r"threadgroup half _mpp_tile\w*\[")
+
+    def test_a_chunk_runs_once_in_a_tile_of_its_span(self) -> None:
+        """A key loop over ``hl.tile(begin, min(begin + span, n))`` with a
+        constant span runs once in a tile of the span
+        (``backend.extent_bound``): q is read at the op; in half the span,
+        two trips, it is staged once before the loop."""
+        h = torch.float16
+        args = (
+            torch.randn(8, 4, 128, dtype=h),
+            torch.randn(8, 1024, 128, dtype=h),
+            torch.randn(8, 1024, 128, dtype=h),
+            4,
+        )
+        for keys, num_warps, view in ((256, 16, True), (128, 8, False)):
+            with self.subTest(keys=keys):
+                config = helion.Config(
+                    block_sizes=[1, 8, keys],
+                    num_warps=num_warps,
+                    metal_matmul="mpp",
+                )
+                msl = render_msl(chunk_keys, args, config)
+                self.assertEqual(bool(re.search(r"device half[^;]*\(q \+", msl)), view)
 
     def test_still_too_large(self) -> None:
         """64 x 128: S's materialization alone takes the threadgroup memory,

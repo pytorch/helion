@@ -200,7 +200,8 @@ _BASE_VALID_KEYS = """
     metal_fragment_row_split
     metal_fragment_share metal_fragment_stage
     metal_lane_walk metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles
-    metal_tabulate_max_entries num_ctas num_sm_multiplier num_stages num_threads num_warps occupancy
+    metal_tabulate_max_entries metal_tile_stash num_ctas num_sm_multiplier num_stages
+    num_threads num_warps occupancy
     pallas_emit_pipeline_group_size pallas_fold_dot_lhs_cast
     pallas_indirect_access_mode pallas_internal_scratch pallas_load_buffer_count
     pallas_loop_type pallas_pre_broadcast pallas_use_low_level_scheduler
@@ -238,7 +239,7 @@ _BASE_VALID_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
@@ -421,7 +422,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     metal_flat_threadgroup metal_fragment_hoist metal_fragment_row_split
     metal_fragment_share
     metal_fragment_stage metal_lane_walk
-    metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles metal_tabulate_max_entries num_ctas num_threads occupancy
+    metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles metal_tabulate_max_entries
+    metal_tile_stash num_ctas num_threads occupancy
     pallas_emit_pipeline_group_size pallas_fold_dot_lhs_cast
     pallas_indirect_access_mode pallas_load_buffer_count pallas_loop_type
     pallas_pre_broadcast pallas_use_low_level_scheduler
@@ -457,7 +459,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
@@ -751,7 +753,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
