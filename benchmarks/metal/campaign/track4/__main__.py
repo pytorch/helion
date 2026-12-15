@@ -19,7 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--checkpoints", help="comma-separated names (default: all)")
     r.add_argument("--rounds", type=int, default=5)
     r.add_argument("--reps", type=int, default=3)
-    r.add_argument("--budget-seconds", type=float, default=12 * 3600)
+    r.add_argument("--budget-seconds", type=float, default=24 * 3600)
     d = sub.add_parser("reduce", help="the report's summary of a run")
     d.add_argument("out", type=Path)
     d.add_argument("--to", type=Path, required=True)

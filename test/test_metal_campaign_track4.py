@@ -148,6 +148,27 @@ class TestPlan(unittest.TestCase):
         # A measurement without spans: the whole unit is judged.
         partial = {**timed, "unspanned": ["pp2048"]}
         self.assertTrue(campaign.spoiled(clear, quiet, {"flag": True}, partial))
+        # A measurement whose cooldown gave up, or that started more than PROBE_MARGIN
+        # P-states below the probe, spoils the unit; a probe in error turns that off.
+        hot = {**timed, "cooldowns_gave_up": ["pp2048"]}
+        self.assertTrue(campaign.spoiled(clear, quiet, calm, hot))
+        probe = {"pstate_first_s": 13.0}
+        slow = {
+            "measurements": {"pp512": {"foreign_flag": False, "start_pstate": 11.9}}
+        }
+        self.assertTrue(campaign.spoiled(clear, quiet, calm, slow, probe))
+        fine = {
+            "measurements": {"pp512": {"foreign_flag": False, "start_pstate": 12.1}}
+        }
+        self.assertFalse(campaign.spoiled(clear, quiet, calm, fine, probe))
+        self.assertFalse(campaign.spoiled(clear, quiet, calm, slow, {"error": "x"}))
+        # Decode is not judged by the probe.
+        decode = {
+            "measurements": {
+                "tg128|synced": {"foreign_flag": False, "start_pstate": 9.0}
+            }
+        }
+        self.assertFalse(campaign.spoiled(clear, quiet, calm, decode, probe))
 
     def test_a_directory_of_another_request_is_refused(self) -> None:
         out = _tmpdir(self)
@@ -405,6 +426,92 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(json.loads(lines[-1])["t"], 9.0)
         self.assertTrue(all(json.loads(line) for line in lines))
 
+    def test_wait_gpu_idle(self) -> None:
+        # Idle seconds in a row, counted from a fresh baseline (the first take); a busy sample
+        # restarts the count; the cap ends the wait; without a reader, or a sample without
+        # GPUPH, a plain wait.
+        busy = [0.0] * monitor.GS_LEN
+        busy[0], busy[2 + 10], busy[18] = 1.0, 1.0, 1.0
+        idle = [0.0] * monitor.GS_LEN
+        idle[0], idle[1], idle[18] = 1.0, 1.0, 1.0
+        blind = [0.0] * monitor.GS_LEN
+
+        class Stub:
+            ok = True
+            at_unit_end = False
+
+            def __init__(self, seq: list[list[float]]) -> None:
+                self.seq = seq
+
+            def take(self) -> tuple[list[float], float]:
+                return self.seq.pop(0) if self.seq else idle, 1.0
+
+        with patch.object(monitor.time, "sleep"):
+            # The baseline (here an idle interval from before the wait) does not count.
+            seq = [idle, idle, busy, idle, idle]
+            got = monitor.wait_gpu_idle(Stub(seq), 2.0, 60.0)  # type: ignore[arg-type]
+            self.assertEqual((got["cooled"], got["idle_s"]), (True, 2.0))
+            self.assertEqual(seq, [])
+            got = monitor.wait_gpu_idle(Stub([busy] * 1000), 2.0, 0.0)  # type: ignore[arg-type]
+            self.assertEqual((got["cooled"], got["idle_s"]), (False, 0.0))
+            got = monitor.wait_gpu_idle(None, 2.0, 60.0)
+            self.assertEqual((got["cooled"], got["idle_s"]), (True, None))
+            got = monitor.wait_gpu_idle(Stub([idle, blind]), 2.0, 60.0)  # type: ignore[arg-type]
+            self.assertEqual((got["cooled"], got["idle_s"]), (True, None))
+
+    def test_probe_level(self) -> None:
+        # Kept once taken on a cooled, uncapped GPU with the thermal state nominal; otherwise
+        # an error, not kept (the next unit takes it again).
+        good = {
+            "cooldown": {"cooled": True},
+            "pstate_first_s": 13.2,
+            "power_w_first_s": 90.0,
+            "capped_s_first_s": 0.0,
+        }
+
+        def done(probe: dict) -> subprocess.CompletedProcess[str]:
+            line = json.dumps(probe)
+            return subprocess.CompletedProcess([], 0, stdout=f"x\n{line}\n", stderr="")
+
+        out = _tmpdir(self)
+        with (
+            patch.object(campaign.subprocess, "run", return_value=done(good)) as run,
+            patch.object(protocol.TRACE, "thermal", return_value="nominal"),
+        ):
+            self.assertEqual(campaign.probe_level(out)["pstate_first_s"], 13.2)
+            self.assertEqual(campaign.probe_level(out)["pstate_first_s"], 13.2)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("--cool-s", run.call_args.args[0])
+        bad = [
+            ({**good, "cooldown": {"cooled": False}}, "nominal"),
+            ({**good, "capped_s_first_s": 0.3}, "nominal"),
+            (good, "fair"),
+        ]
+        for probe, thermal in bad:
+            out = _tmpdir(self)
+            with (
+                patch.object(campaign.subprocess, "run", return_value=done(probe)),
+                patch.object(protocol.TRACE, "thermal", return_value=thermal),
+            ):
+                self.assertIn("error", campaign.probe_level(out))
+            self.assertFalse((out / "gpu_probe.json").exists())
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
+        with patch.object(campaign.subprocess, "run", return_value=failed):
+            self.assertIn("error", campaign.probe_level(_tmpdir(self)))
+
+    def test_start_of(self) -> None:
+        # The first second of the spans together.
+        rec = {
+            "gpu": [
+                [1.0, 1.0, 0.0, 1.0, 13.0, 0.0, 50.0],
+                [3.0, 2.0, 0.0, 2.0, 9.0, 0.0, 40.0],
+            ],
+            "foreign": [],
+        }
+        got = campaign.start_of(rec, [[0.2, 0.8], [1.5, 2.5]])
+        # 0.6 s at P13 and 0.4 s at P9 (the second span cut at 1.9).
+        self.assertAlmostEqual(got["start_pstate"], (13.0 * 0.6 + 9.0 * 0.4) / 1.0)
+
     def test_record_flags(self) -> None:
         # Flagged when a reading passed the limits or failed, or when there was none.
         watch = monitor.Monitor(None)
@@ -493,6 +600,92 @@ class TestMonitor(unittest.TestCase):
 
 
 class TestWindows(unittest.TestCase):
+    def test_measure_cools_before_each_measurement(self) -> None:
+        # Every measurement and mode in pins.MEASUREMENTS' order, each after the cooldown,
+        # whose record it keeps.
+        calls: list[str] = []
+
+        class Engine:
+            def prefill(self, ids: list[int]) -> float:
+                calls.append(f"pp{len(ids)}")
+                return 0.1
+
+            def decode(self, ids: list[int], depth: int, steps: int) -> float:
+                calls.append(f"sync{depth}")
+                return 0.1
+
+            def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
+                calls.append(f"own{depth}")
+                return 0.1
+
+        def cool() -> dict:
+            calls.append("cool")
+            return {"cooled": True, "idle_s": 90.0}
+
+        out = engines.measure(Engine(), list(range(3000)), 1, cool)  # type: ignore[arg-type]
+        self.assertEqual(
+            [c for i, c in enumerate(calls) if c == "cool" or calls[i - 1] == "cool"],
+            [
+                "cool", "pp512", "cool", "pp2048", "cool", "sync0", "cool", "own0",
+                "cool", "sync4096", "cool", "own4096",
+            ],
+        )  # fmt: skip
+        self.assertEqual(out["pp512"]["cooldown"], {"cooled": True, "idle_s": 90.0})
+        plain = engines.measure(Engine(), list(range(3000)), 1)  # type: ignore[arg-type]
+        self.assertIsNone(plain["pp512"]["cooldown"])
+        # A cooldown that gave up ends the measurements.
+        gave_up = iter([{"cooled": True}, {"cooled": False}])
+        out = engines.measure(Engine(), list(range(3000)), 1, lambda: next(gave_up))  # type: ignore[arg-type]
+        self.assertEqual(list(out), ["pp512", "pp2048"])
+        self.assertEqual(out["pp2048"], {"cooldown": {"cooled": False}})
+
+    def test_llama_bench_runs_each_measurement_after_the_cooldown(self) -> None:
+        # One invocation per measurement, in order, each after the cooldown.
+        seen: list[object] = []
+
+        def run(cmd: list[str]) -> list[tuple[dict, list[list[float]]]]:
+            seen.append(cmd[cmd.index("-p") :])
+            n_prompt, n_gen = (
+                int(cmd[cmd.index("-p") + 1]),
+                int(cmd[cmd.index("-n") + 1]),
+            )
+            row = {"n_prompt": n_prompt, "n_gen": n_gen, "n_depth": int(cmd[-1])}
+            row["samples_ns"] = [10**8]
+            return [(row, [[1.0, 1.1]])]
+
+        def cool() -> dict:
+            seen.append("cool")
+            return {"cooled": True}
+
+        c = pins.CHECKPOINTS["llama31-8b-gguf"]
+        with (
+            patch.object(engines, "run_jsonl", side_effect=run),
+            patch.object(pins, "checkpoint_dir", return_value=Path("/m")),
+        ):
+            out = engines.llama_bench(c, 1, cool)
+        self.assertEqual(
+            seen,
+            [
+                "cool", ["-p", "512", "-n", "0", "-d", "0"],
+                "cool", ["-p", "2048", "-n", "0", "-d", "0"],
+                "cool", ["-p", "0", "-n", "128", "-d", "0"],
+                "cool", ["-p", "0", "-n", "128", "-d", "4096"],
+            ],
+        )  # fmt: skip
+        m = out["measurements"]
+        self.assertEqual(m["pp2048"]["cooldown"], {"cooled": True})
+        self.assertIs(m["tg128@4096|synced"], m["tg128@4096|own loop"])
+        # A cooldown that gave up ends the invocations.
+        seen.clear()
+        gave_up = iter([{"cooled": True}, {"cooled": False}])
+        with (
+            patch.object(engines, "run_jsonl", side_effect=run),
+            patch.object(pins, "checkpoint_dir", return_value=Path("/m")),
+        ):
+            out = engines.llama_bench(c, 1, lambda: next(gave_up))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(out["measurements"]["pp2048"], {"cooldown": {"cooled": False}})
+
     def test_timed_reps_spans(self) -> None:
         # One span per timed repetition, ending when it returns, as long as its time.
         calls = []
@@ -1158,6 +1351,8 @@ class TestReduction(unittest.TestCase):
                     "gpu_mean_pstate": 11.5,
                     "gpu_power_w": 42.0,
                     "gpu_capped_s": 0.0,
+                    "start_pstate": 12.8,
+                    "cooldown": {"cooled": True, "idle_s": 90.0},
                 }
             },
         }
@@ -1178,8 +1373,14 @@ class TestReduction(unittest.TestCase):
             return rec
 
         out = _run_dir(self, "llama31-8b-gguf", 5, **{"time-r2b-helion": redone})
+        campaign.write_json(out / "gpu_probe.json", {"pstate_first_s": 12.64})
         summary = reduction.reduce(out, out / "report")
         units = summary["numbers"]["units"]["llama31-8b-gguf"]
+        self.assertIn(
+            "The run's probe read P12.64 on a cooled GPU; once it was kept, a unit with a "
+            "prefill measurement starting more than 1 below it is spoiled.",
+            summary["markdown"],
+        )
         self.assertEqual(len(units), 21)
         first, last = [u for u in units if u["round"] == 2 and u["engine"] == "helion"][
             :2
@@ -1189,8 +1390,8 @@ class TestReduction(unittest.TestCase):
         md = summary["markdown"]
         self.assertIn(
             "| Llama-3.1-8B Q4_K_M | r2b Transformers + Helion | 0 | no | "
-            "900.0 (11.50, 42.0, 0.0) | - | CrashPlanService 120 %, 150 % | - / - | "
-            "nominal -> nominal | r2a llama.cpp (12) | 38 / 2, 1.5 |",
+            "900.0 (12.8 / 11.50, 42.0, 0.0, 90) | - | CrashPlanService 120 %, 150 % | "
+            "- / - | nominal -> nominal | r2a llama.cpp (12) | 38 / 2, 1.5 |",
             md,
         )
         self.assertIn(

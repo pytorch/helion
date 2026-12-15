@@ -7,7 +7,9 @@ usage:
       [--extra-cells TRACK=CELLS] [--no-retry] [--foreign-gate PROC,TOTAL] [report options]
   python benchmarks/run_metal_campaign.py report OUT [report options]
 
-``run`` is the whole campaign, about 11 hours on an M5 Max.  It needs the GPU
+``run`` is the whole campaign, about 11 hours on an M5 Max without Track 4, which adds its
+tune phases and cooled timing rounds (a 24-hour wall budget, past which it stops after the
+unit in progress).  It needs the GPU
 to itself: keep other GPU work (and heavy CPU work) off the machine for the
 duration; it takes no GPU lock, so wrap it in yours.  In order:
 

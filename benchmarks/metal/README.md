@@ -144,12 +144,14 @@ nohup caffeinate -i python benchmarks/run_metal_campaign.py run ~/metal-campaign
   > ~/metal-campaign.out 2>&1 &
 ```
 
-It takes about 11 hours on an M5 Max: Track 1's tune phase about 2.5 hours
-and its time phase about 6, the rest for the other tracks, the retry pass and
-the roofline. The run is resumable: after an interruption, the same command
-skips every finished cell. It refuses a checkout with local changes or
-untracked files (every record names the commit it measured), so keep the
-output directory outside the checkout.
+Without Track 4 it takes about 11 hours on an M5 Max: Track 1's tune phase
+about 2.5 hours and its time phase about 6, the rest for the other tracks,
+the retry pass and the roofline. Track 4 adds its own tune phases and cooled
+timing rounds (Track 4, below), with a 24-hour wall budget past which it
+stops after the unit in progress. The run is resumable: after an
+interruption, the same command skips every finished cell. It refuses a
+checkout with local changes or untracked files (every record names the
+commit it measured), so keep the output directory outside the checkout.
 
 The campaign takes no GPU lock of its own: give it the machine. Quit apps
 that draw on the GPU (browsers, video, other PyTorch or MLX jobs), keep
@@ -475,34 +477,55 @@ run (llama-bench's own warm-up run, for llama.cpp), each unit keeps the
 median, and an engine's value in a round is the geometric mean of its two
 units. A Helion run that tunes a shape the tune phase missed fails its
 cells. Before each run the driver waits for a nominal thermal state and a
-quiet CPU (the campaign's gates). While the engine runs, the driver reads
-the CPU use of every process outside the run every 2 seconds (`ps`'s
-decaying average, as the campaign's gate reads it; the driver and the
-engine's process group, llama-bench and llama-perplexity included, are the
-run's own) and the GPU's time in each performance state and thermal cap and
-the energy it used every half second (IOReport's "GPU Stats" and "Energy
-Model" channels, no root needed). A
-timing run counts only if no foreign process passed 80 % CPU, nor all of
-them together 300 % (the limits in force, which the run's settings keep), in
-any reading during one of its timed repetitions, in the first reading after
-each, or right after the run; what it does outside them (loading the model,
-compiling, warming up, filling a cache before a timed decode) is not timed.
-Each engine records its timed repetitions' wall-clock spans: the Python
-engines from each repetition's own time, llama-bench from its `--progress`
-lines, which mark each timed repetition's start. A run that did not pass,
-or that started before both gates cleared, or that ended with the thermal
-state not nominal, is redone (up to four times) and never counts, and a
-round counts only with all four of its runs clean. Each run's record keeps
-those readings and its diagnostics: its place in the round, the run before
-it and the seconds since that run ended, the thermal state at its start and
-end, the GPU's time off and active and its mean power since the previous
-run, the paging from its first prefill repetition to its last (`vm_stat`'s
-counters, read with the CPU), and per measurement the GPU's mean
-performance state, mean power, time under a thermal cap, and the largest
-foreign CPU use over its timed repetitions. The report gives each
-engine's median over rounds with its range, its value in every round, and
-every run's diagnostics; the speedup is the median over rounds of each
-round's Helion / reference tokens per second, with its range. A unit that failed is
+quiet CPU (the campaign's gates), and in a timing run every engine waits,
+before each measurement (pp512, pp2048, tg128, tg128 after 4096 tokens, in
+that order for every engine; llama-bench one invocation per measurement),
+until the GPU has been idle for 60 seconds in a row (IOReport's GPU
+performance states, read every second from the start of the wait; on the M5
+Max a float16 matmul probe is back to its cool P-state 60 s after a 30 s
+load). The thermal state reads nominal long before a hot GPU is back to its
+clocks, and an engine that measures seconds after it starts (llama-bench,
+mlx-lm) would otherwise measure on the heat the previous measurement left,
+where Transformers + Helion, which loads for half a minute first, would not.
+Before the gates of the run's first timing unit a probe (a fixed float16
+matmul burst after the same cooldown) gives the P-state a cool GPU reaches;
+a probe whose cooldown gave up, that ran under a thermal cap or after which
+the thermal state was not nominal is taken again before the next unit. The
+cooldowns cost time: on the M5 Max a round of Llama 3.1 8B Q4_K_M takes an
+estimated 23 minutes (a Transformers + Helion run took 7.3, a llama.cpp run
+should take about 4.5), so the default wall budget is 24 hours. While the
+engine runs, the driver reads the CPU use of every process outside the run
+every 2 seconds (`ps`'s decaying average, as the campaign's gate reads it;
+the driver and the engine's process group, llama-bench and llama-perplexity
+included, are the run's own) and the GPU's time in each performance state
+and thermal cap and the energy it used every half second (IOReport's "GPU
+Stats" and "Energy Model" channels, no root needed). A timing run counts
+only if no foreign process passed 80 % CPU, nor all of them together 300 %
+(the limits in force, which the run's settings keep), in any reading during
+one of its timed repetitions, in the first reading after each, or right
+after the run; what it does outside them (loading the model, compiling,
+warming up, filling a cache before a timed decode) is not timed. Each engine
+records its timed repetitions' wall-clock spans: the Python engines from
+each repetition's own time, llama-bench from its `--progress` lines, which
+mark each timed repetition's start. A run that did not pass; whose cooldown
+gave up after 300 seconds (the engine then stops) or one of whose prefill
+measurements averaged, over its first second of timed repetitions, more than
+one P-state below the probe (a decode's P-state also follows its load, a
+host sync every step, so decode is not judged by it); that started before
+both gates cleared; or that ended with the thermal state not nominal, is
+redone (up to four times) and never counts, and a round counts only with all
+four of its runs clean. Each run's record keeps those readings and its
+diagnostics: its place in the round, the run before it and the seconds since
+that run ended, the thermal state at its start and end, the GPU's time off
+and active and its mean power since the previous run, the paging from its
+first prefill repetition to its last (`vm_stat`'s counters, read with the
+CPU), and per measurement its cooldown, the GPU's P-state and power over its
+first second, and its mean performance state, mean power, time under a
+thermal cap, and the largest foreign CPU use over its timed repetitions. The
+report gives each engine's median over rounds with its range, its value in
+every round, and every run's diagnostics; the speedup is the median over
+rounds of each round's Helion / reference tokens per second, with its range.
+A unit that failed is
 not run again (delete its record under `t4/` to run it again). Track 4 runs
 on its own too (resumable; `--budget-seconds` ends it after the unit running
 when the budget runs out, exit status 3, to be resumed):

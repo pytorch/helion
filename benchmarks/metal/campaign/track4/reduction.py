@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from . import pins
+from .campaign import PROBE_MARGIN
 from .campaign import SLOTS
 from .campaign import attempt_summary
 from .campaign import plan
@@ -538,7 +539,11 @@ def tuned_count(rec: dict[str, Any] | None) -> int | None:
     return None if tuned is None else sum(len(k) for k in tuned.values())
 
 
-def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
+def markdown(
+    settings: dict[str, Any],
+    per: list[dict[str, Any]],
+    probe: dict[str, Any] | None = None,
+) -> str:
     req = settings["request"]
     limits = req.get("foreign_limits")
     gate_text = (
@@ -647,18 +652,29 @@ def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
                 "Every timing unit and attempt in the order they ran, with what the monitor saw: "
                 "whether it was clean (finished, not spoiled; a round counts only with its four "
                 "units clean); the prefill measurements' tokens per second and, during their "
-                "timed repetitions, the GPU's mean performance state (P1-P15, P15 the fastest), "
-                "mean power and seconds under a thermal cap; the largest foreign CPU use during "
+                "timed repetitions, the GPU's mean performance state over their first second and "
+                "over all of them (P1-P15, P15 the fastest), mean power, seconds under a thermal "
+                "cap and the seconds the GPU idled before the measurement (its cooldown); the "
+                "largest foreign CPU use during "
                 "the unit (the top process, and all of them); the megabytes paged in and swapped "
                 "out from the first prefill repetition to the last; the thermal state at its "
                 "start and end; the unit before it and the seconds from its end to this unit's "
                 "start; and the GPU's time off and active, and its mean power, between the "
-                "previous unit and its start (in the same driver process):"
+                "previous unit and its start (in the same driver process)."
+                + (
+                    f" The run's probe read P{probe['pstate_first_s']:.2f} on a cooled GPU; once "
+                    "it was kept, a unit with a prefill measurement starting more than "
+                    f"{PROBE_MARGIN:g} below it is spoiled."
+                    if probe and probe.get("pstate_first_s") is not None
+                    else ""
+                )
             ),
             "",
             (
-                "| checkpoint | unit | attempt | clean | pp512 tok/s (P-state, W, capped s) | "
-                "pp2048 tok/s (P-state, W, capped s) | foreign max: process, total | "
+                "| checkpoint | unit | attempt | clean | "
+                "pp512 tok/s (P-state first s / all, W, capped s, idle s) | "
+                "pp2048 tok/s (P-state first s / all, W, capped s, idle s) | "
+                "foreign max: process, total | "
                 "paged in / swapped out MB | thermal | after (gap s) | "
                 "GPU before: off / active s, W |"
             ),
@@ -773,11 +789,13 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
     def cell(label: str) -> str:
         tps = (u.get("tps") or {}).get(label)
         d = (diag.get("measurements") or {}).get(label) or {}
+        idle = (d.get("cooldown") or {}).get("idle_s")
         return (
             "-"
             if tps is None
-            else f"{tps:.1f} ({num(d.get('gpu_mean_pstate'), 2)}, "
-            f"{num(d.get('gpu_power_w'), 1)}, {num(d.get('gpu_capped_s'), 1)})"
+            else f"{tps:.1f} ({num(d.get('start_pstate'), 1)} / "
+            f"{num(d.get('gpu_mean_pstate'), 2)}, {num(d.get('gpu_power_w'), 1)}, "
+            f"{num(d.get('gpu_capped_s'), 1)}, {num(idle, 0)})"
         )
 
     top = diag.get("foreign_max_proc")
@@ -875,9 +893,11 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
     settings = json.loads((t4 / "settings.json").read_text())
     names = settings["request"]["checkpoints"]
     per = [reduce_checkpoint(t4, n) for n in names]
+    probe_path = t4 / "gpu_probe.json"
+    probe = json.loads(probe_path.read_text()) if probe_path.exists() else None
     rows = [r for p in per for r in p["rows"]]
     summary = {
-        "markdown": markdown(settings, per),
+        "markdown": markdown(settings, per, probe),
         "helion_commit": settings["request"]["helion_head"],
         "stock_absent": STOCK_ABSENT,
         "decode_rule": DECODE_RULE,

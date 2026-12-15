@@ -39,6 +39,8 @@ PERIOD_S = 0.5
 FOREIGN_EVERY = 4
 GS_LEN = 22
 MAX_P = 15
+# A GPU sample counts as idle when at most this share of its time was in a performance state.
+IDLE_SHARE = 0.05
 # vm_stat's counters a reading keeps (its label -> the reading's key).
 VM_COUNTERS = {
     "Pages free": "free",
@@ -106,6 +108,44 @@ class GpuState:
         now = time.monotonic()
         elapsed, self.last = now - self.last, now
         return list(self.buf), elapsed
+
+
+def wait_gpu_idle(gpu: GpuState | None, need_s: float, cap_s: float) -> dict[str, Any]:
+    """Wait until the GPU has been idle (at most ``IDLE_SHARE`` of a sample's GPUPH time in a
+    performance state) for ``need_s`` seconds in a row, reading it every second from a fresh
+    baseline (a take at the start, so no time from before the wait counts), up to ``cap_s``:
+    ``cooled`` when it was.  Without a GPU reader, or when a sample lacks the GPUPH channel, a
+    plain wait of ``need_s`` (``idle_s`` None)."""
+    t0 = time.monotonic()
+    baseline = gpu.take() if gpu is not None and gpu.ok else None
+    if baseline is None or not baseline[0][18]:
+        time.sleep(need_s)
+        return {"need_s": need_s, "waited_s": need_s, "idle_s": None, "cooled": True}
+    streak = 0.0
+    while True:
+        time.sleep(1.0)
+        taken = gpu.take() if gpu is not None else None
+        if taken is not None:
+            v, elapsed = taken
+            if not v[18]:
+                time.sleep(need_s)
+                waited = time.monotonic() - t0
+                return {
+                    "need_s": need_s,
+                    "waited_s": waited,
+                    "idle_s": None,
+                    "cooled": True,
+                }
+            idle = sum(v[2 : 2 + MAX_P]) <= IDLE_SHARE * v[0]
+            streak = streak + elapsed if idle else 0.0
+        waited = time.monotonic() - t0
+        if streak >= need_s or waited >= cap_s:
+            return {
+                "need_s": need_s,
+                "waited_s": waited,
+                "idle_s": streak,
+                "cooled": streak >= need_s,
+            }
 
 
 def gpu_sample(t: float, taken: tuple[list[float], float] | None) -> list[float] | None:
@@ -177,11 +217,13 @@ class Monitor:
         take was not one (the first unit of a driver process, whose first sample covers only
         the driver's own start, or a final sample that failed)."""
         self.pgid = pgid
-        since_unit = self.gpu is not None and self.gpu.at_unit_end
-        taken = self.gpu.take() if self.gpu else None
+        self.before = None
         if self.gpu is not None:
+            since_unit = self.gpu.at_unit_end
+            taken = self.gpu.take()
             self.gpu.at_unit_end = False
-        self.before = gpu_sample(time.time(), taken) if since_unit else None
+            if since_unit:
+                self.before = gpu_sample(time.time(), taken)
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 

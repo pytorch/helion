@@ -67,6 +67,7 @@ from typing import cast
 
 import numpy as np
 
+from . import monitor
 from . import pins
 
 if TYPE_CHECKING:
@@ -804,11 +805,36 @@ class MlxLm:
 
 
 # ---------------------------------------------------------------------------- llama.cpp
-def llama_bench(checkpoint: pins.Checkpoint, reps: int) -> dict[str, Any]:
-    """llama-bench's tests on the GGUF file, ``reps`` repetitions each after its warm-up run:
-    two invocations (prefill at depth 0; decode at depths 0 and 4096).  Its decode is its own
-    loop, so it stands for both modes.  Each test's ``spans`` are its timed repetitions' wall-clock
-    spans (``run_jsonl``)."""
+class Cooldown:
+    """The GPU cooldown before each measurement: wait until the GPU has been idle for
+    ``need_s`` seconds in a row, up to ``cap_s`` (``monitor.wait_gpu_idle``, from IOReport);
+    nothing when ``need_s`` is 0.  Calling it returns what the wait recorded (None without a
+    wait)."""
+
+    def __init__(self, need_s: float, cap_s: float) -> None:
+        self.need_s, self.cap_s = need_s, cap_s
+        self.gpu: monitor.GpuState | None = None
+        if need_s > 0:
+            with contextlib.suppress(OSError, RuntimeError):
+                self.gpu = monitor.GpuState()
+
+    def __call__(self) -> dict[str, Any] | None:
+        if self.need_s <= 0:
+            return None
+        return monitor.wait_gpu_idle(self.gpu, self.need_s, self.cap_s)
+
+
+def llama_bench(
+    checkpoint: pins.Checkpoint,
+    reps: int,
+    cool: Callable[[], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """llama-bench's tests on the GGUF file, ``reps`` repetitions each after its warm-up run: one
+    invocation per measurement, in ``pins.MEASUREMENTS``' order, each after the cooldown
+    (``cool``; its record in the measurement's ``cooldown``).  A cooldown that gave up ends the
+    measurements: the unit is spoiled anyway (its record holds that cooldown alone).  Its decode
+    is its own loop, so it stands for both modes.  Each test's ``spans`` are its timed
+    repetitions' wall-clock spans (``run_jsonl``)."""
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None, f"{checkpoint.repo} is not downloaded"
     model = str(root / checkpoint.gguf_file)
@@ -824,28 +850,25 @@ def llama_bench(checkpoint: pins.Checkpoint, reps: int) -> dict[str, Any]:
         "jsonl",
         "--progress",
     ]
-    pp = [m for m in pins.MEASUREMENTS if m["phase"] == "prefill"]
-    tg = [m for m in pins.MEASUREMENTS if m["phase"] == "decode"]
     runs = [
-        [*common, "-p", ",".join(str(m["tokens"]) for m in pp), "-n", "0", "-d", "0"],
-        [
-            *common,
-            "-p",
-            "0",
-            "-n",
-            str(tg[0]["tokens"]),
-            "-d",
-            ",".join(str(m["depth"]) for m in tg),
-        ],
+        [*common, "-p", str(m["tokens"]), "-n", "0", "-d", "0"]
+        if m["phase"] == "prefill"
+        else [*common, "-p", "0", "-n", str(m["tokens"]), "-d", str(m["depth"])]
+        for m in pins.MEASUREMENTS
     ]
     out: dict[str, Any] = {"commands": runs, "measurements": {}}
-    for cmd in runs:
+    for m, cmd in zip(pins.MEASUREMENTS, runs, strict=True):
+        cooled = cool() if cool is not None else None
+        if cooled is not None and not cooled["cooled"]:
+            out["measurements"][key(m, pins.MODES[0])] = {"cooldown": cooled}
+            break
         for row, spans in run_jsonl(cmd):
             label = test_label(row)
             seconds = [ns * 1e-9 for ns in row["samples_ns"]]
             summary = {
                 **summarize_reps(seconds, row["n_prompt"] or row["n_gen"]),
                 "spans": spans,
+                "cooldown": cooled,
             }
             if label.startswith("pp"):
                 out["measurements"][label] = summary
@@ -1311,22 +1334,35 @@ def timed_reps(run: Callable[[], float], reps: int, tokens: int) -> dict[str, An
     return {**summarize_reps(seconds, tokens), "spans": spans}
 
 
-def measure(engine: Helion | MlxLm, ids: list[int], reps: int) -> dict[str, Any]:
-    """Every measurement and mode, each in turn (``timed_reps``)."""
-    out = {}
+def measure(
+    engine: Helion | MlxLm,
+    ids: list[int],
+    reps: int,
+    cool: Callable[[], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """Every measurement and mode, each in turn (``timed_reps``), each after the cooldown
+    (``cool``; its record in the measurement's ``cooldown``).  A decode's untimed fill is part
+    of its measurement, after the cooldown.  A cooldown that gave up ends the measurements:
+    the unit is spoiled anyway (its record holds that cooldown alone)."""
+    runs: list[tuple[str, Callable[[], float], int]] = []
     for m in pins.MEASUREMENTS:
         if m["phase"] == "prefill":
-            out[key(m)] = timed_reps(
-                partial(engine.prefill, ids[: m["tokens"]]), reps, m["tokens"]
+            runs.append(
+                (key(m), partial(engine.prefill, ids[: m["tokens"]]), m["tokens"])
             )
             continue
         depth, steps = m["depth"], m["tokens"]
-        out[key(m, "synced")] = timed_reps(
-            partial(engine.decode, ids, depth, steps), reps, steps
-        )
-        out[key(m, "own loop")] = timed_reps(
-            partial(engine.own_decode, ids, depth, steps), reps, steps
-        )
+        runs += [
+            (key(m, "synced"), partial(engine.decode, ids, depth, steps), steps),
+            (key(m, "own loop"), partial(engine.own_decode, ids, depth, steps), steps),
+        ]
+    out: dict[str, dict[str, Any]] = {}
+    for label, run, tokens in runs:
+        cooled = cool() if cool is not None else None
+        if cooled is not None and not cooled["cooled"]:
+            out[label] = {"cooldown": cooled}
+            break
+        out[label] = {**timed_reps(run, reps, tokens), "cooldown": cooled}
     return out
 
 
@@ -1349,6 +1385,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("out", type=Path)
     ap.add_argument("--text", type=Path, required=True)
     ap.add_argument("--reps", type=int, default=3)
+    # The GPU cooldown before each timed measurement (Cooldown; 0: none).
+    ap.add_argument("--cool-s", type=float, default=0.0)
+    ap.add_argument("--cool-cap-s", type=float, default=300.0)
     ap.add_argument("--reference", type=Path)
     ap.add_argument("--dense", type=Path)
     args = ap.parse_args(argv)
@@ -1365,8 +1404,9 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.time()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     side = args.out.with_suffix(".logprobs.npy")
+    cool = Cooldown(args.cool_s, args.cool_cap_s) if args.phase == "time" else None
     if (args.engine, args.phase) == ("llamacpp", "time"):
-        rec.update(llama_bench(c, args.reps))
+        rec.update(llama_bench(c, args.reps, cool))
     elif (args.engine, args.phase) == ("llamacpp", "reference"):
         rec.update(llama_reference(c, args.text, args.out))
     elif args.engine == "mlxlm" and args.phase in ("time", "reference"):
@@ -1374,7 +1414,7 @@ def main(argv: list[str] | None = None) -> int:
         rec["load_s"] = eng.load_s
         if args.phase == "time":
             rec["measurements"] = measure(
-                eng, text_ids(eng.encode, args.text, need), args.reps
+                eng, text_ids(eng.encode, args.text, need), args.reps, cool
             )
         else:
             # Every chunk starts with BOS, as llama-perplexity's do.
@@ -1449,7 +1489,7 @@ def main(argv: list[str] | None = None) -> int:
             # The tune phase runs what the time phase does (every shape it reaches), once.
             ids = text_ids(eng.encode, args.text, need)
             rec["measurements"] = measure(
-                eng, ids, 1 if args.phase == "tune" else args.reps
+                eng, ids, 1 if args.phase == "tune" else args.reps, cool
             )
         after = cache_keys(cache_root)
         added = {

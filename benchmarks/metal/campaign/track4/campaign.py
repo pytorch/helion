@@ -18,21 +18,28 @@ Per checkpoint, in order:
    fails.
 
 Before each unit the driver waits for a nominal thermal state and for the foreign-CPU gate
-(``protocol.cool_down``, ``protocol.wait_foreign_quiet``).  While the engine runs, a monitor
-(``monitor.Monitor``) reads foreign CPU every two seconds and the GPU's performance state every
-half second.  A timing unit is spoiled when it started before both gates cleared, when a reading
-during one of its timed repetitions or the first one after it (the spans the engine records for
-each measurement; every reading of the unit when a measurement has none), or the reading right
-after the unit, showed a foreign process above the gate's per-process limit or all of them above
-its total (or could not tell), or when the thermal state was not nominal at its end; a spoiled
-unit runs again (up to ``EXTRA_ATTEMPTS`` times) and never counts.  What the engine does outside
-its timed repetitions (loading the model, compiling, warming up, filling a cache) is not timed:
-a reading taken then counts only when it is the first after a timed span, whose end ``ps``'s
-decaying average still covers, unless a measurement has no spans, when every reading during the
-unit counts.  Each timing unit's record keeps the monitor's readings, and every unit's record
-its diagnostics: its place in the round, the thermal state at its start and end, the GPU's state
-before it, the paging over its prefill repetitions, and per measurement the GPU's mean
-performance state, its time under a thermal cap and the largest foreign CPU use.
+(``protocol.cool_down``, ``protocol.wait_foreign_quiet``).  In a timing unit every engine waits,
+before each measurement, until the GPU has been idle for ``COOL_S`` (``engines.Cooldown``), so
+that every measurement of every engine starts on a cool GPU; the run's probe (``probe.py``, once
+per run, before the gates) gives the P-state a fixed load reaches on a cooled GPU.  While the
+engine runs, a monitor (``monitor.Monitor``) reads foreign CPU every two seconds and the GPU's
+performance state every half second.  A timing unit is spoiled when it started before both gates
+cleared; when a measurement's cooldown gave up after ``COOL_CAP_S`` (the engine then stops), or
+a prefill measurement's first second of timed repetitions averaged more than ``PROBE_MARGIN``
+P-states below the run's probe; when a reading during one of its timed repetitions or the first
+one after it (the spans the engine records for each measurement; every reading of the unit when
+a measurement has none), or the reading right after the unit, showed a foreign process above the
+gate's per-process limit or all of them above its total (or could not tell); or when the thermal
+state was not nominal at its end.  A spoiled unit runs again (up to ``EXTRA_ATTEMPTS`` times)
+and never counts.  What the engine does outside its timed repetitions (loading the model,
+compiling, warming up, filling a cache) is not timed: a reading taken then counts only when it
+is the first after a timed span, whose end ``ps``'s decaying average still covers, unless a
+measurement has no spans, when every reading during the unit counts.  Each timing unit's record
+keeps the monitor's readings, and every unit's record its diagnostics: its place in the round,
+the thermal state at its start and end, the GPU's state before it, the paging over its prefill
+repetitions, and per measurement its cooldown, the GPU's P-state and power over its first
+second, its mean performance state, power and time under a thermal cap, and the largest foreign
+CPU use.
 ``settings.json`` records the request (commit, tree, checkpoints, rounds, repetitions, the
 foreign-CPU limits, Python, torch, the Mac, the pins); a resumption must ask for the same.
 """
@@ -67,8 +74,22 @@ DONE_MARKER = ".track4_done"
 LOCK = "supervisor.lock"
 EXTRA_ATTEMPTS = 4
 TUNE_TIMEOUT_S = 4 * 3600
-UNIT_TIMEOUT_S = 1800
+# A timing unit runs up to six cooldowns of up to COOL_CAP_S before its work.
+UNIT_TIMEOUT_S = 3600
 GATE_CAP_S = 240.0
+# Before each timed measurement the GPU must have been idle this long (engines.Cooldown), waiting
+# at most COOL_CAP_S: the thermal state reads nominal long before a hot GPU is back to its
+# clocks, and an engine that measures seconds after it starts (llama-bench, mlx-lm) would
+# otherwise measure on the heat the previous unit or measurement left, where one that loads for
+# half a minute first (Transformers + Helion) does not.  On the M5 Max a float16 matmul probe
+# (probe.py) was back to its cool P-state (12.6-12.7) 60 s after a 30 s load and 90 s after
+# sustained loads, and 1.1 P-states short of it 10 s after the 30 s load; a measurement heats
+# the GPU for seconds, and the post-check (PROBE_MARGIN) redoes one that still starts hot.
+COOL_S = 60.0
+COOL_CAP_S = 300.0
+# A prefill measurement whose first second of timed repetitions averages more than this many
+# P-states below the run's probe (probe_level) did not start on a cool GPU: its unit is spoiled.
+PROBE_MARGIN = 1.0
 
 
 class RequestMismatch(RuntimeError):
@@ -277,7 +298,7 @@ _CURRENT: dict[str, subprocess.Popen[bytes] | None] = {"proc": None}
 def _stop_engine_and_exit(signum: int, frame: object) -> None:
     proc = _CURRENT["proc"]
     if proc is not None:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
     raise SystemExit(128 + signum)
 
@@ -338,6 +359,19 @@ def previous_unit(out: Path) -> dict[str, Any] | None:
     }
 
 
+def start_of(mon: dict[str, Any], spans: list[list[float]]) -> dict[str, Any]:
+    """The GPU's mean P-state and power over a measurement's first second of timed
+    repetitions (its spans cut to their first second together)."""
+    first, left = [], 1.0
+    for t0, t1 in spans:
+        if left <= 0:
+            break
+        first.append([t0, min(t1, t0 + left)])
+        left -= first[-1][1] - t0
+    w = monitor.window(mon, first)
+    return {"start_pstate": w["gpu_mean_pstate"], "start_power_w": w["gpu_power_w"]}
+
+
 def diagnostics(
     u: dict[str, Any],
     result: dict[str, Any] | None,
@@ -361,7 +395,8 @@ def diagnostics(
         if m.get("spans")
     }
     prefill = [s for label, ss in spans.items() if label.startswith("pp") for s in ss]
-    measured = ((result or {}).get("measurements") or {}).keys()
+    measurements = (result or {}).get("measurements") or {}
+    measured = measurements.keys()
     return {
         "slot": u.get("slot"),
         "previous_unit": previous,
@@ -381,7 +416,20 @@ def diagnostics(
         },
         "foreign_max_proc": mon["foreign_max_proc"],
         "foreign_max_total": mon["foreign_max_total"],
-        "measurements": {label: monitor.window(mon, ss) for label, ss in spans.items()},
+        "measurements": {
+            label: {
+                **monitor.window(mon, ss),
+                "cooldown": measurements[label].get("cooldown"),
+                **start_of(mon, ss),
+            }
+            for label, ss in spans.items()
+        },
+        # Measurements whose cooldown gave up (the engine then stops): the unit is spoiled.
+        "cooldowns_gave_up": sorted(
+            label
+            for label, m in measurements.items()
+            if m.get("cooldown") is not None and not m["cooldown"]["cooled"]
+        ),
         # Measurements the engine recorded no spans for: the unit is then judged whole.
         "unspanned": sorted(set(measured) - set(spans)),
         "prefill_vm": monitor.vm_change(
@@ -418,6 +466,11 @@ def run_unit(
         cmd += ["--reference", str(record_of(out, u["checkpoint"], "reference"))]
     if u["phase"] == "check":
         cmd += ["--dense", str(record_of(out, u["checkpoint"], "dense"))]
+    probe = None
+    if u["phase"] == "time":
+        cmd += ["--cool-s", str(COOL_S), "--cool-cap-s", str(COOL_CAP_S)]
+        # Before the gates, so their verdicts are fresh when the engine starts.
+        probe = probe_level(out)
     gates = {
         "thermal": protocol.cool_down(GATE_CAP_S),
         "foreign": protocol.wait_foreign_quiet(GATE_CAP_S),
@@ -459,7 +512,7 @@ def run_unit(
             # Whatever the engine left in its session goes with it: after a timeout, the
             # driver stopped (a signal, an exception), or an engine that died before its
             # llama-bench or llama-perplexity did.
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             if proc.returncode is None:
                 proc.wait()
@@ -492,9 +545,53 @@ def run_unit(
         "monitor": mon,
         "diagnostics": diag,
         "result": result,
+        "probe": probe,
     }
-    rec["spoiled"] = u["phase"] == "time" and spoiled(gates, after, mon, diag)
+    rec["spoiled"] = u["phase"] == "time" and spoiled(gates, after, mon, diag, probe)
     return rec
+
+
+def probe_level(out: Path) -> dict[str, Any]:
+    """The run's probe (``probe.py``: the P-state a fixed float16 matmul burst reaches on a GPU
+    cooled for ``COOL_S``), taken before the run's first timing unit, ahead of its gates, and
+    kept in ``gpu_probe.json``.  A probe that failed, whose cooldown gave up, that ran under a
+    thermal cap or that ended with the thermal state not nominal is not kept (its record says
+    why, in ``error``): the unit is judged without the post-check and the next timing unit
+    takes the probe again."""
+    from .. import protocol
+
+    path = out / "gpu_probe.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    cmd = [sys.executable, "-m", "benchmarks.metal.campaign.track4.probe"]
+    cmd += ["--cool-s", str(COOL_S), "--cool-cap-s", str(COOL_CAP_S)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=engine_env(out),
+            check=False,
+            timeout=COOL_CAP_S + 120,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "the probe timed out"}
+    try:
+        probe = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        return {"error": f"rc {proc.returncode}: {proc.stderr[-2000:]}"}
+    thermal = protocol.TRACE.thermal()
+    problem = (
+        probe.get("error")
+        or ("its cooldown gave up" if not probe["cooldown"]["cooled"] else None)
+        or ("a thermal cap" if probe.get("capped_s_first_s") else None)
+        or (f"the thermal state {thermal}" if thermal != "nominal" else None)
+        or ("no P-state" if probe.get("pstate_first_s") is None else None)
+    )
+    if problem:
+        return {**probe, "error": problem}
+    write_json(path, probe)
+    return probe
 
 
 def spoiled(
@@ -502,9 +599,13 @@ def spoiled(
     after: dict[str, Any],
     mon: dict[str, Any],
     diag: dict[str, Any],
+    probe: dict[str, Any] | None = None,
 ) -> bool:
-    """Whether a timing unit ran outside the gates: started before the thermal state was
-    nominal or the CPU quiet (the gates give up after ``GATE_CAP_S``), had a reading with a
+    """Whether a timing unit ran outside the gates: a measurement started before the GPU had
+    been idle for ``COOL_S`` (the cooldown gives up after ``COOL_CAP_S``), a prefill
+    measurement's first second of timed repetitions averaged more than ``PROBE_MARGIN``
+    P-states below the run's kept probe, the unit started before the thermal state was
+    nominal or the CPU quiet (those give up after ``GATE_CAP_S``), had a reading with a
     foreign process flagged (a failed reading counts as flagged) during one of its timed
     repetitions or first after one (during the whole unit when a measurement has no spans) or
     right after the unit, or ended with the thermal state not nominal."""
@@ -514,8 +615,19 @@ def spoiled(
         if windows and not diag.get("unspanned")
         else mon["flag"]
     )
+    level = None if not probe or probe.get("error") else probe.get("pstate_first_s")
+    # The post-check judges prefill measurements alone: like the probe they keep the GPU
+    # busy, where a decode's P-state also follows its load (a host sync every step).
+    hot = bool(diag.get("cooldowns_gave_up")) or any(
+        level is not None
+        and label.startswith("pp")
+        and w.get("start_pstate") is not None
+        and w["start_pstate"] < level - PROBE_MARGIN
+        for label, w in windows.items()
+    )
     return bool(
-        not gates["thermal"].get("nominal")
+        hot
+        or not gates["thermal"].get("nominal")
         or not gates["foreign"].get("quiet")
         or during
         or after["foreign"].get("flag", True)
@@ -619,7 +731,7 @@ def run(
     checkpoints: list[str] | None = None,
     rounds: int = 5,
     reps: int = 3,
-    budget_s: float = 12 * 3600,
+    budget_s: float = 24 * 3600,
 ) -> int:
     """Track 4 in ``out``, resumable: refused (2) when a pin is not met, when another
     request's run is there, or while another driver writes it; 0 when every unit has run
