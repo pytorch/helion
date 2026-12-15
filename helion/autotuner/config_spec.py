@@ -1088,7 +1088,6 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "worker_registers",
         "producer_warps",
         "cross_loop_claim_groups",
-        "cross_loop_body_groups",
         "cross_loop_mma_issue",
         "cross_loop_async_release",
         "load_cache_modifiers",
@@ -3464,7 +3463,6 @@ class ConfigSpec:
             "cross_loop_dsmem",
             "cross_loop_transport",
             "cross_loop_claim_groups",
-            "cross_loop_body_groups",
             "cross_loop_mma_issue",
             "indexing",
             "atomic_indexing",
@@ -3680,25 +3678,10 @@ class ConfigSpec:
             or not ring_depth(config, self.backend_name)
         ):
             config.pop("cross_loop_claim_groups", None)
-        # ``cross_loop_body_groups`` (a hand override the search never
-        # proposes): per top-level root, the body warpgroups running its tasks
-        # (``program_id.body_groups``); all 1 is no entry.
-        bodies = config.get("cross_loop_body_groups")
-        if bodies is not None and (
-            not isinstance(bodies, (list, tuple))
-            or not all(type(g) is int and g in (1, 2) for g in bodies)
-        ):
-            raise InvalidConfig(
-                f"cross_loop_body_groups must be a list of 1 or 2, got {bodies!r}"
-            )
-        if bodies is not None and max(bodies, default=1) == 1:
-            config.pop("cross_loop_body_groups")
-        elif bodies is not None:
-            config["cross_loop_body_groups"] = list(bodies)
         # ``cross_loop_mma_issue``: "body" or "mma" per top-level root, of a
         # kernel with a dot the MMA partition may issue ("mma" only at such a
-        # root); what the roots' body groups imply (the MMA side at two) is no
-        # entry, and so is any entry without a ring (as claim groups).
+        # root); all "body" (the implied default) is no entry, and so is any
+        # entry without a ring (as claim groups).
         issue = config.get("cross_loop_mma_issue")
         roots = self.cross_loop_mma_issue.length
         if issue is not None:
@@ -3716,10 +3699,7 @@ class ConfigSpec:
                     f"cross_loop_mma_issue must be a list of 'body' or 'mma' per "
                     f"top-level root (expected {roots}, got {issue!r})"
                 )
-            groups = cast(
-                "list[int]", config.get("cross_loop_body_groups") or [1] * roots
-            )
-            implied = ["mma" if g == 2 else "body" for g in groups]
+            implied = ["body"] * roots
             for i, value in enumerate(issue):
                 if (
                     value != implied[i]

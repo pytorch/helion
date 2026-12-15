@@ -53,7 +53,6 @@ from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
-from helion._testing.gluon_kernels import panel_mm
 from helion._testing.gluon_kernels import running_max_dots
 from helion._testing.gluon_kernels import scale_then_chunked_wx
 from helion._testing.gluon_kernels import scale_then_nested_wx
@@ -90,8 +89,6 @@ from helion._compiler.cross_loop_codegen import _allocation
 from helion._compiler.cross_loop_codegen import _argument_allocations
 from helion._compiler.cross_loop_timeline import PART_NAMES
 from helion._compiler.device_function import SyncRole
-from helion._compiler.program_id import BodyGroupFacts
-from helion._compiler.program_id import refuse_body_groups
 from helion._compiler.triton import gluon_layout
 from helion._compiler.triton import gluon_ops
 from helion._compiler.triton import gluon_pipeline
@@ -2831,12 +2828,10 @@ class TestWorkerRegisters(TestCase):
         self.assertEqual(list(_worker_budgets(code).values()), [(4, 128), (1, 120)])
         self.assertEqual(list(_worker_budgets(manual).values()), [(4, 88), (1, 24)])
 
-    def test_pins_pack_for_the_body_and_bodies_share_one_budget(self) -> None:
+    def test_pins_pack_for_the_body(self) -> None:
         """Pinned budgets keep their values and pack, within each warp count,
         in the order that leaves the body the most; warpgroups without pins
-        still grow.  Several bodies (body groups' workers, the default partition idle)
-        take one budget, the most beside which the default keeps setmaxnreg's
-        minimum."""
+        still grow."""
 
         ring = [(2, False), (2, False), (2, False), (4, True)]
         # Given in this order the pins would leave the body 16 (below
@@ -2856,18 +2851,6 @@ class TestWorkerRegisters(TestCase):
             4, [*ring, (4, False)], [40, 40, 40, 48, 24], [True] * 4 + [False]
         )
         self.assertEqual((regs, body), ([48, 96, 40, 40, 40], 256))
-        # Two body groups: each a 4-warp body worker, at one budget, the most
-        # beside which the idle default partition keeps 24 (168 would not).
-        groups = [(4, False), (2, False), (4, True), (4, False), (2, False), (4, True)]
-        self.assertEqual(
-            gluon_ring._allocate(
-                4, groups, [24, 40, 48, 24, 40, 48], [False] * 6, 1, (0, 3)
-            ),
-            ([0, 1, 2, 3, 4, 5], [160, 40, 48, 160, 40, 48], 160),
-        )
-        for bodies, default in ((160, 24), (168, 8)):
-            regs = [bodies, 40, 48, bodies, 40, 48]
-            self.assertEqual(gluon_ring._body_registers(4, groups, regs), default)
 
     def test_a_step_waits_once_per_block(self) -> None:
         """Every operand of a step shares the slot's full barrier: only the
@@ -4186,176 +4169,6 @@ class TestOpaqueHostCalls(TestCase):
                 self.assertEqual(warnings, [])
 
 
-class TestBodyGroups(TestCase):
-    _CONFIG: dict[str, Any] = {  # noqa: RUF012
-        **_RING,
-        "block_sizes": [128, 64, 64],
-        "range_warp_specializes": [None, True],
-    }
-
-    @skipIfRefEager("checks generated code")
-    def test_a_second_group_copies_every_partition(self) -> None:
-        """``cross_loop_body_groups`` [2]: a copy of each worker on its own ring
-        state, and one noinline task body that each group's 4-warp worker calls
-        on its ring state and its group (a runtime value), group g the
-        positions g, g + 2, ... of its CTA's tasks (blocked and interleaved
-        alike); both at one budget beside an idle default partition. [1] is no
-        entry: the kernel of no key."""
-        x = torch.empty([1024, 512], dtype=torch.bfloat16)
-        y = torch.empty([512, 512], dtype=torch.bfloat16)
-        with gluon_cpu_codegen():
-            bound = dot_mm.bind((x, y))
-            plain = bound.to_triton_code(helion.Config(**self._CONFIG))
-            one = bound.to_triton_code(
-                helion.Config(**self._CONFIG, cross_loop_body_groups=[1])
-            )
-            self.assertEqual(one, plain)
-            for pid_type, header in (
-                (
-                    "persistent_blocked",
-                    r"start_pid \+ _helion_body_group, end_pid, 2\)",
-                ),
-                (
-                    "persistent_interleaved",
-                    (
-                        r"tl\.program_id\(0\) \+ _helion_body_group \* _NUM_SM, "
-                        r"total_pids, _NUM_SM \* 2\)"
-                    ),
-                ),
-            ):
-                config = {**self._CONFIG, "pid_type": pid_type}
-                code = bound.to_triton_code(
-                    helion.Config(**config, cross_loop_body_groups=[2])
-                )
-                with self.subTest(pid_type=pid_type):
-                    names = re.findall(
-                        r"^def (_helion_dot_mm\w*)\(", code, re.MULTILINE
-                    )
-                    self.assertEqual(
-                        names,
-                        [
-                            *(
-                                f"_helion_dot_mm_{p}"
-                                for p in ("body", "body_default", "body_w0")
-                            ),
-                            "_helion_dot_mm_producer0",
-                            "_helion_dot_mm_mma",
-                            "_helion_dot_mm_body_w1",
-                            "_helion_dot_mm_producer0_g1",
-                            "_helion_dot_mm_mma_g1",
-                            "_helion_dot_mm",
-                        ],
-                    )
-                    self.assertEqual(code.count("(noinline=True)"), 1)
-                    for group in (0, 1):
-                        self.assertEqual(code.count(f"_helion_body_group = {group}"), 2)
-                        self.assertEqual(
-                            code.count(f"_helion_ring.runtime({group}))"), 1
-                        )
-                    self.assertEqual(len(re.findall(header, code)), 5)
-                    # Group 1's ring state is its own, allocated beside group 0's.
-                    for state in ("_helion_ring_full0", "_helion_acc0"):
-                        self.assertEqual(code.count(f"    {state} = "), 1)
-                        self.assertEqual(code.count(f"    {state}_g1 = "), 1)
-                    # Workers: group 0's body, producer and MMA, then group
-                    # 1's; the default partition idles at 24.
-                    self.assertIn(
-                        "[4, 1, 1, 4, 1, 1], [232, 24, 24, 232, 24, 24])", code
-                    )
-
-    @skipIfRefEager("checks generated code")
-    def test_copies_are_the_partitions(self) -> None:
-        """Each of group 1's functions is group 0's on its own ring state; the
-        task body they share is pipelined as one group's (its row panel staged
-        once)."""
-        x = torch.empty([1024, 64], dtype=torch.bfloat16)
-        y = torch.empty([64, 512], dtype=torch.bfloat16)
-        config = {**self._CONFIG, "block_sizes": [128, 64]}
-        with gluon_cpu_codegen():
-            code = panel_mm.bind((x, y)).to_triton_code(
-                helion.Config(**config, cross_loop_body_groups=[2])
-            )
-        code = re.sub(r"^\s*# src.*\n", "", code, flags=re.MULTILINE)
-        functions = dict(
-            re.findall(
-                r"^def (_helion_\w+)\((.*?)(?=^\S)", code, re.DOTALL | re.MULTILINE
-            )
-        )
-        self.assertIn("_helion_staged", functions["_helion_panel_mm_body"])
-        copies = {name: name[:-3] for name in functions if name.endswith("_g1")}
-        copies["_helion_panel_mm_body_w1"] = "_helion_panel_mm_body_w0"
-        for copy, original in copies.items():
-            renamed = re.sub(r"_g1\b", "", functions[copy])
-            self.assertEqual(
-                renamed.replace("_body_group = 1", "_body_group = 0").replace(
-                    "runtime(1)", "runtime(0)"
-                ),
-                functions[original],
-            )
-
-    @skipIfRefEager("checks generated code")
-    def test_refusals(self) -> None:
-        """Body groups refuse (InvalidConfig, never silently): values other than
-        1 / 2; a kernel of several roots (whose scheduler waits, arrivals, held
-        and deferred releases assume one executor a CTA: phase regions first);
-        num_sm_multiplier > 1; a kernel without a ring; a root whose worker does
-        something once, not once a task (``BodyGroupFacts``: claims, tagged
-        peers, a body writing outside its task loop)."""
-        spec = ConfigSpec(backend=GluonBackend())
-        self.assertNotIn(
-            "cross_loop_body_groups", {d.name for d in spec.iter_search_dimensions()}
-        )
-        for wrong in ([3], [0, 2], 2, ["2"]):
-            with self.subTest(wrong=wrong), self.assertRaises(helion.exc.InvalidConfig):
-                spec.normalize({"cross_loop_body_groups": wrong})
-        x = torch.empty([1024, 512], dtype=torch.bfloat16)
-        y = torch.empty([512, 512], dtype=torch.bfloat16)
-        groups = {"cross_loop_body_groups": [2]}
-        cases = [
-            (
-                mm_then_mm,
-                (x, y, y),
-                {**_RING, "block_sizes": [128, 64, 64, 128, 64, 64]},
-                "one top-level root",
-            ),
-            (dot_mm, (x, y), {**self._CONFIG, "num_sm_multiplier": 2}, "num_sm"),
-            (dot_mm, (x, y), {**self._CONFIG, "indexing": "pointer"}, "lowers no ring"),
-        ]
-        with gluon_cpu_codegen():
-            for kernel, args, config, message in cases:
-                bound = kernel.bind(args)
-                with (
-                    self.subTest(message=message),
-                    self.assertRaisesRegex(helion.exc.InvalidConfig, message),
-                ):
-                    bound.to_triton_code(helion.Config(**config, **groups))
-        body = ast.parse(
-            "def f(p):\n"
-            "    for i in tl.range(_helion_body_group, 4, 2):\n"
-            "        tl.store(p + i, 1)\n"
-        ).body[0]
-        df = cast("Any", SimpleNamespace(sync_names=lambda *kinds: set()))
-        stamped = cast("Any", SimpleNamespace(sync_names=lambda *kinds: {"s"}))
-        none = BodyGroupFacts()
-        with patch.object(gluon_ring, "dsmem_transports", return_value={}):
-            facts = gluon_ring._group_facts
-            self.assertEqual(facts(body, df, False, False), none)
-            self.assertEqual(
-                facts(body, df, True, True), BodyGroupFacts(True, peers=True)
-            )
-            # A timeline stamp outside the loop (a maximum both groups merge).
-            body.body.append(
-                ast.parse("s = tl.atomic_max(p, 1, sem='relaxed')").body[0]
-            )
-            self.assertEqual(facts(body, stamped, False, False), none)
-            refused = facts(body, df, False, False)
-            self.assertEqual(refused, BodyGroupFacts(outside_writes=True))
-        with self.assertRaisesRegex(
-            helion.exc.InvalidConfig, "the root cannot take two body groups: the body"
-        ):
-            refuse_body_groups(None, refused)
-
-
 @helion.kernel(static_shapes=True, backend="gluon")
 def _decayed_gated_state(
     x: torch.Tensor, u: torch.Tensor, w: torch.Tensor, v: torch.Tensor, g: torch.Tensor
@@ -4380,8 +4193,8 @@ def _decayed_gated_state(
 
 
 class TestMmaLoop(TestCase):
-    """The dots a second body group moves to the MMA partition: one rule per
-    accumulator class (``RingLowering._issue_class``)."""
+    """The dots ``cross_loop_mma_issue`` moves to the MMA partition: one rule
+    per accumulator class (``RingLowering._issue_class``)."""
 
     _CONFIG: dict[str, Any] = {  # noqa: RUF012
         **_RING,
@@ -4391,55 +4204,28 @@ class TestMmaLoop(TestCase):
     def _partitions(
         self, kernel: Any, args: tuple[object, ...], **config: object
     ) -> dict[str, str]:
-        """Group 0's partitions (by role) with two body groups; one group's code
-        is that of no key.  With the MMA side issuing at one group
-        (``cross_loop_mma_issue``) the workers are group 0's, dealt every task
-        of the CTA."""
+        """The partitions (by role) with the MMA side issuing the dots
+        (``cross_loop_mma_issue``), and the whole code."""
         with gluon_cpu_codegen():
-            bound = kernel.bind(args)
-            config = {**self._CONFIG, **config}
-            plain = bound.to_triton_code(helion.Config(**config))
-            one = bound.to_triton_code(
-                helion.Config(**config, cross_loop_body_groups=[1])
+            code = kernel.bind(args).to_triton_code(
+                helion.Config(
+                    **{**self._CONFIG, **config}, cross_loop_mma_issue=["mma"]
+                )
             )
-            self.assertEqual(one, plain)
-            code = bound.to_triton_code(
-                helion.Config(**config, cross_loop_body_groups=[2])
-            )
-            single = bound.to_triton_code(
-                helion.Config(**config, cross_loop_mma_issue=["mma"])
-            )
-
-        def split(text: str) -> dict[str, str]:
-            return {
-                m.group(1): part
-                for part in re.split(r"\n@\w[\w.]*(?:\(.*\))?\ndef ", text)
-                if (m := re.match(r"_helion_\w+?_(body|producer\d|mma)\(", part))
-            }
-
-        def dealt(part: str) -> str:
-            part = re.sub(r"\n *# src.*", "", part)
-            part = part.replace("\n    _helion_body_group = 0", "")
-            part = re.sub(r" \+ _helion_body_group(?: \* \w+)?", "", part)
-            return re.sub(r"(, \w+)? \* 2\):|, 2\):", lambda m: f"{m[1] or ''}):", part)
-
-        parts, ones = split(code), split(single)
-        for role in parts.keys() - {"body"}:
-            # (Their statements: a group's functions take only their names.)
-            self.assertEqual(
-                dealt(parts[role]).split("\n", 1)[1],
-                dealt(ones[role]).split("\n", 1)[1],
-            )
+        parts = {
+            m.group(1): part
+            for part in re.split(r"\n@\w[\w.]*(?:\(.*\))?\ndef ", code)
+            if (m := re.match(r"_helion_\w+?_(body|producer\d|mma)\(", part))
+        }
         return parts | {"code": code}
 
     @skipIfRefEager("checks generated code")
     def test_mma_issue_key(self) -> None:
         """``cross_loop_mma_issue``: per top-level root 'body' or 'mma' ('mma'
         only at a root with a dot the MMA partition may issue), a search
-        dimension; what the root's body groups imply (the MMA side at two), and
-        any entry without a ring, is no entry; refused (InvalidConfig): entries
-        a kernel without such a dot cannot honor, the body at two body groups,
-        other than one entry per root."""
+        dimension; all 'body' (the implied default), and any entry without a
+        ring, is no entry; refused (InvalidConfig): entries a kernel without
+        such a dot cannot honor, other than one entry per root."""
         spec = ConfigSpec(backend=GluonBackend())
         # A kernel without a dot the MMA partition may issue has no entries.
         with self.assertRaisesRegex(helion.exc.InvalidConfig, "no dot the MMA"):
@@ -4461,14 +4247,6 @@ class TestMmaLoop(TestCase):
             ({**_RING, "cross_loop_mma_issue": ["body", "body"]}, None),
             ({**_RING, "cross_loop_mma_issue": ["mma", "body"]}, ["mma", "body"]),
             ({"cross_loop_mma_issue": ["mma", "body"]}, None),
-            (
-                {
-                    **_RING,
-                    "cross_loop_mma_issue": ["mma", "body"],
-                    "cross_loop_body_groups": [2, 1],
-                },
-                None,
-            ),
         ):
             spec.normalize(config)
             self.assertEqual(config.get("cross_loop_mma_issue"), kept)
@@ -4482,23 +4260,7 @@ class TestMmaLoop(TestCase):
                 ([64, 512], torch.float32),
             )
         )
-        step = (
-            torch.empty([1024, 64], dtype=torch.bfloat16),
-            torch.empty([64, 512], dtype=torch.bfloat16),
-            torch.empty([512], dtype=torch.bfloat16),
-        )
         cases = [
-            (
-                step_scaled_mm,
-                step,
-                {
-                    **self._CONFIG,
-                    "block_sizes": [128, 64],
-                    "cross_loop_body_groups": [2],
-                    "cross_loop_mma_issue": ["body"],
-                },
-                "root 0 cannot take two body groups: its body issues its dots",
-            ),
             (
                 _decayed_gated_state,
                 args,
@@ -4581,9 +4343,11 @@ class TestMmaLoop(TestCase):
         scale16 = torch.empty([512], dtype=torch.float16)
         parts = self._partitions(step_scaled_mm, (x, w, scale16), block_sizes=[128, 64])
         self.assertRegex(parts["body"], r"acc_take\(.*\)\.to\(tl\.float16\)")
-        # Without the tensor memory for a ring (two of 256 columns), the body
-        # issues it.
-        parts = self._partitions(step_scaled_mm, (x, w, scale), block_sizes=[128, 256])
+        # Without the tensor memory for a ring (two of 256 columns, two CTAs a
+        # SM), the body issues it.
+        parts = self._partitions(
+            step_scaled_mm, (x, w, scale), block_sizes=[128, 256], num_sm_multiplier=2
+        )
         self.assertIn("tmem_dot(", parts["body"])
 
     @skipIfRefEager("checks generated code")

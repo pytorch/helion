@@ -93,25 +93,6 @@ def mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
-def mm_tickets(
-    x: torch.Tensor, y: torch.Tensor, count: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``x @ y``, each task drawing a ticket: a scalar atomic whose old value
-    the body stores at a scalar index."""
-    m, k = x.size()
-    _, n = y.size()
-    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
-    tickets = torch.full([m, n], -1, dtype=torch.int32, device=x.device)
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(k):
-            acc = hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], acc=acc)
-        out[tile_m, tile_n] = acc
-        tickets[tile_m.begin, tile_n.begin] = hl.atomic_add(count, [0], 1)
-    return out, tickets
-
-
-@helion.kernel(static_shapes=True, backend="gluon")
 def mm_times_total(
     x: torch.Tensor, y: torch.Tensor, s: torch.Tensor, rows: torch.Tensor
 ) -> torch.Tensor:
@@ -3659,73 +3640,36 @@ class TestGluonRing(TestCase):
                     outs["tensor_descriptor"], expected, atol=2e-2, rtol=2e-2
                 )
 
-    @skipIfRefEager("checks generated code")
-    @skipUnlessGluon()
-    def test_body_groups(self) -> None:
-        """``cross_loop_body_groups`` [2]: two body warpgroups, each with its own
-        copy of the ring's workers, run alternate tasks of their CTA. Exact
-        against one group whatever the task count: fewer tasks than CTAs (group 1
-        idle), an odd count (one group a task more), several a CTA."""
-        y = torch.randn([512, 192], device=DEVICE, dtype=torch.bfloat16)
-        for m, pid_type in itertools.product(
-            (384, 1152, 128 * 148 * 3), ("persistent_blocked", "persistent_interleaved")
-        ):
-            x = torch.randn([m, 512], device=DEVICE, dtype=torch.bfloat16)
-            outs = []
-            for groups in (1, 2):
-                code, out = code_and_output(
-                    mm,
-                    (x, y),
-                    block_sizes=[128, 64, 64],
-                    range_warp_specializes=[None, True],
-                    **{**RING, "pid_type": pid_type},
-                    cross_loop_body_groups=[groups],
-                )
-                outs.append(out)
-            with self.subTest(m=m, pid_type=pid_type):
-                self.assertIn("def _helion_mm_body_w1(", code)
-                self.assertTrue(torch.equal(outs[0], outs[1]))
-                torch.testing.assert_close(
-                    outs[1], x.float() @ y.float(), atol=1e-2, rtol=1e-2
-                )
-
-    def _groups_alike(
+    def _issue_alike(
         self, kernel: object, args: tuple[object, ...], config: dict[str, object]
     ) -> tuple[str, list[torch.Tensor]]:
-        """``kernel``'s code with two body groups, and its outputs with one and
-        two (whose dots the MMA partition issues: none in the shared task
-        body)."""
-        outs = []
-        for groups in (1, 2):
-            code, out = code_and_output(
-                kernel, args, **config, cross_loop_body_groups=[groups]
-            )
-            outs.append(out)
-        # The MMA side issuing at one group (``cross_loop_mma_issue``): exactly
-        # the two groups' dots.
-        _, single = code_and_output(
+        """``kernel``'s code with the MMA side issuing its dots
+        (``cross_loop_mma_issue``: none in the body), and its outputs with the
+        body issuing them and with the MMA side."""
+        _, body_issued = code_and_output(kernel, args, **config)
+        code, mma_issued = code_and_output(
             kernel, args, **config, cross_loop_mma_issue=["mma"]
         )
-        self.assertTrue(torch.equal(single, outs[1]))
         bodies = re.findall(r"def _helion_\w+_body\(.*?(?=\n@|\ndef )", code, re.DOTALL)
         self.assertEqual(len(bodies), 1)
         self.assertNotIn("tmem_dot(", bodies[0])
-        return code, outs
+        return code, [body_issued, mma_issued]
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
     def test_per_step_dots(self) -> None:
-        """With a second body group a dot whose result is fresh at each step
-        issues from the MMA partition (a ring accumulator a step, which the body
-        takes): exactly the body-issued dot of one group, whatever the task
-        count (an odd step count a task, several tasks a group), as its dtype."""
+        """With the MMA side issuing (``cross_loop_mma_issue``) a dot whose
+        result is fresh at each step issues from the MMA partition (a ring
+        accumulator a step, which the body takes): exactly the body-issued dot,
+        whatever the task count (an odd step count a task, several tasks a
+        CTA), as its dtype."""
         w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
         for m, dtype in itertools.product(
             (384, 128 * 148 * 6), (torch.float32, torch.float16)
         ):
             x = torch.randn([m, 64], device=DEVICE, dtype=torch.bfloat16)
             scale = torch.randn([448], device=DEVICE, dtype=dtype)
-            code, outs = self._groups_alike(
+            code, outs = self._issue_alike(
                 step_scaled_mm,
                 (x, w, scale),
                 {
@@ -3745,14 +3689,14 @@ class TestGluonRing(TestCase):
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
     def test_held_operands(self) -> None:
-        """With a second body group a dot's operand the body computes once ahead
-        of its loop is held: stored once a task, read by every step's MMA from
-        the MMA partition, freed after the loop; exactly the body-issued dot
-        (an odd step count a task, several tasks a group: phases wrap)."""
+        """With the MMA side issuing a dot, its operand the body computes once
+        ahead of its loop is held: stored once a task, read by every step's MMA
+        from the MMA partition, freed after the loop; exactly the body-issued
+        dot (an odd step count a task, several tasks a CTA: phases wrap)."""
         y = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
         for m in (384, 128 * 148 * 6):
             x = torch.randn([m, 64], device=DEVICE, dtype=torch.bfloat16)
-            code, outs = self._groups_alike(
+            code, outs = self._issue_alike(
                 scaled_panel_mm,
                 (x, y),
                 {
@@ -3770,7 +3714,7 @@ class TestGluonRing(TestCase):
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
     def test_carried_accumulators(self) -> None:
-        """With a second body group a dot whose result its loop carries into
+        """With the MMA side issuing, a dot whose result its loop carries into
         the input its accumulator is computed from issues from the MMA
         partition: the body rewrites the accumulator in tensor memory between
         the steps' MMAs, stores the step's computed operands beside it (an
@@ -3779,7 +3723,7 @@ class TestGluonRing(TestCase):
         Exactly the body-issued dot (a recurrence of loads, one of a computed
         operand, two dots accumulating onto it in turn, and beside a held
         operand and a fresh result each step, of 64 and 128 rows), whatever the
-        task count (an odd step count a task, several tasks a group)."""
+        task count (an odd step count a task, several tasks a CTA)."""
         config = {**RING, "block_sizes": [64], "range_warp_specializes": [True]}
 
         def recurrence(a: torch.Tensor, w: torch.Tensor, decay: object) -> torch.Tensor:
@@ -3864,7 +3808,7 @@ class TestGluonRing(TestCase):
                 ),
             )
             for kernel, args, expected, kernel_config in cases:
-                code, outs = self._groups_alike(kernel, args, kernel_config)
+                code, outs = self._issue_alike(kernel, args, kernel_config)
                 with self.subTest(b=b, kernel=kernel.name):
                     self.assertIn("carry_claim(", code)
                     ahead = r"if offset_\d+ \+ _BLOCK_SIZE_\d+ < "
@@ -3877,7 +3821,7 @@ class TestGluonRing(TestCase):
             for rows in (64, 128):
                 q = torch.randn([b, rows, 64], device=DEVICE, dtype=torch.bfloat16)
                 kk = torch.randn([b, 448, 64], device=DEVICE, dtype=torch.bfloat16) / 8
-                code, outs = self._groups_alike(running_max_dots, (q, kk, v), config)
+                code, outs = self._issue_alike(running_max_dots, (q, kk, v), config)
                 s = q.float() @ kk.float().transpose(1, 2)
                 p = torch.exp2(s - s.amax(-1, keepdim=True))
                 with self.subTest(b=b, kernel="running_max_dots", rows=rows):
@@ -3898,7 +3842,7 @@ class TestGluonRing(TestCase):
             (0.3 * torch.randn([5, 2, 64, 64], device=DEVICE)).to(torch.bfloat16)
             for _ in range(2)
         )
-        code, outs = self._groups_alike(
+        code, outs = self._issue_alike(
             paired_attention,
             (q, k, v),
             {**RING, "block_sizes": [], "range_warp_specializes": [None, True]},
@@ -3930,7 +3874,7 @@ class TestGluonRing(TestCase):
             for t in range(0, 448, 64):
                 step = x[:, :, t : t + 64].float() @ gated[:, t : t + 64].float()
                 state = state * g[:, t, None, None] + step
-            code, outs = self._groups_alike(gated_shared_state, (x, u, w, v, g), config)
+            code, outs = self._issue_alike(gated_shared_state, (x, u, w, v, g), config)
             with self.subTest(b=b):
                 # The step ahead: the first reader's acquire, its step and MMA
                 # (KEEP), then the later reader's on that step.
@@ -4230,33 +4174,6 @@ class TestGluonRing(TestCase):
         torch.testing.assert_close(out3, w3.float() @ x.float().T, atol=1e-2, rtol=1e-2)
         hidden = (w1.float() @ x.float().T).T.bfloat16().float()
         torch.testing.assert_close(out4, v.float() @ hidden.T, atol=2e-2, rtol=2e-2)
-
-    @skipIfRefEager("checks generated code")
-    @skipUnlessGluon()
-    def test_body_groups_scalar_effects(self) -> None:
-        """Two body groups' task body, a noinline function worker partitions
-        call, keeps its scalar atomic and store (which Triton 3.8 drops there:
-        ``gluon_ring.lane``): each task draws one ticket, as with one group."""
-        x = torch.randn([1152, 512], device=DEVICE, dtype=torch.bfloat16)
-        y = torch.randn([512, 192], device=DEVICE, dtype=torch.bfloat16)
-        for groups in (1, 2):
-            count = torch.zeros([1], device=DEVICE, dtype=torch.int32)
-            code, (out, tickets) = code_and_output(
-                mm_tickets,
-                (x, y, count),
-                block_sizes=[128, 64, 64],
-                range_warp_specializes=[None, True],
-                **RING,
-                cross_loop_body_groups=[groups],
-            )
-            with self.subTest(groups=groups):
-                drawn = tickets[::128, ::64].flatten().tolist()
-                self.assertEqual(sorted(drawn), list(range(len(drawn))))
-                self.assertEqual(count.item(), len(drawn))
-                torch.testing.assert_close(
-                    out, x.float() @ y.float(), atol=1e-2, rtol=1e-2
-                )
-        self.assertIn("_helion_ring.unlane(", code)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

@@ -142,102 +142,17 @@ if TYPE_CHECKING:
 NUM_SM_VAR = "_NUM_SM"
 MAX_ACTIVE_CLUSTERS_VAR = "_MAX_ACTIVE_CLUSTERS"
 NUM_XCD_VAR = "_NUM_XCDS"
-# A body group's index (``cross_loop_body_groups``): the ring lowering binds it
-# in each group's copy of the partitions (``gluon_ring``).
-BODY_GROUP_VAR = "_helion_body_group"
-
-
-def one_cta_a_sm(device_function: DeviceFunction, what: str) -> None:
-    """InvalidConfig if ``what`` (body groups: a CTA's task streams take the
-    whole SM's register file and shared memory) meets ``num_sm_multiplier`` > 1."""
-    if device_function.config.get("num_sm_multiplier", 1) != 1:
-        raise exc.InvalidConfig(f"{what} with num_sm_multiplier > 1: one CTA a SM only")
-
-
-def body_groups(device_function: DeviceFunction) -> int:
-    """``cross_loop_body_groups`` of a kernel of one top-level root: how many
-    body warpgroups run its persistent task loop, each with its own copy of the
-    ring's workers and all of them on one task body
-    (``gluon_ring._shared_task``), group ``g`` the positions
-    ``g, g + groups, ...`` of its CTA's tasks (``body_group_tasks``); 1
-    without the key."""
-    groups = cast(
-        "list[int]", device_function.config.get("cross_loop_body_groups") or [1]
-    )
-    if max(groups) == 1:
-        return 1
-    roots = len(HostFunction.current().device_ir.root_ids)
-    if roots != 1 or len(groups) != 1:
-        raise exc.InvalidConfig(
-            f"cross_loop_body_groups {groups}: body groups need a kernel of one "
-            f"top-level root, this one has {roots}"
-        )
-    one_cta_a_sm(device_function, "cross_loop_body_groups")
-    # (One entry a root, ``ConfigSpec.normalize``; no key: the MMA side.)
-    issue = cast("list[str]", device_function.config.get(_MMA_ISSUE) or ["mma"])
-    refuse_body_groups(0, BodyGroupFacts(body_issue=issue[0] == "body"))
-    return groups[0]
-
-
 _MMA_ISSUE = "cross_loop_mma_issue"
 
 
 def mma_issue(device_function: DeviceFunction, root: int) -> bool:
     """``cross_loop_mma_issue``: whether the MMA partition issues top-level
     root ``root``'s ring dots (the per-step and carried classes,
-    ``RingLowering._issue_class``), not its body; without the key, at two body
-    groups (which refuse ``body``) and not at one."""
+    ``RingLowering._issue_class``), not its body; without the key, the body."""
     issue = cast("list[str] | None", device_function.config.get(_MMA_ISSUE))
     if issue is None:
-        return body_groups(device_function) > 1
+        return False
     return issue[root] == "mma"
-
-
-def _why(reason: str) -> bool:
-    return dataclasses.field(default=False, metadata={"why": reason})
-
-
-@dataclasses.dataclass(frozen=True)
-class BodyGroupFacts:
-    """What keeps a root's tasks off two body groups: what its worker does once,
-    not once a task (each group, an executor of its own, ``body_group_tasks``,
-    would do it again).  The pass that knows a fact sets it;
-    ``refuse_body_groups`` refuses on any."""
-
-    claims: bool = _why("its tasks are claimed")
-    peers: bool = _why("tagged peers")
-    replicas: bool = _why("one body a CTA sends (dsmem)")
-    outside_writes: bool = _why("the body writes memory outside its task loop")
-    body_issue: bool = _why("its body issues its dots (cross_loop_mma_issue)")
-    releases: bool = _why(
-        "its body posts keyed peer releases to one publisher (cross_loop_async_release)"
-    )
-
-
-def refuse_body_groups(root: int | None, facts: BodyGroupFacts) -> None:
-    """InvalidConfig if two body groups would run ``root``'s tasks (None: the
-    kernel's one root) despite ``facts``.
-    Thread elections need no fact: warp-specialized code elects by
-    ``elect.sync`` (no worker partition holds ``%tid`` 0), the one exception
-    being a tagged peer's wait record (``peers``)."""
-    who = "the root" if root is None else f"root {root}"
-    for field in dataclasses.fields(facts):
-        if getattr(facts, field.name):
-            raise exc.InvalidConfig(
-                f"cross_loop_body_groups: {who} cannot take two body groups: "
-                f"{field.metadata['why']}"
-            )
-
-
-def body_group_tasks(begin: str, step: int | str, groups: int) -> tuple[str, str]:
-    """The begin and step of body group ``BODY_GROUP_VAR``'s tasks of a CTA's
-    range from ``begin`` by ``step``: its positions g, g + groups, ...
-    (``cross_loop_body_groups``); the range itself at one group."""
-    if groups == 1:
-        return begin, str(step)
-    stride = BODY_GROUP_VAR if step == 1 else f"{BODY_GROUP_VAR} * {step}"
-    total = step * groups if isinstance(step, int) else f"{step} * {groups}"
-    return f"({begin} + {stride})", str(total)
 
 
 def _nonnegative_cdiv(value: str, divisor: str) -> str:
@@ -1854,11 +1769,6 @@ class PersistentProgramIDs(ProgramIDs):
                 "end": self.total_pids_var,
                 "step": self.grid_size_expr,
             }
-        if (groups := body_groups(device_function)) > 1:
-            begin, step = body_group_tasks(
-                self.range_kwargs["begin"], self.range_kwargs.get("step", 1), groups
-            )
-            self.range_kwargs = {**self.range_kwargs, "begin": begin, "step": step}
         if device_function.constexpr_arg(NUM_SM_VAR):
             reserved_sms = CompileEnvironment.current().settings.persistent_reserved_sms
             reserved_arg = f", reserved_sms={reserved_sms}" if reserved_sms > 0 else ""
