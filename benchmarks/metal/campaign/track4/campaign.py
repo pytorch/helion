@@ -122,6 +122,10 @@ def request(
         "checkpoints": checkpoints,
         "rounds": rounds,
         "reps": reps,
+        # Decode's untimed repetitions before its timed ones; verify timed warm (the same
+        # forward once untimed, the cache rolled back).  The report's method text follows them.
+        "decode_warm": pins.DECODE_WARM,
+        "verify_warm": True,
         "python": platform.python_version(),
         "torch": importlib.metadata.version("torch"),
         "machine_id": machine_id(),

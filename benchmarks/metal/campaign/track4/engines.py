@@ -1062,34 +1062,36 @@ def llama_bench(
     """llama-bench's tests on the GGUF file, ``reps`` repetitions each after its warm-up run: one
     invocation per block of ``blocks()`` (decode; the verify sizes together; prefill), in
     ``pins.MEASUREMENTS``' order, each after the cooldown (``cool``; its record in each of the
-    block's measurements' ``cooldown``).  A cooldown that gave up ends the measurements: the
-    unit is spoiled anyway (its record holds that cooldown alone).  Its decode is its own loop,
-    so it stands for both modes.  Each test's ``spans`` are its timed repetitions' wall-clock
-    spans (``run_jsonl``)."""
+    block's measurements' ``cooldown``).  Decode runs ``pins.DECODE_WARM`` more repetitions first, in
+    the same invocation, and keeps its last ``reps`` (``-r`` of their sum).  A cooldown that gave
+    up ends the measurements: the unit is spoiled anyway (its record holds that cooldown alone).
+    Its decode is its own loop, so it stands for both modes.  Each test's ``spans`` are its kept
+    repetitions' wall-clock spans (``run_jsonl``)."""
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None, f"{checkpoint.repo} is not downloaded"
     model = str(root / checkpoint.gguf_file)
     binary = str(pins.llama_cpp_dir() / "llama-bench")
-    common = [
-        binary,
-        "-m",
-        model,
-        *pins.LLAMA_CPP["bench_args"],
-        "-r",
-        str(reps),
-        "-o",
-        "jsonl",
-        "--progress",
-    ]
+    common = [binary, "-m", model, *pins.LLAMA_CPP["bench_args"]]
     runs = []
     for block in blocks():
         m = block[0]
-        if m["phase"] == "decode":
-            args = ["-p", "0", "-n", str(m["tokens"]), "-d", str(m["depth"])]
-        else:
-            sizes = ",".join(str(b["tokens"]) for b in block)
-            args = ["-p", sizes, "-n", "0", "-d", str(m["depth"])]
-        runs.append([*common, *args])
+        decode = m["phase"] == "decode"
+        sizes = ",".join(str(b["tokens"]) for b in block)
+        tests = ["-p", "0", "-n", sizes] if decode else ["-p", sizes, "-n", "0"]
+        r = reps + pins.DECODE_WARM if decode else reps
+        runs.append(
+            [
+                *common,
+                "-r",
+                str(r),
+                "-o",
+                "jsonl",
+                "--progress",
+                *tests,
+                "-d",
+                str(m["depth"]),
+            ]
+        )
     out: dict[str, Any] = {"commands": runs, "measurements": {}}
     for block, cmd in zip(blocks(), runs, strict=True):
         cooled = cool() if cool is not None else None
@@ -1099,6 +1101,8 @@ def llama_bench(
         for row, spans in run_jsonl(cmd):
             label = test_label(row)
             seconds = [ns * 1e-9 for ns in row["samples_ns"]]
+            if block[0]["phase"] == "decode":
+                seconds, spans = seconds[-reps:], spans[-reps:]
             summary = {
                 **summarize_reps(seconds, row["n_prompt"] or row["n_gen"]),
                 "spans": spans,
@@ -1568,12 +1572,16 @@ def check(
 
 
 # --------------------------------------------------------------------------------- phases
-def timed_reps(run: Callable[[], float], reps: int, tokens: int) -> dict[str, Any]:
-    """One untimed repetition (compiles, conditions the GPU), then ``reps`` timed ones.  The
-    summary's ``spans`` are the timed parts' wall-clock spans (a repetition's time is taken
-    at its end, after any untimed fill: the span is the time it returns, back to when it
-    returns minus that time), which the driver's monitor describes the machine over."""
-    run()
+def timed_reps(
+    run: Callable[[], float], reps: int, tokens: int, warm: int = 1
+) -> dict[str, Any]:
+    """``warm`` untimed repetitions (compiles, conditions the GPU), then ``reps`` timed ones,
+    back to back.  The summary's ``spans`` are the timed parts' wall-clock spans (a
+    repetition's time is taken at its end, after any untimed fill: the span is the time it
+    returns, back to when it returns minus that time), which the driver's monitor describes the
+    machine over."""
+    for _ in range(warm):
+        run()
     seconds, spans = [], []
     for _ in range(reps):
         s = run()
@@ -1591,16 +1599,24 @@ def measure(
 ) -> dict[str, Any]:
     """Every measurement and mode in turn (``timed_reps``), a cooldown (``cool``; its record in
     each measurement's ``cooldown``) before each decode mode, before the verify sizes together
-    and before prefill, as llama-bench's invocations run them (``blocks``).  A measurement's
-    untimed fill is part of it, after the cooldown.  A cooldown that gave up ends the
-    measurements: the unit is spoiled anyway (its record holds that cooldown alone)."""
-    runs: list[list[tuple[str, Callable[[], float], int]]] = []
+    and before prefill, as llama-bench's invocations run them (``blocks``).  Each decode mode
+    runs ``pins.DECODE_WARM`` untimed repetitions before its timed ones, the others one.  A
+    measurement's untimed fill is part of it, after the cooldown.  A cooldown that gave up ends
+    the measurements: the unit is spoiled anyway (its record holds that cooldown alone)."""
+    runs: list[list[tuple[str, Callable[[], float], int, int]]] = []
     for block in blocks():
         m = block[0]
         if m["phase"] == "decode":
             depth, steps = m["depth"], m["tokens"]
             runs.extend(
-                [(key(m, mode), partial(run, ids, depth, steps), steps)]
+                [
+                    (
+                        key(m, mode),
+                        partial(run, ids, depth, steps),
+                        steps,
+                        pins.DECODE_WARM,
+                    )
+                ]
                 for mode, run in zip(
                     pins.MODES, (engine.decode, engine.own_decode), strict=True
                 )
@@ -1612,13 +1628,14 @@ def measure(
                         key(b),
                         partial(engine.verify, ids, b["depth"], b["tokens"]),
                         b["tokens"],
+                        1,
                     )
                     for b in block
                 ]
             )
         else:
             runs.append(
-                [(key(m), partial(engine.prefill, ids[: m["tokens"]]), m["tokens"])]
+                [(key(m), partial(engine.prefill, ids[: m["tokens"]]), m["tokens"], 1)]
             )
     out: dict[str, dict[str, Any]] = {}
     for run_block in runs:
@@ -1626,8 +1643,8 @@ def measure(
         if cooled is not None and not cooled["cooled"]:
             out[run_block[0][0]] = {"cooldown": cooled}
             break
-        for label, run, tokens in run_block:
-            out[label] = {**timed_reps(run, reps, tokens), "cooldown": cooled}
+        for label, run, tokens, warm in run_block:
+            out[label] = {**timed_reps(run, reps, tokens, warm), "cooldown": cooled}
     return out
 
 

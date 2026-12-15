@@ -148,6 +148,13 @@ MEASUREMENTS: tuple[Measurement, ...] = (
     {"label": "pp2048", "phase": "prefill", "tokens": 2048, "depth": 0},
 )
 
+# Decode's untimed repetitions before its timed ones, back to back after the cooldown: about
+# DECODE_WARM x 128 tokens of continuous generation, so an engine whose GPU clock sags under
+# sustained load is timed sagged, as a user's generation runs.  Verify and prefill keep a cooled
+# start (one untimed repetition): a prompt, or one verify forward between drafts, is a short
+# burst.  A run records it (its request's decode_warm).
+DECODE_WARM = 5
+
 # The install pins (benchmarks/metal/campaign/pins.json's install_track4): llama.cpp's
 # release and build, the hub's commit, and the Transformers side's versions.
 _INSTALL = json.loads((Path(__file__).resolve().parents[1] / "pins.json").read_text())[

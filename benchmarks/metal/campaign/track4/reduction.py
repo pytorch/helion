@@ -492,6 +492,43 @@ def peak(unit: dict[str, Any], label: str) -> float:
     return top[0] if top else 0.0
 
 
+def decode_clocks(
+    name: str, recs: dict[str, Any], rounds: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Per engine, the GPU's clock over its decode windows: in the engine's faster decode mode,
+    each counted round's mean performance state and power over the timed window
+    (``campaign.diagnostics``), their medians over the rounds."""
+    c = pins.CHECKPOINTS[name]
+    sides = {"stock": "stock", "helion": "helion", c.reference: "reference"}
+    decode = next(m for m in pins.MEASUREMENTS if m["phase"] == "decode")
+    out = []
+    for engine in engines_of(name) if rounds else ():
+        mode = faster_mode(rounds, sides[engine], decode["label"])
+        windows = [
+            (recs["time"][x["round"]][engine][-1].get("diagnostics") or {})
+            .get("measurements", {})
+            .get(result_key(decode, mode))
+            or {}
+            for x in rounds
+        ]
+        pstate = [
+            w["gpu_mean_pstate"]
+            for w in windows
+            if w.get("gpu_mean_pstate") is not None
+        ]
+        power = [w["gpu_power_w"] for w in windows if w.get("gpu_power_w") is not None]
+        out.append(
+            {
+                "engine": engine,
+                "mode": mode,
+                "pstate": statistics.median(pstate) if pstate else None,
+                "power_w": statistics.median(power) if power else None,
+                "rounds": len(pstate),
+            }
+        )
+    return out
+
+
 def side_tps(x: dict[str, Any], side: str, keys: dict[str, str]) -> float:
     """A round's tokens per second of ``side`` at its key (``keys``: side -> key)."""
     return x[side][keys[side]]["tps_median"]
@@ -567,6 +604,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         key=lambda u: (u["round"], u["slot"] or 0, u["attempt"] or 0),
     )
     effect = foreign_effect(name, recs, rounds)
+    clocks = decode_clocks(name, recs, rounds)
     rows = []
     for m in pins.MEASUREMENTS:
         decode = m["phase"] == "decode"
@@ -644,6 +682,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "rows": rows,
         "check": check,
         "foreign_effect": effect,
+        "decode_clocks": clocks,
         "units": units,
         "tuned_keys": tuned_count(recs.get("tune")),
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
@@ -692,6 +731,11 @@ def markdown(
         else "no foreign process passed the gate's limits (this run recorded none),"
     )
     n_ctx = pins.TEXT["n_ctx"]
+    # The run's own protocol: decode's untimed repetitions (a run without the key had one) and
+    # whether verify was timed warm (a run without the key does not say: before the warm verify
+    # it was timed right after the fill, and the first runs with it did not record it).
+    warm = int(req.get("decode_warm") or 1)
+    tg = next(m for m in pins.MEASUREMENTS if m["phase"] == "decode")["tokens"]
     lines = [
         (
             "Stock Transformers (1x), Transformers + Helion and the engine each checkpoint's "
@@ -699,10 +743,15 @@ def markdown(
             "Batch 1, in this order for every engine: decode of 128 one-token steps from an empty "
             "cache (llama-bench's tg128, which feeds a random token each step; the others feed "
             "their greedy token); verify, one synchronized forward over 1, 4 and 16 new tokens "
-            "against a cache of 1024 tokens (llama-bench's pp at depth 1024), timed warm: "
-            "Transformers and mlx-lm run it once untimed first and roll the cache back, so the "
-            "timed forward starts on warm buffers with the cache's steady-state room, as a "
-            "speculative decoder's back-to-back verify steps run; prefill of a "
+            "against a cache of 1024 tokens (llama-bench's pp at depth 1024)"
+            + (
+                ", timed warm: Transformers and mlx-lm run it once untimed first and roll the "
+                "cache back, so the timed forward starts on warm buffers with the cache's "
+                "steady-state room, as a speculative decoder's back-to-back verify steps run"
+                if req.get("verify_warm")
+                else " (whether its forward was timed warm is not recorded for this run)"
+            )
+            + "; prefill of a "
             "2048-token prompt into an empty cache. Verify and prefill keep the logits of the "
             "last position only, as llama-bench's pp does; Transformers computes its head for "
             "that position alone, mlx-lm's model call computes it for every new token of a verify "
@@ -713,7 +762,16 @@ def markdown(
             "engine once per round in a fresh process, in an order that rotates by one place "
             "each round; before each decode mode, before the verify sizes together and before "
             "prefill, every engine waits until the GPU has idled for the run's cooldown; "
-            f"{req['reps']} timed repetitions per measurement after one untimed one; each "
+            f"{req['reps']} timed repetitions per measurement after one untimed one"
+            + (
+                f", and for decode after {warm} untimed ones back to back (about {warm * tg} "
+                f"tokens of continuous generation; llama-bench -r {warm + req['reps']}, keeping "
+                f"the last {req['reps']}), so an engine whose GPU clock sags under sustained "
+                "load is measured sagged"
+                if warm > 1
+                else ""
+            )
+            + "; each "
             "engine's median over rounds with its range, and the median over rounds of the "
             f"per-round speedup with its range. A unit counts only if {gate_text} in a reading "
             "(every two seconds) during one of its timed repetitions, first after one, or right "
@@ -806,6 +864,31 @@ def markdown(
             f"| {row['model']} | {row['label']} | {ref['engine']} | "
             f"{spread(row['over_reference'], row['over_reference_range'], 3)} |"
         )
+    clocks = [
+        f"{p['check']['model']}: "
+        + ", ".join(
+            f"{ENGINE_NAMES[k['engine']]} P{k['pstate']:.1f} at "
+            + ("-" if k["power_w"] is None else f"{k['power_w']:.0f} W")
+            for k in p["decode_clocks"]
+            if k["pstate"] is not None
+        )
+        for p in per
+        if any(k["pstate"] is not None for k in p["decode_clocks"])
+    ]
+    if clocks:
+        lines += [
+            "",
+            "Decode clocks (the GPU's mean performance state and power over each decode "
+            "window, in the engine's faster mode, the median over counted rounds; a higher "
+            "state is a faster clock): "
+            + "; ".join(clocks)
+            + (
+                f". Each decode window follows about {warm * tg} tokens of continuous "
+                "generation (README, Track 4)."
+                if warm > 1
+                else ". Each decode window follows a GPU cooldown and one untimed repetition."
+            ),
+        ]
     below = below_stock(per)
     lines += [
         "",
@@ -1158,6 +1241,8 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
             "units": {p["checkpoint"]: p["units"] for p in per},
             # Units with high foreign CPU against the rest (``foreign_effect``).
             "foreign_effect": {p["checkpoint"]: p["foreign_effect"] for p in per},
+            # Each engine's GPU clock over its decode windows (``decode_clocks``).
+            "decode_clocks": {p["checkpoint"]: p["decode_clocks"] for p in per},
             # Reference engines below stock Transformers, to be looked at (``below_stock``).
             "below_stock": [
                 {

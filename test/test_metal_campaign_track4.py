@@ -728,11 +728,13 @@ class TestWindows(unittest.TestCase):
             return {"cooled": True, "idle_s": 90.0}
 
         out = engines.measure(Engine(), list(range(3000)), 1, cool)  # type: ignore[arg-type]
-        # Each measurement runs twice (the untimed repetition, then one timed).
+        # Verify and prefill run twice (the untimed repetition, then one timed); each decode
+        # mode DECODE_WARM untimed repetitions back to back, then the timed one.
+        warm = pins.DECODE_WARM
         self.assertEqual(
             calls,
             [
-                "cool", "sync0", "sync0", "cool", "own0", "own0",
+                "cool", *["sync0"] * (warm + 1), "cool", *["own0"] * (warm + 1),
                 "cool", "v1@1024", "v1@1024", "v4@1024", "v4@1024", "v16@1024", "v16@1024",
                 "cool", "pp2048", "pp2048",
             ],
@@ -752,18 +754,22 @@ class TestWindows(unittest.TestCase):
         seen: list[object] = []
 
         def run(cmd: list[str]) -> list[tuple[dict, list[list[float]]]]:
-            seen.append(cmd[cmd.index("-p") :])
+            seen.append(
+                cmd[cmd.index("-r") : cmd.index("-r") + 2] + cmd[cmd.index("-p") :]
+            )
             n_gen = int(cmd[cmd.index("-n") + 1])
+            r = int(cmd[cmd.index("-r") + 1])
             prompts = [int(n) for n in cmd[cmd.index("-p") + 1].split(",")]
+            # Repetition k takes k + 1 tenths of a second, from second k.
             return [
                 (
                     {
                         "n_prompt": n,
                         "n_gen": n_gen,
                         "n_depth": int(cmd[-1]),
-                        "samples_ns": [10**8],
+                        "samples_ns": [(k + 1) * 10**8 for k in range(r)],
                     },
-                    [[1.0, 1.1]],
+                    [[float(k), k + (k + 1) / 10] for k in range(r)],
                 )
                 for n in prompts
             ]
@@ -778,12 +784,14 @@ class TestWindows(unittest.TestCase):
             patch.object(pins, "checkpoint_dir", return_value=Path("/m")),
         ):
             out = engines.llama_bench(c, 1, cool)
+        # Decode runs DECODE_WARM more repetitions and keeps its last ``reps`` (here 1).
+        warm = pins.DECODE_WARM
         self.assertEqual(
             seen,
             [
-                "cool", ["-p", "0", "-n", "128", "-d", "0"],
-                "cool", ["-p", "1,4,16", "-n", "0", "-d", "1024"],
-                "cool", ["-p", "2048", "-n", "0", "-d", "0"],
+                "cool", ["-r", str(warm + 1), "-p", "0", "-n", "128", "-d", "0"],
+                "cool", ["-r", "1", "-p", "1,4,16", "-n", "0", "-d", "1024"],
+                "cool", ["-r", "1", "-p", "2048", "-n", "0", "-d", "0"],
             ],
         )  # fmt: skip
         m = out["measurements"]
@@ -802,6 +810,12 @@ class TestWindows(unittest.TestCase):
         )
         self.assertEqual(m["verify4"]["cooldown"], {"cooled": True})
         self.assertIs(m["tg128|synced"], m["tg128|own loop"])
+        self.assertEqual(len(m["tg128|synced"]["seconds"]), 1)
+        self.assertAlmostEqual(m["tg128|synced"]["seconds"][0], (warm + 1) / 10)
+        self.assertEqual(
+            m["tg128|synced"]["spans"], [[float(warm), warm + (warm + 1) / 10]]
+        )
+        self.assertAlmostEqual(m["verify4"]["seconds"][0], 0.1)
         # A cooldown that gave up ends the invocations.
         seen.clear()
         gave_up = iter([{"cooled": True}, {"cooled": False}])
@@ -825,6 +839,9 @@ class TestWindows(unittest.TestCase):
 
         out = engines.timed_reps(run, 2, 512)
         self.assertEqual(len(calls), 3)
+        calls.clear()
+        engines.timed_reps(run, 2, 512, warm=5)
+        self.assertEqual(len(calls), 7)
         self.assertEqual(len(out["spans"]), 2)
         for t0, t1 in out["spans"]:
             self.assertAlmostEqual(t1 - t0, 0.5)
@@ -1288,6 +1305,8 @@ def _run_dir(test: unittest.TestCase, name: str, rounds: int, **over: object) ->
                 "checkpoints": [name],
                 "rounds": rounds,
                 "reps": 3,
+                "decode_warm": 5,
+                "verify_warm": True,
                 "foreign_limits": {"proc_pct": 150.0, "total_pct": 400.0},
             },
             "checkpoints": {},
@@ -1631,6 +1650,90 @@ class TestReduction(unittest.TestCase):
         row = reduction.reduce(out, out / "report")["numbers"]["rows"][0]
         self.assertEqual(
             row["status"], "round 1: stock Transformers: the stock kernel loaded from x"
+        )
+
+    def test_decode_clocks(self) -> None:
+        # Each engine's GPU clock over its decode windows: the medians over counted rounds of
+        # its faster mode's window (Helion's own loop here, the others' synced), in the summary
+        # and an appendix line; a missing power reading prints as "-".
+        faster = {"helion": "own loop", "stock": "synced", "llamacpp": "synced"}
+        base = {"helion": (12.8, 48.0), "stock": (12.4, 29.0), "llamacpp": (12.7, 51.0)}
+
+        def windows(engine: str, r: int):
+            def apply(rec: dict) -> dict:
+                ms = rec["result"]["measurements"]
+                ms["tg128|own loop"]["tps_median"] = ms["tg128|synced"][
+                    "tps_median"
+                ] * (1.2 if faster[engine] == "own loop" else 0.9)
+                p, w = base[engine]
+                rec["diagnostics"] = {
+                    "measurements": {
+                        # The faster mode's window moves with the round (round 2's is the
+                        # median); the other mode's reads far off.
+                        f"tg128|{mode}": (
+                            {
+                                "gpu_mean_pstate": p + r / 10,
+                                "gpu_power_w": None if engine == "stock" else w + r,
+                            }
+                            if mode == faster[engine]
+                            else {"gpu_mean_pstate": 5.0, "gpu_power_w": 5.0}
+                        )
+                        for mode in pins.MODES
+                    }
+                }
+                return rec
+
+            return apply
+
+        slots = {1: "abc", 2: "cab", 3: "bca"}  # helion, stock, llamacpp per round
+        over = {
+            f"time-r{r}{slot}-{engine}": windows(engine, r)
+            for r, order in slots.items()
+            for slot, engine in zip(order, ("helion", "stock", "llamacpp"), strict=True)
+        }
+        out = _run_dir(self, "llama31-8b-gguf", 3, **over)
+        summary = reduction.reduce(out, out / "report")
+        got = summary["numbers"]["decode_clocks"]["llama31-8b-gguf"]
+        self.assertEqual(
+            {
+                k["engine"]: (k["mode"], round(k["pstate"], 6), k["power_w"])
+                for k in got
+            },
+            {
+                "helion": ("own loop", 13.0, 50.0),
+                "stock": ("synced", 12.6, None),
+                "llamacpp": ("synced", 12.9, 53.0),
+            },
+        )
+        self.assertIn(
+            "Llama-3.1-8B Q4_K_M: Transformers + Helion P13.0 at 50 W, stock Transformers "
+            "P12.6 at -, llama.cpp P12.9 at 53 W. Each decode window follows about 640 "
+            "tokens of continuous generation",
+            summary["markdown"],
+        )
+        self.assertIn(
+            "and for decode after 5 untimed ones back to back", summary["markdown"]
+        )
+        self.assertIn("1024), timed warm: Transformers and mlx-lm", summary["markdown"])
+        # Runs with their own protocol, not this checkout's: a warm verify with one decode
+        # warm-up, then neither key recorded.
+        settings = json.loads((out / "settings.json").read_text())
+        del settings["request"]["decode_warm"]
+        (out / "settings.json").write_text(json.dumps(settings))
+        older = reduction.reduce(out, out / "report2")["markdown"]
+        self.assertNotIn("untimed ones back to back", older)
+        self.assertIn("1024), timed warm: Transformers and mlx-lm", older)
+        self.assertIn(
+            "Each decode window follows a GPU cooldown and one untimed repetition.",
+            older,
+        )
+        del settings["request"]["verify_warm"]
+        (out / "settings.json").write_text(json.dumps(settings))
+        legacy = reduction.reduce(out, out / "report3")["markdown"]
+        self.assertNotIn("timed warm:", legacy)
+        self.assertIn(
+            "1024) (whether its forward was timed warm is not recorded for this run)",
+            legacy,
         )
 
     def test_below_stock(self) -> None:

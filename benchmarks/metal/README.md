@@ -434,6 +434,21 @@ every engine (the report's figure):
   leaves out;
 - prefill of a 2048-token prompt into an empty cache.
 
+Decode is measured after about 640 tokens of continuous generation: after
+the cooldown, five untimed 128-token repetitions run back to back, then the
+timed ones (llama.cpp: one llama-bench invocation with `-r 8` after its own
+warm-up run, keeping repetitions 6-8), so an engine whose GPU clock sags
+under sustained load is measured sagged. Verify and prefill keep the cooled
+start: one prompt, or one verify forward between drafts, is a short burst.
+On the M5 Max (Llama 3.1 8B mlx 4-bit), Transformers + Helion's decode
+cooled against sustained: synced 113.8 against 110.3 tok/s, own loop 118.5
+against 114.8; mlx-lm's does not move (own loop 114.1 against 113.6). mlx-lm
+decodes at about P9 and 23 W, in its own benchmark tool (`python -m
+mlx_lm.benchmark -p 16 -g 128`: 116 tok/s at P9.5 and 24 W) as in this
+harness, whatever the warm-up; Transformers + Helion runs at P13 and 50 W
+cooled and sags under sustained load (P11.4-12.3). The report's appendix
+gives each engine's decode clock from each run's diagnostics.
+
 Verify and prefill compute the logits of the last position only, as a
 llama-bench `pp` test does (a batch that asks for no other output):
 Transformers' forward with `logits_to_keep=1` (as `generate` runs it; a bare
@@ -547,7 +562,8 @@ Transformers + Helion; then the engine, Transformers + Helion, stock
 Transformers), so that in 3 rounds every engine takes every place once and a
 drift within a round weighs on every engine alike; each measurement is
 repeated 3 times after one untimed run (llama-bench's own warm-up run, for
-llama.cpp), and each unit keeps the median. A Helion run that tunes a shape the tune phase missed fails its
+llama.cpp), decode after five back to back (above), and each unit keeps the
+median. A Helion run that tunes a shape the tune phase missed fails its
 cells. Before each run the driver waits for a nominal thermal state and a
 quiet CPU (the campaign's gates), and in a timing run every engine waits,
 before each decode mode, before the three verify sizes together and before
