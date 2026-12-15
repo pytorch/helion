@@ -253,7 +253,11 @@ def _standalone_ensure_cuda_context() -> None:
 
 
 def _standalone_compile(
-    wrapper: object, launch_args: Sequence[object], options: str | None
+    wrapper: object,
+    launch_args: Sequence[object],
+    options: str | None,
+    *,
+    tvm_ffi: bool = True,
 ) -> Callable[..., object]:
     """Compile under the options Helion's launcher compiles with: the FFI
     bridge, and fp32 ``/`` as ``div.full.f32`` unless the kernel chose the
@@ -269,9 +273,18 @@ def _standalone_compile(
     first, so ``nvvm-options=-prec-div=0 nvvm-options=-fma=0`` would compile
     an fp32 ``/`` as the IEEE ``div.rn.f32``. The division and the
     contraction option (``-fma=0``) join in one value,
-    ``nvvm-options='-prec-div=0 -fma=0'``."""
+    ``nvvm-options='-prec-div=0 -fma=0'``.
+
+    ``tvm_ffi=False`` compiles without the FFI bridge, whether ``options``
+    name it or not, and with every other option as above: the C entry point
+    that ``export_to_c`` writes takes the launch's plain arguments (Helion's
+    ahead-of-time C export, ``helion.experimental.cute_export``).  The DSL's
+    ``CUTE_DSL_ENABLE_TVM_FFI`` environment variable still turns the bridge
+    on, over any option."""
     tokens = shlex.split(options or "")
-    if "--enable-tvm-ffi" not in tokens:
+    if not tvm_ffi:
+        tokens = [token for token in tokens if token != "--enable-tvm-ffi"]
+    elif "--enable-tvm-ffi" not in tokens:
         tokens.append("--enable-tvm-ffi")
     if not any(token in _STANDALONE_DIVISION_OPTIONS for token in tokens):
         tokens.append(_STANDALONE_DIVISION_OPTION)

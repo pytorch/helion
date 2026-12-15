@@ -67,6 +67,7 @@
  "test/test_cute_broadcast_index_packets.py": 2.3,
  "test/test_cute_broadcast_reduction_lanes_gpu.py": 45.2,
  "test/test_cute_byte_fragment_io.py": 3.9,
+ "test/test_cute_c_export.py": 3.4,
  "test/test_cute_capture_pdl_gpu.py": 7.4,
  "test/test_cute_channel_index_math.py": 12.8,
  "test/test_cute_chunk_prepare.py": 148.8,
