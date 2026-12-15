@@ -1884,15 +1884,9 @@ def header_lines(
         f"# Helion on Metal on the {chip} (blog benchmarks)",
         "",
         (
-            f"Measured on {where}{at}. "
-            + (
-                "One command takes the numbers of Plots 1-3: `python "
-                "benchmarks/run_metal_campaign.py run OUT`; Plot 4 comes from Track "
-                "4's summary (Appendix: Reproduction)."
-                if t4_present(t4)
-                else "One command takes every number here: `python "
-                "benchmarks/run_metal_campaign.py run OUT` (Appendix: Reproduction)."
-            )
+            f"Measured on {where}{at}. One command takes every number here: "
+            "`python benchmarks/run_metal_campaign.py run OUT` (Appendix: "
+            "Reproduction)."
         ),
         "",
         (
@@ -3039,7 +3033,8 @@ def reproduction_lines(
         "```",
         "python benchmarks/run_metal_campaign.py run OUT",
         "  # every track: tune -> time (track 1 with the int4 row sweep); one retry",
-        "  # pass for cells without enough clean blocks; the copy roofline; then:",
+        "  # pass for cells without enough clean blocks; Tracks 3 and 4, each with",
+        "  # its own driver; the copy roofline; then:",
         "python benchmarks/run_metal_campaign.py report OUT   # reduce + report again",
         "```",
         "",
@@ -3048,14 +3043,15 @@ def reproduction_lines(
         details = bool((t4 or {}).get("markdown"))
         L += [
             (
-                "Plot 4 is drawn from Track 4's summary"
+                "Plot 4 comes from Track 4 of the same run (`--tracks 4` runs it "
+                "alone; its checkpoints, llama.cpp build and Helion kernels for "
+                "Transformers are set up as benchmarks/metal/README.md says)"
                 + (
-                    " (its commit, pins and method are in Transformers + Helion "
-                    "details)"
+                    "; its commit, pins and method are in Transformers + Helion details"
                     if details
                     else ""
                 )
-                + ", which the report takes directly, with the run's other inputs:"
+                + ". The report takes its summary with the run's other inputs:"
             ),
             "",
             "```",

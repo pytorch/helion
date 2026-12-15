@@ -26,10 +26,15 @@ duration; it takes no GPU lock, so wrap it in yours.  In order:
   5. Track 3 (OUT/t3, ``campaign/track3``): the TorchInductor graphs, each in
      a fresh process; it needs better-benchmark at its pinned commit (the
      run refuses to start without it unless ``--tracks`` leaves 3 out);
-  6. the DRAM copy roofline (OUT/roof.jsonl), measured once;
-  7. ``report``: reduce into OUT/report (per-cell CSVs, reduced.json, Track
-     3's t3_summary.json against the roofline), the run's pins.json, and
-     report.md with its charts.
+  6. Track 4 (OUT/t4, ``campaign/track4``): Transformers + Helion against
+     llama.cpp and mlx-lm on their own checkpoints, each engine in a fresh
+     process; it needs the pinned checkpoints, llama.cpp build and hub of
+     Helion kernels (the run refuses to start without them unless
+     ``--tracks`` leaves 4 out);
+  7. the DRAM copy roofline (OUT/roof.jsonl), measured once;
+  8. ``report``: reduce into OUT/report (per-cell CSVs, reduced.json, Track
+     3's t3_summary.json against the roofline, Track 4's t4_summary.json),
+     the run's pins.json, and report.md with its charts.
 
 It is resumable: rerun the same command after an interruption; finished
 cells are skipped (the supervisor's fingerprints) and the report is redone.
@@ -39,7 +44,8 @@ the running command's pid) keeps a second command out of OUT.  The exit
 status is nonzero when a step failed, after the report of what finished.
 
 ``--cells TRACK=CELLS`` (repeatable; CELLS comma-separated) times those
-cells instead of the track's suite (``t3=ID,...``: those graphs of Track 3); ``--extra-cells TRACK=CELLS`` (CELLS
+cells instead of the track's suite (``t3=ID,...``: those graphs of Track 3;
+``t4=NAME,...``: those checkpoints of Track 4); ``--extra-cells TRACK=CELLS`` (CELLS
 ';'-separated) replaces its supplementary cells (Track 1's default: the int4
 row sweep, none with --cells).  ``--foreign-gate PROC,TOTAL`` raises the
 foreign-CPU gate for a machine whose own background services pass the
@@ -69,9 +75,11 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.metal.campaign import roofline  # noqa: E402
 from benchmarks.metal.campaign import track3  # noqa: E402
+from benchmarks.metal.campaign import track4  # noqa: E402
 from benchmarks.metal.campaign.supervisor import TRACKS  # noqa: E402
 from benchmarks.metal.campaign.supervisor import t2_mlx_lm_problem  # noqa: E402
 from benchmarks.metal.campaign.track3 import reduction as track3_reduction  # noqa: E402
+from benchmarks.metal.campaign.track4 import reduction as track4_reduction  # noqa: E402
 
 CAMPAIGN = REPO_ROOT / "benchmarks" / "metal" / "campaign"
 INT4_SWEEP = ";".join(
@@ -258,6 +266,12 @@ class Steps:
         raise SystemExit(128 + signum)
 
 
+def t4_checkpoints(args: argparse.Namespace) -> list[str]:
+    """Track 4's checkpoints: ``--cells t4=NAME,...`` or all of them."""
+    cells = dict(x.split("=", 1) for x in args.cells)
+    return cells["t4"].split(",") if "t4" in cells else list(track4.pins.CHECKPOINTS)
+
+
 def track_args(args: argparse.Namespace, name: str, out: Path) -> list[str]:
     cells = dict(x.split("=", 1) for x in args.cells)
     extra = dict(x.split("=", 1) for x in args.extra_cells)
@@ -343,6 +357,7 @@ def provenance(
     if (
         any(out.glob("t*/*/*.json"))
         or (out / "t3" / "settings.json").exists()
+        or (out / "t4" / "settings.json").exists()
         or (out / "roof.jsonl").exists()
     ):
         return environment, (
@@ -435,11 +450,43 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
             if rc:
                 return rc
             reduced_t3 = True
+    # Track 4 likewise.
+    for name in track4_reduction.OUTPUTS:
+        (rdir / name).unlink(missing_ok=True)
+    reduced_t4 = False
+    if (out / "t4" / "settings.json").exists():
+        env_path = out / "environment.json"
+        t4_problem = (
+            track4.provenance_problem(out / "t4", json.loads(env_path.read_text()))
+            if env_path.exists()
+            else f"{out} has no environment.json to check Track 4 against"
+        )
+        if t4_problem:
+            steps.say(f"t4 reduce: REFUSED: {t4_problem}")
+            steps.failed.append("t4 reduce")
+        else:
+            rc = steps.run(
+                "t4 reduce",
+                [
+                    py,
+                    "-m",
+                    "benchmarks.metal.campaign.track4",
+                    "reduce",
+                    str(out / "t4"),
+                    "--to",
+                    str(rdir),
+                ],
+            )
+            if rc:
+                return rc
+            reduced_t4 = True
     (rdir / "pins.json").write_text(json.dumps(pins_for_run(out), indent=2) + "\n")
     cmd = [py, "-m", "benchmarks.metal.campaign.report", str(rdir), "--out", str(rdir)]
     cmd += ["--pins", str(rdir / "pins.json")]
     if reduced_t3:
         cmd += ["--t3", str(rdir / "t3_summary.json")]
+    if reduced_t4:
+        cmd += ["--t4", str(rdir / "t4_summary.json")]
     for flag in ("findings", "session2", "archive_url"):
         value = getattr(args, flag)
         if value:
@@ -469,11 +516,12 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     wanted = (
         args.tracks.split(",")
         if args.tracks
-        else [*(t[1:] for t in sorted(TRACKS)), "3"]
+        else [*(t[1:] for t in sorted(TRACKS)), "3", "4"]
     )
-    # Track 3 is no supervisor track: its own driver runs it after the others.
+    # Tracks 3 and 4 are no supervisor tracks: their own drivers run them after the others.
     with_t3 = "3" in wanted
-    tracks = [f"t{n}" for n in wanted if n != "3"]
+    with_t4 = "4" in wanted
+    tracks = [f"t{n}" for n in wanted if n not in ("3", "4")]
     unknown = [t for t in tracks if t not in TRACKS]
     if unknown:
         steps.say(f"REFUSED: no track {unknown} in this checkout ({sorted(TRACKS)})")
@@ -492,6 +540,20 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
             "or leave Track 3 out with --tracks"
         )
         return 2
+    t4_names = t4_checkpoints(args)
+    if with_t4:
+        unknown = sorted(set(t4_names) - set(track4.pins.CHECKPOINTS))
+        found = (
+            [f"no checkpoints {unknown} ({sorted(track4.pins.CHECKPOINTS)})"]
+            if unknown
+            else track4.quick_problems(t4_names)
+        )
+        if found:
+            steps.say(
+                f"REFUSED: Track 4: {'; '.join(found)}; set it up (benchmarks/metal/README.md) "
+                "or leave Track 4 out with --tracks"
+            )
+            return 2
     sha = git("rev-parse", "HEAD")
     environment: dict[str, Any] = {
         "machine": machine(),
@@ -539,6 +601,21 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
                 "--expected-head",
                 sha,
                 *ids,
+            ],
+        )
+    if with_t4:
+        steps.run(
+            "t4",
+            [
+                sys.executable,
+                "-m",
+                "benchmarks.metal.campaign.track4",
+                "run",
+                str(out / "t4"),
+                "--expected-head",
+                sha,
+                "--checkpoints",
+                ",".join(t4_names),
             ],
         )
     if not (out / "roof.jsonl").exists():

@@ -30,6 +30,10 @@ Both use the same operators, inputs, references, tolerances and providers
   `benchmarks/cute/better_benchmark`, each compiled by helion.inductor (Helion
   kernels on the Metal backend) and by stock torch.compile, gated and timed
   against each other in a fresh process per graph (`campaign/track3/`).
+- **Track 4**, whole models: Transformers + Helion against llama.cpp on
+  llama.cpp's own GGUF files and against mlx-lm on mlx-lm's own 4-bit
+  checkpoints (Llama 3.1 8B, Gemma 3 12B, Qwen3.5 27B), prefill and decode
+  tokens per second (`campaign/track4/`).
 - The DRAM copy roofline the report quotes (`campaign/roofline.py`).
 
 Every timed call of Tracks 1 and 2 yields three times, all in the report and
@@ -101,6 +105,32 @@ are in `campaign/supervisor.py` and in the report).
    git -C ../better-benchmark checkout f65c998a8bcee982ccbf67b52fd9788bbae7b1bb
    ```
 
+5. For Track 4: the Transformers side and the hub of Helion kernels in the
+   same environment, llama.cpp built with Metal next to the checkout (or
+   anywhere, with `LLAMA_CPP_BIN` naming its `build/bin`), and the
+   checkpoints at their pinned revisions (about 65 GB):
+
+   ```bash
+   uv pip install transformers==5.27.0 kernels==0.19.1 gguf==0.19.0 accelerate==1.16.0 cmake ninja
+   git clone https://github.com/aditvenk/transformers-helion-kernels-hub ../transformers-helion-kernels-hub
+   git -C ../transformers-helion-kernels-hub checkout e85e389660f3e3f3a725bc45f0bcd1222a303712
+   uv pip install --no-deps -e ../transformers-helion-kernels-hub   # builds its kernels from the clone
+   git clone --branch b13311 https://github.com/ggml-org/llama.cpp ../llama.cpp
+   (cd ../llama.cpp && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON \
+     -DGGML_METAL_EMBED_LIBRARY=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF \
+     && cmake --build build --target llama-bench llama-perplexity)
+   hf download bartowski/Meta-Llama-3.1-8B-Instruct-GGUF Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
+     --revision bf5b95e96dac0462e2a09145ec66cae9a3f12067
+   hf download mlx-community/Meta-Llama-3.1-8B-Instruct-4bit --include "*.json" --include "*.safetensors" \
+     --revision 241a666dad6cb93c8ff213d39a7f34a36bf26db4
+   hf download unsloth/gemma-3-12b-it-GGUF gemma-3-12b-it-Q4_K_M.gguf \
+     --revision d15e4c7dc21dc55d56bf8549db57a71ad8a2a35d
+   hf download unsloth/Qwen3.5-27B-GGUF Qwen3.5-27B-Q4_K_M.gguf \
+     --revision 3221f178a6b842d04f1fb42f1c413534adcc0a6a
+   hf download mlx-community/Qwen3.5-27B-4bit --include "*.json" --include "*.safetensors" \
+     --revision 45797d2985a12c55e6473686e9ea91b95e959553
+   ```
+
 ### The command
 
 From the checkout, with nothing else using the GPU, and under `caffeinate`
@@ -163,6 +193,12 @@ In the output directory:
 - `report/t3_summary.json`, `report/t3_graphs.csv` (one row per graph: each
   arm's wall and GPU time per call, speedups, roofline shares),
   `t3_speedup.png` and, with a measured roofline, `t3_roofline.png`;
+- `report/t4_summary.json` and `report/t4_cells.csv` (one row per checkpoint
+  and measurement: Helion's and the reference engine's tokens per second,
+  the speedup with its range over the rounds, the status);
+- `t4/` with one JSON record and log per checkpoint and unit
+  (`<checkpoint>/<tune|reference|check|time-rN>-<engine>.json`), the hub's
+  tuned configs (`hub-cache/`), `settings.json` and `events.jsonl`;
 - `t3/` with the graphs' records (`cases/<id>.<primary|rescue>/raw.jsonl`,
   logs, generated code), `matrix.csv`, `rows.jsonl`, `summary.json` and
   `events.jsonl`;
@@ -183,7 +219,8 @@ python benchmarks/run_metal_campaign.py report ~/metal-campaign \
 
 `--tracks 1` runs one track; `--cells t1=softmax:0,gemm:5` times those cells
 instead of the suite (`KERNEL:INDEX`, from `run_metal.py --list`;
-`--cells t3=ID,...` runs those graphs of Track 3);
+`--cells t3=ID,...` runs those graphs of Track 3, `--cells t4=NAME,...` those
+checkpoints of Track 4);
 `--extra-cells "t1=KERNEL:@P=V,...;KERNEL:@P=V,..."` replaces the int4 sweep
 with supplementary shapes outside the manifest (';'-separated, since a shape
 holds commas). One phase of one track runs directly with the supervisor:
@@ -264,3 +301,98 @@ python -m benchmarks.metal.campaign.track3 reduce OUT/t3 --to OUT/report
 ```
 
 (`reduce --roof-gbps G` adds each arm's share of a measured copy roofline.)
+
+### Track 4: Transformers + Helion against llama.cpp and mlx-lm
+
+Each checkpoint runs in Transformers 5.27 with the Helion kernels of
+[transformers-helion-kernels-hub](https://github.com/aditvenk/transformers-helion-kernels-hub)
+(Hugging Face Kernels Hub packages; `helionize()` with its defaults: Helion's
+linears, gated MLPs, RMSNorms, attention and gated delta net, and an in-place
+KV cache, float16 for these checkpoints), and in the engine whose format it
+is, reading the same bytes. Transformers computes a GGUF model in float32 (as
+it loads one; the cache keeps keys and values in float16, as llama.cpp's
+does) and an mlx 4-bit model in the dtype its scales are stored in (the hub's
+`load_mlx` default), which is the dtype mlx-lm computes it in (float16 for
+these checkpoints):
+
+| checkpoint | file | reference |
+|---|---|---|
+| Llama 3.1 8B Instruct | bartowski Q4_K_M GGUF | llama.cpp b13311 (Metal) |
+| Llama 3.1 8B Instruct | mlx-community 4-bit | mlx-lm at Track 2's pin |
+| Gemma 3 12B it | unsloth Q4_K_M GGUF | llama.cpp |
+| Qwen3.5 27B | unsloth Q4_K_M GGUF | llama.cpp |
+| Qwen3.5 27B | mlx-community 4-bit | mlx-lm |
+
+`campaign/track4/pins.py` pins each by repository, revision and SHA-256, and
+the driver refuses a file whose hash differs, a llama.cpp build of another
+commit, another hub commit or other versions of transformers, kernels, gguf
+and accelerate. Stock Transformers is not measured: its Hub kernels
+(ggml-org/ggml-quantization, kernels-community/mlx-quantization-metal-kernels)
+have no build for torch 2.16. Without a ggml-quantization build, transformers
+would load a GGUF file as a dense float32 model; the hub then gives it a
+PyTorch stand-in for that kernel, which only unpacks tensors at load and
+serves the packed embedding's row gathers. Every linear runs Helion's
+kernels: a run fails when a packed linear's forward is not the hub's, when
+packed linears hold less than 95 % of the linear parameters (a dense load),
+or when the stand-in's matmul or dequantization runs during a forward.
+
+What is measured, batch 1, as llama-bench defines it for every engine:
+
+- prefill of 512 and 2048 prompt tokens into an empty cache. Every engine
+  computes the logits of the last position only, as a llama-bench `pp` test
+  does (a batch that asks for no other output): Transformers' forward with
+  `logits_to_keep=1` (as `generate` runs it; a bare forward would compute the
+  full-vocabulary LM head at every position); mlx-lm's own prompt loop
+  (chunks of 2048 tokens that only fill the cache, then the last token);
+- decode of 128 greedy tokens after 0 and after 4096 cached tokens, in two
+  modes. *Synced*: one token per step, each step synchronized before the next,
+  as llama-bench's `tg` test does (the cache filled untimed, 2048 tokens at a
+  time, as llama-bench's prompt batches and mlx-lm's prompt loop fill it).
+  *Own loop*: the engine's own generation loop over 128 steps after the same
+  cached tokens, filled untimed, and from the same next token, so that every
+  timed step is a one-token forward: Transformers' `generate` with that cache,
+  mlx-lm's `stream_generate` with that prompt cache (end-of-sequence tokens
+  ignored, as `mlx_lm.benchmark` does), llama-bench's `tg` (llama.cpp's own
+  loop is the synced one). An own loop can overlap a
+  step with the next step's host work: mlx-lm evaluates lazily and its loop
+  queues the next step before reading a token; Transformers' `generate`
+  reads its stop condition a step late. The report takes each engine in its
+  faster mode (the higher median over the rounds) and gives both.
+
+The protocol: per checkpoint, a tune phase (the hub's runtime autotune at
+quick effort over every shape the measurements reach, into the run's own
+cache, without the hub's shipped tables: `HELION_HUB_SHIPPED_CONFIGS=0`, so
+every shape tunes on the Mac being measured; an attention config is keyed by
+the bucket of its cached length too, so each bucket tunes at its first
+use), a correctness check, and 3 rounds of timing. The check scores the
+same token ids in every engine: positions 256-510 of 4 chunks of 512 tokens
+of WikiText-2's test split (BOS first when the model adds one), as
+llama-perplexity scores them, with the tokens llama-perplexity ran (GGUF) or
+mlx-lm's tokens (mlx 4-bit). It compares Transformers + Helion's log
+probabilities with the reference engine's (top-1 agreement: at least 95 %;
+llama-perplexity's `--kl-divergence-base` file holds llama.cpp's) and both
+with a dense fp32 reference's (top-1 agreement and KL divergence): the
+checkpoint in Transformers with every quantized weight unpacked to float32
+when its linear runs (transformers' GGUF unpacking; mlx's affine formula)
+and everything in float32, so even Qwen3.5 27B fits a 64 GB Mac. Helion
+takes the path the timing runs take, without tuning: each chunk's first
+half into a fresh KV cache, then its scored positions one token per step.
+Two decode parts decode one token per step, 128 tokens from an empty cache
+and 64 tokens after filling 4096 (2048 at a time), against the dense
+reference's forward over the same tokens: at least 95 % top-1 agreement too. In each round every engine runs once in a fresh process,
+the order alternating between rounds; each measurement is repeated 3 times
+after one untimed run, and the round keeps the median. A Helion run that tunes a shape the tune
+phase missed fails its cells. Before each run the driver waits for a nominal
+thermal state and a quiet CPU (the campaign's gates); a timing run that
+started before both cleared, or after which the foreign-CPU gate flags (or
+cannot read the CPU) or the thermal state is not nominal, runs again, up to
+twice. The report's speedup is the median over rounds of each round's
+Helion / reference tokens per second, with its range. A unit that failed is
+not run again (delete its record under `t4/` to run it again). Track 4 runs
+on its own too (resumable; `--budget-seconds` ends it after the unit running
+when the budget runs out, exit status 3, to be resumed):
+
+```bash
+python -m benchmarks.metal.campaign.track4 run OUT/t4 --expected-head $(git rev-parse HEAD)
+python -m benchmarks.metal.campaign.track4 reduce OUT/t4 --to OUT/report
+```

@@ -937,8 +937,8 @@ class TestReportTrack4(unittest.TestCase):
         )
         details = text.split("### Transformers + Helion details")[1]
         self.assertIn("TRACK 4 DETAILS", details.split("\n### ")[0])
-        self.assertIn("Plot 4 comes from Track 4's summary", text.split("## TL;DR")[0])
-        self.assertIn("Plot 4 is drawn from Track 4's summary", text)
+        self.assertIn("One command takes every number here", text.split("## TL;DR")[0])
+        self.assertIn("Plot 4 comes from Track 4 of the same run", text)
         # This render had no Track 3 summary, so the call shown takes none.
         self.assertIn("\n  --t4 t4_summary.json \\\n", text)
         self.assertNotIn("--t3 OUT/report", text)
