@@ -366,7 +366,7 @@ def row_of(d: dict[str, Any], tune: dict[str, Any] | None) -> dict[str, Any]:
             if b["thermal_before"] != "nominal" or b["thermal_after"] != "nominal"
         )
         row["foreign_flagged_blocks"] = sum(
-            1 for b in t["blocks"] if (b.get("foreign") or {}).get("flag")
+            1 for b in t["blocks"] if (b.get("foreign") or {}).get("flag", True)
         )
         # Flagged blocks against the clean ones: |flagged ratio / clean median - 1|
         # and the clean blocks' own |ratio / median - 1|, for the MLX ratio.

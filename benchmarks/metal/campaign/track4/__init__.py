@@ -1,7 +1,7 @@
 """Track 4 of the Metal campaign: Transformers + Helion against llama.cpp (on GGUF files) and
 mlx-lm (on mlx 4-bit checkpoints), each on the other engine's own checkpoint.
 
-  python -m benchmarks.metal.campaign.track4 run OUT/t4 --expected-head SHA [--checkpoints A,B] [--rounds 3]
+  python -m benchmarks.metal.campaign.track4 run OUT/t4 --expected-head SHA [--checkpoints A,B] [--rounds 5]
   python -m benchmarks.metal.campaign.track4 reduce OUT/t4 --to OUT/report
 
 ``pins`` holds what is measured, ``engines`` one engine run, ``campaign`` the resumable

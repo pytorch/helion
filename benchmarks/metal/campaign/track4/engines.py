@@ -52,10 +52,13 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
+from typing import IO
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -804,7 +807,8 @@ class MlxLm:
 def llama_bench(checkpoint: pins.Checkpoint, reps: int) -> dict[str, Any]:
     """llama-bench's tests on the GGUF file, ``reps`` repetitions each after its warm-up run:
     two invocations (prefill at depth 0; decode at depths 0 and 4096).  Its decode is its own
-    loop, so it stands for both modes."""
+    loop, so it stands for both modes.  Each test's ``spans`` are its timed repetitions' wall-clock
+    spans (``run_jsonl``)."""
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None, f"{checkpoint.repo} is not downloaded"
     model = str(root / checkpoint.gguf_file)
@@ -817,7 +821,8 @@ def llama_bench(checkpoint: pins.Checkpoint, reps: int) -> dict[str, Any]:
         "-r",
         str(reps),
         "-o",
-        "json",
+        "jsonl",
+        "--progress",
     ]
     pp = [m for m in pins.MEASUREMENTS if m["phase"] == "prefill"]
     tg = [m for m in pins.MEASUREMENTS if m["phase"] == "decode"]
@@ -835,11 +840,13 @@ def llama_bench(checkpoint: pins.Checkpoint, reps: int) -> dict[str, Any]:
     ]
     out: dict[str, Any] = {"commands": runs, "measurements": {}}
     for cmd in runs:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        for row in json.loads(proc.stdout):
+        for row, spans in run_jsonl(cmd):
             label = test_label(row)
             seconds = [ns * 1e-9 for ns in row["samples_ns"]]
-            summary = summarize_reps(seconds, row["n_prompt"] or row["n_gen"])
+            summary = {
+                **summarize_reps(seconds, row["n_prompt"] or row["n_gen"]),
+                "spans": spans,
+            }
             if label.startswith("pp"):
                 out["measurements"][label] = summary
             else:
@@ -853,6 +860,53 @@ def llama_bench(checkpoint: pins.Checkpoint, reps: int) -> dict[str, Any]:
                 },
             )
     return out
+
+
+# llama-bench's --progress line written right after a timed repetition's clock starts (the
+# test's index, from 1, in its invocation).
+TIMED_REP = re.compile(r"benchmark (\d+)/\d+: (?:prompt|generation) run \d+/\d+$")
+
+
+def run_jsonl(cmd: list[str]) -> list[tuple[dict[str, Any], list[list[float]]]]:
+    """llama-bench's JSON lines (``-o jsonl``, one per test, in order), each with its timed
+    repetitions' wall-clock spans.  With ``--progress`` llama-bench writes "benchmark i/N:
+    prompt|generation run k/R" to stderr right after a timed repetition's clock starts; the
+    k-th such line of test i starts that row's k-th repetition, which lasts its
+    ``samples_ns[k]`` (no spans when the counts differ).  Raises ``CalledProcessError`` (with
+    its stderr) when ``cmd`` fails."""
+    starts: dict[int, list[float]] = {}
+    out: list[str] = []
+    err: list[str] = []
+
+    def read_err(stream: IO[str]) -> None:
+        for line in stream:
+            now = time.time()
+            if m := TIMED_REP.search(line.rstrip("\n")):
+                starts.setdefault(int(m.group(1)), []).append(now)
+            err.append(line)
+
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    reader = threading.Thread(target=read_err, args=(proc.stderr,))
+    reader.start()
+    out.extend(proc.stdout)
+    reader.join()
+    rc = proc.wait()
+    if rc:
+        raise subprocess.CalledProcessError(rc, cmd, stderr="".join(err))
+    rows = []
+    for i, line in enumerate(line for line in out if line.strip()):
+        row = json.loads(line)
+        ts, ns = starts.get(i + 1, []), row["samples_ns"]
+        spans = (
+            [[t, t + n * 1e-9] for t, n in zip(ts, ns, strict=True)]
+            if len(ts) == len(ns)
+            else []
+        )
+        rows.append((row, spans))
+    return rows
 
 
 def test_label(row: dict[str, Any]) -> str:
@@ -1243,9 +1297,18 @@ def check(
 
 # --------------------------------------------------------------------------------- phases
 def timed_reps(run: Callable[[], float], reps: int, tokens: int) -> dict[str, Any]:
-    """One untimed repetition (compiles, conditions the GPU), then ``reps`` timed ones."""
+    """One untimed repetition (compiles, conditions the GPU), then ``reps`` timed ones.  The
+    summary's ``spans`` are the timed parts' wall-clock spans (a repetition's time is taken
+    at its end, after any untimed fill: the span is the time it returns, back to when it
+    returns minus that time), which the driver's monitor describes the machine over."""
     run()
-    return summarize_reps([run() for _ in range(reps)], tokens)
+    seconds, spans = [], []
+    for _ in range(reps):
+        s = run()
+        end = time.time()
+        seconds.append(s)
+        spans.append([end - s, end])
+    return {**summarize_reps(seconds, tokens), "spans": spans}
 
 
 def measure(engine: Helion | MlxLm, ids: list[int], reps: int) -> dict[str, Any]:

@@ -4,16 +4,21 @@ reduction."""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
+from benchmarks.metal.campaign import protocol
 from benchmarks.metal.campaign.track4 import campaign
 from benchmarks.metal.campaign.track4 import engines
+from benchmarks.metal.campaign.track4 import monitor
 from benchmarks.metal.campaign.track4 import pins
 from benchmarks.metal.campaign.track4 import reduction
 import pytest
@@ -41,12 +46,19 @@ class TestPlan(unittest.TestCase):
                 "reference-llamacpp",
                 "dense-dense",
                 "check-helion",
-                "time-r1-helion",
-                "time-r1-llamacpp",
-                "time-r2-llamacpp",
-                "time-r2-helion",
-                "time-r3-helion",
-                "time-r3-llamacpp",
+                # Each engine twice per round, ABBA, the first engine alternating.
+                "time-r1a-helion",
+                "time-r1b-llamacpp",
+                "time-r1c-llamacpp",
+                "time-r1d-helion",
+                "time-r2a-llamacpp",
+                "time-r2b-helion",
+                "time-r2c-helion",
+                "time-r2d-llamacpp",
+                "time-r3a-helion",
+                "time-r3b-llamacpp",
+                "time-r3c-llamacpp",
+                "time-r3d-helion",
             ],
         )
         mlx = {u["engine"] for u in units if u["checkpoint"] == "llama31-8b-mlx4"}
@@ -109,13 +121,33 @@ class TestPlan(unittest.TestCase):
     def test_spoiled(self) -> None:
         clear = {"thermal": {"nominal": True}, "foreign": {"quiet": True}}
         quiet = {"foreign": {"flag": False}, "thermal": "nominal"}
-        self.assertFalse(campaign.spoiled(clear, quiet))
-        # A gate that gave up, a flag, a failed reading, a hot end.
+        calm = {"flag": False}
+        timed = {"measurements": {"pp512": {"foreign_flag": False}}}
+        self.assertFalse(campaign.spoiled(clear, quiet, calm, timed))
+        # A gate that gave up, a flag during a measurement or after the unit, a failed
+        # reading, a hot end.
         hot = {**clear, "thermal": {"nominal": False}}
-        self.assertTrue(campaign.spoiled(hot, quiet))
-        self.assertTrue(campaign.spoiled(clear, {**quiet, "foreign": {"flag": True}}))
-        self.assertTrue(campaign.spoiled(clear, {**quiet, "foreign": {"error": "ps"}}))
-        self.assertTrue(campaign.spoiled(clear, {**quiet, "thermal": "fair"}))
+        self.assertTrue(campaign.spoiled(hot, quiet, calm, timed))
+        flagged = {"measurements": {"pp512": {"foreign_flag": True}}}
+        self.assertTrue(campaign.spoiled(clear, quiet, calm, flagged))
+        self.assertTrue(
+            campaign.spoiled(clear, {**quiet, "foreign": {"flag": True}}, calm, timed)
+        )
+        self.assertTrue(
+            campaign.spoiled(clear, {**quiet, "foreign": {"error": "ps"}}, calm, timed)
+        )
+        self.assertTrue(
+            campaign.spoiled(clear, {**quiet, "thermal": "fair"}, calm, timed)
+        )
+        # A flag outside the measurements (loading, compiling) does not spoil the unit; a
+        # unit without measurement windows is judged on all of its readings.
+        self.assertFalse(campaign.spoiled(clear, quiet, {"flag": True}, timed))
+        bare = {"measurements": {}}
+        self.assertTrue(campaign.spoiled(clear, quiet, {"flag": True}, bare))
+        self.assertFalse(campaign.spoiled(clear, quiet, calm, bare))
+        # A measurement without spans: the whole unit is judged.
+        partial = {**timed, "unspanned": ["pp2048"]}
+        self.assertTrue(campaign.spoiled(clear, quiet, {"flag": True}, partial))
 
     def test_a_directory_of_another_request_is_refused(self) -> None:
         out = _tmpdir(self)
@@ -127,6 +159,273 @@ class TestPlan(unittest.TestCase):
                 campaign.check_request(out, {**wanted, "rounds": 5})
         with self.assertRaises(campaign.RequestMismatch):
             campaign.check_request(out, {**wanted, "machine_id": None})
+
+
+class TestMonitor(unittest.TestCase):
+    def test_gpu_sample(self) -> None:
+        # [end, seconds, OFF, active, mean P-state over the active time, capped seconds]; the
+        # cap is -1 without the GPU_CLTM channel, the sample None without GPUPH.
+        raw = [0.0] * monitor.GS_LEN
+        raw[0], raw[1], raw[1 + 11], raw[1 + 12] = 1.0, 0.2, 0.4, 0.4
+        raw[17], raw[18], raw[19] = 0.1, 1.0, 1.0
+        got = monitor.gpu_sample(5.0, raw)
+        assert got is not None
+        self.assertEqual([round(x, 6) for x in got], [5.0, 1.0, 0.2, 0.8, 11.5, 0.1])
+        raw[19] = 0.0
+        got = monitor.gpu_sample(5.0, raw)
+        assert got is not None
+        self.assertEqual(got[5], -1.0)
+        raw[18] = 0.0
+        self.assertIsNone(monitor.gpu_sample(5.0, raw))
+
+    def test_window(self) -> None:
+        # GPU samples counted by the share of their interval inside the spans; the foreign
+        # readings in a span and the first one after each span.
+        rec = {
+            "gpu": [
+                [10.0, 1.0, 0.0, 1.0, 12.0, 0.0],  # 9-10: inside
+                [11.0, 1.0, 0.5, 0.5, 10.0, 0.2],  # 10-11: half inside
+            ],
+            "foreign": [
+                {
+                    "t": 9.5,
+                    "total_pct": 50.0,
+                    "top": [[40.0, 7, "/bin/a"]],
+                    "flag": False,
+                },
+                {
+                    "t": 12.3,
+                    "total_pct": 90.0,
+                    "top": [[85.0, 8, "/bin/b"]],
+                    "flag": True,
+                },
+                {
+                    "t": 20.0,
+                    "total_pct": 400.0,
+                    "top": [[200.0, 9, "/bin/c"]],
+                    "flag": True,
+                },
+            ],
+        }
+        w = monitor.window(rec, [[9.0, 10.5]])
+        self.assertAlmostEqual(w["gpu_active_s"], 1.25)
+        self.assertAlmostEqual(w["gpu_mean_pstate"], (12.0 + 10.0 * 0.25) / 1.25)
+        self.assertAlmostEqual(w["gpu_capped_s"], 0.1)
+        # The first reading after the span, however late, counts: it is flagged.
+        self.assertEqual(w["foreign_max_proc"], [85.0, 8, "/bin/b"])
+        self.assertEqual(w["foreign_max_total"], 90.0)
+        self.assertTrue(w["foreign_flag"])
+        self.assertFalse(monitor.window(rec, [[9.0, 9.4]])["foreign_flag"])
+        # Two spans: the GPU summed over both; no sample covers a span: None, not 0.
+        two = monitor.window(rec, [[9.0, 9.5], [10.0, 10.5]])
+        self.assertAlmostEqual(two["gpu_active_s"], 0.75)
+        self.assertEqual(two["seconds"], 1.0)
+        bare = monitor.window({"gpu": [], "foreign": []}, [[1.0, 2.0]])
+        self.assertEqual(
+            (bare["gpu_active_s"], bare["gpu_mean_pstate"], bare["gpu_capped_s"]),
+            (None, None, None),
+        )
+        self.assertTrue(bare["foreign_flag"])  # no reading at all
+        no_cltm = {**rec, "gpu": [[10.0, 1.0, 0.0, 1.0, 12.0, -1.0]]}
+        self.assertIsNone(monitor.window(no_cltm, [[9.0, 10.0]])["gpu_capped_s"])
+
+    def test_foreign_cpu_counts_what_is_not_the_run(self) -> None:
+        # The driver's own processes and the engine's process group are the run's; ps itself
+        # is not counted; the gate's limits flag a process or the total; a failed or empty
+        # ps is an error (counted as flagged).
+        listing = (
+            "100 100 99.0 /usr/bin/python3\n"
+            "500 500 300.0 /path/llama-bench\n"
+            "501 500 20.0 /path/llama-perplexity\n"
+            "600 600 85.0 /Library/CrashPlan/CrashPlanService\n"
+            "601 601 10.0 /usr/libexec/wdavdaemon\n"
+            "602 602 5.0 /bin/ps\n"
+        )
+
+        def ps(stdout: str, rc: int = 0) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess([], rc, stdout=stdout, stderr="boom")
+
+        with (
+            patch.object(protocol, "own_pids", return_value={100}),
+            patch.object(protocol.subprocess, "run", return_value=ps(listing)),
+        ):
+            got = protocol.foreign_cpu({500})
+        self.assertEqual(got["total_pct"], 95.0)
+        self.assertEqual(
+            got["top"][0], [85.0, 600, "/Library/CrashPlan/CrashPlanService"]
+        )
+        self.assertTrue(got["flag"])
+        cases = [
+            ("600 600 60.0 /a\n601 601 50.0 /b", 0, False),
+            ("\n".join(f"{600 + i} {600 + i} 70.0 /x{i}" for i in range(5)), 0, True),
+        ]
+        for stdout, rc, flag in cases:
+            with (
+                patch.object(protocol, "own_pids", return_value=set()),
+                patch.object(protocol.subprocess, "run", return_value=ps(stdout, rc)),
+            ):
+                self.assertEqual(protocol.foreign_cpu()["flag"], flag)
+        for stdout, rc in (("600 600 1.0 /a", 1), ("", 0)):
+            with (
+                patch.object(protocol, "own_pids", return_value=set()),
+                patch.object(protocol.subprocess, "run", return_value=ps(stdout, rc)),
+            ):
+                got = protocol.foreign_cpu()
+            self.assertIn("error", got)
+            self.assertTrue(got.get("flag", True))
+
+    def test_vm_counters(self) -> None:
+        # vm_stat's counters in pages; the change over a span from the readings around it.
+        listing = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                                   902595.\n"
+            '"Translation faults":                    23599052933.\n'
+            "Pageins:                                  1790451770.\n"
+            "Pageouts:                                     467282.\n"
+            "Swapins:                                    33095869.\n"
+            "Swapouts:                                   49356060.\n"
+            "Compressions:                              663531082.\n"
+            "Decompressions:                            455263286.\n"
+        )
+        done = subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
+        with patch.object(monitor.subprocess, "run", return_value=done):
+            got = monitor.vm_counters()
+        assert got is not None
+        self.assertEqual(
+            (got["free"], got["pageins"], got["swapouts"]),
+            (902595, 1790451770, 49356060),
+        )
+        failed = subprocess.CompletedProcess([], 1, stdout=listing, stderr="")
+        with patch.object(monitor.subprocess, "run", return_value=failed):
+            self.assertIsNone(monitor.vm_counters())
+        base = dict.fromkeys(monitor.VM_COUNTERS.values(), 0)
+        readings = [
+            {"t": 1.0, "vm": {**base, "free": 100, "pageins": 10}},
+            {"t": 3.0, "vm": {**base, "free": 50, "pageins": 15}},
+            {"t": 5.0, "vm": {**base, "free": 80, "pageins": 40, "swapouts": 2}},
+            {"t": 7.0, "vm": None},
+        ]
+        change = monitor.vm_change(readings, 2.0, 4.0)
+        assert change is not None
+        self.assertEqual(
+            (change["pageins"], change["swapouts"], change["free_min"]), (30, 2, 50)
+        )
+        self.assertIsNone(monitor.vm_change(readings[:1], 2.0, 4.0))
+
+    def test_record_flags(self) -> None:
+        # Flagged when a reading passed the limits or failed, or when there was none.
+        watch = monitor.Monitor(None)
+        self.assertTrue(watch.record()["flag"])
+        watch.foreign = [
+            {"t": 1.0, "total_pct": 30.0, "top": [[20.0, 1, "a"]], "flag": False}
+        ]
+        rec = watch.record()
+        self.assertFalse(rec["flag"])
+        self.assertEqual(
+            (rec["foreign_max_proc"], rec["foreign_max_total"]), ([20.0, 1, "a"], 30.0)
+        )
+        self.assertEqual(rec["limits"], monitor.limits())
+        watch.foreign.append({"t": 2.0, "error": "ps"})
+        self.assertTrue(watch.record()["flag"])
+
+    def test_monitor_runs_around_a_process(self) -> None:
+        # Readings of a real process's lifetime (no GPU reader: foreign CPU alone).
+        watch = monitor.Monitor(None)
+        proc = subprocess.Popen(["/bin/sleep", "2.5"], start_new_session=True)
+        watch.start(proc.pid)
+        proc.wait()
+        watch.finish()
+        rec = watch.record()
+        self.assertGreaterEqual(len(rec["foreign"]), 2)  # one at 2 s, one at the end
+        self.assertFalse(rec["gpu_ok"])
+        self.assertIsNone(rec["gpu_before"])
+
+    def test_diagnostics(self) -> None:
+        # Per measurement its spans' summary; the unit's place, thermal states, the GPU
+        # before it, its largest foreign readings, the paging over the prefill spans.
+        base = dict.fromkeys(monitor.VM_COUNTERS.values(), 0)
+        mon = {
+            "gpu_before": [10.0, 30.0, 29.0, 1.0, 3.0, 0.0],
+            "gpu": [[12.0, 2.0, 0.0, 2.0, 12.0, 0.0]],
+            "foreign": [
+                {"t": 9.0, "total_pct": 40.0, "top": [[30.0, 5, "x"]], "vm": base},
+                {"t": 11.0, "total_pct": 40.0, "top": [[30.0, 5, "x"]], "vm": base},
+                {
+                    "t": 13.0,
+                    "total_pct": 40.0,
+                    "top": [[30.0, 5, "x"]],
+                    "vm": {**base, "pageins": 7},
+                },
+            ],
+            "foreign_max_proc": [30.0, 5, "x"],
+            "foreign_max_total": 40.0,
+        }
+        result = {
+            "measurements": {
+                "pp512": {"tps_median": 1.0, "spans": [[10.0, 10.5], [10.6, 11.0]]},
+                "pp2048": {"tps_median": 1.0, "spans": [[11.5, 12.0]]},
+            }
+        }
+        u = {"phase": "time", "engine": "helion", "round": 1, "slot": 3}
+        d = campaign.diagnostics(u, result, mon, ("nominal", "fair"))
+        self.assertEqual(
+            (d["slot"], d["thermal_start"], d["thermal_end"]), (3, "nominal", "fair")
+        )
+        self.assertEqual(
+            d["gpu_before"],
+            {"seconds": 30.0, "off_s": 29.0, "active_s": 1.0, "mean_pstate": 3.0},
+        )
+        self.assertAlmostEqual(d["measurements"]["pp512"]["gpu_mean_pstate"], 12.0)
+        self.assertAlmostEqual(d["measurements"]["pp512"]["seconds"], 0.9)
+        self.assertEqual(d["measurements"]["pp512"]["foreign_max_total"], 40.0)
+        self.assertEqual(d["prefill_vm"]["pageins"], 7)  # from 9.0 to 13.0
+        empty = campaign.diagnostics(
+            u, None, {**mon, "gpu_before": None}, ("nominal",) * 2
+        )
+        self.assertEqual((empty["measurements"], empty["prefill_vm"]), ({}, None))
+
+
+class TestWindows(unittest.TestCase):
+    def test_timed_reps_spans(self) -> None:
+        # One span per timed repetition, ending when it returns, as long as its time.
+        calls = []
+
+        def run() -> float:
+            calls.append(time.time())
+            return 0.5
+
+        out = engines.timed_reps(run, 2, 512)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(out["spans"]), 2)
+        for t0, t1 in out["spans"]:
+            self.assertAlmostEqual(t1 - t0, 0.5)
+        self.assertEqual(out["tps_median"], 1024.0)
+
+    def test_run_jsonl(self) -> None:
+        # The k-th progress line of test i starts row i's k-th repetition, which lasts its
+        # sample; warm-up and depth lines start nothing; a count that differs gives no spans.
+        script = (
+            "echo 'llama-bench: benchmark 1/3: warmup prompt run' >&2; "
+            "echo 'llama-bench: benchmark 1/3: prompt run 1/2' >&2; sleep 0.2; "
+            "echo 'llama-bench: benchmark 1/3: prompt run 2/2' >&2; sleep 0.2; "
+            "echo '{\"samples_ns\": [200000000, 150000000]}'; "
+            "echo 'llama-bench: benchmark 2/3: depth run 1/1' >&2; sleep 0.2; "
+            "echo 'llama-bench: benchmark 2/3: generation run 1/1' >&2; sleep 0.1; "
+            "echo '{\"samples_ns\": [100000000]}'; "
+            "echo 'llama-bench: benchmark 3/3: prompt run 1/2' >&2; "
+            "echo '{\"samples_ns\": [1, 2]}'"
+        )
+        rows = engines.run_jsonl(["/bin/sh", "-c", script])
+        self.assertEqual(len(rows), 3)
+        (r1, s1), (r2, s2), (_, s3) = rows
+        self.assertEqual(r1["samples_ns"], [200000000, 150000000])
+        self.assertEqual([round(b - a, 6) for a, b in s1], [0.2, 0.15])
+        self.assertGreater(s1[1][0], s1[0][0] + 0.15)
+        self.assertEqual([round(b - a, 6) for a, b in s2], [0.1])
+        self.assertEqual(s3, [])
+        with self.assertRaises(subprocess.CalledProcessError) as e:
+            engines.run_jsonl(["/bin/sh", "-c", "echo boom >&2; exit 3"])
+        self.assertEqual((e.exception.returncode, e.exception.stderr), (3, "boom\n"))
 
 
 class TestLlamaCpp(unittest.TestCase):
@@ -536,6 +835,7 @@ def _run_dir(test: unittest.TestCase, name: str, rounds: int, **over: object) ->
                 "checkpoints": [name],
                 "rounds": rounds,
                 "reps": 3,
+                "foreign_limits": {"proc_pct": 150.0, "total_pct": 400.0},
             },
             "checkpoints": {},
             # Pins of another run than the checkout's: the report names the run's.
@@ -652,7 +952,7 @@ def _run_dir(test: unittest.TestCase, name: str, rounds: int, **over: object) ->
 
 class TestReduction(unittest.TestCase):
     def test_rows(self) -> None:
-        out = _run_dir(self, "llama31-8b-gguf", 3)
+        out = _run_dir(self, "llama31-8b-gguf", 5)
         summary = reduction.reduce(out, out / "report")
         rows = summary["numbers"]["rows"]
         self.assertEqual(
@@ -661,10 +961,18 @@ class TestReduction(unittest.TestCase):
         r = rows[0]
         self.assertEqual(
             (r["panel"], r["system"], r["status"], r["rounds"]),
-            ("gguf", "helion", "ok", 3),
+            ("gguf", "helion", "ok", 5),
         )
         self.assertAlmostEqual(r["speedup"], 1.1)
         self.assertAlmostEqual(r["speedup_range"][1], 1.3)
+        # Each engine's spread: per round the geometric mean of its two units.
+        self.assertAlmostEqual(r["system_tps"], 1100.0)
+        self.assertEqual(
+            [round(v) for v in r["system_tps_rounds"]], [1100, 1300, 1100, 1100, 1100]
+        )
+        self.assertEqual([round(v) for v in r["system_tps_range"]], [1100, 1300])
+        self.assertEqual(r["baseline_tps_range"], [1000.0, 1000.0])
+        self.assertEqual(r["system_tps_units"][1], [1300.0, 1300.0])
         self.assertIsNone(r["system_mode"])
         # Decode: each engine in its faster mode (llama-bench's one loop ties: synced).
         tg = rows[2]
@@ -712,6 +1020,117 @@ class TestReduction(unittest.TestCase):
             summary["markdown"],
         )
 
+    def test_units_and_history(self) -> None:
+        # Every timing unit and attempt, spoiled ones included, with its diagnostics: in the
+        # summary and as the appendix's table; each engine's per-round values as a table.
+        diag = {
+            "slot": 1,
+            "thermal_start": "nominal",
+            "thermal_end": "nominal",
+            "gpu_before": {
+                "seconds": 40.0,
+                "off_s": 38.0,
+                "active_s": 2.0,
+                "mean_pstate": 4.0,
+            },
+            "foreign_max_proc": [120.0, 9, "/Library/CrashPlan/CrashPlanService"],
+            "foreign_max_total": 150.0,
+            "measurements": {"pp512": {"gpu_mean_pstate": 11.5, "gpu_capped_s": 0.0}},
+        }
+
+        def redone(rec: dict) -> dict:
+            rec["attempt"] = 1
+            rec["diagnostics"] = {**diag, "foreign_max_proc": [20.0, 9, "x"]}
+            rec["history"] = [
+                {
+                    "slot": 1,
+                    "attempt": 0,
+                    "rc": 0,
+                    "spoiled": True,
+                    "tps": {"pp512": 900.0},
+                    "diagnostics": diag,
+                }
+            ]
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"time-r2b-helion": redone})
+        summary = reduction.reduce(out, out / "report")
+        units = summary["numbers"]["units"]["llama31-8b-gguf"]
+        self.assertEqual(len(units), 21)
+        first, last = [u for u in units if u["round"] == 2 and u["engine"] == "helion"][
+            :2
+        ]
+        self.assertEqual((first["attempt"], first["spoiled"]), (0, True))
+        self.assertEqual((last["attempt"], last["spoiled"]), (1, False))
+        md = summary["markdown"]
+        self.assertIn(
+            "| Llama-3.1-8B Q4_K_M | r2b Transformers + Helion | 0 | no | 900.0 (11.50, 0.0) "
+            "| - | CrashPlanService 120 %, 150 % | - / - | nominal -> nominal | 38 / 2 |",
+            md,
+        )
+        self.assertIn(
+            "| Llama-3.1-8B Q4_K_M | pp512 | Transformers + Helion | 1100.0 | 1300.0 | "
+            "1100.0 | 1100.0 | 1100.0 |",
+            md,
+        )
+        self.assertIn("| Llama-3.1-8B Q4_K_M | pp512 | 1100.0 [1100.0, 1300.0] |", md)
+        self.assertIn("in ABBA order", md)
+        # The limits the run gated at, from its settings.
+        self.assertIn("no foreign process passed 150 % CPU, nor all of them 400 %", md)
+
+    def test_round_labels_and_incomplete_rounds(self) -> None:
+        # A dropped round leaves its column empty; values sit under their own rounds.
+        def spoiled(rec: dict) -> dict:
+            rec["spoiled"] = True
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 6, **{"time-r3c-llamacpp": spoiled})
+        summary = reduction.reduce(out, out / "report")
+        row = summary["numbers"]["rows"][0]
+        self.assertEqual(row["rounds_counted"], [1, 2, 4, 5, 6])
+        self.assertEqual(row["status"], "ok")
+        self.assertIn(
+            "| Llama-3.1-8B Q4_K_M | pp512 | Transformers + Helion | 1100.0 | 1300.0 | "
+            "1100.0 | 1100.0 | 1100.0 |",
+            summary["markdown"],
+        )
+        self.assertIn(
+            "| round 1 | round 2 | round 4 | round 5 | round 6 |", summary["markdown"]
+        )
+
+        # A failed unit in a round not yet complete still fails the rows.
+        out = _run_dir(self, "llama31-8b-gguf", 6)
+        for name in ("time-r6b-helion", "time-r6c-helion", "time-r6d-llamacpp"):
+            (out / "llama31-8b-gguf" / f"{name}.json").unlink()
+        path = out / "llama31-8b-gguf" / "time-r6a-llamacpp.json"
+        rec = json.loads(path.read_text())
+        path.write_text(json.dumps({**rec, "rc": 1, "result": None}))
+        row = reduction.reduce(out, out / "report")["numbers"]["rows"][0]
+        self.assertEqual(row["status"], "round 6: the llama.cpp run failed (rc 1)")
+
+    def test_a_run_from_before_abba_is_refused(self) -> None:
+        out = _run_dir(self, "llama31-8b-gguf", 5)
+        (out / "llama31-8b-gguf" / "time-r1-helion.json").write_text("{}")
+        row = reduction.reduce(out, out / "report")["numbers"]["rows"][0]
+        self.assertIn("from before ABBA rounds", row["status"])
+
+    def test_merged(self) -> None:
+        # An engine's round: the geometric mean of its units' medians, and the units' own.
+        a = {
+            "measurements": {
+                "pp512": {"tps_median": 1000.0, "ms_median": 512.0, "tokens": 512}
+            }
+        }
+        b = {
+            "measurements": {
+                "pp512": {"tps_median": 4000.0, "ms_median": 128.0, "tokens": 512}
+            }
+        }
+        got = reduction.merged([a, b])["pp512"]
+        self.assertAlmostEqual(got["tps_median"], 2000.0)
+        self.assertAlmostEqual(got["ms_median"], 256.0)
+        self.assertEqual((got["tokens"], got["units"]), (512, [1000.0, 4000.0]))
+
     def test_mlx_definition(self) -> None:
         # mlx-lm's definition is checked with its model cast to float32: a bfloat16 checkpoint
         # leaves both engines near 4e-4 from dense fp32 on both paths, which is precision.
@@ -734,7 +1153,7 @@ class TestReduction(unittest.TestCase):
             }
             return rec
 
-        out = _run_dir(self, "qwen35-27b-mlx4", 3, **{"check-helion": bfloat16})
+        out = _run_dir(self, "qwen35-27b-mlx4", 5, **{"check-helion": bfloat16})
         summary = reduction.reduce(out, out / "report")
         self.assertEqual(summary["numbers"]["rows"][0]["status"], "ok")
         gate, _, mlx, _ = summary["check_notes"]
@@ -756,7 +1175,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["reference_float32_vs_dense"]["kl_mean_all"] = 3e-4
             return rec
 
-        out = _run_dir(self, "qwen35-27b-mlx4", 3, **{"check-helion": other_definition})
+        out = _run_dir(self, "qwen35-27b-mlx4", 5, **{"check-helion": other_definition})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(
             status,
@@ -776,7 +1195,7 @@ class TestReduction(unittest.TestCase):
             del r["paths"], r["reference_stepped"]
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": one_path})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": one_path})
         summary = reduction.reduce(out, out / "report")
         status = (
             "the check recorded no comparison on both paths (a run from before them)"
@@ -791,7 +1210,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["paths"]["decode"]["reference_vs_dense"]["outside_mean"] = 0.4
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": moved})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": moved})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertIn(
             "probability outside the tokens both resolve 0.4, gate 1e-04", status
@@ -807,7 +1226,7 @@ class TestReduction(unittest.TestCase):
             }
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": all_invalid})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": all_invalid})
         summary = reduction.reduce(out, out / "report")
         self.assertIn(
             "(the deep decode part: 64)", summary["numbers"]["rows"][0]["status"]
@@ -819,7 +1238,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["reference_stepped"]["max_abs_diff"] = None
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unstated})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": unstated})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertIn("a log probability that is not finite", status)
 
@@ -828,7 +1247,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["deep"]["helion_vs_dense"]["invalid"] = 1
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": nan_row})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": nan_row})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(
             status,
@@ -839,7 +1258,7 @@ class TestReduction(unittest.TestCase):
     def test_precision_note_names_the_chip(self) -> None:
         # llama.cpp's matrix kernels: half-staged activations on M1-M4, matmul2d with relaxed
         # precision on the M5; no llama.cpp sentence without a GGUF checkpoint.
-        out = _run_dir(self, "llama31-8b-gguf", 3)
+        out = _run_dir(self, "llama31-8b-gguf", 5)
         checks = [
             reduction.reduce(out, out / "report")["numbers"]["checks"][
                 "llama31-8b-gguf"
@@ -924,7 +1343,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["tuned"] = {"x.json": ["k"]}
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"time-r2-helion": tuned})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"time-r2b-helion": tuned})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "round 2: tuned 1 kernel shapes during timing")
 
@@ -933,7 +1352,7 @@ class TestReduction(unittest.TestCase):
             rec["previous"] = {"attempt": 0, "tuned": {"x.json": ["k"]}}
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"time-r1-helion": tuned_before})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"time-r1a-helion": tuned_before})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "round 1: tuned 1 kernel shapes during timing")
 
@@ -941,7 +1360,7 @@ class TestReduction(unittest.TestCase):
             # Crashed in every attempt, the last one also outside the gates.
             return {**rec, "rc": 1, "result": None, "spoiled": True}
 
-        out = _run_dir(self, "llama31-8b-gguf", 4, **{"time-r3-llamacpp": crashed})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"time-r3b-llamacpp": crashed})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "round 3: the llama.cpp run failed (rc 1)")
 
@@ -949,7 +1368,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["deep"]["helion_vs_dense"]["top1"] = 0.5
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": shallow})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": shallow})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertIn("decode after 4096 tokens", status)
 
@@ -957,7 +1376,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["paths"]["decode"]["helion_vs_reference_top1"] = 0.9
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": low})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": low})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "top-1 agreement on the decode path 90.0% < 95%")
 
@@ -966,7 +1385,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["paths"]["decode"]["reference_vs_dense"]["kl_mean"] = 1.2e-3
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": other_definition})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": other_definition})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(
             status,
@@ -979,7 +1398,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["reference_stepped"]["max_abs_diff"] = 0.5
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unstepped})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": unstepped})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertIn("llama.cpp's decode path differs from its stepped run", status)
 
@@ -987,7 +1406,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["linear_inputs"]["max"] = 4.0e4
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": large_input})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": large_input})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(
             status,
@@ -1002,7 +1421,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["linear_inputs"]["float16"] = False
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": not_float16})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": not_float16})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "ok")
 
@@ -1013,7 +1432,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["paths"]["prefill"]["helion_vs_dense"]["invalid"] = 1
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": not_finite})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": not_finite})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(
             status,
@@ -1025,7 +1444,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["linear_inputs"]["seen"] = 224
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unhooked})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": unhooked})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertIn(
             "1 of 225 packed linears did not run through their modules", status
@@ -1035,7 +1454,7 @@ class TestReduction(unittest.TestCase):
             del rec["result"]["linear_inputs"]
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unrecorded})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": unrecorded})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(
             status,
@@ -1046,14 +1465,14 @@ class TestReduction(unittest.TestCase):
             rec["result"]["tokens_identical"] = False
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": other_tokens})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"check-helion": other_tokens})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "the check's engines ran different token ids")
 
         def failed(rec: dict) -> dict:
             return {**rec, "rc": 1, "result": None}
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"dense-dense": failed})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"dense-dense": failed})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertEqual(status, "the dense run failed")
 
@@ -1061,7 +1480,7 @@ class TestReduction(unittest.TestCase):
             rec["result"]["stand_in_calls"] = {"mul_mat_vec": 3, "dequantize": 0}
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"tune-helion": outside})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"tune-helion": outside})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertIn("outside Helion's kernels", status)
 
@@ -1069,9 +1488,9 @@ class TestReduction(unittest.TestCase):
             rec["spoiled"] = True
             return rec
 
-        out = _run_dir(self, "llama31-8b-gguf", 3, **{"time-r3-llamacpp": spoiled})
+        out = _run_dir(self, "llama31-8b-gguf", 5, **{"time-r3c-llamacpp": spoiled})
         row = reduction.reduce(out, out / "report")["numbers"]["rows"][0]
-        self.assertEqual((row["status"], row["rounds"]), ("2 clean rounds < 3", 2))
+        self.assertEqual((row["status"], row["rounds"]), ("4 clean rounds < 5", 4))
 
 
 if __name__ == "__main__":

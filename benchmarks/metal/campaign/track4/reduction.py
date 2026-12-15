@@ -28,11 +28,15 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import re
 import statistics
 from typing import TYPE_CHECKING
 from typing import Any
 
 from . import pins
+from .campaign import SLOTS
+from .campaign import attempt_summary
 from .campaign import plan
 from .campaign import unit_path
 from .engines import LINEAR_INPUT_LIMIT
@@ -43,7 +47,10 @@ from .engines import STEPPED_TOLERANCE
 if TYPE_CHECKING:
     from pathlib import Path
 
-MIN_ROUNDS = 3
+# Clean rounds a checkpoint needs: each has every engine twice, in ABBA order, every unit clean.
+MIN_ROUNDS = 5
+# Megabytes per page of vm_stat's counters (16 KiB pages on Apple silicon).
+PAGE_MB = 16384 / 1e6
 STOCK_ABSENT = "the stock Hub kernels have no build for torch 2.16"
 DECODE_RULE = "Decode: each engine in its faster mode (synced per step, or its own generation loop)."
 # The definition gate: the reference engine's mean KL to the dense fp32 reference, nats, with
@@ -83,20 +90,42 @@ ESTIMATOR_TOLERANCE = 1e-8
 
 def load(t4: Path, name: str) -> dict[str, Any]:
     """A checkpoint's unit records: ``tune``, ``reference``, ``dense``, ``check`` and ``time``
-    (round -> engine -> record); a missing unit is absent."""
+    (round -> engine -> its records in the round's order, a missing one None); a missing
+    unit of the other phases is absent."""
     settings = json.loads((t4 / "settings.json").read_text())
     rounds = settings["request"]["rounds"]
     recs: dict[str, Any] = {"time": {}}
+    # Timing records named as before ABBA rounds (time-r<round>-<engine>.json).
+    recs["legacy"] = any(
+        re.fullmatch(r"time-r\d+-[a-z]+\.json", p.name)
+        for p in (t4 / name).glob("time-r*")
+    )
     for u in plan([name], rounds):
         path = unit_path(t4, u)
-        if not path.exists():
-            continue
-        rec = json.loads(path.read_text())
+        rec = json.loads(path.read_text()) if path.exists() else None
         if u["phase"] == "time":
-            recs["time"].setdefault(u["round"], {})[u["engine"]] = rec
-        else:
+            recs["time"].setdefault(u["round"], {}).setdefault(u["engine"], []).append(
+                rec
+            )
+        elif rec is not None:
             recs[u["phase"]] = rec
     return recs
+
+
+def merged(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """An engine's measurements in one round from its units (each a record's ``result``): per
+    measurement the geometric mean of the units' medians (``tps_median``, ``ms_median``) and
+    the units' own medians (``units``)."""
+    out = {}
+    for key, first in results[0]["measurements"].items():
+        each = [r["measurements"][key] for r in results]
+        out[key] = {
+            "tps_median": math.prod(m["tps_median"] for m in each) ** (1 / len(each)),
+            "ms_median": math.prod(m["ms_median"] for m in each) ** (1 / len(each)),
+            "tokens": first["tokens"],
+            "units": [m["tps_median"] for m in each],
+        }
+    return out
 
 
 def helion_problem(rec: dict[str, Any] | None, phase: str) -> str | None:
@@ -190,7 +219,7 @@ def definition(check: dict[str, Any]) -> tuple[str, float | None, float | None]:
     else:
         d = check["paths"]["decode"]["reference_vs_dense"]
         how, key = "on the decode path", "kl_mean"
-    return (how, d[key], d["outside_mean"]) if d else (how, None, None)
+    return (how, d.get(key), d.get("outside_mean")) if d else (how, None, None)
 
 
 def float32_pairs(check: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -373,31 +402,56 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
     # checkpoints whose check counts).
     check["status"] = failed or "ok"
     problem = helion_problem(recs.get("tune"), "tune") or failed
+    if problem is None and recs.get("legacy"):
+        problem = (
+            "timing units of a run from before ABBA rounds (time-r<round>-<engine>); "
+            "time it again"
+        )
     rounds = []
     for r, engines in sorted(recs["time"].items()):
-        h, b = engines.get("helion"), engines.get(c.reference)
-        if h is None or b is None:
-            continue
-        # A failure or a run outside Helion's kernels fails the rows, spoiled or not; a
-        # spoiled run that completed only drops its round.
-        hp = helion_problem(h, "time")
+        hs, bs = engines.get("helion") or [], engines.get(c.reference) or []
+        # A failure or a run outside Helion's kernels fails the rows, spoiled or not, even in
+        # a round not yet complete; a spoiled run that completed drops its round (every unit
+        # of a round must be clean: the ABBA order balances only the whole round).
+        hp = next(
+            (p for h in hs if h is not None and (p := helion_problem(h, "time"))), None
+        )
+        bad = next(
+            (
+                b
+                for b in bs
+                if b is not None and (b.get("rc") != 0 or b.get("result") is None)
+            ),
+            None,
+        )
         if problem is None and hp:
             problem = f"round {r}: {hp}"
-        if problem is None and (b.get("rc") != 0 or b.get("result") is None):
-            problem = f"round {r}: the {ENGINE_NAMES[c.reference]} run failed (rc {b.get('rc')})"
-        if hp or b.get("rc") != 0 or b.get("result") is None:
+        if problem is None and bad is not None:
+            problem = f"round {r}: the {ENGINE_NAMES[c.reference]} run failed (rc {bad.get('rc')})"
+        if len(hs) < 2 or len(bs) < 2 or None in hs or None in bs:
             continue
-        if h.get("spoiled") or b.get("spoiled"):
+        if hp or bad is not None or any(x.get("spoiled") for x in hs + bs):
             continue
         rounds.append(
             {
                 "round": r,
-                "helion": h["result"]["measurements"],
-                "reference": b["result"]["measurements"],
+                "helion": merged([h["result"] for h in hs]),
+                "reference": merged([b["result"] for b in bs]),
             }
         )
     if problem is None and len(rounds) < MIN_ROUNDS:
         problem = f"{len(rounds)} clean rounds < {MIN_ROUNDS}"
+    units = sorted(
+        (
+            {"round": r, "engine": engine, **a}
+            for r, engines in recs["time"].items()
+            for engine, records in engines.items()
+            for rec in records
+            if rec is not None
+            for a in [*(rec.get("history") or []), attempt_summary(rec)]
+        ),
+        key=lambda u: (u["round"], u["slot"] or 0, u["attempt"] or 0),
+    )
     rows = []
     for m in pins.MEASUREMENTS:
         decode = m["phase"] == "decode"
@@ -439,6 +493,15 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
             "rounds": len(ratios),
             "system_tps": statistics.median(h_tps) if h_tps else None,
             "baseline_tps": statistics.median(b_tps) if b_tps else None,
+            # Each engine's spread: its values per clean round (the geometric mean of its two
+            # units in the round), their range, and every unit's own value.
+            "system_tps_range": [min(h_tps), max(h_tps)] if h_tps else None,
+            "baseline_tps_range": [min(b_tps), max(b_tps)] if b_tps else None,
+            "rounds_counted": [x["round"] for x in rounds],
+            "system_tps_rounds": h_tps,
+            "baseline_tps_rounds": b_tps,
+            "system_tps_units": [x["helion"][hk]["units"] for x in rounds],
+            "baseline_tps_units": [x["reference"][bk]["units"] for x in rounds],
             "system_ms": statistics.median(h_ms) if h_ms else None,
             "baseline_ms": statistics.median(b_ms) if b_ms else None,
             "system_mode": modes["helion"],
@@ -462,6 +525,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "checkpoint": name,
         "rows": rows,
         "check": check,
+        "units": units,
         "tuned_keys": tuned_count(recs.get("tune")),
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
         "problem": problem,
@@ -476,6 +540,13 @@ def tuned_count(rec: dict[str, Any] | None) -> int | None:
 
 def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
     req = settings["request"]
+    limits = req.get("foreign_limits")
+    gate_text = (
+        f"no foreign process passed {limits['proc_pct']:g} % CPU, nor all of them "
+        f"{limits['total_pct']:g} %,"
+        if limits
+        else "no foreign process passed the gate's limits (this run recorded none),"
+    )
     n_ctx = pins.TEXT["n_ctx"]
     lines = [
         (
@@ -486,10 +557,15 @@ def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
             "after 0 and 4096 cached tokens. Decode is measured in two modes, synced per step (as "
             "llama-bench's tg) and each engine's own generation loop (llama-bench's tg, mlx-lm's "
             "stream_generate, Transformers' generate; 128 one-token steps after an untimed fill), and "
-            f"{DECODE_RULE[0].lower()}{DECODE_RULE[1:]} {req['rounds']} rounds, each engine in a "
-            f"fresh process per round, the order alternating; {req['reps']} timed repetitions per "
-            "measurement after one untimed one; the median over rounds of the per-round ratio, "
-            "with its range. The check compares log probabilities at positions "
+            f"{DECODE_RULE[0].lower()}{DECODE_RULE[1:]} {req['rounds']} rounds, each engine twice "
+            "per round in a fresh process each time, in ABBA order (the engine first alternating "
+            f"between rounds); {req['reps']} timed repetitions per measurement after one untimed "
+            "one; an engine's value in a round is the geometric mean of its two units; each "
+            "engine's median over rounds with its range, and the median over rounds of the "
+            f"per-round ratio with its range. A unit counts only if {gate_text} in a reading "
+            "(every two seconds) during one of its timed repetitions, first after one, or right "
+            "after the unit; one that did is run again. The check compares log probabilities "
+            "at positions "
             f"{n_ctx // 2}-{n_ctx - 2} of {pins.TEXT['chunks']} {n_ctx}-token chunks of "
             "WikiText-2 test, the same token ids in every engine, on two paths in every engine: "
             f"prefill, {CHECK_PATHS['prefill']}; decode, {CHECK_PATHS['decode']}. Each is "
@@ -511,22 +587,82 @@ def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
             f"mlx-lm and MLX as Tracks 1-3. Stock Transformers is absent: {STOCK_ABSENT}."
         ),
         "",
-        "| checkpoint | measurement | Helion tok/s | baseline tok/s | speedup [range] | status |",
+        (
+            "| checkpoint | measurement | Helion tok/s [range] | baseline tok/s [range] | "
+            "speedup [range] | status |"
+        ),
         "|---|---|---|---|---|---|",
     ]
+
+    def spread(median: float | None, rng: list[float] | None, digits: int = 1) -> str:
+        if median is None or not rng:
+            return "-"
+        return f"{median:.{digits}f} [{rng[0]:.{digits}f}, {rng[1]:.{digits}f}]"
+
     for p in per:
         for row in p["rows"]:
-            sp = (
-                f"{row['speedup']:.3f} [{row['speedup_range'][0]:.3f}, {row['speedup_range'][1]:.3f}]"
-                if row["speedup"] is not None
-                else "-"
-            )
             h_mode = f" ({row['system_mode']})" if row["system_mode"] else ""
             b_mode = f", {row['baseline_mode']}" if row["baseline_mode"] else ""
             lines.append(
-                f"| {row['model']} | {row['label']} | {row['system_tps'] or 0:.1f}{h_mode} | "
-                f"{row['baseline_tps'] or 0:.1f} ({row['baseline']}{b_mode}) | {sp} | {row['status']} |"
+                f"| {row['model']} | {row['label']} | "
+                f"{spread(row['system_tps'], row['system_tps_range'])}{h_mode} | "
+                f"{spread(row['baseline_tps'], row['baseline_tps_range'])} "
+                f"({row['baseline']}{b_mode}) | "
+                f"{spread(row['speedup'], row['speedup_range'], 3)} | {row['status']} |"
             )
+    rounds = sorted({n for p in per for r in p["rows"] for n in r["rounds_counted"]})
+    if rounds:
+        lines += [
+            "",
+            (
+                "Each engine's tokens per second in every clean round (the geometric mean of its "
+                "two units), in the mode the row takes:"
+            ),
+            "",
+            "| checkpoint | measurement | engine | "
+            + " | ".join(f"round {n}" for n in rounds)
+            + " |",
+            "|---|---|---|" + "---|" * len(rounds),
+        ]
+        for p in per:
+            for row in p["rows"]:
+                for engine, key in (
+                    ("Transformers + Helion", "system_tps_rounds"),
+                    (row["baseline"], "baseline_tps_rounds"),
+                ):
+                    by_round = dict(zip(row["rounds_counted"], row[key], strict=True))
+                    values = [
+                        f"{by_round[n]:.1f}" if n in by_round else "-" for n in rounds
+                    ]
+                    lines.append(
+                        f"| {row['model']} | {row['label']} | {engine} | "
+                        + " | ".join(values)
+                        + " |"
+                    )
+    units = [unit_line(p["check"]["model"], u) for p in per for u in p["units"]]
+    if units:
+        lines += [
+            "",
+            (
+                "Every timing unit and attempt in the order they ran, with what the monitor saw: "
+                "whether it was clean (finished, not spoiled; a round counts only with its four "
+                "units clean); the prefill measurements' tokens per second and, during their "
+                "timed repetitions, the GPU's mean performance state (P1-P15, P15 the fastest) "
+                "and seconds under a thermal cap; the largest foreign CPU use during the unit "
+                "(the top process, and all of them); the megabytes paged in and swapped out "
+                "from the first prefill repetition to the last; the thermal state at its start "
+                "and end; and the GPU's time off and active between the previous unit and its "
+                "start:"
+            ),
+            "",
+            (
+                "| checkpoint | unit | attempt | clean | pp512 tok/s (P-state, capped s) | "
+                "pp2048 tok/s (P-state, capped s) | foreign max: process, total | "
+                "paged in / swapped out MB | thermal | GPU before: off / active s |"
+            ),
+            "|---|---|---|---|---|---|---|---|---|---|",
+            *units,
+        ]
 
     def nats(x: float | None) -> str:
         return "–" if x is None else f"{x:.2g}"
@@ -611,6 +747,47 @@ def mlx_note(checks: list[dict[str, Any]]) -> str:
     return text + "."
 
 
+def unit_line(model: str, u: dict[str, Any]) -> str:
+    """A timing unit's attempt as a row of the appendix's table of units."""
+    diag = u.get("diagnostics") or {}
+    slot = u.get("slot")
+    name = f"r{u['round']}{SLOTS[slot] if slot is not None else '?'} {ENGINE_NAMES[u['engine']]}"
+
+    def num(x: float | None, digits: int) -> str:
+        return "-" if x is None else f"{x:.{digits}f}"
+
+    def cell(label: str) -> str:
+        tps = (u.get("tps") or {}).get(label)
+        d = (diag.get("measurements") or {}).get(label) or {}
+        return (
+            "-"
+            if tps is None
+            else f"{tps:.1f} ({num(d.get('gpu_mean_pstate'), 2)}, "
+            f"{num(d.get('gpu_capped_s'), 1)})"
+        )
+
+    top = diag.get("foreign_max_proc")
+    total = diag.get("foreign_max_total")
+    foreign = (
+        "-"
+        if top is None
+        else f"{top[2].rsplit('/', 1)[-1]} {top[0]:.0f} %, {total or 0:.0f} %"
+    )
+    before = diag.get("gpu_before")
+    gpu = "-" if not before else f"{before['off_s']:.0f} / {before['active_s']:.0f}"
+    vm = diag.get("prefill_vm") or {}
+    memory = (
+        f"{num(vm['pageins'] * PAGE_MB if 'pageins' in vm else None, 0)} / "
+        f"{num(vm['swapouts'] * PAGE_MB if 'swapouts' in vm else None, 0)}"
+    )
+    clean = "no" if u.get("spoiled") or u.get("rc") != 0 else "yes"
+    thermal = f"{diag.get('thermal_start', '-')} -> {diag.get('thermal_end', '-')}"
+    return (
+        f"| {model} | {name} | {u.get('attempt')} | {clean} | {cell('pp512')} | "
+        f"{cell('pp2048')} | {foreign} | {memory} | {thermal} | {gpu} |"
+    )
+
+
 def check_notes(checks: list[dict[str, Any]], settings: dict[str, Any]) -> list[str]:
     """What the check's numbers rest on, for the report beside its table: the definition gate,
     the KL estimator, and which precision each path's numbers show."""
@@ -691,6 +868,8 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
         "numbers": {
             "rows": rows,
             "checks": {p["checkpoint"]: p["check"] for p in per},
+            # Every timing unit's attempts with their diagnostics (spoiled ones included).
+            "units": {p["checkpoint"]: p["units"] for p in per},
             "tuning": {
                 p["checkpoint"]: {"keys": p["tuned_keys"], "seconds": p["tune_s"]}
                 for p in per

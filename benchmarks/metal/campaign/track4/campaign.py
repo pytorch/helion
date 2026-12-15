@@ -11,16 +11,30 @@ Per checkpoint, in order:
    check's windows on both paths (``engines.PATHS``), the dense fp32 reference's over the same
    tokens, then Transformers + Helion's on both paths against both (the check deletes the
    files of log probabilities once it has compared them);
-3. ``time``, ``rounds`` rounds: each engine once per round, the order alternating (Helion first
-   in odd rounds).  Helion's runs keep the autotune on, so a shape the tune phase missed would
+3. ``time``, ``rounds`` rounds: each engine twice per round in ABBA order (Helion first in odd
+   rounds, the reference engine in even ones), so that a drift within a round weighs on both
+   engines alike.  Helion's runs keep the autotune on, so a shape the tune phase missed would
    be tuned and written to the cache: the unit records the keys it added, and such a cell
    fails.
 
 Before each unit the driver waits for a nominal thermal state and for the foreign-CPU gate
-(``protocol.cool_down``, ``protocol.wait_foreign_quiet``); a timing unit that started before
-both cleared, or after which the gate flags a foreign process (or could not tell) or the
-thermal state is not nominal, is spoiled and run again (up to ``EXTRA_ATTEMPTS`` times).  ``settings.json`` records the request (commit, tree, checkpoints,
-rounds, repetitions, Python, torch, the Mac, the pins); a resumption must ask for the same.
+(``protocol.cool_down``, ``protocol.wait_foreign_quiet``).  While the engine runs, a monitor
+(``monitor.Monitor``) reads foreign CPU every two seconds and the GPU's performance state every
+half second.  A timing unit is spoiled when it started before both gates cleared, when a reading
+during one of its timed repetitions or the first one after it (the spans the engine records for
+each measurement; every reading of the unit when a measurement has none), or the reading right
+after the unit, showed a foreign process above the gate's per-process limit or all of them above
+its total (or could not tell), or when the thermal state was not nominal at its end; a spoiled
+unit runs again (up to ``EXTRA_ATTEMPTS`` times) and never counts.  What the engine does outside
+its timed repetitions (loading the model, compiling, warming up, filling a cache) is not timed:
+a reading taken then counts only when it is the first after a timed span, whose end ``ps``'s
+decaying average still covers, unless a measurement has no spans, when every reading during the
+unit counts.  Each timing unit's record keeps the monitor's readings, and every unit's record
+its diagnostics: its place in the round, the thermal state at its start and end, the GPU's state
+before it, the paging over its prefill repetitions, and per measurement the GPU's mean
+performance state, its time under a thermal cap and the largest foreign CPU use.
+``settings.json`` records the request (commit, tree, checkpoints, rounds, repetitions, the
+foreign-CPU limits, Python, torch, the Mac, the pins); a resumption must ask for the same.
 """
 
 from __future__ import annotations
@@ -43,13 +57,14 @@ from typing import IO
 from typing import Any
 import zipfile
 
+from . import monitor
 from . import pins
 
 DONE_MARKER = ".track4_done"
 # Held by the driver and inherited by its engine processes, under the name
 # run_metal_campaign.py looks for: while it is held, a second driver and the report refuse.
 LOCK = "supervisor.lock"
-EXTRA_ATTEMPTS = 2
+EXTRA_ATTEMPTS = 4
 TUNE_TIMEOUT_S = 4 * 3600
 UNIT_TIMEOUT_S = 1800
 GATE_CAP_S = 240.0
@@ -86,6 +101,9 @@ def request(
         "machine_id": machine_id(),
         "hub": pins.HUB["commit"],
         "llama_cpp": pins.LLAMA_CPP["commit"],
+        # The foreign-CPU gate's limits (METAL_CAMPAIGN_FOREIGN_PROC_PCT / _TOTAL_PCT): every
+        # unit of a run is gated at the same.
+        "foreign_limits": monitor.limits(),
     }
 
 
@@ -111,16 +129,25 @@ def plan(checkpoints: list[str], rounds: int) -> list[dict[str, Any]]:
             {"checkpoint": name, "phase": "check", "engine": "helion", "round": 0},
         ]
         for r in range(1, rounds + 1):
-            order = ["helion", ref] if r % 2 else [ref, "helion"]
+            a, b = ("helion", ref) if r % 2 else (ref, "helion")
             units += [
-                {"checkpoint": name, "phase": "time", "engine": e, "round": r}
-                for e in order
+                {
+                    "checkpoint": name,
+                    "phase": "time",
+                    "engine": e,
+                    "round": r,
+                    "slot": i,
+                }
+                for i, e in enumerate((a, b, b, a))
             ]
     return units
 
 
+SLOTS = "abcd"
+
+
 def unit_name(u: dict[str, Any]) -> str:
-    tag = f"-r{u['round']}" if u["phase"] == "time" else ""
+    tag = f"-r{u['round']}{SLOTS[u['slot']]}" if u["phase"] == "time" else ""
     return f"{u['phase']}{tag}-{u['engine']}"
 
 
@@ -254,10 +281,70 @@ def _stop_engine_and_exit(signum: int, frame: object) -> None:
     raise SystemExit(128 + signum)
 
 
+_GPU: dict[str, monitor.GpuState | None] = {}
+
+
+def gpu_state() -> monitor.GpuState | None:
+    """The driver's ``monitor.GpuState`` (built and opened once), or None when it cannot be
+    built (the monitor then reads foreign CPU alone; the record says so)."""
+    if "state" not in _GPU:
+        try:
+            _GPU["state"] = monitor.GpuState()
+        except (OSError, RuntimeError) as error:
+            print(f"track4: no GPU state readings: {error}", flush=True)
+            _GPU["state"] = None
+    return _GPU["state"]
+
+
+def diagnostics(
+    u: dict[str, Any],
+    result: dict[str, Any] | None,
+    mon: dict[str, Any],
+    thermal: tuple[str, str],
+) -> dict[str, Any]:
+    """A unit's diagnostics from its monitor's readings: its place in the round, the thermal
+    state at its start and end, the GPU's state between the previous unit and its start, the
+    largest foreign CPU use during it, per measurement (the timed spans the engine recorded)
+    the GPU's and foreign CPU's state (``monitor.window``), and the memory counters' change from
+    the first prefill span's start to the last one's end (``monitor.vm_change``)."""
+    before = mon["gpu_before"]
+    spans = {
+        label: m["spans"]
+        for label, m in ((result or {}).get("measurements") or {}).items()
+        if m.get("spans")
+    }
+    prefill = [s for label, ss in spans.items() if label.startswith("pp") for s in ss]
+    measured = ((result or {}).get("measurements") or {}).keys()
+    return {
+        "slot": u.get("slot"),
+        "thermal_start": thermal[0],
+        "thermal_end": thermal[1],
+        "gpu_before": None
+        if before is None
+        else {
+            "seconds": before[1],
+            "off_s": before[2],
+            "active_s": before[3],
+            "mean_pstate": before[4] or None,
+        },
+        "foreign_max_proc": mon["foreign_max_proc"],
+        "foreign_max_total": mon["foreign_max_total"],
+        "measurements": {label: monitor.window(mon, ss) for label, ss in spans.items()},
+        # Measurements the engine recorded no spans for: the unit is then judged whole.
+        "unspanned": sorted(set(measured) - set(spans)),
+        "prefill_vm": monitor.vm_change(
+            mon["foreign"], min(s[0] for s in prefill), max(s[1] for s in prefill)
+        )
+        if prefill
+        else None,
+    }
+
+
 def run_unit(
     out: Path, u: dict[str, Any], text: Path, reps: int, pass_fds: tuple[int, ...]
 ) -> dict[str, Any]:
-    """One unit in a fresh process, between the gates; returns its record."""
+    """One unit in a fresh process, between the gates and under the monitor; returns its
+    record."""
     from .. import protocol
 
     path = unit_path(out, u)
@@ -290,6 +377,8 @@ def run_unit(
         env["HELION_HUB_AUTOTUNE_EFFORT"] = "none"
     t0 = time.time()
     path.parent.mkdir(parents=True, exist_ok=True)
+    watch = monitor.Monitor(gpu_state())
+    thermal_start = protocol.TRACE.thermal()
     with log.open("w") as f:
         # A session of its own, so that a timeout stops the engine and what it started
         # (llama-bench, llama-perplexity) together.
@@ -303,6 +392,7 @@ def run_unit(
         )
         _CURRENT["proc"] = proc
         try:
+            watch.start(proc.pid)
             rc: int | str = proc.wait(
                 timeout=TUNE_TIMEOUT_S if u["phase"] == "tune" else UNIT_TIMEOUT_S
             )
@@ -317,8 +407,22 @@ def run_unit(
             if proc.returncode is None:
                 proc.wait()
             _CURRENT["proc"] = None
-    after = {"foreign": protocol.foreign_cpu(), "thermal": protocol.TRACE.thermal()}
+    # The campaign's reading right after the block, then the monitor's last samples.
+    try:
+        after = {"foreign": protocol.foreign_cpu(), "thermal": protocol.TRACE.thermal()}
+    finally:
+        watch.finish()
+    mon = watch.record()
     engine_json = path.with_suffix(".engine.json")
+    result = (
+        json.loads(engine_json.read_text())
+        if rc == 0 and engine_json.exists()
+        else None
+    )
+    diag = diagnostics(u, result, mon, (thermal_start, after["thermal"]))
+    if u["phase"] != "time":
+        # Only timing units keep every sample (a tune unit can run for hours).
+        mon = {k: v for k, v in mon.items() if k not in ("gpu", "foreign")}
     rec = {
         **u,
         "command": cmd,
@@ -326,24 +430,52 @@ def run_unit(
         "elapsed_s": time.time() - t0,
         "gates_before": gates,
         "after": after,
-        "result": json.loads(engine_json.read_text())
-        if rc == 0 and engine_json.exists()
-        else None,
+        "monitor": mon,
+        "diagnostics": diag,
+        "result": result,
     }
-    rec["spoiled"] = u["phase"] == "time" and spoiled(gates, after)
+    rec["spoiled"] = u["phase"] == "time" and spoiled(gates, after, mon, diag)
     return rec
 
 
-def spoiled(gates: dict[str, Any], after: dict[str, Any]) -> bool:
+def spoiled(
+    gates: dict[str, Any],
+    after: dict[str, Any],
+    mon: dict[str, Any],
+    diag: dict[str, Any],
+) -> bool:
     """Whether a timing unit ran outside the gates: started before the thermal state was
-    nominal or the CPU quiet (the gates give up after ``GATE_CAP_S``), or ended with a foreign
-    process flagged (a failed reading counts as flagged) or the thermal state not nominal."""
+    nominal or the CPU quiet (the gates give up after ``GATE_CAP_S``), had a reading with a
+    foreign process flagged (a failed reading counts as flagged) during one of its timed
+    repetitions or first after one (during the whole unit when a measurement has no spans) or
+    right after the unit, or ended with the thermal state not nominal."""
+    windows = diag["measurements"]
+    during = (
+        any(w["foreign_flag"] for w in windows.values())
+        if windows and not diag.get("unspanned")
+        else mon["flag"]
+    )
     return bool(
         not gates["thermal"].get("nominal")
         or not gates["foreign"].get("quiet")
+        or during
         or after["foreign"].get("flag", True)
         or after["thermal"] != "nominal"
     )
+
+
+def attempt_summary(rec: dict[str, Any]) -> dict[str, Any]:
+    """A unit's attempt in brief: whether it was spoiled, its tokens per second per
+    measurement, and its diagnostics."""
+    measurements = (rec.get("result") or {}).get("measurements") or {}
+    return {
+        "slot": rec.get("slot"),
+        "attempt": rec.get("attempt"),
+        "rc": rec.get("rc"),
+        "spoiled": rec.get("spoiled"),
+        "tps": {k: m.get("tps_median") for k, m in measurements.items()},
+        "diagnostics": rec.get("diagnostics"),
+    }
 
 
 def left_over(out: Path, units: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -396,6 +528,12 @@ def campaign(
         rec = run_unit(out, u, text, reps, pass_fds)
         rec["attempt"] = (previous or {}).get("attempt", -1) + 1
         if previous is not None:
+            # Every earlier attempt in brief (a spoiled unit never counts, but its values and
+            # diagnostics show what spoiled it).
+            rec["history"] = [
+                *(previous.get("history") or []),
+                attempt_summary(previous),
+            ]
             rec["previous"] = {k: previous.get(k) for k in ("after", "attempt", "rc")}
             # What an earlier attempt tuned, which this attempt then found cached.
             rec["previous"]["tuned"] = {
@@ -425,7 +563,7 @@ def run(
     *,
     expected_head: str,
     checkpoints: list[str] | None = None,
-    rounds: int = 3,
+    rounds: int = 5,
     reps: int = 3,
     budget_s: float = 12 * 3600,
 ) -> int:

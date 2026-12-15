@@ -59,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
 from typing_extensions import Self
@@ -69,6 +70,9 @@ from torch.utils._pytree import tree_flatten
 from .system import memory_free_pct as memory_free_pct
 from .trace import TRACE
 from .trace import Trace as Trace  # re-exported for the workers
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 SPINNER = Path(__file__).with_name("spinner.py")
 
@@ -146,33 +150,40 @@ def own_pids() -> set[int]:
     return pids
 
 
-def foreign_cpu() -> dict[str, Any]:
+def foreign_cpu(exclude_pgids: Collection[int] = ()) -> dict[str, Any]:
     """Summed ``ps`` %CPU of every process outside this run, and the top five.
 
     ``ps``'s %CPU is the kernel's decaying average, so it reports the last
-    seconds of activity, the block that just ran included."""
+    seconds of activity, the block that just ran included.  The processes of
+    ``exclude_pgids`` (a child's process group, its own children included)
+    count as this run's.  A ``ps`` that fails or lists nothing is an error,
+    which callers count as flagged."""
     own = own_pids()
     try:
-        out = subprocess.run(
-            ["ps", "-A", "-o", "pid=,pcpu=,comm="],
+        proc = subprocess.run(
+            ["ps", "-A", "-o", "pid=,pgid=,pcpu=,comm="],
             capture_output=True,
             text=True,
             timeout=10,
-        ).stdout
+        )
     except Exception as error:
         return {"error": str(error)}
+    if proc.returncode:
+        return {"error": f"ps exited {proc.returncode}: {proc.stderr[-200:]}"}
     rows = []
-    for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) != 3:
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) != 4:
             continue
         try:
-            pid, pct = int(parts[0]), float(parts[1])
+            pid, pgid, pct = int(parts[0]), int(parts[1]), float(parts[2])
         except ValueError:
             continue
-        if pid in own or parts[2].endswith("/ps"):
+        if pid in own or pgid in exclude_pgids or parts[3].endswith("/ps"):
             continue
-        rows.append((pct, pid, parts[2][-60:]))
+        rows.append((pct, pid, parts[3][-60:]))
+    if not rows:
+        return {"error": "ps listed no process"}
     rows.sort(reverse=True)
     total = round(sum(r[0] for r in rows), 1)
     top = [[r[0], r[1], r[2]] for r in rows[:5]]
@@ -655,7 +666,7 @@ def _time_providers(
         tries_by[regime] += 1
         attempts += 1
         thermal_before = thermal_after
-        if foreign.get("flag") and short() and attempts < limit:
+        if foreign.get("flag", True) and short() and attempts < limit:
             # Wait for the foreign process to quiet down (bounded, and within
             # the deadline); the GPU then needs a fresh streak before the
             # next timed block.

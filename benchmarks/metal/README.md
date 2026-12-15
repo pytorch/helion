@@ -399,7 +399,7 @@ quick effort over every shape the measurements reach, into the run's own
 cache, without the hub's shipped tables: `HELION_HUB_SHIPPED_CONFIGS=0`, so
 every shape tunes on the Mac being measured; an attention config is keyed by
 the bucket of its cached length too, so each bucket tunes at its first
-use), a correctness check, and 3 rounds of timing. The check scores the
+use), a correctness check, and 5 rounds of timing. The check scores the
 same token ids in every engine: positions 256-510 of 4 chunks of 512 tokens
 of WikiText-2's test split (BOS first when the model adds one), as
 llama-perplexity scores them, with the tokens llama-perplexity ran (GGUF) or
@@ -467,15 +467,40 @@ one reaches 3e4, about half of float16's range. Helion runs without tuning. Two 
 untimed fill, as the timing does, 128 tokens from an
 empty cache and 64 tokens after filling 4096 (2048 at a time), against the
 dense reference's forward over the same tokens: at least 95 % top-1
-agreement too. In each round every engine runs once in a fresh process, the
-order alternating between rounds; each measurement is repeated 3 times
-after one untimed run, and the round keeps the median. A Helion run that
-tunes a shape the tune phase missed fails its cells. Before each run the driver waits for a nominal
-thermal state and a quiet CPU (the campaign's gates); a timing run that
-started before both cleared, or after which the foreign-CPU gate flags (or
-cannot read the CPU) or the thermal state is not nominal, runs again, up to
-twice. The report's speedup is the median over rounds of each round's
-Helion / reference tokens per second, with its range. A unit that failed is
+agreement too. In each round every engine runs twice, each time in a fresh
+process, in ABBA order (Transformers + Helion first in odd rounds, the
+reference engine in even ones), so that a drift within a round weighs on
+both engines alike; each measurement is repeated 3 times after one untimed
+run (llama-bench's own warm-up run, for llama.cpp), each unit keeps the
+median, and an engine's value in a round is the geometric mean of its two
+units. A Helion run that tunes a shape the tune phase missed fails its
+cells. Before each run the driver waits for a nominal thermal state and a
+quiet CPU (the campaign's gates). While the engine runs, the driver reads
+the CPU use of every process outside the run every 2 seconds (`ps`'s
+decaying average, as the campaign's gate reads it; the driver and the
+engine's process group, llama-bench and llama-perplexity included, are the
+run's own) and the GPU's time in each performance state and thermal cap
+every half second (IOReport's "GPU Stats" channels, no root needed). A
+timing run counts only if no foreign process passed 80 % CPU, nor all of
+them together 300 % (the limits in force, which the run's settings keep), in
+any reading during one of its timed repetitions, in the first reading after
+each, or right after the run; what it does outside them (loading the model,
+compiling, warming up, filling a cache before a timed decode) is not timed.
+Each engine records its timed repetitions' wall-clock spans: the Python
+engines from each repetition's own time, llama-bench from its `--progress`
+lines, which mark each timed repetition's start. A run that did not pass,
+or that started before both gates cleared, or that ended with the thermal
+state not nominal, is redone (up to four times) and never counts, and a
+round counts only with all four of its runs clean. Each run's record keeps
+those readings and its diagnostics: its place in the round, the thermal
+state at its start and end, the GPU's time off and active since the
+previous run, the paging from its first prefill repetition to its last
+(`vm_stat`'s counters, read with the CPU), and per measurement the GPU's mean
+performance state, its time under a thermal cap, and the largest foreign CPU
+use over its timed repetitions. The report gives each
+engine's median over rounds with its range, its value in every round, and
+every run's diagnostics; the speedup is the median over rounds of each
+round's Helion / reference tokens per second, with its range. A unit that failed is
 not run again (delete its record under `t4/` to run it again). Track 4 runs
 on its own too (resumable; `--budget-seconds` ends it after the unit running
 when the budget runs out, exit status 3, to be resumed):
