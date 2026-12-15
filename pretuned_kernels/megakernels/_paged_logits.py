@@ -66,9 +66,11 @@ def paged_run(
     req_lanes: int,
     min_keys: int = 0,
     page: int = 64,
+    unit: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Task ``task``'s run of the flattened pages: ``(lanes, request pages, lo,
-    hi)``. ``lengths`` [rows] holds each row's key count; a request's last row
+    hi)``, counted in units of ``unit`` pages (a request's last unit runs past
+    its last page where ``unit`` does not divide them). ``lengths`` [rows] holds each row's key count; a request's last row
     bounds its pages, and a request whose last row has at most ``min_keys`` keys
     gets none (SGLang's top-k then takes every key, whatever its logits).
     ``req_lanes`` is ``requests`` rounded up to a power of two. The indexer's
@@ -79,7 +81,8 @@ def paged_run(
     last_lens = hl.load(
         lengths, [lanes * window + window - 1], extra_mask=lanes < requests
     )
-    req_pages = torch.where(last_lens > min_keys, (last_lens + page - 1) // page, 0)
+    span = unit * page
+    req_pages = torch.where(last_lens > min_keys, (last_lens + span - 1) // span, 0)
     total = torch.sum(req_pages)
     lo = task.begin * total // tasks
     hi = (task.begin + 1) * total // tasks
@@ -238,3 +241,153 @@ def paged_page(
                     extra_mask=(pos[None, :] + rows[g][:, None] * 0) < pend * page,
                 )
     return (*nxt,)
+
+
+# The pages a step of the signed form stacks in one ring slot, read by one M = 128
+# MMA (a cat of two TMA boxes along rows).
+PAIR = 2
+
+
+def paged_pair_request(
+    b: torch.Tensor,
+    units: torch.Tensor,
+    u0: torch.Tensor,
+    page_table: torch.Tensor,
+    q8_rows: torch.Tensor,
+    lengths: torch.Tensor,
+    cache_scales: torch.Tensor,
+    signs: torch.Tensor,
+    row_scales: torch.Tensor,
+    *,
+    window: int,
+    group: int,
+    lanes: int,
+    width: int,
+    heads: int = 32,
+    page: int = 64,
+) -> tuple:
+    """Request ``b``'s pieces for its ``units`` page pairs from pair ``u0``
+    (``paged_run`` with ``unit=PAIR``): ``(the request, *its first two steps'
+    physical pages, *their key scales, *its row groups' sign words)``,
+    ``paged_pair_step``'s (``window // group`` names of the kernel's for the
+    words: a device loop carries named tensors, not tuples).
+
+    - ``q8_rows`` [lanes * heads, head_dim]: FP8 queries whose head weights are
+      folded in (``|w_h| q_h`` at one scale a row): the logit is the row's scale
+      (``row_scales`` [lanes]) times the sum over heads of
+      ``sign(w_h) relu(q8_h . k)``, times the key's; ``signs`` [lanes] int32, bit
+      ``h`` set where ``w_h < 0``. The request's row scales are read here, once;
+      its sign words ride the steps (``paged_pair_step``), a row group's words a
+      carried tensor.
+    - ``group`` rows to an MMA (N = ``group * heads``), a divisor of ``window``:
+      no dead lanes.
+    - ``lanes``: request ``b``'s row ``t`` at lane ``b * lanes + t`` (queries,
+      signs, scales), its logits at SGLang's row ``b * window + t``.
+    - ``width``: the logits' row in pages. Even: a request's last pair may run
+      one page past its last (its logits there, past every row's length, are
+      not read), and the steps store unmasked; odd: the pages past the
+      request's last are not stored."""
+    assert heads == 32 and window % group == 0
+    pages = (hl.load(lengths, [b * window + window - 1]) + page - 1) // page
+    p0 = u0 * PAIR
+    rows = []
+    lanes_g = []
+    queries = []
+    for g in hl.static_range(window // group):
+        lane = b * lanes + g * group + hl.arange(group)
+        lanes_g.append(lane)
+        rows.append(b * window + g * group + hl.arange(group))
+        q_at = (b * lanes + g * group) * heads + hl.arange(group * heads)
+        queries.append(hl.load(q8_rows, [q_at, slice(None)]))
+    # off the pages' chain: the physical pages two steps ahead (past the request's
+    # last page: page 0, whose logits are not read), and their scales
+    ids = [hl.load(page_table, [b, p0])]
+    for k in hl.static_range(1, 2 * PAIR):
+        ids.append(hl.load(page_table, [b, p0 + k], extra_mask=p0 + k < pages))
+    scales = [
+        pair_scales(cache_scales, ids[2 * m], ids[2 * m + 1], page)
+        for m in hl.static_range(2)
+    ]
+    row_sc = [hl.load(row_scales, [lane]) for lane in lanes_g]
+    words = [hl.load(signs, [lane]) for lane in lanes_g]
+    held = width % PAIR != 0
+    return ((b, p0, pages, rows, lanes_g, queries, row_sc, held), *ids, *scales, *words)
+
+
+def pair_scales(
+    cache_scales: torch.Tensor,
+    first: torch.Tensor,
+    second: torch.Tensor,
+    page: int = 64,
+) -> torch.Tensor:
+    """A page pair's key scales [2 * page, 1], the physical pages ``first``
+    then ``second`` (one gather: a pair's MMA rows)."""
+    key = hl.arange(2 * page)
+    at = torch.where(key < page, first, second)
+    return hl.load(cache_scales, [at[:, None], (32 * page + key % page)[:, None]])
+
+
+def paged_pair_step(
+    i: torch.Tensor,
+    request: tuple,
+    page_table: torch.Tensor,
+    cache_keys: torch.Tensor,
+    cache_scales: torch.Tensor,
+    logits: torch.Tensor,
+    signs: torch.Tensor,
+    *carried: torch.Tensor,
+    group: int,
+    page: int = 64,
+) -> tuple[torch.Tensor, ...]:
+    """The request's ``i``-th page pair (``carried``: its pages and the next
+    pair's, their key scales, then its row groups' sign words): one M = 128 MMA a
+    row group over the pair's stacked keys, then per row DeepGEMM's epilogue, the
+    head's sign bit (bit ``h`` of the row's word moved to bit 31) xor'd into its
+    ReLU. Returns the next ``carried``: the pages two steps on and their scales,
+    and the sign words, loaded here for the next step. (Held in a register
+    across the steps, a row's word lets the compiler hoist its 32 shifted copies
+    out of the loop, a register each: a word loaded a step ahead keeps them in
+    the step, and its load off the step's chain.)"""
+    b, p0, pages, rows, lanes_g, queries, row_sc, held = request
+    ids, scales, words = (
+        carried[: 2 * PAIR],
+        carried[2 * PAIR : 2 * PAIR + 2],
+        carried[2 * PAIR + 2 :],
+    )
+    pg = p0 + PAIR * i
+    nxt = list(ids[PAIR:])
+    for k in hl.static_range(PAIR):
+        at = pg + 2 * PAIR + k
+        nxt.append(hl.load(page_table, [b, at], extra_mask=at < pages))
+    nxt_scales = [scales[1], pair_scales(cache_scales, nxt[PAIR], nxt[PAIR + 1], page)]
+    nxt_words = [hl.load(signs, [lane]) for lane in lanes_g]
+    keys = [
+        hl.load(cache_keys, [ids[k], slice(None, page), slice(None)])
+        for k in hl.static_range(PAIR)
+    ]
+    pair = torch.cat(keys, dim=0)
+    # every row group's MMA ahead of the step's first epilogue
+    dots = [hl.dot(pair, q.T, out_dtype=torch.float32) for q in queries]
+    pos = pg * page + hl.arange(PAIR * page)
+    # bit h of a word to bit 31: times 2 ** (31 - h) (a shift by a tensor
+    # guards its count's range)
+    lift = 1 << (31 - hl.arange(32))
+    for g in hl.static_range(len(rows)):
+        r = (dots[g] + torch.abs(dots[g])).reshape(PAIR * page, group, 32)
+        # (the bits after the group's accumulator read: not held across its wait)
+        bit = (words[g][:, None] * lift[None, :]) & -(2**31)
+        r = (r.view(torch.int32) ^ bit[None, :, :]).view(torch.float32)
+        r = r.reshape(PAIR * page, group, 8, 4)
+        c = torch.sum(r, dim=2)
+        c = torch.sum(c.reshape(PAIR * page, group, 2, 2), dim=2)
+        out = torch.sum(c, dim=2) * 0.5 * scales[0] * row_sc[g][None, :]
+        if held:
+            hl.store(
+                logits,
+                [rows[g][:, None], pos[None, :]],
+                out.T,
+                extra_mask=(pos[None, :] + rows[g][:, None] * 0) < pages * page,
+            )
+        else:
+            hl.store(logits, [rows[g][:, None], pos[None, :]], out.T)
+    return (*nxt, *nxt_scales, *nxt_words)

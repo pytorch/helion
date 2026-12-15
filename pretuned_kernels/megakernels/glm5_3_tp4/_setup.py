@@ -661,11 +661,16 @@ def indexer_key_reference(
     return k8, k_scale, gate.to(torch.bfloat16)
 
 
-def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
+def indexer_reference(
+    inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE, folded: bool = False
+):
     """FP32 torch reference: the window's FP8 keys and scales, the head gates,
     the FP8 queries and head weights, and each row's logits over its keys (with
     the window's keys in place); the kernel's rounding points (BF16 GEMM
-    outputs, BF16 keys before quantization)."""
+    outputs, BF16 keys before quantization). ``folded``: the head weights'
+    magnitudes folded into the queries before one FP8 scale a row (``row_scale``),
+    their signs (``signs``, bit h: w_h < 0) applied to the heads' ReLUs; else
+    DeepGEMM's FP8 scale a head, its weight times it."""
     T, D, H = inp["x"].shape[0], shape.head_dim, shape.heads
     k8, k_scale, gate_bf = indexer_key_reference(
         inp["x"], inp["positions"], inp["cos_sin"], w, shape
@@ -675,8 +680,18 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     cos, sin = cs[:, :32], cs[:, 32:]
     q = (inp["q_lora"].float() @ w["wq_b"].float().T).to(torch.bfloat16).float()
     q = _rope_first(q.view(T, H, D), cos[:, None], sin[:, None])
-    q8, q_scale = _fp8_rows(q)
-    weights_out = gate * INDEXER_WEIGHT_SCALE * q_scale
+    if folded:
+        wt = gate * INDEXER_WEIGHT_SCALE
+        q8, row_scale = _fp8_rows((wt.abs()[:, :, None] * q).view(T, H * D))
+        q8 = q8.view(T, H, D)
+        neg = wt < 0
+        weights_out = torch.where(neg, -1.0, 1.0) * row_scale[:, None]
+        bit = torch.tensor([1 << h for h in range(H)], device=gate.device)
+        signs = (neg.long() * bit).sum(1).to(torch.int64)
+        signs = torch.where(signs >= 1 << 31, signs - (1 << 32), signs).to(torch.int32)
+    else:
+        q8, q_scale = _fp8_rows(q)
+        weights_out = gate * INDEXER_WEIGHT_SCALE * q_scale
     keys8, scales = cache_views(inp["cache"].clone(), shape)
     page, pt = shape.page, inp["page_table"].long()
     n = pt.numel() * page
@@ -687,9 +702,12 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     ks[P : P + T] = k_scale
     s = torch.einsum("thd,kd->thk", q8.float(), kk)
     logits = (torch.relu(s) * weights_out[:, :, None]).sum(1) * ks[None, :]
-    return dict(
+    out = dict(
         k8=k8, k_scale=k_scale, gates=gate_bf, q8=q8, weights=weights_out, logits=logits
     )
+    if folded:
+        out.update(row_scale=row_scale, signs=signs)
+    return out
 
 
 # -------------------------------------------------------------------- MTP draft
