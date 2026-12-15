@@ -105,6 +105,57 @@ def test_nonfinite_mxfp8_windows_use_reserved_scale() -> None:
     assert scales[2].item() < 255 and payload[2].float().isfinite().all()
 
 
+def test_canonical_mxfp8_projection_reference_preserves_expert_tails() -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_rows"
+    reference = entry.REFERENCES[name]
+    row = _smallest(name)
+    args = bindings.Arguments(row, "cpu")
+    reference.fill(args, entry.SEED)
+    assert not args["edges"].any()
+    original = args["out"].clone()
+    assert torch.equal(reference.eager(args)(), original)
+    for operand in ("a", "w"):
+        args[operand].fill_(1)
+    for scale in ("sa", "sw"):
+        args[scale].view(torch.uint8).fill_(127)
+    args["w"][2].fill_(2)
+    args["sa"][2].view(torch.uint8).fill_(128)
+    args["edges"].copy_(torch.tensor([0, 0, 1, 3, 3]))
+
+    out = args["out"]
+    expected = out.clone()
+    expected[1, :1] = args["a"].size(-1)
+    expected[2, :2] = 4 * args["a"].size(-1)
+    assert reference.eager(args)() is out
+    assert torch.equal(out, expected)
+
+
+def test_canonical_mxfp8_training_timings_use_the_captured_padded_counts() -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_rows"
+    reference = entry.REFERENCES[name]
+    counts = {}
+    for row in (r for r in ROWS if r.name == name):
+        active = reference.timing_binding(row)
+        assert active is not None and active.signature == row.signature
+        edges = row.tensors[row.args[5]["id"]]
+        assert edges is not None
+        if any(edges["values"]):
+            assert active is row
+            continue
+        timed = active.tensors[active.args[5]["id"]]
+        assert timed is not None
+        values = timed["values"]
+        assert values == [i * values[1] for i in range(5)]
+        counts[row.cell.split("/")[1]] = values[1]
+    assert counts == {
+        "smoke": 128,
+        "decode": 128,
+        "upstream": 128,
+        "large-batch": 512,
+        "ultra-prefill": 6144,
+    }
+
+
 def test_direct_mxfp8_clamp_uses_the_bound_for_a_nan_panel() -> None:
     name = "helion_mxfp8_batched._mxfp8_batched_gated_rows"
     row = next(row for row in ROWS if row.name == name and "swiglu_clamped" in row.cell)
