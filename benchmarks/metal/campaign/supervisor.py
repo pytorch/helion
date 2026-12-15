@@ -27,10 +27,12 @@ from dataclasses import dataclass
 from dataclasses import field
 import fcntl
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -62,7 +64,8 @@ class Track:
     ``module`` has ``run(phase, cell, out)``; ``default_cells`` gives the
     cells a run without ``--cells`` covers (its argument is ``--kernels``,
     None for all); ``sources`` are the track's files, relative to this
-    directory (globs allowed), in its fingerprint.
+    directory (globs allowed), in its fingerprint, and so are the versions
+    of ``packages``.
     """
 
     name: str
@@ -71,12 +74,77 @@ class Track:
     skip_memory: Mapping[str, str] = field(default_factory=dict)
     guard_aa: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
+    # Distributions beyond torch and MLX whose versions the track's records
+    # depend on (in its fingerprint).
+    packages: tuple[str, ...] = ()
 
 
 def _t1_cells(kernels: str | None) -> list[str]:
     """Every manifest case, in the manifest's order (or of ``kernels``)."""
     names = kernels.split(",") if kernels else [k.name for k in manifest.KERNELS]
     return [f"{k}:{c.index}" for k in names for c in manifest.kernel(k).cases]
+
+
+# The published Track 2's 24 cells, CASE:SHAPE (``track2.py``): plain data,
+# since importing the worker would load MLX and torch.
+_T2_CELLS = (
+    "gptoss:2048x2048",
+    "gptoss:2048x2175",
+    "gptoss:8192x8192",
+    "gemma3:2048x2048",
+    "gemma3:2048x3071",
+    "gemma3:8192x8192",
+    "gemma2:1024x1024",
+    "gemma2:2048x2048",
+    "gemma2:4096x4096",
+    "conv:1",
+    "conv:512",
+    "conv:2048",
+    "conv:8192",
+    "gnq:1",
+    "gnq:2048",
+    "gnq:8192",
+    "gnn:1",
+    "gnn:2048",
+    "gnn:8192",
+    "rope_fast:8192x1024",
+    "rope_fast:8192x4096",
+    "rope_fast:8192x16384",
+    "rope_fast:512x2048",
+    "rope_fast:8192x2048",
+)
+
+
+def _t2_cells(kernels: str | None) -> list[str]:
+    """Track 2's cells, or those of the cases ``kernels`` names (gptoss,
+    gemma3, gemma2, conv, gnq, gnn, rope_fast)."""
+    if not kernels:
+        return list(_T2_CELLS)
+    names = kernels.split(",")
+    cases = {c.partition(":")[0] for c in _T2_CELLS}
+    unknown = [n for n in names if n not in cases]
+    if unknown:
+        raise ValueError(f"no Track 2 case {unknown} (cases: {sorted(cases)})")
+    return [c for c in _T2_CELLS if c.partition(":")[0] in names]
+
+
+# The mlx-lm commit Track 2's published cells ran, the code its mlx-lm arm
+# imports (pins.json).
+T2_MLX_LM_COMMIT = "2d4df8d94a80c0f9f8794e54fafee08728b04fc6"
+
+
+def t2_mlx_lm_problem() -> str | None:
+    """Why the installed mlx-lm is not a clean build of ``T2_MLX_LM_COMMIT``
+    (its version ends with "+g" and a prefix of the commit; a dirty tree's
+    adds a date), or None."""
+    try:
+        version = importlib.metadata.version("mlx-lm")
+    except importlib.metadata.PackageNotFoundError:
+        return f"mlx-lm is not installed (Track 2 needs {T2_MLX_LM_COMMIT})"
+    match = re.search(r"\+g([0-9a-f]{7,40})$", version)
+    if match is None or not T2_MLX_LM_COMMIT.startswith(match[1]):
+        return f"mlx-lm {version} is not a clean build of {T2_MLX_LM_COMMIT}"
+    return None
 
 
 TRACKS: dict[str, Track] = {
@@ -125,6 +193,15 @@ TRACKS: dict[str, Track] = {
         ),
         sources=("track1.py",),
     ),
+    "t2": Track(
+        name="t2",
+        module="benchmarks.metal.campaign.track2",
+        default_cells=_t2_cells,
+        # A/A arms on four of them.
+        guard_aa=("gptoss:2048x2048", "conv:512", "gnq:2048", "rope_fast:8192x4096"),
+        sources=("track2.py", "t2src/*.py"),
+        packages=("mlx-lm",),
+    ),
 }
 
 
@@ -161,7 +238,8 @@ def source_state() -> str:
 
 def fingerprint(args: argparse.Namespace, track: Track, source: str) -> str:
     """What a finished cell's record depends on: the checkout's code
-    (source_state), the track's worker files, torch and MLX versions, the
+    (source_state), the track's worker files, torch and MLX versions (and
+    the track's ``packages``), the
     autotune settings, providers and A/A arms, and the protocol's
     environment settings."""
     h = hashlib.sha256()
@@ -171,9 +249,10 @@ def fingerprint(args: argparse.Namespace, track: Track, source: str) -> str:
     for path in source_files(track):
         if path.exists():
             h.update(path.read_bytes())
+    names = ("torch", "mlx", "mlx-metal", *track.packages)
     probe = (
         "import importlib.metadata as m\n"
-        "for name in ('torch', 'mlx', 'mlx-metal'):\n"
+        f"for name in {names!r}:\n"
         "    try:\n"
         "        print(name, m.version(name))\n"
         "    except m.PackageNotFoundError:\n"
@@ -321,7 +400,13 @@ def plan_cell(
         if status not in retry or first_attempt_kept:
             return "skip", None
         return "retry", str(status)
-    if not prev or prev.get("fingerprint") != fp or status in (None, "running"):
+    # A record that is only ``checked`` (``METAL_CAMPAIGN_CHECK_ONLY``) was
+    # never timed: the cell runs again.
+    if (
+        not prev
+        or prev.get("fingerprint") != fp
+        or status in (None, "running", "checked")
+    ):
         return "run", None
     if status not in retry or first_attempt_kept:
         return "skip", None
