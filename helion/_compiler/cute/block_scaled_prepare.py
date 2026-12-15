@@ -83,7 +83,11 @@ def preparation_source(plan: Mapping[str, object]) -> str:
         scale_call += ", placement=(routes, owners, other_out)"
     if "window_program" in plan:
         scale_args += ", codes: cute.Tensor"
-        scale_call += ", window_codes=(codes,)"
+        scale_call += (
+            ", window_codes=(codes, *tables)"
+            if "window_table_idxs" in plan
+            else ", window_codes=(codes,)"
+        )
     if "k_prefix_block" in plan:
         # The bound of each batch's K blocks (``block_scaled_k_prefix``).
         scale_args += ", k_bounds: cute.Tensor"
@@ -100,6 +104,8 @@ def preparation_source(plan: Mapping[str, object]) -> str:
     if plan.get("dual_b") is True:
         scale_args += ", b1: cute.Tensor, sb1: cute.Tensor"
         scale_call += ", dual_b_operands=(b1, sb1)"
+    if "window_table_idxs" in plan:
+        scale_args += ", tables: tuple"
     if plan.get("fused") is not None:
         # Unfolded formats (MXFP8, MXFP4, or unsigned-UE4M3 NVFP4 with zero
         # scale-fold threads) read both sources as they are (``direct_entry``).
@@ -437,6 +443,7 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             mixed_rows=plan.get("mixed_rows") is True,
             epilogue_teams=cast("int", plan.get("epilogue_teams", 1)),
             window_program=cast("tuple | None", plan.get("window_program")),
+            window_table_count=len(cast("tuple", plan.get("window_table_idxs", ()))),
             warp_route=plan.get("warp_route") is True,
             epilogue_n=int(cast("int", plan.get("epilogue_n", 64))),
             rhs_k_leading=plan.get("rhs_k_leading") is True,

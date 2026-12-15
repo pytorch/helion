@@ -51,7 +51,16 @@ from helion._testing.cute_batched_mxfp8 import paired_gate
 from helion._testing.cute_batched_mxfp8 import place_scales
 from helion._testing.cute_batched_mxfp8 import quant_rows
 from helion._testing.cute_batched_mxfp8 import reference_product
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+
+pytest.importorskip("cutlass.cute")
+pytest.importorskip("cuda.bindings.driver")
+
+from cuda.bindings import driver
+import cutlass.cute as cute
+
+from helion._compiler.cute.block_scaled_window_runtime import run_window_program
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -412,6 +421,89 @@ def test_an_fp32_gate_off_16_bytes_is_stored_by_element() -> None:
     same products at the same elements, and the element in front of the
     destination keeps what it held."""
     _matches_its_reference("glu8", _SHAPE, {}, shifted=True)
+
+
+def test_window_tables_read_live_values_during_graph_replay() -> None:
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family native block scaling required")
+    args, product = _operands("glu8_mx", {"e": 3, "m": 19, "k": 128, "columns": 128})
+    out, edges, scales = args[4], args[5], args[12]
+    edges.copy_(torch.tensor([0, 19, 19, 26], device=DEVICE))
+    live = torch.arange(19, device=DEVICE)[None, :] < edges.diff()[:, None]
+    indices = torch.arange(65537, device=DEVICE)
+    gate_table = (1 + ((indices ^ (indices >> 8)) % 11)).float()[1:]
+    up_table = (1 + ((indices ^ (indices >> 5)) % 7)).float()[1:]
+    args = (*args, None, None, None, gate_table, up_table)
+    compiled = (
+        with_index_type(batched_mxfp8)
+        .bind(args)
+        .compile_config(batched_mxfp8_config(**_WINDOWS))
+    )
+    compiled(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled(*args)
+
+    # Every expected byte follows the independently computed product, including
+    # the untouched rows and the padding of the physical scale atoms.
+    bits = product.to(torch.bfloat16).view(torch.int16).int().bitwise_and(65535)
+    x, y = bits.reshape(3, 19, -1, 2, 8).unbind(dim=3)
+    for sign in (1, -1):
+        gate_table.mul_(sign)
+        _fill(out)
+        _fill(scales)
+        graph.replay()
+        values = (gate_table[x] * up_table[y]).reshape(3, 19, -1, 32)
+        exponent = torch.ceil(torch.log2(values.abs().amax(-1) / 448))
+        payload = (values * torch.exp2(-exponent)[..., None]).to(torch.float8_e4m3fn)
+        expected = torch.full_like(out.view(torch.uint8), _SENTINEL)
+        expected[live] = payload.reshape_as(out).view(torch.uint8)[live]
+        assert torch.equal(out.view(torch.uint8), expected)
+        windows = exponent.size(2)
+        positions = _offset(
+            torch.arange(19, device=DEVICE)[:, None],
+            torch.arange(windows, device=DEVICE)[None, :],
+            windows,
+        )
+        expected_scales = torch.full_like(scales, _SENTINEL)
+        expected_scales[:, positions] = torch.where(
+            live[:, :, None], (exponent + 127).to(torch.uint8), _SENTINEL
+        )
+        assert torch.equal(scales, expected_scales)
+
+
+def test_window_lookup_preserves_bf16_nan_payloads() -> None:
+    program = (
+        ("in", "float32"),
+        ("in", "float32"),
+        ("lookup_bf16", "float32", 0, 0),
+        ("const", "int32", 1),
+        ("cast", "uint8", 3),
+        ("cast", "float8_e4m3fn", 2),
+    )
+
+    @cute.kernel
+    def read(words, table, out):  # type: ignore[no-untyped-def]
+        i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        lane = [words[i]]
+        values, _code = run_window_program(program, 5, 4, (lane, lane), (table,))
+        out[i] = values[0]
+
+    @cute.jit
+    def launch(words, table, out, stream):  # type: ignore[no-untyped-def]
+        read(words, table, out).launch(
+            grid=(512, 1, 1), block=(128, 1, 1), stream=stream
+        )
+
+    # Every encoding has a distinct finite table value, including the signaling
+    # and quiet NaNs that can collapse when a BF16 value passes through FP32.
+    indices = torch.arange(65536, dtype=torch.int32, device=DEVICE)
+    words = indices.to(torch.int16).view(torch.bfloat16)
+    table = indices.float()
+    out = torch.full_like(table, -1.0)
+    tensors = tuple(cute.runtime.from_dlpack(t) for t in (words, table, out))
+    launch(*tensors, driver.CUstream(torch.cuda.current_stream().cuda_stream))
+    assert torch.equal(out, table)
 
 
 def _matches_its_reference(

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 # says the program holds the gate itself, whatever admitted operators it is.
 BLOCK_SCALED_WINDOW_PROGRAM_ABI = 1
 BLOCK_SCALED_WINDOW_GATE_ABI = 1
+BLOCK_SCALED_WINDOW_BF16_LOOKUP_ABI = 1
 
 # The coordinate a window takes in the recipe of a code's address.
 WINDOW_AXIS = -1
@@ -57,6 +58,8 @@ WINDOW_AXIS = -1
 # columns of an epilogue chunk (``cute_scaled_epilogue_n`` of 32 or 64).
 WINDOWS = (16, 32)
 MAX_OPS = 256
+# One entry for every bit pattern of a rounded BF16 panel element.
+BF16_TABLE_SIZE = 1 << 16
 
 _DTYPES = {
     torch.float32: "float32",
@@ -78,7 +81,9 @@ class WindowProgram:
     ``ops`` entries are ``(operation, dtype, *operands)``; an operand is the
     index of an earlier entry, except the literal of ``const`` (an int, or
     the ``float.hex`` of a float), the shift of ``lshift`` and the text,
-    constraints and operand indices of ``asm``. Entries 0 and 1 are the two
+    constraints and operand indices of ``asm``. A ``lookup_bf16`` entry
+    names a rounded panel and a slot in the read-only tensor arguments.
+    Entries 0 and 1 are the two
     panels of a rounded pair, ``("in", "float32")`` each (``gated`` is their
     proof); ``payload`` and ``code`` index the two results.
     """
@@ -92,6 +97,7 @@ class WindowProgram:
     code_store: Node
     codes: torch.Tensor
     address: IntegerRecipe
+    tables: tuple[torch.Tensor, ...]
 
     @property
     def literals(self) -> tuple[object, ...]:
@@ -113,12 +119,13 @@ def _float_literal(value: object) -> bool:
     return True
 
 
-def window_op_rates(ops: Sequence[object]) -> list[bool] | None:
+def window_op_rates(ops: Sequence[object], table_count: int = 0) -> list[bool] | None:
     """Whether each entry holds one value per element (True) or per window;
     None where an entry is not one the template replays."""
     names: list[str] = []
     dtypes: list[str] = []
     element: list[bool] = []
+    table_slots: set[int] = set()
     for position, op in enumerate(ops):
         if (
             not isinstance(op, tuple)
@@ -134,6 +141,16 @@ def window_op_rates(ops: Sequence[object]) -> list[bool] | None:
                 return None
         elif position < 2:
             return None
+        elif name == "lookup_bf16":
+            if (
+                dtype != "float32"
+                or len(rest) != 2
+                or not _index(rest[0], 2)
+                or not _index(rest[1], table_count)
+            ):
+                return None
+            operands = (rest[0],)
+            table_slots.add(rest[1])
         elif name == "const":
             if len(rest) != 1 or not (
                 (dtype == "int32" and type(rest[0]) is int and abs(rest[0]) < 1 << 31)
@@ -212,10 +229,10 @@ def window_op_rates(ops: Sequence[object]) -> list[bool] | None:
         element.append(
             name == "in" or (name != "amax" and any(element[i] for i in operands))
         )
-    return element
+    return element if len(table_slots) == table_count else None
 
 
-def valid_window_program(literals: object) -> bool:
+def valid_window_program(literals: object, table_count: int = 0) -> bool:
     """The wrapper's proof of ``WindowProgram.literals``: a straight-line
     program of typed entries on the two panels of a pair whose payload is
     one E4M3 byte per element and whose code is one byte per window."""
@@ -231,7 +248,7 @@ def valid_window_program(literals: object) -> bool:
         or not _index(code, len(ops))
     ):
         return False
-    element = window_op_rates(ops)
+    element = window_op_rates(ops, table_count)
     return (
         element is not None
         and ops[payload][:2] == ("cast", PAYLOAD_DTYPE)
@@ -306,12 +323,58 @@ class _Builder:
     """Translate the nodes between the two panels and the two stores into
     entries; a node is an entry's index and the form it has there."""
 
-    def __init__(self, rows: Node, tile: Node, window: int) -> None:
+    def __init__(
+        self, rows: Node, tile: Node, window: int, env: CompileEnvironment
+    ) -> None:
         self.rows, self.tile, self.window = rows, tile, window
+        self.env = env
         self.ops: list[tuple[object, ...]] = [("in", "float32")] * 2
         self.memo: dict[Node, tuple[int, str]] = {}
         # The node each panel enters as: ``match_paired_panels`` proves them.
         self.sides: dict[int, Node] = {}
+        self.tables: dict[torch.Tensor, int] = {}
+
+    def panel(self, view: Node) -> int:
+        half, _shape = _op(view, torch.ops.aten.view.default, 2)
+        _pair, side = _op(half, operator.getitem, 2)
+        _same(type(side) is int and side in (0, 1))
+        _same(self.sides.setdefault(side, view) is view)
+        return side
+
+    def lookup(self, node: Node) -> tuple[int, str]:
+        """An unmasked table read at the unsigned BF16 encoding of a panel."""
+        aten = torch.ops.aten
+        source, indices, mask, eviction = _op(node, memory_ops.load, 4)
+        _same(
+            isinstance(source, Node)
+            and source.target is _tracing_ops._host_tensor
+            and isinstance(indices, (tuple, list))
+            and len(indices) == 1
+            and mask is None
+            and eviction is None
+        )
+        assert isinstance(source, Node)
+        table = source.meta.get("val")
+        _same(
+            isinstance(table, torch.Tensor)
+            and table.ndim == 1
+            and table.dtype == torch.float32
+            and self.env.keyed_hint(table.shape[0]) == BF16_TABLE_SIZE
+            and self.env.keyed_hint(table.stride(0)) == 1
+            and self.env.tensor_input_source(table) is not None
+        )
+        widened, mask_bits = _op(indices[0], aten.bitwise_and.Scalar, 2)
+        _same(type(mask_bits) is int and mask_bits == BF16_TABLE_SIZE - 1)
+        bits, to = _op(widened, torch.ops.prims.convert_element_type.default, 2)
+        _same(to == torch.int32)
+        if isinstance(bits, Node) and bits.target is aten.alias.default:
+            (bits,) = _op(bits, aten.alias.default, 1)
+        view, to = _op(bits, aten.view.dtype, 2)
+        _same(to == torch.int16)
+        assert isinstance(table, torch.Tensor)
+        side = self.panel(view)
+        slot = self.tables.setdefault(table, len(self.tables))
+        return self.emit("lookup_bf16", "float32", side, slot), _PANEL
 
     def emit(self, *entry: object) -> int:
         _same(len(self.ops) < MAX_OPS)
@@ -370,6 +433,8 @@ class _Builder:
         _same(isinstance(result, torch.Tensor) and result.dtype in _DTYPES)
         assert isinstance(result, torch.Tensor)
         dtype = _DTYPES[result.dtype]
+        if target is memory_ops.load:
+            return self.lookup(node)
         if target is aten.view.default:
             # The gate, one window per row of the view: W values of one
             # output row, in column order.
@@ -482,11 +547,7 @@ class _Builder:
             _same(to == result.dtype)
             if to == torch.float32:
                 # One panel of the rounded pairs, as its FP32 values.
-                half, _shape = _op(value, aten.view.default, 2)
-                _pair, side = _op(half, operator.getitem, 2)
-                _same(type(side) is int and side in (0, 1))
-                _same(self.sides.setdefault(side, node) is node)
-                return side, _PANEL
+                return self.panel(value), _PANEL
             index, form = self.value(value)
             return self.emit("cast", dtype, index), form
         if target is inline_asm_elementwise:
@@ -661,7 +722,7 @@ def match_window_program(
         _same(count_tile is tile and type(step) is int and step % 2 == 0)
         window = step // 2
         _same(window in WINDOWS)
-        builder = _Builder(rows, tile, window)
+        builder = _Builder(rows, tile, window, env)
         payload_index, payload_form = builder.build(payload)
         code_index, code_form = builder.build(code)
         _same(payload_form == _ELEMENT and code_form in (_FLAT, _COLUMN))
@@ -674,7 +735,11 @@ def match_window_program(
         # viewed by: the consumer numbers windows from that tile's origin.
         _same(gated.column_tile is tile)
         ops = tuple(builder.ops)
-        _same(valid_window_program((window, ops, payload_index, code_index)))
+        _same(
+            valid_window_program(
+                (window, ops, payload_index, code_index), len(builder.tables)
+            )
+        )
         # The address of a code: a recipe of its row and its window.
         leaves: dict[Node, IntegerRecipe] = {}
         pending: list[object] = [address]
@@ -709,4 +774,5 @@ def match_window_program(
         code_store,
         codes,
         recipe,
+        tuple(builder.tables),
     )

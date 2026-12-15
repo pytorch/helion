@@ -115,6 +115,9 @@ def match_gated_columns(store: Node) -> GatedColumns | None:
             clamp = (alpha, limit)
         else:
             _same(same_x is x)
+        x, x_dtype = _op(x, convert, 2)
+        y, y_dtype = _op(y, convert, 2)
+        _same(x_dtype == y_dtype == torch.float32)
         panels = match_paired_panels(x, y, row, col)
         _same(panels is not None)
         assert panels is not None
@@ -126,7 +129,7 @@ def match_gated_columns(store: Node) -> GatedColumns | None:
 def match_paired_panels(
     x: object, y: object, row: object, col: object
 ) -> GatedColumns | None:
-    """``x`` and ``y`` as the FP32 values of the two panels of every rounded
+    """``x`` and ``y`` as the BF16 views of the two panels of every rounded
     pair of a row tile, ``[rows, tile // 2]`` each, and ``col`` as the output
     columns of their gate. The result has no clamp and the FP32 dtype: its
     caller knows the gate."""
@@ -134,9 +137,7 @@ def match_paired_panels(
     convert = torch.ops.prims.convert_element_type.default
     try:
         branches = []
-        for i, v in enumerate((x, y)):
-            view, dt = _op(v, convert, 2)
-            _same(dt == torch.float32)
+        for i, view in enumerate((x, y)):
             side, shape = _op(view, aten.view.default, 2)
             _same(
                 isinstance(shape, (tuple, list)) and len(shape) == 2 and shape[0] is row

@@ -445,6 +445,11 @@ def _resolve_plan_arg_positions(
             resolved["program_tensor_idx"] = [
                 launcher_arg_positions[str(name)] for name in program_names
             ]
+        table_names = resolved.pop("window_table_names", None)
+        if isinstance(table_names, list):
+            resolved["window_table_idxs"] = tuple(
+                launcher_arg_positions[name] for name in table_names
+            )
         a_prologue_aux_names = resolved.pop("a_prologue_aux_names", None)
         if isinstance(a_prologue_aux_names, list):
             resolved["a_prologue_aux_idxs"] = [
