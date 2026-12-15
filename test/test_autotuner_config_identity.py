@@ -36,6 +36,7 @@ from helion.autotuner.config_spec import ReductionLoopSpec
 from helion.autotuner.external import create_user_config_spec
 from helion.autotuner.handoff import HandoffPolicy
 from helion.autotuner.handoff import _HandoffSession
+from helion.autotuner.llm.configs import parse_response_configs
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.pattern_search import PatternSearch
 from helion.autotuner.surrogate_pattern_search import LFBOPatternSearch
@@ -340,10 +341,24 @@ def test_external_seed_treats_user_tunable_names_as_mapping_keys() -> None:
             {"self": 2, "maxnreg": None},
             {"self": 1, "maxnreg": 64},
         ]
+        for held in ({"maxnreg": 64}, {"self": 1}):
+            pinned = ConfigGeneration(spec, overrides=held)
+            result = pinned.unflatten(pinned.flatten(explicit))
+            assert result.config == explicit.config | held
         # A donor can have dimensions outside this search's own fragments.
         narrowed = create_user_config_spec({"maxnreg": EnumFragment((64, None))})
         (pair,) = ConfigGeneration(narrowed).user_seed_flat_config_pairs([explicit])
         assert pair[1].config == {"maxnreg": None}
+        policies = create_user_config_spec(
+            {"load_eviction_policies": EnumFragment((1, 7))}
+        )
+        (proposal,) = parse_response_configs(
+            '{"configs": [{"load_eviction_policies": 7}]}',
+            config_spec=policies,
+            default_config_dict={},
+            log=Mock(),
+        )
+        assert proposal.config == {"load_eviction_policies": 7}
 
 
 def test_tuple_seed_entries_preserve_per_slot_and_scalar_enum_meanings() -> None:

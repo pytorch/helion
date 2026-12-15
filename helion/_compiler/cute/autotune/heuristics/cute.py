@@ -13271,6 +13271,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         added = (
             analysis.owns_every_write and env.settings.static_shapes and not keeps_plan
         )
+        spec._cute_tcgen05_config.grouped_tma_policy_sites = (
+            analysis.tma_policy_sites if seeded and added else ()
+        )
         spec._cute_tcgen05_config.grouped_warp_mma_search_supported = (
             seeded
             and added

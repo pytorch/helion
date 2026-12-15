@@ -4446,6 +4446,14 @@ class CuteBackend(Backend):
                 "from helion._compiler.cute._flash_runtime import "
                 "cpasync_bulk_s2cluster as _cute_cpasync_bulk_s2cluster"
             ),
+            "_cute_tma_l2_evict_first": (
+                "from helion._compiler.cute.device.ptx import "
+                "l2_policy_evict_first as _cute_tma_l2_evict_first"
+            ),
+            "_cute_tma_l2_evict_last": (
+                "from helion._compiler.cute.device.ptx import "
+                "l2_policy_evict_last as _cute_tma_l2_evict_last"
+            ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "gelu_erf_exact_f32x2 as _cute_gelu_erf_exact_f32x2"

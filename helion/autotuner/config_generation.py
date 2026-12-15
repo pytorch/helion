@@ -717,6 +717,10 @@ class ConfigGeneration:
                 flash_pipeline_family=self._flash_pipeline_family_override,
             )
         assert next(count) == len(flat_values)
+        if self._override_values:
+            self.config_spec.search_surface.prepare_decoded_overrides(
+                self, config, flat_values
+            )
         config = self._apply_overrides(config)
         # Overrides may reintroduce pointer stores that break subtiled outputs
         self.config_spec.fix_epilogue_subtile_store_indexing(config.config)

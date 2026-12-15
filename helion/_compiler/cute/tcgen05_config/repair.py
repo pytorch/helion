@@ -22,6 +22,7 @@ from typing import cast
 
 import torch
 
+from ....autotuner.block_id_sequence import flattened_entries
 from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_fragment import IntegerFragment
 from ....autotuner.config_fragment import PowerOfTwoFragment
@@ -4626,6 +4627,33 @@ def _grouped_worklist_search_projection(
     return projected
 
 
+def grouped_worklist_search_uses_two_ctas(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether a sampled worklist will issue its weights through a CTA-pair copy."""
+    normalized = dict(config)
+    # Pins reach this proof before ConfigSpec normalizes the per-block
+    # sequence. Interpret every supported nesting the same way here.
+    if "block_sizes" in normalized:
+        normalized["block_sizes"] = flattened_entries(normalized["block_sizes"])
+    # Flat search spells the default source tile as None. Normalize the
+    # dual-B orientation, cluster and source tile before projecting its carrier.
+    key = TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+    if normalized.get(key) is None:
+        normalized.pop(key, None)
+    _normalize_grouped_dual_b(state, normalized, fix_invalid=True)
+    projected = _grouped_worklist_search_projection(state, normalized)
+    view = facts._matmul_config_view(state, projected)
+    cluster = projected.get("tcgen05_cluster_m", 1)
+    if view is None or not isinstance(cluster, int):
+        return False
+    sizes, m_axis, _, _ = view
+    bm = sizes[m_axis]
+    return isinstance(bm, int) and facts._config_is_two_cta_mma(
+        state, projected, bm=bm, cluster_m=cluster
+    )
+
+
 def _is_grouped_clc_config(config: dict[str, object]) -> bool:
     return (
         config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) in TCGEN05_GROUPED_MODES
@@ -6691,6 +6719,11 @@ def _normalize_grouped_dual_b(
         )
     )
     if valid_tile:
+        if fix_invalid:
+            # The generic worklist defaults an omitted tile to 224 rows and
+            # promotes it to a CTA pair. Keep the dual-B default of 128 for
+            # the one-CTA sample the validation above admitted.
+            config.setdefault(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY, smt)
         return
     if not fix_invalid:
         raise InvalidConfig(
