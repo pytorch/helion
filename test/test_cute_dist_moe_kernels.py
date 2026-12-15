@@ -155,8 +155,8 @@ def _render(case: dict) -> str:
     module = importlib.import_module(f"{PACKAGE}.{case['module']}")
     attr = getattr(module, case["kernel"])
     fn = attr.fn if isinstance(attr, Kernel) else attr
-    # The function text is the tuning store's key: an edit would make the
-    # kernel another one than the one measured.
+    # The tuning record includes the function text. Corrected routing sources
+    # and their checked configs use rekeyed records.
     source = textwrap.dedent(inspect.getsource(fn))
     assert hashlib.sha256(source.encode()).hexdigest() == case["source_sha256"]
     config = helion.Config(**case["config"])
