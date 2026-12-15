@@ -564,6 +564,27 @@ class CuteKernelExport:
         launch, launch_args, grid, tensors = self._prepare(args)
         launch._run(launch_args, grid, tensors)
 
+    def write_c_launcher(self, path: str | os.PathLike[str] | None = None) -> Path:
+        """Write the export's checked C++ launcher to ``path``, by default
+        ``<prefix>_launch.h`` beside the export's headers, and return the
+        path.  An existing file there is replaced only if it is a launcher.
+
+        The header-only launcher's ``<prefix>_launch(tensors, count,
+        <scalars>, stream, error, error_size)`` takes the call's tensors as
+        ``helion_cute_tensor`` in the export's order (:attr:`tensors`) and,
+        after ``count``, its runtime scalars (:attr:`scalars`) as the entry
+        point takes them: none for an export by ranges of M, which computes
+        its integers from M.  It checks each tensor against the dtype, layout
+        and pointer alignment the launch was compiled for and the pairs that
+        must not overlap, picks the range's launch by M, loads the kernel
+        module once and calls the entry point on the current CUDA device.  A
+        program includes it in one translation unit, before the export
+        headers, and links each launch's object and the CUDA runtime forwards
+        (:func:`build_cuda_runtime_forwards`)."""
+        from ._c_launcher import write_c_launcher
+
+        return write_c_launcher(self, path)
+
     def _prepare(
         self, args: Sequence[object]
     ) -> tuple[

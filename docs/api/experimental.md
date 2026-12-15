@@ -163,3 +163,43 @@ checks.
 
 .. autodata:: C_EXPRESSION_HELPERS
 ```
+
+### A checked C++ launcher
+
+`export.write_c_launcher()`, a method of `CuteKernelExport`, writes the checks
+and the call of an export (of fixed shapes or by ranges of M) as a header-only
+C++ launcher, `<prefix>_launch.h`, and returns its path:
+
+```python
+path = export.write_c_launcher()
+```
+
+Its `<prefix>_launch` takes the call's tensors as
+`helion_cute_tensor` (data pointer, dtype as a `HELION_CUTE_<DTYPE>` code,
+numbered as `c10::ScalarType` is, rank, sizes and strides in elements),
+checks each against the dtype, layout and pointer alignment the launch was
+compiled for and the pairs that must not overlap, reads M and picks the
+range's launch (an export by ranges of M), loads the kernel module once and
+calls the entry point on the current CUDA device, which the program sets to
+the GPU holding the call's tensors, one of the export's architecture. A
+program adapts its own tensor type and calls it:
+
+```cpp
+#include "my_kernel_launch.h"
+
+char error[256];
+if (my_kernel_launch(tensors, 3, stream, error, sizeof(error)) != 0) {
+  fprintf(stderr, "%s\n", error);
+}
+```
+
+The launcher also takes the call's runtime scalars (`export.scalars`), after
+`count`. It returns 0 when the launch was issued, `HELION_CUTE_BAD_ARGUMENT`,
+`HELION_CUTE_OUT_OF_RANGE` or `HELION_CUTE_LOAD_FAILED` when it refused the
+call, or the entry point's own nonzero status. The program includes the
+header in one translation unit, before the export headers (it includes them
+itself, to capture their module-load errors, and refuses to compile after
+them), and links each launch's object and the runtime forwards. A launcher
+written outside the export's directory needs that directory on the include
+path, and the method replaces an existing file only if it is a launcher.
+`CuteKernelExport.write_c_launcher` is documented with the class above.
