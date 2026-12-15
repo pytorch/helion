@@ -692,13 +692,40 @@ class TestReportTrack4(unittest.TestCase):
             row("mlx4", "Llama 4-bit", "pp512", "helion", 1.5),
             row("mlx4", "Llama 4-bit", "tg128", "helion", None),
         ]
+        # Decode in both modes; each side's headline took its faster one.
+        rows[1] |= {
+            "system_mode": "own loop",
+            "baseline_mode": "synced",
+            "modes": {
+                "helion": {"synced": 30.0, "own loop": 33.0},
+                "baseline": {"synced": 66.0, "own loop": 60.0},
+            },
+        }
+        dense = {
+            "llama-gguf": {
+                "panel": "gguf",
+                "model": "Llama Q4_K_M",
+                "tokens_identical": True,
+                "helion_vs_reference_top1": 0.97,
+                "helion_vs_dense": {"top1": 0.95, "kl_mean": 0.01, "kl_max": 0.5},
+                "reference_vs_dense": {"top1": 0.94, "kl_mean": 0.02, "kl_max": 0.6},
+            },
+            # No panel: the engine comes from the rows' panel for its model;
+            # JSON integers count as numbers.
+            "llama-mlx4": {
+                "model": "Llama 4-bit",
+                "helion_vs_dense": {"top1": 1, "kl_mean": 0, "kl_max": 0},
+                "reference_vs_dense": {"top1": 0.9, "kl_mean": 0.01, "kl_max": 0.1},
+            },
+        }
         t4 = out / "t4_summary.json"
         t4.write_text(
             json.dumps(
                 {
                     "markdown": "TRACK 4 DETAILS",
                     "helion_commit": "b" * 40,
-                    "numbers": {"rows": rows},
+                    "decode_rule": "DECODE RULE.",
+                    "numbers": {"rows": rows, "checks": dense},
                 }
             )
         )
@@ -718,7 +745,26 @@ class TestReportTrack4(unittest.TestCase):
         self.assertIn("![Plot 4](plot4_transformers.png)", plot4)
         self.assertIn("failed: Llama 4-bit tg128 (helion): top1 91% < gate.", plot4)
         self.assertIn("Light bars: stock Transformers on the same checkpoints.", plot4)
-        self.assertIn("### Transformers + Helion details\n\nTRACK 4 DETAILS", text)
+        self.assertIn("DECODE RULE. Decode ticks name each side's mode", plot4)
+        self.assertEqual(report.mode_line(rows[1]), "own / sync")
+        self.assertIsNone(report.mode_line(rows[0]))
+        self.assertIn(
+            "| Llama Q4_K_M | llama.cpp | 0.0100 / 0.5000, 95.0% | "
+            "0.0200 / 0.6000, 94.0% | 97.0% | yes |",
+            plot4,
+        )
+        self.assertIn(
+            "| Llama 4-bit | mlx-lm | 0.0000 / 0.0000, 100.0% | "
+            "0.0100 / 0.1000, 90.0% | – | – |",
+            plot4,
+        )
+        self.assertIn("at most the engine's on 2 of 2 checkpoints.", plot4)
+        self.assertIn(
+            "| Llama Q4_K_M | tg128 | 30.0 | 33.0 | 66.0 | 60.0 | own loop / synced |",
+            text.split("### Transformers + Helion details")[1].split("\n### ")[0],
+        )
+        details = text.split("### Transformers + Helion details")[1]
+        self.assertIn("TRACK 4 DETAILS", details.split("\n### ")[0])
         self.assertIn("Plot 4 comes from Track 4's summary", text.split("## TL;DR")[0])
         self.assertIn("Plot 4 is drawn from Track 4's summary", text)
         # This render had no Track 3 summary, so the call shown takes none.
@@ -757,6 +803,10 @@ class TestReportTrack4(unittest.TestCase):
             "build.\n",
             plot4,
         )
+        # Without the summary's decode rule the report states none, and with
+        # no chart drawn no tick notation is explained.
+        self.assertNotIn("faster mode", plot4)
+        self.assertNotIn("Decode ticks name", plot4)
         # Stock rows that failed are said to have failed, not to be unmeasured.
         stock_failed = {**failed[0], "system": "stock"}
         t4.write_text(json.dumps({"numbers": {"rows": [*failed, stock_failed]}}))
@@ -765,6 +815,20 @@ class TestReportTrack4(unittest.TestCase):
             "No stock Transformers bar: its rows failed (listed above).",
             (out / "report.md").read_text(),
         )
+        # Checks without timing rows: the checks are shown, timing is pending.
+        t4.write_text(json.dumps({"numbers": {"rows": [], "checks": dense}}))
+        report.main([str(out), "--t4", str(t4), "--out", str(out)])
+        text = (out / "report.md").read_text()
+        self.assertIn("(Plot 4): timing pending", text)
+        plot4 = text.split("## Plot 4.")[1].split("## Numbers to update")[0]
+        self.assertIn(
+            "Timing pending: Track 4's summary has no timing rows yet.", plot4
+        )
+        self.assertNotIn("Measurement pending", plot4)
+        self.assertIn("| Llama Q4_K_M | llama.cpp |", plot4)
+        # No details section to point at without markdown or decode modes.
+        self.assertNotIn("### Transformers + Helion details", text)
+        self.assertNotIn("its commit, pins and method", text)
         # A named summary that is not there is refused, not rendered as pending.
         with self.assertRaises(SystemExit):
             report.main([str(out), "--t4", str(tmp / "no.json"), "--out", str(out)])
