@@ -2585,6 +2585,7 @@ def enable_cute_tcgen05_search(
     fixed_n_width: int | None = None,
     prologue_side: str | None = None,
     prologue_fixed_k: bool = False,
+    prologue_fixed_bk: int = 64,
     prologue_paired_k: bool = False,
     prologue_paired_half_k: int = 0,
     prologue_raw_mode: str = "inplace",
@@ -2599,6 +2600,10 @@ def enable_cute_tcgen05_search(
     prologue_side_2d_sides: tuple[str, ...] = (),
     prologue_has_group_vecs: bool = False,
     prologue_has_side_store: bool = False,
+    prologue_primary_tma_aligned: bool = True,
+    prologue_tma_store_available: bool = True,
+    prologue_has_k_vecs: bool = False,
+    a_prologue_k_vec_count: int = 0,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2642,7 +2647,9 @@ def enable_cute_tcgen05_search(
             (
                 _fixed_matmul_block_size(m_block_id),
                 _fixed_matmul_block_size(n_block_id),
-                64 if prologue_fixed_k else _fixed_matmul_block_size(k_block_id),
+                prologue_fixed_bk
+                if prologue_fixed_k
+                else _fixed_matmul_block_size(k_block_id),
             )
             if (
                 has_leading_passthrough
@@ -2725,6 +2732,10 @@ def enable_cute_tcgen05_search(
         spec.tcgen05.prologue_side_2d_sides = prologue_side_2d_sides
         spec.tcgen05.prologue_has_group_vecs = prologue_has_group_vecs
         spec.tcgen05.prologue_has_side_store = prologue_has_side_store
+        spec.tcgen05.prologue_primary_tma_aligned = prologue_primary_tma_aligned
+        spec.tcgen05.prologue_tma_store_available = prologue_tma_store_available
+        spec.tcgen05.prologue_has_k_vecs = prologue_has_k_vecs
+        spec.tcgen05.a_prologue_k_vec_count = a_prologue_k_vec_count
     if prologue_side is not None:
         # Unified operand prologues lower at bm in (64, 128, 256) and
         # effective bk in (64, 128); M-paired bm=512 and bk=256 tiles are

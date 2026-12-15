@@ -29,8 +29,6 @@ from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    import torch
-
     from ....autotuner.config_spec import BlockSizeSpec
     from ....autotuner.config_spec import ConfigSpec
     from ....runtime.config import PidTypeLiteral
@@ -46,6 +44,8 @@ if TYPE_CHECKING:
     from ..tcgen05_constants import Tcgen05RowvecAuxFacts
     from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 
+
+import torch
 
 from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
 from .knobs import CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS
@@ -321,6 +321,10 @@ class CuteTcgen05Config:
         self.prologue_side_2d_sides: tuple[str, ...] = ()
         self.prologue_has_group_vecs: bool = False
         self.prologue_has_side_store: bool = False
+        self.prologue_primary_tma_aligned: bool = True
+        self.prologue_tma_store_available: bool = True
+        self.prologue_has_k_vecs: bool = False
+        self.a_prologue_k_vec_count: int = 0
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)
@@ -691,6 +695,19 @@ class CuteTcgen05Config:
         # The errors that refuse a tcgen05 config on such a kernel quote them.
         self.epilogue_decline: Tcgen05EpilogueDecline | None = None
         self.epilogue_plan_decline: Tcgen05EpilogueDecline | None = None
+
+    @property
+    def is_i4_tmem_compact(self) -> bool:
+        """Whether the active prologue uses the bf16 K-major packed-int4
+        compact_tma TMEM-A path."""
+        return (
+            self.prologue_raw_mode == "compact_tma"
+            and self.prologue_is_packed_int4
+            and not self.prologue_is_mn_major
+            and not self.prologue_side_2d_modes
+            and self.matmul_input_dtype is torch.bfloat16
+            and not self.prologue_has_k_vecs
+        )
 
     def note_epilogue_decline(self, decline: Tcgen05EpilogueDecline) -> None:
         """Keep the first reason the epilogue planner declined this kernel."""

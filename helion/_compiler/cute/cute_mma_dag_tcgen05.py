@@ -148,6 +148,7 @@ from .cute_warp_mma_gemm import _swizzled_chunk
 from .matmul_utils import strip_new_vars
 from .mma_support import cute_fp32_dot_uses_3xtf32
 from .state import cute_codegen_state
+from .tcgen05_constants import TCGEN05_MAX_TMEM_COLS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -157,6 +158,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Node
 
     from ..generate_ast import GenerateAST
+    from .cute_mma_dag import RowLimit
     from .cute_mma_dag_tcgen05_vertical import VerticalChainFacts
 
 TCGEN05_WARP_CHOICES: tuple[int, ...] = (4, 8)
@@ -181,7 +183,7 @@ PASS_BARRIER_ID = 2
 TCGEN05_M_CHOICES: tuple[int, ...] = (64, 128)
 TCGEN05_MAX_N = 256
 TCGEN05_MAX_ROWS = 256
-TCGEN05_MAX_TMEM_COLS = 512
+
 # fp32 columns per thread a derived value may hold in registers (its input
 # rows and its own) while it is evaluated.
 TCGEN05_MAX_DERIVED_COLS = 192
@@ -285,6 +287,13 @@ class Tcgen05TileFacts:
     # A per-element pass rewrites the tile (a pointwise chain or a dtype
     # change between the source and the operand).
     passed: bool = False
+    # A folded tile whose leading parts are tensor-map boxes of their own
+    # (a page of ``key_cache[page_ids, ...]``): the rows of one box, or the
+    # boxes of the tile, whichever is the same under every config (0: the
+    # other one; both 0: the tile is one box).  ``region_config_reason``
+    # holds the boxes to whole swizzle periods.
+    box_rows: int = 0
+    boxes: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -402,6 +411,11 @@ class Tcgen05Facts:
     # ``cute_mma_dag_lookahead='on'`` runs one iteration ahead (-1: none).
     lookahead_loop: int = -1
     lookahead_slot: int = -1
+    # Region programs: the ring loops whose leading fresh dot
+    # ``cute_mma_dag_lookahead='on'`` issues with the previous iteration's
+    # last batch (``cute_mma_dag_tcgen05_regions.region_ahead_loops``: an
+    # online-softmax loop, whose reductions keep it off the schedule above).
+    ahead_loops: tuple[int, ...] = ()
     # Region programs: the fp32 A operands the tensor core may read from
     # tensor memory and the ``X @ X`` dots exchanging one tile for both
     # operands (``cute_mma_dag_exchange='auto'`` has a subject;
@@ -519,7 +533,10 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     from .cute_mma_dag import cluster_split_axis
     from .cute_mma_dag import padded_row_axes
 
-    if padded_row_axes(program):
+    if any(
+        program.axes[index].configured is None
+        for index in padded_row_axes(program) & program.tiled_axes()
+    ):
         # A padded row (a K of 49 on a 64-wide row) stays with the warp
         # emitter, whose staging guards the elements past the extent
         # (``in_bounds``). The tensor-memory renderers keep whole tiles: their
@@ -554,6 +571,9 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         from .cute_mma_dag_tcgen05_regions import region_facts
 
         return region_facts(program)
+    if program.region_forms:
+        # (``MmaDagProgram.region_forms``: this emitter implements none.)
+        return None
     if any(axis.kind == AXIS_LOOP for axis in program.tile_index_loads.values()):
         # A derived value reads a loop axis's ``tile.index`` (gdn_fwd_h's
         # token mask ``t_i.index < seqlen``).  This emitter evaluates the
@@ -1418,6 +1438,8 @@ def tcgen05_seed_configs(
     if split and not (tc.regions and tc.split_epilogue):
         return []
     warp_choices = (TCGEN05_SPLIT_WARPS,) if split else TCGEN05_SEED_WARPS
+    if facts.configured_ranges:
+        return _configured_seed_configs(facts, epilogue, lookahead, warp_choices)
     tunable = _tunable_axes(facts)
     fixed = _fixed_sizes(facts)
     ladders = [
@@ -1631,6 +1653,84 @@ def tcgen05_seed_configs(
     return [seed for _rank, seed in ranked]
 
 
+def _configured_seed_configs(
+    facts: CuteMmaDagFacts,
+    epilogue: str,
+    lookahead: str,
+    warp_choices: Sequence[int],
+) -> list[tuple[dict[int, int], int, int]]:
+    """``tcgen05_seed_configs`` of a program whose fragments are sized by
+    config-sized rdims (``AxisFacts.configured``: rows of ``4 * q_block``,
+    columns of ``16 * pages``): the blocks those rdims are multiples of
+    walk the powers of two of their ranges, kept where the mode runs the
+    tile (64 or 128 rows).  Ranked by two CTAs per SM of shared and tensor
+    memory (the chains of two CTAs overlap on one SM: paged attention at
+    [32, 4, 4], B200: 0.357 ms at two against 0.495 at one), then fragment
+    columns nearest 64 (twice the columns take twice as long an iteration,
+    half of them twice the iterations: the same tile at 32, 64 and 128
+    keys ran 0.340, 0.343 and 0.413 ms), the most fragment rows (a batch of
+    long prefills wants 128, one of mostly decode rows 64: both lead the
+    list), a ring of two slots, four warps.  One seed a tile, at its best
+    ring and warps."""
+    from .cute_mma_dag import mma_dag_config_reason
+
+    blocks = [block_id for block_id, _low, _high in facts.configured_ranges]
+    ladders = [
+        [size for size in (1 << shift for shift in range(12)) if low <= size <= high]
+        for _block_id, low, high in facts.configured_ranges
+    ]
+    fixed = _fixed_sizes(facts)
+    ranked: list[tuple[tuple[int, ...], tuple[dict[int, int], int, int]]] = []
+    for choice in itertools.product(*ladders):
+        sizes: dict[int, int] = dict(fixed)
+        sizes.update(zip(blocks, choice, strict=True))
+        resolved = [facts.block_size(i, sizes) for i in range(len(facts.axes))]
+        if any(size is None for size in resolved):
+            continue
+        sized = cast("list[int]", resolved)
+        rows = max(sized[rows_axis] for rows_axis, _cols in facts.frags)
+        spread = sum(
+            abs(sized[cols].bit_length() - 7)
+            for _rows, cols in facts.frags
+            if facts.axes[cols].configured is not None
+        )
+        for stages, warps in itertools.product((2, 3, 4, 1), warp_choices):
+            if (
+                mma_dag_config_reason(
+                    facts,
+                    sizes,
+                    warps,
+                    stages,
+                    MMA_DAG_TCGEN05,
+                    epilogue=epilogue,
+                    lookahead=lookahead,
+                )
+                is not None
+            ):
+                continue
+            smem = tcgen05_smem_bytes(facts, sized, stages, True)
+            tmem = tcgen05_tmem_cols(tcgen05_slot_columns(facts, sized, split=False))
+            two_per_sm = (
+                not facts.smem_capacity
+                or 2 * (smem + 1024) <= facts.smem_capacity + 1024
+            ) and 2 * tmem <= TCGEN05_MAX_TMEM_COLS
+            ranked.append(
+                (
+                    (not two_per_sm, spread, -rows, stages != 2, warps, *choice),
+                    (dict(sizes), warps, stages),
+                )
+            )
+    ranked.sort(key=operator.itemgetter(0))
+    seeds: list[tuple[dict[int, int], int, int]] = []
+    tiles: set[tuple[int, ...]] = set()
+    for key, seed in ranked:
+        tile = key[5:]
+        if tile not in tiles:
+            tiles.add(tile)
+            seeds.append(seed)
+    return seeds
+
+
 def tcgen05_corner_seeds(
     facts: CuteMmaDagFacts,
     ranked: Sequence[tuple[dict[int, int], int, int]],
@@ -1650,7 +1750,8 @@ def tcgen05_corner_seeds(
     slower than it), so the far corner is seeded too and the search starts
     from both ends of the trade-off."""
     tc = facts.tcgen05
-    if tc is None or not tc.regions or not ranked:
+    if tc is None or not tc.regions or not ranked or facts.configured_ranges:
+        # (Config-sized fragments: the ranked seeds walk their box already.)
         return []
     rows_axes = sorted({rows for rows, _cols in facts.frags})
     root_axes = [
@@ -1709,6 +1810,17 @@ class TmaSpec(_TmaMap):
     # Byte offset of the first slab: within a ring slot (loop tiles) or
     # within the fixed region (epilogue tiles).
     offset: int
+    # A row-mapped access (``RowMap``): the box spans the trailing row parts
+    # (``box_parts``: position in ``dims`` -> part index; the tile rows of
+    # one box are consecutive) and every index of the leading parts -- a
+    # page of ``key_cache[page_ids, ...]``, whose ids a table holds -- is an
+    # issue of its own: ``groups`` boxes of ``group_rows`` rows per slab,
+    # ``group_parts`` the (position in ``dims``, part index, digit divisor)
+    # of the leading parts.
+    box_parts: tuple[tuple[int, int], ...] = ()
+    group_parts: tuple[tuple[int, int, int], ...] = ()
+    groups: int = 1
+    group_rows: int = 0
 
     @property
     def bytes(self) -> int:
@@ -1923,6 +2035,10 @@ class Tcgen05Plan:
     lookahead_width: int = 0
     lookahead_loop: int = -1
     lookahead_slot: int = -1
+    # Region programs under ``cute_mma_dag_lookahead='on'`` without the
+    # twin-slot subject: the ring loops whose leading dot is issued with the
+    # previous iteration's last batch (``Tcgen05Facts.ahead_loops``).
+    ahead_loops: tuple[int, ...] = ()
     # Region programs under ``cute_mma_dag_exchange='auto'``: the A operands
     # read from tensor memory, (dot node, role) -> the fragment slot (no
     # shared tile exists for them; ``tile`` must not be asked).
@@ -2640,6 +2756,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         self.epilogue_warps = (
             TCGEN05_SPLIT_WARPS if self.split else TCGEN05_EPILOGUE_WARPS
         )
+        # The issuing warp (``lead``): tensor-memory allocation, TMA and
+        # MMA issue, commits.  Warp 0, unless the renderer names another.
+        self.lead_warp = 0
         # Open ``row_guard`` blocks (lane-divergent ``if md_rowok:``): no
         # CTA-wide barrier may be emitted inside one.
         self.row_guards = 0
@@ -2922,6 +3041,10 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         acc = dot.acc
         return acc is not None and strip_new_vars(acc) is not dot.acc_frag
 
+    def lead(self) -> str:
+        """The header of a block only the issuing warp runs."""
+        return f"if md_warp == {self.lead_warp}:"
+
     def prepares(self, dot: Dot) -> bool:
         """The dot's accumulator slot must be written before the issue: a
         rescale, or a fragment accumulated into another slot."""
@@ -3149,7 +3272,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         pid = self.df.pid
         assert isinstance(pid, PersistentProgramIDs)
         with (
-            self.nest("if md_warp == 0:"),
+            self.nest(self.lead()),
             self.nest(f"if {_PRIMS}.elect_sync():"),
             self.nest(f"if md_npid < {pid.total_pids_var}:"),
         ):
@@ -3542,10 +3665,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         rewrites what the TMA delivered; a tile the TMA delivers and no
         pass touches is still in flight behind passes that only write
         other tiles, and its readers are the caller's to hold back."""
-        waited = wait is not None and any(
-            tile.route in (ROUTE_INPLACE, ROUTE_CONVERT, ROUTE_DERIVED)
-            for tile in tiles
-        )
+        waited = wait is not None and any(self.rewrites(tile) for tile in tiles)
         if waited:
             assert wait is not None
             self.emit(wait)
@@ -3567,6 +3687,8 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                         self.emit_convert_pass(tile, stage, idx_base, threads)
                     elif tile.route == ROUTE_DERIVED:
                         self.emit_derived_pass(tile, stage, idx_base, threads)
+                    elif self.row_limited(tile):
+                        self.emit_limit_pass(tile, stage, idx_base, threads)
                 if fence:
                     self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
         finally:
@@ -3583,8 +3705,65 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
     def has_passes(self, tiles: Sequence[Tcgen05Tile]) -> bool:
         return any(
             tile.route in (ROUTE_SYNC, ROUTE_INPLACE, ROUTE_CONVERT, ROUTE_DERIVED)
+            or self.row_limited(tile)
             for tile in tiles
         )
+
+    def row_limited(self, tile: Tcgen05Tile) -> bool:
+        """Whether the tile's TMA lands rows that do not exist: a
+        row-mapped load under row limits (``RowLimit``: the keys of a page
+        tile at or past the sequence's length) on the direct route, whose
+        boxes fetch whole pages.  The limit pass zeroes those rows."""
+        load = tile.operand.load
+        return (
+            tile.route == ROUTE_DIRECT
+            and load is not None
+            and load.row_map is not None
+            and bool(self.pass_limits(load))
+        )
+
+    def pass_limits(self, load: Access) -> tuple[RowLimit, ...]:
+        """The row limits of a row-mapped load that a pass over its landed
+        tile has to apply (the region renderer's boxes apply some
+        themselves: ``Tcgen05RegionMmaDagEmitter.pass_limits``)."""
+        assert load.row_map is not None
+        return load.row_map.limits
+
+    def rewrites(self, tile: Tcgen05Tile) -> bool:
+        """Whether a pass rewrites what the tile's TMA delivered (the pass
+        waits for the transaction first)."""
+        return tile.route in (
+            ROUTE_INPLACE,
+            ROUTE_CONVERT,
+            ROUTE_DERIVED,
+        ) or self.row_limited(tile)
+
+    def emit_limit_pass(
+        self, tile: Tcgen05Tile, stage: str, idx_base: str, threads: int
+    ) -> None:
+        """Zero the landed rows at or past the row limits of the tile's
+        load (``row_limited``): the source reads them as zero.  The rows a
+        limit drops are the tile's last ones, so the pass runs only where
+        the last row does not exist -- one uniform test per tile -- and
+        each thread clears the 16-byte packets of its round-robin share
+        that sit in such a row (a whole row is zero under any swizzle)."""
+        load = tile.operand.load
+        assert load is not None
+        whole = self.row_limits_guard(load, str(tile.rows - 1))
+        assert whole is not None
+        cpr = tile.chunks_per_row
+        zero = "cutlass.Uint32(0)"
+
+        def body(prow: str, pch: str) -> None:
+            exists = self.row_limits_guard(load, prow)
+            with self.nest(f"if not ({exists}):"):
+                self.emit(
+                    f"{_RUNTIME}.sts_v4_b32({self.tile_address(tile, stage, prow, pch)}, "
+                    f"{zero}, {zero}, {zero}, {zero})"
+                )
+
+        with self.nest(f"if not ({whole}):"):
+            self.packets(tile.rows * cpr, threads, idx_base, cpr, body)
 
     def late_pass_windows(
         self, blocks: Sequence[tuple[list[Derived | Store], list[Dot]]]
@@ -4280,33 +4459,55 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         assert acc is not None and dot.acc_slot is not None
         source, target = dot.acc_slot, dot.slot
         self.hoist_scalars(acc)
-        if source not in loaded:
-            self.emit_ld(source)
-            loaded.add(source)
-        self.evaluator.enter_frag(source)
-        for chunk in range(self.ld_chunks(target)):
-            cols = self.chunk_cols(target, chunk)
-            if prefix is None:
-                name = self.bind(
-                    "md_rs", f"cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
-                )
-            else:
-                name = f"{prefix}{chunk}"
-                self.emit(
-                    f"{name} = cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
-                )
-            for j in range(cols):
-                self.evaluator.reg = (chunk, j)  # type: ignore[assignment]
-                coords = self.element_coords(acc, source, chunk * TCGEN05_LD_COLS + j)
-                value = self.evaluator.evaluate(acc, coords)
-                self.emit(f"{name}[{j}] = cutlass.Float32({value})")
-            self.evaluator.reg = None
-            self.emit_st_array(name, target, chunk)
-        self.evaluator.leave_frag()
-        self.emit(f"{_PRIMS}.tcgen05_wait(kind={_PRIMS}.Tcgen05Wait.STORE)")
-        if prefix is not None:
+        # A rescale in place by a factor of the row (an online softmax's
+        # ``acc * alpha[:, None]``) leaves the slot as it is where every
+        # row of the warp has a factor of exactly 1.0 (``x * 1.0`` is
+        # ``x``): no load, multiply or store.  The registers are then not
+        # the slot's source for the rest of the block.
+        scaled = None
+        if source == target and source not in loaded:
+            scaled = self.rescale_scaled(dot)
+        if scaled is not None:
+            self.evaluator.push()
+        with self.nest(f"if {scaled}:") if scaled is not None else _NoNest():
+            if source not in loaded:
+                self.emit_ld(source)
+                loaded.add(source)
+            self.evaluator.enter_frag(source)
+            for chunk in range(self.ld_chunks(target)):
+                cols = self.chunk_cols(target, chunk)
+                if prefix is None:
+                    name = self.bind(
+                        "md_rs", f"cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
+                    )
+                else:
+                    name = f"{prefix}{chunk}"
+                    self.emit(
+                        f"{name} = cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
+                    )
+                for j in range(cols):
+                    self.evaluator.reg = (chunk, j)  # type: ignore[assignment]
+                    coords = self.element_coords(
+                        acc, source, chunk * TCGEN05_LD_COLS + j
+                    )
+                    value = self.evaluator.evaluate(acc, coords)
+                    self.emit(f"{name}[{j}] = cutlass.Float32({value})")
+                self.evaluator.reg = None
+                self.emit_st_array(name, target, chunk)
+            self.evaluator.leave_frag()
+            self.emit(f"{_PRIMS}.tcgen05_wait(kind={_PRIMS}.Tcgen05Wait.STORE)")
+        if scaled is not None:
+            self.evaluator.pop()
+            loaded.discard(source)
+        elif prefix is not None:
             self.slot_regs[target] = prefix
             loaded.add(target)
+
+    def rescale_scaled(self, dot: Dot) -> str | None:
+        """The warp-uniform predicate under which the in-place rescale of
+        ``dot``'s accumulator changes some row (None: the rescale always
+        runs)."""
+        return None
 
     def derived_pair_coords(
         self, step: Derived, access: Access, col: int
@@ -4566,20 +4767,30 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         es = access.dtype.itemsize
         row_bytes = geometry.cols * es
         cpr = row_bytes // 16
-        row_stride = access.tile_dim_strides[0] * es
         gbase = self.iteration_base(access, loop_value)
         base = self.staging_base(store, parity)
+        mapped = access.row_map is not None
+        row_stride = 0 if mapped else access.tile_dim_strides[0] * es
 
         def body(prow: str, pch: str) -> None:
-            words = [self.df.new_var("md_w") for _ in range(4)]
-            self.emit(
-                f"{', '.join(words)} = {_RUNTIME}.lds_v4_b32("
-                f"{self.staging_address(base, geometry.rows, row_bytes, prow, pch)})"
-            )
-            self.emit(
-                f"{_RUNTIME}.stg_v4_b32({gbase} + cutlass.Int64({prow}) * {row_stride} "
-                f"+ cutlass.Int64({pch} * 16), {', '.join(words)})"
-            )
+            # A row-mapped store's row sits where its folded dims put it,
+            # and a row at or past its limits is dropped (``RowMap``).
+            exists = self.row_limits_guard(access, prow) if mapped else None
+            with self.nest(f"if {exists}:") if exists else contextlib.nullcontext():
+                words = [self.df.new_var("md_w") for _ in range(4)]
+                self.emit(
+                    f"{', '.join(words)} = {_RUNTIME}.lds_v4_b32("
+                    f"{self.staging_address(base, geometry.rows, row_bytes, prow, pch)})"
+                )
+                row = (
+                    self.row_offset(access, prow)
+                    if mapped
+                    else f"cutlass.Int64({prow}) * {row_stride}"
+                )
+                self.emit(
+                    f"{_RUNTIME}.stg_v4_b32({gbase} + {row} "
+                    f"+ cutlass.Int64({pch} * 16), {', '.join(words)})"
+                )
 
         guard = self.pass_guard(threads)
         with self.block(guard) if guard else contextlib.nullcontext():
@@ -4743,7 +4954,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 f"md_free = cute.arch.alloc_smem(cutlass.Int64, {tc.stages}, alignment=8)"
             )
         self.emit_barrier_init()
-        with self.nest("if md_warp == 0:"):
+        with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_alloc(md_tslot, {tc.tmem_cols}, group={_PRIMS}.CTAGroup.CTA_1)"
             )
@@ -4846,7 +5057,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # tile issues them here: its predecessor issued every later
             # tile's.
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {self.phase_base} == 0:")
                 if self.phase_base is not None
@@ -4957,7 +5168,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 # published) ``md_efull``: they land under its loop.
                 self.emit_next_tile_epilogue_issue()
             self.teardown_start = len(self.lines)
-        with self.nest("if md_warp == 0:"):
+        with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
             )
@@ -5088,7 +5299,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # ring): nothing is left for the late issue.
             return
         with (
-            self.nest("if md_warp == 0:"),
+            self.nest(self.lead()),
             self.nest(f"if {_PRIMS}.elect_sync():"),
             self.nest(f"if md_npid < {pid.total_pids_var}:"),
         ):
@@ -5337,7 +5548,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
 
         def emit_mmas() -> None:
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5428,7 +5639,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.BEFORE_THREAD_SYNC)"
                 )
             self.emit(self.sync)
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5471,7 +5682,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 # (the next iteration's wait is then immediate).
                 self.emit(f"{_RT}.mbar_wait(md_accb, md_parity)")
                 with (
-                    self.nest("if md_warp == 0:"),
+                    self.nest(self.lead()),
                     self.nest(f"if {_PRIMS}.elect_sync():"),
                     self.nest(f"if {loop} + 1 < {end}:"),
                 ):
@@ -5572,7 +5783,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # (the next iteration's wait is then immediate).
             self.emit(f"{_RT}.mbar_wait(md_accb, md_parity)")
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {loop} + 1 < {end}:"),
             ):
@@ -5734,7 +5945,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # batches, all complete with the acc wait above.
             ahead = tc.stages - 1
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {loop} + {ahead} < {end}:"),
             ):
@@ -5848,7 +6059,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 *(tma_snapshots if batch_index == 0 else []),
                 *self.tma_stores(drains),
             ]
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5936,7 +6147,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # acc wait is then immediate).
             self.emit(f"{_RT}.mbar_wait(md_accb, md_parity)")
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {loop} + 1 < {end}:"),
             ):
@@ -5948,7 +6159,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
     def emit_epilogue_commit_wait(self) -> None:
         """Warp 0 commits the epilogue MMAs issued so far; every thread
         waits (phase = the number of epilogue commits)."""
-        with self.nest("if md_warp == 0:"), self.nest(f"if {_PRIMS}.elect_sync():"):
+        with self.nest(self.lead()), self.nest(f"if {_PRIMS}.elect_sync():"):
             self.emit(
                 f"{_PRIMS}.tcgen05_commit(md_eacc, group={_PRIMS}.CTAGroup.CTA_1)"
             )
@@ -6046,7 +6257,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 # The first dot after the epilogue passes still needs them
                 # published.
                 self.emit(self.sync)
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )

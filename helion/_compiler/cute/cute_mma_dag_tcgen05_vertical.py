@@ -336,6 +336,11 @@ def analyze_vertical_chain(program: MmaDagProgram) -> VerticalChainFacts | None:
         or program.lead_axes
         or program.tile_index_loads
         or len(program.stores) != 1
+        # The chain's kernel renders none of the forms that only the warp
+        # mode and the region renderer lower (a root guard among them), nor
+        # a repeated row vector.
+        or program.region_forms
+        or program.repeats
     ):
         return None
     loop0, loop_last = program.loops[0], program.loops[1]

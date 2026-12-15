@@ -3791,6 +3791,8 @@ class Kernel(Generic[_R]):
         from ..autotuner.benchmark_provider import _installing_shared_winner
         from ..autotuner.benchmark_provider import _materialize_multi_shape_config
         from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+        from ..autotuner.benchmark_provider import _resident_baseline_graphs
+        from ..autotuner.benchmark_provider import _RetryMultiShapeOnEvents
 
         if aggregation not in ("geomean", "max"):
             raise exc.InvalidAPIUsage(
@@ -4007,30 +4009,48 @@ class Kernel(Generic[_R]):
                     "autotune_multi requires structurally compatible ConfigSpec "
                     f"instances; arg_sets[{case_index}] is incompatible with the anchor"
                 )
-        multi_args = _MultiShapeAutotuneArgs(
-            cases=tuple(cases),
-            aggregation=aggregation,
-            relative_to=relative_to,
-            cache_tag=cache_tag,
-            workload_key=(
-                "multi_shape:v1",
-                aggregation,
-                relative_to,
-                cache_tag,
-                tuple(case_keys),
-            ),
-            reference_latencies=None,
+        allow_resident_timing = relative_to == "baseline" and _resident_baseline_graphs(
+            self.settings, canonical_device, anchor.env.backend
         )
-
+        workload_key = (
+            "multi_shape:resident_baseline_v2"
+            if allow_resident_timing
+            else "multi_shape:v1",
+            aggregation,
+            relative_to,
+            cache_tag,
+            tuple(case_keys),
+        )
         ephemeral = anchor.env.backend.make_ephemeral_cache()
         ctx = ephemeral if ephemeral is not None else contextlib.nullcontext()
         with ctx:
-            config = anchor.env.backend.autotune(
-                anchor,
-                cast("Sequence[object]", multi_args),
-                force=force,
-                **options,
-            )
+            while True:
+                multi_args = _MultiShapeAutotuneArgs(
+                    cases=tuple(cases),
+                    aggregation=aggregation,
+                    relative_to=relative_to,
+                    cache_tag=cache_tag,
+                    workload_key=workload_key,
+                    allow_resident_timing=allow_resident_timing,
+                )
+                try:
+                    config = anchor.env.backend.autotune(
+                        anchor,
+                        cast("Sequence[object]", multi_args),
+                        force=force,
+                        **options,
+                    )
+                    break
+                except _RetryMultiShapeOnEvents:
+                    if not allow_resident_timing:
+                        raise
+                    # Discard every partial measurement. The completed winner
+                    # belongs to the timing policy the caller requested.
+                    log.info(
+                        "A multi-shape candidate could not be batched. "
+                        "Restarting the full search with ordinary timings."
+                    )
+                    allow_resident_timing = False
         if multi_args.search_started and not multi_args.found_valid_config:
             raise exc.NoConfigFound
         if multi_args.search_started and not _has_valid_multi_shape_measurement(

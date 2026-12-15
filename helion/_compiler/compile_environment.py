@@ -5352,6 +5352,25 @@ class CompileEnvironment:
     def has_current() -> bool:
         return tls.env is not None
 
+    def fixed_block_id(self, size: sympy.Symbol) -> int | None:
+        """The block whose fixed size is the host value ``size`` -- a tile
+        loop over an int argument or a global, ``hl.tile(n,
+        block_size=block)`` -- when exactly one block has it.
+
+        The size of such a tile is its block's own symbol to the tracer,
+        and PyTorch 2.16 hands the lowering the host value's symbol
+        instead (its ``SymNode.expr`` replaces through the shape
+        environment before caching): ``get_block_id`` knows the first
+        alone.  Two blocks of one host value are not told apart here."""
+        blocks = [
+            info.block_id
+            for info in self.block_sizes
+            if isinstance(info.block_size_source, FixedBlockSizeSource)
+            and isinstance(info.block_size_source.value, torch.SymInt)
+            and _symint_expr(info.block_size_source.value) == size
+        ]
+        return blocks[0] if len(blocks) == 1 else None
+
     def get_block_id(self, size: int | torch.SymInt | sympy.Basic) -> int | None:
         """
         Get the block ID associated with a given size expression.
@@ -5787,6 +5806,11 @@ class BlockSizeInfo:
         spec = CompileEnvironment.current().config_spec
         with contextlib.suppress(KeyError):
             spec.block_sizes.block_id_lookup(self.block_id).update_max(value)
+
+    def update_default_floor(self, value: int) -> None:
+        spec = CompileEnvironment.current().config_spec
+        with contextlib.suppress(KeyError):
+            spec.block_sizes.block_id_lookup(self.block_id).update_default_floor(value)
 
 
 class BlockSizeSource:

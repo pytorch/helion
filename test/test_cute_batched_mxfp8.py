@@ -1959,6 +1959,22 @@ def test_the_saturating_conversion_stands_for_clamps_at_its_range() -> None:
     assert converted_entry(bounded(18, 448.0), _MX_PAYLOAD) == _G + 19
 
 
+def test_overflowing_window_constant_declines_a_saved_plan() -> None:
+    plan = _plan("glu8_mx", _WHOLE_WINDOWS)
+    width, ops, payload, code = plan["window_program"]
+    position = next(i for i, op in enumerate(ops) if op[:2] == ("const", "float32"))
+    malformed = (
+        *ops[:position],
+        ("const", "float32", "0x1p1024"),
+        *ops[position + 1 :],
+    )
+    program = (width, malformed, payload, code)
+    assert not valid_window_program(program)
+    _, args = _bound("glu8_mx")
+    with pytest.raises(exc.BackendUnsupported, match="invalid gate window program"):
+        _emit(plan | {"window_program": program}, _schema(plan, _roles(plan, args)))
+
+
 def test_window_program_entries_are_typed_and_straight_line() -> None:
     """The wrapper replays nothing it cannot prove: operands come from
     earlier entries with the types of the operator, the payload is the one

@@ -1397,6 +1397,20 @@ TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
 # pointwise and weight-dequant prologues.
 TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY = "tcgen05_prologue_xform_warps"
 TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES: tuple[int, ...] = (4, 8)
+# Operand-A staging source for Blackwell (sm_100a) A-prologues:
+# ``"smem"`` (in-place SS MMA rewrite) or ``"tmem"`` (4-stage TS MMA ring).
+TCGEN05_A_SOURCE_CONFIG_KEY = "tcgen05_a_source"
+TCGEN05_A_SOURCE_SMEM = "smem"
+TCGEN05_A_SOURCE_TMEM = "tmem"
+TCGEN05_A_SOURCE_CHOICES: tuple[str, ...] = (
+    TCGEN05_A_SOURCE_SMEM,
+    TCGEN05_A_SOURCE_TMEM,
+)
+TCGEN05_TMEM_A_STAGES = 4
+TCGEN05_MAX_TMEM_COLS = 512
+# TMEM columns reserved for accumulators when 2 CTAs/SM share Blackwell's 512
+# TMEM columns (256 cols/CTA: 64 acc + 192 TMEM-A ring).
+TCGEN05_TMEM_A_TWO_CTA_ACC_COLS = 64
 # Upper M bound for bind-time swap-AB on decode operand prologues (1 <= M <= 32).
 TCGEN05_PROLOGUE_SWAP_AB_MAX_M = 32
 # The splits a one-CTA K-split cluster takes: power-of-two cluster sizes up to

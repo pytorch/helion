@@ -111,6 +111,9 @@ exclude = [
   ".github/*",
   "notebooks/**/*.ipynb",
   "pretuned_kernels/dist_moe/kernels/*.py",
+  # Likewise the Metal campaign's Track 2 kernels: Helion's autotune cache
+  # keys each kernel by its source text, which a reformat would change.
+  "benchmarks/metal/campaign/t2src/*_kernels.py",
 ]
 
 [tool.ruff.lint]
@@ -166,6 +169,9 @@ exclude = ["test/data/*", ".github/*", "notebooks/**/*.ipynb", "_helion_aot_*.py
 # else-after-return rewrites would change the binding keys (ANN, C408,
 # RET505). I001: the import blocks stay as in the Dist-MoE files they come from.
 "pretuned_kernels/dist_moe/kernels/*.py" = ["ANN", "C408", "I001", "RET505"]
+# The Metal campaign's Track 2 kernels, kept as the published measurement
+# compiled them (unformatted, single-letter shape names included).
+"benchmarks/metal/campaign/t2src/*_kernels.py" = ["E741"]
 # Keep the attributed TileGym Triton kernel close to its upstream source. Normal
 # Python annotations and style rewrites are inappropriate for several @triton.jit
 # functions and would make future source comparisons needlessly difficult.
@@ -292,6 +298,9 @@ project-excludes = [
   # Inductor's generated output modules (inductor_pretuned.py), which import
   # names the stubs do not export and call their kernels untyped.
   "benchmarks/cute/better_benchmark/inductor_pretuned",
+  # The Metal campaign's Track 2 kernels: hl.constexpr arithmetic in device
+  # code, as for the ports above; track2.py checks them against references.
+  "benchmarks/metal/campaign/t2src",
   # Dist-MoE's kernels, verbatim (their source hash keys their tuning entries):
   # untyped helper arguments, checked by test/test_cute_dist_moe_kernels.py.
   "pretuned_kernels/dist_moe/kernels",
@@ -301,9 +310,9 @@ search-path = ["../pytorch"]
 # CuTe 4.8 generates this module's Array-aware math wrappers through globals();
 # its runtime exports have no static declarations, like its MLIR bindings.
 replace-imports-with-any = ["cutlass.cute.math"]
-# MLX only installs on macOS; benchmarks/metal imports it as an optional
-# baseline provider.
-ignore-missing-imports = ["mlx", "mlx.*"]
+# MLX and mlx-lm only install on macOS; benchmarks/metal imports MLX as an
+# optional baseline provider, and the Metal campaign's Track 2 imports mlx-lm.
+ignore-missing-imports = ["mlx", "mlx.*", "mlx_lm", "mlx_lm.*"]
 
 [tool.codespell]
 ignore-words = "scripts/dictionary.txt"

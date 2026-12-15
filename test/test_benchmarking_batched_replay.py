@@ -1013,6 +1013,8 @@ def test_a_window_reads_a_batched_replay_or_nothing_when_asked(
         count = calls[0]
         if fail[0]:
             raise benchmarking.BatchedReplayUnavailable(count)
+        if mode == "off" and count == 1:
+            return count, singles, None
 
         def batch() -> None:
             clock[0] += graph_launch_ms
@@ -1098,6 +1100,81 @@ def test_a_window_reads_a_batched_replay_or_nothing_when_asked(
 
     assert probed() == pytest.approx(2.0 + graph_launch_ms + kernel_ms)
     assert probed(replay_batch_only=True) == pytest.approx(kernel_ms)
+
+    monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "off")
+    # The unflushed graph is already a complete timing window. Keep its
+    # single launch and do not run it again to size a batch.
+    before = timed[0]
+    assert probed(replay_batch_only=True) == pytest.approx(kernel_ms + graph_launch_ms)
+    assert timed[0] == before + 2  # The fresh graph's warmup and the long sample.
+    kernel_ms = 2.0
+    assert window(replay_batch_only=True) == pytest.approx(kernel_ms + graph_launch_ms)
+    kernel_ms = 0.03
+    # Without a requested batch duration even an explicitly captured
+    # single replay keeps its ordinary behavior.
+    reading = benchmarking.do_bench(
+        call,
+        fixed_repetitions=4,
+        pre_warmed=True,
+        return_mode="median",
+        default_cudagraph=True,
+        replay_batch_only=True,
+    )
+    assert isinstance(reading, float) and math.isfinite(reading)
+
+    def output_oom(*args, **kwargs):
+        raise torch.OutOfMemoryError("second live output")
+
+    monkeypatch.setattr(benchmarking, "_build_batched_replays", output_oom)
+    assert window(replay_batch_only=True) == math.inf
+    with pytest.raises(torch.OutOfMemoryError, match="second live output"):
+        window()
+    with pytest.raises(torch.OutOfMemoryError, match="second live output"):
+        benchmarking.do_bench(
+            call,
+            fixed_repetitions=4,
+            pre_warmed=True,
+            default_cudagraph=True,
+            replay_batch_only=True,
+        )
+
+
+@pytest.mark.cpu_only
+def test_resident_batch_of_one_distinguishes_kernel_time_from_memory_limit(monkeypatch):
+    micros = [2000.0]
+    fn = Mock()
+    replay = Mock()
+    monkeypatch.setattr(
+        benchmarking, "_single_replay_estimate_us", lambda *args: micros[0]
+    )
+    monkeypatch.setattr(benchmarking, "_replay_launch_floor_us", lambda *args: 1.0)
+    monkeypatch.setattr(
+        benchmarking,
+        "_back_to_back_batch_calls",
+        lambda fns, clear_cache, di, calls, *, mode: calls,
+    )
+    memory_cap = Mock(return_value=1)
+    monkeypatch.setattr(benchmarking, "_batch_memory_calls", memory_cap)
+
+    def size(strict):
+        return benchmarking._build_batched_replays(
+            [fn],
+            [replay],
+            fn,
+            None,
+            mode="off",
+            process_group_name=None,
+            replay_batch_us=1024.0,
+            replay_batch_only=strict,
+        )
+
+    assert size(True) == (1, [replay], None)
+    memory_cap.assert_not_called()
+    micros[0] = 20.0
+    with pytest.raises(benchmarking.BatchedReplayUnavailable):
+        size(True)
+    memory_cap.assert_called_once()
+    assert size(False) == (1, [replay], None)
 
 
 @pytest.mark.cpu_only

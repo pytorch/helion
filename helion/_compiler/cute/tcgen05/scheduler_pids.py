@@ -1304,6 +1304,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 and plan.row_union.resident_ctas != 1
             ):
                 return f"({self.grid_size_expr}) * {plan.row_union.resident_ctas}"
+            if plan is not None and plan.tmem_a_two_cta_per_sm:
+                return f"({self.grid_size_expr}) * 2"
             return self.grid_size_expr
         plan = self._tcgen05_plan()
         if (
@@ -7421,6 +7423,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             plan_for_order is not None
             and plan_for_order.has_prologue_xform_warps
             and plan_for_order.epi_warp_count == 4
+            and not plan_for_order.tmem_a_two_cta_per_sm
         ):
             xform_reg_budget = prologue_register_budget(
                 plan_for_order.prologue_xform_warp_count

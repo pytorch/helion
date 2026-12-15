@@ -299,10 +299,19 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_ctc_ldg_f32x2_to_fp16x2",
         "_cute_ctc_stg_u32x4",
         "_cute_i8x8_to_bf16x8",
+        "_cute_i8x16_to_bf16x16",
         "_cute_u4sym_x8_to_bf16x8",
+        "_cute_u4sym_x16_to_bf16x16",
         "_cute_u4_x8_to_bf16x8_bias128",
+        "_cute_u4_x16_to_bf16x16_bias128",
         "_cute_e4m3x8_to_f32x8",
+        "_cute_e4m3x16_to_f32x16",
         "_cute_f32x8_to_bf16x8",
+        "_cute_ldsm_x2_trans_b8",
+        "_cute_i8x4_word_to_bf16x4",
+        "_cute_e4m3x4_word_to_f32x4",
+        "_cute_bf16x4_to_i32x2",
+        "_cute_tmem_st_16x256b_x2",
         "_cute_cpasync_bulk_s2cluster",
     }
 )
@@ -2639,6 +2648,14 @@ class CuteBackend(Backend):
                 ]
             except (KeyError, IndexError):
                 return True
+        for block_id in facts.configured_blocks:
+            # The blocks the configured rdims are multiples of.
+            try:
+                sizes[block_id] = block_sizes[
+                    config_spec.block_sizes.block_id_to_index(block_id)
+                ]
+            except (KeyError, IndexError):
+                return True
         if (
             apply_mma_dag_cluster(
                 facts,
@@ -4244,21 +4261,57 @@ class CuteBackend(Backend):
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "i8x8_to_bf16x8 as _cute_i8x8_to_bf16x8"
             ),
+            "_cute_i8x16_to_bf16x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x16_to_bf16x16 as _cute_i8x16_to_bf16x16"
+            ),
             "_cute_u4sym_x8_to_bf16x8": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "u4sym_x8_to_bf16x8 as _cute_u4sym_x8_to_bf16x8"
+            ),
+            "_cute_u4sym_x16_to_bf16x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4sym_x16_to_bf16x16 as _cute_u4sym_x16_to_bf16x16"
             ),
             "_cute_u4_x8_to_bf16x8_bias128": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "u4_x8_to_bf16x8_bias128 as _cute_u4_x8_to_bf16x8_bias128"
             ),
+            "_cute_u4_x16_to_bf16x16_bias128": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4_x16_to_bf16x16_bias128 as _cute_u4_x16_to_bf16x16_bias128"
+            ),
             "_cute_e4m3x8_to_f32x8": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "e4m3x8_to_f32x8 as _cute_e4m3x8_to_f32x8"
             ),
+            "_cute_e4m3x16_to_f32x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x16_to_f32x16 as _cute_e4m3x16_to_f32x16"
+            ),
             "_cute_f32x8_to_bf16x8": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "f32x8_to_bf16x8 as _cute_f32x8_to_bf16x8"
+            ),
+            "_cute_ldsm_x2_trans_b8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "ldsm_x2_trans_b8 as _cute_ldsm_x2_trans_b8"
+            ),
+            "_cute_i8x4_word_to_bf16x4": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x4_word_to_bf16x4 as _cute_i8x4_word_to_bf16x4"
+            ),
+            "_cute_e4m3x4_word_to_f32x4": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x4_word_to_f32x4 as _cute_e4m3x4_word_to_f32x4"
+            ),
+            "_cute_bf16x4_to_i32x2": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "bf16x4_to_i32x2 as _cute_bf16x4_to_i32x2"
+            ),
+            "_cute_tmem_st_16x256b_x2": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "tmem_st_16x256b_x2 as _cute_tmem_st_16x256b_x2"
             ),
             "_cute_cpasync_bulk_s2cluster": (
                 "from helion._compiler.cute._flash_runtime import "

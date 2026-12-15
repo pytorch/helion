@@ -881,6 +881,14 @@ class Backend(abc.ABC):
 
         return TRITON_MAX_TENSOR_NUMEL
 
+    def min_dot_search_size(self, floor: tuple[int, int, int]) -> tuple[int, int, int]:
+        """The least blocks the autotuner searches for a matmul's M, N and K,
+        whose ``min_dot_size`` is *floor*: a backend whose lowerings take
+        smaller tiles widens the search below it.  *floor* stays the least
+        block of the default config (``BlockSizeSpec.update_default_floor``),
+        so a default keeps its meaning."""
+        return floor
+
     @property
     def pads_small_matmul_dims(self) -> bool:
         """Whether a matmul output tile may be larger than a small M / N
@@ -2244,6 +2252,14 @@ class Backend(abc.ABC):
     def broadcast_to_expr(self, expr: str, shape: str) -> str:
         """Expression broadcasting ``expr`` to ``shape``."""
         raise exc.BackendUnsupported(self.name, "broadcast_to")
+
+    def one_element_block_expr(self, expr: str, shape: str) -> str | None:
+        """Expression for the one element of ``expr``, a value typed with one
+        element, as a block of the dims ``shape``, where the backend's code
+        may hold such a value with other dims than its type has.  None where
+        the code holds the typed dims, so that a subscript by them is right.
+        """
+        return None
 
     def maybe_reshape_reduction(
         self,

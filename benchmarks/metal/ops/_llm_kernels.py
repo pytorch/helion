@@ -1,4 +1,6 @@
-"""Helion kernels for the benchmark's LLM-inference operators.
+"""Helion kernels for the benchmark's LLM-inference operators (qmm_affine4 and
+qmv_affine4 run ``_affine_qmm_rounded``, which copies ``affine_qmm``'s decode
+and ``affine_qmv``'s loop).
 
 They come from a study of LLM decoding on Apple GPUs, where they replaced
 nodes of an ExecuTorch (MLX backend) program: quantized matmuls straight from
@@ -11,7 +13,10 @@ Each is plain Helion: nothing is fixed to a shape, a bit width or a lowering
 beyond what the inputs say, and the autotuner picks the tiles and the Metal
 lowering (MPP's cooperative matmul, simdgroup fragments or scalar loops) for
 each shape.  ``affine_qmv`` is the matrix-vector variant of ``affine_qmm``
-for decoding one or a few rows.
+for decoding one or a few rows.  ``q6k_qmm``'s one-row form is the
+benchmark's own rather than the study's: the study's kernel rounded every
+weight to fp16, which the benchmark's llama.cpp baseline does only from two
+rows (see its docstring).
 """
 
 from __future__ import annotations
@@ -46,7 +51,7 @@ def affine_qmm(
     This is the kernel as the study's ExecuTorch program runs it.  The
     benchmark's qmm_affine4 runs ``affine_qmm_rounded``
     (``_affine_qmm_rounded.py``), a copy of it that rounds the weight to x's
-    dtype past 32 rows."""
+    dtype from 4 rows and takes ``affine_qmv``'s mat-vec form below them."""
     m, k = x.size()
     n, kw = w.size()
     bits = 16 * kw // k
@@ -66,9 +71,10 @@ def affine_qmm(
                 q = ((lo | (hi << 16)) >> (bit % 16)[None, :]) & mask
             grp = tile_k.index // group
             deq = q.to(F32) * scales[tile_n, grp].to(F32) + biases[tile_n, grp].to(F32)
-            # fp32 operands: the weight is not rounded to x's dtype.  MLX's
-            # mat-vec kernels keep it in float too; its mat-mat kernels round
-            # it to x's dtype in threadgroup memory.
+            # fp32 operands: the weight is not rounded to x's dtype.  Which
+            # rows MLX rounds it for depends on the bit width, the shapes and
+            # the GPU; ``affine_qmm_rounded``'s docstring gives qmm_affine4's
+            # case (4-bit weights at the benchmark's sizes on an M5).
             acc = torch.addmm(acc, x[tile_m, tile_k].to(F32), deq.T)
         out[tile_m, tile_n] = acc.to(x.dtype)
     return out
@@ -82,35 +88,120 @@ def q6k_qmm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     l = p % 32.  Its 6-bit code is nibble g // 2 of ql[64 h + 32 (g % 2) + l]
     below bits 2 g of qh[32 h + l], and its value
     d * scales[8 h + 2 g + l // 16] * (code - 32) (llama.cpp's
-    dequantize_row_q6_K)."""
+    dequantize_row_q6_K), scales[p // 16] being its 16-weight group's.
+
+    Its precision follows llama.cpp's, which the benchmark's baseline runs.
+    At one row of x, llama.cpp's mat-vec (``kernel_mul_mv_q6_K``) keeps
+    every product x * (code - 32) exact and applies the scales to partial
+    sums in float32 (four products of a group a thread, each sum times its
+    group's scale, four groups added, then times d); from two rows its
+    mat-mat (``kernel_mul_mm``) dequantizes each weight in float32, rounds
+    it to half and multiplies half operands into float32.  This kernel
+    takes the form fixed by the row count it is bound to.  At one row, in
+    the layout of ``_affine_qmm_rounded``'s mat-vec form, a thread holds
+    units of 64 weights, one half's 16 lanes in its four quarters, which
+    share their ql and qh bytes as llama.cpp's threads share them; it sums
+    each quarter's group of 16 exact products in float32 and scales the
+    sum by d times the group's scale, exact in float32.  These are the
+    operands llama.cpp's are, with its multiplications by the scale and by
+    d and its additions placed differently, so the two differ by float32
+    rounding of the intermediate terms (many fp16 ulps of a result that
+    cancels).  From two rows, a matmul of x and the weights rounded to x's
+    dtype."""
     m, k = x.size()
     n = weight.size(0)
+    # The form, fixed for the row count the kernel is bound to.  Both take
+    # the format's sizes as literals (QK_K = 256, Q6K_BLOCK_BYTES = 210, 16
+    # weights a scale): Helion lifts module-level names into kernel
+    # arguments, so dividing by QK_K would divide by a runtime value per
+    # element (1.4-3.4x slower on an M4 Max at 1 and 8 rows).
+    matvec = m == 1
+    units = k // 64
+    if matvec:
+        bu = hl.register_block_size(1, units)
     out = torch.empty([m, n], dtype=x.dtype, device=x.device)
     for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=F32)
-        for tile_k in hl.tile(k):
-            kk = tile_k.index
-            # The format's sizes as literals (QK_K = 256, Q6K_BLOCK_BYTES =
-            # 210): Helion lifts module-level names into kernel arguments, so
-            # dividing by QK_K would divide by a runtime value per element
-            # (1.4-3.4x slower on an M4 Max at 1 and 8 rows).
-            base = (kk // 256) * 210
-            p = kk % 256
-            h = p // 128
-            g = (p % 128) // 32
-            lane = p % 32
-            ql = weight[tile_n, base + 64 * h + 32 * (g % 2) + lane].to(torch.int32)
-            qh = weight[tile_n, base + 128 + 32 * h + lane].to(torch.int32)
-            sc = weight[tile_n, base + 192 + 8 * h + 2 * g + lane // 16]
-            d_lo = weight[tile_n, base + 208].to(torch.int32)
-            d_hi = weight[tile_n, base + 209].to(torch.int32)
-            code = ((ql >> (4 * (g // 2))[None, :]) & 0xF) | (
-                ((qh >> (2 * g)[None, :]) & 3) << 4
-            )
-            d = (d_lo | (d_hi << 8)).to(torch.int16).view(torch.float16).to(F32)
-            deq = d * sc.view(torch.int8).to(F32) * (code - 32).to(F32)
-            acc = torch.addmm(acc, x[tile_m, tile_k], deq.T.to(x.dtype))
-        out[tile_m, tile_n] = acc.to(x.dtype)
+        if matvec:
+            # pyrefly: ignore [unbound-name]
+            parts = hl.zeros([tile_m, tile_n, bu], dtype=F32)
+            # pyrefly: ignore [unbound-name]
+            for tile_u in hl.tile(units, block_size=bu):
+                # Unit u: super-block u // 4, half h = (u % 4) // 2, lanes
+                # l = 16 (u % 2) + v, v < 16, of its four quarters g, whose
+                # weights 128 h + 32 g + l share bytes: ql[64 h + l] holds
+                # quarters 0 and 2, ql[64 h + 32 + l] quarters 1 and 3, and
+                # qh[32 h + l] all four; quarter g's group scale is
+                # scales[8 h + 2 g + u % 2].
+                u = tile_u.index
+                blk = u // 4
+                base = blk * 210
+                h = (u % 4) // 2
+                lh = u % 2
+                ql_at = base + 64 * h + 16 * lh
+                qh_at = base + 128 + 32 * h + 16 * lh
+                sc_at = base + 192 + 8 * h + lh
+                first = blk * 256 + 128 * h + 16 * lh
+                d_lo = weight[tile_n, base + 208].to(torch.int32)
+                d_hi = weight[tile_n, base + 209].to(torch.int32)
+                d = (d_lo | (d_hi << 8)).to(torch.int16).view(torch.float16)
+                # pyrefly: ignore [unbound-name]
+                dot0 = hl.zeros([tile_m, tile_n, bu], dtype=F32)
+                # pyrefly: ignore [unbound-name]
+                dot1 = hl.zeros([tile_m, tile_n, bu], dtype=F32)
+                # pyrefly: ignore [unbound-name]
+                dot2 = hl.zeros([tile_m, tile_n, bu], dtype=F32)
+                # pyrefly: ignore [unbound-name]
+                dot3 = hl.zeros([tile_m, tile_n, bu], dtype=F32)
+                for v in hl.static_range(16):
+                    qa = weight[tile_n, ql_at + v].to(torch.int32)
+                    qb = weight[tile_n, ql_at + 32 + v].to(torch.int32)
+                    qh = weight[tile_n, qh_at + v].to(torch.int32)
+                    c0 = (qa & 0xF) | ((qh & 3) << 4)
+                    c1 = (qb & 0xF) | (((qh >> 2) & 3) << 4)
+                    c2 = (qa >> 4) | (((qh >> 4) & 3) << 4)
+                    c3 = (qb >> 4) | (((qh >> 6) & 3) << 4)
+                    x0 = x[tile_m, first + v].to(F32).unsqueeze(1)
+                    x1 = x[tile_m, first + 32 + v].to(F32).unsqueeze(1)
+                    x2 = x[tile_m, first + 64 + v].to(F32).unsqueeze(1)
+                    x3 = x[tile_m, first + 96 + v].to(F32).unsqueeze(1)
+                    dot0 = dot0 + (c0 - 32).to(F32).unsqueeze(0) * x0
+                    dot1 = dot1 + (c1 - 32).to(F32).unsqueeze(0) * x1
+                    dot2 = dot2 + (c2 - 32).to(F32).unsqueeze(0) * x2
+                    dot3 = dot3 + (c3 - 32).to(F32).unsqueeze(0) * x3
+                df = d.to(F32)
+                s0 = weight[tile_n, sc_at].view(torch.int8).to(F32) * df
+                s1 = weight[tile_n, sc_at + 2].view(torch.int8).to(F32) * df
+                s2 = weight[tile_n, sc_at + 4].view(torch.int8).to(F32) * df
+                s3 = weight[tile_n, sc_at + 6].view(torch.int8).to(F32) * df
+                parts = (
+                    parts
+                    + dot0 * s0.unsqueeze(0)
+                    + dot1 * s1.unsqueeze(0)
+                    + dot2 * s2.unsqueeze(0)
+                    + dot3 * s3.unsqueeze(0)
+                )
+            out[tile_m, tile_n] = parts.sum(2).to(x.dtype)
+        else:
+            acc = hl.zeros([tile_m, tile_n], dtype=F32)
+            for tile_k in hl.tile(k):
+                kk = tile_k.index
+                base = (kk // 256) * 210
+                p = kk % 256
+                h = p // 128
+                g = (p % 128) // 32
+                lane = p % 32
+                ql = weight[tile_n, base + 64 * h + 32 * (g % 2) + lane].to(torch.int32)
+                qh = weight[tile_n, base + 128 + 32 * h + lane].to(torch.int32)
+                sc = weight[tile_n, base + 192 + 8 * h + 2 * g + lane // 16]
+                d_lo = weight[tile_n, base + 208].to(torch.int32)
+                d_hi = weight[tile_n, base + 209].to(torch.int32)
+                code = ((ql >> (4 * (g // 2))[None, :]) & 0xF) | (
+                    ((qh >> (2 * g)[None, :]) & 3) << 4
+                )
+                d = (d_lo | (d_hi << 8)).to(torch.int16).view(torch.float16).to(F32)
+                deq = d * sc.view(torch.int8).to(F32) * (code - 32).to(F32)
+                acc = torch.addmm(acc, x[tile_m, tile_k], deq.T.to(x.dtype))
+            out[tile_m, tile_n] = acc.to(x.dtype)
     return out
 
 
@@ -207,6 +298,9 @@ def gqa_attention_partial(
     t = mask.size(0)
     hl.specialize(d)
     hl.specialize(t)
+    # The op derives chunks from the static key count: a constant span lets
+    # the compiler bound each chunk's key loop.
+    chunks = hl.specialize(chunks)
     span = (n + chunks - 1) // chunks
     o = torch.empty([chunks, g, r, d], dtype=F32, device=q.device)
     lse = torch.empty([chunks, g, r], dtype=F32, device=q.device)

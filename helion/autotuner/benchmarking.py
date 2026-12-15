@@ -885,6 +885,7 @@ def _build_batched_replays(
     mode: str,
     process_group_name: str | None,
     replay_batch_us: float | None = None,
+    replay_batch_only: bool = False,
 ) -> tuple[int, list[Callable[[], object]], Callable[[], None] | None]:
     """Fold the graph-replayed ``fns`` into batches: ``(calls, replays,
     flush_replay)`` with ``calls == 1`` and the single replays when nothing
@@ -912,8 +913,9 @@ def _build_batched_replays(
     captured whatever its count: a kernel longer than the batch gets a batch
     of one [flush, call] and the graph of that flush, which read it without
     the graph launch that a single replay holds, on the scale of the longer
-    batches. (Without a per-call flush nothing is subtracted, and the single
-    replay is the batch of one call.)
+    batches. Without a per-call flush, a long kernel's single replay is its
+    one-call batch. A strict resident timer rejects a short batch reduced to
+    one call by the output-memory limit.
     """
     if mode == "call" and _L2_FLUSH_SWEEP.get():
         # A batch of [flush, sweep, call] minus one of [flush, sweep] reads
@@ -938,7 +940,17 @@ def _build_batched_replays(
         process_group_name=process_group_name,
     )
     if keep_outputs and calls > 1:
-        calls = _batch_memory_calls(fns, calls, process_group_name)
+        capped = _batch_memory_calls(fns, calls, process_group_name)
+        if (
+            replay_batch_only
+            and replay_batch_us is not None
+            and mode == "off"
+            and capped == 1
+        ):
+            # A single short replay includes a full graph launch when the
+            # requested resident batch cannot keep a second set of outputs.
+            raise BatchedReplayUnavailable(calls)
+        calls = capped
     batch_of_one = replay_batch_us is not None and mode == "call"
     while calls > 1 or batch_of_one:
         batched = _batched_flushed_replays(
@@ -2930,7 +2942,9 @@ def do_bench(
         (``probe_long_kernel``), which is the reading without this argument
         and only sizes the window with it: it holds its flush and its graph
         launch (on a GB300, whose flush takes about 0.04 ms, under a
-        thousandth of such a launch).
+        thousandth of such a launch). In the resident regime a captured
+        probe that exceeds the timing window and the batch target is its
+        own sample.
     """
     from triton import runtime
     from triton.testing import _summarize_statistics
@@ -3112,15 +3126,17 @@ def do_bench(
             rep=rep,
             process_group_name=process_group_name,
         )
-        # (behind a prelude the probe holds the prelude's work too: it only
-        # sizes the window, to the one flushed call timed below; and a
-        # caller that takes a reading from a search's batch or not at all
-        # gets the batch of that one call, where the probe holds its flush
-        # and its graph launch)
+        # A probe behind a prelude includes its work and only sizes the
+        # window. A required per-call-flushed batch still needs its flush
+        # subtracted. A long resident probe is already one unflushed replay.
         if (
             probe_is_sample
             and prelude is None
-            and not (replay_batch_only and replay_batch_us is not None)
+            and (
+                not replay_batch_only
+                or replay_batch_us is None
+                or (flush_mode == "off" and estimate_ms * 1000 >= replay_batch_us)
+            )
         ):
             return cast(
                 "float | tuple[float, ...]",
@@ -3177,7 +3193,12 @@ def do_bench(
                 mode=flush_mode,
                 process_group_name=process_group_name,
                 replay_batch_us=replay_batch_us,
+                replay_batch_only=replay_batch_only,
             )
+        except torch.OutOfMemoryError:
+            if replay_batch_only and replay_batch_us is not None:
+                return math.inf
+            raise
         except BatchedReplayUnavailable:
             if replay_batch_only:
                 return math.inf

@@ -15,6 +15,7 @@ from helion._compiler.cute.pipeline_smem import prologue_extra_smem_bytes
 from helion._compiler.cute.tcgen05.operand_prologue import prologue_register_budget
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import smem
+from helion._compiler.cute.tcgen05_config import surface as tc_surface
 from helion._compiler.cute.tcgen05_config.seeds import _prologue_seed_configs
 from helion._compiler.device_ir import RootGraphInfo
 from helion._testing import TestCase
@@ -51,6 +52,7 @@ from helion._testing.cute_operand_prologue_kernels import k_scale_q_only_rank4_a
 from helion._testing.cute_operand_prologue_kernels import k_scale_qk_dual_ab
 from helion._testing.cute_operand_prologue_kernels import k_softmax_pv_a
 from helion._testing.cute_operand_prologue_kernels import k_swiglu_a
+from helion._testing.cute_operand_prologue_kernels import k_weight_cast_nk
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -1234,7 +1236,26 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             ast.parse(c2)
             self.assertNotIn(").to(cutlass.BFloat16).to(cutlass.Float32)", c2)
 
-            # 3. Swapped decode M=1 fp32 cast seeds 1-CTA cluster split-K.
+            # 3. K-major fp32 cast prologue seeds TMA-fp32 -> TMEM-A.
+            bk3 = cpu_bind(
+                _fp32_cast_mm,
+                (
+                    torch.empty((8192, 4096), dtype=torch.float32),
+                    torch.empty((512, 4096), dtype=torch.bfloat16),
+                ),
+            )
+            tmem_seeds = [
+                s
+                for s in bk3.config_spec.compiler_seed_configs
+                if s.config.get("tcgen05_a_source") == "tmem"
+            ]
+            self.assertTrue(tmem_seeds)
+            c3 = bk3.to_code(tmem_seeds[0])
+            ast.parse(c3)
+            self.assertIn("cute.nvgpu.tcgen05.make_tmem_copy", c3)
+            self.assertIn("cutlass.Float32", c3)
+
+            # 4. Swapped decode M=1 fp32 cast seeds 1-CTA cluster split-K.
             bk4 = cpu_bind(
                 _fp32_cast_mm,
                 (
@@ -1704,6 +1725,47 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             return out
 
         with forbid_cuda_work(), gb300_target():
+            # 1a. Large streaming decode (1x4096x4096 fp32 W = 64 MB):
+            # 256-col TMEM-A + L2::evict_first + sk=8 ab in (2, 3) seeds.
+            bk_big = cpu_bind(
+                k_weight_cast_nk,
+                (
+                    torch.empty((1, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.float32),
+                ),
+            )
+            sk8_seeds = [
+                s
+                for s in bk_big.config_spec.compiler_seed_configs
+                if s.config.get("tcgen05_a_source") == "tmem"
+                and s.config.get("tcgen05_split_k") == 8
+                and s.config.get("tcgen05_ab_stages") in (2, 3)
+            ]
+            self.assertTrue(sk8_seeds)
+            code_big = bk_big.to_code(sk8_seeds[0])
+            ast.parse(code_big)
+            self.assertIn("tcgen05_acc_tmem_cols = 256", code_big)
+            self.assertIn(f"cache_policy=cutlass.Int64({0x12F0000000000000})", code_big)
+
+            # 1b. Small decode (1x256x256 fp32 W = 256 KB < 16 MB):
+            # 256-col TMEM-A still applies, L2::evict_first stays off.
+            bk_small = cpu_bind(
+                k_weight_cast_nk,
+                (
+                    torch.empty((1, 256), dtype=torch.bfloat16),
+                    torch.empty((256, 256), dtype=torch.float32),
+                ),
+            )
+            tmem_small = next(
+                s
+                for s in bk_small.config_spec.compiler_seed_configs
+                if s.config.get("tcgen05_a_source") == "tmem"
+            )
+            code_small = bk_small.to_code(tmem_small)
+            ast.parse(code_small)
+            self.assertIn("tcgen05_acc_tmem_cols = 256", code_small)
+            self.assertNotIn("cache_policy=", code_small)
+
             # 2a. MN-major in-place SW128 + bool compact_tma (zero_when_true) +
             # 2-CTA [128, 256] split_k=2 seed.
             bk_zt = cpu_bind(
@@ -1764,6 +1826,24 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             code_sw = bk_sw.to_code(bk_sw.config_spec.compiler_seed_configs[0])
             ast.parse(code_sw)
             self.assertIn("OperandMajorMode.MN", code_sw)
+            self.assertNotIn(
+                "tcgen05_a_source",
+                tc_surface.optional_fragments(
+                    bk_sw.config_spec.tcgen05, for_search=True
+                ),
+            )
+            self.assertFalse(
+                any(
+                    s.config.get("tcgen05_a_source") == "tmem"
+                    for s in bk_sw.config_spec.compiler_seed_configs
+                )
+            )
+            bad_tmem_sw = dict(bk_sw.config_spec.compiler_seed_configs[0].config)
+            bad_tmem_sw["tcgen05_a_source"] = "tmem"
+            with self.assertRaises(InvalidConfig):
+                bk_sw.config_spec.normalize(dict(bad_tmem_sw), _fix_invalid=False)
+            bk_sw.config_spec.normalize(bad_tmem_sw, _fix_invalid=True)
+            self.assertEqual(bad_tmem_sw["tcgen05_a_source"], "smem")
 
             # 2d. Skinny-M (M=16) MN-major bf16 A stays compact_tma so swap_ab
             # stays enabled and emits tcgen05.
@@ -2227,6 +2307,539 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                 ),
             )
             self.assertFalse(bk_asym.config_spec.tcgen05.prologue_active)
+
+    def test_compact_tma_tmem_a_and_swapped_tmem_splitk_cpu(self) -> None:
+        """CPU codegen + ConfigGeneration seed-survival checks for:
+        1. K-major compact_tma (int8 -> bf16) -> TMEM-A + CLC survival;
+        2. Swapped decode (M=16) and B-side widening (M=128) fp32 -> bf16
+           TMEM-A + 1-CTA cluster split-K (M=48/96 stay plain, not stranded)."""
+
+        @helion.kernel(static_shapes=True)
+        def _int8_cast_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            _, n = w.size()
+            out = torch.empty([m, n], dtype=w.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk].to(w.dtype), w[tk, tn])
+                out[tm, tn] = acc.to(w.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def _weight_cast_nk(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n, _ = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].to(x.dtype).T)
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        with gb300_target():
+            # 1. K-major compact_tma (int8 -> bf16) -> TMEM-A + CLC seed survival.
+            bk1 = cpu_bind(
+                _int8_cast_mm,
+                (
+                    torch.empty((8192, 4096), dtype=torch.int8),
+                    torch.empty((4096, 4096), dtype=torch.bfloat16),
+                ),
+            )
+            pairs1 = ConfigGeneration(bk1.config_spec).seed_flat_config_pairs()
+            clc_tmem1 = [
+                c
+                for _, c in pairs1
+                if c.config.get("tcgen05_a_source") == "tmem"
+                and c.config.get("tcgen05_persistence_model") == "clc_persistent"
+            ]
+            self.assertTrue(clc_tmem1)
+            c1 = bk1.to_code(clc_tmem1[0])
+            ast.parse(c1)
+            self.assertIn("alloc_smem(cutlass.Int8", c1)
+            self.assertIn("cute.nvgpu.tcgen05.make_tmem_copy", c1)
+            self.assertIn("tcgen05_tmem_a_pipe", c1)
+
+            # 2. Swapped M=16 & B-side widening M in (64, 128) fp32 -> bf16 TMEM-A + cluster split-K.
+            for m_val, k_val, max_ab in ((16, 4096, 6), (64, 4096, 4), (128, 4096, 3)):
+                bk2 = cpu_bind(
+                    _weight_cast_nk,
+                    (
+                        torch.empty((m_val, k_val), dtype=torch.bfloat16),
+                        torch.empty((4096, k_val), dtype=torch.float32),
+                    ),
+                )
+                self.assertTrue(bk2.config_spec.tcgen05.swap_ab)
+                dc2 = bk2.config_spec.default_config()
+                self.assertEqual(dc2.config.get("tcgen05_a_source"), "tmem")
+                self.assertTrue(dc2.config.get("tcgen05_split_k_cluster"))
+                self.assertLessEqual(dc2.config["tcgen05_ab_stages"], max_ab)
+                c2 = bk2.to_code(dc2)
+                ast.parse(c2)
+                self.assertIn("if _ta_kt > tcgen05_split_k_tile_begin:", c2)
+                self.assertIn("cute.nvgpu.tcgen05.make_tmem_copy", c2)
+            # Non-power-of-two M in (33..127) (e.g. M=48, M=96) stays unswapped.
+            for m_plain in (48, 96):
+                bk2p = cpu_bind(
+                    _weight_cast_nk,
+                    (
+                        torch.empty((m_plain, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float32),
+                    ),
+                )
+                self.assertFalse(bk2p.config_spec.tcgen05.swap_ab)
+            # Rank-2 row-major B keeps plain orientation (M-major swapped A is batched-only).
+            bk2r = cpu_bind(
+                k_gelu_a,
+                (
+                    torch.empty((16, 2048), dtype=torch.bfloat16),
+                    torch.empty((2048, 2048), dtype=torch.bfloat16),
+                ),
+            )
+            self.assertFalse(bk2r.config_spec.tcgen05.swap_ab)
+
+            # 5. MN-major 8-bit compact_tma (int8 chan_kn decode) lowers to
+            #    SW128 TMA + ldmatrix.m16n16.x2.trans.b8 -> tcgen05.st.16x256b.x2
+            #    with bit-exact bf16 scale multiply in TMEM-A.
+            @helion.kernel(static_shapes=True)
+            def _mn8_chan_kn(
+                x: torch.Tensor, w: torch.Tensor, s: torch.Tensor
+            ) -> torch.Tensor:
+                m, k = x.size()
+                _, n = w.size()
+                out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+                for tm, tn in hl.tile([m, n]):
+                    acc = hl.zeros([tm, tn], dtype=torch.float32)
+                    sc = s[tn].to(torch.float32)
+                    for tk in hl.tile(k):
+                        wt = (w[tk, tn].to(torch.float32) * sc[None, :]).to(x.dtype)
+                        acc = torch.addmm(acc, x[tm, tk], wt)
+                    out[tm, tn] = acc.to(x.dtype)
+                return out
+
+            bk5 = cpu_bind(
+                _mn8_chan_kn,
+                (
+                    torch.empty((1, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 14336), dtype=torch.int8),
+                    torch.empty((14336,), dtype=torch.bfloat16),
+                ),
+            )
+            tmem5 = [
+                s
+                for s in bk5.config_spec.compiler_seed_configs
+                if s.config.get("tcgen05_a_source") == "tmem"
+            ]
+            self.assertTrue(tmem5)
+            c5 = bk5.to_code(tmem5[0])
+            ast.parse(c5)
+            self.assertIn("_cute_ldsm_x2_trans_b8", c5)
+            self.assertIn("_cute_tmem_st_16x256b_x2", c5)
+            self.assertIn("_cute_i8x4_word_to_bf16x4", c5)
+            # Verify 8-transform-warp MN-major 8-bit TMEM-A seed compiles cleanly.
+            tmem5_xw8 = [
+                s for s in tmem5 if s.config.get("tcgen05_prologue_xform_warps") == 8
+            ]
+            self.assertTrue(tmem5_xw8)
+            c5_xw8 = bk5.to_code(tmem5_xw8[0])
+            ast.parse(c5_xw8)
+            self.assertIn("tcgen05_prologue_xform_step = cutlass.Int32(0)", c5_xw8)
+            self.assertIn("_cute_ldsm_x2_trans_b8", c5_xw8)
+
+    def test_group_scale_tmem_a_mn_decode_and_prefill_swap_cpu(self) -> None:
+        """CPU codegen + ConfigGeneration checks for:
+        1. MN-major compact_tma M=64 B-side swap_ab -> TMEM-A + cluster split-K
+           (while fp16 MN-major M=64/1024 and fp16 MMA stay off MN-major TMEM-A,
+           and MN-major + K-vector stays off TMEM-A without crashing);
+        2. K-major int8 M in (64, 128) TMEM-A SMEM arena pricing + _cute_i8x16_to_bf16x16;
+        3. Group-scaled int8 (kn & nk, g=128) decode & 2-CTA prefill TMEM-A +
+           coalesced rmem group-scale preload (shuffle_sync on MN-major) + fixed-K
+           cluster_m=2 survival through ConfigGeneration;
+        4. Prefill M>=256 B-side widening swap_ab (fp32 weight_cast) -> 2-CTA TMEM-A."""
+
+        @helion.kernel(static_shapes=True)
+        def _chan_kn(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            _, n = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                sc = s[tn].to(torch.float32)
+                for tk in hl.tile(k):
+                    wt = (w[tk, tn].to(torch.float32) * sc[None, :]).to(x.dtype)
+                    acc = torch.addmm(acc, x[tm, tk], wt)
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def _grp_kn_with_kvec(
+            x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, bk_bias: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = x.size()
+            _, n = w.size()
+            g = k // s.size(0)
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k, block_size=g):
+                    sc = s[tk.id, tn].to(torch.float32)
+                    bv = bk_bias[tk].to(torch.float32)
+                    wt = (w[tk, tn].to(torch.float32) * sc[None, :] + bv[:, None]).to(
+                        x.dtype
+                    )
+                    acc = torch.addmm(acc, x[tm, tk], wt)
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def _weight_cast_nk(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n, _ = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].to(x.dtype).T)
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        with gb300_target():
+            # 1. MN-major compact_tma M=64 swaps to side-A TMEM-A + cluster split-K.
+            bk1 = cpu_bind(
+                _chan_kn,
+                (
+                    torch.empty((64, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.int8),
+                    torch.empty((4096,), dtype=torch.bfloat16),
+                ),
+            )
+            self.assertTrue(bk1.config_spec.tcgen05.swap_ab)
+            dc1 = bk1.config_spec.default_config()
+            self.assertEqual(dc1.config.get("tcgen05_a_source"), "tmem")
+            self.assertTrue(dc1.config.get("tcgen05_split_k_cluster"))
+            c1 = bk1.to_code(dc1)
+            ast.parse(c1)
+            self.assertIn("_cute_ldsm_x2_trans_b8", c1)
+
+            # fp16 MMA (bf16-only MN-major TMEM-A), 16-bit MN-major weights (not
+            # 1-byte compact_tma), and MN-major + K-vector stay off MN-major TMEM-A.
+            bk_fp16_mma = cpu_bind(
+                k_grp_kn_b,
+                (
+                    torch.empty((16, 2048), dtype=torch.float16),
+                    torch.empty((2048, 1024), dtype=torch.int8),
+                    torch.empty((16, 1024), dtype=torch.float16),
+                ),
+            )
+            self.assertNotEqual(
+                bk_fp16_mma.config_spec.default_config().config.get("tcgen05_a_source"),
+                "tmem",
+            )
+            for m_w16 in (64, 1024):
+                bk_w16 = cpu_bind(
+                    _chan_kn,
+                    (
+                        torch.empty((m_w16, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float16),
+                        torch.empty((4096,), dtype=torch.bfloat16),
+                    ),
+                )
+                self.assertFalse(bk_w16.config_spec.tcgen05.swap_ab)
+            bk_kvec = cpu_bind(
+                _grp_kn_with_kvec,
+                (
+                    torch.empty((16, 2048), dtype=torch.bfloat16),
+                    torch.empty((2048, 1024), dtype=torch.int8),
+                    torch.empty((16, 1024), dtype=torch.bfloat16),
+                    torch.empty((2048,), dtype=torch.bfloat16),
+                ),
+            )
+            self.assertTrue(bk_kvec.config_spec.tcgen05.prologue_has_k_vecs)
+            dc_kv = bk_kvec.config_spec.default_config()
+            self.assertNotEqual(dc_kv.config.get("tcgen05_a_source"), "tmem")
+            ast.parse(bk_kvec.to_code(dc_kv))
+
+            # 2. K-major int8 M in (64, 128) keeps TMEM-A + _cute_i8x16_to_bf16x16.
+            for m_val, min_ab in ((64, 8), (128, 6)):
+                bk2 = cpu_bind(
+                    k_chan_nk_b,
+                    (
+                        torch.empty((m_val, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.int8),
+                        torch.empty((4096,), dtype=torch.bfloat16),
+                    ),
+                )
+                dc2 = bk2.config_spec.default_config()
+                self.assertEqual(dc2.config.get("tcgen05_a_source"), "tmem")
+                self.assertTrue(dc2.config.get("tcgen05_split_k_cluster"))
+                self.assertGreaterEqual(dc2.config["tcgen05_ab_stages"], min_ab)
+                c2 = bk2.to_code(dc2)
+                ast.parse(c2)
+                self.assertIn("_cute_i8x16_to_bf16x16", c2)
+
+            # 3. Group-scaled int8 (kn & nk, g=128): MN-major & strided-group
+            #    K-major rmem preload, group-contiguous K-major direct L1 read,
+            #    and fixed-K 2-CTA prefill cm=2 survival.
+            bk3_kn = cpu_bind(
+                k_grp_kn_b,
+                (
+                    torch.empty((64, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.int8),
+                    torch.empty((32, 4096), dtype=torch.bfloat16),
+                ),
+            )
+            dc3_kn = bk3_kn.config_spec.default_config()
+            self.assertEqual(dc3_kn.config.get("tcgen05_a_source"), "tmem")
+            c3_kn = bk3_kn.to_code(dc3_kn)
+            ast.parse(c3_kn)
+            self.assertIn("cute.arch.shuffle_sync", c3_kn)
+            self.assertIn("_ta_gbuf_0 = cute.make_rmem_tensor", c3_kn)
+
+            bk3_nk = cpu_bind(
+                k_grp_nk_b,
+                (
+                    torch.empty((16, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.int8),
+                    torch.empty((4096, 32), dtype=torch.bfloat16),
+                ),
+            )
+            dc3_nk = bk3_nk.config_spec.default_config()
+            self.assertEqual(dc3_nk.config.get("tcgen05_a_source"), "tmem")
+            c3_nk = bk3_nk.to_code(dc3_nk)
+            ast.parse(c3_nk)
+            self.assertIn("_cute_i8x16_to_bf16x16", c3_nk)
+            # Group-contiguous s[N, K/g] reads directly from L1 without rmem spill.
+            self.assertNotIn("_ta_kgbuf_0", c3_nk)
+
+            # Strided-group K-major s[N, K/g] (from [K/g, N].t()) preloads into rmem.
+            bk3_nk_strided = cpu_bind(
+                k_grp_nk_b,
+                (
+                    torch.empty((16, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.int8),
+                    torch.empty((32, 4096), dtype=torch.bfloat16).t(),
+                ),
+            )
+            dc3_nks = bk3_nk_strided.config_spec.default_config()
+            self.assertEqual(dc3_nks.config.get("tcgen05_a_source"), "tmem")
+            c3_nks = bk3_nk_strided.to_code(dc3_nks)
+            ast.parse(c3_nks)
+            self.assertIn("_ta_kgbuf_0 = cute.make_rmem_tensor", c3_nks)
+
+            bk3_pre = cpu_bind(
+                k_grp_kn_b,
+                (
+                    torch.empty((4096, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.int8),
+                    torch.empty((32, 4096), dtype=torch.bfloat16),
+                ),
+            )
+            self.assertTrue(bk3_pre.config_spec.tcgen05.swap_ab)
+            pairs3 = ConfigGeneration(bk3_pre.config_spec).seed_flat_config_pairs()
+            self.assertTrue(
+                any(
+                    c.config.get("tcgen05_cluster_m") == 2
+                    and c.config.get("tcgen05_a_source") == "tmem"
+                    for _, c in pairs3
+                )
+            )
+            dc3_pre = bk3_pre.config_spec.default_config()
+            self.assertEqual(dc3_pre.config.get("tcgen05_cluster_m"), 2)
+            self.assertEqual(dc3_pre.config.get("tcgen05_a_source"), "tmem")
+            ast.parse(bk3_pre.to_code(dc3_pre))
+
+            # 4. Prefill M>=256 B-side widening swap_ab (fp32 weight_cast) -> 2-CTA TMEM-A.
+            bk4p = cpu_bind(
+                _weight_cast_nk,
+                (
+                    torch.empty((1024, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.float32),
+                ),
+            )
+            self.assertTrue(bk4p.config_spec.tcgen05.swap_ab)
+            dc4p = bk4p.config_spec.default_config()
+            self.assertEqual(dc4p.config.get("tcgen05_cluster_m"), 2)
+            self.assertEqual(dc4p.config.get("tcgen05_a_source"), "tmem")
+            c4p = bk4p.to_code(dc4p)
+            ast.parse(c4p)
+            self.assertIn("tcgen05_tmem_a_pipe", c4p)
+
+    def test_packed_int4_tmem_a_decode_prefill_and_guards_cpu(self) -> None:
+        """CPU codegen checks for packed int4 (i4sym / i4zp) TMEM-A:
+        1. Decode g=128 (M=1, 16) uses bn=16, bk=128, 8-warp ping-pong,
+           _cute_u4sym_x16_to_bf16x16 (plus exact _ta_zpoff on i4zp), and
+           one-shot role scheduling at M=1 single-wave (no while loop);
+        2. Decode g=64 keeps bk=64 (never promotes to bk=128 > g) on TMEM-A;
+        3. Prefill M>=256 (including M=16384, N=14336 with 4*N >= M) swaps to
+           side-A 2-CTA bk=64 TMEM-A;
+        4. fp16 MMA packed int4 stays off bf16-only packed-int4 TMEM-A."""
+        with gb300_target():
+            # 1a. i4sym decode M=1 single-wave (N=14336, K=4096, g=128): bn=16,
+            #     bk=128, xw=8, one-shot scheduler (no while loop), zero rmem spill.
+            bk_s1 = cpu_bind(
+                k_i4sym_b,
+                (
+                    torch.empty((1, 4096), dtype=torch.bfloat16),
+                    torch.empty((14336, 2048), dtype=torch.uint8).t(),
+                    torch.empty((14336, 32), dtype=torch.bfloat16).t(),
+                ),
+            )
+            self.assertTrue(bk_s1.config_spec.tcgen05.swap_ab)
+            dc_s1 = bk_s1.config_spec.default_config()
+            self.assertEqual(dc_s1.config["block_sizes"], [16, 128])
+            self.assertEqual(dc_s1.config.get("tcgen05_a_source"), "tmem")
+            self.assertEqual(dc_s1.config.get("tcgen05_prologue_xform_warps"), 8)
+            c_s1 = bk_s1.to_code(dc_s1)
+            ast.parse(c_s1)
+            self.assertIn("_cute_u4sym_x16_to_bf16x16", c_s1)
+            self.assertIn("tcgen05_tmem_a_i4_layout", c_s1)
+            self.assertIn("(128, 64, ", c_s1)
+            self.assertNotIn("while ", c_s1)
+            self.assertNotIn("_ta_kgbuf_0", c_s1)
+
+            # 1b. i4zp decode M=16 split-K (N=4096, K=14336, g=128): reuses s2f6x2
+            #     with hoisted _ta_zpoff and cluster split-K.
+            bk_z16 = cpu_bind(
+                k_i4zp_b,
+                (
+                    torch.empty((16, 14336), dtype=torch.bfloat16),
+                    torch.empty((4096, 7168), dtype=torch.uint8).t(),
+                    torch.empty((4096, 112), dtype=torch.bfloat16).t(),
+                    torch.empty((4096, 112), dtype=torch.uint8).t(),
+                ),
+            )
+            dc_z16 = bk_z16.config_spec.default_config()
+            self.assertEqual(dc_z16.config.get("tcgen05_a_source"), "tmem")
+            self.assertTrue(dc_z16.config.get("tcgen05_split_k_cluster"))
+            c_z16 = bk_z16.to_code(dc_z16)
+            ast.parse(c_z16)
+            self.assertIn("_cute_u4sym_x16_to_bf16x16", c_z16)
+            self.assertIn("_ta_zpoff", c_z16)
+
+            # 1c. Custom nibble DAG (k_i4_custom_b) at decode shape exercises
+            #     the general emit_fx_dag packed-int4 TMEM-A branch.
+            bk_cust = cpu_bind(
+                k_i4_custom_b,
+                (
+                    torch.empty((16, 2048), dtype=torch.bfloat16),
+                    torch.empty((1024, 1024), dtype=torch.uint8).t(),
+                    torch.empty((1024, 16), dtype=torch.bfloat16).t(),
+                ),
+            )
+            dc_cust = bk_cust.config_spec.default_config()
+            self.assertEqual(dc_cust.config.get("tcgen05_a_source"), "tmem")
+            c_cust = bk_cust.to_code(dc_cust)
+            ast.parse(c_cust)
+            self.assertIn("_cute_u4_x16_to_bf16x16_bias128", c_cust)
+
+            # 2. g=64 packed int4 keeps bk=64 on TMEM-A (never falls off tcgen05).
+            bk_g64 = cpu_bind(
+                k_i4sym_b,
+                (
+                    torch.empty((16, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 2048), dtype=torch.uint8).t(),
+                    torch.empty((4096, 64), dtype=torch.bfloat16).t(),
+                ),
+            )
+            dc_g64 = bk_g64.config_spec.default_config()
+            self.assertEqual(dc_g64.config.get("tcgen05_a_source"), "tmem")
+            c_g64 = bk_g64.to_code(dc_g64)
+            ast.parse(c_g64)
+            self.assertIn("tcgen05_ab_tma", c_g64)
+            self.assertIn("(128, 32, ", c_g64)
+
+            # 3. 2-CTA prefill M=16384, N=14336 swaps to side-A bk=64 TMEM-A.
+            bk_pre = cpu_bind(
+                k_i4sym_b,
+                (
+                    torch.empty((16384, 4096), dtype=torch.bfloat16),
+                    torch.empty((14336, 2048), dtype=torch.uint8).t(),
+                    torch.empty((14336, 32), dtype=torch.bfloat16).t(),
+                ),
+            )
+            self.assertTrue(bk_pre.config_spec.tcgen05.swap_ab)
+            dc_pre = bk_pre.config_spec.default_config()
+            self.assertEqual(dc_pre.config.get("tcgen05_cluster_m"), 2)
+            self.assertEqual(dc_pre.config.get("tcgen05_a_source"), "tmem")
+            c_pre = bk_pre.to_code(dc_pre)
+            ast.parse(c_pre)
+            self.assertIn("tcgen05_tmem_a_i4_layout", c_pre)
+
+            # 4. fp16 MMA packed int4 stays off bf16-only packed-int4 TMEM-A.
+            bk_fp16 = cpu_bind(
+                k_i4sym_b,
+                (
+                    torch.empty((16, 2048), dtype=torch.float16),
+                    torch.empty((1024, 1024), dtype=torch.uint8).t(),
+                    torch.empty((1024, 16), dtype=torch.float16).t(),
+                ),
+            )
+            self.assertNotEqual(
+                bk_fp16.config_spec.default_config().config.get("tcgen05_a_source"),
+                "tmem",
+            )
+
+            # 5. Multi-wave 2-CTA/SM occupancy emits _helion_cute_min_blocks_per_mp = 2
+            # for both packed int4 (acc_stages=1) and non-narrow fp32 TMEM-A (acc_stages=2).
+            bk_2cta_i4 = cpu_bind(
+                k_i4sym_b,
+                (
+                    torch.empty((1, 1024), dtype=torch.bfloat16),
+                    torch.empty((28672, 512), dtype=torch.uint8).t(),
+                    torch.empty((28672, 8), dtype=torch.bfloat16).t(),
+                ),
+            )
+            dc_2cta_i4 = bk_2cta_i4.config_spec.default_config()
+            self.assertEqual(dc_2cta_i4.config.get("cute_min_blocks_per_mp"), 2)
+            code_2cta_i4 = bk_2cta_i4.to_code(dc_2cta_i4)
+            ast.parse(code_2cta_i4)
+            self.assertIn("_helion_cute_min_blocks_per_mp = 2", code_2cta_i4)
+
+            bk_2cta_f32 = cpu_bind(
+                k_weight_cast_nk,
+                (
+                    torch.empty((1, 1024), dtype=torch.bfloat16),
+                    torch.empty((28672, 1024), dtype=torch.float32),
+                ),
+            )
+            f32_2cta_seeds = [
+                s
+                for s in bk_2cta_f32.config_spec.compiler_seed_configs
+                if s.config.get("tcgen05_a_source") == "tmem"
+                and s.config.get("cute_min_blocks_per_mp") == 2
+            ]
+            self.assertTrue(f32_2cta_seeds)
+            self.assertEqual(f32_2cta_seeds[0].config.get("tcgen05_acc_stages"), 2)
+            code_2cta_f32 = bk_2cta_f32.to_code(f32_2cta_seeds[0])
+            ast.parse(code_2cta_f32)
+            self.assertIn("_helion_cute_min_blocks_per_mp = 2", code_2cta_f32)
+
+            # 6. Packed int4 L2::evict_first counts real 0.5B/elem bytes:
+            # 1x4096x4096 = 8 MiB (< 16 MiB) omits cache_policy; 1x8192x4096 = 16 MiB emits it.
+            bk_i4_8m = cpu_bind(
+                k_i4sym_b,
+                (
+                    torch.empty((1, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 2048), dtype=torch.uint8).t(),
+                    torch.empty((4096, 32), dtype=torch.bfloat16).t(),
+                ),
+            )
+            code_i4_8m = bk_i4_8m.to_code(bk_i4_8m.config_spec.default_config())
+            ast.parse(code_i4_8m)
+            self.assertNotIn("cache_policy=", code_i4_8m)
+
+            bk_i4_16m = cpu_bind(
+                k_i4sym_b,
+                (
+                    torch.empty((1, 4096), dtype=torch.bfloat16),
+                    torch.empty((8192, 2048), dtype=torch.uint8).t(),
+                    torch.empty((8192, 32), dtype=torch.bfloat16).t(),
+                ),
+            )
+            code_i4_16m = bk_i4_16m.to_code(bk_i4_16m.config_spec.default_config())
+            ast.parse(code_i4_16m)
+            self.assertIn("cache_policy=", code_i4_16m)
 
 
 if __name__ == "__main__":
