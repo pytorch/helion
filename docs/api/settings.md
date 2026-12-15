@@ -250,7 +250,8 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
      ``TRITON_FORCE_DISABLE_FP_FUSION=1`` disables contraction for every kernel and wins over
      ``True``. Helion names the option only for ``False``, so with ``True`` Triton's default
      decides: ``TRITON_DEFAULT_FP_FUSION``, on in Triton 3.9, which warns that it turns off in
-     3.10.
+     3.10. Builds of Triton that have ``TRITON_ALLOW_FP_FUSION`` contract nothing unless it is
+     set, whatever the kernel's options.
    - CuTe: libNVVM compiles with ``-fma=0`` and ptxas with ``--fmad=false``, and the backend's
      rewrites that write a separate multiply and add as one explicit FMA skip the kernel: the
      contraction of ``t = a * b; w = t + c`` into ``cute.math.fma``, the paired square sums of
