@@ -42,6 +42,7 @@ from helion._compiler.metal.msl_ast_walker import _ast_expr_to_msl
 from helion._compiler.metal.msl_expr import parse_msl_expression
 from helion._compiler.metal.msl_reduction import GROUP_PATHS
 from helion._compiler.metal.row_reduction_heuristic import MetalRowReductionHeuristic
+from helion._compiler.metal.search_surface import METAL_TILE_STASH
 from helion._compiler.metal.strided_reduction_heuristic import (
     MetalStridedReductionHeuristic,
 )
@@ -13538,9 +13539,14 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         bound, seeds = self._bound_seeds(
             kernel, _welford_args(40, 1024, torch.bfloat16)
         )
+        # The row fits a thread's registers: the seed of a row on four SIMD
+        # groups gives way to one that stashes the first pass's loads.
         self.assertEqual(
             _shapes(seeds),
-            [([4, 256, 256], [0, 32, 32]), ([1, 1024, 1024], [0, 128, 128])],
+            [([4, 256, 256], [0, 32, 32]), ([4, 128, 128], [0, 32, 32])],
+        )
+        self.assertEqual(
+            [s.config.get(METAL_TILE_STASH, False) for s in seeds], [False, True]
         )
         self.assertEqual(
             bound.config_spec.autotuner_heuristics, ["metal_row_reduction"]
@@ -13563,13 +13569,15 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
                 self.assertEqual(searched, seeds)
 
     def test_lanes_are_one_16_byte_load(self) -> None:
+        # Where a softmax row fits a thread's registers, the second seed is
+        # the stash seed, whose lanes are 8 bytes (``_stash_seed``).
         self.assertEqual(
             self._seeds(row_pass_softmax, (37, 300)),
-            [([4, 128], [0, 32]), ([1, 512], [0, 128])],
+            [([4, 128], [0, 32]), ([4, 64], [0, 32])],
         )
         self.assertEqual(
             self._seeds(row_pass_softmax, (33, 1000), dtype=torch.float16),
-            [([4, 256], [0, 32]), ([1, 1024], [0, 128])],
+            [([4, 256], [0, 32]), ([4, 128], [0, 32])],
         )
         self.assertEqual(
             self._seeds(row_pass_int_sum, (37, 300), dtype=torch.int64),
@@ -13614,28 +13622,28 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         # The registered pass block gets its id before the row's tile.
         self.assertEqual(
             self._seeds(row_pass_shared_mean_sub, (37, 300)),
-            [([128, 4], [32, 0]), ([512, 1], [128, 0])],
+            [([128, 4], [32, 0]), ([64, 4], [32, 0])],
         )
 
     def test_occupancy_floor_bounds_the_row_block(self) -> None:
         self.assertEqual(
             self._seeds(row_pass_softmax, (65573, 300), dtype=torch.float16),
-            [([8, 256], [0, 32]), ([8, 512], [0, 128])],
+            [([8, 256], [0, 32]), ([8, 128], [0, 32])],
         )
 
     def test_one_simd_group_seed_fills_four_simd_groups(self) -> None:
         self.assertEqual(
             self._seeds(row_pass_softmax, (37, 300), dtype=torch.float16),
-            [([4, 256], [0, 32]), ([1, 512], [0, 128])],
+            [([4, 256], [0, 32]), ([4, 128], [0, 32])],
         )
         # The row block's maximum is the next power of two of the rows.
         self.assertEqual(
             self._seeds(row_pass_softmax, (2, 300), dtype=torch.float16),
-            [([2, 256], [0, 32]), ([1, 512], [0, 128])],
+            [([2, 256], [0, 32]), ([2, 128], [0, 32])],
         )
         self.assertEqual(
             self._seeds(row_pass_softmax, (3, 300), dtype=torch.float16),
-            [([4, 256], [0, 32]), ([1, 512], [0, 128])],
+            [([4, 256], [0, 32]), ([4, 128], [0, 32])],
         )
         # A reduction dimension of 16 leaves 64 threads, two SIMD groups.
         self.assertEqual(
@@ -13649,41 +13657,46 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
 
     def test_rows_beyond_the_budget_run_serially(self) -> None:
         # 16 rows of 128 threads overflow the threadgroup, so the
-        # four-SIMD-group seed walks its rows on one thread.
+        # four-SIMD-group seed walks its rows on one thread.  (A row of 4096
+        # bfloat16 values is too wide for the stash seed that would take its
+        # place: 32 trips of four lanes kept as float, 512 bytes a thread.)
         self.assertEqual(
-            self._seeds(wide_row_block_mean_sub, (70, 1024), dtype=torch.bfloat16),
+            self._seeds(wide_row_block_mean_sub, (70, 4096), dtype=torch.bfloat16),
             [([16, 256, 256], [0, 32, 32]), ([16, 1024, 1024], [1, 128, 128])],
         )
 
     def test_short_passes_clamp_the_width(self) -> None:
         # The pass fragment's maximum is the row's next power of two.  At 128
-        # the four-SIMD-group seed would leave each thread one lane.
+        # the four-SIMD-group seed would leave each thread one lane, and no
+        # stash seed takes its place.  Where it applies and the row fits a
+        # thread's registers, the stash seed does (129 fp16 values).
         self.assertEqual(
             self._seeds(row_pass_softmax, (37, 100)), [([4, 128], [0, 32])]
         )
         self.assertEqual(self._seeds(row_pass_softmax, (37, 40)), [([4, 64], [0, 32])])
         self.assertEqual(
             self._seeds(row_pass_softmax, (1, 129), dtype=torch.float16),
-            [([1, 256], [0, 32]), ([1, 256], [0, 128])],
+            [([1, 256], [0, 32]), ([1, 128], [0, 32])],
         )
         self.assertEqual(
             self._seeds(row_pass_narrow_pass, (37, 1024)), [([64, 4], [32, 0])]
         )
         self.assertEqual(
             self._seeds(sibling_registered, (37, 1024)),
-            [([128, 128, 4], [32, 32, 0]), ([256, 256, 1], [128, 128, 0])],
+            [([128, 128, 4], [32, 32, 0]), ([64, 64, 4], [32, 32, 0])],
         )
         # Both passes take the narrower maximum.
         self.assertEqual(
             self._seeds(sibling_registered_unequal_max, (37, 1024)),
-            [([128, 128, 4], [32, 32, 0]), ([256, 256, 1], [128, 128, 0])],
+            [([128, 128, 4], [32, 32, 0]), ([64, 64, 4], [32, 32, 0])],
         )
 
     def test_seeds_name_their_launch(self) -> None:
         """Each seed's num_warps gives its own threadgroup, so a seed's layout
         doesn't depend on the default num_warps."""
         for fn, inputs, shape, launches in (
-            (softmax_two_pass.fn, 1, (37, 300), [(32, 4, 1), (128, 1, 1)]),
+            # The second seed stashes the row: four rows on a SIMD group each.
+            (softmax_two_pass.fn, 1, (37, 300), [(32, 4, 1), (32, 4, 1)]),
             (kl_div_forward.fn, 2, (37, 300), [(512, 1, 1)]),
             (kl_div_forward.fn, 2, (8, 4096), [(1024, 1, 1)]),
         ):
