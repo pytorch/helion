@@ -97,6 +97,17 @@ def test_a_call_finds_its_binding_by_layout() -> None:
             raise AssertionError(f"{row.binding}: found without its last argument")
 
 
+def test_nvfp4_w13_clamp_coefficients_select_the_measured_preset() -> None:
+    table = TABLES["sm103"]
+    ordinary = next(row for row in ROWS if row.binding == "20cda3dbdf37f7e8d819f299")
+    arguments = bindings.Arguments(ordinary, "cpu").values
+    assert tuple(arguments[-2:]) == (None, None)
+    assert table.find(ordinary.name, *arguments) is ordinary
+    clamped = table.find(ordinary.name, *arguments[:-2], 1.702, 7.0)
+    assert clamped is not None and clamped.binding == "1ca57756834cdb9b272663f8"
+    assert table.find(ordinary.name, *arguments[:-2], 1.702, 5.0) is None
+
+
 def test_a_layout_the_tables_do_not_hold_finds_nothing() -> None:
     table = TABLES["sm103"]
     row = next(row for row in ROWS if row.name == "helion_grouped._project_mma")
