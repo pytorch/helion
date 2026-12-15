@@ -1390,6 +1390,54 @@ class TestExamples(RefEagerTestBase, TestCase):
         # mode's tiles on cute.
         self._check_partial_full_tiles([4, 2, 2], [1, 4, 4])
 
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_tensor_memory(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # Sixteen tokens a tile are 64 fragment rows: the config names tiles
+        # alone and takes the tensor-memory mode with the lookahead schedule;
+        # the decodes' and the short sequence's tiles have dead rows.
+        bound, config = self._check_paged_attention([16, 2, 2])
+        self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+        self.assertEqual(config.config["cute_mma_dag_lookahead"], "on")
+        source = bound.to_code(config)
+        self.assertIn("md_pre0", source)
+        self.assertIn("if md_epi and md_live:", source)
+        # ... and in program order, at two pages a full tile and one a
+        # boundary tile.
+        self._check_paged_attention([16, 1, 2], cute_mma_dag_lookahead="off")
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_tensor_memory_head_from_the_end(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # The KV head as an entry below zero selects the same head in the
+        # coordinates of the key and value boxes.
+        with tempfile.TemporaryDirectory() as directory:
+            mod = example_variant(
+                Path(directory), "from_the_end", *KV_HEAD_FROM_THE_END
+            )
+            _bound, config = self._check_paged_attention([16, 2, 2], mod=mod)
+            self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_tensor_memory_table_of_one_element(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # A block table of one element: the page ids of the boxes are read
+        # at that element.
+        with tempfile.TemporaryDirectory() as directory:
+            mod = example_variant(
+                Path(directory), "table_size", *TABLE_SIZE_SPECIALIZED
+            )
+            self._check_dim_of_one_element(mod, [16, 2, 2], one_element_table_batch)
+
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("failure on XPU")
     def test_attention_block_pointer(self):

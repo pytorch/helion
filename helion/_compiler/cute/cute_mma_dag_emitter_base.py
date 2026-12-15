@@ -1988,6 +1988,36 @@ class MmaDagEmitterBase:
             f"{name}.iterator.toint() + cutlass.Int64({index}) * {table.dtype.itemsize}"
         )
 
+    def row_part_index(
+        self,
+        part: RowPart,
+        digit: int,
+        values: dict[int, str],
+        pred: str | None = None,
+    ) -> str:
+        """The tensor index of folded dim ``part`` at its tile-local index
+        ``digit`` (``row_index`` of a row with that digit): for a table
+        part, the index its table holds there (a page id) -- read only
+        where the Int32 predicate ``pred`` (some row with that digit lies
+        below the access's limits) is nonzero, zero otherwise, so no slot
+        past the table's is read for rows nothing keeps."""
+        terms = [str(digit)] if digit else []
+        if part.base != 0:
+            terms.insert(0, self.uniform(part.base, values))
+        if part.lead is not None:
+            terms.insert(0, self.axis_base(part.lead))
+        index = " + ".join(terms) or "0"
+        if part.table is None:
+            return index
+        table = part.table
+        slot = self.table_slot(table, index)
+        if pred is not None:
+            # (The matcher keeps a table read under a row limit to int32.)
+            assert table.dtype == torch.int32
+            return f"{_RUNTIME}.ldg_s32_pred({slot}, {pred})"
+        suffix = "s32" if table.dtype == torch.int32 else "s64"
+        return f"{_RUNTIME}.ldg_{suffix}({slot})"
+
     def row_offset(
         self,
         access: Access,
