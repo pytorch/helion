@@ -1,0 +1,538 @@
+"""Reproduce the Helion-on-Metal blog's numbers from this checkout: every
+track of the benchmark campaign (benchmarks/metal/campaign), the DRAM copy
+roofline, then the reduced tables and the report.
+
+usage:
+  python benchmarks/run_metal_campaign.py run OUT [--tracks N,...] [--cells TRACK=CELLS]
+      [--extra-cells TRACK=CELLS] [--no-retry] [--foreign-gate PROC,TOTAL] [report options]
+  python benchmarks/run_metal_campaign.py report OUT [report options]
+
+``run`` is the whole campaign, about 11 hours on an M5 Max.  It needs the GPU
+to itself: keep other GPU work (and heavy CPU work) off the machine for the
+duration; it takes no GPU lock, so wrap it in yours.  In order:
+
+  1. it refuses to start unless the checkout is clean (no local changes or
+     untracked files), since every record names the commit it measured, and
+     records the machine, the commit and the runtime versions in
+     OUT/environment.json;
+  2. Track 1 (OUT/t1): the tune phase, then the time phase: the operator
+     suite plus the int4 fixed-(K, N) row sweep, A/A arms (helion, mlx) on the
+     guard cells, cell order shuffled with seed 2026;
+  3. every other track registered in ``supervisor.TRACKS`` that ``--tracks``
+     names, likewise into OUT/t<N>, with its own default and A/A cells;
+  4. one retry pass: cells that ended without enough clean blocks (or
+     crashed, timed out, compiled or re-tuned while timing) run once more;
+     the first record moves to time/attempts/;
+  5. the DRAM copy roofline (OUT/roof.jsonl), measured once;
+  6. ``report``: reduce into OUT/report (per-cell CSVs, reduced.json), the
+     run's pins.json, and report.md with its charts.
+
+It is resumable: rerun the same command after an interruption; finished
+cells are skipped (the supervisor's fingerprints) and the report is redone.
+TERM, INT or HUP stop the running step's process group, then this script.
+Every step's output goes to OUT/campaign.log; OUT/campaign.lock (holding
+the running command's pid) keeps a second command out of OUT.  The exit
+status is nonzero when a step failed, after the report of what finished.
+
+``--cells TRACK=CELLS`` (repeatable; CELLS comma-separated) times those
+cells instead of the track's suite; ``--extra-cells TRACK=CELLS`` (CELLS
+';'-separated) replaces its supplementary cells (Track 1's default: the int4
+row sweep, none with --cells).  ``--foreign-gate PROC,TOTAL`` raises the
+foreign-CPU gate for a machine whose own background services pass the
+default (80 % for one process, 300 % in total) all the time.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import subprocess
+import sys
+import time
+from typing import IO
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.metal.campaign import roofline  # noqa: E402
+from benchmarks.metal.campaign.supervisor import TRACKS  # noqa: E402
+
+CAMPAIGN = REPO_ROOT / "benchmarks" / "metal" / "campaign"
+INT4_SWEEP = ";".join(
+    f"int4_gemm:@B={m},L=1,K=8192,N=7168" for m in (1, 2, 4, 8, 16, 32, 64)
+)
+RETRY = (
+    "unavailable_thermal,foreign_cpu,deadline,incomplete,timeout,crash,"
+    "compiled_during_timing,missing_gpu_time,retuned"
+)
+# Settings the campaign sets itself, or that change a provider (Inductor's
+# and Dynamo's, for torch.compile); stray ones in the caller's environment
+# would change what is measured.  HELION_METAL_BENCH_HOME (where the timer's
+# build is cached) is kept.
+STRAY = (
+    "HELION_",
+    "METAL_CAMPAIGN_",
+    "MLX_",
+    "PYTORCH_MPS_",
+    "TORCHINDUCTOR_",
+    "TORCHDYNAMO_",
+)
+
+
+def _run(cmd: list[str]) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
+    except OSError:
+        return ""
+
+
+def _field(text: str, key: str) -> str | None:
+    match = re.search(rf"^\s*{re.escape(key)}: (.+)$", text, re.MULTILINE)
+    return match[1].strip() if match else None
+
+
+def machine() -> dict[str, Any]:
+    """The Mac this process runs on, for the report's machine table."""
+    hw = _run(["system_profiler", "SPHardwareDataType"])
+    uuid = _field(hw, "Hardware UUID")
+    gpu = _run(["system_profiler", "SPDisplaysDataType"])
+    chip = (
+        _field(hw, "Chip") or _run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+    )
+    cores = _field(gpu, "Total Number of Cores")
+    cpu = _field(hw, "Total Number of Cores")
+    memory = _field(hw, "Memory") or ""
+    xcode = " ".join(_run(["xcodebuild", "-version"]).split())
+    battery = _run(["pmset", "-g", "batt"])
+    return {
+        "chassis": ", ".join(
+            x for x in (_field(hw, "Model Name"), _field(hw, "Model Identifier")) if x
+        ),
+        "chip": chip,
+        "soc": chip
+        + (f" ({cores}-core GPU" if cores else "")
+        + (f"; {cpu} CPU cores)" if cpu else (")" if cores else "")),
+        "ram_gb": int(memory.split()[0]) if memory.split() else None,
+        "macos": f"{platform.mac_ver()[0]} ({_run(['sw_vers', '-buildVersion']).strip()})",
+        "metal": xcode or "Command Line Tools (no Xcode)",
+        "power": "AC power" if "AC Power" in battery else "battery power",
+        # Tells two Macs of one model apart without publishing either's
+        # hardware UUID (None when system_profiler does not show it).
+        "id": hashlib.sha256(uuid.encode()).hexdigest()[:12] if uuid else None,
+    }
+
+
+# What makes two runs' machines the same machine.
+MACHINE_IDENTITY = ("id", "chassis", "chip", "soc", "ram_gb", "macos")
+
+
+def git(*args: str) -> str:
+    return _run(["git", "-C", str(REPO_ROOT), *args]).strip()
+
+
+def helion_ref(sha: str) -> str:
+    """The commit as the report names it: sha, its place on main, subject, date."""
+    subject = git("log", "-1", "--format=%s", sha)
+    date = git("log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M %z", sha)
+    base = git("merge-base", sha, "origin/main")
+    ahead = git("rev-list", "--count", f"{base}..{sha}") if base else ""
+    if base and ahead not in ("", "0"):
+        on = f"pytorch/helion main {base[:9]} + {ahead} commits; "
+    else:
+        on = "pytorch/helion main; " if base else ""
+    return f"{sha} ({on}'{subject}', {date})"
+
+
+def runtime_versions(python: str) -> dict[str, str | None]:
+    probe = (
+        "import json, platform, importlib.metadata as m\n"
+        "def v(name):\n"
+        "    try:\n"
+        "        return m.version(name)\n"
+        "    except m.PackageNotFoundError:\n"
+        "        return None\n"
+        "print(json.dumps({'python': platform.python_version(), 'torch': v('torch'),"
+        " 'mlx': v('mlx'), 'mlx_lm': v('mlx-lm')}))"
+    )
+    return json.loads(_run([python, "-c", probe]) or "{}")
+
+
+def clean_env(foreign_gate: str | None) -> tuple[dict[str, str], list[str]]:
+    env = dict(os.environ)
+    dropped = sorted(
+        k
+        for k in env
+        if (k.startswith(STRAY) and k != "HELION_METAL_BENCH_HOME") or k == "PYTHONPATH"
+    )
+    for k in dropped:
+        del env[k]
+    env.update(
+        METAL_CAMPAIGN_SPINNER="1",
+        METAL_CAMPAIGN_SPINNER_MODE="dual",
+        METAL_CAMPAIGN_BLOCKS_PER_REGIME="3",
+        PYTHONUNBUFFERED="1",
+    )
+    if foreign_gate:
+        proc, total = foreign_gate.split(",")
+        env.update(
+            METAL_CAMPAIGN_FOREIGN_PROC_PCT=proc, METAL_CAMPAIGN_FOREIGN_TOTAL_PCT=total
+        )
+    return env, dropped
+
+
+class Steps:
+    """Runs each step in its own process group, logging to OUT/campaign.log.
+
+    A signal stops the running step's whole group (a supervisor kills its
+    worker's own session on TERM), then this process."""
+
+    def __init__(self, out: Path, env: dict[str, str]) -> None:
+        self.out = out
+        self.env = env
+        self.log = out / "campaign.log"
+        self.child: subprocess.Popen[bytes] | None = None
+        self.failed: list[str] = []
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            # Under nohup a hangup stays ignored.
+            if signal.getsignal(sig) is not signal.SIG_IGN:
+                signal.signal(sig, self._on_signal)
+
+    def say(self, text: str) -> None:
+        line = f"=== {time.strftime('%F %T')} {text}"
+        print(line, flush=True)
+        with open(self.log, "a") as f:
+            f.write(line + "\n")
+
+    def run(self, name: str, cmd: list[str]) -> int:
+        self.say(name)
+        with open(self.log, "ab") as f:
+            self.child = subprocess.Popen(
+                cmd,
+                cwd=REPO_ROOT,
+                env=self.env,
+                stdout=f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            rc = self.child.wait()
+        self.child = None
+        if rc:
+            self.failed.append(name)
+            self.say(f"{name}: exit status {rc}")
+        return rc
+
+    def _on_signal(self, signum: int, frame: object) -> None:
+        child = self.child
+        if child is not None and child.returncode is None:
+            self.say(f"signal {signum}: stopping process group {child.pid}")
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            # Reap with os.waitpid, not child.wait(): the main thread may be
+            # inside child.wait(), holding Popen's (non-reentrant) waitpid lock.
+            end = time.time() + 60
+            while time.time() < end:
+                try:
+                    if os.waitpid(child.pid, os.WNOHANG)[0]:
+                        break
+                except ChildProcessError:
+                    break
+                time.sleep(0.05)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+        raise SystemExit(128 + signum)
+
+
+def track_args(args: argparse.Namespace, name: str, out: Path) -> list[str]:
+    cells = dict(x.split("=", 1) for x in args.cells)
+    extra = dict(x.split("=", 1) for x in args.extra_cells)
+    sel = ["--cells", cells[name]] if name in cells else []
+    default_extra = INT4_SWEEP if name == "t1" and name not in cells else ""
+    return [
+        "--track",
+        name,
+        "--out",
+        str(out / name),
+        "--cache",
+        str(out / name / "helion_cache"),
+        *sel,
+        "--extra-cells",
+        extra.get(name, default_extra),
+        "--cap-s",
+        "1800",
+    ]
+
+
+TIME_ARGS = ["--shuffle-seed", "2026", "--aa", "helion,mlx", "--aa-cells", "guard"]
+
+
+def pins_for_run(out: Path) -> dict[str, Any]:
+    """benchmarks/metal/campaign/pins.json plus this run's machine, commit and
+    measured runtime versions (warning where they differ from the pins)."""
+    pins = json.loads((CAMPAIGN / "pins.json").read_text())
+    env_path = out / "environment.json"
+    environment: dict[str, Any]
+    if env_path.exists():
+        environment = json.loads(env_path.read_text())
+    else:
+        # Records from elsewhere: the machine and commit that took them are
+        # not known here, so the report says so rather than naming this one.
+        print(f"report: {env_path} is missing; machine and commit unknown")
+        environment = {
+            "machine": {
+                "chip": None,
+                "chassis": "unknown machine (no environment.json)",
+            },
+            "helion_ref": "unknown (no environment.json)",
+            "runtime_versions": {},
+        }
+    # The machine id only tells resumes apart; it is not published.
+    pins["machine"] = {k: v for k, v in environment["machine"].items() if k != "id"}
+    pins["pinned_versions"]["helion_ref"] = environment["helion_ref"]
+    runtime = environment["runtime_versions"]
+    pins["runtime_versions"] = runtime
+    for key, want in pins["install"]["versions"].items():
+        if runtime.get(key) != want:
+            print(f"pins: WARNING {key} {runtime.get(key)} differs from the pin {want}")
+    return pins
+
+
+def provenance(
+    out: Path, environment: dict[str, Any]
+) -> tuple[dict[str, Any], str | None]:
+    """OUT's environment.json, written on the first run; a resumed run must
+    match its machine, commit and software stack (the supervisors'
+    fingerprints cover the commit and torch and MLX, not the machine).
+    Returns the recorded environment and a reason to refuse, if any."""
+    env_path = out / "environment.json"
+    if env_path.exists():
+        before = json.loads(env_path.read_text())
+        if (before.get("machine") or {}).get("id") is None or environment[
+            "machine"
+        ].get("id") is None:
+            return before, f"{out}: no machine id to resume by (Hardware UUID)"
+        for key in ("helion_commit", "machine", "runtime_versions"):
+            was, now = before.get(key), environment[key]
+            if key == "machine":  # its identity; the power source may change
+                was, now = (
+                    {k: m.get(k) for k in MACHINE_IDENTITY} for m in (was or {}, now)
+                )
+            if was != now:
+                return (
+                    before,
+                    f"{out} holds a run with another {key}: {was} (now {now})",
+                )
+        return before, None
+    if any(out.glob("t*/*/*.json")) or (out / "roof.jsonl").exists():
+        return environment, (
+            f"{out} holds records but no environment.json, so where they were "
+            "measured is unknown; use a new output directory"
+        )
+    env_path.write_text(json.dumps(environment, indent=2) + "\n")
+    return environment, None
+
+
+def writing_supervisor(out: Path, held: list[IO[str]]) -> Path | None:
+    """A track directory of OUT whose supervisor is still running (a run
+    whose driver was killed outright); the free locks are taken into
+    ``held`` and kept while their records are read."""
+    for lock_path in sorted(out.glob("t*/supervisor.lock")):
+        lock = open(lock_path)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            return lock_path.parent
+        held.append(lock)
+    return None
+
+
+def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
+    held: list[IO[str]] = []
+    busy = writing_supervisor(out, held)
+    if busy is not None:
+        steps.say(f"REFUSED: a supervisor is still writing {busy}")
+        return 2
+    # Imported here: the report pulls in matplotlib and torch, which the
+    # driver's measurement steps do not need in this process.
+    from benchmarks.metal.campaign.report import input_problem
+
+    problem = input_problem(args.findings, args.session2)
+    if problem:
+        steps.say(f"REFUSED: {problem}")
+        return 2
+    rdir = out / "report"
+    rdir.mkdir(parents=True, exist_ok=True)
+    py = sys.executable
+    cmd = [py, "-m", "benchmarks.metal.campaign.reduce", "--out", str(rdir)]
+    for name in ("t1", "t2"):
+        if (out / name / "time").exists():
+            cmd += [f"--{name}", str(out / name)]
+    if (out / "roof.jsonl").exists():
+        cmd += ["--roof", str(out / "roof.jsonl")]
+    for flag in ("previous_t1", "previous_t2"):
+        if getattr(args, flag):
+            cmd += [f"--{flag.replace('_', '-')}", str(getattr(args, flag))]
+    rc = steps.run("reduce", cmd)
+    if rc:
+        return rc
+    (rdir / "pins.json").write_text(json.dumps(pins_for_run(out), indent=2) + "\n")
+    cmd = [py, "-m", "benchmarks.metal.campaign.report", str(rdir), "--out", str(rdir)]
+    cmd += ["--pins", str(rdir / "pins.json")]
+    if (rdir / "t3_summary.json").exists():
+        cmd += ["--t3", str(rdir / "t3_summary.json")]
+    for flag in ("findings", "session2", "archive_url"):
+        value = getattr(args, flag)
+        if value:
+            cmd += [f"--{flag.replace('_', '-')}", str(value)]
+    rc = steps.run("report", cmd)
+    if not rc:
+        steps.say(f"report: {rdir / 'report.md'}")
+    return rc
+
+
+def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
+    held: list[IO[str]] = []
+    busy = writing_supervisor(out, held)
+    for lock in held:
+        lock.close()
+    if busy is not None:
+        steps.say(f"REFUSED: a supervisor is still writing {busy}")
+        return 2
+    dirty = _run(["git", "-C", str(REPO_ROOT), "status", "--porcelain"])
+    if dirty:
+        steps.say(
+            "REFUSED: the checkout has local changes or untracked files "
+            "(the records name its commit; put OUT outside it):\n" + dirty
+        )
+        return 2
+    sha = git("rev-parse", "HEAD")
+    environment: dict[str, Any] = {
+        "machine": machine(),
+        "helion_ref": helion_ref(sha),
+        "helion_commit": sha,
+        "runtime_versions": runtime_versions(sys.executable),
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    environment, refusal = provenance(out, environment)
+    if refusal:
+        steps.say(f"REFUSED: {refusal}")
+        return 2
+    steps.say(f"helion {environment['helion_ref']}; {environment['runtime_versions']}")
+    tracks = (
+        [f"t{n}" for n in args.tracks.split(",")] if args.tracks else sorted(TRACKS)
+    )
+    unknown = [t for t in tracks if t not in TRACKS]
+    if unknown:
+        steps.say(f"REFUSED: no track {unknown} in this checkout ({sorted(TRACKS)})")
+        return 2
+    sup = [sys.executable, "-m", "benchmarks.metal.campaign.supervisor"]
+    for name in tracks:
+        base = track_args(args, name, out)
+        steps.run(f"{name} tune", [*sup, *base, "--phase", "tune"])
+        steps.run(f"{name} time", [*sup, *base, "--phase", "time", *TIME_ARGS])
+    if not args.no_retry:
+        for name in tracks:
+            steps.run(
+                f"{name} retry pass",
+                [
+                    *sup,
+                    *track_args(args, name, out),
+                    "--phase",
+                    "time",
+                    *TIME_ARGS,
+                    "--retry",
+                    RETRY,
+                    "--only-retry",
+                ],
+            )
+    if not (out / "roof.jsonl").exists():
+        steps.run(
+            "copy roofline",
+            [
+                sys.executable,
+                "-m",
+                "benchmarks.metal.campaign.roofline",
+                str(out / "roof.jsonl"),
+            ],
+        )
+    if (out / "roof.jsonl").exists():
+        steps.say(f"roofline {roofline.roof_gbps(out / 'roof.jsonl'):.1f} GB/s")
+    return report(args, out, steps)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Reproduce the Helion-on-Metal blog's numbers from this checkout."
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name in ("run", "report"):
+        p = sub.add_parser(name)
+        p.add_argument("out", type=Path)
+        p.add_argument("--previous-t1", type=Path, help="earlier snapshot's Track 1")
+        p.add_argument("--previous-t2", type=Path, help="earlier snapshot's Track 2")
+        p.add_argument(
+            "--findings", type=Path, help="narrative Markdown for the report"
+        )
+        p.add_argument("--session2", type=Path, help="a second session's report dir")
+        p.add_argument("--archive-url", help="the data archive's URL")
+        if name == "run":
+            p.add_argument(
+                "--tracks", help="track numbers, comma-separated (default: all)"
+            )
+            p.add_argument(
+                "--cells", action="append", default=[], metavar="TRACK=CELLS"
+            )
+            p.add_argument(
+                "--extra-cells", action="append", default=[], metavar="TRACK=CELLS"
+            )
+            p.add_argument("--no-retry", action="store_true")
+            p.add_argument("--foreign-gate", metavar="PROC,TOTAL")
+    args = ap.parse_args(argv)
+    # Steps run from the checkout's root: resolve paths against the caller's.
+    for name in ("previous_t1", "previous_t2", "findings", "session2"):
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).resolve())
+    return args
+
+
+def main(argv: list[str]) -> None:
+    args = parse_args(argv)
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    # One command per output directory, for its whole life.
+    lock = open(out / "campaign.lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.seek(0)
+        raise SystemExit(
+            f"REFUSED: {lock.read().strip() or 'another command'} holds {out}"
+        ) from None
+    lock.seek(0)
+    lock.truncate()
+    lock.write(f"pid {os.getpid()}\n")
+    lock.flush()
+    env, dropped = clean_env(args.foreign_gate if args.command == "run" else None)
+    steps = Steps(out, env)
+    if dropped:
+        steps.say(f"unset from the environment: {' '.join(dropped)}")
+    rc = run(args, out, steps) if args.command == "run" else report(args, out, steps)
+    if not rc and steps.failed:
+        steps.say(
+            f"FAILED steps: {', '.join(steps.failed)} (the report covers what finished)"
+        )
+        rc = 1
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
