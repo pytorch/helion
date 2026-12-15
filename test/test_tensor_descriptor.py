@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch._inductor.codecache import PyCodeCache
@@ -864,6 +865,64 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         self.assertEqual(code.count("tl.load("), 1)
         # col_idx is proven 16-byte aligned, so no runtime modulo alignment check.
         self.assertNotIn("% 4 == 0", code)
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    @skipIfRefEager("asserts the generated code")
+    @skipIfTileIR("tileir backend ignores range_warp_specializes")
+    def test_guarded_descriptor_falls_back_in_warp_specialized_loop(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def kernel(
+            x: torch.Tensor,
+            y: torch.Tensor,
+            offsets: torch.Tensor,
+            acc: torch.Tensor,
+        ) -> torch.Tensor:
+            out = torch.zeros([32, 32], dtype=x.dtype, device=x.device)
+            for row_tile in hl.tile(x.size(0), block_size=16):
+                row_idx = offsets[0] + row_tile.begin + hl.arange(16)
+                for col_tile in hl.tile(x.size(1), block_size=16):
+                    val = x[row_idx, col_tile] + y[row_tile, col_tile]
+                    out[row_idx, col_tile] = val
+                    hl.atomic_add(acc, [row_idx, col_tile], val)
+            return out
+
+        x = torch.randn([32, 32], device=DEVICE, dtype=torch.float32)
+        y = torch.randn([32, 32], device=DEVICE, dtype=torch.float32)
+        offsets = torch.tensor([3], dtype=torch.int32, device=DEVICE)
+        acc = torch.zeros_like(x)
+
+        with patch(
+            "helion.language.loops._supports_warp_specialize", return_value=True
+        ):
+            bound = kernel.bind((x, y, offsets, acc))
+            ws_code, plain_code = (
+                bound.to_triton_code(
+                    helion.Config(
+                        indexing="tensor_descriptor",
+                        atomic_indexing="tensor_descriptor",
+                        range_warp_specializes=[None, ws],
+                    )
+                )
+                for ws in (True, False)
+            )
+
+        self.assertIn("warp_specialize=True", ws_code)
+        for token in (
+            "y_desc.load(",
+            "tl.load(x + ",
+            "tl.store(out + ",
+            "tl.atomic_add(acc + ",
+        ):
+            self.assertIn(token, ws_code)
+        for token in ("x_desc", "out_desc", "acc_desc", "index_0 ="):
+            self.assertNotIn(token, ws_code)
+        for token in (
+            "x_desc.load(",
+            "y_desc.load(",
+            "out_desc.store(",
+            "acc_desc.atomic_add(",
+        ):
+            self.assertIn(token, plain_code)
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_scaled_subtraction_falls_back(self):

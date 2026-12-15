@@ -2133,20 +2133,13 @@ def _origin_multiple(
     )
 
 
-def whole_box_descriptor(
+def is_whole_box_descriptor(
     state: CodegenState,
     indexing: BlockedSubscriptIndexing,
     subscript: list[object],
-    dynamic_bound_vars: Mapping[int, tuple[str, str]] | None = None,
 ) -> bool:
-    """Whether a descriptor access needs no guard: true when every axis whose
-    range is unproven has its origin at a whole-box multiple (a negative origin
-    then misses the tensor entirely) and the contiguous origin is aligned. A
-    box that may be dead then gets an aligned out-of-bounds origin instead
-    (``tl.where``), which TMA zero-fills (a store or atomic writes nothing
-    there), so the access has no branch. A ring load requires this (it cannot
-    switch to a pointer load); another access takes it when it holds, else the
-    guarded TMA and pointer arms."""
+    """Whether every unproven axis of ``indexing`` starts at a whole-box
+    multiple and its contiguous axis is 16-byte aligned."""
     tensor = indexing.base
     layout = CompileEnvironment.current().tensor_descriptor_layout_signature(tensor)
     assert layout is not None and layout[0] is not None
@@ -2161,6 +2154,30 @@ def whole_box_descriptor(
             divisor = max(divisor, 16 // tensor.element_size())
         if divisor != 1 and not _origin_multiple(state, k, pos, width, divisor):
             return False
+    return True
+
+
+def whole_box_descriptor(
+    state: CodegenState,
+    indexing: BlockedSubscriptIndexing,
+    subscript: list[object],
+    dynamic_bound_vars: Mapping[int, tuple[str, str]] | None = None,
+) -> bool:
+    """Whether a descriptor access needs no guard: true when every axis whose
+    range is unproven has its origin at a whole-box multiple (a negative origin
+    then misses the tensor entirely) and the contiguous origin is aligned. A
+    box that may be dead then gets an aligned out-of-bounds origin instead
+    (``tl.where``), which TMA zero-fills (a store or atomic writes nothing
+    there), so the access has no branch. A ring load requires this (it cannot
+    switch to a pointer load); another access takes it when it holds, else the
+    guarded TMA and pointer arms."""
+    if not is_whole_box_descriptor(state, indexing, subscript):
+        return False
+    tensor = indexing.base
+    layout = CompileEnvironment.current().tensor_descriptor_layout_signature(tensor)
+    assert layout is not None and layout[0] is not None
+    contiguous = layout[0]
+    unknown = set(range(tensor.ndim)) - indexing.proven_descriptor_axes
     if predicate := indexing.descriptor_box_live(state, dynamic_bound_vars):
         # Descriptor extents fit int32. One past a non-contiguous axis is a
         # representable, aligned OOB box even if the contiguous extent is INT_MAX.
@@ -2216,7 +2233,7 @@ def _scalar_tensor_index_expr(
     state: CodegenState, index: torch.Tensor, index_ast: ast.AST
 ) -> str:
     return state.codegen.lift(
-        _scalar_tensor_index_ast(state, index, index_ast), prefix="index"
+        _scalar_tensor_index_ast(state, index, index_ast), dce=True, prefix="index"
     ).id
 
 
@@ -3720,6 +3737,20 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 eviction_policy,
                 cache_modifier,
             )
+        if _in_warp_specialized_loop(state) and not is_whole_box_descriptor(
+            state, indexing, subscript
+        ):
+            # Guarded descriptor loads emit nested scf.if branches mixing TMA
+            # and pointer fallback loads, which breaks Triton's sm100
+            # PartitionLoops pass in warp-specialized loops.
+            return PointerIndexingStrategy().codegen_load(
+                state,
+                fake_tensor,
+                subscript,
+                extra_mask,
+                eviction_policy,
+                cache_modifier,
+            )
         dynamic_bounds = (
             self._extra_mask_dimension_bounds(
                 state, fake_tensor, subscript, for_store=False
@@ -3860,6 +3891,10 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             return PointerIndexingStrategy().codegen_store(
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
+        if warp_specialized and not is_whole_box_descriptor(state, indexing, subscript):
+            return PointerIndexingStrategy().codegen_store(
+                state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            )
         state.device_function.note_tma_store(warp_specialized=warp_specialized)
         if restores_itself:
             # Its copy from an earlier iteration may still be in flight.
@@ -3957,9 +3992,18 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         )
         if indexing.broadcasts_tile and not indexing.pad_overshoot():
             return fallback(op, state, fake_tensor, subscript, value, sem)
-        state.device_function.note_tma_store(
-            warp_specialized=_in_warp_specialized_loop(state)
+        warp_specialized = _in_warp_specialized_loop(state)
+        half_extrema = op in ("atomic_min", "atomic_max") and fake_tensor.dtype in (
+            torch.float16,
+            torch.bfloat16,
         )
+        if (
+            warp_specialized
+            and not half_extrema
+            and not is_whole_box_descriptor(state, indexing, subscript)
+        ):
+            return fallback(op, state, fake_tensor, subscript, value, sem)
+        state.device_function.note_tma_store(warp_specialized=warp_specialized)
         # A whole-box origin needs no guard, as for a store.
         guarded = not whole_box_descriptor(state, indexing, subscript)
         desc_arg = indexing.tensor_descriptor_arg(state)
@@ -3977,10 +4021,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         )
 
         def misaligned() -> ast.AST:
-            if op in ("atomic_min", "atomic_max") and fake_tensor.dtype in (
-                torch.float16,
-                torch.bfloat16,
-            ):
+            if half_extrema:
                 # Native TMA has half-precision extrema, Triton's pointer
                 # atomics do not. Only a live box ineligible for TMA fails.
                 message = f"{op} on {fake_tensor.dtype} requires a 16-byte-aligned descriptor address and nonnegative coordinates"
@@ -6310,7 +6351,9 @@ class BlockedSubscriptIndexing:
                                     _resolve_codegen_block_id(state, origin.block_id)
                                 )
                     if (index_ast := _subscript_index_ast(state, n)) is not None:
-                        offset = state.codegen.lift(index_ast, prefix="index").id
+                        offset = state.codegen.lift(
+                            index_ast, dce=True, prefix="index"
+                        ).id
                     else:
                         offset = state.device_function.literal_expr(k)
                     res.offsets.append(
@@ -6342,7 +6385,7 @@ class BlockedSubscriptIndexing:
                     res.offsets.append(
                         state.device_function.literal_expr(base.value)
                         if isinstance(base, ast.Constant)
-                        else state.codegen.lift(base, prefix="index").id
+                        else state.codegen.lift(base, dce=True, prefix="index").id
                     )
                     block_size = _resolve_configured_extent(
                         info.extent, state.device_function.config
