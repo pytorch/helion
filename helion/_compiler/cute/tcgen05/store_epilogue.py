@@ -1255,7 +1255,15 @@ def _codegen_cute_store_tcgen05_tile(
 
     # Every output reads the unchanged live stage. Only the final store
     # advances it, so no snapshot can be hoisted outside a persistent tile loop.
-    tcgen05_acc_stage_index_expr = f"{tcgen05_lifecycle.acc_consumer_state}.index"
+    acc_overlap_cols = tcgen05_lifecycle.acc_overlap_cols
+    acc_total_cols = tcgen05_lifecycle.acc_total_cols
+    acc_overlap_active = acc_overlap_cols > 0
+    tcgen05_acc_stage_index_expr = (
+        f"{tcgen05_lifecycle.acc_consumer_state}.phase"
+        if acc_overlap_active
+        else f"{tcgen05_lifecycle.acc_consumer_state}.index"
+    )
+    subtile_ord_var = "_tcgen05_ord" if acc_overlap_active else "_tcgen05_subtile"
 
     # Backstop for callers that bypass Config.normalize() validation;
     # see _tcgen05_epi_warp_count docstring and cute_plan.md.
@@ -6158,7 +6166,7 @@ def _codegen_cute_store_tcgen05_tile(
     # kernels increment this counter once per role-local tile; hybrid
     # output-edge kernels increment it only in the full-tile branch so SIMT
     # fallback edge tiles do not perturb the C-pipeline SMEM stage sequence.
-    tma_c_buffer_expr = "cutlass.Int32(_tcgen05_subtile)"
+    tma_c_buffer_expr = f"cutlass.Int32({subtile_ord_var})"
     # Each epilogue warp group owns ``c_stages_per_group`` consecutive stages
     # of the ring and cycles them with its own subtile counter (``_tcgen05_local``:
     # the group's subtiles per tile), continuous across tiles. The per-tile
@@ -6231,7 +6239,7 @@ def _codegen_cute_store_tcgen05_tile(
         else:
             tma_c_buffer_expr = (
                 f"{tcgen05_value.role_local_tile_counter} * "
-                f"cutlass.Int32({subtile_count}) + cutlass.Int32(_tcgen05_subtile)"
+                f"cutlass.Int32({subtile_count}) + cutlass.Int32({subtile_ord_var})"
             )
     simt_store_edge_coord_preloaded = simt_edge_only and bool(aux_steps_in_chain)
     staged_store_setup: list[str] = []
@@ -7219,7 +7227,19 @@ def _codegen_cute_store_tcgen05_tile(
             if (_prefer_rolled and _unroll_subtiles > 2)
             else "unroll_full=True"
         )
-        tma_store_subtile_loop_header = f"for _tcgen05_subtile in cutlass.range({subtile_count}, {subtile_unroll_arg}):\n"
+        tma_store_subtile_loop_header = (
+            (
+                f"assert cutlass.const_expr(({subtile_count} * {acc_overlap_cols}) % {acc_total_cols} == 0 "
+                f"and ({subtile_count} * {acc_overlap_cols} // {acc_total_cols}) >= 1)\n"
+                f"for _tcgen05_ord in cutlass.range({subtile_count}, unroll_full=True):\n"
+                f"    _tcgen05_subtile = ("
+                f"cutlass.Int32({subtile_count} - 1) - _tcgen05_ord "
+                f"if {tcgen05_acc_stage_index_expr} == cutlass.Int32(0) "
+                "else _tcgen05_ord)\n"
+            )
+            if acc_overlap_active
+            else f"for _tcgen05_subtile in cutlass.range({subtile_count}, {subtile_unroll_arg}):\n"
+        )
         tma_store_subtile_body_extra_indent = ""
     tma_store_subtile_loop_aux_prefix = (
         f"assert cutlass.const_expr({subtile_count} == {tcgen05_static_subtile_count})\n"
@@ -7283,7 +7303,7 @@ def _codegen_cute_store_tcgen05_tile(
     )
     tma_store_loop_first_subtile_acquire = (
         (
-            f"        if _tcgen05_subtile == 0 and "
+            f"        if {subtile_ord_var} == 0 and "
             f"{tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
             f"            {c_pipeline}.producer_acquire()\n"
         )
@@ -7302,15 +7322,15 @@ def _codegen_cute_store_tcgen05_tile(
             f"        if cutlass.const_expr({static_subtile_index} != 0) and "
             f"{epi_leader_predicate}:\n"
             f"            {c_pipeline}.producer_acquire()\n"
-            if static_subtile_loop
-            else f"        if _tcgen05_subtile != 0 and "
+            if static_subtile_loop and not acc_overlap_active
+            else f"        if {subtile_ord_var} != 0 and "
             f"{tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
             f"            {c_pipeline}.producer_acquire()\n"
         )
     )
     tma_store_loop_late_later_subtile_acquire = (
         (
-            f"        if _tcgen05_subtile != 0 and "
+            f"        if {subtile_ord_var} != 0 and "
             f"{tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
             f"            {c_pipeline}.producer_acquire()\n"
         )
@@ -7393,10 +7413,10 @@ def _codegen_cute_store_tcgen05_tile(
             or grouped_epilogue
         )
         else (
-            f"        if cutlass.const_expr(_tcgen05_subtile == 0):\n"
+            f"        if cutlass.const_expr({subtile_ord_var} == 0):\n"
             f"            {tcgen05_lifecycle.acc_pipeline}.consumer_wait({tcgen05_lifecycle.acc_consumer_state})\n"
-            if static_subtile_loop
-            else f"        if _tcgen05_subtile == 0:\n"
+            if static_subtile_loop and not acc_overlap_active
+            else f"        if {subtile_ord_var} == 0:\n"
             f"            {tcgen05_lifecycle.acc_pipeline}.consumer_wait({tcgen05_lifecycle.acc_consumer_state})\n"
         )
     )
@@ -7544,19 +7564,30 @@ def _codegen_cute_store_tcgen05_tile(
         # The final fanout store owns release, after every output's TMEM read.
         # The one-tile epilogue's TMEM free follows the subtile loop
         # (``epilogue_tmem_free_src``), not this release.
+        acc_release_idx = (
+            f"({subtile_count} * {acc_overlap_cols} // {acc_total_cols}) - 1"
+            if acc_overlap_active
+            else f"{subtile_count} - 1"
+        )
         acc_release = (
             ""
             if not is_final_store or grouped_epilogue
             else (
-                f"        if cutlass.const_expr(_tcgen05_subtile == {subtile_count} - 1):\n"
+                f"        if cutlass.const_expr({subtile_ord_var} == {acc_release_idx}):\n"
                 f"            cute.arch.fence_view_async_tmem_load()\n"
                 f"            with cute.arch.elect_one():\n"
                 f"                {tcgen05_acc_pipeline}.consumer_release({tcgen05_acc_consumer_state})\n"
-                if static_subtile_loop
-                else f"        if _tcgen05_subtile == {subtile_count} - 1:\n"
+                if static_subtile_loop and not acc_overlap_active
+                else f"        if {subtile_ord_var} == {acc_release_idx}:\n"
                 f"            cute.arch.fence_view_async_tmem_load()\n"
                 f"            with cute.arch.elect_one():\n"
                 f"                {tcgen05_acc_pipeline}.consumer_release({tcgen05_acc_consumer_state})\n"
+                + (
+                    f"        if {subtile_ord_var} == {subtile_count} - 1:\n"
+                    "            cute.arch.fence_view_async_tmem_load()\n"
+                    if acc_overlap_active
+                    else ""
+                )
             )
         )
         pre_wait_aux = (

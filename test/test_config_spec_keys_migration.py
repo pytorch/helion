@@ -209,7 +209,8 @@ _BASE_VALID_KEYS = """
     pallas_worklist_grouping pid_type prefetch_indexing range_flattens
     range_multi_buffers range_num_stages range_unroll_factors
     range_warp_specializes reduction_fusion
-    reduction_loops static_ranges store_cache_modifiers tcgen05_ab_stages
+    reduction_loops static_ranges store_cache_modifiers tcgen05_a_source
+    tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
     tcgen05_aux_prefetch_subtiles tcgen05_aux_stages tcgen05_batch_raster
@@ -429,7 +430,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     pallas_pre_broadcast pallas_use_low_level_scheduler
     pallas_worklist_bucket_rows
     pallas_worklist_buffer_count pallas_worklist_grouping
-    prefetch_indexing store_cache_modifiers tcgen05_ab_stages
+    prefetch_indexing store_cache_modifiers tcgen05_a_source tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist
     tcgen05_aux_load_mode tcgen05_aux_load_placement tcgen05_aux_prefetch_subtiles
@@ -723,7 +724,8 @@ _BASE_CUTE_ACCEPTED = """
     l2_groupings load_eviction_policies loop_orders maxnreg num_sm_multiplier
     num_stages num_threads num_warps pallas_internal_scratch pid_type range_flattens
     range_multi_buffers range_num_stages range_unroll_factors range_warp_specializes
-    reduction_fusion reduction_loops static_ranges tcgen05_ab_stages
+    reduction_fusion reduction_loops static_ranges tcgen05_a_source
+    tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
     tcgen05_aux_prefetch_subtiles tcgen05_aux_stages tcgen05_batch_raster

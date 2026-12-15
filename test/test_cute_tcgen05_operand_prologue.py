@@ -15,6 +15,7 @@ from helion._compiler.cute.pipeline_smem import prologue_extra_smem_bytes
 from helion._compiler.cute.tcgen05.operand_prologue import prologue_register_budget
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import smem
+from helion._compiler.cute.tcgen05_config import surface as tc_surface
 from helion._compiler.cute.tcgen05_config.seeds import _prologue_seed_configs
 from helion._compiler.device_ir import RootGraphInfo
 from helion._testing import TestCase
@@ -1234,7 +1235,26 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             ast.parse(c2)
             self.assertNotIn(").to(cutlass.BFloat16).to(cutlass.Float32)", c2)
 
-            # 3. Swapped decode M=1 fp32 cast seeds 1-CTA cluster split-K.
+            # 3. K-major fp32 cast prologue seeds TMA-fp32 -> TMEM-A.
+            bk3 = cpu_bind(
+                _fp32_cast_mm,
+                (
+                    torch.empty((8192, 4096), dtype=torch.float32),
+                    torch.empty((512, 4096), dtype=torch.bfloat16),
+                ),
+            )
+            tmem_seeds = [
+                s
+                for s in bk3.config_spec.compiler_seed_configs
+                if s.config.get("tcgen05_a_source") == "tmem"
+            ]
+            self.assertTrue(tmem_seeds)
+            c3 = bk3.to_code(tmem_seeds[0])
+            ast.parse(c3)
+            self.assertIn("cute.nvgpu.tcgen05.make_tmem_copy", c3)
+            self.assertIn("cutlass.Float32", c3)
+
+            # 4. Swapped decode M=1 fp32 cast seeds 1-CTA cluster split-K.
             bk4 = cpu_bind(
                 _fp32_cast_mm,
                 (
@@ -1764,6 +1784,24 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             code_sw = bk_sw.to_code(bk_sw.config_spec.compiler_seed_configs[0])
             ast.parse(code_sw)
             self.assertIn("OperandMajorMode.MN", code_sw)
+            self.assertNotIn(
+                "tcgen05_a_source",
+                tc_surface.optional_fragments(
+                    bk_sw.config_spec.tcgen05, for_search=True
+                ),
+            )
+            self.assertFalse(
+                any(
+                    s.config.get("tcgen05_a_source") == "tmem"
+                    for s in bk_sw.config_spec.compiler_seed_configs
+                )
+            )
+            bad_tmem_sw = dict(bk_sw.config_spec.compiler_seed_configs[0].config)
+            bad_tmem_sw["tcgen05_a_source"] = "tmem"
+            with self.assertRaises(InvalidConfig):
+                bk_sw.config_spec.normalize(dict(bad_tmem_sw), _fix_invalid=False)
+            bk_sw.config_spec.normalize(bad_tmem_sw, _fix_invalid=True)
+            self.assertEqual(bad_tmem_sw["tcgen05_a_source"], "smem")
 
             # 2d. Skinny-M (M=16) MN-major bf16 A stays compact_tma so swap_ab
             # stays enabled and emits tcgen05.
@@ -2227,6 +2265,97 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                 ),
             )
             self.assertFalse(bk_asym.config_spec.tcgen05.prologue_active)
+
+    def test_compact_tma_tmem_a_and_swapped_tmem_splitk_cpu(self) -> None:
+        """CPU codegen + ConfigGeneration seed-survival checks for:
+        1. K-major compact_tma (int8 -> bf16) -> TMEM-A + CLC survival;
+        2. Swapped decode (M=16) and B-side widening (M=128) fp32 -> bf16
+           TMEM-A + 1-CTA cluster split-K (M=48/96 stay plain, not stranded)."""
+
+        @helion.kernel(static_shapes=True)
+        def _int8_cast_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            _, n = w.size()
+            out = torch.empty([m, n], dtype=w.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk].to(w.dtype), w[tk, tn])
+                out[tm, tn] = acc.to(w.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def _weight_cast_nk(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n, _ = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].to(x.dtype).T)
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        with gb300_target():
+            # 1. K-major compact_tma (int8 -> bf16) -> TMEM-A + CLC seed survival.
+            bk1 = cpu_bind(
+                _int8_cast_mm,
+                (
+                    torch.empty((8192, 4096), dtype=torch.int8),
+                    torch.empty((4096, 4096), dtype=torch.bfloat16),
+                ),
+            )
+            pairs1 = ConfigGeneration(bk1.config_spec).seed_flat_config_pairs()
+            clc_tmem1 = [
+                c
+                for _, c in pairs1
+                if c.config.get("tcgen05_a_source") == "tmem"
+                and c.config.get("tcgen05_persistence_model") == "clc_persistent"
+            ]
+            self.assertTrue(clc_tmem1)
+            c1 = bk1.to_code(clc_tmem1[0])
+            ast.parse(c1)
+            self.assertIn("alloc_smem(cutlass.Int8", c1)
+            self.assertIn("cute.nvgpu.tcgen05.make_tmem_copy", c1)
+            self.assertIn("tcgen05_tmem_a_pipe", c1)
+
+            # 2. Swapped M=16 & B-side widening M in (64, 128) fp32 -> bf16 TMEM-A + cluster split-K.
+            for m_val, k_val, max_ab in ((16, 4096, 6), (64, 4096, 4), (128, 4096, 3)):
+                bk2 = cpu_bind(
+                    _weight_cast_nk,
+                    (
+                        torch.empty((m_val, k_val), dtype=torch.bfloat16),
+                        torch.empty((4096, k_val), dtype=torch.float32),
+                    ),
+                )
+                self.assertTrue(bk2.config_spec.tcgen05.swap_ab)
+                dc2 = bk2.config_spec.default_config()
+                self.assertEqual(dc2.config.get("tcgen05_a_source"), "tmem")
+                self.assertTrue(dc2.config.get("tcgen05_split_k_cluster"))
+                self.assertLessEqual(dc2.config["tcgen05_ab_stages"], max_ab)
+                c2 = bk2.to_code(dc2)
+                ast.parse(c2)
+                self.assertIn("if _ta_kt > tcgen05_split_k_tile_begin:", c2)
+                self.assertIn("cute.nvgpu.tcgen05.make_tmem_copy", c2)
+            # Non-power-of-two M in (33..127) (e.g. M=48, M=96) stays unswapped.
+            for m_plain in (48, 96):
+                bk2p = cpu_bind(
+                    _weight_cast_nk,
+                    (
+                        torch.empty((m_plain, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float32),
+                    ),
+                )
+                self.assertFalse(bk2p.config_spec.tcgen05.swap_ab)
+            # Rank-2 row-major B keeps plain orientation (M-major swapped A is batched-only).
+            bk2r = cpu_bind(
+                k_gelu_a,
+                (
+                    torch.empty((16, 2048), dtype=torch.bfloat16),
+                    torch.empty((2048, 2048), dtype=torch.bfloat16),
+                ),
+            )
+            self.assertFalse(bk2r.config_spec.tcgen05.swap_ab)
 
 
 if __name__ == "__main__":

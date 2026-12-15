@@ -130,6 +130,11 @@ from ..tcgen05.knobs import epi_warp_groups_knob
 from ..tcgen05.knobs import epi_warps_knob
 from ..tcgen05.knobs import epilogue_layout_knob
 from ..tcgen05.knobs import non_bool_int_knob
+from ..tcgen05.tmem_a_xform import tcgen05_tmem_a_admitted
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CHOICES
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_A_SOURCE_SMEM
+from ..tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_BEFORE_SUBTILE_LOOP
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
@@ -8417,6 +8422,9 @@ def _projected_ab_stages(
         bk=bk,
         cluster_m=cluster_m,
         cluster_n=cluster_n,
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
         split_k_cluster_splits=_prologue_split_k_cluster_splits(state, config),
     )
     return min(ab_stages, fit_max) if fit_max > 0 else 3
@@ -9070,6 +9078,9 @@ def _validate_direct_entry_ab_stage_envelope(
                 bk=cast("int", block_sizes[k_index]),
                 cluster_m=cluster_m,
                 cluster_n=cluster_n,
+                a_source_tmem=(
+                    config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+                ),
                 split_k_cluster_splits=_prologue_split_k_cluster_splits(state, config),
             )
             if fit_max > 0 and ab_stages <= fit_max:
@@ -10984,6 +10995,64 @@ def _prologue_wide_n_allowed(
     )
 
 
+def _tmem_a_admitted_for_state(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    a_source: object,
+    bm: int,
+    bn: int,
+    bk: int,
+    cm: int,
+    cn: int,
+) -> bool:
+    """Check TMEM-A admission against ``state`` and ``config`` for one tile."""
+    ext = state.matmul_compile_time_static_extents
+    m_dim = ext[0] if ext is not None else None
+    n_dim = ext[1] if ext is not None else None
+    k_dim = ext[2] if ext is not None else None
+    acc = config.get("tcgen05_acc_stages", 2)
+    aux_pf = config.get("tcgen05_aux_prefetch_subtiles", 0)
+    if (
+        state.matmul_input_dtype is None
+        or not isinstance(acc, int)
+        or not isinstance(aux_pf, int)
+    ):
+        return False
+    return tcgen05_tmem_a_admitted(
+        a_source=a_source,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=cm,
+        cluster_n=cn,
+        input_dtype_bytes=state.matmul_input_dtype.itemsize,
+        m_size=m_dim if isinstance(m_dim, int) else None,
+        n_size=n_dim if isinstance(n_dim, int) else None,
+        k_size=k_dim if isinstance(k_dim, int) else None,
+        acc_stages=acc,
+        prologue_side=state.prologue_side,
+        prologue_raw_mode=state.prologue_raw_mode,
+        prologue_is_mn_major=state.prologue_is_mn_major,
+        has_side_2d=bool(state.prologue_side_2d_modes),
+        prologue_is_batched=state.prologue_is_batched,
+        has_group_vecs=state.prologue_has_group_vecs,
+        has_compact_side_2d=any(m != "sw128" for m in state.prologue_side_2d_modes),
+        has_side_store=state.prologue_has_side_store,
+        is_packed_int4=state.prologue_is_packed_int4,
+        primary_tma_aligned=state.prologue_primary_tma_aligned,
+        c_store_mode=config.get(
+            TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
+        ),
+        epilogue_layout=config.get("tcgen05_epilogue_layout", "normal"),
+        aux_prefetch_subtiles=aux_pf,
+        use_tma_store_epilogue=state.prologue_tma_store_available,
+        static_full_tiles=(isinstance(m_dim, int) and m_dim % bm == 0),
+        swapped_prologue=state.swap_ab,
+        cluster_split_k=bool(config.get(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY)),
+    )
+
+
 def _normalize_prologue_config(
     state: CuteTcgen05Config,
     config: dict[str, object],
@@ -10995,7 +11064,8 @@ def _normalize_prologue_config(
 
     Non-persistent (``pid_type`` in ``('flat', 'xyz')``) configs are left alone
     so shapes that allow non-persistent grids fall back cleanly outside the
-    prologue path.
+    prologue path; explicit ``tcgen05_a_source='tmem'`` is still rejected
+    whenever no persistent operand-A prologue runs.
     """
     effective_pid = config.get("pid_type", state.allowed_pid_types[0])
     if (
@@ -11003,6 +11073,14 @@ def _normalize_prologue_config(
         or effective_pid in ("flat", "xyz")
         or config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA
     ):
+        raw_a_src = config.get(TCGEN05_A_SOURCE_CONFIG_KEY)
+        if raw_a_src is not None and raw_a_src != TCGEN05_A_SOURCE_SMEM:
+            if fix_invalid:
+                config[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
+            else:
+                raise InvalidConfig(
+                    "tcgen05_a_source='tmem' requires a persistent operand-A prologue"
+                )
         return
 
     view = facts._matmul_config_view(state, config)
@@ -11043,6 +11121,12 @@ def _normalize_prologue_config(
             config["tcgen05_cluster_n"] = 1
         if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two":
             config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+
+    def _fallback_to_flat() -> None:
+        config["pid_type"] = "flat"
+        _demote_to_one_cta()
+        if TCGEN05_A_SOURCE_CONFIG_KEY in config:
+            config[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
 
     # Enforce the operand-prologue tile and cluster envelope up front (before
     # TMEM-A admission, wide-N checks, and SMEM stage budgeting) so sampled
@@ -11220,8 +11304,7 @@ def _normalize_prologue_config(
                                 break
                         if not repaired_bk:
                             if "flat" in state.allowed_pid_types:
-                                config["pid_type"] = "flat"
-                                _demote_to_one_cta()
+                                _fallback_to_flat()
                                 return
                             raise InvalidConfig(
                                 f"operand prologues require block_k in (64, 128) (got {v_bk})"
@@ -11231,6 +11314,62 @@ def _normalize_prologue_config(
                             f"operand prologues require block_k in (64, 128) dividing K (got block_k={v_bk}, K={v_k_dim})"
                         )
         view = facts._matmul_config_view(state, config)
+
+    raw_a_source = config.get(TCGEN05_A_SOURCE_CONFIG_KEY)
+    use_tmem_a = False
+    if raw_a_source == TCGEN05_A_SOURCE_TMEM:
+        if view is not None and state.matmul_input_dtype is not None:
+            blocks_t, mi_t, ni_t, ki_t = view
+            bm_t, bn_t, bk_t = blocks_t[mi_t], blocks_t[ni_t], blocks_t[ki_t]
+            cm_t = config.get("tcgen05_cluster_m", 1)
+            cn_t = config.get("tcgen05_cluster_n", 1)
+            if (
+                isinstance(bm_t, int)
+                and isinstance(bn_t, int)
+                and isinstance(bk_t, int)
+                and isinstance(cm_t, int)
+                and isinstance(cn_t, int)
+            ):
+                if cm_t == 1 and bm_t == 128 and cn_t != 1 and fix_invalid:
+                    cn_t = 1
+                    if "tcgen05_cluster_n" in config:
+                        config["tcgen05_cluster_n"] = 1
+                use_tmem_a = _tmem_a_admitted_for_state(
+                    state,
+                    config,
+                    a_source=raw_a_source,
+                    bm=bm_t,
+                    bn=bn_t,
+                    bk=bk_t,
+                    cm=cm_t,
+                    cn=cn_t,
+                )
+        if not use_tmem_a:
+            if fix_invalid:
+                config[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
+            else:
+                raise InvalidConfig(
+                    "tcgen05_a_source='tmem' is not admitted for this shape/config"
+                )
+        elif (
+            TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY in config
+            and config[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] != 4
+        ):
+            if fix_invalid:
+                config[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = 4
+            else:
+                raise InvalidConfig(
+                    "tcgen05_a_source='tmem' requires tcgen05_prologue_xform_warps=4"
+                )
+    elif raw_a_source is not None and raw_a_source not in TCGEN05_A_SOURCE_CHOICES:
+        if fix_invalid:
+            config[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
+        else:
+            raise InvalidConfig(
+                f"{TCGEN05_A_SOURCE_CONFIG_KEY} must be in "
+                f"{TCGEN05_A_SOURCE_CHOICES} (got {raw_a_source!r})"
+            )
+
     fixed_knobs: list[tuple[str, object]] = [
         ("tcgen05_epi_warp_groups", 1),
         ("tcgen05_warp_spec_store_warps", 0),
@@ -11243,6 +11382,12 @@ def _normalize_prologue_config(
         (TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL),
         (TILE_N_KEY, 0),
     ]
+    tmem_a_cluster_split_k = (
+        use_tmem_a
+        and state.swap_ab
+        and config.get("tcgen05_cluster_m", 1) == 1
+        and tcgen05_cluster_split_k_one_cta(config)
+    )
     two_cta_split_k_ok = False
     if (
         config.get("tcgen05_cluster_m", 1) == 2
@@ -11271,6 +11416,7 @@ def _normalize_prologue_config(
         )
     if (
         state.prologue_is_batched
+        or (use_tmem_a and not tmem_a_cluster_split_k)
         or (config.get("tcgen05_cluster_m", 1) != 1 and not two_cta_split_k_ok)
         or config.get("tcgen05_cluster_n", 1) != 1
         or config.get("tcgen05_strategy", "role_local_monolithic")
@@ -11303,7 +11449,6 @@ def _normalize_prologue_config(
                 f"{TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY} must be in "
                 f"{xw_choices} (got {xw!r})"
             )
-    view = facts._matmul_config_view(state, config)
     if view is not None:
         blocks, mi, ni, ki = view
         bm, bn, bk = blocks[mi], blocks[ni], blocks[ki]
@@ -11350,9 +11495,12 @@ def _normalize_prologue_config(
                     split_k_cluster_splits=_prologue_split_k_cluster_splits(
                         state, config
                     ),
+                    a_source_tmem=use_tmem_a,
                 )
 
             cur_bm = bm
+            orig_bn = bn
+            orig_bk = bk
             cur_cm = cm
             cur_cn = cn
             cap = _stage_cap(cur_bm, bn, bk, cur_cm, cur_cn)
@@ -11379,10 +11527,31 @@ def _normalize_prologue_config(
                         cur_cm = 1
                         cur_cn = 1
                         cap = _stage_cap(cur_bm, bn, bk, cur_cm, cur_cn)
+                # Re-verify TMEM-A if tile shrink changed bm/bn/bk/cluster so
+                # repair never leaves a TMEM-A SMEM budget on a tile codegen refuses.
+                if use_tmem_a and (
+                    cur_bm != bm
+                    or bn != orig_bn
+                    or bk != orig_bk
+                    or cur_cm != cm
+                    or cur_cn != cn
+                ):
+                    if not _tmem_a_admitted_for_state(
+                        state,
+                        config,
+                        a_source=TCGEN05_A_SOURCE_TMEM,
+                        bm=cur_bm,
+                        bn=bn,
+                        bk=bk,
+                        cm=cur_cm,
+                        cn=cur_cn,
+                    ):
+                        use_tmem_a = False
+                        config[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
+                        cap = _stage_cap(cur_bm, bn, bk, cur_cm, cur_cn)
                 if cap < 2:
                     if "flat" in state.allowed_pid_types:
-                        config["pid_type"] = "flat"
-                        _demote_to_one_cta()
+                        _fallback_to_flat()
                         return
                     raise InvalidConfig(
                         f"operand prologues require tcgen05_ab_stages >= 2 (SMEM fits only {cap})"

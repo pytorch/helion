@@ -44,7 +44,6 @@ from ...compile_environment import FixedBlockSizeSource
 from ...host_function import HostFunction
 from ...indexing_strategy import exact_tile_block_ids
 from ...inductor_lowering import PointwiseLowering
-from ..input_view_layout import input_view_copy_facts
 from ..memory_ops import tensor_has_specialized_base_alignment
 from ..register_loads import host_load_is_readonly
 from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
@@ -205,6 +204,8 @@ def _tensor_is_16b_aligned(env: CompileEnvironment, tensor: torch.Tensor) -> boo
             if isinstance(rt, torch.Tensor) and not isinstance(rt, FakeTensor):
                 return (rt.data_ptr() % 16) == 0
         return False
+    from ..input_view_layout import input_view_copy_facts
+
     if input_view_copy_facts(env, tensor) is not None:
         return True
     if not env.bound_runtime_input_specialization_results:
@@ -441,6 +442,7 @@ class OperandPrologueMatch:
     paired_k: PairedKSlotSpec | None = None
     side_store: PrologueSideStore | None = None
     tma_shifted: TmaShiftedSpec | None = None
+    primary_tma_aligned: bool = True
 
     @property
     def raw_dtype(self) -> torch.dtype:
@@ -2119,6 +2121,7 @@ def match_tma_shifted_prologue(
         batch_block_ids=(),
         batch_sizes=(),
         tma_shifted=tma_shifted_spec,
+        primary_tma_aligned=False,
     )
 
 
@@ -2240,6 +2243,7 @@ def match_operand_prologue(
             batch_block_ids=(),
             batch_sizes=(),
             row_gather=rg_spec,
+            primary_tma_aligned=False,
         )
 
     # Check optional packed 4-bit nibble unpack (stack([lo, hi], dim=1/2).reshape).
@@ -2879,6 +2883,7 @@ def match_operand_prologue(
         fast_int8_bf16_scale=fast_i8_scale,
         row_gather=rg_spec_opt,
         side_store=side_store,
+        primary_tma_aligned=_tensor_is_16b_aligned(env, primary.tensor),
     )
 
 

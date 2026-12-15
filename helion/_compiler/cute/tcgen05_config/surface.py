@@ -85,6 +85,9 @@ from ..strategies import Tcgen05LayoutStrategy
 from ..strategies import Tcgen05PersistenceModel
 from ..strategies import Tcgen05Strategy
 from ..strategies import derive_persistence_model_from_pid_type
+from ..tcgen05.tmem_a_xform import tmem_a_prologue_eligible
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CHOICES
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
@@ -1787,6 +1790,22 @@ def narrow_autotune_to_validated_configs(
     )
 
 
+def tmem_a_state_eligible(state: CuteTcgen05Config) -> bool:
+    """Whether ``state``'s prologue shape/layout properties can use Blackwell TMEM-A."""
+    return tmem_a_prologue_eligible(
+        prologue_side=state.prologue_side,
+        prologue_raw_mode=state.prologue_raw_mode,
+        prologue_is_mn_major=state.prologue_is_mn_major,
+        has_side_2d=bool(state.prologue_side_2d_modes),
+        prologue_is_batched=state.prologue_is_batched,
+        has_group_vecs=state.prologue_has_group_vecs,
+        has_compact_side_2d=any(m != "sw128" for m in state.prologue_side_2d_modes),
+        has_side_store=state.prologue_has_side_store,
+        is_packed_int4=state.prologue_is_packed_int4,
+        primary_tma_aligned=state.prologue_primary_tma_aligned,
+    )
+
+
 def _tma_shifted_prologue(state: CuteTcgen05Config) -> bool:
     """Whether ``state`` is a ``tma_shifted`` unaligned-A operand prologue."""
     return state.prologue_active and state.prologue_raw_mode == "tma_shifted"
@@ -2026,6 +2045,14 @@ def optional_fragments(
             TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES,
             search_choices=xw_search_choices,
         )
+        tmem_a_surface = not for_search or (
+            tmem_a_state_eligible(state)
+            and (state.prologue_tma_store_available or state.swap_ab)
+        )
+        if tmem_a_surface:
+            fragments[TCGEN05_A_SOURCE_CONFIG_KEY] = EnumFragment(
+                TCGEN05_A_SOURCE_CHOICES
+            )
     if not for_search or state.member_major_offered:
         # A members loop that stacks its members into one MMA may run
         # member-major tiles instead (``CuteTcgen05Config.member_major_tiles``).

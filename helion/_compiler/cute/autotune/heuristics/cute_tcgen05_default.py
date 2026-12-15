@@ -58,6 +58,8 @@ from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
 from ...tcgen05_config import surface
 from ...tcgen05_config.knobs import long_n_sweep_l2_grouping
+from ...tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ...tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
 from ...tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
@@ -1370,14 +1372,31 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         ):
             pro_seeds = seeds._prologue_seed_configs(state)
             if pro_seeds:
-                pref = next(
-                    (
-                        s
-                        for s in pro_seeds
-                        if s.config.get("block_sizes") == [256, 256, 64]
-                    ),
-                    pro_seeds[0],
+                pref = (
+                    next(
+                        (
+                            s
+                            for s in pro_seeds
+                            if s.config.get("block_sizes") == [256, 256, 64]
+                            and s.config.get(TCGEN05_A_SOURCE_CONFIG_KEY)
+                            == TCGEN05_A_SOURCE_TMEM
+                            and s.config.get("tcgen05_persistence_model")
+                            == "clc_persistent"
+                        ),
+                        None,
+                    )
+                    if state.prologue_raw_mode == "compact_tma"
+                    else None
                 )
+                if pref is None:
+                    pref = next(
+                        (
+                            s
+                            for s in pro_seeds
+                            if s.config.get("block_sizes") == [256, 256, 64]
+                        ),
+                        pro_seeds[0],
+                    )
                 return Config(**_promoted_values(pref))
         unit_n = seeds.batched_unit_n_seed_configs(state)
         if unit_n:

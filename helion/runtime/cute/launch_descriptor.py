@@ -454,6 +454,10 @@ def _compiled_dtypes(
                     named.append(
                         (s_entry.get("arg_idx"), s_entry.get("raw_dtype") or operands)
                     )
+                for kv_entry in cast(
+                    "Sequence[dict[str, object]]", plan.get("prologue_a_kvecs") or ()
+                ):
+                    named.append((kv_entry.get("arg_idx"), operands))
             # a members loop's own operands: its B tensors
             # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``),
             # plus 2-CTA dual-B's second B tensor (``rhs2_idx``).

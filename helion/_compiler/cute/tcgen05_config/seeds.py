@@ -64,6 +64,9 @@ from ..strategies import Tcgen05Strategy
 from ..target_facts import resident_clusters
 from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_A_SOURCE_SMEM
+from ..tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_TALL_L2_GROUPINGS
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_TALL_PAIR_ROWS
@@ -6878,6 +6881,7 @@ def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Confi
     bm = bm_choices[0]
     base_tiles = max(1, (m // bm) * max(1, -(-n // bn)))
 
+    tmem_a_eligible = surface.tmem_a_state_eligible(state)
     rasters: tuple[str | None, ...] = (
         ("batch_fastest", "batch_slowest") if state.prologue_is_batched else (None,)
     )
@@ -6896,51 +6900,77 @@ def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Confi
             for cand_bm in bm_choices:
                 cluster_opts = (True, False) if sp > 1 else (False,)
                 for sk_cluster in cluster_opts:
-                    ab = smem.max_ab_stages_that_fit(
-                        state,
-                        bm=cand_bm,
-                        bn=bn,
-                        bk=cand_bk,
-                        cluster_m=1,
-                        split_k_cluster_splits=(sp if sk_cluster else 1),
+                    cand_k_tmem = (
+                        tmem_a_eligible
+                        and cand_bk == 64
+                        and cand_bm == 128
+                        and (sk_cluster or sp == 1)
                     )
-                    if ab < 2:
-                        continue
-                    for raster in rasters:
-                        for xw in (8, 4):
-                            cfg = dict(base)
-                            blocks = list(base_blocks)
-                            if m_idx is not None:
-                                blocks[m_idx] = cand_bm
-                            if n_idx is not None:
-                                blocks[n_idx] = bn
-                            if k_idx is not None:
-                                blocks[k_idx] = cand_bk
-                            cfg["block_sizes"] = blocks
-                            cfg["pid_type"] = pref_pid
-                            cfg["tcgen05_strategy"] = "role_local_monolithic"
-                            cfg["tcgen05_persistence_model"] = "static_persistent"
-                            cfg["tcgen05_flat_role_coordinates"] = False
-                            cfg["tcgen05_cluster_m"] = 1
-                            cfg["tcgen05_cluster_n"] = 1
-                            cfg["tcgen05_ab_stages"] = ab
-                            cfg["tcgen05_c_stages"] = 2
-                            cfg[TCGEN05_SPLIT_K_CONFIG_KEY] = sp
-                            cfg[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = sk_cluster
-                            cfg[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = xw
-                            if raster is not None:
-                                cfg[TCGEN05_BATCH_RASTER_CONFIG_KEY] = raster
-                            try:
-                                state.config_spec.normalize(cfg)
-                                if cfg.get("pid_type") == "flat":
+                    a_sources: tuple[str, ...] = (
+                        (TCGEN05_A_SOURCE_TMEM, TCGEN05_A_SOURCE_SMEM)
+                        if cand_k_tmem
+                        else (TCGEN05_A_SOURCE_SMEM,)
+                    )
+                    for a_src in a_sources:
+                        is_tmem = a_src == TCGEN05_A_SOURCE_TMEM
+                        ab = smem.max_ab_stages_that_fit(
+                            state,
+                            bm=cand_bm,
+                            bn=bn,
+                            bk=cand_bk,
+                            cluster_m=1,
+                            a_source_tmem=is_tmem,
+                            split_k_cluster_splits=(sp if sk_cluster else 1),
+                        )
+                        if ab < 2:
+                            continue
+                        xw_opts = (4,) if is_tmem else (8, 4)
+                        for xw in xw_opts:
+                            for raster in rasters:
+                                cfg = dict(base)
+                                blocks = list(base_blocks)
+                                if m_idx is not None:
+                                    blocks[m_idx] = cand_bm
+                                if n_idx is not None:
+                                    blocks[n_idx] = bn
+                                if k_idx is not None:
+                                    blocks[k_idx] = cand_bk
+                                cfg["block_sizes"] = blocks
+                                cfg["pid_type"] = pref_pid
+                                cfg["tcgen05_strategy"] = "role_local_monolithic"
+                                cfg["tcgen05_persistence_model"] = "static_persistent"
+                                cfg["tcgen05_warp_spec_scheduler_warps"] = 0
+                                cfg["tcgen05_flat_role_coordinates"] = False
+                                cfg["tcgen05_cluster_m"] = 1
+                                cfg["tcgen05_cluster_n"] = 1
+                                cfg["tcgen05_cta_group"] = "auto"
+                                cfg["tcgen05_ab_stages"] = ab
+                                cfg["tcgen05_acc_stages"] = 2
+                                cfg["tcgen05_c_stages"] = 2
+                                if raster is not None:
+                                    cfg["tcgen05_batch_raster"] = raster
+                                cfg[TCGEN05_SPLIT_K_CONFIG_KEY] = sp
+                                cfg[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = sk_cluster
+                                cfg[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = xw
+                                if TCGEN05_A_SOURCE_CONFIG_KEY in cfg or is_tmem:
+                                    cfg[TCGEN05_A_SOURCE_CONFIG_KEY] = a_src
+                                try:
+                                    state.config_spec.normalize(cfg)
+                                    if cfg.get("pid_type") == "flat":
+                                        continue
+                                    if (
+                                        is_tmem
+                                        and cfg.get(TCGEN05_A_SOURCE_CONFIG_KEY)
+                                        != TCGEN05_A_SOURCE_TMEM
+                                    ):
+                                        continue
+                                    norm = Config.from_dict(cfg)
+                                except InvalidConfig:
                                     continue
-                                norm = Config.from_dict(cfg)
-                            except InvalidConfig:
-                                continue
-                            key = repr(norm)
-                            if key not in seen:
-                                seen.add(key)
-                                out.append(norm)
+                                key = repr(norm)
+                                if key not in seen:
+                                    seen.add(key)
+                                    out.append(norm)
     return out
 
 
@@ -7082,6 +7112,8 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             cfg["tcgen05_cta_group"] = "auto"
             cfg["tcgen05_ab_stages"] = ab
             cfg["tcgen05_c_stages"] = 2
+            if TCGEN05_A_SOURCE_CONFIG_KEY in cfg:
+                cfg[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
             if raster is not None:
                 cfg["tcgen05_batch_raster"] = raster
             if bn == 512:
@@ -7228,6 +7260,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     if key_ts not in seen:
                         seen.add(key_ts)
                         out.append(norm_ts)
+    tmem_extra: list[Config] = []
     ext_t = state.matmul_compile_time_static_extents
     m_dim_t = ext_t[0] if ext_t is not None else None
     n_dim_t = ext_t[1] if ext_t is not None else None
@@ -7318,6 +7351,144 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     if sk_key not in seen:
                         seen.add(sk_key)
                         out.append(sk_norm)
+    if (
+        surface.tmem_a_state_eligible(state)
+        and state.prologue_tma_store_available
+        and state.matmul_input_dtype is not None
+        and state.matmul_input_dtype.itemsize == 2
+        and isinstance(m_dim_t, int)
+        and m_dim_t % 256 == 0
+        and isinstance(n_dim_t, int)
+        and isinstance(k_dim_t, int)
+        and k_dim_t >= 64
+        and k_dim_t % 64 == 0
+        and bk == 64
+        and m_hi >= 256
+    ):
+        for bn_t in (256, 128):
+            if bn_t > n_hi or bn_t < n_lo or n_dim_t % bn_t != 0:
+                continue
+            ab_t = smem.max_ab_stages_that_fit(
+                state,
+                bm=256,
+                bn=bn_t,
+                bk=64,
+                cluster_m=2,
+                cluster_n=1,
+                a_source_tmem=True,
+            )
+            if ab_t < 2:
+                continue
+            tmem_blocks = list(base_blocks)
+            if m_idx is not None:
+                tmem_blocks[m_idx] = 256
+            if n_idx is not None:
+                tmem_blocks[n_idx] = bn_t
+            if k_idx is not None:
+                tmem_blocks[k_idx] = 64
+            tmem_base = dict(base)
+            tmem_base.update(
+                {
+                    "block_sizes": tmem_blocks,
+                    "pid_type": facts._preferred_persistent_pid_type(state)
+                    or "persistent_interleaved",
+                    "tcgen05_cluster_m": 2,
+                    "tcgen05_cluster_n": 1,
+                    "tcgen05_cta_group": "auto",
+                    "tcgen05_ab_stages": ab_t,
+                    "tcgen05_acc_stages": 2,
+                    "tcgen05_c_stages": 2,
+                    "tcgen05_flat_role_coordinates": False,
+                    "tcgen05_persistence_model": "static_persistent",
+                    "tcgen05_strategy": "role_local_monolithic",
+                    "tcgen05_warp_spec_scheduler_warps": 0,
+                    TCGEN05_A_SOURCE_CONFIG_KEY: TCGEN05_A_SOURCE_TMEM,
+                    TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY: 4,
+                }
+            )
+            if state.aux_loads_on_every_store:
+                tmem_base["tcgen05_aux_load_placement"] = "pre_acc_wait"
+            clc_ov = {
+                "tcgen05_persistence_model": "clc_persistent",
+                "tcgen05_strategy": "role_local_with_scheduler",
+                "tcgen05_warp_spec_scheduler_warps": 1,
+            }
+            ab_c4 = (
+                max(2, ab_t - 1) if state.prologue_raw_mode == "compact_tma" else ab_t
+            )
+            if state.prologue_raw_mode == "compact_tma":
+                variants: list[dict[str, object]] = [
+                    tmem_base
+                    | clc_ov
+                    | {
+                        "tcgen05_ab_stages": ab_c4,
+                        "tcgen05_c_stages": 4,
+                        "tcgen05_l2_swizzle_size": 1,
+                    },
+                    tmem_base | clc_ov | {"tcgen05_l2_swizzle_size": 1},
+                    tmem_base | {"tcgen05_l2_swizzle_size": 8},
+                    tmem_base | {"tcgen05_l2_swizzle_size": 1},
+                ]
+            else:
+                variants = [
+                    tmem_base | {"tcgen05_l2_swizzle_size": 8},
+                    tmem_base | {"tcgen05_l2_swizzle_size": 1},
+                    tmem_base | clc_ov | {"tcgen05_l2_swizzle_size": 1},
+                ]
+            # For tall-M shapes (M > N, e.g. 16384x768), rastering across N
+            # via l2_groupings keeps the smaller B weight matrix resident in L2.
+            if m_dim_t > n_dim_t and state.config_spec.l2_groupings:
+                l2g_target = 16 if m_dim_t >= 8 * n_dim_t else 2
+                variants.append(
+                    tmem_base
+                    | clc_ov
+                    | {
+                        "tcgen05_l2_swizzle_size": 1,
+                        "l2_groupings": [l2g_target]
+                        * len(state.config_spec.l2_groupings),
+                    }
+                )
+            if n_dim_t % (2 * bn_t) == 0:
+                ab_t_cn2 = smem.max_ab_stages_that_fit(
+                    state,
+                    bm=256,
+                    bn=bn_t,
+                    bk=64,
+                    cluster_m=2,
+                    cluster_n=2,
+                    a_source_tmem=True,
+                )
+                if ab_t_cn2 >= 2:
+                    cn2_ov = {
+                        "tcgen05_cluster_n": 2,
+                        "tcgen05_ab_stages": ab_t_cn2,
+                    }
+                    variants.extend(
+                        (
+                            tmem_base | cn2_ov | {"tcgen05_l2_swizzle_size": 8},
+                            tmem_base
+                            | cn2_ov
+                            | clc_ov
+                            | {"tcgen05_l2_swizzle_size": 1},
+                        )
+                    )
+            for vcfg in variants:
+                v_copy = dict(vcfg)
+                try:
+                    state.config_spec.normalize(v_copy)
+                except InvalidConfig:
+                    continue
+                if v_copy.get(TCGEN05_A_SOURCE_CONFIG_KEY) != TCGEN05_A_SOURCE_TMEM:
+                    continue
+                vnorm = Config.from_dict(v_copy)
+                vkey = repr(vnorm)
+                if vkey not in seen:
+                    seen.add(vkey)
+                    tmem_extra.append(vnorm)
+            if tmem_extra:
+                break
+    if tmem_extra:
+        out = [*out[:2], *tmem_extra, *out[2:]]
     return out
 
 

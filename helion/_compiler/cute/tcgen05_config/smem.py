@@ -50,6 +50,8 @@ from ..tcgen05.knobs import epi_warps_knob
 from ..tcgen05.knobs import epilogue_layout_knob
 from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05.knobs import positive_int_knob
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -267,6 +269,9 @@ def _paired_pipeline_stage_limit(
         ),
         epilogue_layout=epilogue_layout_knob(config),
         cluster_n=cast("int", config.get("tcgen05_cluster_n", 1)),
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
     )
 
 
@@ -2738,6 +2743,7 @@ def max_ab_stages_that_fit(
     cluster_n: int = 1,
     hard_cap: int | None = None,
     split_k_cluster_splits: int = 1,
+    a_source_tmem: bool = False,
 ) -> int:
     """Compute maximum ab_stages that fits in per-CTA SMEM budget.
 
@@ -2801,7 +2807,7 @@ def max_ab_stages_that_fit(
         )
     if state.prologue_active:
         coop_n = prologue_coop_n_for_shape(
-            can_coop_n2=state.prologue_can_coop_n2,
+            can_coop_n2=state.prologue_can_coop_n2 and not a_source_tmem,
             is_two_cta=cluster_m == 2,
             cluster_m=cluster_m,
             cluster_n=cluster_n,
@@ -2825,10 +2831,14 @@ def max_ab_stages_that_fit(
             bk=bk,
             cluster_m=cluster_m,
             coop_n=coop_n,
+            a_source_tmem=a_source_tmem,
+            a_prologue_k_vec_count=state.a_prologue_k_vec_count,
         )
         bytes_per_stage += extra_per_stage
-        # Reserve alignment slack + prologue mbarriers up to max stage count (16).
-        budget_bytes -= align_slack + prologue_mbar_smem_bytes(16, coop_n=coop_n)
+        # Reserve alignment slack + prologue/TMEM-A mbarriers up to max stage count (16).
+        budget_bytes -= align_slack + prologue_mbar_smem_bytes(
+            16, coop_n=coop_n, a_source_tmem=a_source_tmem
+        )
     if state.dual_b_count > 1:
         epi_m = bm // 2 if cluster_m == 2 else bm
         out_elem_bytes = constraints.output_dtype_bytes or constraints.dtype_bytes
@@ -2869,8 +2879,55 @@ def max_ab_stages_that_fit(
     if hard_cap is None:
         hard_cap = _get_dtype_ab_stages_hard_cap(constraints.dtype_bytes)
 
-    # Return clamped value: at least 1, at most hard_cap or budget limit
-    return max(1, min(max_from_budget, hard_cap))
+    # Return clamped value: at least 1, at most hard_cap or budget limit.
+    # For TMEM-A (which adds staged k_vecs and epilogue rowvecs beside
+    # 1024-byte-aligned sD), cross-check against the exact pipeline SMEM model.
+    cap = max(1, min(max_from_budget, hard_cap))
+    if a_source_tmem and state.pipeline_smem_facts is not None:
+        from ..pipeline_smem import one_cta_pipeline_smem_bytes
+        from ..pipeline_smem import one_cta_pipeline_tile_modeled
+        from ..pipeline_smem import paired_pipeline_tile_modeled
+        from ..pipeline_smem import pipeline_smem_bytes
+
+        facts = state.pipeline_smem_facts
+        if cluster_m == 2 and paired_pipeline_tile_modeled(
+            bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
+        ):
+            while (
+                cap > 1
+                and pipeline_smem_bytes(
+                    facts,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    ab_stages=cap,
+                    c_stages=2,
+                    acc_stages=2,
+                    cluster_n=cluster_n,
+                    a_source_tmem=a_source_tmem,
+                )
+                > facts.capacity_bytes
+            ):
+                cap -= 1
+        elif cluster_m == 1 and one_cta_pipeline_tile_modeled(
+            bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
+        ):
+            while (
+                cap > 1
+                and one_cta_pipeline_smem_bytes(
+                    facts,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    ab_stages=cap,
+                    c_stages=2,
+                    acc_stages=2,
+                    a_source_tmem=a_source_tmem,
+                )
+                > facts.capacity_bytes
+            ):
+                cap -= 1
+    return cap
 
 
 def pair_ab_stage_fit(
@@ -2898,6 +2955,9 @@ def pair_ab_stage_fit(
         bk=bk,
         cluster_m=cluster_m,
         cluster_n=cast("int", config.get("tcgen05_cluster_n", 1)),
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
     )
 
 

@@ -461,5 +461,16 @@ def _resolve_plan_arg_positions(
                         s_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
                     resolved_sides.append(s_copy)
             resolved["prologue_side_2d"] = resolved_sides
+        a_kvec_entries = resolved.get("prologue_a_kvecs")
+        if isinstance(a_kvec_entries, list):
+            resolved_kvecs: list[dict[str, object]] = []
+            for entry in a_kvec_entries:
+                if isinstance(entry, dict):
+                    k_copy = dict(entry)
+                    arg_name = k_copy.pop("arg_name", None)
+                    if arg_name is not None:
+                        k_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
+                    resolved_kvecs.append(k_copy)
+            resolved["prologue_a_kvecs"] = resolved_kvecs
         resolved_plans.append(resolved)
     return resolved_plans
