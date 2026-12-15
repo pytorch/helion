@@ -463,12 +463,18 @@ def indexer_weights(seed: int = 0, device="cuda") -> dict:
     }
 
 
-def indexer_reference(inp: dict, w: dict, gates: torch.Tensor) -> dict:
+def indexer_reference(
+    inp: dict, w: dict, gates: torch.Tensor, scale_heads: int = 0
+) -> dict:
     """SGLang's indexer query half and DeepGEMM's paged logits (FP32 torch):
     LayerNorm(x) (BF16), wq_b (DeepGEMM block FP8, BF16), RoPE of each head's
     leading 64 dims (the indexer's table), FP8 per (token, head) (q_scale), the
     head weights (the BF16 gates times the weight scale times q_scale) and each
-    row's logits over the request's keys (``inp``'s cache as given)."""
+    row's logits over the request's keys (``inp``'s cache as given).
+    ``scale_heads`` (8): the head weights' magnitudes folded into the queries
+    before one FP8 scale per ``scale_heads`` consecutive heads (``row_scale``
+    [T, heads / scale_heads]), their signs (``signs`` [T] int32, bit h: w_h < 0)
+    applied to the heads' ReLUs."""
     from pretuned_kernels.megakernels.glm5_3_tp4._setup import _fp8_rows
     from pretuned_kernels.megakernels.glm5_3_tp4._setup import _rope_first
     from pretuned_kernels.megakernels.glm5_3_tp4._setup import cache_views
@@ -481,8 +487,26 @@ def indexer_reference(inp: dict, w: dict, gates: torch.Tensor) -> dict:
     q = block_fp8_linear(ln, w["wq_b"], w["wq_scale"]).float().view(T, 32, 128)
     cs = inp["cos_sin"][inp["positions"]]
     q = _rope_first(q, cs[:, None, :32], cs[:, None, 32:])
-    q8, q_scale = _fp8_rows(q)
-    weights_out = gates.float() * INDEXER_WEIGHT_SCALE * q_scale
+    out = {}
+    if scale_heads:
+        wt = gates.float() * INDEXER_WEIGHT_SCALE
+        groups = 32 // scale_heads
+        q8, row_scale = _fp8_rows(
+            (wt.abs()[:, :, None] * q).view(T, groups, scale_heads * 128)
+        )
+        q8 = q8.view(T, 32, 128)
+        neg = wt < 0
+        weights_out = torch.where(neg, -1.0, 1.0) * row_scale.repeat_interleave(
+            scale_heads, 1
+        )
+        bit = torch.tensor([1 << h for h in range(32)], device=x.device)
+        signs = (neg.long() * bit).sum(1)
+        signs = torch.where(signs >= 1 << 31, signs - (1 << 32), signs)
+        out.update(row_scale=row_scale, signs=signs.to(torch.int32))
+    else:
+        q8, q_scale = _fp8_rows(q)
+        weights_out = gates.float() * INDEXER_WEIGHT_SCALE * q_scale
+        out.update(q_scale=q_scale)
     keys8, scales = cache_views(inp["cache"])
     page, pt = 64, inp["page_table"].long()
     n = pt.numel() * page
@@ -490,4 +514,5 @@ def indexer_reference(inp: dict, w: dict, gates: torch.Tensor) -> dict:
     ks = scales[pt, 32 * page :].reshape(n)
     s = torch.einsum("thd,kd->thk", q8.float(), kk)
     logits = (torch.relu(s) * weights_out[:, :, None]).sum(1) * ks[None, :]
-    return {"q8": q8, "q_scale": q_scale, "weights": weights_out, "logits": logits}
+    out.update(q8=q8, weights=weights_out, logits=logits)
+    return out
