@@ -34,6 +34,43 @@ these labelled lines.
 - Why deferred: what a fix would take.
 - Pinned by: the tests that hold the current behavior, or none.
 
+## concurrent-sessions-in-one-environment
+
+- Area: a bound kernel's `CompileEnvironment` entered by two threads at
+  once, on every backend: two renders (`BoundKernel.to_code`,
+  `render_inductor_ast`) on a backend whose renders don't start alike, or
+  a render and another entry (`BoundKernel._debug_str`,
+  `_fresh_selection_key`, `_descriptor_memory_ops`). Metal's renders hold
+  Dynamo's compile lock (`Backend.renders_start_alike`), and so does a
+  `torch.compile` around the entries its backend makes.
+- What is wrong: nothing else keeps two sessions in one environment apart.
+  Entering it enters its fake mode, whose stack of the modes its entries
+  replaced is one per mode, shared by every thread (`FakeTensorMode.__enter__`,
+  `__exit__`): the thread that leaves first pops the other's record and
+  restores the other thread's ambient mode on itself. Both sessions also
+  work on the one shape environment. Two threads that enter one binding's
+  environment are inside it together: a test that holds the first inside
+  and starts the second sees the second enter (on `main` at 235b10086,
+  Triton, on CPU).
+- Since: on `main` when the entry was added.
+- Why deferred: a lock of the environment's own, taken on entry, deadlocks
+  against Dynamo's compile lock: eager code generation takes the compile
+  lock inside the environment (`codegen_call_with_graph`, type
+  propagation), while a `torch.compile` holds it around its backend, which
+  enters bound kernels' environments (`_get_host_semantic_fingerprint`,
+  `render_inductor_ast`). Taking the compile lock on every entry instead
+  holds Dynamo's global lock through every session, and a child forked by
+  another thread meanwhile (a user's process pool, a data loader; a
+  render worker makes the lock new) inherits it held, waiting for good
+  where it enters an environment. Metal's renders take that risk for the
+  span of a render (`BoundKernel.to_code` through its assembly of the
+  module's AST): code generation holds the lock for parts of every
+  render on every backend already, Metal has no render workers, and
+  Python's `multiprocessing` starts its children by spawning, not
+  forking, on macOS. A fix needs one order and fork handling for these
+  locks across Helion's entries, Inductor's lowering and Dynamo.
+- Pinned by: none.
+
 ## host-tensor-under-a-device-name
 
 - Area: device code that gives a tensor of the host a name (`w = y` inside
@@ -13814,6 +13851,10 @@ these labelled lines.
   an integer (`int(size)`); measured on CuTe, for a B200 and a GB300, on
   a kernel without static shapes. Whatever generates more than one
   config on one bound kernel reaches it, an autotune search above all.
+  Not on Metal: its renders start alike (`Backend.renders_start_alike`),
+  each from the shape facts the bound kernel's first render started from
+  (`BoundKernel._start_codegen`), which works for a backend that renders
+  in this process alone (below).
 - What is wrong: the sizes a `to_code` call specializes stay in the bound
   kernel's shape environment, as a replacement, a range and a guard, and
   every config generated afterwards on that bound kernel computes with
@@ -13911,7 +13952,14 @@ these labelled lines.
     gives code without a guard it needs, where the defect gives other
     code that is right under its guards. That is a redesign of how the
     renders of a bound kernel share its shape environment, inside
-    `to_code`, which every backend runs.
+    `to_code`, which every backend runs. The Metal backend has it now
+    (`_GuardedShapeEnv.restore_guard_state`, with Dynamo's compile lock
+    keeping other threads' renders out): it renders in this process
+    alone. A backend with render workers needs more: a worker's guards
+    stay in the worker, while the pool's check of its source
+    (`render_pool.shape_env_state`) and the guard facts the parent
+    publishes for it come from the parent's state, which a restore no
+    longer makes the one the source was rendered in.
   - Taking back what a call that returns code specialized (form 1, and
     form 2 with the config that renders) makes every render the bound
     kernel's first. It alters the generated code of every config that
@@ -15245,8 +15293,9 @@ these labelled lines.
 
 - Area: code generation for kernels bound with `static_shapes=False`
   (`CompileEnvironment.resolve_broadcast_dim`,
-  `DeviceFunction.tensor_size`), every backend; read by the autotuner,
-  which times one render of a config and runs another.
+  `DeviceFunction.tensor_size`), every backend but Metal, whose renders
+  start alike (to-code-specializes-sizes-for-later-configs); read by the
+  autotuner, which times one render of a config and runs another.
 - What is wrong: the source a config renders to depends on what the bound
   kernel rendered before. A render that compares a size with 1 records the
   answer in the shape environment, and a later render emits the constant
@@ -15300,8 +15349,10 @@ these labelled lines.
   resolving size-1 comparisons the same way on every render (replaying the
   recorded replacements before the first, or undoing them after each),
   which changes the generated code of every `static_shapes=False` kernel
-  that compares a size with 1, on every backend; judging it takes
-  measurements of its own.
+  that compares a size with 1, on every backend but Metal, which undoes
+  them already; judging it takes measurements of its own, and a backend
+  with render workers needs what to-code-specializes-sizes-for-later-configs
+  says.
 - Pinned by: none. The check that
   keeps the render pool from handing over such a source is pinned by
   `test/test_render_worker_sources.py::TestRenderWorkerSources::test_workers_give_the_sources_of_a_batch_rendered_in_turn`
