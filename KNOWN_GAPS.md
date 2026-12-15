@@ -17615,3 +17615,52 @@ these labelled lines.
   hardware: the second meaning of too large in `AGENTS.md` (Fix What You
   Find).
 - Pinned by: none.
+
+## fp8-conversions-before-triton-3-9
+
+- Area: the Triton backend's conversions to `float8_e5m2` and
+  `float8_e4m3fn` (a cast, a store of a number, a fill) with Triton
+  releases before 3.9 (3.7 and 3.8, PyTorch 2.13's included) on GPUs below
+  CUDA capability 9.0. Triton 3.9 and fbsource's 3.9 build convert as eager
+  does: an fp32 value with the native instruction from 8.9 on, and below
+  it in software that keeps the side of a tie the value lies on.
+- What is wrong: two roundings where eager rounds once.
+  1. Below 9.0 these releases truncate an fp32 value to float16 first
+     (`useFP16IntermediateSrc`, `RoundingMode::RTZ`), then round the
+     float16 to the fp8 dtype. Truncation is toward zero, so only a value
+     just past a tie of two fp8 values, on the side away from zero, lands
+     on the tie; one on the zero side lands below it and converts as eager
+     does. Below 8.9 the next step takes the tie away from zero (item 2),
+     which is right for such a value. At 8.9 the native float16 conversion
+     takes it to the even neighbour, which is wrong when that neighbour is
+     the one toward zero: fp32 `1.125 + 2**-20` (bits `0x3F900008`)
+     converts to `float8_e5m2` 1.0, eager's is 1.25.
+  2. Below 8.9 the float16 to `float8_e5m2` step is emulated
+     (`Fp16_to_Fp8E5M2_RTNE` without native FP8): it clears the lowest bit
+     and adds `0x0080`, which takes a tie away from zero. Float16 1.125
+     (`0x3C80`) becomes 1.25, eager's is 1.0, and
+
+     ```
+     out[tile] = torch.full_like(x[tile], math.floor(scale))  # scale = -17.9
+     ```
+
+     fills a `float8_e5m2` tile with -20 where eager fills -16. Measured in
+     CI's `test-cu130-py3.12-pytorch-2.13-triton-a10g-dtype-asserts` (A10G,
+     PyTorch 2.13.0, Triton 3.7.1).
+
+  Helion lowers a conversion to `float8_e5m2` to `tl.cast(x, tl.float8e5)`
+  of an fp32 value, and one to `float8_e4m3fn` from fp32 (or from fp64 or
+  an integer, through fp32) to `tl.cast(x, tl.float8e4nv)`, so its kernels
+  inherit both. A float16 or bfloat16 value converts to `float8_e4m3fn`
+  directly, which these releases round once.
+- Since: on `main` when the entry was added.
+- Why deferred: a fix lowers the conversion for those GPUs and Triton
+  releases to a rounding of Helion's own, which changes the generated code
+  of kernels that compile today and needs GPUs below capability 9.0 to
+  judge.
+- Pinned by: `test/test_triton_narrow_floats.py`: where
+  `_triton_rounds_fp8e5_ties_to_even()` finds the second defect,
+  `test_a_16_bit_quotient_that_fills_an_fp8_tile_equals_eager` expects its
+  `float8_e5m2` fill to be 1.25 and
+  `test_a_rounding_that_fills_an_fp8_tile_equals_eager` expects -20 for its
+  tie (-18). No test pins the first.
