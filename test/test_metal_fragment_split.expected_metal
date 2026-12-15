@@ -747,13 +747,13 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + static_cast<int>(_fn))) * 32) + static_cast<int>((offset_2 + static_cast<int>((2 * _fm)))))]);
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[(((static_cast<int>((offset_0 + static_cast<int>(_fn))) * 32) + static_cast<int>((offset_2 + static_cast<int>((2 * _fm))))) + 32)]);
             }
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[0], _frag_a[0], _frag_b[0], _mpp_coop_copy_0[0]);
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[1], _frag_a[1], _frag_b[0], _mpp_coop_copy_0[1]);
@@ -838,13 +838,13 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[(((static_cast<int>((offset_0 + static_cast<int>(_fn))) * 32) + static_cast<int>((offset_2 + static_cast<int>((2 * _fm))))) + 1)]);
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[(((static_cast<int>((offset_0 + static_cast<int>(_fn))) * 32) + static_cast<int>((offset_2 + static_cast<int>((2 * _fm))))) + 33)]);
             }
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[0], _frag_a[0], _frag_b[0], _mpp_coop_copy_0[0]);
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[1], _frag_a[1], _frag_b[0], _mpp_coop_copy_0[1]);

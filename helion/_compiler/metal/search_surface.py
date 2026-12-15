@@ -271,11 +271,12 @@ class MetalKernelFacts:
     #: ``fragment_row_extent`` give them unshared; None when not every
     #: matmul can share or their M blocks differ.
     fragment_share_rows: tuple[int, int | None] | None = None
-    #: Every fragment matmul's N block and K block, None for one over a ``:``
-    #: K (``fragment_mma.whole_k``, whose extent ``fragment_share_rows``
-    #: checks), whose config tiles decide whether a shared run takes the
-    #: 16x16 atom (``_fit_share``).
-    fragment_share_tiles: tuple[tuple[int, int | None], ...] = ()
+    #: Every fragment matmul's N block, K block (None for one over a ``:`` K,
+    #: ``fragment_mma.whole_k``, whose extent ``fragment_share_rows``
+    #: checks) and the K positions an index of its K block holds
+    #: (``MppGroup.k_factor``), whose config tiles decide whether a shared
+    #: run takes the 16x16 atom (``_fit_share``).
+    fragment_share_tiles: tuple[tuple[int, int | None, int], ...] = ()
     #: Whether the kernel's ``hl.barrier()`` separates two roots, one per
     #: phase, which ``metal_barrier`` can order per tile.
     tile_barrier: bool = False
@@ -308,6 +309,10 @@ class MetalKernelFacts:
     #: The K-loop matmuls the fragment lowering takes: ``(m, n, k)`` blocks
     #: of each (``fragment_matmul_heuristic``).
     fragment_blocks: tuple[tuple[int, int, int], ...] = ()
+    #: The most K positions an index of those matmuls' K blocks holds: the
+    #: parts of a K held as per-thread parts (``MppGroup.k_factor``: 2 for
+    #: two 4-bit codes to a byte), else 1.
+    fragment_k_factor: int = 1
     #: The loops whose indices set those matmuls' output columns
     #: (``fragment_mma.column_loops``), which ``nax_matmul_heuristic``'s seed
     #: runs before the loop it is nested in.
@@ -521,6 +526,36 @@ def lowers_on_fragments(config_spec: ConfigSpec) -> bool:
     """Whether the kernel's matmuls lower on fragments
     (``MetalKernelFacts.fragment_matmuls``)."""
     return kernel_facts(config_spec).fragment_matmuls
+
+
+#: The row counts of M at which a K held as parts gets fragment seeds
+#: (:func:`parts_unseeded`); the top is ``fragment_matmul_heuristic``'s
+#: ``MAX_ROWS``, the few-row seeds' bound.
+PARTS_SEED_ROWS = range(2, 33)
+
+
+def parts_unseeded(config_spec: ConfigSpec) -> bool:
+    """Whether the kernel's fragment matmuls hold their K as parts
+    (``MetalKernelFacts.fragment_k_factor``, two 4-bit codes to a byte) at
+    a row count of M outside :data:`PARTS_SEED_ROWS`, over M blocks the
+    search tunes, where no fragment seed serves.  At one row the matmul is
+    a mat-vec of codes: the scalar lowering decodes each code into its one
+    product, and a fragment run's element loops cost the same at any row
+    count up to the atom's.  Past 32 rows MPP's threadgroup tiles decode a
+    code once for all of a tile's rows, where each SIMD group's fragment run
+    decodes its own; its seeds, which then compile, spend a slow kernel's
+    tuning budget (``fragment_matmul_heuristic`` gives the measurements).  A
+    literal M block is the kernel's own choice, and its seeds stay.  The
+    search still draws fragment configs from ``metal_matmul``."""
+    facts = kernel_facts(config_spec)
+    if facts.fragment_k_factor == 1 or not facts.fragment_blocks:
+        return False
+    tunable = set(config_spec.block_sizes.valid_block_ids())
+    return all(
+        m in tunable
+        and config_spec.block_sizes.block_id_lookup(m).size_hint not in PARTS_SEED_ROWS
+        for m, _, _ in facts.fragment_blocks
+    )
 
 
 def matmul_choices(config_spec: ConfigSpec) -> tuple[str, ...]:
@@ -922,8 +957,9 @@ def _fit_share(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     leaves: without a row split, where not every matmul can share, or off
     the 16x16 atom (``fragment_mma.nax_refusal``): the GPU's or the
     operands', or a matmul's N tile not whole 16-column blocks or its K
-    tile one the atom refuses (``fragment_mma.k_tile_refusal``; a ``:`` K's,
-    ``fragment_share_rows`` checks)."""
+    tile one the atom refuses (``fragment_mma.k_tile_refusal``, in the op's
+    K positions: the matmul's ``k_factor`` per index of a K held as parts;
+    a ``:`` K's, ``fragment_share_rows`` checks)."""
     # fragment_mma imports this module.
     from .fragment_mma import ATOM_NAX
     from .fragment_mma import k_tile_refusal
@@ -940,14 +976,18 @@ def _fit_share(config_spec: ConfigSpec, config: dict[str, object]) -> None:
         return int(cast("int", config_spec.block_sizes.config_get(blocks, block, 1)))
 
     tiles = [
-        (size(n), None if k is None else size(k)) for n, k in facts.fragment_share_tiles
+        (size(n), None if k is None else size(k), factor)
+        for n, k, factor in facts.fragment_share_tiles
     ]
     if (
         metal_fragment_row_split(config) == 1
         or not facts.fragment_nax
         or facts.fragment_share_rows is None
-        or any(n is not None and n % 16 for n, _ in tiles)
-        or any(k is not None and k_tile_refusal(k, ATOM_NAX) for _, k in tiles)
+        or any(n is not None and n % 16 for n, _, _ in tiles)
+        or any(
+            k is not None and k_tile_refusal(k * factor, ATOM_NAX)
+            for _, k, factor in tiles
+        )
     ):
         config.pop(METAL_FRAGMENT_SHARE, None)
 
@@ -1206,11 +1246,14 @@ class MetalSearchSurface(BackendSearchSurface):
         MPP's default, which the search adds after every seed, on a grouped
         GEMM of 8192-square groups.
 
+        A K held as parts gets fragment seeds at 2 to 32 rows of a tunable M
+        block only (:func:`parts_unseeded`).
+
         Last, a kernel with a row ``metal_lane_walk`` can keep persistent
         gets the default config with those rows walked in lanes on a whole
         threadgroup (:meth:`_lane_walk_seed`)."""
         lane_walk = self._lane_walk_seed(config_spec)
-        if not lowers_on_fragments(config_spec):
+        if not lowers_on_fragments(config_spec) or parts_unseeded(config_spec):
             return lane_walk
         featured = self._featured_fragment_seeds(config_spec)
         # MPP's default: the default config, which leaves ``metal_matmul`` out.
