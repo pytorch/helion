@@ -3022,6 +3022,27 @@ def assembled_buffers_fit(
     return True
 
 
+def fragment_tile_bytes(
+    body_stmts: list[ast.stmt], module_statements: list[ast.stmt]
+) -> int:
+    """The bytes of the fragment runs' tiles (``fragment_mma.tile_buffer``)
+    a generated kernel declares, read at codegen: a tile's name reaches the
+    body only inside its run's marker, which MSL assembly expands, so
+    :func:`least_threadgroup_buffers` leaves the tiles out."""
+    source = ast.unparse(ast.Module(body=list(body_stmts), type_ignores=[]))
+    tiles = {
+        name: MSL_SCALAR_BYTES[dtype] * slots
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(TG_BUFFER_GLOBAL_PREFIX + TILE_PREFIX)
+        for name, dtype, slots in [ast.literal_eval(stmt.value)]
+        if repr(name) in source
+    }
+    return sum(tiles.values())
+
+
 def least_threadgroup_bytes(
     body_stmts: list[ast.stmt],
     module_statements: list[ast.stmt],
