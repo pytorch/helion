@@ -1,8 +1,9 @@
 """What the machine did while a Track 4 unit ran: foreign CPU, memory and the GPU's state.
 
 ``Monitor`` runs in the driver around a unit's engine process.  Every ``PERIOD_S`` it takes the
-GPU's time in each performance state and under a thermal-management cap since the last sample
-(``gpustate.c``: IOReport's "GPU Stats" channels, which need no root), and every
+GPU's time in each performance state and under a thermal-management cap and the energy it used
+since the last sample (``gpustate.c``: IOReport's "GPU Stats" and "Energy Model" channels, which
+need no root), and every
 ``FOREIGN_EVERY``-th sample the virtual memory counters (``vm_counters``: page-ins, page-outs,
 swaps, compressions, free pages, as ``vm_stat`` prints them) and the CPU use of every process
 outside the run (``protocol.foreign_cpu``, the campaign gate's reading of ``ps``'s %CPU, the
@@ -14,8 +15,8 @@ them together above ``["foreign_total_pct"]``, or when it failed.
 ``window`` summarizes the samples over one measurement's timed spans (each timed repetition's
 wall-clock span): the GPU's active time, its mean performance state over that time (an index:
 P1..P15, P15 the fastest, as the GPU's performance controller numbers them), its time under a
-thermal cap, the largest foreign CPU use, and whether a reading in a span, or the first one
-after it, was flagged (the driver's gate).  ``vm_change`` gives the memory counters' change over
+thermal cap, its mean power, the largest foreign CPU use, and whether a reading in a span, or
+the first one after it, was flagged (the driver's gate).  ``vm_change`` gives the memory counters' change over
 a span.  This module imports nothing but the standard library and the campaign's protocol.
 """
 
@@ -36,7 +37,7 @@ from typing import Any
 SOURCE = Path(__file__).with_name("gpustate.c")
 PERIOD_S = 0.5
 FOREIGN_EVERY = 4
-GS_LEN = 20
+GS_LEN = 22
 MAX_P = 15
 # vm_stat's counters a reading keeps (its label -> the reading's key).
 VM_COUNTERS = {
@@ -86,29 +87,46 @@ def build() -> Path:
 
 
 class GpuState:
-    """ctypes view of ``gpustate.c``: ``take()`` gives the GPU's time per state since the
-    previous call (``gpustate.c``'s layout), or None when IOReport has no such channels."""
+    """ctypes view of ``gpustate.c``: ``take()`` gives the GPU's time per state and energy
+    since the previous call (``gpustate.c``'s layout) and the wall-clock seconds since then, or
+    None when IOReport has no such channels (the baseline of both then stays the previous
+    take).  ``at_unit_end``: its last take was a unit's final sample, so the next take covers
+    the time since that unit."""
 
     def __init__(self) -> None:
         self.lib = ctypes.CDLL(str(build()))
         self.ok = self.lib.gs_open() == 0
         self.buf = (ctypes.c_double * GS_LEN)()
+        self.last = time.monotonic()
+        self.at_unit_end = False
 
-    def take(self) -> list[float] | None:
+    def take(self) -> tuple[list[float], float] | None:
         if not self.ok or self.lib.gs_take(self.buf, GS_LEN) != GS_LEN:
             return None
-        return list(self.buf)
+        now = time.monotonic()
+        elapsed, self.last = now - self.last, now
+        return list(self.buf), elapsed
 
 
-def gpu_sample(t: float, v: list[float]) -> list[float] | None:
-    """A raw ``take()`` -> [end time, seconds accounted, OFF seconds, active seconds (P1..P15),
-    mean performance state over the active time (0 without any), seconds under a thermal cap
-    (-1 without the GPU_CLTM channel)]; None without the GPUPH channel."""
-    if not v[18]:
+def gpu_sample(t: float, taken: tuple[list[float], float] | None) -> list[float] | None:
+    """A ``take()`` -> [end time, wall-clock seconds since the previous take, OFF seconds,
+    active seconds (P1..P15), mean performance state over the active time (0 without any),
+    seconds under a thermal cap (-1 without the GPU_CLTM channel), joules used (-1 without the
+    GPU Energy channel)]; None without a take or the GPUPH channel."""
+    if taken is None or not taken[0][18]:
         return None
+    v, elapsed = taken
     active = sum(v[2 : 2 + MAX_P])
     mean = sum(k * v[1 + k] for k in range(1, MAX_P + 1)) / active if active else 0.0
-    return [t, v[0], v[1], active, mean, v[17] if v[19] else -1.0]
+    return [
+        t,
+        elapsed,
+        v[1],
+        active,
+        mean,
+        v[17] if v[19] else -1.0,
+        v[20] if v[21] else -1.0,
+    ]
 
 
 def vm_counters() -> dict[str, int] | None:
@@ -151,21 +169,30 @@ class Monitor:
         self.foreign: list[dict[str, Any]] = []
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
+        self.took = False
 
     def start(self, pgid: int) -> None:
-        """From now on (the engine was just started in process group ``pgid``): the GPU's
-        state since the previous unit is ``before``."""
+        """From now on (the engine was just started in process group ``pgid``): ``before`` is
+        the GPU's state since the previous unit's final sample, None when the GPU reader's last
+        take was not one (the first unit of a driver process, whose first sample covers only
+        the driver's own start, or a final sample that failed)."""
         self.pgid = pgid
-        raw = self.gpu.take() if self.gpu else None
-        self.before = gpu_sample(time.time(), raw) if raw else None
+        since_unit = self.gpu is not None and self.gpu.at_unit_end
+        taken = self.gpu.take() if self.gpu else None
+        if self.gpu is not None:
+            self.gpu.at_unit_end = False
+        self.before = gpu_sample(time.time(), taken) if since_unit else None
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _sample(self, n: int) -> None:
+        """One sample (with a foreign reading every ``FOREIGN_EVERY``-th); ``took``: whether
+        its GPU take succeeded."""
         from .. import protocol
 
-        raw = self.gpu.take() if self.gpu else None
-        if raw and (s := gpu_sample(time.time(), raw)):
+        taken = self.gpu.take() if self.gpu else None
+        self.took = taken is not None
+        if s := gpu_sample(time.time(), taken):
             self.samples.append(s)
         if n % FOREIGN_EVERY == 0:
             reading = protocol.foreign_cpu({self.pgid or -1})
@@ -191,7 +218,10 @@ class Monitor:
         self.stop.set()
         if self.thread is not None:
             self.thread.join()
+        self.took = False
         self._guarded(0)
+        if self.gpu is not None:
+            self.gpu.at_unit_end = self.took
 
     def record(self) -> dict[str, Any]:
         """The samples, the gate's limits, the largest foreign readings, and ``flag``: a
@@ -217,14 +247,15 @@ class Monitor:
 
 def window(record: dict[str, Any], spans: list[list[float]]) -> dict[str, Any]:
     """The GPU's state and foreign CPU over a measurement's timed spans [t0, t1]: active
-    seconds, the mean performance state over them and seconds under a thermal cap (each GPU
-    sample counted by the share of its interval inside a span; None without a sample, the cap
-    also without the GPU_CLTM channel), the largest foreign readings among those taken in a
-    span or first after one (``ps`` averages the seconds before a reading), and
-    ``foreign_flag``: one of them passed the gate's limits or failed, or there was none."""
-    active = weighted = capped = 0.0
-    covered, cltm = False, True
-    for end, span, _off, act, mean, cap in record["gpu"]:
+    seconds, the mean performance state over them, seconds under a thermal cap and the mean
+    power over the spans (each GPU sample counted by the share of its interval inside a span;
+    None without a sample, the cap or the power also without their channel), the largest
+    foreign readings among those taken in a span or first after one (``ps`` averages the
+    seconds before a reading), and ``foreign_flag``: one of them passed the gate's limits or
+    failed, or there was none."""
+    active = weighted = capped = energy = covered_s = 0.0
+    covered, cltm, metered = False, True, True
+    for end, span, _off, act, mean, cap, joules in record["gpu"]:
         start = end - span
         for t0, t1 in spans:
             overlap = max(0.0, min(end, t1) - max(start, t0))
@@ -232,12 +263,17 @@ def window(record: dict[str, Any], spans: list[list[float]]) -> dict[str, Any]:
                 continue
             covered = True
             share = overlap / span
+            covered_s += overlap
             active += act * share
             weighted += mean * act * share
             if cap < 0:
                 cltm = False
             else:
                 capped += cap * share
+            if joules < 0:
+                metered = False
+            else:
+                energy += joules * share
     taken: list[dict[str, Any]] = sorted(
         record["foreign"], key=operator.itemgetter("t")
     )
@@ -258,6 +294,7 @@ def window(record: dict[str, Any], spans: list[list[float]]) -> dict[str, Any]:
         "gpu_active_s": active if covered else None,
         "gpu_mean_pstate": weighted / active if covered and active else None,
         "gpu_capped_s": capped if covered and cltm else None,
+        "gpu_power_w": energy / covered_s if covered and metered else None,
         "foreign_max_proc": top,
         "foreign_max_total": max((f["total_pct"] for f in readings), default=None),
         "foreign_flag": not chosen or any(f.get("flag", True) for f in chosen.values()),

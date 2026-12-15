@@ -163,28 +163,69 @@ class TestPlan(unittest.TestCase):
 
 class TestMonitor(unittest.TestCase):
     def test_gpu_sample(self) -> None:
-        # [end, seconds, OFF, active, mean P-state over the active time, capped seconds]; the
-        # cap is -1 without the GPU_CLTM channel, the sample None without GPUPH.
+        # [end, seconds, OFF, active, mean P-state over the active time, capped seconds,
+        # joules]; the cap and the energy are -1 without their channels, the sample None
+        # without GPUPH.
         raw = [0.0] * monitor.GS_LEN
         raw[0], raw[1], raw[1 + 11], raw[1 + 12] = 1.0, 0.2, 0.4, 0.4
-        raw[17], raw[18], raw[19] = 0.1, 1.0, 1.0
-        got = monitor.gpu_sample(5.0, raw)
+        raw[17], raw[18], raw[19], raw[20], raw[21] = 0.1, 1.0, 1.0, 12.5, 1.0
+        # The second field is the wall-clock time since the previous take, not the
+        # residencies' sum (here 1.0).
+        got = monitor.gpu_sample(5.0, (raw, 1.25))
         assert got is not None
-        self.assertEqual([round(x, 6) for x in got], [5.0, 1.0, 0.2, 0.8, 11.5, 0.1])
-        raw[19] = 0.0
-        got = monitor.gpu_sample(5.0, raw)
+        self.assertEqual(
+            [round(x, 6) for x in got], [5.0, 1.25, 0.2, 0.8, 11.5, 0.1, 12.5]
+        )
+        raw[19] = raw[21] = 0.0
+        got = monitor.gpu_sample(5.0, (raw, 1.0))
         assert got is not None
-        self.assertEqual(got[5], -1.0)
+        self.assertEqual((got[5], got[6]), (-1.0, -1.0))
         raw[18] = 0.0
-        self.assertIsNone(monitor.gpu_sample(5.0, raw))
+        self.assertIsNone(monitor.gpu_sample(5.0, (raw, 1.0)))
+        self.assertIsNone(monitor.gpu_sample(5.0, None))
+
+    def test_before_needs_a_unit_end(self) -> None:
+        # gpu_before needs the GPU reader's last take to have been a unit's final sample: not
+        # for a driver process's first unit, nor after a final sample that failed.
+        raw = [0.0] * monitor.GS_LEN
+        raw[0] = raw[1] = 1.0
+        raw[18] = 1.0
+
+        class Stub:
+            ok = True
+            at_unit_end = False
+            fail_next = False
+
+            def take(self) -> tuple[list[float], float] | None:
+                failed, self.fail_next = self.fail_next, False
+                return None if failed else (raw, 1.0)
+
+        gpu = Stub()
+        quiet = {"total_pct": 1.0, "top": [], "flag": False}
+        # No periodic sample in between (PERIOD_S): the takes are start's and finish's.
+        with (
+            patch.object(protocol, "foreign_cpu", return_value=quiet),
+            patch.object(monitor, "vm_counters", return_value=None),
+            patch.object(monitor, "PERIOD_S", 3600.0),
+        ):
+            seen = []
+            for fail in (False, False, True, False):
+                watch = monitor.Monitor(gpu)  # type: ignore[arg-type]
+                watch.start(-1)
+                gpu.fail_next = fail  # the final take
+                watch.finish()
+                seen.append(watch.record()["gpu_before"] is not None)
+        # first unit: none; second: since the first; third: since the second, but its final
+        # take fails; fourth: none.
+        self.assertEqual(seen, [False, True, True, False])
 
     def test_window(self) -> None:
         # GPU samples counted by the share of their interval inside the spans; the foreign
         # readings in a span and the first one after each span.
         rec = {
             "gpu": [
-                [10.0, 1.0, 0.0, 1.0, 12.0, 0.0],  # 9-10: inside
-                [11.0, 1.0, 0.5, 0.5, 10.0, 0.2],  # 10-11: half inside
+                [10.0, 1.0, 0.0, 1.0, 12.0, 0.0, 30.0],  # 9-10: inside
+                [11.0, 1.0, 0.5, 0.5, 10.0, 0.2, 10.0],  # 10-11: half inside
             ],
             "foreign": [
                 {
@@ -211,6 +252,7 @@ class TestMonitor(unittest.TestCase):
         self.assertAlmostEqual(w["gpu_active_s"], 1.25)
         self.assertAlmostEqual(w["gpu_mean_pstate"], (12.0 + 10.0 * 0.25) / 1.25)
         self.assertAlmostEqual(w["gpu_capped_s"], 0.1)
+        self.assertAlmostEqual(w["gpu_power_w"], (30.0 + 5.0) / 1.5)
         # The first reading after the span, however late, counts: it is flagged.
         self.assertEqual(w["foreign_max_proc"], [85.0, 8, "/bin/b"])
         self.assertEqual(w["foreign_max_total"], 90.0)
@@ -226,8 +268,11 @@ class TestMonitor(unittest.TestCase):
             (None, None, None),
         )
         self.assertTrue(bare["foreign_flag"])  # no reading at all
-        no_cltm = {**rec, "gpu": [[10.0, 1.0, 0.0, 1.0, 12.0, -1.0]]}
-        self.assertIsNone(monitor.window(no_cltm, [[9.0, 10.0]])["gpu_capped_s"])
+        no_cltm = {**rec, "gpu": [[10.0, 1.0, 0.0, 1.0, 12.0, -1.0, -1.0]]}
+        unmetered = monitor.window(no_cltm, [[9.0, 10.0]])
+        self.assertEqual(
+            (unmetered["gpu_capped_s"], unmetered["gpu_power_w"]), (None, None)
+        )
 
     def test_foreign_cpu_counts_what_is_not_the_run(self) -> None:
         # The driver's own processes and the engine's process group are the run's; ps itself
@@ -312,6 +357,54 @@ class TestMonitor(unittest.TestCase):
         )
         self.assertIsNone(monitor.vm_change(readings[:1], 2.0, 4.0))
 
+    def test_previous_unit(self) -> None:
+        # Before the last start, the last launched or finished event names the unit whose
+        # engine ran: finished (with its end) or interrupted; a unit stopped at the gates is
+        # passed over; a last line cut short is dropped before the next event is appended.
+        out = _tmpdir(self)
+        self.assertIsNone(campaign.previous_unit(out))
+        a = {"checkpoint": "c", "phase": "check", "engine": "helion", "round": 0}
+        b = {
+            "checkpoint": "c",
+            "phase": "time",
+            "engine": "mlxlm",
+            "round": 1,
+            "slot": 0,
+        }
+        c = {
+            "checkpoint": "c",
+            "phase": "time",
+            "engine": "helion",
+            "round": 1,
+            "slot": 1,
+        }
+
+        def event(u: dict, action: str, t: float) -> None:
+            campaign.append_event(out, {**u, "action": action, "t": t})
+
+        event(a, "start", 1.0)
+        self.assertIsNone(campaign.previous_unit(out))
+        event(a, "launched", 1.5)
+        event(a, "finished", 2.0)
+        event(b, "start", 3.0)
+        self.assertEqual(
+            campaign.previous_unit(out), {**a, "end": 2.0, "interrupted": False}
+        )
+        # b stopped at the gates (no launch): passed over when b starts again.
+        event(b, "start", 4.0)
+        self.assertEqual(campaign.previous_unit(out)["end"], 2.0)
+        # b launched and was cut short while writing its end.
+        event(b, "launched", 4.5)
+        with (out / "events.jsonl").open("a") as f:
+            f.write('{"action": "fin')
+        event(c, "start", 9.0)
+        self.assertEqual(
+            campaign.previous_unit(out), {**b, "end": None, "interrupted": True}
+        )
+        lines = (out / "events.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(lines[-1])["t"], 9.0)
+        self.assertTrue(all(json.loads(line) for line in lines))
+
     def test_record_flags(self) -> None:
         # Flagged when a reading passed the limits or failed, or when there was none.
         watch = monitor.Monitor(None)
@@ -345,8 +438,8 @@ class TestMonitor(unittest.TestCase):
         # before it, its largest foreign readings, the paging over the prefill spans.
         base = dict.fromkeys(monitor.VM_COUNTERS.values(), 0)
         mon = {
-            "gpu_before": [10.0, 30.0, 29.0, 1.0, 3.0, 0.0],
-            "gpu": [[12.0, 2.0, 0.0, 2.0, 12.0, 0.0]],
+            "gpu_before": [10.0, 30.0, 29.0, 1.0, 3.0, 0.0, 15.0],
+            "gpu": [[12.0, 2.0, 0.0, 2.0, 12.0, 0.0, 40.0]],
             "foreign": [
                 {"t": 9.0, "total_pct": 40.0, "top": [[30.0, 5, "x"]], "vm": base},
                 {"t": 11.0, "total_pct": 40.0, "top": [[30.0, 5, "x"]], "vm": base},
@@ -367,14 +460,28 @@ class TestMonitor(unittest.TestCase):
             }
         }
         u = {"phase": "time", "engine": "helion", "round": 1, "slot": 3}
-        d = campaign.diagnostics(u, result, mon, ("nominal", "fair"))
+        prev = {"phase": "time", "engine": "llamacpp", "round": 1, "slot": 2}
+        prev |= {"end": 4.0, "interrupted": False}
+        d = campaign.diagnostics(u, result, mon, ("nominal", "fair"), prev, 9.5)
         self.assertEqual(
             (d["slot"], d["thermal_start"], d["thermal_end"]), (3, "nominal", "fair")
         )
+        self.assertEqual((d["previous_unit"], d["gap_s"]), (prev, 5.5))
+        cut = {**prev, "end": None, "interrupted": True}
+        self.assertIsNone(
+            campaign.diagnostics(u, result, mon, ("nominal",) * 2, cut, 9.5)["gap_s"]
+        )
         self.assertEqual(
             d["gpu_before"],
-            {"seconds": 30.0, "off_s": 29.0, "active_s": 1.0, "mean_pstate": 3.0},
+            {
+                "seconds": 30.0,
+                "off_s": 29.0,
+                "active_s": 1.0,
+                "mean_pstate": 3.0,
+                "power_w": 0.5,
+            },
         )
+        self.assertAlmostEqual(d["measurements"]["pp512"]["gpu_power_w"], 20.0)
         self.assertAlmostEqual(d["measurements"]["pp512"]["gpu_mean_pstate"], 12.0)
         self.assertAlmostEqual(d["measurements"]["pp512"]["seconds"], 0.9)
         self.assertEqual(d["measurements"]["pp512"]["foreign_max_total"], 40.0)
@@ -1032,10 +1139,27 @@ class TestReduction(unittest.TestCase):
                 "off_s": 38.0,
                 "active_s": 2.0,
                 "mean_pstate": 4.0,
+                "power_w": 1.5,
             },
+            "previous_unit": {
+                "checkpoint": "llama31-8b-gguf",
+                "phase": "time",
+                "engine": "llamacpp",
+                "round": 2,
+                "slot": 0,
+                "end": 1.0,
+                "interrupted": False,
+            },
+            "gap_s": 12.0,
             "foreign_max_proc": [120.0, 9, "/Library/CrashPlan/CrashPlanService"],
             "foreign_max_total": 150.0,
-            "measurements": {"pp512": {"gpu_mean_pstate": 11.5, "gpu_capped_s": 0.0}},
+            "measurements": {
+                "pp512": {
+                    "gpu_mean_pstate": 11.5,
+                    "gpu_power_w": 42.0,
+                    "gpu_capped_s": 0.0,
+                }
+            },
         }
 
         def redone(rec: dict) -> dict:
@@ -1064,8 +1188,9 @@ class TestReduction(unittest.TestCase):
         self.assertEqual((last["attempt"], last["spoiled"]), (1, False))
         md = summary["markdown"]
         self.assertIn(
-            "| Llama-3.1-8B Q4_K_M | r2b Transformers + Helion | 0 | no | 900.0 (11.50, 0.0) "
-            "| - | CrashPlanService 120 %, 150 % | - / - | nominal -> nominal | 38 / 2 |",
+            "| Llama-3.1-8B Q4_K_M | r2b Transformers + Helion | 0 | no | "
+            "900.0 (11.50, 42.0, 0.0) | - | CrashPlanService 120 %, 150 % | - / - | "
+            "nominal -> nominal | r2a llama.cpp (12) | 38 / 2, 1.5 |",
             md,
         )
         self.assertIn(

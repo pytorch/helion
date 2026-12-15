@@ -479,8 +479,9 @@ quiet CPU (the campaign's gates). While the engine runs, the driver reads
 the CPU use of every process outside the run every 2 seconds (`ps`'s
 decaying average, as the campaign's gate reads it; the driver and the
 engine's process group, llama-bench and llama-perplexity included, are the
-run's own) and the GPU's time in each performance state and thermal cap
-every half second (IOReport's "GPU Stats" channels, no root needed). A
+run's own) and the GPU's time in each performance state and thermal cap and
+the energy it used every half second (IOReport's "GPU Stats" and "Energy
+Model" channels, no root needed). A
 timing run counts only if no foreign process passed 80 % CPU, nor all of
 them together 300 % (the limits in force, which the run's settings keep), in
 any reading during one of its timed repetitions, in the first reading after
@@ -492,12 +493,13 @@ lines, which mark each timed repetition's start. A run that did not pass,
 or that started before both gates cleared, or that ended with the thermal
 state not nominal, is redone (up to four times) and never counts, and a
 round counts only with all four of its runs clean. Each run's record keeps
-those readings and its diagnostics: its place in the round, the thermal
-state at its start and end, the GPU's time off and active since the
-previous run, the paging from its first prefill repetition to its last
-(`vm_stat`'s counters, read with the CPU), and per measurement the GPU's mean
-performance state, its time under a thermal cap, and the largest foreign CPU
-use over its timed repetitions. The report gives each
+those readings and its diagnostics: its place in the round, the run before
+it and the seconds since that run ended, the thermal state at its start and
+end, the GPU's time off and active and its mean power since the previous
+run, the paging from its first prefill repetition to its last (`vm_stat`'s
+counters, read with the CPU), and per measurement the GPU's mean
+performance state, mean power, time under a thermal cap, and the largest
+foreign CPU use over its timed repetitions. The report gives each
 engine's median over rounds with its range, its value in every round, and
 every run's diagnostics; the speedup is the median over rounds of each
 round's Helion / reference tokens per second, with its range. A unit that failed is

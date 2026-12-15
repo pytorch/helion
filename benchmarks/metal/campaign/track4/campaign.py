@@ -57,6 +57,7 @@ from typing import IO
 from typing import Any
 import zipfile
 
+from ..track3.campaign import repair_journal
 from . import monitor
 from . import pins
 
@@ -296,17 +297,63 @@ def gpu_state() -> monitor.GpuState | None:
     return _GPU["state"]
 
 
+def append_event(out: Path, event: dict[str, Any]) -> None:
+    """Append ``event`` to ``events.jsonl`` as a line of its own (a last line a stop cut short
+    is dropped first)."""
+    events = out / "events.jsonl"
+    repair_journal(events)
+    with events.open("a") as f:
+        f.write(json.dumps(event) + "\n")
+
+
+def previous_unit(out: Path) -> dict[str, Any] | None:
+    """The unit whose engine ran before the one starting now (the last ``start`` in
+    ``events.jsonl``): among the events before that start, the last ``finished`` or
+    ``launched`` (written once a unit's engine has started) names it, with ``end`` (its
+    ``finished`` time) and ``interrupted`` (launched and never finished: the driver stopped
+    while its engine ran, or before writing its end).  A unit stopped before its engine
+    launched (at the gates) is passed over.  None when no engine ran before."""
+    events = out / "events.jsonl"
+    if not events.exists():
+        return None
+    parsed = []
+    for line in events.read_text().splitlines():
+        with contextlib.suppress(ValueError):
+            parsed.append(json.loads(line))
+    starts = [i for i, e in enumerate(parsed) if e.get("action") == "start"]
+    if not starts:
+        return None
+    ran = [
+        e for e in parsed[: starts[-1]] if e.get("action") in ("finished", "launched")
+    ]
+    if not ran:
+        return None
+    e = ran[-1]
+    keys = ("checkpoint", "phase", "engine", "round", "slot")
+    finished = e["action"] == "finished"
+    return {
+        **{k: e[k] for k in keys if k in e},
+        "end": e.get("t") if finished else None,
+        "interrupted": not finished,
+    }
+
+
 def diagnostics(
     u: dict[str, Any],
     result: dict[str, Any] | None,
     mon: dict[str, Any],
     thermal: tuple[str, str],
+    previous: dict[str, Any] | None = None,
+    started: float | None = None,
 ) -> dict[str, Any]:
-    """A unit's diagnostics from its monitor's readings: its place in the round, the thermal
-    state at its start and end, the GPU's state between the previous unit and its start, the
-    largest foreign CPU use during it, per measurement (the timed spans the engine recorded)
-    the GPU's and foreign CPU's state (``monitor.window``), and the memory counters' change from
-    the first prefill span's start to the last one's end (``monitor.vm_change``)."""
+    """A unit's diagnostics from its monitor's readings: its place in the round, the unit before
+    it (``previous_unit``) and the seconds from that unit's end to this one's start
+    (``started``, just before the engine; the gates' wait included; None when that unit was
+    interrupted), the thermal state at its start and end, the GPU's state between the previous
+    unit and its start (None for the first unit of a driver process), the largest foreign CPU
+    use during it, per measurement (the timed spans the engine recorded) the GPU's and foreign
+    CPU's state (``monitor.window``), and the memory counters' change from the first prefill
+    span's start to the last one's end (``monitor.vm_change``)."""
     before = mon["gpu_before"]
     spans = {
         label: m["spans"]
@@ -317,6 +364,10 @@ def diagnostics(
     measured = ((result or {}).get("measurements") or {}).keys()
     return {
         "slot": u.get("slot"),
+        "previous_unit": previous,
+        "gap_s": None
+        if previous is None or previous["end"] is None or started is None
+        else started - previous["end"],
         "thermal_start": thermal[0],
         "thermal_end": thermal[1],
         "gpu_before": None
@@ -326,6 +377,7 @@ def diagnostics(
             "off_s": before[2],
             "active_s": before[3],
             "mean_pstate": before[4] or None,
+            "power_w": before[6] / before[1] if before[6] >= 0 and before[1] else None,
         },
         "foreign_max_proc": mon["foreign_max_proc"],
         "foreign_max_total": mon["foreign_max_total"],
@@ -379,7 +431,9 @@ def run_unit(
     path.parent.mkdir(parents=True, exist_ok=True)
     watch = monitor.Monitor(gpu_state())
     thermal_start = protocol.TRACE.thermal()
+    previous = previous_unit(out)
     with log.open("w") as f:
+        started = time.time()
         # A session of its own, so that a timeout stops the engine and what it started
         # (llama-bench, llama-perplexity) together.
         proc = subprocess.Popen(
@@ -393,6 +447,9 @@ def run_unit(
         _CURRENT["proc"] = proc
         try:
             watch.start(proc.pid)
+            # Once the engine runs (Popen returns after its exec), not before: a spawn that
+            # fails leaves no launch behind.
+            append_event(out, {**u, "action": "launched", "t": started})
             rc: int | str = proc.wait(
                 timeout=TUNE_TIMEOUT_S if u["phase"] == "tune" else UNIT_TIMEOUT_S
             )
@@ -419,7 +476,9 @@ def run_unit(
         if rc == 0 and engine_json.exists()
         else None
     )
-    diag = diagnostics(u, result, mon, (thermal_start, after["thermal"]))
+    diag = diagnostics(
+        u, result, mon, (thermal_start, after["thermal"]), previous, started
+    )
     if u["phase"] != "time":
         # Only timing units keep every sample (a tune unit can run for hours).
         mon = {k: v for k, v in mon.items() if k not in ("gpu", "foreign")}
@@ -513,7 +572,6 @@ def campaign(
     text = text_file(out)
     deadline = time.time() + budget_s
     units = plan(checkpoints, rounds)
-    events = out / "events.jsonl"
     # Units in plan order; a spoiled timing unit is the next one again (up to its attempts).
     while todo := left_over(out, units):
         if time.time() >= deadline:
@@ -522,8 +580,7 @@ def campaign(
         u = todo[0]
         path = unit_path(out, u)
         previous = json.loads(path.read_text()) if path.exists() else None
-        with events.open("a") as f:
-            f.write(json.dumps({**u, "action": "start", "t": time.time()}) + "\n")
+        append_event(out, {**u, "action": "start", "t": time.time()})
         print(f"track4: {u['checkpoint']} {unit_name(u)}", flush=True)
         rec = run_unit(out, u, text, reps, pass_fds)
         rec["attempt"] = (previous or {}).get("attempt", -1) + 1
@@ -543,19 +600,16 @@ def campaign(
         write_json(path, rec)
         if u["phase"] == "check" and rec["rc"] == 0:
             drop_logprobs(out, u["checkpoint"])
-        with events.open("a") as f:
-            f.write(
-                json.dumps(
-                    {
-                        **u,
-                        "action": "finished",
-                        "rc": rec["rc"],
-                        "spoiled": rec["spoiled"],
-                        "t": time.time(),
-                    }
-                )
-                + "\n"
-            )
+        append_event(
+            out,
+            {
+                **u,
+                "action": "finished",
+                "rc": rec["rc"],
+                "spoiled": rec["spoiled"],
+                "t": time.time(),
+            },
+        )
 
 
 def run(

@@ -647,20 +647,22 @@ def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
                 "Every timing unit and attempt in the order they ran, with what the monitor saw: "
                 "whether it was clean (finished, not spoiled; a round counts only with its four "
                 "units clean); the prefill measurements' tokens per second and, during their "
-                "timed repetitions, the GPU's mean performance state (P1-P15, P15 the fastest) "
-                "and seconds under a thermal cap; the largest foreign CPU use during the unit "
-                "(the top process, and all of them); the megabytes paged in and swapped out "
-                "from the first prefill repetition to the last; the thermal state at its start "
-                "and end; and the GPU's time off and active between the previous unit and its "
-                "start:"
+                "timed repetitions, the GPU's mean performance state (P1-P15, P15 the fastest), "
+                "mean power and seconds under a thermal cap; the largest foreign CPU use during "
+                "the unit (the top process, and all of them); the megabytes paged in and swapped "
+                "out from the first prefill repetition to the last; the thermal state at its "
+                "start and end; the unit before it and the seconds from its end to this unit's "
+                "start; and the GPU's time off and active, and its mean power, between the "
+                "previous unit and its start (in the same driver process):"
             ),
             "",
             (
-                "| checkpoint | unit | attempt | clean | pp512 tok/s (P-state, capped s) | "
-                "pp2048 tok/s (P-state, capped s) | foreign max: process, total | "
-                "paged in / swapped out MB | thermal | GPU before: off / active s |"
+                "| checkpoint | unit | attempt | clean | pp512 tok/s (P-state, W, capped s) | "
+                "pp2048 tok/s (P-state, W, capped s) | foreign max: process, total | "
+                "paged in / swapped out MB | thermal | after (gap s) | "
+                "GPU before: off / active s, W |"
             ),
-            "|---|---|---|---|---|---|---|---|---|---|",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
             *units,
         ]
 
@@ -747,11 +749,23 @@ def mlx_note(checks: list[dict[str, Any]]) -> str:
     return text + "."
 
 
+def unit_label(u: dict[str, Any]) -> str:
+    """A unit as the appendix names it: "r2b Transformers + Helion" for a timing unit, "check
+    Transformers + Helion" for another, "dense" for the dense reference."""
+    engine = ENGINE_NAMES.get(u.get("engine", ""), u.get("engine", "?"))
+    phase = u.get("phase", "time")
+    if phase == "dense":
+        return "dense"
+    if phase != "time":
+        return f"{phase} {engine}"
+    slot = u.get("slot")
+    return f"r{u.get('round')}{SLOTS[slot] if slot is not None else '?'} {engine}"
+
+
 def unit_line(model: str, u: dict[str, Any]) -> str:
     """A timing unit's attempt as a row of the appendix's table of units."""
     diag = u.get("diagnostics") or {}
-    slot = u.get("slot")
-    name = f"r{u['round']}{SLOTS[slot] if slot is not None else '?'} {ENGINE_NAMES[u['engine']]}"
+    name = unit_label({**u, "phase": "time"})
 
     def num(x: float | None, digits: int) -> str:
         return "-" if x is None else f"{x:.{digits}f}"
@@ -763,7 +777,7 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
             "-"
             if tps is None
             else f"{tps:.1f} ({num(d.get('gpu_mean_pstate'), 2)}, "
-            f"{num(d.get('gpu_capped_s'), 1)})"
+            f"{num(d.get('gpu_power_w'), 1)}, {num(d.get('gpu_capped_s'), 1)})"
         )
 
     top = diag.get("foreign_max_proc")
@@ -774,7 +788,19 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
         else f"{top[2].rsplit('/', 1)[-1]} {top[0]:.0f} %, {total or 0:.0f} %"
     )
     before = diag.get("gpu_before")
-    gpu = "-" if not before else f"{before['off_s']:.0f} / {before['active_s']:.0f}"
+    gpu = (
+        "-"
+        if not before
+        else f"{before['off_s']:.0f} / {before['active_s']:.0f}, "
+        f"{num(before.get('power_w'), 1)}"
+    )
+    prev = diag.get("previous_unit")
+    after = (
+        "-"
+        if prev is None
+        else f"{unit_label(prev)}{' (interrupted)' if prev.get('interrupted') else ''} "
+        f"({num(diag.get('gap_s'), 0)})"
+    )
     vm = diag.get("prefill_vm") or {}
     memory = (
         f"{num(vm['pageins'] * PAGE_MB if 'pageins' in vm else None, 0)} / "
@@ -784,7 +810,7 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
     thermal = f"{diag.get('thermal_start', '-')} -> {diag.get('thermal_end', '-')}"
     return (
         f"| {model} | {name} | {u.get('attempt')} | {clean} | {cell('pp512')} | "
-        f"{cell('pp2048')} | {foreign} | {memory} | {thermal} | {gpu} |"
+        f"{cell('pp2048')} | {foreign} | {memory} | {thermal} | {after} | {gpu} |"
     )
 
 
