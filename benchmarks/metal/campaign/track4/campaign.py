@@ -1,26 +1,29 @@
 """Track 4's driver: every checkpoint's units, each engine run in a process of its own,
 resumable and within a wall budget.
 
-Per checkpoint, in order:
+In order (``plan``):
 
-1. ``tune``: Transformers + Helion runs every measurement once with the hub's runtime autotune
-   (``HELION_HUB_AUTOTUNE_EFFORT=quick``; ``HELION_HUB_SHIPPED_CONFIGS=0``: no table shipped for
-   some Mac takes the place of tuning), which writes the configs it picks to the run's own
-   cache (``OUT/t4/hub-cache``);
-2. ``reference``, ``dense`` and ``check``: the reference engine's log probabilities over the
-   check's windows on both paths (``engines.PATHS``), the dense fp32 reference's over the same
-   tokens, then Transformers + Helion's on both paths against both (the check deletes the
-   files of log probabilities once it has compared them);
-3. ``time``, ``rounds`` rounds: each engine twice per round in ABBA order (Helion first in odd
-   rounds, the reference engine in even ones), so that a drift within a round weighs on both
-   engines alike.  Helion's runs keep the autotune on, so a shape the tune phase missed would
-   be tuned and written to the cache: the unit records the keys it added, and such a cell
-   fails.
+1. ``tune``, every checkpoint: Transformers + Helion runs every measurement once with the hub's
+   runtime autotune (``HELION_HUB_AUTOTUNE_EFFORT=quick``; ``HELION_HUB_SHIPPED_CONFIGS=0``: no
+   table shipped for some Mac takes the place of tuning), which writes the configs it picks to
+   the run's own cache (``OUT/t4/hub-cache``; ``hub-cache-seed.json`` names where a cache
+   seeded from an earlier run came from);
+2. ``time``, ``rounds`` rounds over every checkpoint: each checkpoint's three engines (stock
+   Transformers, Transformers + Helion and its reference engine) once per round, in an order
+   that rotates by one place each round, so that a drift within a round weighs on every engine
+   alike.  Helion's runs keep the autotune on, so a shape the tune phase missed would be tuned
+   and written to the cache: the unit records the keys it added, and such a cell fails;
+3. ``reference``, ``dense`` and ``check``, every checkpoint: the reference engine's log
+   probabilities over the check's windows on both paths (``engines.PATHS``), the dense fp32
+   reference's over the same tokens, then Transformers + Helion's on both paths against both
+   (the check deletes the files of log probabilities once it has compared them); a
+   checkpoint's rows count once its check has passed.
 
 Before each unit the driver waits for a nominal thermal state and for the foreign-CPU gate
 (``protocol.cool_down``, ``protocol.wait_foreign_quiet``).  In a timing unit every engine waits,
-before each measurement, until the GPU has been idle for ``COOL_S`` (``engines.Cooldown``), so
-that every measurement of every engine starts on a cool GPU; the run's probe (``probe.py``, once
+before each decode mode, before the verify sizes together and before prefill
+(``engines.blocks``), until the GPU has been idle for ``COOL_S`` (``engines.Cooldown``), so that
+every engine's measurements start on a cool GPU; the run's probe (``probe.py``, once
 per run, before the gates) gives the P-state a fixed load reaches on a cooled GPU.  While the
 engine runs, a monitor (``monitor.Monitor``) reads foreign CPU every two seconds and the GPU's
 performance state every half second.  A timing unit is spoiled when it started before both gates
@@ -74,7 +77,7 @@ DONE_MARKER = ".track4_done"
 LOCK = "supervisor.lock"
 EXTRA_ATTEMPTS = 4
 TUNE_TIMEOUT_S = 4 * 3600
-# A timing unit runs up to six cooldowns of up to COOL_CAP_S before its work.
+# A timing unit runs up to four cooldowns of up to COOL_CAP_S before its work.
 UNIT_TIMEOUT_S = 3600
 GATE_CAP_S = 240.0
 # Before each timed measurement the GPU must have been idle this long (engines.Cooldown), waiting
@@ -82,10 +85,11 @@ GATE_CAP_S = 240.0
 # clocks, and an engine that measures seconds after it starts (llama-bench, mlx-lm) would
 # otherwise measure on the heat the previous unit or measurement left, where one that loads for
 # half a minute first (Transformers + Helion) does not.  On the M5 Max a float16 matmul probe
-# (probe.py) was back to its cool P-state (12.6-12.7) 60 s after a 30 s load and 90 s after
-# sustained loads, and 1.1 P-states short of it 10 s after the 30 s load; a measurement heats
-# the GPU for seconds, and the post-check (PROBE_MARGIN) redoes one that still starts hot.
-COOL_S = 60.0
+# (probe.py) was within 0.15 of its cool P-state (12.63) 30 s after a 30 s load and back to it
+# 60 s after, 90 s after sustained loads, and 1.1 P-states short of it 10 s after the 30 s
+# load; a measurement heats the GPU for seconds, and the post-check (PROBE_MARGIN) redoes one
+# that still starts hot.
+COOL_S = 45.0
 COOL_CAP_S = 300.0
 # A prefill measurement whose first second of timed repetitions averages more than this many
 # P-states below the run's probe (probe_level) did not start on a cool GPU: its unit is spoiled.
@@ -139,19 +143,27 @@ def check_request(out: Path, wanted: dict[str, Any]) -> None:
         )
 
 
+def engines_of(checkpoint: str) -> tuple[str, str, str]:
+    """A checkpoint's timed engines, in round 1's order: Transformers + Helion, stock
+    Transformers, and the engine whose format it is."""
+    return ("helion", "stock", pins.CHECKPOINTS[checkpoint].reference)
+
+
 def plan(checkpoints: list[str], rounds: int) -> list[dict[str, Any]]:
-    """Every unit of the run, in order."""
-    units = []
-    for name in checkpoints:
-        ref = pins.CHECKPOINTS[name].reference
-        units += [
-            {"checkpoint": name, "phase": "tune", "engine": "helion", "round": 0},
-            {"checkpoint": name, "phase": "reference", "engine": ref, "round": 0},
-            {"checkpoint": name, "phase": "dense", "engine": "dense", "round": 0},
-            {"checkpoint": name, "phase": "check", "engine": "helion", "round": 0},
-        ]
-        for r in range(1, rounds + 1):
-            a, b = ("helion", ref) if r % 2 else (ref, "helion")
+    """Every unit of the run, in order: every checkpoint's tune phase, then the timing rounds
+    (round by round, each checkpoint's three engines in an order that rotates by one place
+    each round, so that every engine takes every place equally often in 3 rounds and drift
+    cancels), then the correctness checks (the reference engine's log probabilities, the dense
+    reference's, and Transformers + Helion's check)."""
+    units: list[dict[str, Any]] = [
+        {"checkpoint": name, "phase": "tune", "engine": "helion", "round": 0}
+        for name in checkpoints
+    ]
+    for r in range(1, rounds + 1):
+        for name in checkpoints:
+            order = engines_of(name)
+            shift = (r - 1) % len(order)
+            order = order[shift:] + order[:shift]
             units += [
                 {
                     "checkpoint": name,
@@ -160,12 +172,19 @@ def plan(checkpoints: list[str], rounds: int) -> list[dict[str, Any]]:
                     "round": r,
                     "slot": i,
                 }
-                for i, e in enumerate((a, b, b, a))
+                for i, e in enumerate(order)
             ]
+    for name in checkpoints:
+        ref = pins.CHECKPOINTS[name].reference
+        units += [
+            {"checkpoint": name, "phase": "reference", "engine": ref, "round": 0},
+            {"checkpoint": name, "phase": "dense", "engine": "dense", "round": 0},
+            {"checkpoint": name, "phase": "check", "engine": "helion", "round": 0},
+        ]
     return units
 
 
-SLOTS = "abcd"
+SLOTS = "abc"
 
 
 def unit_name(u: dict[str, Any]) -> str:
@@ -244,7 +263,7 @@ def engine_env(out: Path) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("GGML_", "LLAMA_ARG_", "HELION_HUB_"))
+        if not k.startswith(("GGML_", "LLAMA_ARG_", "HELION_HUB_", "LOCAL_KERNELS"))
     }
     env.update(
         PYTHONPATH=str(Path(__file__).resolve().parents[4]),
@@ -256,6 +275,11 @@ def engine_env(out: Path) -> dict[str, str]:
         HELION_HUB_LOG="1",
         LLAMA_CPP_BIN=str(pins.llama_cpp_dir()),
     )
+    # The Hub kernels transformers loads, from their pinned snapshots whatever version it asks
+    # for (pins.STOCK_KERNELS); unset when none is downloaded (an empty value would refuse
+    # every lookup).
+    if local := pins.local_kernels():
+        env["LOCAL_KERNELS"] = local
     return env
 
 
@@ -729,7 +753,7 @@ def run(
     *,
     expected_head: str,
     checkpoints: list[str] | None = None,
-    rounds: int = 5,
+    rounds: int = 3,
     reps: int = 3,
     budget_s: float = 24 * 3600,
 ) -> int:
@@ -784,6 +808,19 @@ def run(
             # A unit's record was removed to run it again.
             (out / DONE_MARKER).unlink()
         found = problems(out, names)
+        seed, why = hub_cache_seed(out, tree)
+        if why:
+            found.append(why)
+        elif (out / "settings.json").exists():
+            # A resumption keeps the seed its settings (and so its report) name.
+            recorded = json.loads((out / "settings.json").read_text()).get(
+                "hub_cache_seed"
+            )
+            if recorded != seed:
+                found.append(
+                    f"{out / 'hub-cache-seed.json'} is not the seed {out / 'settings.json'} "
+                    f"records ({recorded})"
+                )
         if found:
             for p in found:
                 print(f"track4: REFUSED: {p}", flush=True)
@@ -803,6 +840,8 @@ def run(
                     },
                     "llama_cpp": pins.LLAMA_CPP,
                     "hub": pins.HUB,
+                    "stock_kernels": pins.STOCK_KERNELS,
+                    "hub_cache_seed": seed,
                     "text": pins.TEXT,
                     "versions": pins.VERSIONS,
                     "top1_gate": pins.TOP1_GATE,
@@ -833,12 +872,69 @@ def run(
         lock.close()
 
 
+# What hub-cache-seed.json says of a hub cache seeded from an earlier Track 4 run (strings).
+SEED_KEYS = ("source", "helion_tree", "hub_commit", "torch")
+
+
+def hub_cache_seed(out: Path, tree: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Where a seeded hub cache came from (``hub-cache-seed.json``, written by whoever seeded
+    ``out/hub-cache`` from an earlier Track 4 run on the same Mac: ``SEED_KEYS``, and a
+    ``hub_note`` when ``hub_commit`` is not the pinned hub, saying why its configs hold for it),
+    and why it cannot seed this run: not an object of those strings, configs tuned with another
+    Helion compiler tree or another torch, or at another hub commit without a note.  None, None
+    without the file (a cache tuned from empty)."""
+    path = out / "hub-cache-seed.json"
+    if not path.exists():
+        return None, None
+    try:
+        seed = json.loads(path.read_text())
+    except ValueError as exc:
+        return None, f"{path} is not JSON ({exc})"
+    if not isinstance(seed, dict):
+        return None, f"{path} is not a JSON object"
+    missing = [k for k in SEED_KEYS if not isinstance(seed.get(k), str) or not seed[k]]
+    if missing:
+        return seed, f"{path} names no {', '.join(missing)} (strings)"
+    note = seed.get("hub_note")
+    if seed["hub_commit"] != pins.HUB["commit"] and not (
+        isinstance(note, str) and note.strip()
+    ):
+        return seed, (
+            f"{path}: tuned at hub {seed['hub_commit']}, not {pins.HUB['commit']}, and no "
+            "hub_note says why its configs hold"
+        )
+    helion_tree = subprocess.run(
+        ["git", "-C", str(tree), "rev-parse", "HEAD:helion"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if seed["helion_tree"] != helion_tree:
+        return (
+            seed,
+            f"{path}: tuned with Helion tree {seed['helion_tree']}, not {helion_tree}",
+        )
+    torch_version = importlib.metadata.version("torch")
+    if seed["torch"] != torch_version:
+        return seed, f"{path}: tuned with torch {seed['torch']}, not {torch_version}"
+    return seed, None
+
+
 def quick_problems(checkpoints: list[str]) -> list[str]:
     """``problems`` without hashing the checkpoints (the campaign command's preflight: the
     driver checks every file's SHA-256 before it measures)."""
     from ..supervisor import t2_mlx_lm_problem
 
-    found = [p for p in (pins.versions_problem(), pins.hub_problem()) if p]
+    found = [
+        p
+        for p in (
+            pins.versions_problem(),
+            pins.hub_problem(),
+            pins.stock_kernels_problem(
+                {pins.CHECKPOINTS[c].panel for c in checkpoints}
+            ),
+        )
+        if p
+    ]
     if any(pins.CHECKPOINTS[c].panel == "gguf" for c in checkpoints):
         if p := pins.llama_cpp_problem():
             found.append(p)

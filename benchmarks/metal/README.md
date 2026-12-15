@@ -30,10 +30,11 @@ Both use the same operators, inputs, references, tolerances and providers
   `benchmarks/cute/better_benchmark`, each compiled by helion.inductor (Helion
   kernels on the Metal backend) and by stock torch.compile, gated and timed
   against each other in a fresh process per graph (`campaign/track3/`).
-- **Track 4**, whole models: Transformers + Helion against llama.cpp on
-  llama.cpp's own GGUF files and against mlx-lm on mlx-lm's own 4-bit
-  checkpoints (Llama 3.1 8B, Gemma 3 12B, Qwen3.5 27B), prefill and decode
-  tokens per second (`campaign/track4/`).
+- **Track 4**, whole models: stock Transformers, Transformers + Helion and
+  llama.cpp on llama.cpp's own GGUF files, and the same with mlx-lm on
+  mlx-lm's own 4-bit checkpoints (Llama 3.1 8B, Gemma 3 12B, Qwen3.5 27B,
+  Muse Glimmer 30B): decode, verify and prefill speedups over stock
+  Transformers (`campaign/track4/`).
 - The DRAM copy roofline the report quotes (`campaign/roofline.py`).
 
 Every timed call of Tracks 1 and 2 yields three times, all in the report and
@@ -110,12 +111,13 @@ API of macOS 26, as llama.cpp takes it on an M5.
 5. For Track 4: the Transformers side and the hub of Helion kernels in the
    same environment, llama.cpp built with Metal next to the checkout (or
    anywhere, with `LLAMA_CPP_BIN` naming its `build/bin`), and the
-   checkpoints at their pinned revisions (about 65 GB):
+   checkpoints and stock Transformers' kernels at their pinned revisions
+   (about 85 GB):
 
    ```bash
    uv pip install transformers==5.27.0 kernels==0.19.1 gguf==0.19.0 accelerate==1.16.0 cmake ninja
    git clone https://github.com/aditvenk/transformers-helion-kernels-hub ../transformers-helion-kernels-hub
-   git -C ../transformers-helion-kernels-hub checkout fe9781317a7123455c9dc92d84894dc953af8076
+   git -C ../transformers-helion-kernels-hub checkout 8cc724e196e0ef9af81e5c68bb02eb38e352e646
    uv pip install --no-deps -e ../transformers-helion-kernels-hub   # builds its kernels from the clone
    git clone --branch b13311 https://github.com/ggml-org/llama.cpp ../llama.cpp
    (cd ../llama.cpp && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON \
@@ -131,6 +133,18 @@ API of macOS 26, as llama.cpp takes it on an M5.
      --revision 3221f178a6b842d04f1fb42f1c413534adcc0a6a
    hf download mlx-community/Qwen3.5-27B-4bit --include "*.json" --include "*.safetensors" \
      --revision 45797d2985a12c55e6473686e9ea91b95e959553
+   hf download mlx-community/Muse-Glimmer-30B-4bit --include "*.json" --include "*.safetensors" \
+     --revision 3e7677d7a40d348a3daba263a2b1c0aa41910710
+   hf download ggml-org/ggml-quantization --repo-type kernel \
+     --include "build/torch216-metal-aarch64-darwin/*" --revision bc0a1c082807d92f5f0b072ed0ff537acbca6024
+   hf download kernels-community/mlx-quantization-metal-kernels --repo-type kernel \
+     --include "build/torch216-metal-aarch64-darwin/*" --revision 6a1607f5d73fb8da4fd2ac50bf2d4c4fc47d21eb
+   hf download ggml-org/ggml-attn --repo-type kernel \
+     --include "build/torch216-metal-aarch64-darwin/*" --revision 139a01c28791b90686ba5feab20a2d8daa70b2ab
+   hf download ggml-org/ggml-norm --repo-type kernel \
+     --include "build/torch216-metal-aarch64-darwin/*" --revision af4cb250b80a5d63254ed5f4b2fb4960f276b69a
+   hf download ggml-org/ggml-gated-delta-net --repo-type kernel \
+     --include "build/torch216-metal-aarch64-darwin/*" --revision d2da90d838048adff6989477fe6810cb3e9ca75f
    ```
 
 ### The command
@@ -306,9 +320,15 @@ python -m benchmarks.metal.campaign.track3 reduce OUT/t3 --to OUT/report
 
 (`reduce --roof-gbps G` adds each arm's share of a measured copy roofline.)
 
-### Track 4: Transformers + Helion against llama.cpp and mlx-lm
+### Track 4: Transformers on Metal, by checkpoint format
 
-Each checkpoint runs in Transformers 5.27 with the Helion kernels of
+Each checkpoint runs three ways on the same bytes: stock Transformers (the
+baseline, 1x), Transformers + Helion, and the engine whose format it is
+(llama.cpp for GGUF files, mlx-lm for mlx 4-bit checkpoints). Stock
+Transformers is Transformers 5.27 as it loads the checkpoint (below), nothing
+helionized, its packed linears computed by transformers' own integration with
+the stock Hub kernels, and Transformers' default cache. Transformers + Helion
+runs the checkpoint in Transformers 5.27 with the Helion kernels of
 [transformers-helion-kernels-hub](https://github.com/aditvenk/transformers-helion-kernels-hub)
 (Hugging Face Kernels Hub packages; `helionize()` with its defaults: Helion's
 linears, gated MLPs, RMSNorms, RoPE, attention and gated delta net, an
@@ -337,6 +357,7 @@ bfloat16 for Qwen3.5):
 | Gemma 3 12B it | unsloth Q4_K_M GGUF | llama.cpp |
 | Qwen3.5 27B | unsloth Q4_K_M GGUF | llama.cpp |
 | Qwen3.5 27B | mlx-community 4-bit | mlx-lm |
+| Muse Glimmer 30B | mlx-community 4-bit | mlx-lm |
 
 `campaign/track4/pins.py` pins each by repository, revision and SHA-256, and
 the driver refuses a file whose hash differs, a llama.cpp build of another
@@ -346,39 +367,67 @@ and accelerate; it runs the engines without ggml's `GGML_*`, llama.cpp's
 defaults for the chip with the flags Track 4 passes and the hub its pinned
 defaults with Track 4's settings (`GGML_METAL_TENSOR_DISABLE` and `_ENABLE`
 would choose llama.cpp's matrix kernels, `LLAMA_ARG_*` its KV cache type or
-device, `HELION_HUB_*` the hub's GGUF linears' precision). Stock
-Transformers is not measured: its Hub kernels
-(ggml-org/ggml-quantization, kernels-community/mlx-quantization-metal-kernels)
-have no build for torch 2.16. Without a ggml-quantization build, transformers
-would load a GGUF file as a dense float32 model; the hub then gives it a
-PyTorch stand-in for that kernel, which only unpacks tensors at load and
-serves the packed embedding's row gathers. Every linear runs Helion's
-kernels: a run fails when a packed linear's forward is not the hub's, when
-packed linears hold less than 95 % of the linear parameters (a dense load),
-or when the stand-in's matmul or dequantization runs during a forward.
+device, `HELION_HUB_*` the hub's GGUF linears' precision). Stock Transformers' kernels are pinned by revision too (pins.json's
+install_track4.stock_kernels) and load from their snapshots through kernels'
+`LOCAL_KERNELS` override, whatever version transformers asks for, with no
+transformers patch: for a packed GGUF model, ggml-org/ggml-quantization (its
+linears), ggml-attn (the attention transformers sets unless the caller names
+one), ggml-norm and ggml-gated-delta-net (the layers transformers'
+`kernelize_ggml_layers` grafts); for an mlx 4-bit model,
+kernels-community/mlx-quantization-metal-kernels version 2 (MetalConfig's
+linears), because transformers 5.27 asks for version 1, whose builds stop at
+torch 2.14 (version 2 keeps its API and has torch 2.16 builds). Both
+Transformers arms run on the campaign's torch 2.16, as Tracks 1-3 do. Stock
+Transformers keeps Qwen3.5's own gated delta net: the pinned
+ggml-gated-delta-net reads its cache from `cache_params`, which transformers
+5.27 passes as `cache`, so the grafted layer would run without its
+convolution and recurrent state (Transformers + Helion runs Helion's).
+transformers also looks up transformers-community/topk for
+mixture-of-experts routers, which has no torch 2.16 build, so no layer takes
+it. A stock run records the Hub kernels it loaded and its attention, and
+fails when the GGUF stand-in stood in for ggml-quantization, the format's
+linear kernel did not load, a Hub kernel module loaded from outside its
+pinned snapshot, a GGUF model's attention is not ggml-attn, or the cache
+layer transformers registers is not its default. Transformers + Helion
+replaces the layers the hub covers and keeps transformers' other ggml layers
+(the hub's `keep_ggml`), with Helion's attention; the dense reference runs
+transformers' own PyTorch attention and layers. Every linear of Transformers
++ Helion runs Helion's kernels: a run fails when a packed linear's forward
+is not the hub's, when packed linears hold less than 95 % of the linear
+parameters (a dense load), or when the stock kernel's matmul or
+dequantization runs during a forward (the hub's PyTorch stand-in takes the
+kernel's place where no build exists).
+What is measured, batch 1, as llama-bench defines it, in this order for
+every engine (the report's figure):
 
-What is measured, batch 1, as llama-bench defines it for every engine:
+- decode of 128 one-token steps from an empty cache (llama-bench's `tg128`,
+  which feeds a random token each step; the others feed their greedy token), in
+  two modes. *Synced*: one token per step, each step synchronized before the
+  next, as llama-bench's `tg` test does. *Own loop*: the engine's own
+  generation loop over 128 steps from the same token, so that every timed
+  step is a one-token forward: Transformers' `generate`, mlx-lm's
+  `stream_generate` (end-of-sequence tokens ignored, as `mlx_lm.benchmark`
+  does), llama-bench's `tg` (llama.cpp's own loop is the synced one). An own
+  loop can overlap a step with the next step's host work: mlx-lm evaluates
+  lazily and its loop queues the next step before reading a token;
+  Transformers' `generate` reads its stop condition a step late. The report
+  takes each engine in its faster mode (the higher median over the rounds)
+  and gives both;
+- verify: one synchronized forward over 1, 4 and 16 new tokens against a cache
+  of 1024 tokens, filled untimed (llama-bench's `pp` at `-d 1024`: `-p
+  1,4,16 -n 0 -d 1024`), the shape of a speculative decoder's verify step
+  (which would keep every new position's logits; here, as llama-bench's
+  `pp`, the last one's);
+- prefill of a 2048-token prompt into an empty cache.
 
-- prefill of 512 and 2048 prompt tokens into an empty cache. Every engine
-  computes the logits of the last position only, as a llama-bench `pp` test
-  does (a batch that asks for no other output): Transformers' forward with
-  `logits_to_keep=1` (as `generate` runs it; a bare forward would compute the
-  full-vocabulary LM head at every position); mlx-lm's own prompt loop
-  (chunks of 2048 tokens that only fill the cache, then the last token);
-- decode of 128 greedy tokens after 0 and after 4096 cached tokens, in two
-  modes. *Synced*: one token per step, each step synchronized before the next,
-  as llama-bench's `tg` test does (the cache filled untimed, 2048 tokens at a
-  time, as llama-bench's prompt batches and mlx-lm's prompt loop fill it).
-  *Own loop*: the engine's own generation loop over 128 steps after the same
-  cached tokens, filled untimed, and from the same next token, so that every
-  timed step is a one-token forward: Transformers' `generate` with that cache,
-  mlx-lm's `stream_generate` with that prompt cache (end-of-sequence tokens
-  ignored, as `mlx_lm.benchmark` does), llama-bench's `tg` (llama.cpp's own
-  loop is the synced one). An own loop can overlap a
-  step with the next step's host work: mlx-lm evaluates lazily and its loop
-  queues the next step before reading a token; Transformers' `generate`
-  reads its stop condition a step late. The report takes each engine in its
-  faster mode (the higher median over the rounds) and gives both.
+Verify and prefill compute the logits of the last position only, as a
+llama-bench `pp` test does (a batch that asks for no other output):
+Transformers' forward with `logits_to_keep=1` (as `generate` runs it; a bare
+forward would compute the full-vocabulary LM head at every position);
+mlx-lm's model call evaluated for the last position (for verify its head
+runs over all 1-16 rows, memory-bound at these sizes, about the cost of one;
+for prefill its own prompt loop: chunks of 2048 tokens that only fill the
+cache, then the last token).
 
 What each engine leaves out of a prefill, for the positions whose logits it
 drops (all but the last): llama.cpp keeps only the output rows after the last
@@ -396,20 +445,25 @@ add, then the final norm) for the kept position alone in Llama-family layers
 (Llama 3.1 here); its attention and output projection run on every position,
 and Gemma 3's and Qwen3.5's layers run in full.
 
-The protocol: per checkpoint, a tune phase (the hub's runtime autotune at
-quick effort over every shape the measurements reach, into the run's own
-cache, without the hub's shipped tables: `HELION_HUB_SHIPPED_CONFIGS=0`, so
-every shape tunes on the Mac being measured; an attention config is keyed by
-the bucket of its cached length too, so each bucket tunes at its first
-use), a correctness check, and 5 rounds of timing. The check scores the
-same token ids in every engine: positions 256-510 of 4 chunks of 512 tokens
-of WikiText-2's test split (BOS first when the model adds one), as
-llama-perplexity scores them, with the tokens llama-perplexity ran (GGUF) or
-mlx-lm's tokens (mlx 4-bit). Every engine computes them on two paths, which
-run different kernels at different precisions (matrix-matrix kernels for a
-window, matrix-vector ones for one token), so each is compared only with the
-same path of another engine:
-
+The protocol: every checkpoint's tune phase first (the hub's runtime
+autotune at quick effort over every shape the measurements reach, into the
+run's own cache, without the hub's shipped tables:
+`HELION_HUB_SHIPPED_CONFIGS=0`, so every shape tunes on the Mac being
+measured; an attention config is keyed by the bucket of its cached length
+too, so each bucket tunes at its first use; a run may start from a hub cache
+an earlier Track 4 run on the same Mac tuned, named by `hub-cache-seed.json`
+beside it with its source, Helion tree, hub commit and torch version (and a
+`hub_note` saying why its configs hold when the hub commit is not the pinned
+one), which the driver refuses unless the Helion tree and torch are this
+run's, and the settings and the report record; the shapes it lacks tune in
+the run), then 3 rounds of timing over every checkpoint, then the
+correctness checks. The check scores the same token ids in every engine:
+positions 256-510 of 4 chunks of 512 tokens of WikiText-2's test split (BOS
+first when the model adds one), as llama-perplexity scores them, with the
+tokens llama-perplexity ran (GGUF) or mlx-lm's tokens (mlx 4-bit). Every
+engine computes them on two paths, which run different kernels at different
+precisions (matrix-matrix kernels for a window, matrix-vector ones for one
+token), so each is compared only with the same path of another engine:
 - *prefill*: one forward over each window, keeping the logits of the scored
   positions: llama-perplexity with a batch and micro-batch of one window
   (`-b 512 -ub 512`), mlx-lm's model called on the window, Transformers'
@@ -425,106 +479,113 @@ with the reference engine's (top-1 agreement: at least 95 %;
 llama-perplexity's `--kl-divergence-base` files hold llama.cpp's) and both
 with a dense fp32 reference's (top-1 agreement and KL divergence): the
 checkpoint in Transformers with every quantized weight unpacked to float32
-when its linear or embedding runs (transformers' GGUF unpacking; mlx's affine
-formula)
-and everything in float32, one batched forward per window, so even Qwen3.5
-27B fits a 64 GB Mac. Top-1 agreement compares the full rows; every KL
-divergence sums over the tokens within 16 nats of the largest log probability
-on both sides, each side renormalized over them: llama-perplexity's file resolves no other tokens, and renormalizing
-makes its rounding (16 / 65535-nat steps) a second-order term, about 1e-9.
-The report gives, for the comparisons of two float32 distributions, how far
-that lies from the KL over every token. The comparison of the engines'
-precision is the prefill path's, which is each engine's on that GPU:
-llama.cpp's matrix kernels stage activations as half on M1-M4; on the M5,
-b13311 passes them to matmul2d as float with relaxed precision
-(`mul_mm_tensor.metal`), which the hardware truncates to a 10-bit mantissa,
-rounding toward zero and keeping float32's exponent range (a probe of that
-kernel shape on an M5 Max matches such a reference to 1e-6 relative);
-Transformers + Helion's is the pinned hub's default. Both engines compute an
-mlx 4-bit checkpoint in the dtype its scales are stored in: float16 for Llama
-3.1, bfloat16 for Qwen3.5, which leaves both near 4e-4 from the dense
-reference there (bfloat16 stores 7 mantissa bits to float16's 10). A further
-comparison checks the model's definition apart from any engine's precision:
-the reference engine at float32 precision against the dense reference, that
-is llama.cpp's decode path (its one-token kernels compute in float32; its KV
-cache is float16) and mlx-lm with its model cast to float32 (every floating
-parameter, the quantized layers' scales and biases included, so its weights
-dequantize to the dense reference's), one token per call (an M5's float32
-products over a window run at reduced precision: 3.8e-6 from the dense
-reference on Llama 3.1 4-bit, 8e-11 stepped); a definition check only,
-neither timed nor an accuracy row. A checkpoint fails when that mean KL
-exceeds 1e-4 nats (mlx-lm's over every token, both sides being float32), or
-when either side puts more than 1e-4 of its probability, on average, on
-tokens outside the ones both resolve, which the window's KL cannot see: a
-model Transformers builds differently from the engine's:
-with the definitions matching, an M5 Max measured 4e-8 to 9e-7 (llama.cpp)
-and 8e-11 (mlx-lm); transformers dropping a GGUF file's RoPE scaling gave
-1.7e-3 on Llama 3.1 and 3e-2 on Gemma 3. The check also records the largest
-input of every packed linear in its calls of more than 16 rows (the prefill
-path's forward and the decode parts' fills) and fails when one is not finite,
-when a packed linear did not run through its module in the prefill path's
-forward, or, where the operands are float16 (a model computed in float16, or
-GGUF linears on a hub that rounds their activations to float16 there), when
-one reaches 3e4, about half of float16's range. Helion runs without tuning. Two decode parts also decode one token per step after an
-untimed fill, as the timing does, 128 tokens from an
-empty cache and 64 tokens after filling 4096 (2048 at a time), against the
-dense reference's forward over the same tokens: at least 95 % top-1
-agreement too. In each round every engine runs twice, each time in a fresh
-process, in ABBA order (Transformers + Helion first in odd rounds, the
-reference engine in even ones), so that a drift within a round weighs on
-both engines alike; each measurement is repeated 3 times after one untimed
-run (llama-bench's own warm-up run, for llama.cpp), each unit keeps the
-median, and an engine's value in a round is the geometric mean of its two
-units. A Helion run that tunes a shape the tune phase missed fails its
+when its linear or embedding runs (transformers' GGUF unpacking; mlx's
+affine formula) and everything in float32, one batched forward per window,
+so even Qwen3.5 27B fits a 64 GB Mac. Top-1 agreement compares the full
+rows; every KL divergence sums over the tokens within 16 nats of the largest
+log probability on both sides, each side renormalized over them:
+llama-perplexity's file resolves no other tokens, and renormalizing makes
+its rounding (16 / 65535-nat steps) a second-order term, about 1e-9. The
+report gives, for the comparisons of two float32 distributions, how far that
+lies from the KL over every token. The comparison of the engines' precision
+is the prefill path's, which is each engine's on that GPU: llama.cpp's
+matrix kernels stage activations as half on M1-M4; on the M5, b13311 passes
+them to matmul2d as float with relaxed precision (`mul_mm_tensor.metal`),
+which the hardware truncates to a 10-bit mantissa, rounding toward zero and
+keeping float32's exponent range (a probe of that kernel shape on an M5 Max
+matches such a reference to 1e-6 relative); Transformers + Helion's is the
+pinned hub's default. Both engines compute an mlx 4-bit checkpoint in the
+dtype its scales are stored in: float16 for Llama 3.1, bfloat16 for Qwen3.5,
+which leaves both near 4e-4 from the dense reference there (bfloat16 stores
+7 mantissa bits to float16's 10). A further comparison checks the model's
+definition apart from any engine's precision: the reference engine at
+float32 precision against the dense reference, that is llama.cpp's decode
+path (its one-token kernels compute in float32; its KV cache is float16) and
+mlx-lm with its model cast to float32 (every floating parameter, the
+quantized layers' scales and biases included, so its weights dequantize to
+the dense reference's), one token per call (an M5's float32 products over a
+window run at reduced precision: 3.8e-6 from the dense reference on Llama
+3.1 4-bit, 8e-11 stepped); a definition check only, neither timed nor an
+accuracy row. A checkpoint fails when that mean KL exceeds 1e-4 nats
+(mlx-lm's over every token, both sides being float32), or when either side
+puts more than 1e-4 of its probability, on average, on tokens outside the
+ones both resolve, which the window's KL cannot see: a model Transformers
+builds differently from the engine's: with the definitions matching, an M5
+Max measured 4e-8 to 9e-7 (llama.cpp) and 8e-11 (mlx-lm); transformers
+dropping a GGUF file's RoPE scaling gave 1.7e-3 on Llama 3.1 and 3e-2 on
+Gemma 3. The check also records the largest input of every packed linear in
+its calls of more than 16 rows (the prefill path's forward and the decode
+parts' fills) and fails when one is not finite, when a packed linear did not
+run through its module in the prefill path's forward, or, where the operands
+are float16 (a model computed in float16, or GGUF linears on a hub that
+rounds their activations to float16 there), when one reaches 3e4, about half
+of float16's range. Helion runs without tuning. Two parts also run the
+timing's paths after an untimed fill, against the dense reference's forward
+over the same tokens, with at least 95 % top-1 agreement too: 128 tokens
+decoded one per step after one cached token, and, after filling 1024, the
+verify forwards over 1, 4 and 16 new tokens, each once keeping every new
+position's logits and once keeping the last position's, as the timed verify
+does.
+In each round every engine runs once, in a fresh process, in an order that
+rotates by one place each round (Transformers + Helion, stock Transformers,
+the format's engine in round 1; then stock Transformers, the engine,
+Transformers + Helion; then the engine, Transformers + Helion, stock
+Transformers), so that in 3 rounds every engine takes every place once and a
+drift within a round weighs on every engine alike; each measurement is
+repeated 3 times after one untimed run (llama-bench's own warm-up run, for
+llama.cpp), and each unit keeps the median. A Helion run that tunes a shape the tune phase missed fails its
 cells. Before each run the driver waits for a nominal thermal state and a
 quiet CPU (the campaign's gates), and in a timing run every engine waits,
-before each measurement (pp512, pp2048, tg128, tg128 after 4096 tokens, in
-that order for every engine; llama-bench one invocation per measurement),
-until the GPU has been idle for 60 seconds in a row (IOReport's GPU
-performance states, read every second from the start of the wait; on the M5
-Max a float16 matmul probe is back to its cool P-state 60 s after a 30 s
-load). The thermal state reads nominal long before a hot GPU is back to its
-clocks, and an engine that measures seconds after it starts (llama-bench,
-mlx-lm) would otherwise measure on the heat the previous measurement left,
-where Transformers + Helion, which loads for half a minute first, would not.
+before each decode mode, before the three verify sizes together and before
+prefill (in that order for every engine; llama-bench one invocation for each
+of decode, verify and prefill), until the GPU has been idle for 45 seconds
+in a row (IOReport's GPU performance states, read every second from the
+start of the wait; on the M5 Max a float16 matmul probe is within 0.15 of
+its cool P-state 30 s after a 30 s load and back to it 60 s after). The
+thermal state reads nominal long before a hot GPU is back to its clocks, and
+an engine that measures seconds after it starts (llama-bench, mlx-lm) would
+otherwise measure on the heat the previous measurement left, where
+Transformers + Helion, which loads for half a minute first, would not.
 Before the gates of the run's first timing unit a probe (a fixed float16
 matmul burst after the same cooldown) gives the P-state a cool GPU reaches;
 a probe whose cooldown gave up, that ran under a thermal cap or after which
 the thermal state was not nominal is taken again before the next unit. The
-cooldowns cost time: on the M5 Max a round of Llama 3.1 8B Q4_K_M takes an
-estimated 23 minutes (a Transformers + Helion run took 7.3, a llama.cpp run
-should take about 4.5), so the default wall budget is 24 hours. While the
-engine runs, the driver reads the CPU use of every process outside the run
-every 2 seconds (`ps`'s decaying average, as the campaign's gate reads it;
-the driver and the engine's process group, llama-bench and llama-perplexity
-included, are the run's own) and the GPU's time in each performance state
-and thermal cap and the energy it used every half second (IOReport's "GPU
-Stats" and "Energy Model" channels, no root needed). A timing run counts
-only if no foreign process passed 80 % CPU, nor all of them together 300 %
-(the limits in force, which the run's settings keep), in any reading during
-one of its timed repetitions, in the first reading after each, or right
-after the run; what it does outside them (loading the model, compiling,
-warming up, filling a cache before a timed decode) is not timed. Each engine
-records its timed repetitions' wall-clock spans: the Python engines from
-each repetition's own time, llama-bench from its `--progress` lines, which
-mark each timed repetition's start. A run that did not pass; whose cooldown
-gave up after 300 seconds (the engine then stops) or one of whose prefill
-measurements averaged, over its first second of timed repetitions, more than
-one P-state below the probe (a decode's P-state also follows its load, a
-host sync every step, so decode is not judged by it); that started before
-both gates cleared; or that ended with the thermal state not nominal, is
-redone (up to four times) and never counts, and a round counts only with all
-four of its runs clean. Each run's record keeps those readings and its
-diagnostics: its place in the round, the run before it and the seconds since
-that run ended, the thermal state at its start and end, the GPU's time off
-and active and its mean power since the previous run, the paging from its
-first prefill repetition to its last (`vm_stat`'s counters, read with the
-CPU), and per measurement its cooldown, the GPU's P-state and power over its
-first second, and its mean performance state, mean power, time under a
-thermal cap, and the largest foreign CPU use over its timed repetitions. The
-report gives each engine's median over rounds with its range, its value in
-every round, and every run's diagnostics; the speedup is the median over
-rounds of each round's Helion / reference tokens per second, with its range.
+cooldowns cost time: on the M5 Max a round of Llama 3.1 8B takes an
+estimated 11 minutes per format (three runs of three or four cooldowns
+each), and the six checkpoints' 3 rounds an estimated 4.5 hours, so the
+default wall budget is 24 hours. While the engine runs, the driver reads the
+CPU use of every process outside the run every 2 seconds (`ps`'s decaying
+average, as the campaign's gate reads it; the driver and the engine's
+process group, llama-bench and llama-perplexity included, are the run's own)
+and the GPU's time in each performance state and thermal cap and the energy
+it used every half second (IOReport's "GPU Stats" and "Energy Model"
+channels, no root needed). A timing run counts only if no foreign process
+passed 80 % CPU, nor all of them together 300 % (the limits in force, which
+the run's settings keep), in any reading during one of its timed
+repetitions, in the first reading after each, or right after the run; what
+it does outside them (loading the model, compiling, warming up, filling a
+cache before a timed decode) is not timed. Each engine records its timed
+repetitions' wall-clock spans: the Python engines from each repetition's own
+time, llama-bench from its `--progress` lines, which mark each timed
+repetition's start. A run that did not pass; whose cooldown gave up after
+300 seconds (the engine then stops) or one of whose prefill measurements
+averaged, over its first second of timed repetitions, more than one P-state
+below the probe (a decode's P-state also follows its load, a host sync every
+step, so decode is not judged by it); that started before both gates
+cleared; or that ended with the thermal state not nominal, is redone (up to
+four times) and never counts, and a round counts only with all three of its
+runs clean. Each run's record keeps those readings and its diagnostics: its
+place in the round, the run before it and the seconds since that run ended,
+the thermal state at its start and end, the GPU's time off and active and
+its mean power since the previous run, the paging from its first prefill
+repetition to its last (`vm_stat`'s counters, read with the CPU), and per
+measurement its cooldown, the GPU's P-state and power over its first second,
+and its mean performance state, mean power, time under a thermal cap, and
+the largest foreign CPU use over its timed repetitions. The report gives
+each engine's median over rounds with its range, its value in every round,
+and every run's diagnostics; each speedup is the median over rounds of each
+round's ratio of tokens per second to stock Transformers', with its range,
+and Transformers + Helion over the format's engine is the appendix's table.
 A unit that failed is
 not run again (delete its record under `t4/` to run it again). Track 4 runs
 on its own too (resumable; `--budget-seconds` ends it after the unit running

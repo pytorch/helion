@@ -1,14 +1,16 @@
-"""Track 4's reduction: per checkpoint and measurement, Transformers + Helion's tokens per
-second against its reference engine's, paired by round (``speedup`` = Helion / reference
-tokens per second = reference time / Helion time for the same work), as the median over the
-clean rounds with their range.  A decode takes each engine in its faster mode (``DECODE_RULE``:
-the mode of the higher median over the clean rounds; a tie is ``synced``), and its row gives
-both modes of both engines.
+"""Track 4's reduction: per checkpoint and measurement, Transformers + Helion's and the reference
+engine's tokens per second against stock Transformers', paired by round (``speedup`` = system /
+stock tokens per second = stock time / system time for the same work), as the median over the
+clean rounds with their range, and Transformers + Helion's over the reference engine's (the
+appendix's table).  A decode takes each engine in its faster mode (``DECODE_RULE``: the mode of
+the higher median over the clean rounds; a tie is ``synced``), and its rows give both modes.
 
 Writes ``t4_summary.json`` (the report's plot 4), ``t4_cells.csv`` and the markdown the
-report's appendix shows.  A checkpoint's rows fail (``status`` other than ``ok``) when one of
-its units failed, when a Helion run computed a linear outside Helion's kernels or loaded
-dense, when a timing run tuned, when the engines of the check did not run the same token ids,
+report's appendix shows.  A checkpoint's rows fail (``status`` other than ``ok``) until its
+check has run, when one of its units failed, when a Helion run computed a linear outside
+Helion's kernels or loaded dense, when a timing run tuned or a linear's input in its untimed
+prefill reached the limit below, when stock Transformers ran other kernels than the pinned
+ones, when the engines of the check did not run the same token ids,
 when the check recorded no two-path comparison or no measure of the model's definition (a run
 from before them), when the reference engine's log probabilities at float32 precision
 (``definition``) depart from the dense fp32 reference's by more than ``DEFINITION_GATE`` in KL or
@@ -16,7 +18,7 @@ put more than ``OUTSIDE_LIMIT`` of their probability outside the tokens both res
 builds another model than the engine runs), when llama.cpp's decode path differs from its
 stepped run by more than
 ``engines.STEPPED_TOLERANCE``, when top-1 agreement with the reference engine on either path
-(``engines.PATHS``), or of Helion's decode parts with the dense reference (``engines.PARTS``),
+(``engines.PATHS``), or of Helion's parts with the dense reference (``engines.PARTS``),
 is below ``pins.TOP1_GATE``, when a linear's input in its calls of more than 16 rows in the check
 was not finite or, where the operands are float16 (``engines.float16_operands``), reached
 ``engines.LINEAR_INPUT_LIMIT``, when a packed linear did not run through its module in the prefill
@@ -38,21 +40,23 @@ from . import pins
 from .campaign import PROBE_MARGIN
 from .campaign import SLOTS
 from .campaign import attempt_summary
+from .campaign import engines_of
 from .campaign import plan
 from .campaign import unit_path
 from .engines import LINEAR_INPUT_LIMIT
 from .engines import PARTS
 from .engines import PATHS
 from .engines import STEPPED_TOLERANCE
+from .engines import key as result_key
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-# Clean rounds a checkpoint needs: each has every engine twice, in ABBA order, every unit clean.
-MIN_ROUNDS = 5
+# Clean rounds a checkpoint needs: each has every engine once, in an order that rotates between
+# rounds, every unit clean.
+MIN_ROUNDS = 3
 # Megabytes per page of vm_stat's counters (16 KiB pages on Apple silicon).
 PAGE_MB = 16384 / 1e6
-STOCK_ABSENT = "the stock Hub kernels have no build for torch 2.16"
 DECODE_RULE = "Decode: each engine in its faster mode (synced per step, or its own generation loop)."
 # The definition gate: the reference engine's mean KL to the dense fp32 reference, nats, with
 # the engine computing at float32 precision, one token per step (``definition``): llama.cpp's
@@ -81,6 +85,7 @@ CHECK_PATHS = {
 }
 ENGINE_NAMES = {
     "helion": "Transformers + Helion",
+    "stock": "stock Transformers",
     "llamacpp": "llama.cpp",
     "mlxlm": "mlx-lm",
 }
@@ -96,12 +101,16 @@ def load(t4: Path, name: str) -> dict[str, Any]:
     settings = json.loads((t4 / "settings.json").read_text())
     rounds = settings["request"]["rounds"]
     recs: dict[str, Any] = {"time": {}}
-    # Timing records named as before ABBA rounds (time-r<round>-<engine>.json).
-    recs["legacy"] = any(
+    # Timing records of a run from before these rounds: named as before ABBA rounds
+    # (time-r<round>-<engine>.json), or of ABBA rounds against the engine alone (settings without
+    # stock kernels), whose units the plan's names would partly match.
+    recs["legacy"] = "stock_kernels" not in settings or any(
         re.fullmatch(r"time-r\d+-[a-z]+\.json", p.name)
         for p in (t4 / name).glob("time-r*")
     )
     for u in plan([name], rounds):
+        if recs["legacy"] and u["phase"] == "time":
+            continue  # its units are not this plan's, whatever their names
         path = unit_path(t4, u)
         rec = json.loads(path.read_text()) if path.exists() else None
         if u["phase"] == "time":
@@ -149,6 +158,19 @@ def helion_problem(rec: dict[str, Any] | None, phase: str) -> str | None:
     if phase == "time" and any(tuned.values()):
         n = sum(len(k) for k in tuned.values())
         return f"tuned {n} kernel shapes during timing"
+    inputs = result.get("linear_inputs") if phase == "time" else None
+    if inputs is not None and not inputs["finite"]:
+        return "a linear's input was not finite in the untimed prefill"
+    if (
+        inputs is not None
+        and inputs["float16"]
+        and inputs["max"] is not None
+        and inputs["max"] >= inputs["limit"]
+    ):
+        return (
+            f"a linear's input reached {inputs['max']:.3g} in the untimed prefill "
+            f"({inputs['module']}; float16 operands, limit {inputs['limit']:.0e})"
+        )
     return None
 
 
@@ -199,7 +221,13 @@ def check_entry(c: pins.Checkpoint, rec: dict[str, Any] | None) -> dict[str, Any
         **{
             name: {
                 k: result[name].get(k)
-                for k in ("depth", "steps", "tokens_identical", "helion_vs_dense")
+                for k in (
+                    "depth",
+                    "steps",
+                    "sizes",
+                    "tokens_identical",
+                    "helion_vs_dense",
+                )
             }
             if result.get(name)
             else None
@@ -241,7 +269,7 @@ def float32_pairs(check: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             and (d := check[name]["helion_vs_dense"])
             and "kl_mean_all" in d
         ):
-            pairs.append((f"{check['model']}, {name} decode part, helion_vs_dense", d))
+            pairs.append((f"{check['model']}, {name} part, helion_vs_dense", d))
     return pairs
 
 
@@ -319,7 +347,7 @@ def check_problem(
         return "the check recorded no comparison on both paths (a run from before them)"
     parts = [check[name] for name in PARTS]
     if any(p is None or p["helion_vs_dense"] is None for p in parts):
-        return "the check recorded no decode parts"
+        return "the check recorded no parts (a run from before its verify part)"
     # Before the invalid positions: a non-finite input would make them, and the status then
     # names the module.
     inputs = check["linear_inputs"]
@@ -344,7 +372,7 @@ def check_problem(
             for key in ("helion_vs_dense", "reference_vs_dense")
         },
         "reference_float32_vs_dense": check["reference_float32_vs_dense"],
-        **{f"the {name} decode part": check[name]["helion_vs_dense"] for name in PARTS},
+        **{f"the {name} part": check[name]["helion_vs_dense"] for name in PARTS},
     }
     invalid = {k: d.get("invalid") for k, d in compared.items() if d}
     if any(n is None for n in invalid.values()) or any(invalid.values()):
@@ -388,10 +416,36 @@ def check_problem(
         part_top1 = p["helion_vs_dense"]["top1"]
         if part_top1 < pins.TOP1_GATE:
             return (
-                f"top-1 agreement of the decode after {p['depth']} tokens with the dense "
-                f"reference {part_top1:.1%} < {pins.TOP1_GATE:.0%}"
+                f"top-1 agreement of the {part_label(p)} part with the dense reference "
+                f"{part_top1:.1%} < {pins.TOP1_GATE:.0%}"
             )
     return None
+
+
+def engine_problem(rec: dict[str, Any] | None, engine: str) -> str | None:
+    """Why a timing unit does not count, apart from being spoiled: Transformers + Helion's
+    (``helion_problem``), stock Transformers' (did not finish, or not the pinned stock kernels
+    and default cache), the reference engine's (did not finish)."""
+    if engine == "helion":
+        return helion_problem(rec, "time")
+    if rec is None:
+        return "no time run"
+    result = rec.get("result")
+    if rec.get("rc") != 0 or result is None:
+        return f"time run failed (rc {rec.get('rc')})"
+    return (result.get("stock") or {}).get("problem") if engine == "stock" else None
+
+
+def side_tps(x: dict[str, Any], side: str, keys: dict[str, str]) -> float:
+    """A round's tokens per second of ``side`` at its key (``keys``: side -> key)."""
+    return x[side][keys[side]]["tps_median"]
+
+
+def side_ms(x: dict[str, Any], side: str, keys: dict[str, str], decode: bool) -> float:
+    """A round's time of ``side``'s median repetition, per token for decode (each record says
+    how many tokens its time covers), per forward for verify and prefill."""
+    v = x[side][keys[side]]
+    return v["ms_median"] / (v["tokens"] if decode else 1)
 
 
 def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
@@ -400,44 +454,47 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
     check = check_entry(c, recs.get("check"))
     failed = check_problem(c, recs, check)
     # The check's verdict, apart from the timing's (the report's precision count keeps to the
-    # checkpoints whose check counts).
+    # checkpoints whose check counts).  The checks run after the timing; until a checkpoint's
+    # check has run, its rows do not count.
     check["status"] = failed or "ok"
-    problem = helion_problem(recs.get("tune"), "tune") or failed
-    if problem is None and recs.get("legacy"):
-        problem = (
-            "timing units of a run from before ABBA rounds (time-r<round>-<engine>); "
-            "time it again"
-        )
+    problem = (
+        "timing units of a run from before rounds over stock Transformers (ABBA rounds "
+        "or older); time it again"
+        if recs.get("legacy")
+        else helion_problem(recs.get("tune"), "tune") or failed
+    )
+    sides = {"helion": "helion", "stock": "stock", c.reference: "reference"}
     rounds = []
     for r, engines in sorted(recs["time"].items()):
-        hs, bs = engines.get("helion") or [], engines.get(c.reference) or []
-        # A failure or a run outside Helion's kernels fails the rows, spoiled or not, even in
-        # a round not yet complete; a spoiled run that completed drops its round (every unit
-        # of a round must be clean: the ABBA order balances only the whole round).
-        hp = next(
-            (p for h in hs if h is not None and (p := helion_problem(h, "time"))), None
-        )
+        units = {e: engines.get(e) or [] for e in engines_of(name)}
+        # A failure fails the rows, spoiled or not, even in a round not yet complete; a spoiled
+        # unit that completed drops its round (every unit of a round must be clean: the
+        # rotating order balances only whole rounds).
         bad = next(
             (
-                b
-                for b in bs
-                if b is not None and (b.get("rc") != 0 or b.get("result") is None)
+                (e, p)
+                for e, rs in units.items()
+                for rec in rs
+                if rec is not None and (p := engine_problem(rec, e))
             ),
             None,
         )
-        if problem is None and hp:
-            problem = f"round {r}: {hp}"
         if problem is None and bad is not None:
-            problem = f"round {r}: the {ENGINE_NAMES[c.reference]} run failed (rc {bad.get('rc')})"
-        if len(hs) < 2 or len(bs) < 2 or None in hs or None in bs:
+            problem = f"round {r}: {ENGINE_NAMES[bad[0]]}: {bad[1]}"
+        everything = [rec for rs in units.values() for rec in rs]
+        if bad is not None or not everything or None in everything:
             continue
-        if hp or bad is not None or any(x.get("spoiled") for x in hs + bs):
+        if any(not rs for rs in units.values()):
+            continue
+        if any(rec.get("spoiled") for rec in everything):
             continue
         rounds.append(
             {
                 "round": r,
-                "helion": merged([h["result"] for h in hs]),
-                "reference": merged([b["result"] for b in bs]),
+                **{
+                    sides[e]: merged([rec["result"] for rec in rs])
+                    for e, rs in units.items()
+                },
             }
         )
     if problem is None and len(rounds) < MIN_ROUNDS:
@@ -456,72 +513,75 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
     rows = []
     for m in pins.MEASUREMENTS:
         decode = m["phase"] == "decode"
-        modes: dict[str, str | None] = {"helion": None, "reference": None}
+        modes: dict[str, str | None] = dict.fromkeys(("helion", "stock", "reference"))
         if decode and rounds:
             modes = {s: faster_mode(rounds, s, m["label"]) for s in modes}
-        hk = f"{m['label']}|{modes['helion']}" if decode else m["label"]
-        bk = f"{m['label']}|{modes['reference']}" if decode else m["label"]
-        ratios = [
-            x["helion"][hk]["tps_median"] / x["reference"][bk]["tps_median"]
-            for x in rounds
+        keys = {s: result_key(m, modes[s]) for s in modes}
+
+        stock_tps = [side_tps(x, "stock", keys) for x in rounds]
+        stock_ms = [side_ms(x, "stock", keys, decode) for x in rounds]
+        over_ref = [
+            side_tps(x, "helion", keys) / side_tps(x, "reference", keys) for x in rounds
         ]
-        h_tps = [x["helion"][hk]["tps_median"] for x in rounds]
-        b_tps = [x["reference"][bk]["tps_median"] for x in rounds]
-        # Per token for decode (each record says how many tokens its time covers), the
-        # whole prompt for prefill: ms_median / tokens is the time of the median
-        # repetition per token, the report's latency.
-        h_ms = [
-            x["helion"][hk]["ms_median"] / (x["helion"][hk]["tokens"] if decode else 1)
-            for x in rounds
-        ]
-        b_ms = [
-            x["reference"][bk]["ms_median"]
-            / (x["reference"][bk]["tokens"] if decode else 1)
-            for x in rounds
-        ]
-        row = {
-            "panel": c.panel,
-            "model": c.label,
-            "checkpoint": name,
-            "phase": m["phase"],
-            "tokens": m["tokens"],
-            "depth": m["depth"],
-            "label": m["label"],
-            "system": "helion",
-            "baseline": ENGINE_NAMES[c.reference],
-            "speedup": statistics.median(ratios) if ratios else None,
-            "speedup_range": [min(ratios), max(ratios)] if ratios else None,
-            "rounds": len(ratios),
-            "system_tps": statistics.median(h_tps) if h_tps else None,
-            "baseline_tps": statistics.median(b_tps) if b_tps else None,
-            # Each engine's spread: its values per clean round (the geometric mean of its two
-            # units in the round), their range, and every unit's own value.
-            "system_tps_range": [min(h_tps), max(h_tps)] if h_tps else None,
-            "baseline_tps_range": [min(b_tps), max(b_tps)] if b_tps else None,
-            "rounds_counted": [x["round"] for x in rounds],
-            "system_tps_rounds": h_tps,
-            "baseline_tps_rounds": b_tps,
-            "system_tps_units": [x["helion"][hk]["units"] for x in rounds],
-            "baseline_tps_units": [x["reference"][bk]["units"] for x in rounds],
-            "system_ms": statistics.median(h_ms) if h_ms else None,
-            "baseline_ms": statistics.median(b_ms) if b_ms else None,
-            "system_mode": modes["helion"],
-            "baseline_mode": modes["reference"],
-            "modes": {
-                out_side: {
-                    mode: statistics.median(
-                        x[side][f"{m['label']}|{mode}"]["tps_median"] for x in rounds
-                    )
-                    for mode in pins.MODES
+        for side in ("helion", "reference"):
+            system = "helion" if side == "helion" else c.reference
+            ratios = [
+                side_tps(x, side, keys) / side_tps(x, "stock", keys) for x in rounds
+            ]
+            values = [side_tps(x, side, keys) for x in rounds]
+            times = [side_ms(x, side, keys, decode) for x in rounds]
+            row = {
+                "panel": c.panel,
+                "model": c.label,
+                "checkpoint": name,
+                "phase": m["phase"],
+                "tokens": m["tokens"],
+                "depth": m["depth"],
+                "label": m["label"],
+                "system": system,
+                "engine": ENGINE_NAMES[system],
+                "baseline": ENGINE_NAMES["stock"],
+                # The system's speedup over stock Transformers: the median over rounds of each
+                # round's system / stock tokens per second, with its range.
+                "speedup": statistics.median(ratios) if ratios else None,
+                "speedup_range": [min(ratios), max(ratios)] if ratios else None,
+                "rounds": len(ratios),
+                "system_tps": statistics.median(values) if values else None,
+                "baseline_tps": statistics.median(stock_tps) if stock_tps else None,
+                "system_tps_range": [min(values), max(values)] if values else None,
+                "baseline_tps_range": [min(stock_tps), max(stock_tps)]
+                if stock_tps
+                else None,
+                "rounds_counted": [x["round"] for x in rounds],
+                "system_tps_rounds": values,
+                "baseline_tps_rounds": stock_tps,
+                "system_ms": statistics.median(times) if times else None,
+                "baseline_ms": statistics.median(stock_ms) if stock_ms else None,
+                "system_mode": modes[side],
+                "baseline_mode": modes["stock"],
+                "modes": {
+                    out_side: {
+                        mode: statistics.median(
+                            x[s][f"{m['label']}|{mode}"]["tps_median"] for x in rounds
+                        )
+                        for mode in pins.MODES
+                    }
+                    for out_side, s in (("system", side), ("baseline", "stock"))
                 }
-                for out_side, side in (("helion", "helion"), ("baseline", "reference"))
+                if decode and rounds
+                else None,
+                "status": problem or "ok",
             }
-            if decode and rounds
-            else None,
-            "gpu_speedup": None,
-            "status": problem or "ok",
-        }
-        rows.append(row)
+            if side == "helion":
+                # Transformers + Helion over the engine of the checkpoint's format, round by
+                # round (the appendix's table).
+                row["over_reference"] = (
+                    statistics.median(over_ref) if over_ref else None
+                )
+                row["over_reference_range"] = (
+                    [min(over_ref), max(over_ref)] if over_ref else None
+                )
+            rows.append(row)
     return {
         "checkpoint": name,
         "rows": rows,
@@ -531,6 +591,16 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
         "problem": problem,
     }
+
+
+def part_label(part: dict[str, Any]) -> str:
+    """How the appendix names a check part: "128 after 1" (one token per step) or "verify 1, 4,
+    16 after 1024" (per size, one forward keeping every position's logits and one keeping the
+    last position's, as timed)."""
+    if part.get("sizes"):
+        sizes = ", ".join(str(n) for n in part["sizes"])
+        return f"verify {sizes} after {part['depth']}"
+    return f"{part['steps']} after {part['depth']}"
 
 
 def tuned_count(rec: dict[str, Any] | None) -> int | None:
@@ -555,19 +625,25 @@ def markdown(
     n_ctx = pins.TEXT["n_ctx"]
     lines = [
         (
-            "Transformers + Helion against the engine each checkpoint's format belongs to, on the "
-            "same file: llama.cpp for GGUF, mlx-lm for mlx 4-bit. Batch 1, as llama-bench defines "
-            "the measurements: prefill of 512 and 2048 prompt tokens into an empty cache, every "
-            "engine computing the logits of the last position only; decode of 128 greedy tokens "
-            "after 0 and 4096 cached tokens. Decode is measured in two modes, synced per step (as "
-            "llama-bench's tg) and each engine's own generation loop (llama-bench's tg, mlx-lm's "
-            "stream_generate, Transformers' generate; 128 one-token steps after an untimed fill), and "
-            f"{DECODE_RULE[0].lower()}{DECODE_RULE[1:]} {req['rounds']} rounds, each engine twice "
-            "per round in a fresh process each time, in ABBA order (the engine first alternating "
-            f"between rounds); {req['reps']} timed repetitions per measurement after one untimed "
-            "one; an engine's value in a round is the geometric mean of its two units; each "
+            "Stock Transformers (1x), Transformers + Helion and the engine each checkpoint's "
+            "format belongs to, on the same file: llama.cpp for GGUF, mlx-lm for mlx 4-bit. "
+            "Batch 1, in this order for every engine: decode of 128 one-token steps from an empty "
+            "cache (llama-bench's tg128, which feeds a random token each step; the others feed "
+            "their greedy token); verify, one synchronized forward over 1, 4 and 16 new tokens "
+            "against a cache of 1024 tokens (llama-bench's pp at depth 1024); prefill of a "
+            "2048-token prompt into an empty cache. Verify and prefill keep the logits of the "
+            "last position only, as llama-bench's pp does; Transformers computes its head for "
+            "that position alone, mlx-lm's model call computes it for every new token of a verify "
+            "(at most 16 rows). Decode is measured in two modes, "
+            "synced per step and each engine's own generation loop (llama-bench's tg, mlx-lm's "
+            "stream_generate, Transformers' generate; 128 one-token steps from an empty "
+            f"cache), and {DECODE_RULE[0].lower()}{DECODE_RULE[1:]} {req['rounds']} rounds, each "
+            "engine once per round in a fresh process, in an order that rotates by one place "
+            "each round; before each decode mode, before the verify sizes together and before "
+            "prefill, every engine waits until the GPU has idled for the run's cooldown; "
+            f"{req['reps']} timed repetitions per measurement after one untimed one; each "
             "engine's median over rounds with its range, and the median over rounds of the "
-            f"per-round ratio with its range. A unit counts only if {gate_text} in a reading "
+            f"per-round speedup with its range. A unit counts only if {gate_text} in a reading "
             "(every two seconds) during one of its timed repetitions, first after one, or right "
             "after the unit; one that did is run again. The check compares log probabilities "
             "at positions "
@@ -589,12 +665,32 @@ def markdown(
             f"{settings['hub']['commit']}; llama.cpp {settings['llama_cpp']['tag']} "
             f"({settings['llama_cpp']['commit'][:9]}, Metal); transformers "
             f"{settings['versions']['transformers']}, kernels {settings['versions']['kernels']}; "
-            f"mlx-lm and MLX as Tracks 1-3. Stock Transformers is absent: {STOCK_ABSENT}."
+            "stock kernels "
+            + "; ".join(
+                f"{k['repo']} version {k['version']} at {k['revision'][:9]}"
+                for k in (settings.get("stock_kernels") or {}).values()
+            )
+            + "; mlx-lm and MLX as Tracks 1-3."
+            + (
+                " The hub cache was seeded from "
+                f"{settings['hub_cache_seed']['source']} (Helion tree "
+                f"{settings['hub_cache_seed']['helion_tree'][:9]}, hub "
+                f"{settings['hub_cache_seed']['hub_commit'][:9]}, torch "
+                f"{settings['hub_cache_seed']['torch']}"
+                + (
+                    f"; {settings['hub_cache_seed']['hub_note']}"
+                    if settings["hub_cache_seed"].get("hub_note")
+                    else ""
+                )
+                + "); shapes it lacked were tuned in this run."
+                if settings.get("hub_cache_seed")
+                else ""
+            )
         ),
         "",
         (
-            "| checkpoint | measurement | Helion tok/s [range] | baseline tok/s [range] | "
-            "speedup [range] | status |"
+            "| checkpoint | measurement | stock tok/s [range] | Transformers + Helion tok/s "
+            "[range], speedup [range] | engine tok/s [range], speedup [range] | status |"
         ),
         "|---|---|---|---|---|---|",
     ]
@@ -604,55 +700,74 @@ def markdown(
             return "-"
         return f"{median:.{digits}f} [{rng[0]:.{digits}f}, {rng[1]:.{digits}f}]"
 
-    for p in per:
-        for row in p["rows"]:
-            h_mode = f" ({row['system_mode']})" if row["system_mode"] else ""
-            b_mode = f", {row['baseline_mode']}" if row["baseline_mode"] else ""
-            lines.append(
-                f"| {row['model']} | {row['label']} | "
-                f"{spread(row['system_tps'], row['system_tps_range'])}{h_mode} | "
-                f"{spread(row['baseline_tps'], row['baseline_tps_range'])} "
-                f"({row['baseline']}{b_mode}) | "
-                f"{spread(row['speedup'], row['speedup_range'], 3)} | {row['status']} |"
-            )
+    def mode(m: str | None) -> str:
+        return f" ({m})" if m else ""
+
+    pairs = [
+        (row, ref)
+        for p in per
+        for row, ref in zip(p["rows"][::2], p["rows"][1::2], strict=True)
+    ]
+    for row, ref in pairs:
+        lines.append(
+            f"| {row['model']} | {row['label']} | "
+            f"{spread(row['baseline_tps'], row['baseline_tps_range'])}"
+            f"{mode(row['baseline_mode'])} | "
+            f"{spread(row['system_tps'], row['system_tps_range'])}{mode(row['system_mode'])}, "
+            f"{spread(row['speedup'], row['speedup_range'], 2)} | "
+            f"{spread(ref['system_tps'], ref['system_tps_range'])} {ref['engine']}"
+            f"{mode(ref['system_mode'])}, {spread(ref['speedup'], ref['speedup_range'], 2)} | "
+            f"{row['status']} |"
+        )
+    lines += [
+        "",
+        (
+            "Transformers + Helion over the engine of each checkpoint's format: the median "
+            "over rounds of each round's ratio of tokens per second, with its range:"
+        ),
+        "",
+        "| checkpoint | measurement | engine | Helion / engine [range] |",
+        "|---|---|---|---|",
+    ]
+    for row, ref in pairs:
+        lines.append(
+            f"| {row['model']} | {row['label']} | {ref['engine']} | "
+            f"{spread(row['over_reference'], row['over_reference_range'], 3)} |"
+        )
     rounds = sorted({n for p in per for r in p["rows"] for n in r["rounds_counted"]})
     if rounds:
         lines += [
             "",
-            (
-                "Each engine's tokens per second in every clean round (the geometric mean of its "
-                "two units), in the mode the row takes:"
-            ),
+            "Each engine's tokens per second in every clean round, in the mode the row takes:",
             "",
             "| checkpoint | measurement | engine | "
             + " | ".join(f"round {n}" for n in rounds)
             + " |",
             "|---|---|---|" + "---|" * len(rounds),
         ]
-        for p in per:
-            for row in p["rows"]:
-                for engine, key in (
-                    ("Transformers + Helion", "system_tps_rounds"),
-                    (row["baseline"], "baseline_tps_rounds"),
-                ):
-                    by_round = dict(zip(row["rounds_counted"], row[key], strict=True))
-                    values = [
-                        f"{by_round[n]:.1f}" if n in by_round else "-" for n in rounds
-                    ]
-                    lines.append(
-                        f"| {row['model']} | {row['label']} | {engine} | "
-                        + " | ".join(values)
-                        + " |"
-                    )
+        for row, ref in pairs:
+            for engine, values in (
+                (row["baseline"], row["baseline_tps_rounds"]),
+                (row["engine"], row["system_tps_rounds"]),
+                (ref["engine"], ref["system_tps_rounds"]),
+            ):
+                by_round = dict(zip(row["rounds_counted"], values, strict=True))
+                cells = [f"{by_round[n]:.1f}" if n in by_round else "-" for n in rounds]
+                lines.append(
+                    f"| {row['model']} | {row['label']} | {engine} | "
+                    + " | ".join(cells)
+                    + " |"
+                )
     units = [unit_line(p["check"]["model"], u) for p in per for u in p["units"]]
     if units:
         lines += [
             "",
             (
                 "Every timing unit and attempt in the order they ran, with what the monitor saw: "
-                "whether it was clean (finished, not spoiled; a round counts only with its four "
-                "units clean); the prefill measurements' tokens per second and, during their "
-                "timed repetitions, the GPU's mean performance state over their first second and "
+                "whether it was clean (finished, not spoiled; a round counts only with its three "
+                "units clean); the synced decode's and the prefill's tokens per second and, during "
+                "their timed repetitions, the GPU's mean performance state over their first second "
+                "and "
                 "over all of them (P1-P15, P15 the fastest), mean power, seconds under a thermal "
                 "cap and the seconds the GPU idled before the measurement (its cooldown); the "
                 "largest foreign CPU use during "
@@ -672,7 +787,7 @@ def markdown(
             "",
             (
                 "| checkpoint | unit | attempt | clean | "
-                "pp512 tok/s (P-state first s / all, W, capped s, idle s) | "
+                "tg128 synced tok/s (P-state first s / all, W, capped s, idle s) | "
                 "pp2048 tok/s (P-state first s / all, W, capped s, idle s) | "
                 "foreign max: process, total | "
                 "paged in / swapped out MB | thermal | after (gap s) | "
@@ -714,7 +829,7 @@ def markdown(
         return "–" if x is None else f"{x:.1e}"
 
     parts = [
-        f"| {p['check']['model']} | {part['steps']} after {part['depth']} | "
+        f"| {p['check']['model']} | {part_label(part)} | "
         f"{kl(h['kl_mean'])} / {kl(h['kl_max'])} | {h['top1']:.1%} |"
         for p in per
         for name in PARTS
@@ -724,12 +839,13 @@ def markdown(
         lines += [
             "",
             (
-                "Transformers + Helion decoding one token per step after an untimed fill, as "
-                "the timing does, against the dense fp32 reference's forward over the same "
-                "tokens:"
+                "Transformers + Helion on the timing's paths after an untimed fill, decoding one "
+                "token per step, or running per verify size one forward keeping every new "
+                "position's logits and one keeping the last position's as timed, against the "
+                "dense fp32 reference's forward over the same tokens:"
             ),
             "",
-            "| checkpoint | tokens decoded after cached tokens | KL mean / max | top-1 agreement |",
+            "| checkpoint | tokens after cached tokens | KL mean / max | top-1 agreement |",
             "|---|---|---|---|",
             *parts,
         ]
@@ -775,7 +891,8 @@ def unit_label(u: dict[str, Any]) -> str:
     if phase != "time":
         return f"{phase} {engine}"
     slot = u.get("slot")
-    return f"r{u.get('round')}{SLOTS[slot] if slot is not None else '?'} {engine}"
+    place = SLOTS[slot] if slot is not None and slot < len(SLOTS) else "?"
+    return f"r{u.get('round')}{place} {engine}"
 
 
 def unit_line(model: str, u: dict[str, Any]) -> str:
@@ -827,7 +944,7 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
     clean = "no" if u.get("spoiled") or u.get("rc") != 0 else "yes"
     thermal = f"{diag.get('thermal_start', '-')} -> {diag.get('thermal_end', '-')}"
     return (
-        f"| {model} | {name} | {u.get('attempt')} | {clean} | {cell('pp512')} | "
+        f"| {model} | {name} | {u.get('attempt')} | {clean} | {cell('tg128|synced')} | "
         f"{cell('pp2048')} | {foreign} | {memory} | {thermal} | {after} | {gpu} |"
     )
 
@@ -899,7 +1016,6 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
     summary = {
         "markdown": markdown(settings, per, probe),
         "helion_commit": settings["request"]["helion_head"],
-        "stock_absent": STOCK_ABSENT,
         "decode_rule": DECODE_RULE,
         "check_paths": CHECK_PATHS,
         "definition_gate": DEFINITION_GATE,
@@ -908,6 +1024,8 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
             "checkpoints": settings["checkpoints"],
             "llama_cpp": settings["llama_cpp"],
             "hub": settings["hub"],
+            "stock_kernels": settings.get("stock_kernels"),
+            "hub_cache_seed": settings.get("hub_cache_seed"),
             "versions": settings["versions"],
             "text": settings["text"],
         },

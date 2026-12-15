@@ -1,9 +1,10 @@
 """What Track 4 measures, pinned: the checkpoints (repository, revision, files and their
-SHA-256), the reference engines, the hub of Helion kernels, the text of the correctness check,
-and the four measurements.
+SHA-256), the reference engines, the hub of Helion kernels, stock Transformers' kernels, the
+text of the correctness check, and the measurements.
 
-Each checkpoint is run by Transformers + Helion and by the engine whose format it is:
-llama.cpp for GGUF files, mlx-lm for mlx 4-bit checkpoints, so both sides read the same bytes.
+Each checkpoint is run by stock Transformers (the baseline), by Transformers + Helion and by
+the engine whose format it is: llama.cpp for GGUF files, mlx-lm for mlx 4-bit checkpoints, so
+every engine reads the same bytes.
 """
 
 from __future__ import annotations
@@ -106,6 +107,19 @@ CHECKPOINTS = {
                 "model-00003-of-00003.safetensors": "31bba7a7e18308d2c9bfd53fe53a277fc2f3a4bc8d39d0995d792986cf134be4",
             },
         ),
+        Checkpoint(
+            "glimmer-30b-mlx4",
+            "mlx4",
+            "Muse Glimmer 30B 4-bit",
+            "mlx-community/Muse-Glimmer-30B-4bit",
+            "3e7677d7a40d348a3daba263a2b1c0aa41910710",
+            {
+                "model-00001-of-00004.safetensors": "72c99dc670867308f70aab212331e4dd0e19d46bf409a134da1848b9dbe47c91",
+                "model-00002-of-00004.safetensors": "f2af4b82d578cee5eeeef3f0d3f139eae3adfc2fc2a27b52ec2ac5886e131cf4",
+                "model-00003-of-00004.safetensors": "2892bb7971d20a7ecfd84a51404e0ae1f0863580562ccef58fdf444da25bc5a2",
+                "model-00004-of-00004.safetensors": "6496c62ac6a229be31c784835c43077224e80750182c2693e29c08ddae455a31",
+            },
+        ),
     )
 }
 
@@ -117,17 +131,21 @@ class Measurement(TypedDict):
     depth: int
 
 
-# The four measurements, batch 1, the same for every engine (llama-bench's definitions):
-# prefill of a prompt of `tokens` tokens into an empty cache, and decode of `tokens` greedy
-# tokens after `depth` cached tokens, in each of MODES: each step synchronized (llama-bench's
-# tg), or the engine's own generation loop (which may overlap a step with host work).
+# The measurements, batch 1, the same for every engine and in this order (the report's
+# figure): decode of `tokens` greedy tokens after `depth` cached tokens (llama-bench's tg), in
+# each of MODES: each step synchronized, or the engine's own generation loop (which may overlap
+# a step with host work); verify, one synchronized forward over `tokens` new tokens against a
+# cache of `depth` tokens (llama-bench's pp at a depth); and prefill of a prompt of `tokens`
+# tokens into an empty cache.  Verify and prefill compute the logits of the last position only,
+# as llama-bench's pp does.
 MODES = ("synced", "own loop")
 
 MEASUREMENTS: tuple[Measurement, ...] = (
-    {"label": "pp512", "phase": "prefill", "tokens": 512, "depth": 0},
-    {"label": "pp2048", "phase": "prefill", "tokens": 2048, "depth": 0},
     {"label": "tg128", "phase": "decode", "tokens": 128, "depth": 0},
-    {"label": "tg128@4096", "phase": "decode", "tokens": 128, "depth": 4096},
+    {"label": "verify1", "phase": "verify", "tokens": 1, "depth": 1024},
+    {"label": "verify4", "phase": "verify", "tokens": 4, "depth": 1024},
+    {"label": "verify16", "phase": "verify", "tokens": 16, "depth": 1024},
+    {"label": "pp2048", "phase": "prefill", "tokens": 2048, "depth": 0},
 )
 
 # The install pins (benchmarks/metal/campaign/pins.json's install_track4): llama.cpp's
@@ -149,6 +167,16 @@ HUB: dict[str, Any] = {
     **{k: _INSTALL["hub"][k] for k in ("url", "commit")},
     "gguf_float16_activations": HUB_GGUF_FLOAT16,
 }
+# The Hugging Face Kernels Hub kernels transformers 5.27 loads, by name: the panel whose
+# checkpoints load them, the repository, the version (mlx's: version 2 in place of the version 1
+# transformers 5.27 asks for, which has no build for torch 2.15 or later) and the revision.
+# Stock Transformers runs them all; Transformers + Helion replaces the layers it covers and keeps
+# the rest (the hub's keep_ggml).
+STOCK_KERNELS: dict[str, dict[str, Any]] = {
+    k: v for k, v in _INSTALL["stock_kernels"].items() if k != "note"
+}
+# The build of each stock kernel that torch 2.16 on Apple silicon loads.
+STOCK_KERNEL_BUILD = "torch216-metal-aarch64-darwin"
 VERSIONS: dict[str, str] = dict(
     p.split("==") for p in _INSTALL["packages"] if "==" in p
 )
@@ -224,6 +252,54 @@ def checkpoint_problem(
         got = sha256_file(path, cache)
         if got != digest:
             return f"{c.repo}@{c.revision[:9]}: {name} has SHA-256 {got}, not {digest}"
+    return None
+
+
+def stock_kernel_dir(name: str) -> Path | None:
+    """The local snapshot of the stock kernel ``name`` at its pinned revision with its torch
+    2.16 build (Hugging Face cache), or None (also without huggingface_hub, or one too old for
+    the kernel repository type)."""
+    try:
+        from huggingface_hub import snapshot_download  # pyrefly: ignore[missing-import]
+    except ImportError:
+        return None
+    k = STOCK_KERNELS[name]
+    try:
+        root = Path(
+            snapshot_download(
+                k["repo"],
+                revision=k["revision"],
+                repo_type="kernel",
+                local_files_only=True,
+                allow_patterns=[f"build/{STOCK_KERNEL_BUILD}/*"],
+            )
+        )
+    except (OSError, ValueError):
+        return None
+    return root if (root / "build" / STOCK_KERNEL_BUILD).is_dir() else None
+
+
+def local_kernels() -> str:
+    """kernels' ``LOCAL_KERNELS`` override that loads each downloaded stock kernel from its
+    pinned snapshot, whatever version transformers asks for ("" when none is; the preflight
+    refuses a run whose checkpoints need one that is not)."""
+    dirs = {name: stock_kernel_dir(name) for name in STOCK_KERNELS}
+    return ":".join(
+        f"{STOCK_KERNELS[name]['repo']}={d}"
+        for name, d in dirs.items()
+        if d is not None
+    )
+
+
+def stock_kernels_problem(panels: set[str]) -> str | None:
+    """Why a stock kernel the checkpoints of ``panels`` load is not downloaded at its pinned
+    build, or None."""
+    for name, k in STOCK_KERNELS.items():
+        if k["panel"] in panels and stock_kernel_dir(name) is None:
+            return (
+                f"{k['repo']}@{k['revision'][:9]} ({STOCK_KERNEL_BUILD}) is not downloaded "
+                "(benchmarks/metal/README.md)"
+            )
     return None
 
 

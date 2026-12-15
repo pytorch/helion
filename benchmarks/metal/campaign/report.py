@@ -30,18 +30,22 @@ and GPU time together); GPU time per call (the span of the call's command
 buffers) stands beside it, in parentheses in the text, to separate kernel
 quality from launch cost; the suite aggregates add synchronized wall time.
 Plot 1 gives each system its own color; Plots 2 and 3 draw latency (or wall
-time) dark and GPU time light; Plot 4 draws Transformers + Helion dark and
-stock Transformers light; red marks Helion slower.
+time) dark and GPU time light, red marking Helion slower; Plot 4 draws
+Transformers + Helion blue and the format's engine orange (llama.cpp) or
+purple (mlx-lm) against stock Transformers' dashed 1x line.
 
 Track 4's summary (``--t4``, t4_summary.json) holds ``numbers.rows``, one per
-(panel, model, label, system): ``panel`` "gguf" (llama.cpp = 1x) or "mlx4"
-(mlx-lm = 1x), ``model``, ``phase`` "prefill" or "decode", ``label`` (pp512,
-pp2048, tg128, tg128@4096), ``system`` "helion" or "stock", ``speedup`` (the
-engine's time over the system's), ``speedup_range`` [min, max] over rounds
-and ``status`` ("ok", or why the row failed); decode rows add
-``system_mode`` and ``baseline_mode`` ("synced" or "own loop": the mode each
-side's number took) and ``modes`` ({"helion"|"baseline": {"synced": tok/s,
-"own loop": tok/s}}). ``numbers.checks`` maps each checkpoint to its
+(panel, model, label, system): ``panel`` "gguf" (Q4_K_M files) or "mlx4"
+(mlx 4-bit checkpoints), ``checkpoint``, ``model``, ``phase`` "decode",
+"verify" or "prefill", ``label`` (tg128, verify1, verify4, verify16, pp2048),
+``system`` "helion" or the format's engine ("llamacpp", "mlxlm"), ``speedup``
+(stock Transformers' time over the system's: stock Transformers is 1x),
+``speedup_range`` [min, max] over rounds and ``status`` ("ok", or why the row
+failed); decode rows add ``system_mode`` and ``baseline_mode`` ("synced" or
+"own loop": the mode the system's and stock Transformers' numbers took) and
+``modes`` ({"system"|"baseline": {"synced": tok/s, "own loop": tok/s}}); the
+Helion rows add ``over_reference`` and its range (Transformers + Helion over
+the format's engine, the appendix's table). ``numbers.checks`` maps each checkpoint to its
 correctness against a dense fp32 reference: ``panel``, ``model``,
 ``tokens_identical`` and ``paths`` ({"prefill"|"decode": {
 ``helion_vs_dense`` and ``reference_vs_dense`` ({top1, kl_mean, kl_max}),
@@ -49,8 +53,7 @@ correctness against a dense fp32 reference: ``panel``, ``model``,
 and ``status`` (the check's verdict: "ok" or why it does not count).
 At the top level: ``markdown`` (the appendix's details), ``helion_commit``,
 ``decode_rule``, ``check_paths`` ({path: what it runs}), ``check_notes``
-(sentences on what the check's numbers rest on) and, when no stock
-Transformers row exists, ``stock_absent`` (why).
+(sentences on what the check's numbers rest on).
 """
 
 from __future__ import annotations
@@ -1053,21 +1056,56 @@ def plot_inductor(
     return save(fig, out, "plot3_inductor.png")
 
 
-# Track 4's panels, and the measurements of each model in the order Plot 4
-# draws them (prefill of 512 and 2048 prompt tokens; decode of 128 tokens
-# from a short context and at a depth of 4096 cached tokens).
+# Track 4's rows of Plot 4: (panel, title, engine), and per panel its
+# checkpoints in the order the row draws them.
 T4_PANELS = (
-    ("gguf", "GGUF checkpoints", "llama.cpp"),
-    ("mlx4", "MLX 4-bit checkpoints", "mlx-lm"),
+    ("gguf", "GGUF Q4_K_M", "llama.cpp"),
+    ("mlx4", "mlx-lm 4-bit checkpoints", "mlx-lm"),
 )
+T4_ROW_NOTE = {
+    "gguf": "all three configurations use the same GGUF file",
+    "mlx4": "same checkpoint",
+}
+T4_ORDER = {
+    "gguf": ("qwen35-27b-gguf", "llama31-8b-gguf", "gemma3-12b-gguf"),
+    "mlx4": ("qwen35-27b-mlx4", "llama31-8b-mlx4", "glimmer-30b-mlx4"),
+}
+T4_MODEL = {
+    "qwen35-27b": "Qwen3.5-27B",
+    "llama31-8b": "Llama 3.1 8B",
+    "gemma3-12b": "Gemma 3 12B",
+    "glimmer-30b": "Muse Glimmer 30B",
+}
 # How the TL;DR names each panel's checkpoints.
-T4_SHORT = {"GGUF checkpoints": "GGUF", "MLX 4-bit checkpoints": "MLX 4-bit"}
-T4_LABELS = ("pp512", "pp2048", "tg128", "tg128@4096")
+T4_SHORT = {"GGUF Q4_K_M": "GGUF Q4_K_M", "mlx-lm 4-bit checkpoints": "MLX 4-bit"}
+# The measurements in the order Plot 4 draws them, with their names there.
+T4_LABELS = ("tg128", "verify1", "verify4", "verify16", "pp2048")
+T4_LABEL_NAME = {
+    "tg128": "Decode",
+    "verify1": "Verify 1",
+    "verify4": "Verify 4",
+    "verify16": "Verify 16",
+    "pp2048": "Prefill 2,048",
+}
+# The format engines' colors (the owner's figure: llama.cpp orange, mlx-lm
+# purple); Transformers + Helion is blue.
+T4_ENGINE_C = {"llamacpp": "#f28e2b", "mlxlm": "#8e44ad"}
+T4_HELION_C = "#1f6fd1"
+T4_FOOTNOTE = (
+    "Decode: time per generated token. Verify: one forward pass over new tokens "
+    "with a 1,024-token context. Prefill: one 2,048-token prompt."
+)
 
 
 def t4_rows(t4: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Track 4's rows over stock Transformers (a summary from before them, whose rows hold
+    Helion over the engines, has none)."""
     rows = ((t4 or {}).get("numbers") or {}).get("rows") or []
-    return [r for r in rows if isinstance(r, dict)]
+    return [
+        r
+        for r in rows
+        if isinstance(r, dict) and r.get("baseline") == "stock Transformers"
+    ]
 
 
 def t4_ok(r: dict[str, Any]) -> bool:
@@ -1077,25 +1115,28 @@ def t4_ok(r: dict[str, Any]) -> bool:
 
 def t4_summary(
     t4: dict[str, Any] | None,
-) -> list[tuple[str, str, float | None, float | None, int]]:
-    """Per panel: (checkpoints, engine, Helion's prefill and decode geomeans
-    over models and measurements, models)."""
+) -> list[tuple[str, str, float | None, float | None, int, float | None]]:
+    """Per panel: (title, engine, Transformers + Helion's prefill and decode
+    geomeans over stock Transformers across models, models, and the engine's
+    geomean over stock Transformers across models and measurements)."""
     out = []
-    rows = [r for r in t4_rows(t4) if r.get("system") == "helion" and t4_ok(r)]
+    rows = [r for r in t4_rows(t4) if t4_ok(r)]
     for key, title, base in T4_PANELS:
-        pr = [r for r in rows if r.get("panel") == key]
-        if pr:
+        hr = [r for r in rows if r.get("panel") == key and r.get("system") == "helion"]
+        er = [r for r in rows if r.get("panel") == key and r.get("system") != "helion"]
+        if hr:
             out.append(
                 (
                     title,
                     base,
                     gmean(
-                        [float(r["speedup"]) for r in pr if r.get("phase") == "prefill"]
+                        [float(r["speedup"]) for r in hr if r.get("phase") == "prefill"]
                     ),
                     gmean(
-                        [float(r["speedup"]) for r in pr if r.get("phase") == "decode"]
+                        [float(r["speedup"]) for r in hr if r.get("phase") == "decode"]
                     ),
-                    len({r.get("model") for r in pr}),
+                    len({r.get("model") for r in hr}),
+                    gmean([float(r["speedup"]) for r in er]),
                 )
             )
     return out
@@ -1108,11 +1149,6 @@ def phases(prefill: float | None, decode: float | None, mark: str = "") -> str:
         for name, v in (("prefill", prefill), ("decode", decode))
         if v is not None
     )
-
-
-# How a decode tick names each side's mode: Transformers + Helion's, then
-# the engine's.
-MODE_SHORT = {"synced": "sync", "own loop": "own"}
 
 
 def num(v: object) -> TypeGuard[float]:
@@ -1130,124 +1166,144 @@ def t4_present(t4: dict[str, Any] | None) -> bool:
     return bool(t4_rows(t4) or t4_check_entries(t4))
 
 
-def helion_modes(rows: list[dict[str, Any]]) -> bool:
-    """Whether a Helion row names its decode modes (the ticks show them)."""
-    return any(r.get("system") == "helion" and mode_line(r) for r in rows)
-
-
-def t4_drawn(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The rows of the panels Plot 4 draws: those with a passing row."""
-    drawn = {r.get("panel") for r in rows if t4_ok(r)}
-    return [r for r in rows if r.get("panel") in drawn]
-
-
-def mode_line(r: dict[str, Any] | None) -> str | None:
-    """'own / sync': the modes a decode row's two sides' numbers used."""
-    if r is None or not (r.get("system_mode") or r.get("baseline_mode")):
-        return None
-    return " / ".join(
-        MODE_SHORT.get(str(m), str(m)) if m else "?"
-        for m in (r.get("system_mode"), r.get("baseline_mode"))
-    )
-
-
-def t4_find(
-    rows: list[dict[str, Any]], model: str, label: str, system: str
-) -> dict[str, Any] | None:
-    """The row for one model, measurement and system, if the summary has it."""
-    return next(
-        (
-            r
-            for r in rows
-            if str(r.get("model")) == model
-            and str(r.get("label")) == label
-            and r.get("system") == system
-        ),
-        None,
-    )
+def t4_panel_rows(
+    rows: list[dict[str, Any]], checkpoint: str
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """A checkpoint's rows by (label, "helion" or "engine")."""
+    return {
+        (str(r.get("label")), "helion" if r.get("system") == "helion" else "engine"): r
+        for r in rows
+        if r.get("checkpoint") == checkpoint
+    }
 
 
 def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | None:
-    """Plot 4: Transformers + Helion against llama.cpp (GGUF checkpoints)
-    and mlx-lm (MLX 4-bit checkpoints), one panel each: per model a header
-    and one row per measurement, decode rows naming each side's mode; stock
-    Transformers, when measured, as a thin grey bar."""
+    """Plot 4, in the owner's layout: one row per checkpoint format (GGUF Q4_K_M;
+    mlx-lm 4-bit checkpoints), one panel per checkpoint, and per measurement
+    (Decode, Verify 1, 4 and 16, Prefill 2,048) a pair of vertical bars: the
+    format's engine (llama.cpp orange, mlx-lm purple) and Transformers + Helion
+    (blue), each its speedup over stock Transformers in the same format (the
+    dashed 1x line), with its value and a thin line for its range over rounds.
+    The y scale is shared within a row. A vertical small-multiples chart by
+    design: the owner gave this figure as the example."""
     rows_all = t4_rows(t4)
-    panels = [
-        (title, base, [r for r in rows_all if r.get("panel") == key])
-        for key, title, base in T4_PANELS
-    ]
-    panels = [p for p in panels if any(t4_ok(r) for r in p[2])]
-    if not panels:
+    if not any(t4_ok(r) for r in rows_all):
         return None
-    built: list[tuple[str, str, list[dict[str, Any]]]] = []
-    for title, base, prs in panels:
-        found = {str(r.get("label")) for r in prs}
-        labels = [lab for lab in T4_LABELS if lab in found] + sorted(
-            found - set(T4_LABELS)
-        )
-        rows: list[dict[str, Any]] = []
-        for model in dict.fromkeys(str(r.get("model")) for r in prs):
-            rows.append({"header": model})
-            for lab in labels:
-                hr = t4_find(prs, model, lab, "helion")
-                sr = t4_find(prs, model, lab, "stock")
-                if hr is None and sr is None:
-                    continue
-                modes = mode_line(hr)
-                row: dict[str, Any] = {"label": f"{lab} ({modes})" if modes else lab}
-                if hr is not None and t4_ok(hr):
-                    row["lat"] = float(hr["speedup"])
-                    rng = hr.get("speedup_range")
-                    if isinstance(rng, list) and len(rng) == 2:
-                        row["spread"] = (float(rng[0]), float(rng[1]))
-                elif hr is not None:
-                    row["note"] = str(hr.get("status") or "no result")
-                if sr is not None and t4_ok(sr):
-                    row["ref"] = float(sr["speedup"])
-                    rng = sr.get("speedup_range")
-                    if isinstance(rng, list) and len(rng) == 2:
-                        row["ref_spread"] = (float(rng[0]), float(rng[1]))
-                rows.append(row)
-        built.append((title, base, rows))
-    sizes = [len(rows) for _, _, rows in built]
-    height = chart_height(sum(sizes), 1.6 + 0.9 * len(built))
     fig, axes = plt.subplots(
-        len(built),
-        1,
-        figsize=(CHART_W, height),
-        gridspec_kw={"height_ratios": sizes},
-        squeeze=False,
+        len(T4_PANELS), 3, figsize=(CHART_W * 1.25, 9.6), squeeze=False
     )
-    for ax, (title, base, rows) in zip(axes[:, 0], built, strict=True):
-        hbar_rows(ax, rows, base)
-        ax.set_title(f"{title}: Transformers + Helion vs {base}", fontsize=13, pad=18)
-        ax.set_xlabel(f"speedup over {base} (log scale)", fontsize=VALUE_PT)
-    handles = [Patch(color=LAT_C, label="Transformers + Helion")]
-    if any(r.get("system") == "stock" and t4_ok(r) for r in rows_all):
-        handles.append(
-            Patch(color=SYSTEM_C["stock"], label="stock Transformers (thin)")
+    x = list(range(len(T4_LABELS)))
+    width = 0.38
+    engines_drawn = set()
+    for (key, title, _), ax_row in zip(T4_PANELS, axes, strict=True):
+        top = 1.0
+        for name, ax in zip(T4_ORDER[key], ax_row, strict=True):
+            found = t4_panel_rows(rows_all, name)
+            model = T4_MODEL.get(name.rsplit("-", 1)[0], name)
+            ax.set_title(model, fontsize=13)
+            ax.axhline(1.0, color="#555555", lw=1.2, ls="--", zorder=1)
+            ax.set_xticks(x)
+            ax.set_xticklabels(
+                [T4_LABEL_NAME[lab].replace(" ", "\n", 1) for lab in T4_LABELS],
+                fontsize=10,
+            )
+            ax.tick_params(axis="y", labelsize=10)
+            ax.grid(axis="y", color="#e6e6e6", lw=0.8, zorder=0)
+            ax.set_axisbelow(True)
+            drew = False
+            for i, lab in enumerate(T4_LABELS):
+                for side, dx in (("engine", -width / 2), ("helion", width / 2)):
+                    r = found.get((lab, side))
+                    if r is None or not t4_ok(r):
+                        continue
+                    v = float(r["speedup"])
+                    color = (
+                        T4_HELION_C
+                        if side == "helion"
+                        else T4_ENGINE_C.get(str(r.get("system")), "#888888")
+                    )
+                    if side == "engine":
+                        engines_drawn.add(str(r.get("system")))
+                    ax.bar(i + dx, v, width, color=color, zorder=3)
+                    hi = v
+                    rng = r.get("speedup_range")
+                    if isinstance(rng, list) and len(rng) == 2:
+                        lo_r, hi_r = float(rng[0]), float(rng[1])
+                        ax.plot(
+                            [i + dx, i + dx],
+                            [lo_r, hi_r],
+                            color="black",
+                            lw=0.9,
+                            zorder=4,
+                        )
+                        hi = max(hi, hi_r)
+                    ax.text(
+                        i + dx,
+                        hi,
+                        f"{v:.1f}x" if v >= 10 else f"{v:.2f}x",
+                        ha="center",
+                        va="bottom",
+                        fontsize=7.5,
+                        rotation=90 if v >= 10 else 0,
+                        zorder=LABEL_Z,
+                    )
+                    top = max(top, hi)
+                    drew = True
+            if not drew:
+                ax.text(
+                    0.5,
+                    0.5,
+                    "no result",
+                    transform=ax.transAxes,
+                    ha="center",
+                    va="center",
+                    fontsize=11,
+                    color="#777777",
+                )
+        for ax in ax_row:
+            ax.set_ylim(0, top * 1.22)
+        ax_row[0].set_ylabel(
+            f"{title}\n({T4_ROW_NOTE[key]})\nspeedup over stock", fontsize=11
         )
+    handles = [
+        Patch(color=T4_ENGINE_C[e], label=SYSTEM_NAME_T4[e])
+        for e in ("llamacpp", "mlxlm")
+        if e in engines_drawn
+    ]
     handles += [
-        Patch(color=LOSS_C, label="red: Helion slower"),
-        Line2D([], [], color="black", lw=1.4, label="range over rounds"),
+        Patch(color=T4_HELION_C, label="Transformers + Helion"),
+        Line2D(
+            [], [], color="#555555", lw=1.2, ls="--", label="stock Transformers = 1x"
+        ),
+        Line2D([], [], color="black", lw=0.9, label="range over rounds"),
     ]
     fig.legend(
-        handles=handles, loc="lower center", ncol=len(handles), fontsize=VALUE_PT
+        handles=handles,
+        loc="lower center",
+        ncol=len(handles),
+        fontsize=10,
+        bbox_to_anchor=(0.5, 0.045),
+    )
+    rule = str((t4 or {}).get("decode_rule") or "").strip()
+    fig.text(
+        0.5,
+        0.006,
+        T4_FOOTNOTE + (f"\n{rule}" if rule else ""),
+        ha="center",
+        va="bottom",
+        fontsize=9.5,
+        color="#333333",
     )
     fig.suptitle(
-        f"Transformers + Helion on {chip}: prefill (pp: prompt tokens) and decode "
-        "(tg: generated tokens, @: cached depth)"
-        + (
-            "\ndecode modes, Transformers + Helion / engine: sync = synced per "
-            "step, own = its own generation loop"
-            if helion_modes(t4_drawn(rows_all))
-            else ""
-        ),
-        fontsize=13,
+        f"Transformers on Metal ({chip}): speedups by checkpoint format\n"
+        "Speedup over stock Transformers in the same checkpoint format",
+        fontsize=14,
     )
-    fig.tight_layout(rect=(0, 0.45 / height, 1, 1))
+    fig.tight_layout(rect=(0, 0.09, 1, 1))
     return save(fig, out, "plot4_transformers.png")
+
+
+SYSTEM_NAME_T4 = {"llamacpp": "llama.cpp", "mlxlm": "mlx-lm"}
 
 
 T4_CHECK_PATHS = ("prefill", "decode")
@@ -1321,16 +1377,16 @@ def t4_closer(t4: dict[str, Any] | None) -> tuple[int, int]:
 
 
 def t4_modes(t4: dict[str, Any] | None) -> list[list[str]]:
-    """Decode in both modes, from the Helion rows' medians: per checkpoint
-    and measurement, each side's tokens/s synced per step and in its own
-    generation loop, and the modes the headline took."""
+    """Decode in both modes, from the rows' medians: per checkpoint and
+    system, the system's tokens/s synced per step and in its own generation
+    loop, stock Transformers' the same, and the modes the speedup took."""
     out = []
     for r in t4_rows(t4):
         modes = r.get("modes")
-        if r.get("system") != "helion" or not isinstance(modes, dict):
+        if not isinstance(modes, dict):
             continue
         cells = []
-        for side in ("helion", "baseline"):
+        for side in ("system", "baseline"):
             m = modes.get(side) or {}
             cells += [
                 f"{m[k]:.1f}" if num(m.get(k)) else "–" for k in ("synced", "own loop")
@@ -1338,7 +1394,7 @@ def t4_modes(t4: dict[str, Any] | None) -> list[list[str]]:
         out.append(
             [
                 str(r.get("model")),
-                str(r.get("label")),
+                str(r.get("engine") or r.get("system")),
                 *cells,
                 f"{r.get('system_mode') or '–'} / {r.get('baseline_mode') or '–'}",
             ]
@@ -1994,11 +2050,12 @@ def tldr_lines(
         "**Transformers + Helion** (Plot 4): "
         + (
             "; ".join(
-                f"against {base} on {T4_SHORT[title]} checkpoints, "
+                f"over stock Transformers on {T4_SHORT[title]} checkpoints, "
                 + phases(p, d, "**")
-                for title, base, p, d, _ in t4s
+                + f" ({base}: {fx(e)} over stock across measurements)"
+                for title, base, p, d, _, e in t4s
             )
-            + " (geomean over models and measurements)."
+            + " (geomean over models)."
             if t4s
             else "no Helion row passed its checks (Plot 4 lists them)."
             if t4_rows(t4)
@@ -2398,7 +2455,7 @@ def plots_section(
     else:
         L += ["No TorchInductor records in this run.", ""]
 
-    L += ["## Plot 4. Transformers + Helion vs llama.cpp and mlx-lm", ""]
+    L += ["## Plot 4. Transformers on Metal: speedups by checkpoint format", ""]
     rows = t4_rows(t4)
     rule = str((t4 or {}).get("decode_rule") or "").strip()
     if rows:
@@ -2413,40 +2470,26 @@ def plots_section(
                 if not t4_ok(r)
             }
         )
-        stock = any(r.get("system") == "stock" and t4_ok(r) for r in rows)
-        absent = str((t4 or {}).get("stock_absent") or "").rstrip(".")
         bullets(
             [
                 "; ".join(
-                    f"{title} against {base} ({plural(m, 'model')}): {phases(p, d)}"
-                    for title, base, p, d, m in t4s
+                    f"{title} ({plural(m, 'model')}): Transformers + Helion over stock "
+                    f"Transformers {phases(p, d)}; {base} {fx(e)} across measurements"
+                    for title, base, p, d, m, e in t4s
                 )
-                + " (geomean over models and measurements)."
+                + " (geomean over models)."
                 if t4s
                 else "No Transformers + Helion row passed its checks.",
                 (
-                    "Each bar is the median over interleaved rounds (the line: their "
-                    "range), gated on top-1 agreement with the engine's output"
+                    "Each bar is a speedup over stock Transformers on the same file "
+                    "(the dashed line at 1x): the median over rounds of each round's "
+                    "ratio, the thin line its range; the engines run in an order that "
+                    "rotates each round, each measurement after a GPU cooldown"
                     + (f"; failed: {'; '.join(failed)}" if failed else "")
                     + "."
                     + (f" {rule}" if rule else "")
-                    + (
-                        " Decode ticks name each side's mode, Transformers + Helion's "
-                        "then the engine's (sync: synced per step; own: its own "
-                        "generation loop)."
-                        if charts.get("plot4") and helion_modes(t4_drawn(rows))
-                        else ""
-                    )
                 ),
-                (
-                    "Light bars: stock Transformers on the same checkpoints."
-                    if stock
-                    else "No stock Transformers bar: its rows failed (listed above)."
-                    if any(r.get("system") == "stock" for r in rows)
-                    else f"No stock Transformers bar: {absent}."
-                    if absent
-                    else "Stock Transformers was not measured."
-                ),
+                "Transformers + Helion over llama.cpp and mlx-lm directly: Appendix.",
             ]
         )
     elif t4_present(t4):
@@ -3272,19 +3315,19 @@ def write_md(
         A(
             "Decode in both modes (tokens/s, medians over rounds)."
             + (f" {rule}" if rule else "")
-            + " The last column names the mode each side's headline took:"
+            + " The last column names the modes the speedup took:"
         )
         A("")
         A(
             table(
                 [
                     "checkpoint",
-                    "measurement",
-                    "Helion synced",
-                    "Helion own loop",
-                    "engine synced",
-                    "engine own loop",
-                    "headline modes (Helion / engine)",
+                    "system",
+                    "system synced",
+                    "system own loop",
+                    "stock synced",
+                    "stock own loop",
+                    "modes (system / stock)",
                 ],
                 modes,
             )

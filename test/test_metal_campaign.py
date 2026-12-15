@@ -655,7 +655,7 @@ class TestReport(unittest.TestCase):
                 "## Plot 1. Operators: torch eager, torch.compile, MLX and Helion",
                 "## Plot 2. Model fragments: mlx-lm's code vs one Helion kernel",
                 "## Plot 3. Helion as torch.compile's backend vs stock Inductor",
-                "## Plot 4. Transformers + Helion vs llama.cpp and mlx-lm",
+                "## Plot 4. Transformers on Metal: speedups by checkpoint format",
                 "## Numbers to update in the draft",
                 "## What changed since the draft",
                 "## Appendix",
@@ -845,31 +845,37 @@ class TestReportTrack4(unittest.TestCase):
         (out / "pins.json").write_text(json.dumps(pins))
 
         def row(panel: str, model: str, label: str, system: str, v: float | None):
+            phase = {"pp": "prefill", "tg": "decode", "ve": "verify"}[label[:2]]
+            engine = {"helion": "Transformers + Helion", "llamacpp": "llama.cpp"}
             return {
                 "panel": panel,
+                "checkpoint": f"llama31-8b-{panel}",
                 "model": model,
-                "phase": "prefill" if label.startswith("pp") else "decode",
+                "phase": phase,
                 "label": label,
                 "system": system,
+                "engine": engine.get(system, "mlx-lm"),
+                "baseline": "stock Transformers",
                 "speedup": v,
                 "speedup_range": None if v is None else [v * 0.9, v * 1.1],
                 "status": "ok" if v is not None else "top1 91% < gate",
             }
 
         rows = [
-            row("gguf", "Llama Q4_K_M", "pp512", "helion", 2.0),
+            row("gguf", "Llama Q4_K_M", "pp2048", "helion", 2.0),
             row("gguf", "Llama Q4_K_M", "tg128", "helion", 0.5),
-            row("gguf", "Llama Q4_K_M", "tg128@4096", "helion", 2.0),
-            row("gguf", "Llama Q4_K_M", "pp512", "stock", 0.25),
-            row("mlx4", "Llama 4-bit", "pp512", "helion", 1.5),
+            row("gguf", "Llama Q4_K_M", "verify4", "helion", 2.0),
+            row("gguf", "Llama Q4_K_M", "pp2048", "llamacpp", 2.5),
+            row("gguf", "Llama Q4_K_M", "tg128", "llamacpp", 1.2),
+            row("mlx4", "Llama 4-bit", "pp2048", "helion", 1.5),
             row("mlx4", "Llama 4-bit", "tg128", "helion", None),
         ]
-        # Decode in both modes; each side's headline took its faster one.
+        # Decode in both modes; the system's and stock's numbers took their faster one.
         rows[1] |= {
             "system_mode": "own loop",
             "baseline_mode": "synced",
             "modes": {
-                "helion": {"synced": 30.0, "own loop": 33.0},
+                "system": {"synced": 30.0, "own loop": 33.0},
                 "baseline": {"synced": 66.0, "own loop": 60.0},
             },
         }
@@ -960,20 +966,20 @@ class TestReportTrack4(unittest.TestCase):
         text = (out / "report.md").read_text()
         self.assertIn("at Helion commit aaaaaaaaa (Plot 4 at bbbbbbbbb).", text)
         tldr = text.split("## TL;DR")[1].split("\n## ")[0]
-        # Geomeans over models and measurements: GGUF decode 0.5x and 2.0x.
+        # Geomeans over models: Helion's per phase, the engine's over every measurement.
         self.assertIn(
-            "against llama.cpp on GGUF checkpoints, prefill **2.00x** and decode "
-            "**1.00x**; against mlx-lm on MLX 4-bit checkpoints, prefill **1.50x** "
-            "(geomean over models and measurements)",
+            "over stock Transformers on GGUF Q4_K_M checkpoints, prefill **2.00x** and "
+            "decode **0.50x** (llama.cpp: 1.73x over stock across measurements); over "
+            "stock Transformers on MLX 4-bit checkpoints, prefill **1.50x** (mlx-lm: – "
+            "over stock across measurements) (geomean over models).",
             tldr,
         )
         plot4 = text.split("## Plot 4.")[1].split("## Numbers to update")[0]
         self.assertIn("![Plot 4](plot4_transformers.png)", plot4)
         self.assertIn("failed: Llama 4-bit tg128 (helion): top1 91% < gate.", plot4)
-        self.assertIn("Light bars: stock Transformers on the same checkpoints.", plot4)
-        self.assertIn("DECODE RULE. Decode ticks name each side's mode", plot4)
-        self.assertEqual(report.mode_line(rows[1]), "own / sync")
-        self.assertIsNone(report.mode_line(rows[0]))
+        self.assertIn("(the dashed line at 1x)", plot4)
+        self.assertIn("DECODE RULE.", plot4)
+        self.assertIn("over llama.cpp and mlx-lm directly: Appendix.", plot4)
         self.assertIn(
             "| Llama Q4_K_M | llama.cpp | prefill | 1.0e-02 / 5.0e-01, 95.0% | "
             "2.0e-02 / 6.0e-01, 94.0% | 97.0% | yes |",
@@ -1000,7 +1006,8 @@ class TestReportTrack4(unittest.TestCase):
             plot4,
         )
         self.assertIn(
-            "| Llama Q4_K_M | tg128 | 30.0 | 33.0 | 66.0 | 60.0 | own loop / synced |",
+            "| Llama Q4_K_M | Transformers + Helion | 30.0 | 33.0 | 66.0 | 60.0 | "
+            "own loop / synced |",
             text.split("### Transformers + Helion details")[1].split("\n### ")[0],
         )
         details = text.split("### Transformers + Helion details")[1]
@@ -1018,43 +1025,23 @@ class TestReportTrack4(unittest.TestCase):
             "  --t3 OUT/report/t3_summary.json --t4 t4_summary.json \\", shown
         )
 
-        # Every Helion row failed and stock was not run: the records are
-        # reported, not called pending.
-        failed = [r for r in rows if r["system"] == "helion"]
+        # Every row failed: the records are reported, not called pending, and
+        # no chart is drawn.
+        failed = [dict(r) for r in rows]
         for r in failed:
             r.update(speedup=None, status="top1 50% < gate")
-        t4.write_text(
-            json.dumps(
-                {
-                    "numbers": {"rows": failed},
-                    "stock_absent": "the stock Hub kernels have no torch 2.16 build.",
-                }
-            )
-        )
+        t4.write_text(json.dumps({"numbers": {"rows": failed}}))
+        (out / "plot4_transformers.png").unlink()
         report.main([str(out), "--t4", str(t4), "--out", str(out)])
         text = (out / "report.md").read_text()
+        self.assertFalse((out / "plot4_transformers.png").exists())
         self.assertIn("(Plot 4): no Helion row passed its checks", text)
         plot4 = text.split("## Plot 4.")[1].split("## Numbers to update")[0]
         self.assertNotIn("Measurement pending", plot4)
         self.assertIn("No Transformers + Helion row passed its checks.", plot4)
-        self.assertIn("Llama Q4_K_M pp512 (helion): top1 50% < gate", plot4)
-        self.assertIn(
-            "No stock Transformers bar: the stock Hub kernels have no torch 2.16 "
-            "build.\n",
-            plot4,
-        )
-        # Without the summary's decode rule the report states none, and with
-        # no chart drawn no tick notation is explained.
+        self.assertIn("Llama Q4_K_M pp2048 (helion): top1 50% < gate", plot4)
+        # Without the summary's decode rule the report states none.
         self.assertNotIn("faster mode", plot4)
-        self.assertNotIn("Decode ticks name", plot4)
-        # Stock rows that failed are said to have failed, not to be unmeasured.
-        stock_failed = {**failed[0], "system": "stock"}
-        t4.write_text(json.dumps({"numbers": {"rows": [*failed, stock_failed]}}))
-        report.main([str(out), "--t4", str(t4), "--out", str(out)])
-        self.assertIn(
-            "No stock Transformers bar: its rows failed (listed above).",
-            (out / "report.md").read_text(),
-        )
         # Checks without timing rows: the checks are shown, timing is pending.
         t4.write_text(json.dumps({"numbers": {"rows": [], "checks": dense}}))
         report.main([str(out), "--t4", str(t4), "--out", str(out)])

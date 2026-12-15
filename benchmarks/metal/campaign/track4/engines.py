@@ -8,6 +8,8 @@ ENGINE and PHASE:
 - ``helion`` (Transformers + Helion): ``tune`` (the hub's runtime autotune over every shape the
   measurements reach), ``time`` (the measurements) or ``check`` (its log probabilities over the
   check's windows, on both paths, against ``--reference`` and ``--dense``);
+- ``stock`` (stock Transformers, the baseline: nothing helionized, the pinned Hub kernels):
+  ``time``;
 - ``dense`` (the dense fp32 reference: the checkpoint in Transformers with every quantized
   linear and embedding unpacked to float32 and computed in float32, one batched forward per
   window): ``dense``;
@@ -25,20 +27,24 @@ mlx-lm's and Transformers' forwards of one token).
 The result is one JSON file, ``OUT``; a phase that writes log probabilities puts them beside it.
 
 The measurements (``pins.MEASUREMENTS``) are llama-bench's, with the same definitions in every
-engine, batch 1:
+engine, batch 1, in this order (``blocks``: a cooldown before each decode mode, before the verify
+sizes together and before prefill):
 
+- decode: 128 one-token steps from an empty cache, in two modes (``pins.MODES``): ``synced``,
+  each step synchronized before the next starts, as llama-bench's ``tg`` test does (which feeds
+  a random token each step; the Python engines feed their greedy token); and ``own loop``, the
+  engine's own generation loop over 128 steps from the same token: Transformers' ``generate``,
+  mlx-lm's ``stream_generate`` (end-of-sequence tokens ignored, as ``mlx_lm.benchmark`` does),
+  llama-bench's ``tg`` (llama.cpp's own loop is the synced one);
+- verify: one synchronized forward over T new tokens against a cache of ``depth`` tokens filled
+  untimed (``FILL_CHUNK`` tokens at a time), computing the logits of its last position:
+  llama-bench's ``pp`` test at a depth (outputs the last token's alone); Transformers' forward
+  with ``logits_to_keep=1``; mlx-lm's model call evaluated for the last position (its head runs
+  over all T rows);
 - prefill: the engine's own processing of a prompt of N tokens into an empty cache, computing the
-  logits of its last position only: one llama-bench ``pp`` test (outputs the last token's alone);
-  Transformers' forward with ``logits_to_keep=1`` (as ``generate`` runs it); mlx-lm's own prompt
-  loop (chunks of 2048 tokens that only fill the cache, then the last token);
-- decode: 128 greedy tokens after ``depth`` cached tokens, in two modes (``pins.MODES``):
-  ``synced``, one token per step, each step synchronized before the next starts, as llama-bench's
-  ``tg`` test does (the cache filled untimed, ``FILL_CHUNK`` tokens at a time); and ``own loop``,
-  the engine's own generation loop over 128 steps after the same ``depth`` cached tokens,
-  filled untimed, and from the same next token, so that every timed step is a one-token
-  forward: Transformers' ``generate`` with that cache, mlx-lm's ``stream_generate`` with that
-  prompt cache (end-of-sequence tokens ignored, as ``mlx_lm.benchmark`` does), llama-bench's
-  ``tg`` (llama.cpp's own loop is the synced one).
+  logits of its last position only: one llama-bench ``pp`` test; Transformers' forward with
+  ``logits_to_keep=1`` (as ``generate`` runs it); mlx-lm's own prompt loop (chunks of 2048
+  tokens that only fill the cache, then the last token).
 """
 
 from __future__ import annotations
@@ -85,10 +91,16 @@ if TYPE_CHECKING:
 # Cached tokens are filled in chunks of this many, as llama-bench's prompt batches (its
 # default -b) and mlx-lm's prompt loop (its prefill_step_size) do.
 FILL_CHUNK = 2048
-# The check's decode parts: Helion decodes ``steps`` tokens one at a time after filling
-# ``depth`` (the paths, and the attention configs' cached-length buckets, of the timed decode
-# at depths 0 and 4096), against the dense fp32 reference's forward over the same tokens.
-PARTS = {"short": {"depth": 1, "steps": 128}, "deep": {"depth": 4096, "steps": 64}}
+# The check's parts, Helion against the dense fp32 reference's forward over the same tokens,
+# on the paths the timing takes: ``short`` decodes ``steps`` tokens one at a time after filling
+# ``depth`` (the timed decode's paths); ``verify`` fills ``depth`` and runs, for each of ``sizes``
+# new tokens, one forward keeping every position's logits and one keeping the last position's as
+# the timed verify does (its linears of 1, 4 and 16 rows, its attention over a cache in the
+# cached-length bucket past 1024, the last layer's pruning, and the configs the tune phase picked).
+PARTS: dict[str, dict[str, Any]] = {
+    "short": {"depth": 1, "steps": 128},
+    "verify": {"depth": 1024, "steps": 16, "sizes": [1, 4, 16]},
+}
 PATHS = ("prefill", "decode")
 # llama.cpp's decode path (one-token micro-batches of a window's batch) against a run of
 # one-token batches over the first window: their stored log probabilities may differ by at
@@ -205,7 +217,7 @@ def summarize_reps(seconds: list[float], tokens: int) -> dict[str, Any]:
 
 def key(m: pins.Measurement, mode: str | None = None) -> str:
     """A measurement's key in a record: the label, and the mode of a decode ("tg128|synced")."""
-    return m["label"] if m["phase"] == "prefill" else f"{m['label']}|{mode}"
+    return f"{m['label']}|{mode}" if m["phase"] == "decode" else m["label"]
 
 
 def chunk_inputs(tokens: list[int], bos: int | None) -> list[list[int]]:
@@ -265,7 +277,10 @@ class Transformers:
     in, which mlx-lm computes in), from the pinned snapshot's directory (no Hub lookup)."""
 
     def __init__(
-        self, checkpoint: pins.Checkpoint, dtype: torch.dtype | None = None
+        self,
+        checkpoint: pins.Checkpoint,
+        dtype: torch.dtype | None = None,
+        attn_implementation: str | None = None,
     ) -> None:
         import torch
 
@@ -286,8 +301,15 @@ class Transformers:
             self.stand_in = gguf_archs.register()
             file = checkpoint.gguf_file
             self.tok: Any = AutoTokenizer.from_pretrained(str(root), gguf_file=file)
+            # Without attn_implementation, transformers 5.27 sets the ggml-attn Hub kernel for a
+            # packed GGUF model.
+            kw = (
+                {"attn_implementation": attn_implementation}
+                if attn_implementation
+                else {}
+            )
             self.model = AutoModelForCausalLM.from_pretrained(
-                str(root), gguf_file=file, device_map="mps"
+                str(root), gguf_file=file, device_map="mps", **kw
             )
             self.completed = gguf_archs.complete(self.model, str(root / file))
         else:
@@ -340,6 +362,100 @@ class Transformers:
                 lp = torch.log_softmax(logits[: len(rows)].float(), dim=-1)
                 out.append(lp.cpu())
         return torch.cat(out).numpy()
+
+    @staticmethod
+    def _cache_of(out: object) -> object:
+        return getattr(out, "past_key_values", None) or getattr(out, "cache", None)
+
+    def prefill(self, ids: list[int]) -> float:
+        torch = self.torch
+        x = torch.tensor([ids], device="mps")
+        with torch.inference_mode():
+            self.sync()
+            t0 = time.perf_counter()
+            self.model(x, use_cache=True, logits_to_keep=1)
+            self.sync()
+            return time.perf_counter() - t0
+
+    def decode(self, ids: list[int], depth: int, steps: int) -> float:
+        torch = self.torch
+        with torch.inference_mode():
+            cache = None
+            for start in range(0, depth, FILL_CHUNK):
+                out = self.model(
+                    torch.tensor(
+                        [ids[start : min(start + FILL_CHUNK, depth)]], device="mps"
+                    ),
+                    past_key_values=cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                cache = self._cache_of(out)
+            nxt = torch.tensor([[ids[depth]]], device="mps")
+            self.sync()
+            t0 = time.perf_counter()
+            for _ in range(steps):
+                out = self.model(
+                    nxt, past_key_values=cache, use_cache=True, logits_to_keep=1
+                )
+                cache = self._cache_of(out)
+                nxt = out.logits[:, -1].argmax(-1, keepdim=True)
+                self.sync()
+            return time.perf_counter() - t0
+
+    def verify(self, ids: list[int], depth: int, tokens: int) -> float:
+        """One synchronized forward over ``tokens`` new tokens (the last position's logits)
+        against a cache of ``depth`` tokens, filled untimed as ``decode`` fills it."""
+        torch = self.torch
+        with torch.inference_mode():
+            cache = None
+            for start in range(0, depth, FILL_CHUNK):
+                out = self.model(
+                    torch.tensor(
+                        [ids[start : min(start + FILL_CHUNK, depth)]], device="mps"
+                    ),
+                    past_key_values=cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                cache = self._cache_of(out)
+            x = torch.tensor([ids[depth : depth + tokens]], device="mps")
+            self.sync()
+            t0 = time.perf_counter()
+            self.model(x, past_key_values=cache, use_cache=True, logits_to_keep=1)
+            self.sync()
+            return time.perf_counter() - t0
+
+    def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
+        """``generate``'s time for ``steps`` new tokens (greedy, end-of-sequence ignored) after
+        ``depth`` tokens in the cache, filled untimed, as ``decode`` fills it: the prompt is
+        those tokens and the next, so every timed step is a one-token forward, the first
+        reading ``ids[depth]``."""
+        torch = self.torch
+        n = depth + 1
+        kw: dict[str, Any] = {
+            "do_sample": False,
+            "pad_token_id": self.tok.eos_token_id or 0,
+            "max_new_tokens": steps,
+            "min_new_tokens": steps,
+        }
+        with torch.inference_mode():
+            for start in range(0, n - 1, FILL_CHUNK):
+                out = self.model(
+                    torch.tensor(
+                        [ids[start : min(start + FILL_CHUNK, n - 1)]], device="mps"
+                    ),
+                    past_key_values=kw.get("past_key_values"),
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                kw["past_key_values"] = self._cache_of(out)
+            prompt = torch.tensor([ids[:n]], device="mps")
+            self.sync()
+            t0 = time.perf_counter()
+            self.model.generate(prompt, **kw)
+            self.sync()
+            return time.perf_counter() - t0
 
 
 class Helion(Transformers):
@@ -450,46 +566,6 @@ class Helion(Transformers):
             setattr(kernel, name, counted)
         return counts
 
-    @staticmethod
-    def _cache_of(out: object) -> object:
-        return getattr(out, "past_key_values", None) or getattr(out, "cache", None)
-
-    def prefill(self, ids: list[int]) -> float:
-        torch = self.torch
-        x = torch.tensor([ids], device="mps")
-        with torch.inference_mode():
-            self.sync()
-            t0 = time.perf_counter()
-            self.model(x, use_cache=True, logits_to_keep=1)
-            self.sync()
-            return time.perf_counter() - t0
-
-    def decode(self, ids: list[int], depth: int, steps: int) -> float:
-        torch = self.torch
-        with torch.inference_mode():
-            cache = None
-            for start in range(0, depth, FILL_CHUNK):
-                out = self.model(
-                    torch.tensor(
-                        [ids[start : min(start + FILL_CHUNK, depth)]], device="mps"
-                    ),
-                    past_key_values=cache,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-                cache = self._cache_of(out)
-            nxt = torch.tensor([[ids[depth]]], device="mps")
-            self.sync()
-            t0 = time.perf_counter()
-            for _ in range(steps):
-                out = self.model(
-                    nxt, past_key_values=cache, use_cache=True, logits_to_keep=1
-                )
-                cache = self._cache_of(out)
-                nxt = out.logits[:, -1].argmax(-1, keepdim=True)
-                self.sync()
-            return time.perf_counter() - t0
-
     def teacher_forced(
         self, prefix: list[int], follow: list[int], fills: InputPeaks | None = None
     ) -> np.ndarray:
@@ -524,6 +600,37 @@ class Helion(Transformers):
                 out.append(torch.log_softmax(res.logits[0, -1].float(), dim=-1).cpu())
         return torch.stack(out).numpy()
 
+    def verify_logprobs(
+        self,
+        ids: list[int],
+        depth: int,
+        tokens: int,
+        keep: int,
+        fills: InputPeaks | None = None,
+    ) -> np.ndarray:
+        """``ids[:depth]`` into a fresh cache (``FILL_CHUNK`` tokens at a time, watched by
+        ``fills``), then one forward over the next ``tokens`` tokens as the timed verify runs it,
+        keeping the last ``keep`` positions' logits: log probabilities [keep, vocabulary]."""
+        torch = self.torch
+        with torch.inference_mode():
+            cache = None
+            for start in range(0, depth, FILL_CHUNK):
+                step = torch.tensor(
+                    [ids[start : min(start + FILL_CHUNK, depth)]], device="mps"
+                )
+                with fills.watch() if fills is not None else contextlib.nullcontext():
+                    res = self.model(
+                        step, past_key_values=cache, use_cache=True, logits_to_keep=1
+                    )
+                cache = self._cache_of(res)
+            res = self.model(
+                torch.tensor([ids[depth : depth + tokens]], device="mps"),
+                past_key_values=cache,
+                use_cache=True,
+                logits_to_keep=keep,
+            )
+            return torch.log_softmax(res.logits[0].float(), dim=-1).cpu().numpy()
+
     def stepped_logprobs(self, chunks: list[list[int]]) -> np.ndarray:
         """The decode path: every token of each chunk one per step through a fresh cache ->
         log probabilities (float32) at the scored positions [positions, vocabulary]."""
@@ -546,36 +653,106 @@ class Helion(Transformers):
                         out.append(lp.cpu())
         return torch.stack(out).numpy()
 
-    def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
-        """``generate``'s time for ``steps`` new tokens (greedy, end-of-sequence ignored) after
-        ``depth`` tokens in the cache, filled untimed, as ``decode`` fills it: the prompt is
-        those tokens and the next, so every timed step is a one-token forward, the first
-        reading ``ids[depth]``."""
-        torch = self.torch
-        n = depth + 1
-        kw: dict[str, Any] = {
-            "do_sample": False,
-            "pad_token_id": self.tok.eos_token_id or 0,
-            "max_new_tokens": steps,
-            "min_new_tokens": steps,
+
+class Stock(Transformers):
+    """Stock Transformers, the baseline: the checkpoint as ``Transformers`` loads it, nothing
+    helionized, its packed linears computed by transformers' own integration with the pinned
+    stock kernels (``pins.STOCK_KERNELS``, loaded from their snapshots through kernels'
+    ``LOCAL_KERNELS``, which the driver sets): ggml-quantization for GGUF, MetalConfig's
+    mlx-quantization-metal-kernels for mlx 4-bit; Transformers' default cache."""
+
+    def __init__(self, checkpoint: pins.Checkpoint) -> None:
+        super().__init__(checkpoint)
+        from transformers import cache_utils  # pyrefly: ignore[missing-import]
+
+        # The cache layer transformers' DynamicCache registers for full attention.
+        self.cache_layer = cache_utils.DYNAMIC_LAYER_TYPE_MAPPING["full_attention"]
+        self.own_gdn = False
+        if checkpoint.panel == "gguf" and any(
+            type(m).__name__ == "Qwen3_5GatedDeltaNet" for m in self.model.modules()
+        ):
+            # The pinned ggml-gated-delta-net's forward reads its cache from ``cache_params``,
+            # which transformers 5.27 passes as ``cache``: grafted, a Qwen3.5 layer would run
+            # without its convolution and recurrent state.  Stock keeps the model's own layer:
+            # transformers' grafts again without that kernel (ggml-norm stays).
+            from kernels import Mode  # pyrefly: ignore[missing-import]
+            from kernels import kernelize  # pyrefly: ignore[missing-import]
+            from kernels import use_kernel_mapping  # pyrefly: ignore[missing-import]
+            from transformers.integrations.gguf.kernels import (  # pyrefly: ignore[missing-import]
+                get_ggml_layer_mapping,
+            )
+
+            mapping = {
+                k: v
+                for k, v in get_ggml_layer_mapping().items()
+                if k != "Qwen3_5GatedDeltaNet"
+            }
+            with use_kernel_mapping(mapping, inherit_mapping=False):
+                kernelize(self.model, mode=Mode.INFERENCE, device="mps")
+            self.own_gdn = True
+
+    def kernel_report(self) -> dict[str, Any]:
+        """What stock Transformers ran (``loaded_kernels``) and why it is not the pinned stock:
+        the GGUF stand-in stood in for ggml-quantization, the format's linear kernel did not
+        load, a Hub kernel module loaded from outside its pinned snapshot, a GGUF model's
+        attention is not the ggml-attn kernel transformers sets, or the cache layer
+        transformers registers is not its default.  Call it after a measurement ran (the MLX
+        kernel loads at the first call)."""
+        from transformers import cache_utils  # pyrefly: ignore[missing-import]
+
+        files = loaded_kernels()
+        attn = self.model.config._attn_implementation
+        linear = (
+            "ggml-quantization"
+            if self.c.panel == "gguf"
+            else "mlx-quantization-metal-kernels"
+        )
+        outside = []
+        for name, paths in files.items():
+            want = pins.stock_kernel_dir(name) if name in pins.STOCK_KERNELS else None
+            if want is None or any(not f.startswith(f"{want}/") for f in paths):
+                outside.append(name)
+        problem = None
+        if self.stand_in:
+            problem = "the GGUF stand-in stands in for the stock kernel"
+        elif linear not in files:
+            problem = f"{pins.STOCK_KERNELS[linear]['repo']} did not load"
+        elif outside:
+            problem = (
+                f"Hub kernels loaded from outside their pinned snapshots: {outside}"
+            )
+        elif self.c.panel == "gguf" and attn != pins.STOCK_KERNELS["ggml-attn"]["repo"]:
+            problem = f"the attention is {attn}, not {pins.STOCK_KERNELS['ggml-attn']['repo']}"
+        elif self.cache_layer is not cache_utils.DynamicLayer:
+            problem = (
+                f"the cache layer is {self.cache_layer.__name__}, not DynamicLayer"
+            )
+        return {
+            "loaded_kernels": files,
+            "attn_implementation": attn,
+            "cache_layer": self.cache_layer.__name__,
+            # Qwen3.5's gated delta net: the model's own layer (the pinned kernel would lose
+            # its state), None for a model without one.
+            "gated_delta_net": "the model's own" if self.own_gdn else None,
+            "problem": problem,
         }
-        with torch.inference_mode():
-            for start in range(0, n - 1, FILL_CHUNK):
-                out = self.model(
-                    torch.tensor(
-                        [ids[start : min(start + FILL_CHUNK, n - 1)]], device="mps"
-                    ),
-                    past_key_values=kw.get("past_key_values"),
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-                kw["past_key_values"] = self._cache_of(out)
-            prompt = torch.tensor([ids[:n]], device="mps")
-            self.sync()
-            t0 = time.perf_counter()
-            self.model.generate(prompt, **kw)
-            self.sync()
-            return time.perf_counter() - t0
+
+
+def loaded_kernels() -> dict[str, list[str]]:
+    """The Hugging Face Kernels Hub kernels this process loaded: each repository's name (its
+    stock kernel's name in ``pins.STOCK_KERNELS`` when it is one) -> the files of its modules in
+    ``sys.modules``."""
+    by_dir = {
+        "kernels--" + k["repo"].replace("/", "--"): name
+        for name, k in pins.STOCK_KERNELS.items()
+    }
+    out: dict[str, set[str]] = {}
+    for m in list(sys.modules.values()):
+        f = getattr(m, "__file__", None) or ""
+        hit = re.search(r"(kernels--[^/]+--[^/]+)/", f)
+        if hit:
+            out.setdefault(by_dir.get(hit[1], hit[1]), set()).add(f)
+    return {name: sorted(fs) for name, fs in sorted(out.items())}
 
 
 def dense_rows(self: GgufEmbedding, input_ids: torch.Tensor) -> torch.Tensor:
@@ -604,7 +781,18 @@ class Dense(Transformers):
         import torch
         import torch.nn.functional as F
 
-        super().__init__(checkpoint, dtype=torch.float32)
+        # Transformers' own attention, not the ggml-attn kernel it sets for a packed GGUF model.
+        super().__init__(checkpoint, dtype=torch.float32, attn_implementation="sdpa")
+        if checkpoint.panel == "gguf":
+            # And the model's PyTorch layers in place of the ggml Hub kernels transformers
+            # grafts onto a packed GGUF model's norms and gated delta nets: kernelize with no
+            # mapping resets every kernelized layer to its own forward.
+            from kernels import Mode  # pyrefly: ignore[missing-import]
+            from kernels import kernelize  # pyrefly: ignore[missing-import]
+            from kernels import use_kernel_mapping  # pyrefly: ignore[missing-import]
+
+            with use_kernel_mapping({}, inherit_mapping=False):
+                kernelize(self.model, mode=Mode.INFERENCE, device="mps")
         # load_mlx keeps what is not a packed weight (norms, a convolution's weight) in its
         # stored dtype; every floating parameter and buffer in float32 (packed weights are
         # integers and stay as they are; transformers refuses .float() on a quantized model).
@@ -696,6 +884,21 @@ class MlxLm:
         t0 = time.perf_counter()
         self._fill(ids[:-1], cache)
         logits = self.model(mx.array(ids[-1:])[None], cache=cache)[:, -1, :]
+        mx.eval(logits)
+        return time.perf_counter() - t0
+
+    def verify(self, ids: list[int], depth: int, tokens: int) -> float:
+        """One forward over ``tokens`` new tokens against a cache of ``depth`` tokens, filled
+        untimed as ``decode`` fills it, evaluated for the last position's logits (mlx-lm's
+        model computes its head over all ``tokens`` rows: memory-bound at these sizes, about
+        the cost of one)."""
+        mx = self.mx
+        cache = self.make_cache(self.model)
+        self._fill(ids[:depth], cache)
+        x = mx.array(ids[depth : depth + tokens])[None]
+        mx.eval(x)
+        t0 = time.perf_counter()
+        logits = self.model(x, cache=cache)[:, -1, :]
         mx.eval(logits)
         return time.perf_counter() - t0
 
@@ -830,11 +1033,12 @@ def llama_bench(
     cool: Callable[[], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """llama-bench's tests on the GGUF file, ``reps`` repetitions each after its warm-up run: one
-    invocation per measurement, in ``pins.MEASUREMENTS``' order, each after the cooldown
-    (``cool``; its record in the measurement's ``cooldown``).  A cooldown that gave up ends the
-    measurements: the unit is spoiled anyway (its record holds that cooldown alone).  Its decode
-    is its own loop, so it stands for both modes.  Each test's ``spans`` are its timed
-    repetitions' wall-clock spans (``run_jsonl``)."""
+    invocation per block of ``blocks()`` (decode; the verify sizes together; prefill), in
+    ``pins.MEASUREMENTS``' order, each after the cooldown (``cool``; its record in each of the
+    block's measurements' ``cooldown``).  A cooldown that gave up ends the measurements: the
+    unit is spoiled anyway (its record holds that cooldown alone).  Its decode is its own loop,
+    so it stands for both modes.  Each test's ``spans`` are its timed repetitions' wall-clock
+    spans (``run_jsonl``)."""
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None, f"{checkpoint.repo} is not downloaded"
     model = str(root / checkpoint.gguf_file)
@@ -850,17 +1054,20 @@ def llama_bench(
         "jsonl",
         "--progress",
     ]
-    runs = [
-        [*common, "-p", str(m["tokens"]), "-n", "0", "-d", "0"]
-        if m["phase"] == "prefill"
-        else [*common, "-p", "0", "-n", str(m["tokens"]), "-d", str(m["depth"])]
-        for m in pins.MEASUREMENTS
-    ]
+    runs = []
+    for block in blocks():
+        m = block[0]
+        if m["phase"] == "decode":
+            args = ["-p", "0", "-n", str(m["tokens"]), "-d", str(m["depth"])]
+        else:
+            sizes = ",".join(str(b["tokens"]) for b in block)
+            args = ["-p", sizes, "-n", "0", "-d", str(m["depth"])]
+        runs.append([*common, *args])
     out: dict[str, Any] = {"commands": runs, "measurements": {}}
-    for m, cmd in zip(pins.MEASUREMENTS, runs, strict=True):
+    for block, cmd in zip(blocks(), runs, strict=True):
         cooled = cool() if cool is not None else None
         if cooled is not None and not cooled["cooled"]:
-            out["measurements"][key(m, pins.MODES[0])] = {"cooldown": cooled}
+            out["measurements"][key(block[0], pins.MODES[0])] = {"cooldown": cooled}
             break
         for row, spans in run_jsonl(cmd):
             label = test_label(row)
@@ -870,11 +1077,11 @@ def llama_bench(
                 "spans": spans,
                 "cooldown": cooled,
             }
-            if label.startswith("pp"):
-                out["measurements"][label] = summary
-            else:
+            if label.startswith("tg"):
                 for mode in pins.MODES:
                     out["measurements"][f"{label}|{mode}"] = summary
+            else:
+                out["measurements"][label] = summary
             out.setdefault(
                 "build",
                 {
@@ -933,14 +1140,15 @@ def run_jsonl(cmd: list[str]) -> list[tuple[dict[str, Any], list[list[float]]]]:
 
 
 def test_label(row: dict[str, Any]) -> str:
-    """llama-bench's JSON row -> the measurement's label ("pp512", "tg128@4096")."""
-    if row["n_prompt"] and not row["n_gen"]:
-        label = f"pp{row['n_prompt']}"
-    elif row["n_gen"] and not row["n_prompt"]:
-        label = f"tg{row['n_gen']}"
-    else:
-        raise ValueError(f"not a pp or tg test: {row}")
-    return label + (f"@{row['n_depth']}" if row.get("n_depth") else "")
+    """llama-bench's JSON row -> the label of the measurement it is ("tg128", "verify4",
+    "pp2048"): its tg test, a pp test at the verify depth, or a pp test from an empty cache."""
+    n_prompt, n_gen, depth = row["n_prompt"], row["n_gen"], row.get("n_depth") or 0
+    for m in pins.MEASUREMENTS:
+        if (m["phase"] == "decode") != bool(n_gen) or m["depth"] != depth:
+            continue
+        if m["tokens"] == (n_gen or n_prompt) and not (n_gen and n_prompt):
+            return m["label"]
+    raise ValueError(f"not one of the measurements: {row}")
 
 
 def gguf_bos(path: Path, tokens: list[int]) -> int | None:
@@ -1295,8 +1503,22 @@ def check(
     parts = {}
     for name, p in PARTS.items():
         d, n = p["depth"], p["steps"]
-        steps = eng.teacher_forced(ids[:d], ids[d : d + n], fills)
         theirs = np.load(dense[name]["logprobs"])
+        if "sizes" in p:
+            # Per size, every position's logits and the last one's as timed, each compared
+            # with the dense rows of its positions.
+            steps = np.concatenate(
+                [
+                    eng.verify_logprobs(ids, d, t, keep, fills)
+                    for t in p["sizes"]
+                    for keep in (t, 1)
+                ]
+            )
+            theirs = np.concatenate(
+                [theirs[t - keep : t] for t in p["sizes"] for keep in (t, 1)]
+            )
+        else:
+            steps = eng.teacher_forced(ids[:d], ids[d : d + n], fills)
         parts[name] = {
             **p,
             "tokens_identical": chunks_digest([ids[: d + n]])
@@ -1335,34 +1557,63 @@ def timed_reps(run: Callable[[], float], reps: int, tokens: int) -> dict[str, An
 
 
 def measure(
-    engine: Helion | MlxLm,
+    engine: Transformers | MlxLm,
     ids: list[int],
     reps: int,
     cool: Callable[[], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
-    """Every measurement and mode, each in turn (``timed_reps``), each after the cooldown
-    (``cool``; its record in the measurement's ``cooldown``).  A decode's untimed fill is part
-    of its measurement, after the cooldown.  A cooldown that gave up ends the measurements:
-    the unit is spoiled anyway (its record holds that cooldown alone)."""
-    runs: list[tuple[str, Callable[[], float], int]] = []
-    for m in pins.MEASUREMENTS:
-        if m["phase"] == "prefill":
-            runs.append(
-                (key(m), partial(engine.prefill, ids[: m["tokens"]]), m["tokens"])
+    """Every measurement and mode in turn (``timed_reps``), a cooldown (``cool``; its record in
+    each measurement's ``cooldown``) before each decode mode, before the verify sizes together
+    and before prefill, as llama-bench's invocations run them (``blocks``).  A measurement's
+    untimed fill is part of it, after the cooldown.  A cooldown that gave up ends the
+    measurements: the unit is spoiled anyway (its record holds that cooldown alone)."""
+    runs: list[list[tuple[str, Callable[[], float], int]]] = []
+    for block in blocks():
+        m = block[0]
+        if m["phase"] == "decode":
+            depth, steps = m["depth"], m["tokens"]
+            runs.extend(
+                [(key(m, mode), partial(run, ids, depth, steps), steps)]
+                for mode, run in zip(
+                    pins.MODES, (engine.decode, engine.own_decode), strict=True
+                )
             )
-            continue
-        depth, steps = m["depth"], m["tokens"]
-        runs += [
-            (key(m, "synced"), partial(engine.decode, ids, depth, steps), steps),
-            (key(m, "own loop"), partial(engine.own_decode, ids, depth, steps), steps),
-        ]
+        elif m["phase"] == "verify":
+            runs.append(
+                [
+                    (
+                        key(b),
+                        partial(engine.verify, ids, b["depth"], b["tokens"]),
+                        b["tokens"],
+                    )
+                    for b in block
+                ]
+            )
+        else:
+            runs.append(
+                [(key(m), partial(engine.prefill, ids[: m["tokens"]]), m["tokens"])]
+            )
     out: dict[str, dict[str, Any]] = {}
-    for label, run, tokens in runs:
+    for run_block in runs:
         cooled = cool() if cool is not None else None
         if cooled is not None and not cooled["cooled"]:
-            out[label] = {"cooldown": cooled}
+            out[run_block[0][0]] = {"cooldown": cooled}
             break
-        out[label] = {**timed_reps(run, reps, tokens), "cooldown": cooled}
+        for label, run, tokens in run_block:
+            out[label] = {**timed_reps(run, reps, tokens), "cooldown": cooled}
+    return out
+
+
+def blocks() -> list[list[pins.Measurement]]:
+    """``pins.MEASUREMENTS`` in their order, grouped into what one cooldown precedes: each
+    measurement alone, except the verify sizes, which run together (one llama-bench invocation;
+    a decode's two modes each get a cooldown of their own in ``measure``)."""
+    out: list[list[pins.Measurement]] = []
+    for m in pins.MEASUREMENTS:
+        if m["phase"] == "verify" and out and out[-1][0]["phase"] == "verify":
+            out[-1].append(m)
+        else:
+            out.append([m])
     return out
 
 
@@ -1379,7 +1630,7 @@ def cache_keys(root: Path) -> dict[str, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("engine", choices=["helion", "dense", "llamacpp", "mlxlm"])
+    ap.add_argument("engine", choices=["helion", "stock", "dense", "llamacpp", "mlxlm"])
     ap.add_argument("phase", choices=["tune", "time", "reference", "dense", "check"])
     ap.add_argument("checkpoint", choices=sorted(pins.CHECKPOINTS))
     ap.add_argument("out", type=Path)
@@ -1469,6 +1720,20 @@ def main(argv: list[str] | None = None) -> int:
                 "tokens_sha256": chunks_digest([ids[: d + n]]),
                 "logprobs": str(part_side),
             }
+    elif (args.engine, args.phase) == ("stock", "time"):
+        eng = Stock(c)
+        rec.update(
+            load_s=eng.load_s,
+            dtype=str(eng.model.dtype),
+            stand_in=eng.stand_in,
+            completed=eng.completed,
+        )
+        rec["measurements"] = measure(
+            eng, text_ids(eng.encode, args.text, need), args.reps, cool
+        )
+        # Not when the first cooldown gave up before any forward (the unit is spoiled).
+        ran = any("tps_median" in m for m in rec["measurements"].values())
+        rec["stock"] = eng.kernel_report() if ran else None
     elif args.engine == "helion" and args.phase in ("tune", "time", "check"):
         cache_root = Path(os.environ["HELION_HUB_CACHE"])
         before = cache_keys(cache_root)
@@ -1488,6 +1753,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # The tune phase runs what the time phase does (every shape it reaches), once.
             ids = text_ids(eng.encode, args.text, need)
+            if args.phase == "time":
+                # The activation-range gate from the timing process itself: the largest
+                # input of a packed linear over an untimed prefill, before the cooldowns.
+                inputs = eng.linear_inputs()
+                with inputs.watch():
+                    eng.prefill(ids[: pins.MEASUREMENTS[-1]["tokens"]])
+                rec["linear_inputs"] = linear_inputs_record(
+                    inputs,
+                    eng.linear_inputs(),
+                    float16_operands(c, str(eng.model.dtype)),
+                )
             rec["measurements"] = measure(
                 eng, ids, 1 if args.phase == "tune" else args.reps, cool
             )
@@ -1497,6 +1773,9 @@ def main(argv: list[str] | None = None) -> int:
         }
         rec["tuned"] = {f: k for f, k in added.items() if k}
         rec["stand_in_calls"] = dict(eng.counts)
+        # The Hub kernels the hub kept beside its own (keep_ggml), and the attention.
+        rec["loaded_kernels"] = loaded_kernels()
+        rec["attn_implementation"] = eng.model.config._attn_implementation
     else:
         raise SystemExit(f"{args.engine} has no {args.phase} phase")
     rec["elapsed_s"] = time.time() - t0
