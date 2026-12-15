@@ -170,6 +170,7 @@ from .strided_reads import read_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Hashable
     from collections.abc import Sequence
 
@@ -4681,7 +4682,12 @@ def _build_cute_schema_and_args(
     bake_tensor_shapes: bool = True,
     *,
     signature: ArgSignature | None = None,
+    runtime_layouts: Collection[int] = (),
 ) -> _CuteLaunchArgCacheEntry:
+    # ``runtime_layouts``: the positions of tensor arguments whose layouts the
+    # schema keeps runtime values whatever the kernel bakes, for a launch
+    # compiled once for many sizes of them (the ahead-of-time C export of a
+    # kernel with a runtime size, ``_c_export_dynamic``).
     # NOTE: the returned launch args deliberately EXCLUDE the CUDA stream. The
     # stream is the only launch arg that is not a pure function of
     # (grid, tensor metadata, scalars), so it must not be baked into the cached
@@ -4733,7 +4739,7 @@ def _build_cute_schema_and_args(
         # reduction in ``smsp__inst_executed`` for reduction kernels where
         # the inner loop is dominated by stride multiplies.  Zero-sized
         # tensors keep the runtime-shape path (``TensorArgFact.bakes``).
-        bake = bake_tensor_shapes and fact.bakes()
+        bake = bake_tensor_shapes and fact.bakes() and fact.index not in runtime_layouts
         schema.append(fact.schema_entry(bake))
         if not bake:
             _ndim, sizes_t, strides_t = fact.layout()

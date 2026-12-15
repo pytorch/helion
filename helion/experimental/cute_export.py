@@ -8,8 +8,10 @@ A program with a C or C++ runtime and no Python (ExecuTorch's CUDA backend,
 for one) launches a Helion CuTe kernel that :func:`export_cute_kernel_to_c`
 compiled ahead of time: an object file and a header per launch, whose plain
 C entry point launches the kernel on a CUDA stream, and what every call must
-match (a :class:`CuteKernelExport`).  The program links the objects with the
-CUDA runtime forwards :func:`build_cuda_runtime_forwards` builds.
+match (a :class:`CuteKernelExport`): of fixed shapes, or by ranges of one
+runtime size M given :func:`symbolic_arguments`.  The program links the
+objects with the CUDA runtime forwards :func:`build_cuda_runtime_forwards`
+builds.
 
 ``import helion`` does not import this module; the CuTe DSL is imported when
 a launch is compiled, not when the module is imported.  See the experimental
@@ -30,8 +32,13 @@ from ..runtime.cute._c_export import (
     build_cuda_runtime_forwards as build_cuda_runtime_forwards,
 )
 from ..runtime.cute._c_export import export_cute_kernel_to_c as export_cute_kernel_to_c
+from ..runtime.cute._c_export_dynamic import (
+    C_EXPRESSION_HELPERS as C_EXPRESSION_HELPERS,
+)
+from ..runtime.cute._c_export_dynamic import symbolic_arguments as symbolic_arguments
 
 __all__ = [
+    "C_EXPRESSION_HELPERS",
     "LAUNCHER_PARAMETER",
     "CuteCParameter",
     "CuteCScalar",
@@ -42,4 +49,5 @@ __all__ = [
     "CuteKernelTensor",
     "build_cuda_runtime_forwards",
     "export_cute_kernel_to_c",
+    "symbolic_arguments",
 ]

@@ -317,11 +317,14 @@ class CuteKernelLaunch:
     #: overlap: the kernel reads and writes them as distinct tensors.
     disjoint_tensors: tuple[tuple[int, int], ...]
     #: The grid the entry point is called with, as C expressions of
-    #: ``int64_t m``: constants for an export of fixed shapes.
+    #: ``int64_t m``: constants for an export of fixed shapes.  An
+    #: expression may call ``helion_cute_floor_div``, ``helion_cute_max`` and
+    #: ``helion_cute_min``, which :data:`C_EXPRESSION_HELPERS` defines.
     grid: tuple[str, str, str]
     #: The integer launch arguments a call computes from M: each a launch
-    #: argument position and a C expression of ``int64_t m``.  Empty for an
-    #: export of fixed shapes, whose scalars a call passes.
+    #: argument position and a C expression of ``int64_t m`` (as
+    #: :attr:`grid`'s).  Empty for an export of fixed shapes, whose scalars a
+    #: call passes.
     integer_arguments: tuple[tuple[int, str], ...]
     block: tuple[int, int, int]
     #: The compile options the launch was compiled under.
@@ -968,7 +971,7 @@ def _examples(
 def export_cute_kernel_to_c(
     kernel: Kernel[object],
     args: Sequence[object],
-    configs: Config | None,
+    configs: Config | Sequence[tuple[int, int | None, Config]] | None,
     directory: str | os.PathLike[str],
     prefix: str,
     *,
@@ -999,6 +1002,23 @@ def export_cute_kernel_to_c(
     by an operator without those tags, or with no operator (formatting a
     tensor, a CPU tensor's ``.tolist()``), is not seen.  ``configs`` is the
     config to compile (None: the one ``BoundKernel.to_code`` picks).
+
+    Given fake tensors whose sizes hold one symbol M, a tensor dimension (a
+    ``torch.export`` program's, or :func:`symbolic_arguments`'s from
+    ``torch.export.Dim``), the export is by ranges of M,
+    of a kernel defined with ``static_shapes=False`` whose every other size
+    and every stride is fixed: one launch per config, ``<prefix>_r<i>`` for
+    the ``i``-th distinct one, each serving the ranges of M ``configs``
+    gives it, ``[(first, last, config), ...]`` ascending without gaps from
+    the program's smallest M to its largest (``last`` None: on without
+    end), or one config for every M.  Each config's host code is generated
+    for every M at once; its grid and integer launch arguments must be
+    functions of M, which the export computes in C, and its other
+    arguments tensors, passed directly (not in containers).  A binding whose
+    code rests on a fact of M that changes within the M served is refused,
+    and so is a launch tensor at an offset into an argument (see
+    :class:`CuteKernelExport` for what a call passes and
+    :attr:`CuteKernelExport.bounds` for the M served).
 
     ``input_alignment`` is the pointer alignment, in bytes, every call
     guarantees for each tensor argument: one value for all, raised to each
@@ -1035,15 +1055,18 @@ def export_cute_kernel_to_c(
     cooperative residency checks, and the plans whose launches are checked
     against memory beyond their tensors or against one another.
     """
-    if configs is not None and not isinstance(configs, Config):
-        raise TypeError(
-            f"export_cute_kernel_to_c takes one Config (or None), got {configs!r}"
-        )
     args = tuple(kernel.normalize_args(*args))
     if _has_symbolic_sizes(args):
-        raise NotImplementedError(
-            "export_cute_kernel_to_c exports fixed shapes: the arguments' sizes must "
-            "be static"
+        from ._c_export_dynamic import _export_kernel_by_ranges
+
+        return _export_kernel_by_ranges(
+            kernel, args, configs, Path(directory), prefix, input_alignment
+        )
+    if configs is not None and not isinstance(configs, Config):
+        raise TypeError(
+            f"export_cute_kernel_to_c takes one Config (or None) for fixed shapes, "
+            f"got {configs!r}; configs by ranges of M take symbolic arguments "
+            "(symbolic_arguments)"
         )
     with unset_fake_temporarily():
         launches = _capture(kernel, args, configs, input_alignment)
@@ -1304,13 +1327,19 @@ _CANONICAL_LAYOUT = "canonical_layout_v2"
 
 
 def _apart_sources(
-    bound: BoundKernel[Any], args: Sequence[object]
+    bound: BoundKernel[Any],
+    args: Sequence[object],
+    varies: Callable[[Source], bool] | None = None,
 ) -> list[tuple[Source, Source]]:
     """The pairs of the kernel's arguments (as sources) that the binding to
     ``args`` found apart, from the runtime input specializations its code
     may rest on (see ``_CANONICAL_LAYOUT``); NotImplementedError for one the
     export cannot preserve, for overlapping arguments and for a placed
-    worklist on several devices."""
+    worklist on several devices.
+
+    For an export that serves many sizes (``_c_export_dynamic``), ``varies``
+    names the sizes and strides that vary: canonical strides computed from
+    one hold at the binding's size alone, and are refused."""
     from ..._compiler.compile_environment import _replay_tensor_input_source
     from ..._compiler.cute.grouped_row_placement import PLACED_ROWS_ONE_DEVICE_KEY
     from ..._compiler.cute.memory_ops import (
@@ -1336,7 +1365,12 @@ def _apart_sources(
             and identity
             and identity[0] == _CANONICAL_LAYOUT
         )
-        if not canonical and key not in supported:
+        if canonical:
+            if varies is not None and any(
+                varies(source) for source in specialization.sources
+            ):
+                unsupported.append(key)
+        elif key not in supported:
             unsupported.append(key)
     if unsupported:
         raise NotImplementedError(
@@ -1497,7 +1531,18 @@ def _argument_facts(
     )
 
 
-def _export_c(launch: CuteLaunch, directory: Path, prefix: str) -> CuteKernelLaunch:
+def _export_c(
+    launch: CuteLaunch,
+    directory: Path,
+    prefix: str,
+    *,
+    runtime_layouts: frozenset[int] = frozenset(),
+) -> CuteKernelLaunch:
+    """``launch`` compiled ahead of time and written as C into ``directory``
+    as ``<prefix>.o`` and ``<prefix>.h``.  ``runtime_layouts`` are the
+    positions of tensors whose layouts the entry point takes at run time
+    whatever the kernel bakes, for a launch a dynamic export calls at many
+    sizes of them (``_c_export_dynamic``)."""
     from .compile_cache import TVM_FFI_COMPILE_OPTION
     from .compile_cache import _disable_mlir_multithreading
     from .compile_cache import compile_with_options
@@ -1602,7 +1647,13 @@ def _export_c(launch: CuteLaunch, directory: Path, prefix: str) -> CuteKernelLau
         )
     _validate_held_layouts(kernel, args)
     _validate_index_reach(kernel, args)
-    built = _build_cute_schema_and_args(kernel, args, grid_xyz, signature=signature)
+    built = _build_cute_schema_and_args(
+        kernel,
+        args,
+        grid_xyz,
+        signature=signature,
+        runtime_layouts=runtime_layouts,
+    )
     schema = tuple(built.schema)
     if built.owned_tensors or any(
         entry[0] not in _ARGUMENT_ENTRIES for entry in schema

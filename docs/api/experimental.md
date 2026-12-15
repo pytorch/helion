@@ -101,3 +101,65 @@ code around the exported launch runs it with a launcher of its own
 
 .. autodata:: LAUNCHER_PARAMETER
 ```
+
+### A kernel with a runtime size
+
+Given fake tensors whose sizes hold one symbol M, a tensor dimension,
+`export_cute_kernel_to_c` exports a kernel defined with `static_shapes=False`
+whose only size that varies from call to call is M, every other size and every
+stride fixed: one compiled launch per config, each config serving ranges of M,
+as for a kernel whose best tile depends on M. The fake tensors may be a
+`torch.export` program's, or `symbolic_arguments` makes them from examples and
+`dynamic_shapes` in the format `torch.export.export` takes, with M one
+`torch.export.Dim`:
+
+```python
+from torch.export import Dim
+
+from helion.experimental import cute_export
+
+M = Dim("M", min=2, max=4096)
+args = cute_export.symbolic_arguments((x, bias), ({0: M}, None))
+export = cute_export.export_cute_kernel_to_c(
+    kernel,
+    args,
+    [(2, 1023, small_tile_config), (1024, None, large_tile_config)],
+    "build",
+    "my_kernel",
+)
+```
+
+M is one `Dim`, reused wherever M appears; its min must be given and be 2 or
+more (Helion specializes sizes 0 and 1, which `Dim`'s default min, 0, takes
+in), and an unset max is unbounded. A second `Dim`, a derived one such as
+`2 * M`, and the hints `Dim.AUTO`, `Dim.STATIC` and `Dim.DYNAMIC` are refused.
+The ranges ascend without gaps and cover the program's range of M; one `Config`
+instead serves every M. Each config's host code is generated for every M at
+once and runs on the symbolic arguments, so its launch's grid and integer
+arguments come out as expressions of M, which a launch on real tensors at an M
+of the range checks; a kernel whose code holds at the example's M alone is
+refused. Each config's launch is compiled once, as `build/my_kernel_r<i>.o` and
+`.h`, with the layouts of the tensors that hold M taken at run time.
+`export.launches[i].grid` and `.integer_arguments` give the expressions as C on
+`int64_t m` (calling the functions `cute_export.C_EXPRESSION_HELPERS` defines,
+which a program that writes its own C includes), `export.tensors` the layouts
+with M marked (`None`), `export.m` where M is read, and `export.ranges` and
+`export.bounds` the M each launch serves: the program's, each range up to the
+largest M for which, over every M of the range up to it, its own launch's
+tensors stay within the index type's reach, its grid within CUDA's limits and
+its integer arguments within int64 and no divisor is 0 (bounded over the
+interval by value-range analysis, conservatively: a range can stop short of
+where its launches fit, never past it), the ranges stopping at the first that
+falls short of its end. The
+launches take tensors and integers alone, every integer an expression of M, so
+a call passes tensors only (`export.scalars` is empty). `export.launch(*tensors)`
+dispatches by M and runs the range's launch from Python with a C program's
+checks.
+
+```{eval-rst}
+.. currentmodule:: helion.experimental.cute_export
+
+.. autofunction:: symbolic_arguments
+
+.. autodata:: C_EXPRESSION_HELPERS
+```
