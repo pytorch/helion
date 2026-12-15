@@ -1,13 +1,13 @@
 """SM120 prefill attention over a global layer's q4_gs32_zpf16 KV pool: the BF16-KV attention plan's q4 mode.
 
 ``helion._testing.q4_kv_attention.q4_kv_prefill_attention`` is the segmented BF16-KV pool attention source
-(``bf16_kv_attention_sm120``) over a global layer's flat history, line for line, with each K and V tile decoded from
-the pool's packed q4_gs32_zpf16 rows (``q4_gs32_zpf16_proof.decoded_tile``).  ``bf16_kv_attention_sm120`` proves it beside
+(``bf16_kv_attention``) over a global layer's flat history, line for line, with each K and V tile decoded from
+the pool's packed q4_gs32_zpf16 rows (``q4_gs32_zpf16_proof.decoded_tile``).  ``bf16_kv_attention`` proves it beside
 the BF16 source and plans it as the BF16-KV plan with ``kv_format`` ``KV_FORMAT_Q4_GS32_ZPF16``, whose launch copies the packed rows and decodes
-each block into the BF16 tiles its compute reads (``sm120_bf16_kv_attention_runtime``'s ``Q4``): the values
+each block into the BF16 tiles its compute reads (``bf16_kv_attention_runtime``'s ``Q4``): the values
 ExecuTorch's ``triton::kv_scratch`` decodes, bit for bit, so the output is the BF16-KV plan's over the decoded pool.
 
-``plan_q4_kv_attention_sm120`` is that plan for a kernel the q4 proof took; a caller (ExecuTorch's attention swap)
+``plan_q4_kv_attention`` is that plan for a kernel the q4 proof took; a caller (ExecuTorch's attention swap)
 probes for this module and name to know that Helion serves q4_gs32_zpf16 storage.
 
 The proof places the source's codes, scales and offsets views in each packed row by their storage offsets relative to
@@ -39,9 +39,9 @@ from ..compile_environment import CompileEnvironment
 from ..inductor_lowering_extra import patch_inductor_lowerings
 from ..kernel_compiler import KernelCompiler
 from ..variable_origin import ArgumentOrigin
-from .bf16_kv_attention_sm120 import KV_FORMAT_BF16
-from .bf16_kv_attention_sm120 import KV_FORMAT_Q4_GS32_ZPF16
-from .bf16_kv_attention_sm120 import plan_bf16_kv_attention_sm120
+from .bf16_kv_attention import KV_FORMAT_BF16
+from .bf16_kv_attention import KV_FORMAT_Q4_GS32_ZPF16
+from .bf16_kv_attention import plan_bf16_kv_attention
 from .state import cute_env_state
 
 if TYPE_CHECKING:
@@ -49,14 +49,14 @@ if TYPE_CHECKING:
 
     from ...runtime.kernel import BoundKernel
     from ..device_ir import GraphInfo
-    from .bf16_kv_attention_sm120 import Bf16KvAttentionPlan
+    from .bf16_kv_attention import Bf16KvAttentionPlan
 
 
-def plan_q4_kv_attention_sm120(
+def plan_q4_kv_attention(
     graphs: Sequence[GraphInfo],
 ) -> Bf16KvAttentionPlan | None:
     """The BF16-KV plan of a proved ``q4_kv_prefill_attention`` (``KV_FORMAT_Q4_GS32_ZPF16``), or None."""
-    plan = plan_bf16_kv_attention_sm120(graphs)
+    plan = plan_bf16_kv_attention(graphs)
     if plan is None or plan.match.kv_format != KV_FORMAT_Q4_GS32_ZPF16:
         return None
     return plan
@@ -64,13 +64,13 @@ def plan_q4_kv_attention_sm120(
 
 def _q4_proved(env: CompileEnvironment) -> bool:
     """Whether the binding's proof took a packed pool's spelling (q4_gs32_zpf16 or NVFP4,
-    ``nvfp4_pool_attention_sm120``): both place their views by storage offset."""
+    ``nvfp4_pool_attention``): both place their views by storage offset."""
     match = cute_env_state(env).bf16_kv_attention_match
     return match is not None and match.kv_format != KV_FORMAT_BF16
 
 
 def _plan_can_render(env: CompileEnvironment) -> bool:
-    """Whether the proved plan can render for the binding (``plan_bf16_kv_attention_sm120``): a static query length
+    """Whether the proved plan can render for the binding (``plan_bf16_kv_attention``): a static query length
     needs the binding's exact input metadata to hold (not an input bound from an outer trace); a runtime query
     length's match already requires its layouts keyed (``_dynamic_layout_keyed``)."""
     match = cute_env_state(env).bf16_kv_attention_match
@@ -155,5 +155,5 @@ def check_q4_views_follow_their_storage(
 __all__ = [
     "KV_FORMAT_Q4_GS32_ZPF16",
     "check_q4_views_follow_their_storage",
-    "plan_q4_kv_attention_sm120",
+    "plan_q4_kv_attention",
 ]

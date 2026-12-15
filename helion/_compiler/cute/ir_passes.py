@@ -230,12 +230,12 @@ def canonicalize_traced_graphs_pass(
     exposure, the no-op store / accumulation / u32-multiply peepholes, the
     flat gather lane's place in its index's add chain, the whole-root plan
     exposures (the first that matches stops the rest, in this order: SM120
-    NVFP4-KV attention, SM120 BF16-KV attention, MXFP8, batched whole-K MXFP8,
+    NVFP4-KV attention, BF16-KV attention, MXFP8, batched whole-K MXFP8,
     SM120 NVFP4, SM120 W4A8), affine-reduction factoring under ``fast_math`` and
     the half-precision atomic output promotion (a host-AST rewrite as well as a
     graph one).  The nested graphs' arguments follow the values the rewrites
     replace (``_remap_node_args``)."""
-    from .bf16_kv_attention_sm120 import expose_bf16_kv_attention_sm120
+    from .bf16_kv_attention import expose_bf16_kv_attention
     from .block_scaled_dot import expose_scaled_dot
     from .canonicalize_reductions import canonicalize_reductions
     from .elide_split_join import elide_split_join_roundtrips
@@ -268,7 +268,7 @@ def canonicalize_traced_graphs_pass(
         )
     if (
         not expose_nvfp4_attention_sm120(device_ir)
-        and not expose_bf16_kv_attention_sm120(device_ir)
+        and not expose_bf16_kv_attention(device_ir)
         and not expose_mxfp8(device_ir)
         and not expose_scaled_dot(device_ir)
         and not expose_nvfp4_sm120(device_ir)

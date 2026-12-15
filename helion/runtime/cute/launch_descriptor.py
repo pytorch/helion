@@ -151,7 +151,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
     their allowlists are not interchangeable (for example, partial TMA tiles).
     """
     kind = str(plan.get("kind", ""))
-    if kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+    if kind == "bf16_kv_attention" and plan.get("lq") is None:
         # A runtime-length launch takes the query's length and the query's and
         # output's strides from the runtime layout parameters.
         return False
@@ -175,7 +175,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         "block_scaled_warp_mma_sm120",
         # whole-root plan over exact input metadata (a static-length one, above); its standalone launch reads no
         # device-kernel layout
-        "bf16_kv_attention_sm120",
+        "bf16_kv_attention",
         "ragged_k_sm100",
     }:
         return True
@@ -265,7 +265,7 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("attn_out_idx", "attn_mx_codes_idx"),
     ),
     # 16-byte q / K / V loads and output stores (the int32 segment table is element-aligned)
-    "bf16_kv_attention_sm120": (
+    "bf16_kv_attention": (
         ("attn_q_idx", "attn_k_idx", "attn_v_idx"),
         ("attn_out_idx",),
     ),
@@ -333,7 +333,7 @@ def _staged_operands(
             roles = (block_scaled_aligned_inputs(plan), ())
             if plan.get("tma_output") is True:
                 roles = (roles[0], ("out_idx",))
-        elif kind == "bf16_kv_attention_sm120" and plan.get("kv_format"):
+        elif kind == "bf16_kv_attention" and plan.get("kv_format"):
             # a packed storage's (q4_gs32_zpf16, NVFP4) K and V are the codes views of the storage, whose staged copies
             # would not keep the pairs or scales the launch reads past each row's codes (the host code stages an
             # under-aligned storage whole: ``q4_kv_views.checked_q4_kv_views``, ``checked_nvfp4_kv_views``); a
@@ -343,7 +343,7 @@ def _staged_operands(
                 if plan.get("lq") is None
                 else (("attn_q_idx",), ("attn_out_idx",))
             )
-        elif kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+        elif kind == "bf16_kv_attention" and plan.get("lq") is None:
             # a runtime-length launch reads the query and writes the output in 16-bit units
             roles = (("attn_k_idx", "attn_v_idx"), ())
         elif kind == "block_scaled_warp_mma_sm120":

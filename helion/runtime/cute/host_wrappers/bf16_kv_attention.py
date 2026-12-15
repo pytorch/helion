@@ -1,7 +1,7 @@
-"""Host wrapper emitter of the SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``).
+"""Host wrapper emitter of the BF16-KV pool prefill attention (``bf16_kv_attention``).
 
 The device root is ``pass``; the wrapper calls the standalone CuTe-DSL launch (over BF16 or, by ``kv_format``,
-q4_gs32_zpf16 or NVFP4 storage) of ``sm120_bf16_kv_attention_runtime.make_kernel`` with the tensor addresses (the
+q4_gs32_zpf16 or NVFP4 storage) of ``bf16_kv_attention_runtime.make_kernel`` with the tensor addresses (the
 run-time segment table ``seq_info`` among them; over packed storage the codes views as K and V, whose pairs or scales
 the launch reads 64 bytes past each row's codes) and the score scale (log2(e) is folded into it by the source's exp2 softmax): the call's scalar argument,
 or the value of a constant of the source, which leaves the launch with tensor arguments only.
@@ -51,12 +51,12 @@ def emit_bf16_kv_attention(ctx: HostWrapperContext, plan: dict[str, object]) -> 
         or ctx.plan_int("segments") < 1
     ):
         raise exc.BackendUnsupported(
-            "cute", "invalid SM120 BF16-KV attention wrapper geometry"
+            "cute", "invalid BF16-KV attention wrapper geometry"
         )
 
 
 def bf16_kv_attention_namespace(plan: dict[str, object]) -> dict[str, object]:
-    from ...._compiler.cute.sm120_bf16_kv_attention_runtime import make_kernel
+    from ...._compiler.cute.bf16_kv_attention_runtime import make_kernel
 
     lq = None if plan["lq"] is None else int(plan["lq"])  # type: ignore[arg-type]
     launch = make_kernel(
@@ -93,7 +93,7 @@ def bf16_kv_attention_host_call(body: list[str], plan: dict[str, object]) -> Non
         ]
     body.extend(
         [
-            "    _helion_cute_kernel_tag = 'bf16_kv_attention_sm120'",
+            "    _helion_cute_kernel_tag = 'bf16_kv_attention'",
             "    _helion_bf16_kv_attention_launch("
             + ", ".join([*pointers, scale, *layout, "stream"])
             + ")",
@@ -103,22 +103,22 @@ def bf16_kv_attention_host_call(body: list[str], plan: dict[str, object]) -> Non
 
 EMITTERS = (
     HostWrapperEmitter(
-        "bf16_kv_attention_sm120",
+        "bf16_kv_attention",
         emit_bf16_kv_attention,
         namespace=bf16_kv_attention_namespace,
         host_call=bf16_kv_attention_host_call,
         source_dependencies=(
             "exc.py",
-            "_compiler/cute/bf16_kv_attention_sm120.py",
+            "_compiler/cute/bf16_kv_attention.py",
             "_compiler/cute/bf16_kv_attention_config.py",
             "_compiler/cute/kv_attention_proof.py",
             "_compiler/cute/q4_gs32_zpf16.py",
             "_compiler/cute/q4_gs32_zpf16_proof.py",
             "_compiler/cute/nvfp4_pool.py",
             "_compiler/cute/nvfp4_pool_proof.py",
-            "_compiler/cute/nvfp4_pool_attention_sm120.py",
-            "_compiler/cute/q4_kv_attention_sm120.py",
-            "_compiler/cute/sm120_bf16_kv_attention_runtime.py",
+            "_compiler/cute/nvfp4_pool_attention.py",
+            "_compiler/cute/q4_kv_attention.py",
+            "_compiler/cute/bf16_kv_attention_runtime.py",
             "_compiler/cute/sm120_nvfp4_attention_runtime.py",
             "_compiler/cute/nvfp4_attention_config.py",
             "_compiler/cute/_flash_row_mma_runtime.py",

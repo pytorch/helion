@@ -1,4 +1,4 @@
-"""The NVFP4 KV format of the SM120 BF16-KV attention plan's NVFP4 mode (``helion._compiler.cute.nvfp4_pool``).
+"""The NVFP4 KV format of the BF16-KV attention plan's NVFP4 mode (``helion._compiler.cute.nvfp4_pool``).
 
 The CPU tests check the PyTorch definition (``helion._testing.nvfp4_pool_attention``) on rows whose values are known and
 against ExecuTorch's encode (its quantize round trip).  The GPU test runs ``decode_chunk``, the PTX row the runtime

@@ -1,4 +1,4 @@
-"""SM120 prefill attention over a global layer's NVFP4 KV pool (``helion._compiler.cute.nvfp4_pool_attention_sm120``):
+"""SM120 prefill attention over a global layer's NVFP4 KV pool (``helion._compiler.cute.nvfp4_pool_attention``):
 the BF16-KV plan's NVFP4 mode.
 
 The source, ``helion._testing.nvfp4_pool_attention.nvfp4_pool_prefill_attention``, is the segmented BF16-KV pool
@@ -28,6 +28,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 import helion
 from helion._compiler.cute import nvfp4_pool_proof
+from helion._compiler.cute.bf16_kv_attention import BF16_KV_ATTENTION_KIND
 from helion._compiler.cute.bf16_kv_attention_config import KV_FORMAT_NVFP4
 from helion._compiler.cute.bf16_kv_attention_config import KV_FORMAT_Q4_GS32_ZPF16
 from helion._compiler.cute.bf16_kv_attention_config import NVFP4_ROW_BYTES
@@ -35,10 +36,7 @@ from helion._compiler.cute.bf16_kv_attention_config import NVFP4_SCALES_BYTES
 from helion._compiler.cute.bf16_kv_attention_config import bf16_kv_attention_shared_kib
 from helion._compiler.cute.bf16_kv_attention_config import packed_row_bytes
 from helion._compiler.cute.bf16_kv_attention_config import q4_bf16_stages
-from helion._compiler.cute.bf16_kv_attention_sm120 import BF16_KV_ATTENTION_KIND
-from helion._compiler.cute.nvfp4_pool_attention_sm120 import (
-    plan_nvfp4_pool_attention_sm120,
-)
+from helion._compiler.cute.nvfp4_pool_attention import plan_nvfp4_pool_attention
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
@@ -315,7 +313,7 @@ def test_views_check() -> None:
 
 def test_plan_probe() -> None:
     # ExecuTorch's attention swap probes for this name to know that Helion serves NVFP4 storage
-    assert callable(plan_nvfp4_pool_attention_sm120)
+    assert callable(plan_nvfp4_pool_attention)
 
 
 def test_shared_memory_holds_every_knob_setting() -> None:

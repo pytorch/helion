@@ -32,7 +32,7 @@ ROOT_ORDER = (
     "radix_selection",
     "requested_computed_fragment",
     "nvfp4_attention_sm120",
-    "bf16_kv_attention_sm120",
+    "bf16_kv_attention",
     "block_scaled",
     "topk",
     "register_region",

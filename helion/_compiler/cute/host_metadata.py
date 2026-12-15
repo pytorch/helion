@@ -93,7 +93,7 @@ _BAKING_PLAN_KINDS = frozenset(
         # metadata the plan requires: the kernel's (empty) device body reads no layout (a runtime-length launch,
         # which takes the query's length and the query's and output's strides as arguments, never bakes:
         # ``can_bake_tensor_shapes``)
-        "bf16_kv_attention_sm120",
+        "bf16_kv_attention",
         "ragged_k_sm100",
     }
 )
@@ -197,7 +197,7 @@ def can_bake_tensor_shapes(cg: GenerateAST) -> bool:
     lowered collective register chain, or complete static collectives."""
     state = cute_codegen_state(cg)
     if any(
-        plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("lq") is None
+        plan.get("kind") == "bf16_kv_attention" and plan.get("lq") is None
         for plan in state.wrapper_plans
     ):
         # the runtime-length BF16-KV attention launch reads the query's length and the query's and output's
