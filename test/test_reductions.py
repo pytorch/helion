@@ -208,8 +208,53 @@ def _flattened_tile_shares(
     return centered, shares
 
 
+_HOST_BLOCK = 256
+
+
+@helion.kernel(static_shapes=False)
+def _sum_squares_per_host_block(x: torch.Tensor, block: int) -> torch.Tensor:
+    hl.specialize(x.size(0))
+    n = x.size(0)
+    out = torch.empty([(n + block - 1) // block], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(n, block_size=block):
+        values = x[tile].to(torch.float32)
+        out[tile.id] = torch.sum(values * values, dim=-1)
+    return out
+
+
+@helion.kernel(static_shapes=False)
+def _sum_squares_per_global_block(x: torch.Tensor) -> torch.Tensor:
+    hl.specialize(x.size(0))
+    n = x.size(0)
+    out = torch.empty(
+        [(n + _HOST_BLOCK - 1) // _HOST_BLOCK], dtype=torch.float32, device=x.device
+    )
+    for tile in hl.tile(n, block_size=_HOST_BLOCK):
+        values = x[tile].to(torch.float32)
+        out[tile.id] = torch.sum(values * values, dim=-1)
+    return out
+
+
 @onlyBackends(["triton", "cute", "pallas", "metal"])
 class TestReductions(RefEagerTestBase, TestCase):
+    @onlyBackends(["triton"])
+    def test_reduction_over_a_tile_of_a_host_block_size(self):
+        """A tile whose block size is an int argument or a global, over a
+        specialized extent of a dynamic-shape kernel: its dim reaches the
+        reduction lowering as the host value's symbol, which is the tile's
+        block all the same (a megakernel's per-chunk sums of squares).
+        (The cute backend refuses the form: its combine across the tile's
+        threads needs a static extent.)"""
+        x = torch.randn([1280], device=DEVICE)
+        expected = (x * x).reshape(-1, _HOST_BLOCK).sum(-1)
+        for kernel, args in (
+            (_sum_squares_per_host_block, (x, _HOST_BLOCK)),
+            (_sum_squares_per_global_block, (x,)),
+        ):
+            with self.subTest(kernel=kernel.name):
+                result = output_only(kernel, args)
+                torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+
     @skipUnlessBackends(["cute", "triton"])
     def test_factored_reductions_preserve_computed_coordinates(self):
         @helion.kernel(static_shapes=True)
