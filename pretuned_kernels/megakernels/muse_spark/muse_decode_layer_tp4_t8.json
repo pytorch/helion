@@ -207,6 +207,9 @@
   "pointer",
   "pointer",
   "pointer",
+  "pointer",
+  "pointer",
+  "pointer",
   "tensor_descriptor",
   "tensor_descriptor",
   "pointer",
@@ -228,7 +231,6 @@
  "cross_loop_pipeline": "dynamic",
  "num_sm_multiplier": 1,
  "cross_loop_dsmem": [
-  false,
   false,
   false,
   false,

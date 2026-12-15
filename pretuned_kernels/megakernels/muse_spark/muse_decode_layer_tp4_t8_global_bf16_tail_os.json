@@ -211,6 +211,8 @@
   "pointer",
   "pointer",
   "pointer",
+  "pointer",
+  "pointer",
   "pointer"
  ],
  "pid_type": "persistent_blocked",

@@ -786,7 +786,7 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
     # q-tile first, 2 x q_tiles per slot, so the first 10 slots cover its first wave (10 x 16 tasks x 16 K steps x
     # 16 KB: 40 MB at TP4), each task's K steps in its own order. (r8 layer on the plan root: -4.0 sliding / -2.0
     # global at 105 routed experts, 0 at 55.)
-    for pf_t in hl.tile(2 * q_tiles * 10 if z_blocks > 1 else 1, block_size=1):
+    for pf_t in hl.tile(2 * q_tiles * 16 if z_blocks > 1 else 1, block_size=1):
         if z_blocks > 1 and not entry and not expert_bf16:
             pf_q = pf_t.begin % (2 * q_tiles)
             pf_j = pf_t.begin // (2 * q_tiles)
@@ -939,7 +939,10 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
                 hl.store(gemm2_ws, [route_row, cols_g], val, extra_mask=routed[:, None])
                 gm = val.to(torch.float32) * nw[None, :]
                 hl.store(sumsq_ws, [route_row, w2_tile_h.begin], torch.sum(gm * gm, dim=-1), extra_mask=routed)
-    for fin_tile_s, fin_tile_c in hl.tile([slots, local], block_size=[topk_g, 128]):
+    # FIN columns a task: 256 once that width still gives every worker a task (requests >= 4: 4 x 8 token rows x 2048 /
+    # 256 = 256 tasks on 144 workers), halving the per-task poll + claim cost; 128 below, where 256 leaves workers idle
+    # (r1: 64 tasks, r2: 128; the sliding image loses 2.3 / 1.9 us there).
+    for fin_tile_s, fin_tile_c in hl.tile([slots, local], block_size=[topk_g, 256 if requests >= 4 else 128]):
         if not entry:
             bits_g = (routes[fin_tile_s] & 65535).to(torch.int16)
             weight_g = bits_g.view(torch.bfloat16).to(torch.float32)
@@ -977,6 +980,8 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             gated_branch = beta_c[None, :] * scaled_f
             m4_g = hl.arange(4)[None, :]
             tmoments[uc_b.begin, uc_t, :] = torch.where(m4_g == 0, torch.sum(scaled_f * scaled_f, dim=-1)[:, None], 0.0) + torch.where(m4_g == 1, torch.sum(gated_stream * gated_stream, dim=-1)[:, None], 0.0) + torch.where(m4_g == 2, torch.sum(gated_stream * gated_branch, dim=-1)[:, None], 0.0) + torch.where(m4_g == 3, torch.sum(gated_branch * gated_branch, dim=-1)[:, None], 0.0)
+    # M: the boundary rstd rows (QC's two-stream scale). RES recomputes its row's from the same moments, so the dense
+    # tail (RES -> Q) waits for the peers' moments and rows only, not for this root's row.
     for m_t_g in hl.tile(tokens_g, block_size=1):
         if not entry:
             total_g = hl.zeros([4], dtype=torch.float32)
@@ -1022,15 +1027,25 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             branch_r = hl.zeros([world, r_b, c_block], dtype=torch.float32)
             for peer_g, peer_rows in enumerate(remote_rows):
                 branch_r = torch.where(owner_r == peer_g, peer_rows[r_t_g.begin, r_b, :].to(torch.float32)[None, :, :], branch_r)
-            post_rs_g = trstd[r_t_g.begin, 0]
+            total_r = hl.zeros([4], dtype=torch.float32)
+            for peer_moments_r in remote_moments:
+                total_r = total_r + torch.sum(peer_moments_r[:, r_t_g.begin, :], dim=0)
+            mm_r = hl.arange(4)
+            post_sq_r = torch.sum(torch.where(mm_r == 0, total_r, 0.0))
+            stream_sq_r = torch.sum(torch.where(mm_r == 1, total_r, 0.0))
+            cross_r = torch.sum(torch.where(mm_r == 2, total_r, 0.0))
+            branch_sq_r = torch.sum(torch.where(mm_r == 3, total_r, 0.0))
+            post_rs_g = torch.rsqrt(post_sq_r / full_hidden_g + post_eps)
+            pre_var_r = (stream_sq_r + 2.0 * post_rs_g * cross_r + post_rs_g * post_rs_g * branch_sq_r) / full_hidden_g
+            pre_rs_g = torch.rsqrt(torch.clamp_min(pre_var_r, 0.0) + pre_eps)
             normed_g = (branch_r * post_rs_g).to(torch.bfloat16).to(torch.float32)
             new_stream_g[r_t_g.begin, :, r_b, :] = gated_r_g + beta_r_g * normed_g
             if final_norm:  # the model's final norm (the boundary's pre-norm) of the bf16 new stream
                 final_w = tpre_w[:, r_b, :].to(torch.float32)
                 final_in = (gated_r_g + beta_r_g * normed_g).to(torch.bfloat16).to(torch.float32)
-                qact[r_t_g.begin, :, r_b, :] = (final_in * trstd[r_t_g.begin, 1] * final_w).to(torch.bfloat16)
+                qact[r_t_g.begin, :, r_b, :] = (final_in * pre_rs_g * final_w).to(torch.bfloat16)
             elif one_stream:  # the next layer's input norm of the new stream (bf16): Q's rows
-                qact[r_t_g.begin, :, r_b, :] = ((gated_r_g + beta_r_g * normed_g) * trstd[r_t_g.begin, 1] * tpre_w[:, r_b, :].to(torch.float32)).to(torch.bfloat16)
+                qact[r_t_g.begin, :, r_b, :] = ((gated_r_g + beta_r_g * normed_g) * pre_rs_g * tpre_w[:, r_b, :].to(torch.float32)).to(torch.bfloat16)
     # The next layer's launch overlaps this one's QKV / QC tail (its grid wait still follows this launch).
     hl.pdl_launch_dependents()
     for q_s, q_b in hl.tile([q_part.size(0), wq4.size(0)], block_size=[1, 1]):

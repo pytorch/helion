@@ -193,6 +193,8 @@
   "pointer",
   "pointer",
   "pointer",
+  "pointer",
+  "pointer",
   "pointer"
  ],
  "pid_type": "persistent_blocked",
@@ -227,8 +229,6 @@
  ],
  "num_sm_multiplier": 1,
  "cross_loop_dsmem": [
-  false,
-  false,
   false,
   false,
   false,
