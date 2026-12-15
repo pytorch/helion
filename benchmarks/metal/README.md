@@ -413,11 +413,25 @@ every engine (the report's figure):
   Transformers' `generate` reads its stop condition a step late. The report
   takes each engine in its faster mode (the higher median over the rounds)
   and gives both;
-- verify: one synchronized forward over 1, 4 and 16 new tokens against a cache
-  of 1024 tokens, filled untimed (llama-bench's `pp` at `-d 1024`: `-p
+- verify: one synchronized forward over 1, 4 and 16 new tokens against a
+  cache of 1024 tokens, filled untimed (llama-bench's `pp` at `-d 1024`: `-p
   1,4,16 -n 0 -d 1024`), the shape of a speculative decoder's verify step
   (which would keep every new position's logits; here, as llama-bench's
-  `pp`, the last one's);
+  `pp`, the last one's), timed warm, as a speculative decoder's back-to-back
+  verify steps run: Transformers and mlx-lm run the same forward once
+  untimed first and roll the cache back (Transformers times a copy of the
+  filled cache; mlx-lm trims its KV cache, as its speculative decoding does,
+  or restores a gated delta net's saved state). Each engine's cache then
+  does what it does in a real step: mlx-lm's KV cache grows in 256-token
+  steps and keeps the buffer the warm-up grew, and the hub's in-place cache
+  keeps at least 256 tokens of room, so neither grows in the timed forward;
+  stock Transformers' DynamicCache, and mlx-lm's sliding-window layers (Muse
+  Glimmer's RotatingKVCache) on a multi-token update, concatenate on every
+  update, as in every real step; llama.cpp preallocates its context.
+  llama-bench warms up once per test on an empty cache and refills the
+  prefix each repetition; in the M5 Max smoke its first repetition at depth
+  read 6-8 ms slower, which the median of the default three repetitions
+  leaves out;
 - prefill of a 2048-token prompt into an empty cache.
 
 Verify and prefill compute the logits of the last position only, as a

@@ -651,6 +651,17 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
     }
 
 
+def below_stock(per: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The reference engines' rows (llama.cpp, mlx-lm) whose speedup over stock Transformers
+    is below 1, wherever the row has one (whatever its status)."""
+    return [
+        r
+        for p in per
+        for r in p["rows"]
+        if r["system"] != "helion" and r["speedup"] is not None and r["speedup"] < 1.0
+    ]
+
+
 def part_label(part: dict[str, Any]) -> str:
     """How the appendix names a check part: "128 after 1" (one token per step) or "verify 1, 4,
     16 after 1024" (per size, one forward keeping every position's logits and one keeping the
@@ -688,7 +699,10 @@ def markdown(
             "Batch 1, in this order for every engine: decode of 128 one-token steps from an empty "
             "cache (llama-bench's tg128, which feeds a random token each step; the others feed "
             "their greedy token); verify, one synchronized forward over 1, 4 and 16 new tokens "
-            "against a cache of 1024 tokens (llama-bench's pp at depth 1024); prefill of a "
+            "against a cache of 1024 tokens (llama-bench's pp at depth 1024), timed warm: "
+            "Transformers and mlx-lm run it once untimed first and roll the cache back, so the "
+            "timed forward starts on warm buffers with the cache's steady-state room, as a "
+            "speculative decoder's back-to-back verify steps run; prefill of a "
             "2048-token prompt into an empty cache. Verify and prefill keep the logits of the "
             "last position only, as llama-bench's pp does; Transformers computes its head for "
             "that position alone, mlx-lm's model call computes it for every new token of a verify "
@@ -792,6 +806,21 @@ def markdown(
             f"| {row['model']} | {row['label']} | {ref['engine']} | "
             f"{spread(row['over_reference'], row['over_reference_range'], 3)} |"
         )
+    below = below_stock(per)
+    lines += [
+        "",
+        "Reference engines below stock Transformers (each to be looked at before the numbers "
+        "are published): "
+        + (
+            "; ".join(
+                f"{r['model']} {r['label']} {r['engine']} {r['speedup']:.2f}x"
+                for r in below
+            )
+            + "."
+            if below
+            else "none."
+        ),
+    ]
     rounds = sorted({n for p in per for r in p["rows"] for n in r["rounds_counted"]})
     if rounds:
         lines += [
@@ -1129,6 +1158,14 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
             "units": {p["checkpoint"]: p["units"] for p in per},
             # Units with high foreign CPU against the rest (``foreign_effect``).
             "foreign_effect": {p["checkpoint"]: p["foreign_effect"] for p in per},
+            # Reference engines below stock Transformers, to be looked at (``below_stock``).
+            "below_stock": [
+                {
+                    k: r[k]
+                    for k in ("checkpoint", "label", "engine", "speedup", "status")
+                }
+                for r in below_stock(per)
+            ],
             "tuning": {
                 p["checkpoint"]: {"keys": p["tuned_keys"], "seconds": p["tune_s"]}
                 for p in per

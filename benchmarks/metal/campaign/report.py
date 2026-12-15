@@ -2558,6 +2558,14 @@ def plots_section(
                 if not t4_ok(r)
             }
         )
+        # A reference engine below stock Transformers is flagged for a look.
+        below = [
+            r
+            for r in rows
+            if r.get("system") != "helion"
+            and num(r.get("speedup"))
+            and r["speedup"] < 1
+        ]
         bullets(
             [
                 "; ".join(
@@ -2578,6 +2586,17 @@ def plots_section(
                     + (f" {rule}" if rule else "")
                 ),
                 "Transformers + Helion over llama.cpp and mlx-lm directly: Appendix.",
+                (
+                    "Below stock Transformers, to be looked at before publishing: "
+                    + "; ".join(
+                        f"{r.get('model')} {r.get('label')} {r.get('engine')} "
+                        f"{fx(float(r['speedup']))}"
+                        for r in below
+                    )
+                    + "."
+                    if below
+                    else None
+                ),
             ]
         )
     elif t4_present(t4):

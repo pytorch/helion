@@ -936,6 +936,7 @@ class TestReportTrack4(unittest.TestCase):
             row("gguf", "Llama Q4_K_M", "verify4", "helion", 2.0),
             row("gguf", "Llama Q4_K_M", "pp2048", "llamacpp", 2.5),
             row("gguf", "Llama Q4_K_M", "tg128", "llamacpp", 1.2),
+            row("gguf", "Llama Q4_K_M", "verify4", "llamacpp", 0.9),
             row("mlx4", "Llama 4-bit", "pp2048", "helion", 1.5),
             row("mlx4", "Llama 4-bit", "tg128", "helion", None),
         ]
@@ -1038,7 +1039,7 @@ class TestReportTrack4(unittest.TestCase):
         # Geomeans over models: Helion's per phase, the engine's over every measurement.
         self.assertIn(
             "over stock Transformers on GGUF Q4_K_M checkpoints, prefill **2.00x** and "
-            "decode **0.50x** (llama.cpp: 1.73x over stock across measurements); over "
+            "decode **0.50x** (llama.cpp: 1.39x over stock across measurements); over "
             "stock Transformers on MLX 4-bit checkpoints, prefill **1.50x** (mlx-lm: – "
             "over stock across measurements) (geomean over models).",
             tldr,
@@ -1049,6 +1050,11 @@ class TestReportTrack4(unittest.TestCase):
         self.assertIn("(the dashed line at 1x)", plot4)
         self.assertIn("DECODE RULE.", plot4)
         self.assertIn("over llama.cpp and mlx-lm directly: Appendix.", plot4)
+        self.assertIn(
+            "Below stock Transformers, to be looked at before publishing: "
+            "Llama Q4_K_M verify4 llama.cpp 0.90x.",
+            plot4,
+        )
         self.assertIn(
             "| Llama Q4_K_M | llama.cpp | prefill | 1.0e-02 / 5.0e-01, 95.0% | "
             "2.0e-02 / 6.0e-01, 94.0% | 97.0% | yes |",

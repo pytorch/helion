@@ -1633,6 +1633,35 @@ class TestReduction(unittest.TestCase):
             row["status"], "round 1: stock Transformers: the stock kernel loaded from x"
         )
 
+    def test_below_stock(self) -> None:
+        # A reference engine below stock Transformers is listed for a look, in the summary
+        # and the markdown; none in the default run (the engine at 1.2x).
+        out = _run_dir(self, "llama31-8b-gguf", 3)
+        summary = reduction.reduce(out, out / "report")
+        self.assertEqual(summary["numbers"]["below_stock"], [])
+        self.assertIn(
+            "Reference engines below stock Transformers (each to be looked at before the "
+            "numbers are published): none.",
+            summary["markdown"],
+        )
+
+        def slow(rec: dict) -> dict:
+            rec["result"]["measurements"]["verify1"]["tps_median"] = 500.0
+            return rec
+
+        over = {
+            f"time-r{r}{s}-llamacpp": slow for r, s in ((1, "c"), (2, "b"), (3, "a"))
+        }
+        out = _run_dir(self, "llama31-8b-gguf", 3, **over)
+        summary = reduction.reduce(out, out / "report")
+        self.assertEqual(
+            [(r["label"], r["engine"]) for r in summary["numbers"]["below_stock"]],
+            [("verify1", "llama.cpp")],
+        )
+        self.assertIn(
+            "Llama-3.1-8B Q4_K_M verify1 llama.cpp 0.50x.", summary["markdown"]
+        )
+
     def test_foreign_effect(self) -> None:
         # Measurements whose timed window saw a foreign process above 80 % against the rest:
         # flagged when the medians differ by more than the range of the side with two rounds.

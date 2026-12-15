@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import contextlib
+import copy
 from functools import partial
 import hashlib
 import json
@@ -405,7 +406,10 @@ class Transformers:
 
     def verify(self, ids: list[int], depth: int, tokens: int) -> float:
         """One synchronized forward over ``tokens`` new tokens (the last position's logits)
-        against a cache of ``depth`` tokens, filled untimed as ``decode`` fills it."""
+        against a cache of ``depth`` tokens, filled untimed as ``decode`` fills it.  The same
+        forward runs once untimed first, on the filled cache, and the timed one on a copy of the
+        cache as the fill left it, so it starts on warm kernels and buffers, as a speculative
+        decoder's back-to-back verify steps do."""
         torch = self.torch
         with torch.inference_mode():
             cache = None
@@ -420,9 +424,11 @@ class Transformers:
                 )
                 cache = self._cache_of(out)
             x = torch.tensor([ids[depth : depth + tokens]], device="mps")
+            filled = copy.deepcopy(cache)
+            self.model(x, past_key_values=cache, use_cache=True, logits_to_keep=1)
             self.sync()
             t0 = time.perf_counter()
-            self.model(x, past_key_values=cache, use_cache=True, logits_to_keep=1)
+            self.model(x, past_key_values=filled, use_cache=True, logits_to_keep=1)
             self.sync()
             return time.perf_counter() - t0
 
@@ -887,15 +893,36 @@ class MlxLm:
         mx.eval(logits)
         return time.perf_counter() - t0
 
+    @staticmethod
+    def arrays_state(c: object) -> tuple[object, object, object]:
+        """A saved copy of an ArraysCache's state (Qwen3.5's gated delta net), whose arrays the
+        layers replace rather than write into.  Any other cache that cannot be trimmed (a
+        RotatingKVCache past its window) writes into its arrays: no rollback, so refused."""
+        from mlx_lm.models.cache import ArraysCache  # pyrefly: ignore[missing-import]
+
+        if not isinstance(c, ArraysCache):
+            raise TypeError(f"verify cannot roll back a {type(c).__name__}")
+        return list(c.cache), c.left_padding, c.lengths
+
     def verify(self, ids: list[int], depth: int, tokens: int) -> float:
         """One forward over ``tokens`` new tokens against a cache of ``depth`` tokens, filled
         untimed as ``decode`` fills it, evaluated for the last position's logits (mlx-lm's
         model computes its head over all ``tokens`` rows: memory-bound at these sizes, about
-        the cost of one)."""
+        the cost of one), after the same forward once untimed."""
         mx = self.mx
         cache = self.make_cache(self.model)
         self._fill(ids[:depth], cache)
         x = mx.array(ids[depth : depth + tokens])[None]
+        # The same forward once untimed, then the cache rolled back to ``depth``: a KV cache
+        # trimmed, as mlx-lm's speculative decoding trims it, other layers' state restored.
+        # No buffer-cache flush between them, so the timed forward starts warm.
+        saved = [None if c.is_trimmable() else self.arrays_state(c) for c in cache]
+        mx.eval(self.model(x, cache=cache)[:, -1, :])
+        for c, state in zip(cache, saved, strict=True):
+            if state is None:
+                c.trim(tokens)
+            else:
+                c.state = state
         mx.eval(x)
         t0 = time.perf_counter()
         logits = self.model(x, cache=cache)[:, -1, :]
