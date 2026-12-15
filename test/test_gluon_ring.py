@@ -1313,6 +1313,43 @@ class TestGluonRing(TestCase):
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
+    def test_a_computed_operand_takes_its_dtype(self) -> None:
+        """A bf16 operand the body computes (``torch.relu``, whose int32 zero
+        Triton promotes the value to fp32 with; the consumer casts) reaches the
+        MMA in its FX dtype, staged by the body or filled into its slot."""
+
+        @helion.kernel(static_shapes=True, backend="gluon")
+        def relu_mm(y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+            m, k = y.size()
+            _, n = z.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=y.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    a = torch.relu(y[tile_m, tile_k])
+                    acc = hl.dot(a, z[tile_k, tile_n], acc=acc)
+                out[tile_m, tile_n] = acc
+            return out
+
+        y = torch.randn([256, 512], device=DEVICE, dtype=torch.bfloat16)
+        z = torch.randn([512, 256], device=DEVICE, dtype=torch.bfloat16)
+        expected = torch.relu(y).float() @ z.float()
+        for issue, config in (
+            (
+                "_helion_ring.ring_fill(",
+                {**RING, "range_warp_specializes": [None, True]},
+            ),
+            ("_helion_gluon.stage(", {"num_warps": 4}),
+        ):
+            with self.subTest(issue=issue):
+                code, out = code_and_output(
+                    relu_mm, (y, z), block_sizes=[128, 128, 64], **config
+                )
+                self.assertIn(issue, code)
+                torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-3)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
     def test_filled_operand_between_other_steps(self) -> None:
         """Two plain dots step the MMA channel between the body's fills, at a
         depth of two: the body waits for the slot of each step it passes

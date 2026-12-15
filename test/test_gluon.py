@@ -90,6 +90,21 @@ def decayed_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def copied_decay_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            prev = acc
+            r = 1.0 / (torch.sum(torch.abs(acc), dim=1) * 0.001 + 1.0)
+            acc = torch.addmm(prev * r[:, None], x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def jagged_add(x: torch.Tensor, offsets: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.zeros_like(y)
     for tile in hl.tile(y.size(0)):
@@ -383,6 +398,28 @@ def scores_with_reversed_bias(
         dist = tile_m.index[:, None] + (n - 1) - keys[None, :]
         logits = scores + hl.load(bias, [tile_m.index[:, None], dist]).to(torch.float32)
         out[tile_m] = torch.sum(logits, dim=1)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def head_row_scores(
+    cache: torch.Tensor, slots: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """Each block's queries against the cache rows ``slots`` picks from head 1 of
+    a [rows, heads, dim] cache, the head index spread over the columns as
+    ``1 + cols * 0``: a register gather of whole rows straight into a dot."""
+    blocks = slots.size(0)
+    dim = hl.specialize(cache.size(2))
+    out = torch.empty(
+        [blocks, q.size(1), slots.size(1)], dtype=torch.float32, device=q.device
+    )
+    for tile_b in hl.tile(blocks, block_size=1):
+        cols = hl.arange(dim)
+        picked = slots[tile_b.begin, :]
+        keys = hl.load(cache, [picked[:, None], 1 + cols[None, :] * 0, cols[None, :]])
+        out[tile_b.begin, :, :] = hl.dot(
+            q[tile_b.begin, :, :], keys.T, out_dtype=torch.float32
+        )
     return out
 
 
@@ -811,6 +848,26 @@ class TestGluon(TestCase):
         if torch.cuda.get_device_capability() == (10, 3):
             self.assertNotRegex(asm["ptx"], r"redux\.sync\.max[.a-zA-Z]*\.f32")
 
+    def test_gathered_rows_load_sixteen_bytes(self) -> None:
+        # The head index spread over the columns (1 + cols * 0) is constant along
+        # them, as in Triton's axis info, so the gather loads each row's 256
+        # contiguous bf16 16 bytes a thread, not one element at a time.
+        cache = torch.randn(512, 2, 256, device=DEVICE, dtype=torch.bfloat16)
+        slots = torch.randint(0, 512, (4, 64), device=DEVICE, dtype=torch.int32)
+        q = torch.randn(4, 64, 256, device=DEVICE, dtype=torch.bfloat16)
+        asm, out = _asm(head_row_scores, (cache, slots, q), num_stages=1)
+        layouts = dict(re.findall(r"^(#\w+) = (.*)$", asm["ttgir"], re.MULTILINE))
+        gathers = re.findall(
+            r"tt\.load .*tensor<64x256x!tt\.ptr<bf16>, (#\w+)>", asm["ttgir"]
+        )
+        self.assertTrue(gathers)
+        for layout in gathers:
+            self.assertIn("sizePerThread = [1, 8]", layouts[layout])
+        keys = cache[slots.long(), 1].float()
+        torch.testing.assert_close(
+            out, q.float() @ keys.transpose(1, 2), rtol=1e-3, atol=1e-2
+        )
+
     def test_gather_takes_its_neighbours_width(self) -> None:
         # As Triton's coalesce, the gathers (one element per thread on their own)
         # load in the vector layout of the tile's load and store beside them:
@@ -959,6 +1016,14 @@ class TestGluon(TestCase):
         expected = torch.zeros(128, 64, device=DEVICE)
         for k in range(0, 256, 64):
             expected = expected * 0.5 + x[:, k : k + 64].float() @ y[k : k + 64].float()
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        # Not when a copy of it made ahead of its first read feeds the rescale
+        # (the copy would keep the loop's first value).
+        code, out = code_and_output(copied_decay_mm, (x, y), block_sizes=[128, 64, 64])
+        expected = torch.zeros(128, 64, device=DEVICE)
+        for k in range(0, 256, 64):
+            r = 1.0 / (expected.abs().sum(1, keepdim=True) * 0.001 + 1.0)
+            expected = expected * r + x[:, k : k + 64].float() @ y[k : k + 64].float()
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
     def test_invariant_copies_ahead_of_the_loop(self) -> None:

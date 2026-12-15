@@ -236,6 +236,8 @@ def _carried_in_tmem(
             or uses[-1] is not get
             or any(body.index(u) > body.index(puts[0]) for u in uses[:-1])
             or len(read := _names(uses[0]) & chain) != 1
+            # (A copy made ahead of the read would keep the first value.)
+            or any(_names(u) & chain - read for u in uses[:-1])
             or sum(1 for st in body if target.id in _stored_names([st])) != 1
         ):
             continue
