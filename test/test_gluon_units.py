@@ -2674,69 +2674,6 @@ class TestWorkerRegisters(TestCase):
             ):
                 spec.normalize({"worker_registers": wrong})
 
-    def test_producer_warps_normalize(self) -> None:
-        """``producer_warps``: a power of two from 1 to 8, searched; 2 (the
-        default) is no entry; an entry on a config that lowers no ring refuses
-        it (a search's is dropped)."""
-        args = (
-            torch.empty([4096, 192], dtype=torch.bfloat16),
-            torch.empty([300, 128], dtype=torch.int32),
-            torch.empty([300, 16, 192], dtype=torch.bfloat16),
-        )
-        with gluon_cpu_codegen():
-            spec = gathered_attention.bind(args).config_spec
-        self.assertIn("producer_warps", {d.name for d in spec.iter_search_dimensions()})
-        ring = {**_RING, "block_sizes": [], "range_warp_specializes": [True]}
-        config = {**ring, "producer_warps": 2}
-        spec.normalize(config)
-        self.assertNotIn("producer_warps", config)
-        self.assertNotIn("producer_warps", spec.default_config().config)
-        for wrong in (0, 3, 16, "4"):
-            with (
-                self.subTest(producer_warps=wrong),
-                self.assertRaises(helion.exc.InvalidConfig),
-            ):
-                spec.normalize({**ring, "producer_warps": wrong})
-        for plain in ({**ring, "num_stages": 1}, {**ring, "indexing": "pointer"}):
-            with self.assertRaises(helion.exc.InvalidConfig):
-                spec.normalize({**plain, "producer_warps": 4})
-            fixed = {**plain, "producer_warps": 4}
-            spec.normalize(fixed, _fix_invalid=True)
-            self.assertNotIn("producer_warps", fixed)
-
-    @skipIfRefEager("reads compiler state, which ref mode does not build")
-    def test_producer_warps_set_every_producer(self) -> None:
-        """``producer_warps`` sets every ring producer partition's warps (here
-        the row gathers' producer, 2 by default), never the body's
-        (``num_warps``)."""
-        args = (
-            torch.empty([4096, 192], dtype=torch.bfloat16),
-            torch.empty([300, 128], dtype=torch.int32),
-            torch.empty([300, 16, 192], dtype=torch.bfloat16),
-        )
-        with gluon_cpu_codegen():
-            bound = gathered_attention.bind(args)
-            indexing = [
-                "tensor_descriptor" if f.tensor_name in ("cache", "q") else "pointer"
-                for f in bound.config_spec.memory_op_facts
-            ]
-            config = {
-                **_RING,
-                "block_sizes": [],
-                "num_warps": 4,
-                "num_stages": 3,
-                "range_warp_specializes": [True],
-                "indexing": indexing,
-            }
-            for warps in (None, 1, 4, 8):
-                extra = {} if warps is None else {"producer_warps": warps}
-                code = bound.to_triton_code(helion.Config(**config, **extra))
-                with self.subTest(producer_warps=warps):
-                    self.assertRegex(
-                        code, rf"warp_specialize\(.*\], \[{warps or 2}\], \["
-                    )
-                    self.assertIn("num_warps=4", code)
-
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_worker_registers_reach_their_partitions(self) -> None:
         """``worker_registers`` sets the workers' budgets, one per worker in the

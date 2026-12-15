@@ -1264,14 +1264,10 @@ def _thread_slots(df: DeviceFunction, ctas: int, workers: int) -> None:
     device = CompileEnvironment.current().device
     slots = torch.cuda.get_device_properties(device).max_threads_per_multi_processor
     if warps > 32 or 32 * ctas * warps > slots:
-        reason = (
-            f"{ctas} CTAs a SM of {32 * warps} threads exceed a CTA's 32 warps "
-            "or the SM's thread slots"
+        raise RingFallback(
+            f"the ring: {ctas} CTAs a SM of {32 * warps} threads exceed a CTA's "
+            "32 warps or the SM's thread slots"
         )
-        if "producer_warps" in df.config.config:
-            # (The config's warps: out of resources, never cut.)
-            raise exc.InvalidConfig(f"producer_warps: {reason}")
-        raise RingFallback(f"the ring: {reason}")
 
 
 @dataclasses.dataclass
@@ -1343,12 +1339,6 @@ class _Region:
         )
         if body < MIN_REGISTERS:
             # Triton's AllocateWarpGroups would drop every setmaxnreg silently.
-            if manual is None and "producer_warps" in df.config.config:
-                raise exc.InvalidConfig(
-                    f"producer_warps leaves the body {body} registers a thread, "
-                    f"below setmaxnreg's minimum of {MIN_REGISTERS} ({ctas} CTAs "
-                    "a SM)"
-                )
             if manual is not None:
                 raise exc.InvalidConfig(
                     f"worker_registers {manual} leave the body "
@@ -3488,12 +3478,6 @@ class RingLowering:
         pace = int(_UNGATED in group_puts and _GATED in group_puts)
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
-        producer_warps = cast("int | None", df.config.config.get("producer_warps"))
-        if producer_warps is not None and not any(s.puts for _, s in slices):
-            raise exc.InvalidConfig(
-                f"producer_warps={producer_warps} sets a Gluon ring's producer "
-                "warps, but this kernel's ring has no producer"
-            )
         tensors: list[bool] = []  # (each computes tensor values: _floor)
         # Every partition but the body slices one order of the MMA side (C5).
         # A step's bytes name its dot in every group: a group without operands
@@ -3546,19 +3530,13 @@ class RingLowering:
                         if _channel("step", c) in stepped
                     ],
                 )
-            # Warps: producers 2, an MMA side storing scales 4, scalar-only 1;
-            # every producer ``producer_warps`` where the config sets it (a
-            # warp issues its loads one after another: a row gather's rows'
-            # messages, Triton's lowering).
+            # Warps: producers 2, an MMA side storing scales 4, scalar-only 1.
             stores = body_slice.puts is None and self.mma_tensors
             tensors.append(_computes_tensors(partition_body))
             warps = 4 if stores else 2
             if not (stores or tensors[-1]):
                 warps = 1
-            warps = min(df.config.num_warps, warps)
-            if body_slice.puts and producer_warps is not None:
-                warps = producer_warps
-            workers.append((warps, stores))
+            workers.append((min(df.config.num_warps, warps), stores))
             partitions.append(_function(f"{name}_{suffix}", body.args, partition_body))
         if transports := dsmem_transports(df):
             # A dsmem send lays its tile over ``num_warps`` warps (C3,
@@ -6702,7 +6680,6 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
                 "worker budgets",
                 bool(config.get("worker_registers")),
             ),
-            ("producer_warps", "producer warps", "producer_warps" in config),
             (_TAIL_KEY, "K loops' tails", any(tails)),
             (
                 "cross_loop_claim_groups",
