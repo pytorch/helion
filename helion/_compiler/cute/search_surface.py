@@ -1489,6 +1489,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 prologue_side_2d_sides=tuple(
                     p.side for p in candidate.operands.all_prologues for _s in p.side_2d
                 ),
+                prologue_has_k_vecs=(
+                    bool(prologue.k_vecs) if prologue is not None else False
+                ),
                 a_prologue_k_vec_count=(
                     tmem_a_kvec_tma_eligible_count(
                         env,

@@ -639,6 +639,7 @@ def _build_prologue_tma_lines(
     merge_k_dims: tuple[int, int] | None = None,
     src_override: str = "",
     tmem_a_mcast_cluster_vmnk: str = "",
+    sw128_mn8: bool = False,
 ) -> tuple[str, ...]:
     """Emit unified host-wrapper TensorMap lines for one operand-A or operand-B
     prologue tensor (primary raw or side-2D) across ``inplace``/``sw128`` and
@@ -671,20 +672,40 @@ def _build_prologue_tma_lines(
         else (bn // 2 if use_2cta_instrs else bn)
     )
     if mode == "compact_tma":
-        if mn_major:
+        if mn_major and sw128_mn8:
+            raw_layout = (
+                "cute.make_composed_layout("
+                "cute.make_swizzle(3, 4, 3), 0, "
+                f"cute.make_layout(({bk_raw}, {cta_mn}), stride=({cta_mn}, 1)))"
+            )
+            tiler = f"({bk_raw}, {cta_mn})"
+        elif mn_major:
             raw_layout = f"cute.make_layout(({bk_raw}, {cta_mn}), stride=({cta_mn}, 1))"
             tiler = f"({bk_raw}, {cta_mn})"
         else:
             raw_layout = f"cute.make_layout(({cta_mn}, {bk_raw}), stride=({bk_raw}, 1))"
             tiler = f"({cta_mn}, {bk_raw})"
+        if sw128_mn8 and tmem_a_mcast_cluster_vmnk:
+            copy_op_c = (
+                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SMulticastOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+            )
+            mcast_kw = (
+                f", num_multicast=cute.size({tmem_a_mcast_cluster_vmnk}, mode=[2])"
+            )
+        else:
+            copy_op_c = (
+                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+            )
+            mcast_kw = ""
         setup.extend(
             (
                 f"    {atom_name}_raw_layout = {raw_layout}",
                 (
                     f"    {atom_name}, {tensor_name} = cute.nvgpu.cpasync.make_tiled_tma_atom("
-                    "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
-                    "cute.nvgpu.tcgen05.CtaGroup.ONE), "
-                    f"{src}, {atom_name}_raw_layout, {tiler})"
+                    f"{copy_op_c}"
+                    f"{src}, {atom_name}_raw_layout, {tiler}{mcast_kw})"
                 ),
             )
         )
@@ -1024,6 +1045,14 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and prologue_side == "A"
         and prologue_raw_mode in ("ldg", "compact_tma")
         and prologue_raw_major != "mn"
+        and not prologue_is_packed_int4
+    )
+    a_tmem_mn8_raw = (
+        a_source_tmem
+        and prologue_side == "A"
+        and prologue_raw_mode == "compact_tma"
+        and prologue_raw_major == "mn"
+        and prologue_raw_dtype in ("cutlass.Int8", "cutlass.Float8E4M3FN")
         and not prologue_is_packed_int4
     )
     a_no_tma = a_cp_async or (
@@ -1576,6 +1605,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 merge_k_dims=prologue_raw_merge_k_dims,
                 src_override=(lhs_tma if prologue_raw_mode == "tma_shifted" else ""),
                 tmem_a_mcast_cluster_vmnk=tmem_a_mcast_vmnk,
+                sw128_mn8=a_tmem_mn8_raw,
             ),
         )
     else:

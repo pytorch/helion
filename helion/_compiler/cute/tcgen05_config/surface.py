@@ -1795,6 +1795,7 @@ def tmem_a_state_eligible(state: CuteTcgen05Config) -> bool:
     return tmem_a_prologue_eligible(
         prologue_side=state.prologue_side,
         prologue_raw_mode=state.prologue_raw_mode,
+        prologue_raw_itemsize=state.prologue_raw_itemsize,
         prologue_is_mn_major=state.prologue_is_mn_major,
         has_side_2d=bool(state.prologue_side_2d_modes),
         prologue_is_batched=state.prologue_is_batched,
@@ -1803,6 +1804,8 @@ def tmem_a_state_eligible(state: CuteTcgen05Config) -> bool:
         has_side_store=state.prologue_has_side_store,
         is_packed_int4=state.prologue_is_packed_int4,
         primary_tma_aligned=state.prologue_primary_tma_aligned,
+        input_is_bf16=state.matmul_input_dtype is torch.bfloat16,
+        has_k_vecs=state.prologue_has_k_vecs,
     )
 
 
