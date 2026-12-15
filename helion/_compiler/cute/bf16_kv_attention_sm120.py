@@ -66,6 +66,14 @@ own.  The scales and offsets views are not
 launch operands, so a caller that lowers the call into a graph (ExecuTorch) computes no dtype view there.
 ``q4_kv_attention_sm120.plan_q4_kv_attention_sm120`` is that plan.
 
+It serves a global layer's NVFP4 pool the same way (``kv_format`` ``KV_FORMAT_NVFP4``):
+``helion._testing.nvfp4_pool_attention.nvfp4_pool_prefill_attention`` decodes each tile from ``uint8 [LK, C, Hkv,
+D/2 + D/16]`` rows, D/2 bytes of E2M1 codes then D/16 E4M3 scales (``nvfp4_pool_proof.decoded_tile``, proved by
+``_Nvfp4Proof``); the match has the codes views as ``k`` and ``v`` and the float8_e4m3fn scales views as ``ks`` and
+``vs``; the launch reads each row's scales 64 bytes past its codes, in 8-byte packets (a row's kv heads lie 72 bytes
+apart), and the host code checks the four views (``checked_nvfp4_kv_views``).
+``nvfp4_pool_attention_sm120.plan_nvfp4_pool_attention_sm120`` is that plan.
+
 The caller keeps the positions below 2^30, ``col`` in ``[0, C)``, every segment's rows ``[q_start, q_start + q_len)``
 within ``[0, Lq)`` and disjoint from the others' (``sdpa_varlen``'s contract: the runtime writes such a ``seq_info``).
 Other shapes, and other spellings of the source, are not proved (the generic lowering does not compile this kernel).
@@ -100,6 +108,11 @@ from ..device_ir import RootGraphInfo
 from ..host_function import HostFunction
 from .analysis.match_common import MatchFailure
 from .bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
+from .bf16_kv_attention_config import KV_FORMAT_BF16
+from .bf16_kv_attention_config import KV_FORMAT_NVFP4
+from .bf16_kv_attention_config import KV_FORMAT_Q4_GS32_ZPF16
+from .bf16_kv_attention_config import NVFP4_ROW_BYTES
+from .bf16_kv_attention_config import NVFP4_SCALES_BYTES
 from .bf16_kv_attention_config import Q4_PAIRS_BYTES
 from .bf16_kv_attention_config import Q4_ROW_BYTES
 from .bf16_kv_attention_config import bf16_kv_attention_knobs
@@ -115,6 +128,7 @@ from .kv_attention_proof import commuted
 from .kv_attention_proof import contiguous
 from .kv_attention_proof import kv_attention_candidate
 from .kv_attention_proof import private_outputs
+from .nvfp4_pool_proof import decoded_tile as nvfp4_decoded_tile
 from .q4_gs32_zpf16_proof import decoded_tile
 from .state import cute_codegen_state
 from .state import cute_env_state
@@ -137,11 +151,15 @@ _aten = torch.ops.aten
 BF16_KV_ATTENTION_KIND = "bf16_kv_attention_sm120"
 _ROLES = ("k", "v", "q", "info", "out")
 # Host tensors of the q4_gs32_zpf16 pool's spelling (``q4_kv_attention_sm120``): the codes, scales and offsets views of
-# the K and V storage in place of the BF16 pool's K and V.
-# ``Bf16KvAttentionMatch.kv_format``: the pool's storage format.
-KV_FORMAT_BF16 = 0
-KV_FORMAT_Q4_GS32_ZPF16 = 1
+# the K and V storage in place of the BF16 pool's K and V; and of the NVFP4 pool's (``nvfp4_pool_attention_sm120``):
+# the codes and scales views.  ``Bf16KvAttentionMatch.kv_format`` (``KV_FORMAT_*``): the pool's storage format.
 _Q4_ROLES = ("kc", "ks", "ko", "vc", "vs", "vo", "q", "info", "out")
+_NVFP4_ROLES = ("kc", "ks", "vc", "vs", "q", "info", "out")
+# The views each packed format's spelling takes beside the codes views, per side.
+_SIDE_ROLES = {
+    KV_FORMAT_Q4_GS32_ZPF16: ("ks", "ko", "vs", "vo"),
+    KV_FORMAT_NVFP4: ("ks", "vs"),
+}
 # The roles the runtime writes (``_private_outputs``).
 _OUTPUT_ROLES = ("out",)
 _HEAD_DIM = 128
@@ -306,6 +324,37 @@ def _prove_q4_source(device_ir: DeviceIR) -> _Q4Proof:
     return proof
 
 
+class _Nvfp4Proof(_Proof):
+    """The BF16-KV pool attention source's proof with the K and V tiles decoded from NVFP4 rows: the codes and the
+    block scales loaded at the K tile's pool row ``key * C + col`` (a global layer's flat history only)."""
+
+    def decoded(self, value: object, roles: tuple[str, str], what: str) -> None:
+        """``value = nvfp4_tile(<codes>[row, kvh, :], <scales>[row, kvh, :], BN, D)`` with the roles' tensors, at the K
+        tile's row (set by the K tile's codes)."""
+        loads = nvfp4_decoded_tile(value, self.block, _HEAD_DIM, what)
+        if self.row is None:
+            self.row, self.head = self.pool_row(loads.codes.args[1], what)
+        for load, role in zip(loads, roles, strict=True):
+            self.load(load, role, [self.row, self.head, ALL], what)
+
+    def key_tile(self, value: object, what: str) -> None:
+        """``value`` is the K tile decoded at its pool row."""
+        self.decoded(value, ("kc", "ks"), what)
+
+    def value_tile(self, value: object, what: str) -> None:
+        """``value`` is the V tile decoded at the K tile's row."""
+        self.decoded(value, ("vc", "vs"), what)
+
+
+def _prove_nvfp4_source(device_ir: DeviceIR) -> _Nvfp4Proof:
+    """The proof of ``nvfp4_pool_prefill_attention`` in ``device_ir``, op for op as it spells it; raises
+    ``MatchFailure`` naming the value that differs.  The source serves a global layer only."""
+    proof = _Nvfp4Proof(device_ir)
+    if proof.prove(device_ir):
+        raise MatchFailure("an NVFP4 pool with a window")
+    return proof
+
+
 def _aligned_offsets(
     steps: Mapping[sympy.Basic, int], prefix: str
 ) -> dict[sympy.Basic, sympy.Expr]:
@@ -404,6 +453,49 @@ def _input_offsets_free(
     return _offset_guards_hold_when_aligned(env.shape_env, env.specialized_vars, steps)
 
 
+# A view the source takes of a packed storage: (dtype, shape, strides, byte offset from the storage's start).
+_PackedView = tuple[torch.dtype, tuple[int, ...], tuple[int, ...], int]
+
+
+def _packed_views(
+    kv_format: int, lk: int, columns: int, hkv: int
+) -> tuple[int, tuple[dict[str, _PackedView], ...]]:
+    """A packed format's row bytes and, per side (K, then V), each view the source takes of the storage: role ->
+    (dtype, shape, strides, byte offset from the storage's start)."""
+    rows = lk * columns
+    if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
+        width = Q4_ROW_BYTES
+        pairs = (
+            torch.float16,
+            (rows, hkv, _HEAD_DIM // 32),
+            (hkv * width // 2, width // 2, 2),
+        )
+        q4_sides: tuple[dict[str, _PackedView], ...] = tuple(
+            {
+                codes: (
+                    torch.uint8,
+                    (rows, hkv, _HEAD_DIM // 2),
+                    (hkv * width, width, 1),
+                    0,
+                ),
+                scales: (*pairs, Q4_PAIRS_BYTES),
+                offsets: (*pairs, Q4_PAIRS_BYTES + 2),
+            }
+            for codes, scales, offsets in (("kc", "ks", "ko"), ("vc", "vs", "vo"))
+        )
+        return width, q4_sides
+    assert kv_format == KV_FORMAT_NVFP4
+    width = NVFP4_ROW_BYTES
+    nvfp4_sides: tuple[dict[str, _PackedView], ...] = tuple(
+        {
+            codes: (torch.uint8, (rows, hkv, _HEAD_DIM // 2), (hkv * width, width, 1), 0),
+            scales: (torch.float8_e4m3fn, (rows, hkv, _HEAD_DIM // 16), (hkv * width, width, 1), NVFP4_SCALES_BYTES),
+        }
+        for codes, scales in (("kc", "ks"), ("vc", "vs"))
+    )  # fmt: skip
+    return width, nvfp4_sides
+
+
 def _q4_layout_holds(
     t: dict[str, torch.Tensor],
     resolve: Callable[[object], int | None],
@@ -411,19 +503,23 @@ def _q4_layout_holds(
     lk: int,
     columns: int,
     hkv: int,
+    kv_format: int,
 ) -> bool:
-    """The roles' views are the source's views of two q4_gs32_zpf16 storage inputs ``uint8 [LK, C, Hkv, D/2 + D/8]``
-    (dense): per side, its codes ``[LK * C, Hkv, D/2]`` at the rows' first byte, and its groups' scales and offsets
-    ``[LK * C, Hkv, D/32]`` fp16 at the rows' bytes ``D/2 + 4g`` and ``D/2 + 4g + 2``, none of them a lazily negated
-    view.  The launch reads the codes view's rows and each row's pairs 64 bytes past its codes; the host code checks, in
-    every call, that the scales and offsets views start there (``_check_q4_kv_views_in_host_code``)."""
-    width = Q4_ROW_BYTES
+    """The roles' views are the source's views of two packed storage inputs (dense), none of them a lazily negated
+    view: for q4_gs32_zpf16, ``uint8 [LK, C, Hkv, D/2 + D/8]`` storage, per side its codes ``[LK * C, Hkv, D/2]`` at the
+    rows' first byte and its groups' scales and offsets ``[LK * C, Hkv, D/32]`` fp16 at the rows' bytes ``D/2 + 4g``
+    and ``D/2 + 4g + 2``; for NVFP4, ``uint8 [LK, C, Hkv, D/2 + D/16]`` storage, per side its codes at the rows' first
+    byte and its block scales ``[LK * C, Hkv, D/16]`` float8_e4m3fn at the rows' bytes ``D/2 + b``.  The launch reads
+    the codes view's rows and each row's pairs or scales 64 bytes past its codes; the host code checks, in every call,
+    that the other views start there (``_check_q4_kv_views_in_host_code``)."""
+    width, sides = _packed_views(kv_format, lk, columns, hkv)
     if not _input_offsets_free(t, input_of):
         log.debug("the trace limits an input's storage offset")
         return False
-    for codes, scales, offsets in (("kc", "ks", "ko"), ("vc", "vs", "vo")):
+    for expected in sides:
+        codes = next(iter(expected))
         base = input_of(t[codes])
-        if base is None or any(input_of(t[r]) is not base for r in (scales, offsets)):
+        if base is None or any(input_of(t[r]) is not base for r in expected):
             log.debug("the %s views are not of one storage input", codes)
             return False
         if (
@@ -438,13 +534,6 @@ def _q4_layout_holds(
                 width,
             )
             return False
-        expected = {
-            codes: (torch.uint8, (lk * columns, hkv, _HEAD_DIM // 2), (hkv * width, width, 1), 0),
-            scales: (torch.float16, (lk * columns, hkv, _HEAD_DIM // 32), (hkv * width // 2, width // 2, 2),
-                     Q4_PAIRS_BYTES),
-            offsets: (torch.float16, (lk * columns, hkv, _HEAD_DIM // 32), (hkv * width // 2, width // 2, 2),
-                      Q4_PAIRS_BYTES + 2),
-        }  # fmt: skip
         for role, (dtype, shape, stride, offset) in expected.items():
             x = t[role]
             if (
@@ -480,11 +569,13 @@ class Bf16KvAttentionMatch:
     # the segmented spelling: every row of ``seq_info`` a segment of rows ``[q_start, q_start + q_len)``; else the
     # first row only, a segment that starts at row 0 and whose launch also writes the rows past it (zeros)
     segmented: bool
-    # the storage: KV_FORMAT_BF16 (``k`` / ``v`` the pool views above) or KV_FORMAT_Q4_GS32_ZPF16
-    # (``q4_kv_attention_sm120``: ``k`` / ``v`` the codes views ``uint8 [LK * C, Hkv, D/2]`` of the packed storage)
+    # the storage: KV_FORMAT_BF16 (``k`` / ``v`` the pool views above), KV_FORMAT_Q4_GS32_ZPF16
+    # (``q4_kv_attention_sm120``) or KV_FORMAT_NVFP4 (``nvfp4_pool_attention_sm120``): for the packed formats ``k`` /
+    # ``v`` the codes views ``uint8 [LK * C, Hkv, D/2]`` of the packed storage
     kv_format: int = 0
-    # q4_gs32_zpf16: the scales and offsets views ``float16 [LK * C, Hkv, D/32]`` of the K and V storage, which the
-    # host code checks against the codes views (not launch operands)
+    # the views the host code checks against the codes views (not launch operands): q4_gs32_zpf16's scales and offsets
+    # ``float16 [LK * C, Hkv, D/32]``; NVFP4's scales ``float8_e4m3fn [LK * C, Hkv, D/16]`` (``ks``, ``vs``; no
+    # offsets)
     ks: torch.Tensor | None = None
     ko: torch.Tensor | None = None
     vs: torch.Tensor | None = None
@@ -505,32 +596,37 @@ def match_bf16_kv_attention_sm120(
     env = CompileEnvironment.current()
     if not kv_attention_candidate(device_ir):
         return None
-    q4 = False
+    kv_format = KV_FORMAT_BF16
     roles: tuple[str, ...] = _ROLES
     try:
         proof, sliding = _prove_source(device_ir)
     except MatchFailure as error:
-        # the q4_gs32_zpf16 pool's spelling of the source (``q4_kv_attention_sm120``)
-        try:
-            proof, sliding, q4, roles = (
-                _prove_q4_source(device_ir),
-                False,
-                True,
-                _Q4_ROLES,
-            )
-        except MatchFailure as q4_error:
-            log.debug(
-                "not the BF16-KV attention source: %s; nor its q4_gs32_zpf16 spelling: %s",
-                error,
-                q4_error,
-            )
+        # the packed pools' spellings of the source (``q4_kv_attention_sm120``, ``nvfp4_pool_attention_sm120``)
+        failures = [f"not the BF16-KV attention source: {error}"]
+        proved = None
+        for fmt, prove, fmt_roles in (
+            (KV_FORMAT_Q4_GS32_ZPF16, _prove_q4_source, _Q4_ROLES),
+            (KV_FORMAT_NVFP4, _prove_nvfp4_source, _NVFP4_ROLES),
+        ):
+            try:
+                proved = prove(device_ir), fmt, fmt_roles
+                break
+            except MatchFailure as packed_error:
+                failures.append(
+                    f"nor its {'q4_gs32_zpf16' if fmt == KV_FORMAT_Q4_GS32_ZPF16 else 'NVFP4'} spelling: {packed_error}"
+                )
+        if proved is None:
+            log.debug("; ".join(failures))
             return None
+        packed_proof, kv_format, roles = proved
+        proof, sliding = packed_proof, False
+    packed = kv_format != KV_FORMAT_BF16
+    q4 = kv_format == KV_FORMAT_Q4_GS32_ZPF16
     assert set(proof.tensors) == set(roles) and proof.scale is not None
     scale = proof.scale if isinstance(proof.scale, float) else proof.scale.meta["val"]
     t = {role: cast("torch.Tensor", proof.tensors[role].meta["val"]) for role in roles}
-    if q4:
-        # the launch reads the packed rows from the codes views; the host code checks the scales and offsets views
-        # against them
+    if packed:
+        # the launch reads the packed rows from the codes views; the host code checks the other views against them
         t["k"], t["v"] = t["kc"], t["vc"]
     resolve = _metadata_resolver(env)
 
@@ -551,7 +647,9 @@ def match_bf16_kv_attention_sm120(
     if not env.settings.static_shapes and (
         isinstance(lq_dim, torch.SymInt) or (isinstance(lq_dim, int) and lq_dim >= 1)
     ):
-        dynamic = _runtime_length_holds(env, t, resolve, lq_dim, extra_groups, q4)
+        dynamic = _runtime_length_holds(
+            env, t, resolve, lq_dim, extra_groups, _SIDE_ROLES.get(kv_format, ())
+        )
         if not dynamic and isinstance(lq_dim, torch.SymInt):
             return None
     if dynamic:
@@ -577,7 +675,7 @@ def match_bf16_kv_attention_sm120(
     if lk <= 0 or columns <= 0 or lk * columns >= _MAX_POOL_ROWS:
         return None
     if shape(t["info"]) != (segments, 4) or (
-        not q4
+        not packed
         and (
             shape(t["k"]) != (lk * columns, hkv, d)
             or shape(t["v"]) != (lk * columns, hkv, d)
@@ -587,17 +685,17 @@ def match_bf16_kv_attention_sm120(
         return None
     dtypes = {"k": torch.bfloat16, "v": torch.bfloat16, "q": torch.bfloat16, "out": torch.bfloat16,
               "info": torch.int32}  # fmt: skip
-    if any(t[r].dtype != dtypes[r] for r in dtypes if not (q4 and r in ("k", "v"))):
+    if any(t[r].dtype != dtypes[r] for r in dtypes if not (packed and r in ("k", "v"))):
         log.debug("tensor dtypes differ")
         return None
-    if q4 and not _q4_layout_holds(
-        t, resolve, lambda x: _input_of(env, x), lk, columns, hkv
+    if packed and not _q4_layout_holds(
+        t, resolve, lambda x: _input_of(env, x), lk, columns, hkv, kv_format
     ):
         log.debug(
-            "the q4_gs32_zpf16 views are not the source's views of two packed storage inputs"
+            "the packed views are not the source's views of two packed storage inputs"
         )
         return None
-    dense = ("q", "info", "out") if q4 else ("q", "k", "v", "info", "out")
+    dense = ("q", "info", "out") if packed else ("q", "k", "v", "info", "out")
     if lq is not None and not all(contiguous(t[r], resolve) for r in dense):
         log.debug("non-contiguous tensor")
         return None
@@ -619,6 +717,10 @@ def match_bf16_kv_attention_sm120(
         return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
                                     lq, segments, segmented, KV_FORMAT_Q4_GS32_ZPF16, t["ks"], t["ko"], t["vs"],
                                     t["vo"])  # fmt: skip
+    if packed:
+        return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
+                                    lq, segments, segmented, KV_FORMAT_NVFP4, t["ks"], None, t["vs"],
+                                    None)  # fmt: skip
     return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
                                 lq, segments, segmented)  # fmt: skip
 
@@ -673,7 +775,7 @@ def _runtime_length_holds(
     resolve: Callable[[object], int | None],
     lq_dim: int | torch.SymInt,
     extra_groups: int = 0,
-    q4: bool = False,
+    side_roles: tuple[str, ...] = (),
 ) -> bool:
     """The runtime-length launch serves the binding: the query's and the output's dims but the length keyed and
     equal, the output's length the query's, int32 indexing, and the layouts the launch bakes in keyed
@@ -706,14 +808,14 @@ def _runtime_length_holds(
             "a runtime query length needs int32 indexing within the launch's grid X"
         )
         return False
-    return _dynamic_layout_keyed(env, t, resolve, q4)
+    return _dynamic_layout_keyed(env, t, resolve, side_roles)
 
 
 def _dynamic_layout_keyed(
     env: CompileEnvironment,
     t: Mapping[str, torch.Tensor],
     resolve: Callable[[object], int | None],
-    q4: bool = False,
+    side_roles: tuple[str, ...] = (),
 ) -> bool:
     """A runtime-length binding's layouts: what the launch bakes in holds in every call the binding serves.
 
@@ -734,20 +836,19 @@ def _dynamic_layout_keyed(
             or not all(_keyed(env, s) for s in base.shape)
             or any(env.known_stride(base, i) is None for i in range(base.dim()))
             or not all(_keyed(env, s) for s in (*t[role].shape, *t[role].stride()))
-            # q4_gs32_zpf16's K and V are codes views (``_q4_layout_holds`` proves their layout)
-            or not ((q4 and role != "info") or contiguous(t[role], resolve))
+            # a packed pool's K and V are codes views (``_q4_layout_holds`` proves their layout)
+            or not ((side_roles and role != "info") or contiguous(t[role], resolve))
         ):
             log.debug("the %s layout is not keyed in every call", role)
             return False
-    if q4 and not all(
+    if not all(
         _keyed(env, s)
-        for role in ("ks", "ko", "vs", "vo")
+        for role in side_roles
         for s in (*t[role].shape, *t[role].stride())
     ):
-        # the launch reads the pairs at the strides of the codes rows; only each view's start is checked per call
-        log.debug(
-            "the q4_gs32_zpf16 scales and offsets layouts are not keyed in every call"
-        )
+        # the launch reads the pairs or scales at the strides of the codes rows; only each view's start is checked per
+        # call
+        log.debug("the packed pool's other views' layouts are not keyed in every call")
         return False
     q = _input_of(env, t["q"])
     if (
@@ -812,9 +913,7 @@ def expose_bf16_kv_attention_sm120(device_ir: DeviceIR) -> bool:
     if match is None:
         return False
     env.config_spec.cute_bf16_kv_attention_available = True
-    env.config_spec.cute_bf16_kv_attention_q4 = (
-        match.kv_format == KV_FORMAT_Q4_GS32_ZPF16
-    )
+    env.config_spec.cute_bf16_kv_attention_kv_format = match.kv_format
     return True
 
 
@@ -858,9 +957,7 @@ def plan_bf16_kv_attention_sm120(
     if len(roots) != 1:
         return None
     # the config's knobs, and those it omits as normalization fills them (it drops the ones it did not receive)
-    knobs = bf16_kv_attention_knobs(
-        df.config, q4=match.kv_format == KV_FORMAT_Q4_GS32_ZPF16
-    )
+    knobs = bf16_kv_attention_knobs(df.config, kv_format=match.kv_format)
     return Bf16KvAttentionPlan(
         roots[0].graph_id,
         match,
@@ -876,28 +973,37 @@ def plan_bf16_kv_attention_sm120(
 def _check_q4_kv_views_in_host_code(
     df: DeviceFunction, m: Bf16KvAttentionMatch
 ) -> dict[str, str]:
-    """Have the host code check the six q4_gs32_zpf16 views before every launch and launch on the codes views it
+    """Have the host code check the packed storage's views before every launch and launch on the codes views it
     returns, an under-aligned storage's staged copy among them, in host variables of the compiler's own, named clear of
-    the source's names (the source's variables keep their values): ``_helion_q4_kc, _helion_q4_vc =
-    _helion_q4_kv_check(kc, ks, ko, vc, vs, vo, rows, hkv)``, the generated module importing
-    ``helion.runtime.cute.q4_kv_views.checked_q4_kv_views`` once as ``_helion_q4_kv_check`` (also a name clear of the
-    source's, the kernel's own included).  The scales and offsets views are not launch operands: a caller that lowers
-    the call into a graph computes every operand there, and their float16 view of uint8 storage is a dtype view
-    ExecuTorch's AOTInductor can only emit as a fallback kernel its shims lack.  Returns the host variables of the K
-    and V launch operands by role."""
-    assert (
-        m.ks is not None and m.ko is not None and m.vs is not None and m.vo is not None
-    )
+    the source's names (the source's variables keep their values): for q4_gs32_zpf16 the six views,
+    ``_helion_q4_kc, _helion_q4_vc = _helion_q4_kv_check(kc, ks, ko, vc, vs, vo, rows, hkv)`` with the generated
+    module importing ``helion.runtime.cute.q4_kv_views.checked_q4_kv_views`` once as ``_helion_q4_kv_check``; for
+    NVFP4 the four, ``_helion_q4_kv_check(kc, ks, vc, vs, rows, hkv)`` with ``checked_nvfp4_kv_views`` imported under
+    that name (a name clear of the source's, the kernel's own included).  The views past the codes are not launch
+    operands: a caller that lowers the call into a graph computes every operand there, and their float16 (q4) or
+    float8_e4m3fn (NVFP4) view of uint8 storage is a dtype view ExecuTorch's AOTInductor can only emit as a fallback
+    kernel its shims lack.  Returns the host variables of the K and V launch operands by role."""
     host = HostFunction.current()
-    views = ", ".join(
-        host.tensor_argument_origin(t).host_str()
-        for t in (m.k, m.ks, m.ko, m.v, m.vs, m.vo)
-    )
+    if m.kv_format == KV_FORMAT_NVFP4:
+        # NVFP4: the codes and scales views of each side (``checked_nvfp4_kv_views``)
+        assert m.ks is not None and m.vs is not None
+        side_views: tuple[torch.Tensor, ...] = (m.k, m.ks, m.v, m.vs)
+        checker = "checked_nvfp4_kv_views"
+    else:
+        assert (
+            m.ks is not None
+            and m.ko is not None
+            and m.vs is not None
+            and m.vo is not None
+        )
+        side_views = (m.k, m.ks, m.ko, m.v, m.vs, m.vo)
+        checker = "checked_q4_kv_views"
+    views = ", ".join(host.tensor_argument_origin(t).host_str() for t in side_views)
     check = df.module_helper_name("_helion_q4_kv_check", "_helion_q4_kv_check_")
     k_host = df.module_helper_name("_helion_q4_kc", "_helion_q4_kc_")
     v_host = df.module_helper_name("_helion_q4_vc", "_helion_q4_vc_")
     df.codegen.ensure_module_statements(
-        f"from helion.runtime.cute.q4_kv_views import checked_q4_kv_views as {check}"
+        f"from helion.runtime.cute.q4_kv_views import {checker} as {check}"
     )
     df.codegen.host_statements.append(
         statement_from_string(
@@ -922,9 +1028,7 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
     # the call into a graph computes every operand there
     tensors = {"q": m.q, "k": m.k, "v": m.v, "info": m.info, "out": m.out}
     hosts = (
-        _check_q4_kv_views_in_host_code(df, m)
-        if m.kv_format == KV_FORMAT_Q4_GS32_ZPF16
-        else {}
+        _check_q4_kv_views_in_host_code(df, m) if m.kv_format != KV_FORMAT_BF16 else {}
     )
     for role, tensor in tensors.items():
         wrapper[f"attn_{role}_name"] = df.tensor_arg(
@@ -940,7 +1044,7 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
         names.append("attn_scale_name")
     wrapper.update(window=m.window, lk=m.lk, columns=m.columns, hkv=m.hkv, lq=m.lq, segments=m.segments,
                    segmented=m.segmented, bn=plan.bn, rev=plan.rev, warps=plan.warps, ctas=plan.ctas, tail=plan.tail,
-                   fast_math=plan.fast_math, q4=m.kv_format == KV_FORMAT_Q4_GS32_ZPF16)  # fmt: skip
+                   fast_math=plan.fast_math, kv_format=m.kv_format)  # fmt: skip
     codegen_state = cute_codegen_state(cg)
     codegen_state.wrapper_plans.append(wrapper)
     df.placeholder_args.update(cast("str", wrapper[name]) for name in names)

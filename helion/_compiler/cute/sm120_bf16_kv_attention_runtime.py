@@ -62,6 +62,13 @@ so the output is the BF16 path's over those values.  With two BF16 stages (``q4_
 while this one computes, behind the one barrier per block; with one, a second barrier separates the decode from the
 compute.  A tail-split warp stages and decodes its 16-key blocks in its own slots.
 
+NVFP4 storage (``KV_FORMAT_NVFP4``, a global layer's flat history) takes the same path: the pool holds packed rows of 72
+bytes per token-head (``nvfp4_pool``: 64 bytes of E2M1 codes, then 8 E4M3 scales, one per 16 elements); a row's kv
+heads lie 72 bytes apart, so the CTA copies a block's rows in nine 8-byte packets a row (``cp.async.ca``), and its
+threads decode each 16-byte chunk (one code word under its block's scale byte) with ``nvfp4_pool.decode_chunk``: the
+values ExecuTorch's ``triton::kv_scratch`` decodes, bit for bit (``nvfp4_pool``), so the output is the BF16 path's
+over those values.  Zero-filled rows decode to zeros.
+
 Fragment maps (thread lane = 4*g + c), the mma's own: k-step s of QK^T covers dims [16s, 16s + 16) (the query words
 of head h0 + 8r at dims 16s + 8half + 2c, +1); n-tile i of a block covers keys [8i, 8i + 8); k-step kk of PV covers
 keys [16kk, 16kk + 16); n-tile j of the output covers dims [8j, 8j + 8), so a thread stores dims 8j + 2c, +1.  The
@@ -81,9 +88,15 @@ import cutlass.cute as cute
 from helion._compiler.cute._flash_row_mma_runtime import mma_bf16
 from helion._compiler.cute._flash_row_mma_runtime import pack_bf16x2
 from helion._compiler.cute.bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
-from helion._compiler.cute.bf16_kv_attention_config import Q4_ROW_BYTES
+from helion._compiler.cute.bf16_kv_attention_config import KV_FORMAT_BF16
+from helion._compiler.cute.bf16_kv_attention_config import KV_FORMAT_NVFP4
+from helion._compiler.cute.bf16_kv_attention_config import KV_FORMAT_Q4_GS32_ZPF16
+from helion._compiler.cute.bf16_kv_attention_config import NVFP4_SCALES_BYTES
+from helion._compiler.cute.bf16_kv_attention_config import Q4_PAIRS_BYTES
 from helion._compiler.cute.bf16_kv_attention_config import bf16_kv_attention_shared_kib
+from helion._compiler.cute.bf16_kv_attention_config import packed_row_bytes
 from helion._compiler.cute.bf16_kv_attention_config import q4_bf16_stages
+from helion._compiler.cute.device.ptx import cp_async_8_zfill
 from helion._compiler.cute.device.ptx import cp_async_16_zfill
 from helion._compiler.cute.device.ptx import ldmatrix_x4
 from helion._compiler.cute.device.ptx import ldmatrix_x4_trans
@@ -95,6 +108,7 @@ from helion._compiler.cute.device.ptx import stg_b32
 from helion._compiler.cute.device.ptx import stg_lo_b16
 from helion._compiler.cute.device.ptx import sts_v4_b32
 from helion._compiler.cute.device.ptx import sts_v4_f32
+from helion._compiler.cute.nvfp4_pool import decode_chunk as nvfp4_decode_chunk
 from helion._compiler.cute.q4_gs32_zpf16 import decode_chunk
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import and_b32
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import ex2
@@ -156,7 +170,7 @@ def make_kernel(
     TAIL: int = 0,
     SEGS: int = 1,
     MULTI: bool = False,
-    Q4: bool = False,
+    KV_FORMAT: int = KV_FORMAT_BF16,
 ):
     """The ``@cute.jit`` launch of one problem: ``lq`` query positions over a pool of ``lk`` rows by ``columns``
     columns of ``hkv`` kv heads; a ``window`` > 0 sliding layer keeps key ``p`` in ring slot ``p % lk``; ``P`` query
@@ -165,11 +179,11 @@ def make_kernel(
     CTAs per SM to ptxas (``min_blocks_per_mp``), capping the registers per thread so they fit; ``TAIL`` > 0 runs the
     last ``TAIL`` position groups of each kv head as tail-split CTAs (``P`` = 4).  ``MULTI`` serves every one of the
     ``SEGS`` rows of the int32 ``seq_info`` table as a segment (else its first row, from query row 0), read at run
-    time, so one compiled kernel serves every chunk of a prefill and every packing of a step.  ``Q4``: the pool holds
-    q4_gs32_zpf16 rows (a global layer's flat history), decoded into the BF16 tiles; ``k`` and ``v`` are then its
-    codes views, each row's pairs 64 bytes past its codes.  Byte offsets are 64-bit;
-    positions and ring slots are 32-bit (positions below 2**30).  A CTA's shared memory is
-    ``bf16_kv_attention_shared_kib(BN, TAIL, Q4)`` KiB.
+    time, so one compiled kernel serves every chunk of a prefill and every packing of a step.  ``KV_FORMAT``: the pool
+    holds BF16 rows, or q4_gs32_zpf16 or NVFP4 rows (a global layer's flat history), decoded into the BF16 tiles; ``k``
+    and ``v`` are then its codes views, each row's pairs (q4_gs32_zpf16) or scales (NVFP4) 64 bytes past its codes.
+    Byte offsets are 64-bit; positions and ring slots are 32-bit (positions below 2**30).  A CTA's shared memory is
+    ``bf16_kv_attention_shared_kib(BN, TAIL, KV_FORMAT)`` KiB.
 
     ``lq`` None compiles one launch for every query length: the launch then takes ``lq`` (at least 1, any value; the
     grid is computed from it at launch) and the element strides of the query's and the output's q heads and rows (the
@@ -189,10 +203,18 @@ def make_kernel(
     KK = BN // 16
     nblk = 0 if DYN else lq // P
     RING = window > 0
-    assert not (Q4 and RING)  # q4_gs32_zpf16 storage is a global layer's flat history
+    Q4 = KV_FORMAT == KV_FORMAT_Q4_GS32_ZPF16
+    NVFP4 = KV_FORMAT == KV_FORMAT_NVFP4
+    PACKED = Q4 or NVFP4
+    assert PACKED or KV_FORMAT == KV_FORMAT_BF16
+    assert not (PACKED and RING)  # packed storage is a global layer's flat history
     exp2 = ex2_ftz if FAST_MATH else ex2
+    # packed storage: bytes of one token-head row, and of each cp.async packet of it (an 80-byte q4_gs32_zpf16 row is
+    # five 16-byte packets; a 72-byte NVFP4 row, whose kv heads are 8-byte aligned only, nine 8-byte ones)
+    PROW = packed_row_bytes(KV_FORMAT)
+    PKT = 16 if Q4 else 8
     # bytes of one token-head row of the storage
-    HEAD_BYTES = Q4_ROW_BYTES if Q4 else 256
+    HEAD_BYTES = PROW if PACKED else 256
     ROW_BYTES = hkv * HEAD_BYTES
     SLOT_BYTES = columns * ROW_BYTES
     TILE = BN * 256  # bytes of one block's K (or V) rows of one kv head
@@ -200,9 +222,9 @@ def make_kernel(
     THREADS = 32 * P
     STAGES = 2  # double-buffered: the barrier before a block's compute also frees the stage the next copy refills
     assert (BN * 16) % THREADS == 0  # issue: whole 16-byte copies per thread
-    # q4_gs32_zpf16: the BF16 tile stages, then two stages of a block's packed K and V rows
-    BSTAGES = q4_bf16_stages(BN) if Q4 else STAGES
-    Q4_STAGE_BYTES = 2 * BN * Q4_ROW_BYTES
+    # packed storage: the BF16 tile stages, then two stages of a block's packed K and V rows
+    BSTAGES = q4_bf16_stages(BN) if PACKED else STAGES
+    Q4_STAGE_BYTES = 2 * BN * PROW
     Q4_BASE = BSTAGES * STAGE_BYTES
 
     def ring_slot(key, base):
@@ -258,19 +280,21 @@ def make_kernel(
     def q4_packet(
         idx, n0, sdst, which, src_head, lo, hi, base, ROWS: cutlass.Constexpr
     ):
-        # packet idx (row idx // 5, its 16-byte packet idx % 5) of the K (which 0) or V rows of keys n0 ..; a key
-        # outside [lo, hi] is zero-filled (no global read)
-        r = idx // (Q4_ROW_BYTES // 16)
-        ch = idx % (Q4_ROW_BYTES // 16)
+        # packet idx (row idx // (PROW / PKT), its PKT-byte packet idx % (PROW / PKT)) of the packed K (which 0) or V
+        # rows of keys n0 ..; a key outside [lo, hi] is zero-filled (no global read)
+        r = idx // (PROW // PKT)
+        ch = idx % (PROW // PKT)
         key = n0 + r
-        nbytes = zero_unless_less(zero_unless_less(Int32(16), key, hi + 1), lo - 1, key)
-        slot = ring_slot(imin(imax(key, lo), hi), base)
-        src = src_head + Int64(slot) * SLOT_BYTES + Int64(ch * 16)
-        cp_async_16_zfill(
-            sdst + which * (ROWS * Q4_ROW_BYTES) + r * Q4_ROW_BYTES + ch * 16,
-            src,
-            nbytes,
+        nbytes = zero_unless_less(
+            zero_unless_less(Int32(PKT), key, hi + 1), lo - 1, key
         )
+        slot = ring_slot(imin(imax(key, lo), hi), base)
+        src = src_head + Int64(slot) * SLOT_BYTES + Int64(ch * PKT)
+        dst = sdst + which * (ROWS * PROW) + r * PROW + ch * PKT
+        if cutlass.const_expr(PKT == 16):
+            cp_async_16_zfill(dst, src, nbytes)
+        else:
+            cp_async_8_zfill(dst, src, nbytes)
 
     @cute.jit
     def issue_q4(
@@ -285,9 +309,9 @@ def make_kernel(
         NTHREADS: cutlass.Constexpr,
         ROWS: cutlass.Constexpr,
     ):
-        # thread tid's share (of NTHREADS) of the packed K and V rows of keys n0 .. n0 + ROWS - 1, five 16-byte packets
-        # a row, into the stage at sdst (K, then V ROWS * 80 bytes on); keys outside [lo, hi] are zero-filled
-        PACKETS = ROWS * (Q4_ROW_BYTES // 16)
+        # thread tid's share (of NTHREADS) of the packed K and V rows of keys n0 .. n0 + ROWS - 1, PROW / PKT packets
+        # a row, into the stage at sdst (K, then V ROWS * PROW bytes on); keys outside [lo, hi] are zero-filled
+        PACKETS = ROWS * (PROW // PKT)
         for which in cutlass.range_constexpr(2):  # 0: K, 1: V
             src_head = kh if which == 0 else vh
             for i in cutlass.range_constexpr((PACKETS + NTHREADS - 1) // NTHREADS):
@@ -333,12 +357,18 @@ def make_kernel(
         NTHREADS: cutlass.Constexpr,
         ROWS: cutlass.Constexpr,
     ):
-        # the code word and the group's pair word of thread tid's chunk m (row idx // 16, chunk idx % 16)
+        # the code word of thread tid's chunk m (row idx // 16, chunk idx % 16), and the word of its group's pair
+        # (q4_gs32_zpf16: chunks 4g .. 4g + 3 share group g's) or of its block's scale (NVFP4: the scale bytes of chunks
+        # 8w .. 8w + 7, two chunks a block)
         PER = ROWS * 16 // NTHREADS
         idx = tid + NTHREADS * (m % PER)
         ch = idx % 16
-        row = sq + (m // PER) * (ROWS * Q4_ROW_BYTES) + (idx // 16) * Q4_ROW_BYTES
-        return lds_b32(row + 4 * ch), lds_b32(row + 64 + 4 * (ch // 4))
+        row = sq + (m // PER) * (ROWS * PROW) + (idx // 16) * PROW
+        if cutlass.const_expr(NVFP4):
+            return lds_b32(row + 4 * ch), lds_b32(
+                row + NVFP4_SCALES_BYTES + 4 * (ch // 8)
+            )
+        return lds_b32(row + 4 * ch), lds_b32(row + Q4_PAIRS_BYTES + 4 * (ch // 4))
 
     @cute.jit
     def dequant_store(
@@ -353,7 +383,11 @@ def make_kernel(
         # chunk m decoded from its words, to its swizzled address in the BF16 tile
         PER = ROWS * 16 // NTHREADS
         idx = tid + NTHREADS * (m % PER)
-        d = decode_chunk(w, p)
+        if cutlass.const_expr(NVFP4):
+            # the chunk's block scale is byte (ch // 2) % 4 of its scale word: a prmt selector copying it twice
+            d = nvfp4_decode_chunk(w, p, Uint32((((idx % 16) // 2) % 4) * 0x11))
+        else:
+            d = decode_chunk(w, p)
         sts_v4_b32(
             sdst + (m // PER) * (ROWS * 256) + swizzled(idx // 16, idx % 16),
             d[0],
@@ -532,14 +566,14 @@ def make_kernel(
     compute_tail = make_compute(TBN // 8, TBN // 16, TBN * 256)
     NMAIN = nblk - TAIL  # an unsegmented static launch's main (whole) CTAs per kv head
     GRID_X = nblk + EXTRA - TAIL + TAIL * P
-    SMEM_BYTES = bf16_kv_attention_shared_kib(BN, TAIL, Q4) * 1024
-    # a tail-split warp's slots: its BF16 tiles (all warps' first), then, over q4_gs32_zpf16 storage, its packed rows
+    SMEM_BYTES = bf16_kv_attention_shared_kib(BN, TAIL, KV_FORMAT) * 1024
+    # a tail-split warp's slots: its BF16 tiles (all warps' first), then, over packed storage, its packed rows
     TAIL_SLOT = 2 * TBN * 256
-    TAIL_Q4_SLOT = 2 * TBN * Q4_ROW_BYTES
+    TAIL_Q4_SLOT = 2 * TBN * PROW
     assert (
-        BSTAGES * STAGE_BYTES + 2 * Q4_STAGE_BYTES if Q4 else STAGES * STAGE_BYTES
+        BSTAGES * STAGE_BYTES + 2 * Q4_STAGE_BYTES if PACKED else STAGES * STAGE_BYTES
     ) <= SMEM_BYTES and (
-        TAIL == 0 or P * (TAIL_SLOT + (TAIL_Q4_SLOT if Q4 else 0)) <= SMEM_BYTES
+        TAIL == 0 or P * (TAIL_SLOT + (TAIL_Q4_SLOT if PACKED else 0)) <= SMEM_BYTES
     )
 
     def row_bounds(qi, q_len, q_offset, kv_len):
@@ -780,7 +814,7 @@ def make_kernel(
         partial = qi0 + P > q_len  # some of the CTA's rows are past the segment
         load_q(q, row0, qi, extent, h0, c, qa, lay[1], lay[2])
         args = (lo_c, hi_c, base, kh, vh, tidx, THREADS, BN)
-        if cutlass.const_expr(Q4):
+        if cutlass.const_expr(PACKED):
             q4_sweep(ntile, lo_c, hi_c, lo_w, hi_w, partial, args, scale_log2, g, c, lane, tidx, sbase, qa, sc, pa,
                      acc, st)  # fmt: skip
         else:
@@ -855,9 +889,9 @@ def make_kernel(
         nb = (imax(hi_w - lo_w + 1, Int32(0)) + (TBN - 1)) // TBN
         load_q(q, row0, qi, extent, h0, c, qa, lay[1], lay[2])
         wbase = sbase + warp * TAIL_SLOT
-        # over q4_gs32_zpf16 storage, the warp's packed rows, past every warp's BF16 tiles
+        # over packed storage, the warp's packed rows, past every warp's BF16 tiles
         wq = sbase + P * TAIL_SLOT + warp * TAIL_Q4_SLOT
-        if cutlass.const_expr(Q4):
+        if cutlass.const_expr(PACKED):
             # block 0's packed rows in flight before the sweep; each block's copy is issued once the block before it
             # has decoded (the one packed slot is then free), so it lands while that block computes
             if nb > 0:
@@ -870,7 +904,7 @@ def make_kernel(
             n0 = lo_w + j * TBN
             if cutlass.const_expr(REV):
                 n0 = hi_w + 1 - (j + 1) * TBN
-            if cutlass.const_expr(Q4):
+            if cutlass.const_expr(PACKED):
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.sync_warp()
                 dequant(wq, wbase, lane, 32, TBN)
@@ -947,9 +981,10 @@ def make_kernel(
     ):
         # a runtime-length launch (lq None) reads its query length and layouts here; a static one folds its constants
         lay = (lq_rt, q_hs, q_rs, o_hs, o_rs)
-        if cutlass.const_expr(Q4):
-            # q4_gs32_zpf16: k and v are the codes views, whose rows (codes and pairs) are read in 16-byte packets;
-            # abort rather than read misaligned (Helion's host code has staged such a storage before the launch)
+        if cutlass.const_expr(PACKED):
+            # packed storage: k and v are the codes views, whose rows (codes and pairs or scales) are read in 16- or
+            # 8-byte packets; abort unless they are 16-byte aligned (Helion's host code has staged such a storage
+            # before the launch)
             if (k % 16 != 0) | (v % 16 != 0):
                 trap()
         tidx, _, _ = cute.arch.thread_idx()

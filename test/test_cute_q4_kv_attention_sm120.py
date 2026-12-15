@@ -63,6 +63,7 @@ from helion._testing.q4_kv_attention import q4_kv_attention_args
 from helion._testing.q4_kv_attention import q4_kv_attention_reference
 from helion._testing.q4_kv_attention import q4_kv_prefill_attention
 from helion._testing.q4_kv_attention import q4_kv_prefill_attention_module_source
+from helion.runtime.cute.launch_descriptor import _staged_operands
 from helion.runtime.cute.q4_kv_views import checked_q4_kv_views
 
 if TYPE_CHECKING:
@@ -150,9 +151,9 @@ def test_source_takes_the_q4_plan(static: bool) -> None:
         _kernel(static_shapes=static, autotune_effort="none"), _args()
     )
     assert bound.config_spec.cute_bf16_kv_attention_available
-    assert bound.config_spec.cute_bf16_kv_attention_q4
+    assert bound.config_spec.cute_bf16_kv_attention_kv_format == 1
     (plan,) = plans
-    assert plan["q4"] is True
+    assert plan["kv_format"] == 1
     assert {k: plan[k] for k in ("window", "lk", "columns", "hkv", "segments", "segmented")} == {
         "window": 0, "lk": 4096, "columns": 3, "hkv": 2, "segments": 8, "segmented": True,
     }  # fmt: skip
@@ -178,6 +179,12 @@ def test_source_takes_the_q4_plan(static: bool) -> None:
         in code
     )
     assert ", _helion_q4_kc, _helion_q4_vc, " in code
+    # the generic launcher stages neither codes view (a staged copy would not keep the pairs past each row's codes;
+    # the host check stages an under-aligned storage whole); a static-length launch stages the query and the output
+    staged = dict(_staged_operands([plan]))
+    assert staged == (
+        {plan["attn_q_idx"]: False, plan["attn_out_idx"]: True} if static else {}
+    )
 
 
 def test_bf16_source_keeps_the_bf16_plan() -> None:
@@ -185,9 +192,9 @@ def test_bf16_source_keeps_the_bf16_plan() -> None:
         _kernel(bf16_kv_prefill_attention, autotune_effort="none"),
         bf16_kv_attention_args(256, 1000, 0, 1024),
     )
-    assert not bound.config_spec.cute_bf16_kv_attention_q4
+    assert bound.config_spec.cute_bf16_kv_attention_kv_format == 0
     (plan,) = plans
-    assert plan["q4"] is False and plan["ctas"] == 3
+    assert plan["kv_format"] == 0 and plan["ctas"] == 3
 
 
 @pytest.mark.parametrize(
@@ -393,7 +400,7 @@ def test_tensor_only_form_takes_the_plan(tmp_path: Path) -> None:
     assert "window" not in q4_kv_prefill_attention_module_source(0.125)
     _, plans = _bind(_tensor_only(tmp_path, 0.125), _args(scale=0.125)[:4])
     (plan,) = plans
-    assert plan["q4"] is True and plan["scale"] == 0.125 * 1.4426950408889634
+    assert plan["kv_format"] == 1 and plan["scale"] == 0.125 * 1.4426950408889634
 
 
 def test_q4_plan_compiles_for_sm120a() -> None:
@@ -401,7 +408,7 @@ def test_q4_plan_compiles_for_sm120a() -> None:
     # ldmatrix into bf16 MMAs
     module = compile_sm120_offline(_kernel(config=_config()), _args())
     (plan,) = _plans(module.source)
-    assert plan["q4"] is True
+    assert plan["kv_format"] == 1
     assert ".target sm_120a" in module.ptx and "add.rn.f32.f16" in module.ptx
     assert {
         "cp.async.cg.shared.global",

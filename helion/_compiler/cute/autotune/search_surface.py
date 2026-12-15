@@ -6776,7 +6776,7 @@ def normalize_after_defaults(
         config,
         available=config_spec.cute_bf16_kv_attention_available,
         fix_invalid=fix_invalid,
-        q4=config_spec.cute_bf16_kv_attention_q4,
+        kv_format=config_spec.cute_bf16_kv_attention_kv_format,
     )
     normalize_ragged_k_sm100_config(
         config,

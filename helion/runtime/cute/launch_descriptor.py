@@ -333,11 +333,11 @@ def _staged_operands(
             roles = (block_scaled_aligned_inputs(plan), ())
             if plan.get("tma_output") is True:
                 roles = (roles[0], ("out_idx",))
-        elif kind == "bf16_kv_attention_sm120" and plan.get("q4"):
-            # q4_gs32_zpf16 K and V are the codes views of the packed storage, whose staged copies would not keep the
-            # pairs the launch reads past each row's codes (the host code stages an under-aligned storage whole:
-            # ``q4_kv_views.checked_q4_kv_views``); a runtime-length launch reads the query and writes the output in
-            # 16-bit units
+        elif kind == "bf16_kv_attention_sm120" and plan.get("kv_format"):
+            # a packed storage's (q4_gs32_zpf16, NVFP4) K and V are the codes views of the storage, whose staged copies
+            # would not keep the pairs or scales the launch reads past each row's codes (the host code stages an
+            # under-aligned storage whole: ``q4_kv_views.checked_q4_kv_views``, ``checked_nvfp4_kv_views``); a
+            # runtime-length launch reads the query and writes the output in 16-bit units
             roles = (
                 ((), ())
                 if plan.get("lq") is None
