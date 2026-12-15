@@ -234,6 +234,7 @@ def _check_providers(
         host = op.inputs(case, generator(case))
         cell["input_hash"] = input_hash(host)
         expected = op.reference(*host.values())
+        gates = check_gates(kernel, op, host)
         dtypes = expected_dtypes(op, host)
     except Exception as error:
         cell.update(state="done", error=f"setup failed: {first_line(error)}")
@@ -262,9 +263,9 @@ def _check_providers(
         release_memory()
         cell["in_progress"] = f"{provider}:build"
         results.save()
-        rtol, atol = manifest.tolerance(kernel, provider, case.dtype)
+        rtol, atol = check_tolerance(kernel, op, provider, case.dtype, host)
         record, bound, size = _build_and_check(
-            provider, op, host, device, expected, eager_host, dtypes, rtol, atol
+            provider, op, host, device, expected, eager_host, dtypes, rtol, atol, gates
         )
         cell["providers"][provider] = record
         if bound is not None and record["status"] == "ok":
@@ -285,6 +286,7 @@ def _build_and_check(
     dtypes: list[torch.dtype],
     rtol: float,
     atol: float,
+    gates: dict[str, tuple[object, float, float, tuple[str, ...]]] | None = None,
 ) -> tuple[dict[str, Any], Bound | None, int]:
     """Bind, run once (compiling and autotuning), and check correctness.
 
@@ -317,7 +319,9 @@ def _build_and_check(
                 ),
             )
             return record, None, 0
-    strict = _compare(host_out, expected, rtol, atol, dtypes)
+    strict = gated_compare(
+        host_out, expected, rtol, atol, dtypes, provider, gates or {}
+    )
     dashboard = (
         None
         if eager_host is None
@@ -337,6 +341,56 @@ def _config_source(kernels: list[dict[str, str]], new_cache_files: set[str]) -> 
     if all(k["autotune_effort"] == "none" for k in kernels):
         return "default"
     return "tuned" if new_cache_files else "cache"
+
+
+def check_tolerance(
+    kernel: Kernel,
+    op: ModuleType,
+    provider: str,
+    dtype: str,
+    host: dict[str, torch.Tensor],
+) -> tuple[float, float]:
+    """The (rtol, atol) ``provider``'s output is checked at: the operator
+    module's own bound for these inputs when the kernel says so
+    (``op_tolerance``), else the manifest's."""
+    if kernel.op_tolerance:
+        return op.tolerance(*host.values())
+    return manifest.tolerance(kernel, provider, dtype)
+
+
+def check_gates(
+    kernel: Kernel, op: ModuleType, host: dict[str, torch.Tensor]
+) -> dict[str, tuple[object, float, float, tuple[str, ...]]]:
+    """An operator's further references, from the ``extra_gates`` every
+    ``op_tolerance`` kernel's module defines: name -> (reference, rtol,
+    atol, providers checked against it)."""
+    if not kernel.op_tolerance:
+        return {}
+    return op.extra_gates(*host.values())
+
+
+def gated_compare(
+    actual: object,
+    expected: object,
+    rtol: float,
+    atol: float,
+    dtypes: list[torch.dtype],
+    provider: str,
+    gates: dict[str, tuple[object, float, float, tuple[str, ...]]],
+) -> Check:
+    """The strict check, and each further gate that names ``provider``; the
+    result passes only when every one does, and records each gate's own
+    figures."""
+    check = _compare(actual, expected, rtol, atol, dtypes)
+    for name, (reference, g_rtol, g_atol, providers) in gates.items():
+        if provider not in providers:
+            continue
+        gate = _compare(actual, reference, g_rtol, g_atol, dtypes)
+        check.gates[name] = {k: v for k, v in vars(gate).items() if k != "gates"}
+        if check.passed and not gate.passed:
+            check.passed = False
+            check.reason = f"{name}: {gate.reason}"
+    return check
 
 
 def _compare(

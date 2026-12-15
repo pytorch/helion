@@ -31,7 +31,6 @@ with their file and lines.
 from __future__ import annotations
 
 import importlib.metadata
-import math
 import operator
 import os
 import time
@@ -48,6 +47,8 @@ import numpy as np
 import torch
 
 from .. import harness
+from ..correctness import compare
+from ..ops import rope as rope_op
 from . import protocol as blogcore
 from .protocol import Provider
 from .supervisor import t2_mlx_lm_problem
@@ -469,26 +470,14 @@ class Case:
             ]
 
         self.mlx_fn = fast
-        # float64 analytic RoPE of the fp32 inputs.
-        inv64 = 1.0 / 10000.0 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd)
-        ang = torch.arange(T, dtype=torch.float64)[:, None] * inv64[None, :]
-        ang = torch.cat((ang, ang), dim=-1)
-        c64, s64 = ang.cos(), ang.sin()
-
-        def rot(x: torch.Tensor) -> torch.Tensor:
-            x = x.double()
-            x1, x2 = x[..., : hd // 2], x[..., hd // 2 :]
-            return x * c64 + torch.cat((-x2, x1), dim=-1) * s64
-
-        self.ref = [rot(q), rot(k)]
-        # The contract's own error bound: angles evaluated in fp32 are off
-        # by up to half an ulp of the largest angle, which moves an output
-        # by at most |x| times that (rotation), plus fp32 arithmetic.
-        max_angle = float(T - 1)
-        ulp = 2.0 ** (math.floor(math.log2(max(max_angle, 1.0))) - 23)
+        # RoPE as exact math and its contract's bound, shared with Track 1's
+        # rope cells (benchmarks/metal/ops/rope.py); Helion's rope_fwd reads
+        # the tables, so it also passes the tables' gate there.
+        self.ref = [rope_op.analytic(q), rope_op.analytic(k)]
         xmax = max(q.abs().max().item(), k.abs().max().item())
-        self.rope_atol = 2.0 * xmax * ulp + 1e-4
+        self.rope_atol = rope_op.analytic_atol(xmax, T)
         self.meta["rope_atol"] = self.rope_atol
+        self.table_ref = list(rope_op.table_product(q, k, cos, sin))
         self.helion_out = lambda outs: list(outs)
 
     # --- checks -------------------------------------------------------------------------
@@ -502,7 +491,7 @@ class Case:
             ok = max_abs <= self.rope_atol and all(
                 torch.isfinite(o).all().item() for o in outs
             )
-            return {
+            out: dict[str, Any] = {
                 "passed": bool(ok),
                 "max_abs": max_abs,
                 "atol": self.rope_atol,
@@ -510,6 +499,23 @@ class Case:
                 if ok
                 else f"max |err| {max_abs:.3g} > {self.rope_atol:.3g}",
             }
+            if arm == "helion":
+                # The tables' gate: the float64 product of the tables it read,
+                # at FP32's tolerance.
+                rtol, atol = rope_op.TABLE_TOLERANCE
+                gate = compare(
+                    [
+                        o.reshape(r.shape)
+                        for o, r in zip(outs, self.table_ref, strict=True)
+                    ],
+                    self.table_ref,
+                    rtol,
+                    atol,
+                )
+                out["gates"] = {"tables": vars(gate)}
+                if ok and not gate.passed:
+                    out.update(passed=False, reason=f"tables: {gate.reason}")
+            return out
         got = host_out.float().reshape(self.ref.shape)
         ref = self.ref
         finite = bool(torch.isfinite(got).all().item())

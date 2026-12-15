@@ -18,6 +18,13 @@ positionally in the order ``inputs`` returns them:
 - ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
   provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
+A module whose kernel in the manifest sets ``op_tolerance`` also defines
+``tolerance(*inputs)``, the (rtol, atol) every provider is checked at for
+these inputs, and ``extra_gates(*inputs)``, further references named
+providers must match as well (possibly none): its ``reference`` is exact
+math and the bound is its contract's (rope, whose table readers also match
+the product of their tables).
+
 ``MODE`` is ``"fwd"`` or ``"bwd"``.  A backward operator's ``eager``,
 ``helion`` and ``mlx`` are forwards; the harness differentiates them with
 respect to ``GRAD_WRT`` for the cotangent input ``dy``, and its ``reference``
@@ -50,7 +57,12 @@ output; and q6k_matmul's ``q6k_qmm`` takes the LLM study's form, weights
 rounded to fp16, only from two rows, and at one row keeps every product
 exact and scales each 16-weight group's float32 sum once, as its llama.cpp
 baseline's mat-vec keeps them exact and scales partial sums (see its
-docstring).
+docstring); and rope's ``reference`` is RoPE as exact math (float64 angles)
+rather than the float64 product of the fp32 tables, with every provider
+checked at the contract's bound for fp32 angles, so that MLX's
+``mx.fast.rope``, which computes its angles in the kernel, is held to the
+same standard as the table readers; those also pass the old check, the
+product of their tables at FP32's tolerance (see its docstring).
 """
 
 from __future__ import annotations

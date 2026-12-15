@@ -19,9 +19,9 @@ Both use the same operators, inputs, references, tolerances and providers
 
 - **Track 1**, the operator suite: the 179 shapes of the 23 operators in
   `manifest.py`, plus an int4_gemm row sweep at fixed (K, N), each timed for
-  Helion, MLX (its hand-written kernels where it has one, composed ops
-  otherwise, RoPE included; llama.cpp's kernels for Q6_K), mx.compile, torch
-  eager and torch.compile.
+  Helion, MLX (its hand-written kernels where it has one, mx.fast.rope for
+  RoPE, composed ops otherwise; llama.cpp's kernels for Q6_K), mx.compile,
+  torch eager and torch.compile.
 - **Track 2**, mlx-lm's model patterns: 24 cells of attention (gpt-oss and
   Gemma 3 sliding windows, Gemma 2 softcapping), Qwen3-Next's short conv +
   SiLU, two gated RMSNorms and RoPE, each a Helion kernel run in MLX's runtime

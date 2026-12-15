@@ -29,7 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4+mlx-compile+llm-3"
+VERSION = "nightly-17-v4+mlx-compile+llm-4"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
 PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
@@ -61,6 +61,10 @@ class Kernel:
     baseline_tolerance: dict[str, dict[str, tuple[float, float]]] = field(
         hash=False, default_factory=dict
     )
+    # The operator module's ``tolerance(*inputs)`` gives every provider's
+    # (rtol, atol) instead: its reference is exact math, and the module
+    # states the error its contract allows for the cell's inputs.
+    op_tolerance: bool = False
     notes: str = ""
 
     @property
@@ -198,6 +202,7 @@ NIGHTLY_KERNELS: tuple[Kernel, ...] = (
             + [{"hidden": h, "T": 2048} for h in (512, 2048, 8192)]
         ),
         tolerance=FP32,
+        op_tolerance=True,
     ),
     Kernel(
         name="gemm",
@@ -453,7 +458,8 @@ def sentinel() -> tuple[Kernel, Case]:
 def tolerance(kernel: Kernel, provider: str, dtype: str) -> tuple[float, float]:
     """The strict (rtol, atol) for ``provider``'s output on ``kernel``.
     ``mlx_compile`` runs MLX's formulation, so it takes MLX's tolerance
-    unless the kernel names one for it."""
+    unless the kernel names one for it.  A kernel with ``op_tolerance``
+    takes its module's instead (``harness.check_tolerance``)."""
     tolerances = kernel.baseline_tolerance
     if provider == "mlx_compile" and provider not in tolerances:
         provider = "mlx"

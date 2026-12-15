@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -166,6 +167,83 @@ class TestManifest(unittest.TestCase):
         strict = manifest.tolerance(welford, "helion", "bfloat16")
         self.assertEqual(strict, welford.tolerance["bfloat16"])
         self.assertGreater(manifest.tolerance(welford, "mlx", "bfloat16")[1], strict[1])
+
+    def test_rope_checks_every_provider_at_its_contract_bound(self) -> None:
+        """At 16K positions the fp32 tables, and an angle computed in fp32 in
+        the kernel as mx.fast.rope computes it, both stay within the bound
+        against RoPE as exact math; a rotation one position off does not."""
+        from benchmarks.metal.ops import rope
+
+        rope_kernel = manifest.kernel("rope")
+        self.assertTrue(rope_kernel.op_tolerance)
+        t, hd = 16384, 64
+        gen = torch.Generator().manual_seed(0)
+        q = torch.randn(1, 1, t, hd, generator=gen)
+        k = torch.randn(1, 1, t, hd, generator=gen)
+        # The tables eager, torch.compile and Helion read (rope.inputs).
+        inv = 1.0 / rope.THETA ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd)
+        freqs = torch.arange(t, dtype=torch.float32)[:, None] * inv[None, :]
+        emb = torch.cat((freqs, freqs), dim=-1)[None]
+        cos, sin = emb.cos(), emb.sin()
+        host = {"q": q, "k": k, "cos": cos, "sin": sin}
+        expected = rope.reference(q, k, cos, sin)
+        rtol, atol = harness.check_tolerance(rope_kernel, rope, "mlx", "float32", host)
+        self.assertEqual(rtol, 0.0)
+
+        def rotate(c: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return tuple(x * c + rope._rotate_half(x) * s for x in (q, k))
+
+        tables = compare(rotate(cos[:, None], sin[:, None]), expected, rtol, atol)
+        self.assertTrue(tables.passed, tables.reason)
+        # The manifest's FP32 tolerance would fail the tables themselves.
+        self.assertGreater(tables.max_abs, 1e-4)
+        # An angle evaluated in the kernel: its own fp32 inverse frequency
+        # (exp2 of a logarithm), times the position, in fp32.
+        inv_kernel = torch.exp2(
+            -math.log2(rope.THETA) * torch.arange(0, hd, 2, dtype=torch.float32) / hd
+        )
+        ang = torch.arange(t, dtype=torch.float32)[:, None] * inv_kernel[None, :]
+        ang = torch.cat((ang, ang), dim=-1)
+        kernel = compare(rotate(ang.cos(), ang.sin()), expected, rtol, atol)
+        self.assertTrue(kernel.passed, kernel.reason)
+        # One position off: far outside the bound.
+        off = torch.cat((emb[:, 1:], emb[:, -1:] + inv.repeat(2)), dim=1)
+        wrong = compare(
+            rotate(off.cos()[:, None], off.sin()[:, None]), expected, rtol, atol
+        )
+        self.assertFalse(wrong.passed)
+        # The table readers also pass the product of their own tables at
+        # FP32: an error at position 0, where no angle error exists, passes
+        # the analytic bound but fails that gate. mx.fast.rope reads no
+        # tables, so it has only the analytic gate.
+        gates = harness.check_gates(rope_kernel, rope, host)
+        self.assertEqual(set(gates), {"tables"})
+        dtypes = [torch.float32, torch.float32]
+        exact = rotate(cos[:, None], sin[:, None])
+        clean = harness.gated_compare(
+            exact, expected, rtol, atol, dtypes, "helion", gates
+        )
+        self.assertTrue(clean.passed, clean.reason)
+        self.assertLess(clean.gates["tables"]["max_abs"], 1e-5)
+        bumped = (exact[0].clone(), exact[1])
+        bumped[0][..., 0, 0] += 1e-3
+        for provider, passes, checked in (
+            ("helion", False, {"tables"}),
+            ("torch_eager", False, {"tables"}),
+            ("mlx", True, set()),
+        ):
+            check = harness.gated_compare(
+                bumped, expected, rtol, atol, dtypes, provider, gates
+            )
+            self.assertEqual(check.passed, passes, provider)
+            self.assertEqual(set(check.gates), checked, provider)
+        self.assertIsNone(check.reason)
+        # Other kernels keep the manifest's tolerance.
+        softmax = manifest.kernel("softmax")
+        self.assertEqual(
+            harness.check_tolerance(softmax, rope, "mlx", softmax.dtype, {}),
+            manifest.tolerance(softmax, "mlx", softmax.dtype),
+        )
 
     def test_mlx_compile_takes_mlx_tolerance(self) -> None:
         welford = manifest.kernel("welford")

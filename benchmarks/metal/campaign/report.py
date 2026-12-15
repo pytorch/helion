@@ -79,6 +79,7 @@ from matplotlib.ticker import NullFormatter  # pyrefly: ignore[missing-import]
 from . import claims
 from .reduce import CHAINS
 from .reduce import HANDWRITTEN
+from .reduce import fast_rope
 from .reduce import gmean
 
 if TYPE_CHECKING:
@@ -445,15 +446,29 @@ def speedup_over(
     return b / own if own else None
 
 
+# Why an MLX RoPE bar is missing against torch eager for records from before
+# manifest llm-4, whose Track 1 MLX arm is composed ops.
+ROPE_NOT_TIMED = "mx.fast.rope not timed against torch eager"
+
+
 def operator_rows(rdir: Path, metric: str, base: str = "mlx") -> list[dict[str, Any]]:
     """An operator chart's data: per operator, each system's speedup over
     the chart's baseline per shape, and why a system has none. MLX is what
     reduce's compiled mapping takes (``mlx_as`` names it): its hand-written
     kernel (llama.cpp's kernels for Q6_K), its composed ops under mx.compile
-    for the chains, and for RoPE mx.fast.rope from Track 2's cells when they
-    have this metric, else Track 1's MLX arm, composed ops. mx.fast.rope was
-    never timed against torch eager, so against torch eager MLX has no RoPE
-    bar (composed ops would understate MLX)."""
+    for the chains, and for RoPE mx.fast.rope. Track 1's rope rows time
+    mx.fast.rope from manifest llm-4 on (``reduce.fast_rope``); earlier rows
+    time composed ops. RoPE's comparisons with MLX take only the
+    mx.fast.rope rows, as reduce does: against MLX, Track 2's mx.fast.rope
+    cells stand in when Track 1 has none for this metric (else the
+    composed-op rows), and against torch eager MLX has no bar on composed-op
+    rows, which would understate MLX."""
+    suite = suite_cells(rdir)
+    fast = [
+        r
+        for r in suite
+        if r["kernel"] == "rope" and fast_rope(r) and cell_ratio(r, "mlx", metric)
+    ]
     rope_fast = (
         [
             r
@@ -462,11 +477,11 @@ def operator_rows(rdir: Path, metric: str, base: str = "mlx") -> list[dict[str, 
             and r.get("status") == "ok"
             and cell_ratio(r, "mlx", metric)
         ]
-        if base == "mlx"
+        if base == "mlx" and not fast
         else []
     )
     per: dict[str, list[dict[str, Any]]] = {"rope": []} if rope_fast else {}
-    for r in suite_cells(rdir):
+    for r in suite:
         per.setdefault(r["kernel"], []).append(r)
     out = []
     for k, rows in sorted(per.items()):
@@ -477,21 +492,33 @@ def operator_rows(rdir: Path, metric: str, base: str = "mlx") -> list[dict[str, 
         src, base_col = rows, mlx_col if base == "mlx" else base
         if k == "rope" and base == "mlx":
             src, mlx_as = (
-                (rope_fast, "mx.fast.rope") if rope_fast else (rows, "MLX composed ops")
+                (fast, "mx.fast.rope")
+                if fast
+                else (rope_fast, "mx.fast.rope")
+                if rope_fast
+                else (rows, "MLX composed ops")
             )
         values: dict[str, list[float]] = {}
         why: dict[str, str] = {}
         for system in OPERATOR_BASES[base][1]:
-            if system == "mlx" and k == "rope":
-                why[system] = "mx.fast.rope not timed against torch eager"
-                continue
             col = mlx_col if system == "mlx" else system
-            vals = [x for r in src if (x := speedup_over(r, base_col, col, metric))]
+            timed = src
+            if system == "mlx" and k == "rope":
+                # Against torch eager, MLX's RoPE bar takes the mx.fast.rope
+                # rows only.
+                timed = [r for r in src if fast_rope(r)]
+                if timed:
+                    mlx_as = "mx.fast.rope"
+                if len(timed) < len(src):
+                    why[system] = ROPE_NOT_TIMED
+            vals = [x for r in timed if (x := speedup_over(r, base_col, col, metric))]
             if vals:
                 values[system] = vals
-            elif any(r.get(f"{col}_status") == "failed_correctness" for r in src):
+            if len(vals) == len(timed):
+                continue
+            if any(r.get(f"{col}_status") == "failed_correctness" for r in timed):
                 why[system] = "wrong results"
-            elif src is rope_fast:
+            elif timed is rope_fast:
                 why[system] = "not timed against mx.fast.rope"
             else:
                 why[system] = "no timing"
@@ -1250,11 +1277,19 @@ def repeatability(main_dir: Path, s2: Path) -> str:
     """A second session (fresh processes, cached configs, another cell order)
     against the main one, per cell: speedups over MLX by latency and GPU time."""
     rows, devs_w, devs_g = [], [], []
+    versions = 0
     for name in ("t1_cells.csv", "t2_cells.csv"):
         main = {r["cell"]: r for r in load_csv(main_dir / name)}
         for r in load_csv(s2 / name):
             m = main.get(r["cell"])
             if not m or r.get("status") != "ok" or m.get("status") != "ok":
+                continue
+            # Different suite definitions time different baselines (rope's
+            # MLX arm changed at manifest llm-4): no run-to-run comparison.
+            if (m.get("manifest_version") or None) != (
+                r.get("manifest_version") or None
+            ):
+                versions += 1
                 continue
             w1, w2 = m.get(f"mlx_{LAT}"), r.get(f"mlx_{LAT}")
             g1, g2 = m.get(f"mlx_{GPU}"), r.get(f"mlx_{GPU}")
@@ -1265,7 +1300,12 @@ def repeatability(main_dir: Path, s2: Path) -> str:
             devs_g.append(abs(dg))
             rows.append((r["cell"], w1, w2, dw, g1, g2, dg))
     if not rows:
-        return "No cell finished in both sessions."
+        return (
+            f"No comparable cells: the {plural(versions, 'cell')} finished in "
+            "both sessions were timed by different suite versions."
+            if versions
+            else "No cell finished in both sessions."
+        )
     rows.sort(key=lambda x: -max(abs(x[3]), abs(x[6])))
 
     med = statistics.median
@@ -1275,6 +1315,12 @@ def repeatability(main_dir: Path, s2: Path) -> str:
         f"{100 * med(devs_g):.1f}% by GPU time; largest {100 * max(devs_w):.1f}% and "
         f"{100 * max(devs_g):.1f}%; {sum(1 for d in devs_w if d > 0.05)} cells move "
         f"more than 5% by latency, {sum(1 for d in devs_g if d > 0.05)} by GPU time."
+        + (
+            f" {plural(versions, 'cell')} timed by different suite versions in the "
+            "two sessions are left out."
+            if versions
+            else ""
+        )
     )
     tab = table(
         ["cell", "latency s1", "latency s2", "change", "GPU s1", "GPU s2", "change"],
@@ -1443,6 +1489,32 @@ def cell_ratio(r: dict[str, Any], name: str, metric: str) -> float | None:
     return v if isinstance(v, float) and v > 0 else None
 
 
+# A composed-op rope row beside rows that timed mx.fast.rope: left out of
+# MLX's comparisons, so that one MLX arm stands for RoPE.
+COMPOSED_ROPE = "composed ops (earlier records)"
+
+
+def timed_fast_rope(rows: list[dict[str, Any]], name: str, metric: str) -> bool:
+    """Whether a rope row that timed mx.fast.rope has a ratio for baseline
+    ``name`` and ``metric``: then that baseline's RoPE takes only such rows,
+    as reduce's does, per metric."""
+    return any(
+        r["kernel"] == "rope" and fast_rope(r) and cell_ratio(r, name, metric)
+        for r in rows
+    )
+
+
+def mlx_arm_ratio(
+    r: dict[str, Any], name: str, metric: str, fast: bool
+) -> float | None:
+    """``cell_ratio`` for the every-baseline tables: when rope rows that
+    timed mx.fast.rope have this baseline and metric (``fast``), the MLX
+    baselines take only those of its rope rows."""
+    if fast and name.startswith("mlx") and r["kernel"] == "rope" and not fast_rope(r):
+        return None
+    return cell_ratio(r, name, metric)
+
+
 def baseline_stats(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Per baseline and metric: (geomean, shapes at 1.00x or more, shapes
     timed); and the shapes without a latency for it, by reason."""
@@ -1450,13 +1522,21 @@ def baseline_stats(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for name, label in BASELINES:
         st: dict[str, Any] = {"name": name, "label": label}
         for metric in METRICS:
-            vals = [x for x in (cell_ratio(r, name, metric) for r in rows) if x]
+            fast = timed_fast_rope(rows, name, metric)
+            vals = [
+                x for x in (mlx_arm_ratio(r, name, metric, fast) for r in rows) if x
+            ]
             st[metric] = (gmean(vals), sum(x >= 1 for x in vals), len(vals))
         why: dict[str, int] = {}
         kernels: set[str] = set()
+        fast = timed_fast_rope(rows, name, LAT)
         for r in rows:
-            if cell_ratio(r, name, LAT) is None:
-                reason = str(r.get(f"{name}_status") or "no timing")
+            if mlx_arm_ratio(r, name, LAT, fast) is None:
+                reason = (
+                    COMPOSED_ROPE
+                    if cell_ratio(r, name, LAT) is not None
+                    else str(r.get(f"{name}_status") or "no timing")
+                )
                 why[reason] = why.get(reason, 0) + 1
                 kernels.add(r["kernel"])
         st["left_out"] = (why, sorted(kernels))
@@ -1514,7 +1594,14 @@ def every_baseline_section(
         )
     ]
     legacy = red["suite"].get(f"legacy_{LAT}") or {}
-    if legacy.get("rope_baseline") == "mx.fast.rope" and legacy.get("geomean"):
+    # Records before manifest llm-4: the suite's RoPE comes from Track 2's
+    # mx.fast.rope cells, the MLX arm here is composed ops.
+    if (
+        legacy.get("rope_baseline") == "mx.fast.rope"
+        and legacy.get("geomean")
+        and red["suite"].get(f"rope_composed_{LAT}")
+        and not any(r["kernel"] == "rope" and fast_rope(r) for r in rows)
+    ):
         notes.append(
             f"The suite aggregates' legacy figure ({fx(legacy['geomean'])}, above) "
             f"takes RoPE against mx.fast.rope instead of this arm's composed ops "
@@ -1535,6 +1622,11 @@ def every_baseline_section(
 def operator_baseline_table(rows: list[dict[str, Any]]) -> str:
     """Per operator and baseline: geomean over the operator's shapes,
     'latency (GPU time)'."""
+    fast = {
+        (name, m): timed_fast_rope(rows, name, m)
+        for name, _ in BASELINES
+        for m in (LAT, GPU)
+    }
     per: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         per.setdefault(r["kernel"], []).append(r)
@@ -1542,8 +1634,8 @@ def operator_baseline_table(rows: list[dict[str, Any]]) -> str:
     for k in sorted(per):
         cells = [k, str(len(per[k]))]
         for name, _ in BASELINES:
-            lat = gmean([cell_ratio(r, name, LAT) for r in per[k]])
-            gpu = gmean([cell_ratio(r, name, GPU) for r in per[k]])
+            lat = gmean([mlx_arm_ratio(r, name, LAT, fast[name, LAT]) for r in per[k]])
+            gpu = gmean([mlx_arm_ratio(r, name, GPU, fast[name, GPU]) for r in per[k]])
             cells.append(
                 "–" if lat is None and gpu is None else f"{fx(lat)} ({fx(gpu)})"
             )
@@ -1824,13 +1916,72 @@ def eager_losses(rdir: Path) -> list[dict[str, Any]]:
     return out
 
 
+# Track 1's rope providers, as the accuracy line names them.
+ROPE_PROVIDERS = (
+    ("torch_eager", "torch eager"),
+    ("torch_compile", "torch.compile"),
+    ("helion", "Helion"),
+    ("mlx", "MLX (mx.fast.rope)"),
+    ("mlx_compile", "mx.compile"),
+)
+
+
+def rope_accuracy(rdir: Path) -> str | None:
+    """Track 1's rope rows that timed mx.fast.rope: each provider's largest
+    error against RoPE as exact math, and the table readers' against the
+    product of their own tables (rope's second gate); None for earlier
+    records."""
+    rows = [
+        r
+        for r in load_csv(rdir / "t1_cells.csv")
+        if r.get("kernel") == "rope"
+        and str(r.get("supplementary")) != "True"
+        and fast_rope(r)
+    ]
+    if not rows:
+        return None
+
+    def worst(col: str) -> float | None:
+        vals = [v for r in rows if isinstance(v := r.get(col), float)]
+        return max(vals) if vals else None
+
+    parts = []
+    for col, what in (
+        ("max_abs", "against RoPE as exact math (float64 angles)"),
+        (
+            "max_abs_tables",
+            "the table readers against the float64 product of their tables (FP32 gate)",
+        ),
+    ):
+        items = [
+            f"{name} {v:.1e}"
+            for p, name in ROPE_PROVIDERS
+            if (v := worst(f"{p}_{col}")) is not None
+        ]
+        if items:
+            parts.append(f"{what}: {', '.join(items)}")
+    failed = [
+        name
+        for p, name in ROPE_PROVIDERS
+        if any(r.get(f"{p}_status") == "failed_correctness" for r in rows)
+    ]
+    return (
+        f"RoPE accuracy, largest |error| over Track 1's "
+        f"{plural(len(rows), 'rope shape')}: "
+        + "; ".join(parts)
+        + "."
+        + (f" Failed a check: {', '.join(failed)}." if failed else "")
+    )
+
+
 def mlx_operator_lines(
     charts: dict[str, str | None],
     ops: list[dict[str, Any]],
     suite: dict[str, dict[str, Any]],
+    rope: str | None = None,
 ) -> list[str]:
     """The appendix's operator charts against MLX (latency, GPU time), with
-    their suite table and notes."""
+    their suite table and notes (``rope``: the RoPE accuracy line)."""
     if not suite.get("helion"):
         return []
     L = ["### Operators against MLX", ""]
@@ -1850,7 +2001,8 @@ def mlx_operator_lines(
     gaps: dict[tuple[str, str], list[str]] = {}
     for o in ops:
         for system, reason in o["why"].items():
-            gaps.setdefault((reason, o["kernel"]), []).append(SYSTEM_NAME[system])
+            if not o["values"].get(system):
+                gaps.setdefault((reason, o["kernel"]), []).append(SYSTEM_NAME[system])
     items = [
         (
             f"Helion against MLX by operator: largest "
@@ -1872,6 +2024,7 @@ def mlx_operator_lines(
             f"{mlx_meaning([o for o in ops if o['values'].get('helion')])} "
             "(bracketed on the chart)."
         ),
+        rope,
     ]
     return [*L, *(f"- {b}" for b in items if b), ""]
 
@@ -1982,7 +2135,9 @@ def plots_section(
                             )
                             + "."
                         )
-                        if rope and "mlx" in rope["why"]
+                        if rope
+                        and rope["why"].get("mlx") == ROPE_NOT_TIMED
+                        and not rope["values"].get("mlx")
                         else None,
                         f"torch.compile returns wrong results on {', '.join(wrong)}."
                         if wrong
@@ -2422,6 +2577,7 @@ def figure_tables(
             f"{fx(s.get(f'rope_composed_{m}'))} by {words}"
             for m, words in ((LAT, "latency"), (GPU, "GPU time"))
             if s.get(f"legacy_{m}", {}).get("rope_baseline") == "mx.fast.rope"
+            and s.get(f"rope_composed_{m}")
         ]
         if instead:
             A(
@@ -2856,7 +3012,9 @@ def write_md(
         A("")
         A(f"![Plot 1 by GPU time]({charts['plot1_gpu']})")
         A("")
-    lines += mlx_operator_lines(charts, data["ops_mlx"], data["mlx_suite"])
+    lines += mlx_operator_lines(
+        charts, data["ops_mlx"], data["mlx_suite"], data.get("rope_accuracy")
+    )
     lines += figure_tables(red, charts, cv)
     lines += every_baseline_section(red, rows, stats)
     if rows:
@@ -3102,6 +3260,7 @@ def main(argv: list[str] | None = None) -> None:
         "losses": eager_losses(args.reduced),
         "ops_mlx": ops_mlx,
         "mlx_suite": operator_suite(ops_mlx, ops_mlx_gpu),
+        "rope_accuracy": rope_accuracy(args.reduced),
         "groups": fragment_groups(args.reduced),
         "graphs": inductor_graphs(t3, args.t3.parent / "t3_graphs.csv" if t3 else None),
     }

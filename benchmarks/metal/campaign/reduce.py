@@ -21,9 +21,11 @@ block ratios over clean blocks.  The metrics:
 
 Operator summaries: geometric mean over shapes, exact min/max, count >= 1.00
 and the denominator.  Suite aggregates under the legacy mapping (native MLX,
-llama.cpp's kernels for Q6_K, and for RoPE mx.fast.rope when Track 2 timed
-it, else Track 1's composed-op MLX arm) and the compiled-chain mapping
-(mx.compile for the operators MLX writes as composed ops).
+llama.cpp's kernels for Q6_K, and for RoPE mx.fast.rope: Track 1's own MLX
+arm from manifest llm-4 on; for earlier records, whose Track 1 arm is
+composed ops, Track 2's rope_fast cells when Track 2 timed them) and the
+compiled-chain mapping (mx.compile for the operators MLX writes as composed
+ops).
 Supplementary cells (KERNEL:@...) never enter operator or suite aggregates.
 OUT/columns.md documents the CSV columns.
 
@@ -154,15 +156,18 @@ Columns (t1_cells.csv, t2_cells.csv):
 | `delta_vs_old_wall` | as `delta_vs_old`, with the new synchronized wall time |
 | `<p>_compute_per_call`, `<p>_blits_per_call`, `<p>_kernels` | GPU work per call from the encoder hooks |
 | `<p>_max_abs`, `<p>_max_rel`, `<p>_mismatches` | correctness check against the reference (unpoisoned call) |
+| `<p>_max_abs_<gate>` | the same call against an operator's further reference (rope's `tables`: the product of the tables the table readers read, at FP32) |
 | `helion_configs`, `helion_lowerings`, `helion_msl` | Helion's configs, matmul lowerings and MSL hashes |
 | `status`, `reason`, `attempt`, `previous_status`, `attempt_history` | the cell's outcome (ok: enough clean blocks in every regime) and earlier attempts |
+| `manifest_version` | the suite definition that timed the cell (Track 1; empty in records before llm-4) |
 | `regimes`, `clean_blocks`, `blocks_run`, `thermal_flagged_blocks`, `foreign_flagged_blocks` | the blocks a cell ran and why some did not count |
 | `clean_block_dev`, `flagged_block_dev` | spread of the MLX wall ratio over clean blocks, and of flagged blocks against them |
 
 Operator tables: `t1_operators_<mapping>_<metric>.csv` for metric issue, gpu
 and wall (legacy mapping: MLX's native kernels, llama.cpp for Q6_K, and for
-RoPE mx.fast.rope from Track 2 when it ran, else MLX's composed ops;
-compiled_chain: mx.compile for the composed-op operators).
+RoPE mx.fast.rope, Track 1's own arm from manifest llm-4 on, else Track 2's
+when it ran, else MLX's composed ops; compiled_chain: mx.compile for the
+composed-op operators).
 """
 
 
@@ -304,6 +309,7 @@ def row_of(d: dict[str, Any], tune: dict[str, Any] | None) -> dict[str, Any]:
         "tune_status": (tune or {}).get("status"),
         "attempt": d.get("attempt", 1),
         "previous_status": d.get("previous_status"),
+        "manifest_version": d.get("manifest_version"),
     }
     provs = d.get("providers") or {}
     for name, rec in provs.items():
@@ -323,9 +329,15 @@ def row_of(d: dict[str, Any], tune: dict[str, Any] | None) -> dict[str, Any]:
         chk = rec.get("check") or {}
         if chk:
             un = chk.get("unpoisoned") or {}
-            row[f"{name}_max_abs"] = un.get("max_abs")
-            row[f"{name}_max_rel"] = un.get("max_rel")
+            # A check that failed before comparing an element (numel 0: a
+            # wrong shape or dtype) has no maximum to report.
+            row[f"{name}_max_abs"] = None if un.get("numel") == 0 else un.get("max_abs")
+            row[f"{name}_max_rel"] = None if un.get("numel") == 0 else un.get("max_rel")
             row[f"{name}_mismatches"] = un.get("mismatches")
+            for gate, g in (un.get("gates") or {}).items():
+                row[f"{name}_max_abs_{gate}"] = (
+                    None if g.get("numel") == 0 else g.get("max_abs")
+                )
     lowers = sorted(
         {m["lowering"] for m in d.get("msl_compiled", []) + d.get("msl_exported", [])}
     )
@@ -468,24 +480,33 @@ def ok(r: dict[str, Any], base: str, metric: str) -> float | None:
     return r.get(f"{base}_{metric}")
 
 
+def fast_rope(row: dict[str, Any]) -> bool:
+    """Whether a Track 1 rope row's MLX arm is mx.fast.rope: records from
+    manifest llm-4 on carry ``manifest_version``; earlier records time
+    MLX's composed ops."""
+    return bool(row.get("manifest_version"))
+
+
 def operator_table(
     rows: list[dict[str, Any]],
     mapping: dict[str, str],
     metric: str,
-    rope_fast: list[tuple[str, float]] | None = None,
+    rope: list[tuple[str, float]] | None = None,
 ) -> list[dict[str, Any]]:  # type: ignore[no-untyped-def]
+    """Per operator, the speedups over ``mapping``'s MLX arm; ``rope``, when
+    given, is RoPE's against mx.fast.rope (replacing Track 1's rope rows)."""
     by: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
         if r["supplementary"]:
             continue
         k = r["kernel"]
-        if k == "rope" and rope_fast is not None:
+        if k == "rope" and rope is not None:
             continue
         v = ok(r, mapping.get(k, "mlx"), metric)
         if v:
             by.setdefault(k, []).append((r["label"], v))
-    if rope_fast is not None:
-        by["rope"] = rope_fast
+    if rope is not None:
+        by["rope"] = rope
     out = []
     for k, vals in sorted(by.items()):
         xs = [v for _, v in vals]
@@ -493,7 +514,7 @@ def operator_table(
             {
                 "kernel": k,
                 "baseline": "mx.fast.rope"
-                if (k == "rope" and rope_fast is not None)
+                if (k == "rope" and rope is not None)
                 else mapping.get(k, "mlx"),
                 "n": len(xs),
                 "geomean": gmean(xs),
@@ -587,24 +608,34 @@ def main(argv: list[str] | None = None) -> None:
 
     legacy = dict.fromkeys(HANDWRITTEN + CHAINS + ("rope",), "mlx")
     compiled = {**legacy, **dict.fromkeys(CHAINS, "mlx_compile")}
-    rope_by_label = {}
-    for r in t2:
-        if r["kernel"] == "rope_fast":
-            rope_by_label[r["cell"]] = r
+    # RoPE against mx.fast.rope, per metric, from one source: Track 1's own
+    # rope rows whose MLX arm is mx.fast.rope (records from manifest llm-4
+    # on), else Track 2's rope_fast cells, else none (Track 1's composed-op
+    # rows then stand as they are). Rows of the two kinds never mix.
+    t1_rope = [r for r in t1 if r["kernel"] == "rope" and not r["supplementary"]]
+    t2_rope = [r for r in t2 if r["kernel"] == "rope_fast"]
+
+    def rope_values(col: str) -> list[tuple[str, float]] | None:
+        for rows in ([r for r in t1_rope if fast_rope(r)], t2_rope):
+            vals = [
+                (r["label"] or r["cell"], v) for r in rows if (v := ok(r, "mlx", col))
+            ]
+            if vals:
+                return vals
+        return None
 
     def suite_values(mapping: dict[str, str], col: str) -> tuple[list[float], bool]:
-        """Every shape's speedup under ``mapping`` from column suffix ``col``
-        (rope against mx.fast.rope from Track 2 when Track 2 has it)."""
-        rope_fast = [ok(r, "mlx", col) for r in rope_by_label.values()]
-        rope_fast = [v for v in rope_fast if v]
+        """Every shape's speedup under ``mapping`` from column suffix ``col``,
+        RoPE against mx.fast.rope when a source has it (``rope_values``)."""
+        rope = rope_values(col)
         vals = []
         for r in t1:
-            if r["supplementary"] or (r["kernel"] == "rope" and rope_fast):
+            if r["supplementary"] or (r["kernel"] == "rope" and rope is not None):
                 continue
             v = ok(r, mapping.get(r["kernel"], "mlx"), col)
             if v:
                 vals.append(v)
-        return vals + rope_fast, bool(rope_fast)
+        return vals + [v for _, v in rope or []], rope is not None
 
     summary: dict[str, Any] = {
         "tables": {},
@@ -613,39 +644,30 @@ def main(argv: list[str] | None = None) -> None:
         "report_metrics": list(REPORT_METRICS),
     }
     for metric in METRICS:
-        rope_fast = [
-            (r["label"] or r["cell"], ok(r, "mlx", metric))
-            for r in rope_by_label.values()
-        ]
-        rope_fast = [(lab, v) for lab, v in rope_fast if v] or None
+        rope = rope_values(metric)
         for name, mapping in (("legacy", legacy), ("compiled_chain", compiled)):
-            table = operator_table(t1, mapping, metric, rope_fast)
+            table = operator_table(t1, mapping, metric, rope)
             write_csv(out / f"t1_operators_{name}_{metric}.csv", table)
             summary["tables"][f"{name}_{metric}"] = table
-            vals, fast_rope = suite_values(mapping, metric)
-            has_rope = fast_rope or any(
-                ok(r, mapping.get("rope", "mlx"), metric)
-                for r in t1
-                if r["kernel"] == "rope" and not r["supplementary"]
+            vals, fast = suite_values(mapping, metric)
+            has_rope = fast or any(
+                ok(r, mapping.get("rope", "mlx"), metric) for r in t1_rope
             )
             summary["suite"][f"{name}_{metric}"] = {
                 "shapes": len(vals),
                 "operators": len(table),
                 "geomean": gmean(vals),
                 "at_or_above_1": sum(1 for x in vals if x >= 1.0),
-                # RoPE's baseline: mx.fast.rope (Track 2's cells) when Track 2
-                # timed it, else Track 1's MLX arm (composed ops).
+                # RoPE's baseline: mx.fast.rope when a source has it, else
+                # Track 1's composed ops.
                 "rope_baseline": (
-                    ("mx.fast.rope" if fast_rope else "mlx") if has_rope else None
+                    ("mx.fast.rope" if fast else "mlx") if has_rope else None
                 ),
             }
-        # The rope row against MLX's composed ops (the operator's own MLX arm).
+        # The rope row against MLX's composed ops: Track 1's rows from before
+        # manifest llm-4 (later rows time mx.fast.rope).
         summary["suite"][f"rope_composed_{metric}"] = gmean(
-            [
-                ok(r, "mlx", metric)
-                for r in t1
-                if r["kernel"] == "rope" and ok(r, "mlx", metric)
-            ]
+            [ok(r, "mlx", metric) for r in t1_rope if not fast_rope(r)]
         )
 
     # Sensitivity to the regime choice: the suite with both providers held to

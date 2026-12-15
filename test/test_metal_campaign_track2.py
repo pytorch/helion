@@ -62,7 +62,9 @@ class TestGates(unittest.TestCase):
 
         for cell in ("conv:1", "gnq:1", "gnn:1", "rope_fast:512x2048"):
             case = track2.Case(cell)
-            ref = case.ref
+            # Helion's rope_fwd reads the tables: its exact output is their
+            # product, which its second gate holds it to.
+            ref = case.table_ref if cell.startswith("rope_fast") else case.ref
             self.assertTrue(case.compare("helion", ref)["passed"], cell)
             if isinstance(ref, list):
                 bad = [ref[0], torch.full_like(ref[1], float("nan"))]
@@ -70,6 +72,19 @@ class TestGates(unittest.TestCase):
                 bad = ref.clone()
                 bad.view(-1)[-1] = float("nan")
             self.assertFalse(case.compare("helion", bad)["passed"], cell)
+
+    def test_rope_fast_holds_helion_to_its_tables(self) -> None:
+        from benchmarks.metal.campaign import track2
+
+        # RoPE as exact math is within the analytic bound, which is all
+        # mx.fast.rope (no tables) is held to; Helion reads the tables, and
+        # exact RoPE is off their product by more than FP32 allows.
+        case = track2.Case("rope_fast:512x2048")
+        self.assertTrue(case.compare("mlx", case.ref)["passed"])
+        check = case.compare("helion", case.ref)
+        self.assertFalse(check["passed"])
+        self.assertTrue(check["reason"].startswith("tables: "), check["reason"])
+        self.assertLessEqual(check["max_abs"], check["atol"])
 
     def test_attention_gates(self) -> None:
         from benchmarks.metal.campaign import track2

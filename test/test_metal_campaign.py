@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import importlib.util
 import json
 import math
@@ -495,6 +496,73 @@ class TestReduce(unittest.TestCase):
         rows = (tmp / "out" / "t1_cells.csv").read_text().splitlines()
         self.assertEqual(len(rows), 1 + 4)
 
+    def test_rope_comes_from_track1_once_it_times_mx_fast_rope(self) -> None:
+        # Track 1's rope cell runs 2x MLX's arm, Track 2's rope_fast cell 1.25x
+        # mx.fast.rope. Records before manifest llm-4 time composed ops in
+        # Track 1, so Track 2's cell stands in for mx.fast.rope; later ones
+        # (with manifest_version) time mx.fast.rope themselves.
+        for version, figure, composed in ((None, 1.25, 2.0), ("llm-4", 2.0, None)):
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+            for track, cell, label, ratio in (
+                ("t1", "rope:0", "(8192, 1024)", 2.0),
+                ("t2", "rope_fast:512x2048", "512x2048", 1.25),
+            ):
+                (tmp / track / "time").mkdir(parents=True)
+                record = _record(cell, label, {}, ratio)
+                if version and track == "t1":
+                    record["manifest_version"] = version
+                name = cell.replace(":", "__") + ".json"
+                (tmp / track / "time" / name).write_text(json.dumps(record))
+            out = tmp / "out"
+            reduce.main(
+                ["--t1", str(tmp / "t1"), "--t2", str(tmp / "t2"), "--out", str(out)]
+            )
+            red = json.loads((out / "reduced.json").read_text())
+            suite = red["suite"]["legacy_issue"]
+            self.assertEqual(suite["rope_baseline"], "mx.fast.rope", version)
+            self.assertAlmostEqual(suite["geomean"], figure)
+            (rope,) = red["tables"]["legacy_issue"]
+            self.assertEqual(rope["baseline"], "mx.fast.rope")
+            self.assertEqual(red["suite"]["rope_composed_issue"], composed)
+        # Each further gate a provider passed has its own error column.
+        record = _record("rope:4", "(8192, 16384)", {}, 2.0)
+        record["manifest_version"] = "llm-4"
+        record["providers"]["helion"]["check"] = {
+            "passed": True,
+            "unpoisoned": {"max_abs": 4e-3, "gates": {"tables": {"max_abs": 3e-7}}},
+        }
+        # A check that compared nothing (a wrong shape) reports no maximum.
+        record["providers"]["mlx"]["check"] = {
+            "passed": False,
+            "unpoisoned": {"max_abs": 0.0, "numel": 0},
+        }
+        (tmp / "t1" / "time" / "rope__4.json").write_text(json.dumps(record))
+        reduce.main(
+            ["--t1", str(tmp / "t1"), "--t2", str(tmp / "t2"), "--out", str(out)]
+        )
+        with open(out / "t1_cells.csv") as f:
+            (row,) = [r for r in csv.DictReader(f) if r["cell"] == "rope:4"]
+        self.assertEqual(
+            (row["helion_max_abs"], row["helion_max_abs_tables"]), ("0.004", "3e-07")
+        )
+        self.assertEqual(row["mlx_max_abs"], "")
+        (tmp / "t1" / "time" / "rope__4.json").unlink()
+        # Both kinds of record in one run: RoPE against mx.fast.rope takes the
+        # versioned rows only, the composed figure the others; never mixed.
+        newer = _record("rope:2", "(8192, 4096)", {}, 3.0)
+        newer["manifest_version"] = "llm-4"
+        (tmp / "t1" / "time" / "rope__2.json").write_text(json.dumps(newer))
+        older = _record("rope:0", "(8192, 1024)", {}, 2.0)
+        (tmp / "t1" / "time" / "rope__0.json").write_text(json.dumps(older))
+        reduce.main(
+            ["--t1", str(tmp / "t1"), "--t2", str(tmp / "t2"), "--out", str(out)]
+        )
+        red = json.loads((out / "reduced.json").read_text())
+        self.assertAlmostEqual(red["suite"]["legacy_issue"]["geomean"], 3.0)
+        self.assertEqual(red["suite"]["legacy_issue"]["shapes"], 1)
+        self.assertAlmostEqual(red["suite"]["rope_composed_issue"], 2.0)
+
     def test_a_record_without_its_cell_keeps_its_status(self) -> None:
         tmp = _synthetic_run(self)
         # Written by a worker that died before the supervisor filled it in.
@@ -918,6 +986,69 @@ class TestReportTrack4(unittest.TestCase):
             [("layer_norm a", True), ("layer_norm b", False), ("layer_norm c", True)],
         )
 
+    def test_rope_accuracy_names_each_reference(self) -> None:
+        from benchmarks.metal.campaign import report
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        base = {"kernel": "rope", "supplementary": "False", "status": "ok"}
+        rows = [
+            {
+                **base,
+                "cell": f"rope:{i}",
+                "manifest_version": "llm-4",
+                "torch_eager_max_abs": str(e),
+                "helion_max_abs": str(e),
+                "mlx_max_abs": str(m),
+                "torch_eager_max_abs_tables": "2e-07",
+                "helion_max_abs_tables": str(h),
+            }
+            for i, (e, m, h) in enumerate(
+                ((2.5e-4, 2.6e-4, 1e-7), (4.3e-3, 5e-3, 3e-7))
+            )
+        ]
+        keys = list(rows[0])
+        with open(tmp / "t1_cells.csv", "w") as f:
+            f.write(",".join(keys) + "\n")
+            f.writelines(",".join(r[k] for k in keys) + "\n" for r in rows)
+        self.assertEqual(
+            report.rope_accuracy(tmp),
+            "RoPE accuracy, largest |error| over Track 1's 2 rope shapes: against "
+            "RoPE as exact math (float64 angles): torch eager 4.3e-03, Helion "
+            "4.3e-03, MLX (mx.fast.rope) 5.0e-03; the table readers against the "
+            "float64 product of their tables (FP32 gate): torch eager 2.0e-07, "
+            "Helion 3.0e-07.",
+        )
+        # Earlier records hold no such rows.
+        Path(tmp / "t1_cells.csv").write_text(
+            "cell,kernel,supplementary,status\nrope:0,rope,False,ok\n"
+        )
+        self.assertIsNone(report.rope_accuracy(tmp))
+
+    def test_every_baseline_tables_keep_one_mlx_arm_for_rope(self) -> None:
+        from benchmarks.metal.campaign import report
+
+        old = {"kernel": "rope", "mlx_issue": 2.0, "mlx_gpu": 2.0}
+        new = {**old, "mlx_issue": 3.0, "mlx_gpu": 3.0, "manifest_version": "llm-4"}
+        # Beside a row that timed mx.fast.rope, the composed-op row is left
+        # out of MLX's figures, not averaged with it.
+        mlx = report.baseline_stats([old, new])[0]
+        self.assertEqual(mlx["name"], "mlx")
+        self.assertAlmostEqual(mlx["issue"][0], 3.0)
+        self.assertEqual(mlx["issue"][1:], (1, 1))
+        self.assertEqual(mlx["left_out"][0], {report.COMPOSED_ROPE: 1})
+        self.assertIn(
+            "| rope | 2 | 3.00x (3.00x) | – |",
+            report.operator_baseline_table([old, new]),
+        )
+        # Without such rows, the composed-op rows are MLX's arm; so too per
+        # metric, beside a versioned row without an MLX ratio, as in reduce.
+        self.assertAlmostEqual(report.baseline_stats([old])[0]["issue"][0], 2.0)
+        untimed = {"kernel": "rope", "manifest_version": "llm-4"}
+        self.assertAlmostEqual(
+            report.baseline_stats([old, untimed])[0]["issue"][0], 2.0
+        )
+
     def test_plot1_rope_baseline_follows_the_cells(self) -> None:
         from benchmarks.metal.campaign import report
 
@@ -957,6 +1088,56 @@ class TestReportTrack4(unittest.TestCase):
         self.assertEqual(
             report.operator_rows(tmp, "gpu")[0]["mlx_as"], "MLX composed ops"
         )
+        # Against torch eager, MLX has no RoPE bar from such records.
+        (rope,) = report.operator_rows(tmp, "issue", "torch_eager")
+        self.assertEqual(
+            rope["why"]["mlx"], "mx.fast.rope not timed against torch eager"
+        )
+        # Records from manifest llm-4 on time mx.fast.rope in Track 1 itself:
+        # it is RoPE's MLX against MLX and against torch eager alike.
+        t1 |= {"manifest_version": "llm-4", "torch_eager_issue": "8.0"}
+        Path(tmp / "t1_cells.csv").write_text(
+            ",".join(t1) + "\n" + ",".join(t1.values()) + "\n"
+        )
+        (rope,) = report.operator_rows(tmp, "issue")
+        self.assertEqual(rope["mlx_as"], "mx.fast.rope")
+        self.assertEqual(
+            rope["values"],
+            {"helion": [2.0], "torch_compile": [0.5], "torch_eager": [0.25]},
+        )
+        (rope,) = report.operator_rows(tmp, "issue", "torch_eager")
+        self.assertEqual(
+            rope["values"],
+            {"helion": [8.0], "torch_compile": [2.0], "mlx": [4.0]},
+        )
+        self.assertEqual(rope["why"], {})
+        # Beside an earlier composed-op row, MLX's bar takes the versioned row
+        # only and names why the other has none.
+        old = {**t1, "cell": "rope:1", "label": "b", "manifest_version": ""}
+        failed = {
+            **t1,
+            "cell": "rope:2",
+            "label": "c",
+            "mlx_issue": "",
+            "mlx_status": "failed_correctness",
+        }
+        keys = list(dict.fromkeys([*t1, *old, *failed]))
+        with open(tmp / "t1_cells.csv", "w") as f:
+            f.write(",".join(keys) + "\n")
+            f.writelines(
+                ",".join(str(row.get(k, "")) for k in keys) + "\n" for row in (t1, old)
+            )
+        (rope,) = report.operator_rows(tmp, "issue", "torch_eager")
+        self.assertEqual(rope["values"]["mlx"], [4.0])
+        self.assertEqual(len(rope["values"]["helion"]), 2)
+        self.assertEqual(rope["why"]["mlx"], report.ROPE_NOT_TIMED)
+        # mx.fast.rope that failed its check is wrong, not untimed.
+        with open(tmp / "t1_cells.csv", "w") as f:
+            f.write(",".join(keys) + "\n")
+            f.write(",".join(str(failed.get(k, "")) for k in keys) + "\n")
+        (rope,) = report.operator_rows(tmp, "issue", "torch_eager")
+        self.assertNotIn("mlx", rope["values"])
+        self.assertEqual(rope["why"]["mlx"], "wrong results")
 
 
 class TestProvenance(unittest.TestCase):
