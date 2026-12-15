@@ -301,7 +301,9 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_i8x8_to_bf16x8",
         "_cute_i8x16_to_bf16x16",
         "_cute_u4sym_x8_to_bf16x8",
+        "_cute_u4sym_x16_to_bf16x16",
         "_cute_u4_x8_to_bf16x8_bias128",
+        "_cute_u4_x16_to_bf16x16_bias128",
         "_cute_e4m3x8_to_f32x8",
         "_cute_e4m3x16_to_f32x16",
         "_cute_f32x8_to_bf16x8",
@@ -4267,9 +4269,17 @@ class CuteBackend(Backend):
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "u4sym_x8_to_bf16x8 as _cute_u4sym_x8_to_bf16x8"
             ),
+            "_cute_u4sym_x16_to_bf16x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4sym_x16_to_bf16x16 as _cute_u4sym_x16_to_bf16x16"
+            ),
             "_cute_u4_x8_to_bf16x8_bias128": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "u4_x8_to_bf16x8_bias128 as _cute_u4_x8_to_bf16x8_bias128"
+            ),
+            "_cute_u4_x16_to_bf16x16_bias128": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4_x16_to_bf16x16_bias128 as _cute_u4_x16_to_bf16x16_bias128"
             ),
             "_cute_e4m3x8_to_f32x8": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "

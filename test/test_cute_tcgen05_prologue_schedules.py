@@ -143,7 +143,13 @@ class TestCuteTcgen05PrologueSchedules(TestCase):
                     )
                     code = bk.to_code(decode_seeds[0])
                     ast.parse(code)
-                    if name in ("chan_nk_m1", "grp_nk_m16", "grp_kn_m16"):
+                    if name in (
+                        "chan_nk_m1",
+                        "grp_nk_m16",
+                        "grp_kn_m16",
+                        "i4sym_m8",
+                        "i4zp_m16",
+                    ):
                         self.assertEqual(
                             decode_seeds[0].config.get("tcgen05_a_source"), "tmem", name
                         )

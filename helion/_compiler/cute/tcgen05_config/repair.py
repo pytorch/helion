@@ -131,6 +131,7 @@ from ..tcgen05.knobs import epi_warps_knob
 from ..tcgen05.knobs import epilogue_layout_knob
 from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05.tmem_a_xform import tcgen05_tmem_a_admitted
+from ..tcgen05.tmem_a_xform import tcgen05_tmem_a_two_cta_per_sm_admitted
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CHOICES
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_SMEM
@@ -262,6 +263,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
 from ..tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
 from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_TMEM_A_TWO_CTA_ACC_COLS
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -11321,6 +11323,11 @@ def _normalize_prologue_config(
     raw_a_source = config.get(TCGEN05_A_SOURCE_CONFIG_KEY)
     use_tmem_a = False
     if raw_a_source == TCGEN05_A_SOURCE_TMEM:
+        bm_t: object = None
+        bn_t: object = None
+        bk_t: object = None
+        cm_t: object = None
+        cn_t: object = None
         if view is not None and state.matmul_input_dtype is not None:
             blocks_t, mi_t, ni_t, ki_t = view
             bm_t, bn_t, bk_t = blocks_t[mi_t], blocks_t[ni_t], blocks_t[ki_t]
@@ -11350,16 +11357,21 @@ def _normalize_prologue_config(
         if not use_tmem_a:
             if fix_invalid:
                 config[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
+                if config.get("cute_min_blocks_per_mp") == 2:
+                    config["cute_min_blocks_per_mp"] = 0
             else:
                 raise InvalidConfig(
                     "tcgen05_a_source='tmem' is not admitted for this shape/config"
                 )
         elif (
             not (
-                state.prologue_raw_mode == "compact_tma"
-                and state.prologue_is_mn_major
-                and state.prologue_raw_itemsize == 1
-                and not state.prologue_is_packed_int4
+                (
+                    state.prologue_raw_mode == "compact_tma"
+                    and state.prologue_is_mn_major
+                    and state.prologue_raw_itemsize == 1
+                    and not state.prologue_is_packed_int4
+                )
+                or state.is_i4_tmem_compact
             )
             and TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY in config
             and config[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] != 4
@@ -11370,6 +11382,136 @@ def _normalize_prologue_config(
                 raise InvalidConfig(
                     "tcgen05_a_source='tmem' requires tcgen05_prologue_xform_warps=4"
                 )
+        if config.get("cute_min_blocks_per_mp") == 2:
+            ab_req = config.get("tcgen05_ab_stages")
+            xw_req = config.get(TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY, 4)
+            sp_2cta = config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
+            acc_2cta = config.get("tcgen05_acc_stages", 2)
+            ab_2cta_cap = (
+                smem.max_ab_stages_that_fit(
+                    state,
+                    bm=bm_t,
+                    bn=bn_t,
+                    bk=bk_t,
+                    cluster_m=cm_t,
+                    a_source_tmem=True,
+                    c_stages=(
+                        c_st
+                        if isinstance(c_st := config.get("tcgen05_c_stages", 2), int)
+                        else 2
+                    ),
+                    ctas_per_sm=2,
+                )
+                if (
+                    view is not None
+                    and isinstance(bm_t, int)
+                    and isinstance(bn_t, int)
+                    and isinstance(bk_t, int)
+                    and isinstance(cm_t, int)
+                )
+                else 0
+            )
+            two_cta_ok = (
+                view is not None
+                and state.matmul_input_dtype is not None
+                and isinstance(cm_t, int)
+                and isinstance(cn_t, int)
+                and isinstance(bk_t, int)
+                and isinstance(bn_t, int)
+                and isinstance(xw_req, int)
+                and isinstance(acc_2cta, int)
+                and isinstance(sp_2cta, int)
+                and isinstance(ab_req, int)
+                and tcgen05_tmem_a_two_cta_per_sm_admitted(
+                    a_source_tmem=True,
+                    cluster_m=cm_t,
+                    cluster_n=cn_t,
+                    xform_warps=xw_req,
+                    bk=bk_t,
+                    bn=bn_t,
+                    acc_stages=acc_2cta,
+                    input_dtype_bytes=state.matmul_input_dtype.itemsize,
+                    split_k=sp_2cta,
+                    ab_stages=ab_req,
+                    ab_stages_2cta_cap=ab_2cta_cap,
+                )
+            )
+            if not two_cta_ok:
+                if fix_invalid:
+                    repaired_acc = (
+                        1
+                        if (
+                            isinstance(bn_t, int)
+                            and isinstance(acc_2cta, int)
+                            and acc_2cta * bn_t > TCGEN05_TMEM_A_TWO_CTA_ACC_COLS
+                            and bn_t <= TCGEN05_TMEM_A_TWO_CTA_ACC_COLS
+                        )
+                        else acc_2cta
+                    )
+                    repaired_ab = (
+                        min(ab_req, ab_2cta_cap)
+                        if isinstance(ab_req, int)
+                        else ab_2cta_cap
+                    )
+                    acc1_tmem_ok = True
+                    if (
+                        repaired_acc != acc_2cta
+                        and isinstance(bm_t, int)
+                        and isinstance(bn_t, int)
+                        and isinstance(bk_t, int)
+                        and isinstance(cm_t, int)
+                        and isinstance(cn_t, int)
+                    ):
+                        cfg_acc1 = dict(config, tcgen05_acc_stages=repaired_acc)
+                        acc1_tmem_ok = _tmem_a_admitted_for_state(
+                            state,
+                            cfg_acc1,
+                            a_source=raw_a_source,
+                            bm=bm_t,
+                            bn=bn_t,
+                            bk=bk_t,
+                            cm=cm_t,
+                            cn=cn_t,
+                        )
+                    can_repair_2cta = (
+                        acc1_tmem_ok
+                        and view is not None
+                        and isinstance(cm_t, int)
+                        and isinstance(cn_t, int)
+                        and isinstance(bk_t, int)
+                        and isinstance(bn_t, int)
+                        and isinstance(repaired_acc, int)
+                        and isinstance(sp_2cta, int)
+                        and state.matmul_input_dtype is not None
+                        and tcgen05_tmem_a_two_cta_per_sm_admitted(
+                            a_source_tmem=True,
+                            cluster_m=cm_t,
+                            cluster_n=cn_t,
+                            xform_warps=4,
+                            bk=bk_t,
+                            bn=bn_t,
+                            acc_stages=repaired_acc,
+                            input_dtype_bytes=state.matmul_input_dtype.itemsize,
+                            split_k=sp_2cta,
+                            ab_stages=repaired_ab,
+                            ab_stages_2cta_cap=ab_2cta_cap,
+                        )
+                    )
+                    if can_repair_2cta:
+                        config[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = 4
+                        if repaired_acc != acc_2cta:
+                            config["tcgen05_acc_stages"] = repaired_acc
+                        if isinstance(ab_req, int) and ab_req > ab_2cta_cap:
+                            config["tcgen05_ab_stages"] = ab_2cta_cap
+                    else:
+                        config["cute_min_blocks_per_mp"] = 0
+                else:
+                    raise InvalidConfig(
+                        "cute_min_blocks_per_mp=2 on TMEM-A requires cluster_m=1, "
+                        "cluster_n=1, split_k=1, xform_warps=4, "
+                        f"acc_stages*bn<={TCGEN05_TMEM_A_TWO_CTA_ACC_COLS}, "
+                        "and ab_stages fitting half SMEM capacity"
+                    )
     elif raw_a_source is not None and raw_a_source not in TCGEN05_A_SOURCE_CHOICES:
         if fix_invalid:
             config[TCGEN05_A_SOURCE_CONFIG_KEY] = TCGEN05_A_SOURCE_SMEM
@@ -11377,6 +11519,17 @@ def _normalize_prologue_config(
             raise InvalidConfig(
                 f"{TCGEN05_A_SOURCE_CONFIG_KEY} must be in "
                 f"{TCGEN05_A_SOURCE_CHOICES} (got {raw_a_source!r})"
+            )
+    if (
+        config.get("cute_min_blocks_per_mp") == 2
+        and config.get(TCGEN05_A_SOURCE_CONFIG_KEY) != TCGEN05_A_SOURCE_TMEM
+    ):
+        if fix_invalid:
+            config["cute_min_blocks_per_mp"] = 0
+        else:
+            raise InvalidConfig(
+                "cute_min_blocks_per_mp=2 on operand prologues requires "
+                "tcgen05_a_source='tmem'"
             )
 
     fixed_knobs: list[tuple[str, object]] = [
@@ -11407,6 +11560,7 @@ def _normalize_prologue_config(
     two_cta_split_k_ok = False
     if (
         config.get("tcgen05_cluster_m", 1) == 2
+        and not use_tmem_a
         and config.get(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY) is not True
         and not state.prologue_paired_k
         and state.prologue_raw_mode not in ("row_gather", "tma_shifted")

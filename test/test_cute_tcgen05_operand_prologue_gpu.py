@@ -39,6 +39,7 @@ from helion._testing.cute_operand_prologue_kernels import k_scale_q_only_rank4_a
 from helion._testing.cute_operand_prologue_kernels import k_scale_qk_dual_ab
 from helion._testing.cute_operand_prologue_kernels import k_softmax_pv_a
 from helion._testing.cute_operand_prologue_kernels import k_swiglu_a
+from helion._testing.cute_operand_prologue_kernels import k_weight_cast_nk
 import helion.language as hl
 
 
@@ -681,6 +682,25 @@ class TestCuteTcgen05OperandPrologueGPU(TestCase):
             )
             out_sw = bk_sw.compile_config(sk2_sw)(dy, x2, h)
             torch.testing.assert_close(out_sw, ref_sw, atol=5e-2, rtol=2e-2)
+
+    @onlyBackends(["cute"])
+    def test_tmem_a_256col_evict_first_sk8_gpu(self) -> None:
+        """Swapped streaming decode TMEM-A with dynamic 256-col TMEM allocation,
+        L2::evict_first TMA cache policy, and sk=8 ab=2 matches eager."""
+        torch.manual_seed(0)
+        x = torch.randn((1, 4096), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        w = torch.randn((4096, 4096), device=DEVICE, dtype=torch.float32) * 0.1
+        ref_wc = x @ w.to(torch.bfloat16).t()
+        bk_wc = k_weight_cast_nk.bind((x, w))
+        sk8 = next(
+            s
+            for s in bk_wc.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_a_source") == "tmem"
+            and s.config.get("tcgen05_split_k") == 8
+            and s.config.get("tcgen05_ab_stages") == 2
+        )
+        out_wc = bk_wc.compile_config(sk8)(x, w)
+        torch.testing.assert_close(out_wc, ref_wc, atol=5e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":

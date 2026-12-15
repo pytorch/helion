@@ -482,7 +482,7 @@
  "test/test_cute_tcgen05_tall_narrow_pair.py": 8.4,
  "test/test_cute_tcgen05_tall_narrow_seeds.py": 13.6,
  "test/test_cute_tcgen05_tile_factor_gpu.py": 17.2,
- "test/test_cute_tcgen05_tmem_a.py": 57.1,
+ "test/test_cute_tcgen05_tmem_a.py": 91.6,
  "test/test_cute_tcgen05_transposed_operand_facts.py": 10.7,
  "test/test_cute_tcgen05_unaligned_a.py": 8.1,
  "test/test_cute_tensor_index_masks.py": 1.5,

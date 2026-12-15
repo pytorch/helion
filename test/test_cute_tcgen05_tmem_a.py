@@ -21,6 +21,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_operand_prologue_kernels import k_grp_kn_b
 from helion._testing.cute_operand_prologue_kernels import k_grp_nk_b
+from helion._testing.cute_operand_prologue_kernels import k_i4_custom_b
+from helion._testing.cute_operand_prologue_kernels import k_i4sym_b
+from helion._testing.cute_operand_prologue_kernels import k_i4zp_b
 import helion.language as hl
 from helion.runtime.cute.host_wrappers.tcgen05 import HostWrapperContext
 from helion.runtime.cute.host_wrappers.tcgen05 import emit_ab_tma
@@ -943,9 +946,10 @@ def test_tmem_a_mn_major_8bit_trans_gpu() -> None:
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0))
 def test_tmem_a_group_scale_rmem_preload_and_prefill_swap_gpu() -> None:
-    """Group-scaled int8 (kn & nk, g=128) TMEM-A with rmem scale preload
-    (MN-major shuffle_sync + K-major _cute_i8x16_to_bf16x16), MN-major M=64
-    decode split-K, and 2-CTA swapped B-side widening prefill match eager."""
+    """Group-scaled int8 (kn & nk, g=128) TMEM-A (MN-major rmem preload +
+    shuffle_sync, K-major _cute_i8x16_to_bf16x16 with both L1-direct contiguous
+    and rmem-preloaded strided scales), MN-major M=64 decode split-K, and 2-CTA
+    swapped B-side widening prefill match eager."""
     torch.manual_seed(0)
     # 1. MN-major i8grp kn decode (M=64, cluster split-K + rmem preload + shuffle_sync)
     #    and 2-CTA swapped prefill (512x512x1024).
@@ -972,7 +976,8 @@ def test_tmem_a_group_scale_rmem_preload_and_prefill_swap_gpu() -> None:
             bk.compile_config(dc)(x, w, s), ref, atol=5e-2, rtol=2e-2
         )
 
-    # 2. K-major i8grp nk decode (M=16, _cute_i8x16_to_bf16x16 + rmem preload).
+    # 2. K-major i8grp nk decode (M=16, _cute_i8x16_to_bf16x16): both contiguous
+    #    sk (L1 direct) and strided-group sk (rmem _ta_kgbuf_0 preload).
     m_k, n_k, k_k, g_k = 16, 1024, 2048, 128
     xk = torch.randn((m_k, k_k), device=DEVICE, dtype=torch.bfloat16) * 0.25
     wk = torch.randint(-64, 64, (n_k, k_k), device=DEVICE, dtype=torch.int8)
@@ -985,13 +990,14 @@ def test_tmem_a_group_scale_rmem_preload_and_prefill_swap_gpu() -> None:
         .float()
         .t()
     ).to(torch.bfloat16)
-    bkk = k_grp_nk_b.bind((xk, wk, sk))
-    dck = bkk.config_spec.default_config()
-    assert dck.config.get("tcgen05_a_source") == "tmem"
-    assert dck.config.get("tcgen05_split_k_cluster") is True
-    torch.testing.assert_close(
-        bkk.compile_config(dck)(xk, wk, sk), refk, atol=5e-2, rtol=2e-2
-    )
+    for sk_arg in (sk, sk.t().contiguous().t()):
+        bkk = k_grp_nk_b.bind((xk, wk, sk_arg))
+        dck = bkk.config_spec.default_config()
+        assert dck.config.get("tcgen05_a_source") == "tmem"
+        assert dck.config.get("tcgen05_split_k_cluster") is True
+        torch.testing.assert_close(
+            bkk.compile_config(dck)(xk, wk, sk_arg), refk, atol=5e-2, rtol=2e-2
+        )
 
     # 3. 2-CTA swapped fp32 weight_cast prefill (1024x4096x1024).
     xp = torch.randn((1024, 1024), device=DEVICE, dtype=torch.bfloat16) * 0.125
@@ -1113,4 +1119,201 @@ def test_tmem_a_mn8_xw8_and_fp8_group_scale_gpu() -> None:
         ref_fkv,
         atol=1e-1,
         rtol=2e-2,
+    )
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_tmem_a_packed_int4_decode_gpu() -> None:
+    """Packed int4 (i4sym, i4zp, and custom nibble DAG) K-major compact_tma
+    TMEM-A decode (bk=128 for g=128, bk=64 for g=64, 8-warp ping-pong, s2f6x2
+    zero-point) matches eager."""
+    torch.manual_seed(0)
+    # 1. i4sym decode (M=1 g=128 bk=128 cluster split-K, M=16 g=64 bk=64).
+    for m_val, n_val, k_val, g in (
+        (1, 1024, 2048, 128),
+        (16, 1024, 2048, 64),
+    ):
+        x = torch.randn((m_val, k_val), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        wq = torch.randint(
+            0, 256, (n_val, k_val // 2), device=DEVICE, dtype=torch.uint8
+        )
+        s = torch.randn((n_val, k_val // g), device=DEVICE, dtype=torch.bfloat16) * 0.02
+        lo = (wq & 0xF).to(torch.int32) - 8
+        hi = (wq >> 4).to(torch.int32) - 8
+        w_unp = torch.stack([lo, hi], dim=-1).reshape(n_val, k_val // g, g).float()
+        ref = (
+            x.float()
+            @ (w_unp * s[:, :, None].float())
+            .reshape(n_val, k_val)
+            .to(torch.bfloat16)
+            .float()
+            .t()
+        ).to(torch.bfloat16)
+        bk = k_i4sym_b.bind((x, wq.t(), s.t()))
+        dc = bk.config_spec.default_config()
+        assert dc.config.get("tcgen05_a_source") == "tmem"
+        assert dc.config.get("tcgen05_cluster_m") == 1
+        torch.testing.assert_close(
+            bk.compile_config(dc)(x, wq.t(), s.t()), ref, atol=5e-2, rtol=2e-2
+        )
+
+    # 2. i4zp decode (M=16 g=128 bk=128 s2f6x2 + hoisted zp offset).
+    m_val, n_val, k_val, g = 16, 1024, 2048, 128
+    x = torch.randn((m_val, k_val), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    wq = torch.randint(0, 256, (n_val, k_val // 2), device=DEVICE, dtype=torch.uint8)
+    s = torch.randn((n_val, k_val // g), device=DEVICE, dtype=torch.bfloat16) * 0.02
+    z = torch.randint(4, 12, (n_val, k_val // g), device=DEVICE, dtype=torch.uint8)
+    lo = (wq & 0xF).float()
+    hi = (wq >> 4).float()
+    w_unp = torch.stack([lo, hi], dim=-1).reshape(n_val, k_val // g, g)
+    ref = (
+        x.float()
+        @ ((w_unp - z[:, :, None].float()) * s[:, :, None].float())
+        .reshape(n_val, k_val)
+        .to(torch.bfloat16)
+        .float()
+        .t()
+    ).to(torch.bfloat16)
+    bk = k_i4zp_b.bind((x, wq.t(), s.t(), z.t()))
+    dc = bk.config_spec.default_config()
+    assert dc.config.get("tcgen05_a_source") == "tmem"
+    assert dc.config.get("tcgen05_cluster_m") == 1
+    torch.testing.assert_close(
+        bk.compile_config(dc)(x, wq.t(), s.t(), z.t()), ref, atol=5e-2, rtol=2e-2
+    )
+
+    # 3. Custom nibble DAG (k_i4_custom_b) decode on TMEM-A.
+    mc, nc, kc, gc = 16, 1024, 2048, 128
+    xc = torch.randn((mc, kc), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    wqc = torch.randint(0, 256, (nc, kc // 2), device=DEVICE, dtype=torch.uint8)
+    sc = torch.randn((nc, kc // gc), device=DEVICE, dtype=torch.bfloat16) * 0.1
+    loc = (wqc & 0xF).float()
+    hic = (wqc >> 4).float()
+    w_cust = torch.clamp(
+        (torch.stack([loc, hic], dim=-1).reshape(nc, kc // gc, gc) - 7.5)
+        * sc[:, :, None].float(),
+        -4.0,
+        4.0,
+    ).reshape(nc, kc)
+    refc = (xc.float() @ w_cust.to(torch.bfloat16).float().t()).to(torch.bfloat16)
+    bkc = k_i4_custom_b.bind((xc, wqc.t(), sc.t()))
+    dcc = bkc.config_spec.default_config()
+    assert dcc.config.get("tcgen05_a_source") == "tmem"
+    torch.testing.assert_close(
+        bkc.compile_config(dcc)(xc, wqc.t(), sc.t()), refc, atol=5e-2, rtol=2e-2
+    )
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_tmem_a_packed_int4_prefill_and_smem_fallback_gpu() -> None:
+    """Packed int4 (i4sym & i4zp) 2-CTA swapped prefill on TMEM-A and custom
+    nibble DAG SMEM-A bk=128 fallback match eager."""
+    torch.manual_seed(0)
+    m_val, n_val, k_val, g = 512, 512, 1024, 128
+    x = torch.randn((m_val, k_val), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    wq = torch.randint(0, 256, (n_val, k_val // 2), device=DEVICE, dtype=torch.uint8)
+    s = torch.randn((n_val, k_val // g), device=DEVICE, dtype=torch.bfloat16) * 0.02
+    # 1. i4sym 2-CTA prefill.
+    lo_s = (wq & 0xF).to(torch.int32) - 8
+    hi_s = (wq >> 4).to(torch.int32) - 8
+    w_s = torch.stack([lo_s, hi_s], dim=-1).reshape(n_val, k_val // g, g).float()
+    ref_s = (
+        x.float()
+        @ (w_s * s[:, :, None].float())
+        .reshape(n_val, k_val)
+        .to(torch.bfloat16)
+        .float()
+        .t()
+    ).to(torch.bfloat16)
+    bk_s = k_i4sym_b.bind((x, wq.t(), s.t()))
+    dc_s = bk_s.config_spec.default_config()
+    assert dc_s.config.get("tcgen05_a_source") == "tmem"
+    assert dc_s.config.get("tcgen05_cluster_m") == 2
+    torch.testing.assert_close(
+        bk_s.compile_config(dc_s)(x, wq.t(), s.t()), ref_s, atol=5e-2, rtol=2e-2
+    )
+
+    # 2. i4zp 2-CTA prefill.
+    z = torch.randint(4, 12, (n_val, k_val // g), device=DEVICE, dtype=torch.uint8)
+    lo_z = (wq & 0xF).float()
+    hi_z = (wq >> 4).float()
+    w_z = torch.stack([lo_z, hi_z], dim=-1).reshape(n_val, k_val // g, g)
+    ref_z = (
+        x.float()
+        @ ((w_z - z[:, :, None].float()) * s[:, :, None].float())
+        .reshape(n_val, k_val)
+        .to(torch.bfloat16)
+        .float()
+        .t()
+    ).to(torch.bfloat16)
+    bk_z = k_i4zp_b.bind((x, wq.t(), s.t(), z.t()))
+    dc_z = bk_z.config_spec.default_config()
+    assert dc_z.config.get("tcgen05_a_source") == "tmem"
+    assert dc_z.config.get("tcgen05_cluster_m") == 2
+    torch.testing.assert_close(
+        bk_z.compile_config(dc_z)(x, wq.t(), s.t(), z.t()), ref_z, atol=5e-2, rtol=2e-2
+    )
+
+    # 3. Custom nibble DAG SMEM-A bk=128 fallback.
+    mc, nc, kc, gc = 16, 1024, 2048, 128
+    xc = torch.randn((mc, kc), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    wqc = torch.randint(0, 256, (nc, kc // 2), device=DEVICE, dtype=torch.uint8)
+    sc = torch.randn((nc, kc // gc), device=DEVICE, dtype=torch.bfloat16) * 0.1
+    loc = (wqc & 0xF).float()
+    hic = (wqc >> 4).float()
+    w_cust = torch.clamp(
+        (torch.stack([loc, hic], dim=-1).reshape(nc, kc // gc, gc) - 7.5)
+        * sc[:, :, None].float(),
+        -4.0,
+        4.0,
+    ).reshape(nc, kc)
+    refc = (xc.float() @ w_cust.to(torch.bfloat16).float().t()).to(torch.bfloat16)
+    bkc = k_i4_custom_b.bind((xc, wqc.t(), sc.t()))
+    smem_i4 = next(
+        cfg
+        for cfg in bkc.config_spec.compiler_seed_configs
+        if cfg.config.get("tcgen05_a_source") == "smem"
+    )
+    torch.testing.assert_close(
+        bkc.compile_config(smem_i4)(xc, wqc.t(), sc.t()), refc, atol=5e-2, rtol=2e-2
+    )
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_tmem_a_two_cta_per_sm_decode_gpu() -> None:
+    """Multi-wave decode (N=28672 -> 224 tiles > SM count) runs 2 CTAs/SM
+    TMEM-A (256 TMEM cols, 3 TMEM-A stages, no setmaxregister) accurately."""
+    torch.manual_seed(0)
+    m2, n2, k2, g2 = 1, 28672, 1024, 128
+    x2 = torch.randn((m2, k2), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    wq2 = torch.randint(0, 256, (n2, k2 // 2), device=DEVICE, dtype=torch.uint8)
+    s2 = torch.randn((n2, k2 // g2), device=DEVICE, dtype=torch.bfloat16) * 0.02
+    lo2 = (wq2 & 0xF).to(torch.int32) - 8
+    hi2 = (wq2 >> 4).to(torch.int32) - 8
+    w2 = (
+        torch.stack([lo2, hi2], dim=-1).reshape(n2, k2 // g2, g2).float()
+        * s2[:, :, None].float()
+    ).reshape(n2, k2)
+    ref2 = (x2.float() @ w2.to(torch.bfloat16).float().t()).to(torch.bfloat16)
+    bk2 = k_i4sym_b.bind((x2, wq2.t(), s2.t()))
+    dc2 = bk2.config_spec.default_config()
+    assert dc2.config.get("tcgen05_a_source") == "tmem"
+    assert dc2.config.get("cute_min_blocks_per_mp") == 2
+    torch.testing.assert_close(
+        bk2.compile_config(dc2)(x2, wq2.t(), s2.t()), ref2, atol=5e-2, rtol=2e-2
+    )
+    bn8_seed = next(
+        cfg
+        for cfg in bk2.config_spec.compiler_seed_configs
+        if cfg.config.get("cute_min_blocks_per_mp") == 2
+        and cfg.config.get("block_sizes") == [8, 128]
+    )
+    torch.testing.assert_close(
+        bk2.compile_config(bn8_seed)(x2, wq2.t(), s2.t()), ref2, atol=5e-2, rtol=2e-2
     )

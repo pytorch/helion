@@ -901,13 +901,17 @@ def prologue_stage_and_align_smem_bytes(
     if (
         a_source_tmem
         and prologue_raw_mode in ("ldg", "compact_tma")
-        and not prologue_is_packed_int4
         and prologue_side == "A"
     ):
-        # TMA raw -> SMEM -> TMEM-A stages raw K-major A (e.g. 4B fp32 or 1B
-        # int8/fp8) directly in sA instead of 2B MMA A (no separate
+        # TMA raw -> SMEM -> TMEM-A stages raw A (4B fp32, 1B int8/fp8, or
+        # 0.5B packed int4) directly in sA instead of 2B MMA A (no separate
         # compact_tma buffer).
-        stage_bytes += cta_m * bk * (prologue_raw_itemsize - input_dtype_bytes)
+        raw_stage_bytes = (
+            cta_m * (bk // 2)
+            if prologue_is_packed_int4
+            else cta_m * bk * prologue_raw_itemsize
+        )
+        stage_bytes += raw_stage_bytes - cta_m * bk * input_dtype_bytes
     elif prologue_raw_mode == "compact_tma":
         if prologue_is_packed_int4:
             stage_bytes += cta_mn * (bk // 2)

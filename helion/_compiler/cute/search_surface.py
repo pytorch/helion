@@ -1436,6 +1436,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     if prologue is not None
                     else False
                 ),
+                prologue_fixed_bk=(
+                    prologue.effective_fixed_bk if prologue is not None else 64
+                ),
                 prologue_paired_k=(
                     prologue.paired_k is not None if prologue is not None else False
                 ),

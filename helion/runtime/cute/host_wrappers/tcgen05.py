@@ -640,6 +640,7 @@ def _build_prologue_tma_lines(
     src_override: str = "",
     tmem_a_mcast_cluster_vmnk: str = "",
     sw128_mn8: bool = False,
+    mcast_compact: bool = False,
 ) -> tuple[str, ...]:
     """Emit unified host-wrapper TensorMap lines for one operand-A or operand-B
     prologue tensor (primary raw or side-2D) across ``inplace``/``sw128`` and
@@ -685,7 +686,7 @@ def _build_prologue_tma_lines(
         else:
             raw_layout = f"cute.make_layout(({cta_mn}, {bk_raw}), stride=({bk_raw}, 1))"
             tiler = f"({cta_mn}, {bk_raw})"
-        if sw128_mn8 and tmem_a_mcast_cluster_vmnk:
+        if (sw128_mn8 or mcast_compact) and tmem_a_mcast_cluster_vmnk:
             copy_op_c = (
                 "cute.nvgpu.cpasync.CopyBulkTensorTileG2SMulticastOp("
                 "cute.nvgpu.tcgen05.CtaGroup.ONE), "
@@ -1054,6 +1055,14 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and prologue_raw_major == "mn"
         and prologue_raw_dtype in ("cutlass.Int8", "cutlass.Float8E4M3FN")
         and not prologue_is_packed_int4
+    )
+    a_tmem_i4_raw = (
+        a_source_tmem
+        and prologue_side == "A"
+        and prologue_raw_mode == "compact_tma"
+        and prologue_is_packed_int4
+        and prologue_raw_major != "mn"
+        and input_dtype == "cutlass.BFloat16"
     )
     a_no_tma = a_cp_async or (
         prologue_side == "A"
@@ -1606,6 +1615,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 src_override=(lhs_tma if prologue_raw_mode == "tma_shifted" else ""),
                 tmem_a_mcast_cluster_vmnk=tmem_a_mcast_vmnk,
                 sw128_mn8=a_tmem_mn8_raw,
+                mcast_compact=a_tmem_i4_raw,
             ),
         )
     else:

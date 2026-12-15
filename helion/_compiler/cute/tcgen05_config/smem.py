@@ -2778,6 +2778,8 @@ def max_ab_stages_that_fit(
     hard_cap: int | None = None,
     split_k_cluster_splits: int = 1,
     a_source_tmem: bool = False,
+    c_stages: int = 2,
+    ctas_per_sm: int = 1,
 ) -> int:
     """Compute maximum ab_stages that fits in per-CTA SMEM budget.
 
@@ -2832,6 +2834,21 @@ def max_ab_stages_that_fit(
         cluster_m=cluster_m,
     )
     budget_bytes = constraints.per_cta_smem_budget_bytes
+    if ctas_per_sm > 1:
+        smem_capacity = (
+            constraints.per_cta_smem_budget_bytes
+            + TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
+        )
+        # Account for 1 KiB per-CTA driver SMEM reservation on each extra
+        # resident CTA and any C-ring stages beyond the baseline 2.
+        per_cta_cap = (smem_capacity - (ctas_per_sm - 1) * 1024) // ctas_per_sm
+        out_elem_bytes = constraints.output_dtype_bytes or constraints.dtype_bytes
+        extra_c_bytes = (
+            max(0, c_stages - 2) * min(bm, 128) * min(bn, 32) * out_elem_bytes
+        )
+        budget_bytes = (
+            per_cta_cap - TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES - extra_c_bytes
+        )
     if split_k_cluster_splits > 1:
         budget_bytes -= tcgen05_cluster_split_k_exchange_smem_bytes(
             bm=bm,
@@ -2946,6 +2963,11 @@ def max_ab_stages_that_fit(
         elif cluster_m == 1 and one_cta_pipeline_tile_modeled(
             bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
         ):
+            one_cta_cap = (
+                (facts.capacity_bytes - (ctas_per_sm - 1) * 1024) // ctas_per_sm
+                if ctas_per_sm > 1
+                else facts.capacity_bytes
+            )
             while (
                 cap > 1
                 and one_cta_pipeline_smem_bytes(
@@ -2958,7 +2980,7 @@ def max_ab_stages_that_fit(
                     acc_stages=2,
                     a_source_tmem=a_source_tmem,
                 )
-                > facts.capacity_bytes
+                > one_cta_cap
             ):
                 cap -= 1
     return cap
