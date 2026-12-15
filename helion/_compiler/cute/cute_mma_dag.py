@@ -7969,10 +7969,10 @@ class _Matcher:
             raise _NotMine
         for graph in graphs:
             for node in graph.graph.nodes:
-                if _is_dot(node) and (
-                    analyze_cute_mma_node(node, graphs=graphs) is not None
-                ):
-                    raise _NotMine
+                if _is_dot(node):
+                    cand = analyze_cute_mma_node(node, graphs=graphs)
+                    if cand is not None and cand.operands.prologue is None:
+                        raise _NotMine
         if len(device_ir.grid_block_ids) != 1:
             raise _NotMine
         self.root_block_ids = tuple(

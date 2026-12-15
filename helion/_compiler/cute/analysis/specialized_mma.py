@@ -288,6 +288,7 @@ def _analyzed_specialized_mma_plan(
     from ..cute_mma import _tcgen05_grouped_dual_b_planned
     from ..cute_mma import _tcgen05_k_parts_planned
     from ..cute_mma import _tcgen05_member_group_planned
+    from ..cute_mma import _tcgen05_operand_prologue_planned
     from ..cute_mma import _tcgen05_padded_operand_planned
     from ..cute_mma import analyze_cute_mma_node
     from ..cute_mma import ensure_tcgen05_fragment_epilogue_plan
@@ -326,6 +327,9 @@ def _analyzed_specialized_mma_plan(
                 bk = primary_bk
     if candidate.requires_accumulator_seed and not k_parts_planned:
         return None
+    from ..tcgen05.operand_prologue import prologue_effective_bk
+
+    bk = prologue_effective_bk(candidate.operands.prologue, bk)
     if (
         candidate.operands.has_leading_passthrough
         and not _mma_tiles_are_static_full(candidate.operands, bm=bm, bn=bn, bk=bk)
@@ -351,7 +355,7 @@ def _analyzed_specialized_mma_plan(
         return None
     lhs_val = candidate.operands.lhs.source_fake
     mma_impl = _choose_mma_impl(
-        lhs_val.dtype,
+        candidate.operands.lhs.mma_dtype,
         # the cp.async-A kernel's 256-row tile runs 128-row subtiles
         bm=_tcgen05_cp_async_a_mma_bm(
             env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
@@ -405,8 +409,13 @@ def _analyzed_specialized_mma_plan(
     ):
         return None
     if (
+        candidate.operands.prologue is not None
+        and not _tcgen05_operand_prologue_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+    ):
+        return None
+    if (
         mma_impl == "tcgen05"
-        and lhs_val.dtype == torch.float32
+        and candidate.operands.lhs.mma_dtype == torch.float32
         and candidate.operands.has_leading_passthrough
         and _tcgen05_fp32_lowering_blocked(
             fn.codegen,

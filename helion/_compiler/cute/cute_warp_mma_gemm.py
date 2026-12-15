@@ -978,6 +978,7 @@ def _k_loop_candidates(
             if (
                 candidate is not None
                 and not candidate.operands.requires_pure_tma_tcgen05
+                and candidate.operands.prologue is None
                 and env.canonical_block_id(candidate.operands.k_block_id) == k_block_id
             ):
                 candidates.append((node, candidate))

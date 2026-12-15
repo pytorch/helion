@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -36,7 +37,7 @@ _VIEWS = frozenset(
 _METADATA = frozenset(
     {"size", "stride", "dim", "ndimension", "numel", "element_size", "is_contiguous"}
 )
-_FACTORIES = frozenset(
+_PURE_HOST_CALLS = frozenset(
     {
         torch.empty,
         torch.empty_like,
@@ -48,6 +49,15 @@ _FACTORIES = frozenset(
         torch.full_like,
         torch.promote_types,
         specialize,
+        math.ceil,
+        math.exp,
+        math.floor,
+        math.gcd,
+        math.isqrt,
+        math.log,
+        math.log2,
+        math.prod,
+        math.sqrt,
     }
 )
 
@@ -59,10 +69,12 @@ def _pointer_preserving_views() -> dict[torch.Tensor, torch.Tensor] | None:
     Fake input creation can normalize the source storage offset to zero. An
     explicit absolute ``as_strided(storage_offset=...)`` therefore cannot be
     proved from fake offsets alone. Only operations guaranteed either to
-    preserve the source data pointer or to shift it by a static relative slice
-    offset (``ast.Subscript`` without tensor indices) are followed; any other
-    host call declines the proof, and ``input_view_copy_facts`` verifies the
-    16-byte relative byte-offset alignment.
+    preserve the source data pointer (alongside pure tensor-factory and
+    ``math.*`` scalar calls in ``_PURE_HOST_CALLS``) or to shift it by a
+    static relative slice offset (``ast.Subscript`` without tensor indices)
+    are followed; any other host call declines the proof, and
+    ``input_view_copy_facts`` verifies the 16-byte relative byte-offset
+    alignment.
     """
     result: dict[torch.Tensor, torch.Tensor] = {}
     for statement in HostFunction.current().body:
@@ -126,7 +138,7 @@ def _pointer_preserving_views() -> dict[torch.Tensor, torch.Tensor] | None:
                 return None
             callee = node.func._type_info
             if isinstance(callee, CallableType) and any(
-                callee.value is factory for factory in _FACTORIES
+                callee.value is fn for fn in _PURE_HOST_CALLS
             ):
                 continue
             if not isinstance(callee, TensorAttributeType):

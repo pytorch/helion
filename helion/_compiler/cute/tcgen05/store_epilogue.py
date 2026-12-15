@@ -3503,7 +3503,9 @@ def _codegen_cute_store_tcgen05_tile(
             )
         return lines
 
-    def _simt_edge_coord_subtile_source(indent: str) -> str:
+    def _simt_edge_coord_subtile_source(
+        indent: str, *, subtile_var: str = "_tcgen05_subtile"
+    ) -> str:
         coord_m_size, coord_n_size = m_size, n_size
         coord_m, coord_n = tile_coord_m, tile_coord_n
         if row_union is not None and row_union.schedule is not None:
@@ -3523,7 +3525,7 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{indent}{ttr_cc_grouped} = cute.group_modes("
                 f"{ttr_cc}, 3, cute.rank({ttr_cc}))\n"
                 f"{indent}{ttr_cc_subtile} = {ttr_cc_grouped}["
-                f"(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
+                f"(None, None, None, cutlass.Int32({subtile_var}))]\n"
             )
         return (
             f"{indent}{coord_tile} = cute.local_tile("
@@ -3540,7 +3542,7 @@ def _codegen_cute_store_tcgen05_tile(
             f"{indent}{ttr_cc_grouped} = cute.group_modes({ttr_cc}, 3, "
             f"cute.rank({ttr_cc}))\n"
             f"{indent}{ttr_cc_subtile} = {ttr_cc_grouped}[(None, None, None, "
-            f"cutlass.Int32(_tcgen05_subtile))]\n"
+            f"cutlass.Int32({subtile_var}))]\n"
         )
 
     def _tma_r2s_coord_subtile_source(indent: str) -> str:
@@ -3698,6 +3700,7 @@ def _codegen_cute_store_tcgen05_tile(
         include_coord_setup: bool = True,
         var_prefix: str = "tcgen05_edge",
         copy_atom: str | None = None,
+        subtile_var: str = "_tcgen05_subtile",
     ) -> str:
         # The make_layout(1) retile gives cute.copy a per-element predicate.
         # Its atom must transfer one element too: a wider atom can cross the
@@ -3709,7 +3712,11 @@ def _codegen_cute_store_tcgen05_tile(
         edge_coord = df.new_var(f"{var_prefix}_coord")
         edge_pred = df.new_var(f"{var_prefix}_pred")
         return (
-            (_simt_edge_coord_subtile_source(indent) if include_coord_setup else "")
+            (
+                _simt_edge_coord_subtile_source(indent, subtile_var=subtile_var)
+                if include_coord_setup
+                else ""
+            )
             + f"{indent}{edge_src} = cute.logical_divide({src}, cute.make_layout(1))\n"
             f"{indent}{edge_dst} = cute.logical_divide({dst}, cute.make_layout(1))\n"
             f"{indent}{edge_coord} = cute.logical_divide({ttr_cc_subtile}, cute.make_layout(1))\n"
@@ -6283,7 +6290,7 @@ def _codegen_cute_store_tcgen05_tile(
         (``split_k_exchange.render_split_k_cluster_thread_exchange``)."""
         if (
             not tcgen05_value.split_k_cluster_one_cta
-            or not direct_full_tile_store
+            or not (direct_full_tile_store or simt_edge_only)
             or simt_early_aux
             or fragment_epilogue is not None
             or staged_store
@@ -6298,7 +6305,7 @@ def _codegen_cute_store_tcgen05_tile(
             raise exc.InvalidConfig(
                 f"tcgen05_split_k={tcgen05_value.split_k_cluster_splits} on a "
                 "one-CTA K-split cluster thread-owned direct store needs a "
-                "plain single-output full-tile epilogue over the accumulator "
+                "plain single-output epilogue over the accumulator "
                 "alone with four epilogue warps"
             )
         epi_tile_m, epi_tile_n = tcgen05_grouped_worklist_epilogue_shape(
@@ -6319,6 +6326,17 @@ def _codegen_cute_store_tcgen05_tile(
         # compiled output dtype so ``launcher._validate_compiled_dtypes`` still
         # rejects launches with a mismatched output element type.
         df.cute_state.tcgen05.compiled_dtypes[tensor_name] = target_dtype
+        edge_copy_lines = (
+            _simt_edge_logical_divide_copy_source(
+                "",
+                ttr_rd,
+                ttr_gc_subtile,
+                include_coord_setup=not simt_store_edge_coord_preloaded,
+                subtile_var="skc_s",
+            )
+            if not direct_full_tile_store
+            else None
+        )
         return render_split_k_cluster_thread_exchange(
             Tcgen05SplitKClusterThreadNames(
                 epi_active=tcgen05_lifecycle.epi_active,
@@ -6348,6 +6366,7 @@ def _codegen_cute_store_tcgen05_tile(
             epi_threads=32 * tcgen05_value.epi_warp_count,
             splits=tcgen05_value.split_k_cluster_splits,
             direct_store_align_bytes=direct_store_align_bytes,
+            store_copy_lines=edge_copy_lines,
         )
 
     simt_store_body_core = [

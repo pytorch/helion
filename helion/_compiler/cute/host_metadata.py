@@ -121,6 +121,8 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "rhs_name",
     "rhs2_name",
     "rhs1_name",
+    "prologue_raw_arg_name",
+    "prologue_b_raw_arg_name",
     "lhs_scale_name",
     "rhs1_scale_name",
     "row_prefix_name",
@@ -448,5 +450,16 @@ def _resolve_plan_arg_positions(
             resolved["a_prologue_aux_idxs"] = [
                 launcher_arg_positions[str(name)] for name in a_prologue_aux_names
             ]
+        side_2d_entries = resolved.get("prologue_side_2d")
+        if isinstance(side_2d_entries, list):
+            resolved_sides: list[dict[str, object]] = []
+            for entry in side_2d_entries:
+                if isinstance(entry, dict):
+                    s_copy = dict(entry)
+                    arg_name = s_copy.pop("arg_name", None)
+                    if arg_name is not None:
+                        s_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
+                    resolved_sides.append(s_copy)
+            resolved["prologue_side_2d"] = resolved_sides
         resolved_plans.append(resolved)
     return resolved_plans

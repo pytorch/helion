@@ -220,6 +220,16 @@ lds_v4_f32 = ptx_op(
     doc="``ld.shared.v4.f32``: one 16-byte packet of four fp32 values.",
 )
 
+lds_v2_b32 = ptx_op(
+    "lds_v2_b32",
+    "ld.shared.v2.b32 {$0, $1}, [$2];",
+    (cutlass.Int32,),
+    (cutlass.Uint32, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc="``ld.shared.v2.b32``: two 4-byte words (8-byte aligned).",
+)
+
 lds_v4_b32 = ptx_op(
     "lds_v4_b32",
     "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
@@ -661,6 +671,61 @@ ldg_v2_f32_pred = ptx_op(
     side_effects=True,
     memory=True,
     doc="``ld.global.v2.f32`` under ``pred`` (two zeros when it is 0).",
+)
+
+
+mask_bool_zero_true_u4_b16 = ptx_op(
+    "mask_bool_zero_true_u4_b16",
+    "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+    "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+    "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+    "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+    "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+    "lop3.b32 $0, $4, k0, 0, 0x30; lop3.b32 $1, $5, k1, 0, 0x30; "
+    "lop3.b32 $2, $6, k2, 0, 0x30; lop3.b32 $3, $7, k3, 0, 0x30; }",
+    (
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+    ),
+    (cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Bit-exact ``where(mask_u8 != 0, 0.0, x_b16)`` over 8 packed 16-bit "
+        "floats and 8 bool bytes using SWAR non-zero detection, sign-extending "
+        "``prmt.b32`` and ``lop3.b32`` (``x & ~mask``)."
+    ),
+)
+
+mask_bool_zero_false_u4_b16 = ptx_op(
+    "mask_bool_zero_false_u4_b16",
+    "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+    "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+    "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+    "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+    "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+    "and.b32 $0, $4, k0; and.b32 $1, $5, k1; "
+    "and.b32 $2, $6, k2; and.b32 $3, $7, k3; }",
+    (
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+    ),
+    (cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Bit-exact ``where(mask_u8 != 0, x_b16, 0.0)`` over 8 packed 16-bit "
+        "floats and 8 bool bytes using SWAR non-zero detection, sign-extending "
+        "``prmt.b32`` and ``and.b32``."
+    ),
 )
 
 ldg_f16_as_f32_pred = ptx_op(

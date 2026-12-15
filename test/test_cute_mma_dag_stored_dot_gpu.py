@@ -205,7 +205,9 @@ def test_ragged_rope_qk_uses_warp_dag() -> None:
     torch.manual_seed(0)
     bf = torch.bfloat16
     qr = torch.randn(1, 200, 4, 64, device=DEVICE, dtype=bf) * 0.25
-    cos_r = torch.randn(200, 32, device=DEVICE, dtype=bf) * 0.5
+    # Column-major cos keeps this test on cute_mma_dag now that K-major
+    # rope_pair_qk lowers through tcgen05 paired-K operand_prologue.
+    cos_r = (torch.randn(32, 200, device=DEVICE, dtype=bf) * 0.5).t()
     sin_r = torch.randn(200, 32, device=DEVICE, dtype=bf) * 0.5
     kt_r = torch.randn(4, 64, 200, device=DEVICE, dtype=bf) * 0.25
     bk_r = helion.kernel(rope_pair_qk, backend="cute", static_shapes=True).bind(
@@ -229,7 +231,9 @@ def test_same_batch_derived_exchange_rope_qk_sm100() -> None:
     torch.manual_seed(0)
     bf = torch.bfloat16
     q = torch.randn(1, 256, 4, 128, device=DEVICE, dtype=bf) * 0.25
-    cos = torch.randn(256, 64, device=DEVICE, dtype=bf) * 0.5
+    # Column-major cos keeps this test on cute_mma_dag now that K-major
+    # rope_pair_qk lowers through tcgen05 paired-K operand_prologue.
+    cos = (torch.randn(64, 256, device=DEVICE, dtype=bf) * 0.5).t()
     sin = torch.randn(256, 64, device=DEVICE, dtype=bf) * 0.5
     kt = torch.randn(4, 128, 256, device=DEVICE, dtype=bf) * 0.25
     bk = helion.kernel(rope_pair_qk, backend="cute", static_shapes=True).bind(
@@ -253,7 +257,11 @@ def test_scale_qk_zero_init_skip_and_wide_n_sm100() -> None:
     torch.manual_seed(0)
     bf = torch.bfloat16
     qs = torch.randn(4, 512, 4, 64, device=DEVICE, dtype=bf) * 0.25
-    ks = torch.randn(4, 512, 4, 64, device=DEVICE, dtype=bf) * 0.25
+    # Non-K-major ks keeps this test on cute_mma_dag now that K-major
+    # scale_qk_bmm lowers through tcgen05 dual-AB operand_prologue.
+    ks = (torch.randn(4, 4, 64, 512, device=DEVICE, dtype=bf) * 0.25).permute(
+        0, 3, 1, 2
+    )
     bks = helion.kernel(scale_qk_bmm, backend="cute", static_shapes=True).bind((qs, ks))
     wide_seed = next(
         s

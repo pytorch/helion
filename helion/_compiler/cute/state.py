@@ -616,6 +616,9 @@ class CuteTcgen05State:
     )
     grouped_pre_rows: Tcgen05GroupedPreRowsSpec | None = None
     grouped_a_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    prologue_xform_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    prologue_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    prologue_suppressed_nodes: set[Node] = dataclasses.field(default_factory=set)
     epi_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_prelude_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_full_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)

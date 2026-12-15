@@ -786,6 +786,10 @@ def enable_phase_mma_search(
         or "flat" not in spec.allowed_pid_types
         or not candidates
         or not all(result.guards_complete for result in planning_results)
+        or any(
+            candidate.operands.prologue is not None
+            for candidate, _lhs, _plan in candidates
+        )
     ):
         return False
     independent = independent_roots(device_ir)

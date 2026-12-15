@@ -155,6 +155,8 @@ from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
+from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
@@ -405,6 +407,46 @@ def widen_swapped_m_pair_n_search(state: CuteTcgen05Config) -> bool:
         return False
     old_default = block._fragment(state.config_spec).default()
     block.max_size = pair_bm
+    block.default_size = old_default
+    return True
+
+
+def widen_prologue_n_pair_search(state: CuteTcgen05Config) -> bool:
+    """Widen program N's block-size upper bound from 256 to 512 on plain-epilogue
+    operand-A pointwise prologue kernels whose static extents admit N-paired
+    (``wide_n=2``, ``block_n=512``) two-CTA tiles (whole or partial trailing
+    256-column subtile)."""
+    pair_bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
+    ext = state.matmul_compile_time_static_extents
+    mb = state.matmul_block_ids
+    if (
+        not state.prologue_active
+        or state.prologue_side != "A"
+        or state.prologue_raw_mode == "row_gather"
+        or state.prologue_is_batched
+        or state.aux_kernel_detected
+        or mb is None
+        or ext is None
+        or not isinstance(ext[0], int)
+        or not isinstance(ext[1], int)
+        or ext[0] % TCGEN05_TWO_CTA_BLOCK_M != 0
+        or ext[1] < pair_bn
+        or ext[1] % TCGEN05_TWO_CTA_BLOCK_N != 0
+    ):
+        return False
+    if facts._config_block_index(state, mb[1]) is None:
+        return False
+    block = state.config_spec.block_sizes.block_id_lookup(mb[1])
+    if (
+        block.registered_bounds is not None
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+        or block.max_size != TCGEN05_TWO_CTA_BLOCK_N
+        or block.dim_max_size < pair_bn
+    ):
+        return False
+    old_default = block._fragment(state.config_spec).default()
+    block.max_size = pair_bn
     block.default_size = old_default
     return True
 
@@ -872,13 +914,15 @@ def dense_swap_ab_search_enabled(state: CuteTcgen05Config) -> bool:
 
 def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     """``tcgen05_fallback_cluster`` on the search surface (beside a
-    searched ``tcgen05_cluster_n=2``): an unbatched GEMM whose analyzed stores
-    (adopted aux-only stores included) load no non-broadcast auxiliary tensor
-    (plain epilogue, or 1-D broadcast SIMT auxiliary loads such as bias/scale);
-    ``repair._normalize_fallback_cluster`` keeps it on the 4-CTA pair cluster
-    of the persistent pipelines only."""
+    searched ``tcgen05_cluster_n=2``): an unbatched GEMM without an operand
+    prologue (operand prologues require ``tcgen05_fallback_cluster=False``)
+    whose analyzed stores (adopted aux-only stores included) load no
+    non-broadcast auxiliary tensor (plain epilogue, or 1-D broadcast SIMT
+    auxiliary loads such as bias/scale); ``repair._normalize_fallback_cluster``
+    keeps it on the 4-CTA pair cluster of the persistent pipelines only."""
     return (
         not state.matmul_has_leading_passthrough
+        and not state.prologue_active
         and state.grouped_worklist_smem_facts is None
         and (
             not state.non_broadcast_aux_kernel_detected
@@ -1420,7 +1464,11 @@ def _clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     capability = state.config_spec.target_device_capability
     if capability is None:
         return False
-    if capability[0] < 10 or "flat" not in state.allowed_pid_types:
+    if capability[0] < 10 or (
+        "flat" not in state.allowed_pid_types
+        and state.config_spec.disallowed_pid_type_reasons.get("flat")
+        != facts.PROLOGUE_PERSISTENT_PID_REASON
+    ):
         return False
     return _aux_tma_edge_search_enabled(state) or _plain_clc_persistence_search_enabled(
         state
@@ -1961,6 +2009,10 @@ def optional_fragments(
         # reduced through DSMEM, instead of the flat grid's
         # (``tcgen05_cluster_split_k_one_cta``).
         fragments[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = BooleanFragment()
+    if not for_search or state.prologue_active:
+        fragments[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = EnumFragment(
+            TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
+        )
     if not for_search or state.member_major_offered:
         # A members loop that stacks its members into one MMA may run
         # member-major tiles instead (``CuteTcgen05Config.member_major_tiles``).

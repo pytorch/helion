@@ -14763,6 +14763,10 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
         if spec.tcgen05.dual_b_count > 1:
             return False
         constraints = spec.tcgen05.cluster_m2_search_constraints
+        if spec.tcgen05.prologue_active:
+            # Operand prologues emit their own normalized schedules via
+            # ``_prologue_seed_configs`` and forbid flat role coordinates.
+            return False
         if constraints is None or constraints.one_wave_only:
             # One-wave-only shapes seed their narrow tiles from the config
             # spec; the 256x256 two-CTA seed would idle most SMs there.

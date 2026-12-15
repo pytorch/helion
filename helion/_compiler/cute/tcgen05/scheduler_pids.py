@@ -75,6 +75,7 @@ from .knobs import CLUSTER_N_KEY
 from .knobs import clamp_cluster_extent
 from .knobs import clamp_cluster_m_extent
 from .knobs import parsed_int_knob
+from .operand_prologue import prologue_register_budget
 from .scheduler_family import SchedulerFamily
 from .scheduler_family import select_scheduler_family
 
@@ -1788,6 +1789,28 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             f"== cutlass.Int32({plan.exec_warp_id})"
         )
 
+    def _tcgen05_prologue_xform_role_predicate(self) -> str:
+        """Boolean expression that gates the unified operand-prologue transform
+        warps (warps ``[begin, end)``)."""
+        plan = self._tcgen05_plan()
+        assert plan is not None and plan.has_prologue_xform_warps, (
+            "tcgen05 prologue-xform predicate requires prologue_xform_warp_count > 0"
+        )
+        warp = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+        return (
+            f"{warp} >= cutlass.Int32({plan.prologue_xform_warp_begin}) "
+            f"and {warp} < cutlass.Int32({plan.prologue_xform_warp_end})"
+        )
+
+    def _tcgen05_prologue_coop_fwd_role_predicate(self) -> str:
+        """Boolean expression that gates the cooperative N-cluster forwarder warp."""
+        plan = self._tcgen05_plan()
+        assert plan is not None and plan.has_prologue_coop_fwd_warp, (
+            "tcgen05 prologue-coop-fwd predicate requires prologue_coop_n > 1"
+        )
+        warp = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+        return f"{warp} == cutlass.Int32({plan.prologue_coop_fwd_warp_id})"
+
     def _tcgen05_epi_role_predicate(self) -> str:
         """Boolean expression that gates the epilogue warps' role block.
 
@@ -2028,6 +2051,20 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                     "tcgen05 role statement registered for multiple warp roles"
                 )
                 role_predicates_by_id[stmt_id] = gfwd_predicate
+        if cute_state.tcgen05_prologue_xform_role_stmt_ids:
+            xform_predicate = self._tcgen05_prologue_xform_role_predicate()
+            for stmt_id in cute_state.tcgen05_prologue_xform_role_stmt_ids:
+                assert stmt_id not in role_predicates_by_id, (
+                    "tcgen05 role statement registered for multiple warp roles"
+                )
+                role_predicates_by_id[stmt_id] = xform_predicate
+        if cute_state.tcgen05_prologue_coop_fwd_role_stmt_ids:
+            coop_predicate = self._tcgen05_prologue_coop_fwd_role_predicate()
+            for stmt_id in cute_state.tcgen05_prologue_coop_fwd_role_stmt_ids:
+                assert stmt_id not in role_predicates_by_id, (
+                    "tcgen05 role statement registered for multiple warp roles"
+                )
+                role_predicates_by_id[stmt_id] = coop_predicate
 
         if not role_predicates_by_id:
             single = self._PersistentRoleBlock(role_predicate=None, stmts=list(body))
@@ -7328,6 +7365,10 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 role_order[self._tcgen05_grouped_a_producer_role_predicate()] = 5
             if plan_for_order.has_grouped_a_coop_fwd_warp:
                 role_order[self._tcgen05_grouped_a_coop_fwd_role_predicate()] = 6
+            if plan_for_order.has_prologue_xform_warps:
+                role_order[self._tcgen05_prologue_xform_role_predicate()] = 3
+            if plan_for_order.has_prologue_coop_fwd_warp:
+                role_order[self._tcgen05_prologue_coop_fwd_role_predicate()] = 4
         unknown_predicates = set(merged) - set(role_order)
         assert not unknown_predicates, (
             "tcgen05 role-local order missing predicate(s): "
@@ -7375,6 +7416,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             and aux_plan_for_merge is not None
             and aux_plan_for_merge.use_tma_load
         )
+        xform_reg_budget: tuple[int, int, int] | None = None
+        if (
+            plan_for_order is not None
+            and plan_for_order.has_prologue_xform_warps
+            and plan_for_order.epi_warp_count == 4
+        ):
+            xform_reg_budget = prologue_register_budget(
+                plan_for_order.prologue_xform_warp_count
+            )
         for i, predicate in enumerate(ordered_predicates):
             stmts = merged[predicate]
             split_epi_role = (
@@ -7444,6 +7494,25 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                     role_prelude_stmts = ast.parse(
                         cute_state.tcgen05.ab_startup_prefill.role_prelude()
                     ).body
+                if xform_reg_budget is not None and phase != "edge":
+                    epi_regs, ctrl_regs, xform_regs = xform_reg_budget
+                    if predicate == self._tcgen05_epi_role_predicate():
+                        reg_stmt = statement_from_string(
+                            f"cute.arch.setmaxregister_increase({epi_regs})"
+                        )
+                    elif (
+                        plan_for_order is not None
+                        and plan_for_order.has_prologue_xform_warps
+                        and predicate == self._tcgen05_prologue_xform_role_predicate()
+                    ):
+                        reg_stmt = statement_from_string(
+                            f"cute.arch.setmaxregister_increase({xform_regs})"
+                        )
+                    else:
+                        reg_stmt = statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({ctrl_regs})"
+                        )
+                    role_prelude_stmts = [reg_stmt, *(role_prelude_stmts or ())]
                 tma_role_prelude_stmts = self._tcgen05_tma_role_prelude_stmts
                 if (
                     predicate == self._tcgen05_tma_load_role_predicate()
@@ -7517,10 +7586,33 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # Analyze after building every consumer, then restore the producer's
         # original position before any optional C-input role.
         scheduler_insert_index = len(role_local_whiles)
+        scheduler_role_emitted = False
         if self._tcgen05_has_scheduler_warp() and not uses_grouped_scheduler_mailbox:
-            role_local_whiles.append(
-                self._build_scheduler_warp_role_local_while(device_function, layout)
+            sched_while = self._build_scheduler_warp_role_local_while(
+                device_function, layout
             )
+            if xform_reg_budget is not None and plan_for_order is not None:
+                # Emit ``setmaxregister_decrease`` on the scheduler warp on ALL
+                # CTAs of a cluster, not only CTA 0 (``sched_while`` is gated by
+                # ``block_idx_in_cluster() == 0`` on 2-CTA clusters, and
+                # Blackwell requires every warp in warpgroup 1 to execute
+                # ``setmaxnreg.dec`` on every CTA).
+                w_expr = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+                sched_while = create(
+                    ast.If,
+                    test=expr_from_string(
+                        f"{w_expr} == cutlass.Int32({plan_for_order.scheduler_warp_id})"
+                    ),
+                    body=[
+                        statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                        ),
+                        sched_while,
+                    ],
+                    orelse=[],
+                )
+            role_local_whiles.append(sched_while)
+            scheduler_role_emitted = True
         # ``c_input_warp_count > 0`` AND a non-empty
         # ``aux_tensor_descriptors`` adds a fifth role-local while for
         # the C-input warp (``cute_plan.md`` §7.5.3.2 producer-body
@@ -7579,6 +7671,13 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 # ``inline_aux_only`` is False here, so the builder returns the
                 # full role-local while statement (not the merge tuple).
                 assert isinstance(c_input_while, ast.stmt)
+                if xform_reg_budget is not None and isinstance(c_input_while, ast.If):
+                    c_input_while.body.insert(
+                        0,
+                        statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                        ),
+                    )
                 role_local_whiles.append(c_input_while)
         if uses_grouped_scheduler_mailbox:
             required_mailbox_fields, mailbox_writes = _literal_mailbox_access_fields(
@@ -7592,14 +7691,61 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                     _TCGEN05_GROUPED_SELECTED_MAILBOX_PROBLEM_M,
                     _TCGEN05_GROUPED_SELECTED_MAILBOX_GLOBAL_M_START,
                 }
-            role_local_whiles.insert(
-                scheduler_insert_index,
-                self._build_scheduler_warp_role_local_while(
-                    device_function,
-                    layout,
-                    required_mailbox_fields=frozenset(required_mailbox_fields),
-                ),
+            sched_grp_while = self._build_scheduler_warp_role_local_while(
+                device_function,
+                layout,
+                required_mailbox_fields=frozenset(required_mailbox_fields),
             )
+            if xform_reg_budget is not None and plan_for_order is not None:
+                w_expr = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+                sched_grp_while = create(
+                    ast.If,
+                    test=expr_from_string(
+                        f"{w_expr} == cutlass.Int32({plan_for_order.scheduler_warp_id})"
+                    ),
+                    body=[
+                        statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                        ),
+                        sched_grp_while,
+                    ],
+                    orelse=[],
+                )
+            role_local_whiles.insert(scheduler_insert_index, sched_grp_while)
+            scheduler_role_emitted = True
+        if xform_reg_budget is not None and plan_for_order is not None:
+            # Every idle warp in the control warpgroup (4..7) must also execute
+            # ``setmaxregister_decrease`` so the warpgroup meets Blackwell's
+            # uniform register-budget contract.
+            active_ctrl = {plan_for_order.exec_warp_id, plan_for_order.tma_warp_id}
+            if scheduler_role_emitted:
+                active_ctrl.add(plan_for_order.scheduler_warp_id)
+            if (
+                plan_for_order.has_c_input_warp
+                and plan_for_order.c_input_aux_tensor_descriptors
+            ):
+                active_ctrl.add(plan_for_order.c_input_warp_id)
+            if plan_for_order.has_prologue_coop_fwd_warp:
+                active_ctrl.add(plan_for_order.prologue_coop_fwd_warp_id)
+            idle_ctrl = sorted(
+                set(
+                    range(
+                        plan_for_order.epi_warp_count,
+                        plan_for_order.epi_warp_count + 4,
+                    )
+                )
+                - active_ctrl
+            )
+            if idle_ctrl:
+                w_expr = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+                cond = " or ".join(
+                    f"{w_expr} == cutlass.Int32({wid})" for wid in idle_ctrl
+                )
+                role_local_whiles.append(
+                    statement_from_string(
+                        f"if {cond}:\n    cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                    )
+                )
         return role_local_whiles, shared_tile_body
 
     def setup_persistent_kernel(
