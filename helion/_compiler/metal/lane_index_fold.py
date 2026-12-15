@@ -17,9 +17,11 @@ and of exact or floor quotients of them (``offset / 256``,
 ``(8 * tid[0]) / 128``): every term that doesn't depend on ``L`` is the same
 expression in every lane, which Metal then computes once, with the loads it
 addresses (a super-block's scale and ``d``, read once per K tile instead of
-once per lane).  On an M5 Max, q6k_matmul's scalar lowering at one row
-(1 x 4096 x 14336) ran 1.7-1.8x as fast (312 to 182 us at 32 K threads, 222
-to 125 us at 64).
+once per lane).  On an M5 Max, a Q6_K matmul decoding every position (the
+benchmark's q6k_matmul kernel before its one-row mat-vec form, now
+``helion._testing.metal_q6k.q6k_dequant_mm``) on its scalar lowering at one
+row (1 x 4096 x 14336) ran 1.7-1.8x as fast (312 to 182 us at 32 K threads,
+222 to 125 us at 64).
 
 Only a lane loop's straight-line assignments fold (``affine_fold.fold``),
 each to the value it had: every fact holds wherever the loop runs.  A
