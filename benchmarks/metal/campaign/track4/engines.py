@@ -6,12 +6,21 @@
 ENGINE and PHASE:
 
 - ``helion`` (Transformers + Helion): ``tune`` (the hub's runtime autotune over every shape the
-  measurements reach), ``time`` (the measurements) or ``check`` (its predictions over the check's
-  windows against ``--reference`` and ``--dense``);
+  measurements reach), ``time`` (the measurements) or ``check`` (its log probabilities over the
+  check's windows, on both paths, against ``--reference`` and ``--dense``);
 - ``dense`` (the dense fp32 reference: the checkpoint in Transformers with every quantized
-  linear unpacked to float32 and multiplied in float32): ``dense``;
+  linear unpacked to float32 and multiplied in float32, one batched forward per window):
+  ``dense``;
 - ``llamacpp`` and ``mlxlm`` (the reference engines): ``time`` or ``reference`` (their log
-  probabilities over the check's windows).
+  probabilities over the check's windows, on both paths; mlx-lm's also with its model cast to
+  float32, one token per call, which checks the model's definition apart from its precision).
+
+The check's two paths (``PATHS``), the same in every engine: ``prefill``, one forward over each
+window, keeping the logits of the scored positions (llama-perplexity with a batch and micro-batch
+of one window; mlx-lm's model called on the window; Transformers' forward with
+``logits_to_keep``); and ``decode``, every token of the window one per step through the KV
+cache (llama-perplexity with one-token micro-batches, checked against a run of one-token batches;
+mlx-lm's and Transformers' forwards of one token).
 
 The result is one JSON file, ``OUT``; a phase that writes log probabilities puts them beside it.
 
@@ -35,6 +44,7 @@ engine, batch 1:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from functools import partial
 import hashlib
 import json
@@ -47,6 +57,7 @@ import time
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import cast
 
 import numpy as np
 
@@ -68,6 +79,11 @@ FILL_CHUNK = 2048
 # ``depth`` (the paths, and the attention configs' cached-length buckets, of the timed decode
 # at depths 0 and 4096), against the dense fp32 reference's forward over the same tokens.
 PARTS = {"short": {"depth": 1, "steps": 128}, "deep": {"depth": 4096, "steps": 64}}
+PATHS = ("prefill", "decode")
+# llama.cpp's decode path (one-token micro-batches of a window's batch) against a run of
+# one-token batches over the first window: their stored log probabilities may differ by at
+# most this many nats (the file rounds them to 16 nats / 65535).
+STEPPED_TOLERANCE = 1e-3
 
 
 def text_ids(encode: Callable[[str], list[int]], text: Path, n: int) -> list[int]:
@@ -144,7 +160,9 @@ def unpack_affine(
 # ------------------------------------------------------------------- Transformers + Helion
 class Transformers:
     """The checkpoint in Transformers 5.27: GGUF files through its packed path with the hub's
-    ``gguf_archs`` (float32, as transformers loads GGUF), mlx 4-bit checkpoints with the hub's
+    ``gguf_archs`` (float32, as transformers loads GGUF; ``gguf_archs.complete`` adds what
+    transformers' GGUF loading drops: the file's RoPE frequency factors and linear RoPE scaling,
+    as llama.cpp applies them, and a tied LM head packed), mlx 4-bit checkpoints with the hub's
     ``load_mlx`` in ``dtype`` (by default load_mlx's: the dtype the checkpoint stores its scales
     in, which mlx-lm computes in), from the pinned snapshot's directory (no Hub lookup)."""
 
@@ -173,7 +191,7 @@ class Transformers:
             self.model = AutoModelForCausalLM.from_pretrained(
                 str(root), gguf_file=file, device_map="mps"
             )
-            gguf_archs.pack_tied_lm_head(self.model, str(root / file))
+            self.completed = gguf_archs.complete(self.model, str(root / file))
         else:
             from transformers import AutoTokenizer  # pyrefly: ignore[missing-import]
             from transformers_helion_kernels_hub.mlx_checkpoint import (  # pyrefly: ignore[missing-import]
@@ -181,6 +199,7 @@ class Transformers:
             )
 
             self.stand_in = False
+            self.completed = {}
             self.model, path = load_mlx(str(root), dtype=dtype)
             self.tok = AutoTokenizer.from_pretrained(str(path))
         assert self.tok is not None
@@ -206,17 +225,21 @@ class Transformers:
             return torch.log_softmax(logits.float(), dim=-1).cpu().numpy()
 
     def logprobs(self, chunks: list[list[int]]) -> np.ndarray:
-        """Log probabilities (float32) at every chunk's scored positions, each chunk through a
-        fresh cache: [positions, vocabulary], as a NumPy array."""
+        """The prefill path: one forward over each chunk through a fresh cache, keeping the
+        logits of the scored positions (as llama-perplexity asks for its batch's second half)
+        -> log probabilities (float32) [positions, vocabulary]."""
         torch = self.torch
         rows = scored_rows()
+        keep = pins.TEXT["n_ctx"] - rows.start
         out = []
         with torch.inference_mode():
             for chunk in chunks:
                 logits = self.model(
-                    torch.tensor([chunk], device="mps"), use_cache=True
+                    torch.tensor([chunk], device="mps"),
+                    use_cache=True,
+                    logits_to_keep=keep,
                 ).logits[0]
-                lp = torch.log_softmax(logits[rows.start : rows.stop].float(), dim=-1)
+                lp = torch.log_softmax(logits[: len(rows)].float(), dim=-1)
                 out.append(lp.cpu())
         return torch.cat(out).numpy()
 
@@ -375,17 +398,27 @@ class Helion(Transformers):
                 out.append(torch.log_softmax(res.logits[0, -1].float(), dim=-1).cpu())
         return torch.stack(out).numpy()
 
-    def decode_logprobs(self, chunks: list[list[int]]) -> np.ndarray:
-        """Log probabilities at every chunk's scored positions, decoded one token per step
-        after the chunk's first half: [positions, vocabulary]."""
-
+    def stepped_logprobs(self, chunks: list[list[int]]) -> np.ndarray:
+        """The decode path: every token of each chunk one per step through a fresh cache ->
+        log probabilities (float32) at the scored positions [positions, vocabulary]."""
+        torch = self.torch
         rows = scored_rows()
-        return np.concatenate(
-            [
-                self.teacher_forced(c[: rows.start], c[rows.start : rows.stop])
-                for c in chunks
-            ]
-        )
+        out = []
+        with torch.inference_mode():
+            for chunk in chunks:
+                cache = None
+                for i, token in enumerate(chunk[: rows.stop]):
+                    res = self.model(
+                        torch.tensor([[token]], device="mps"),
+                        past_key_values=cache,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    cache = self._cache_of(res)
+                    if i >= rows.start:
+                        lp = torch.log_softmax(res.logits[0, -1].float(), dim=-1)
+                        out.append(lp.cpu())
+        return torch.stack(out).numpy()
 
     def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
         """``generate``'s time for ``steps`` new tokens (greedy, end-of-sequence ignored) after
@@ -558,7 +591,8 @@ class MlxLm:
         return elapsed
 
     def logprobs(self, chunks: list[list[int]]) -> np.ndarray:
-
+        """The prefill path: the model called once on each chunk, through a fresh cache ->
+        log probabilities (float32) at the scored positions [positions, vocabulary]."""
         mx = self.mx
         rows = scored_rows()
         out = []
@@ -571,6 +605,56 @@ class MlxLm:
             mx.eval(lp)
             out.append(np.array(lp))
         return np.concatenate(out)
+
+    def float32_logprobs(
+        self, chunks: list[list[int]]
+    ) -> tuple[np.ndarray, dict[str, int]]:
+        """``stepped_logprobs`` with the model cast to float32, so that mlx-lm computes its
+        definition of the model at float32 precision, as the dense reference does: ``set_dtype``
+        casts every floating parameter (the quantized layers' scales and biases, so the weights
+        they dequantize to are the dense reference's exactly, norms, unquantized embeddings) and
+        leaves the packed weights as they are.  One token per call, as llama.cpp's decode path:
+        an M5's float32 products over a window run at reduced precision (Llama 3.1 4-bit:
+        3.8e-6 from the dense reference over windows, 8e-11 stepped).  Returns the log
+        probabilities and the count of parameter arrays per dtype after the cast, refusing one
+        still in another floating dtype, or a quantized model with no scales cast.  Leaves the
+        model in float32."""
+        from mlx.utils import tree_flatten  # pyrefly: ignore[missing-import]
+
+        mx = self.mx
+        self.model.set_dtype(mx.float32)
+        params = cast("list[tuple[str, Any]]", tree_flatten(self.model.parameters()))
+        left = [
+            k
+            for k, v in params
+            if mx.issubdtype(v.dtype, mx.floating) and v.dtype != mx.float32
+        ]
+        assert not left, f"parameters not cast to float32: {left[:5]}"
+        assert any(
+            k.endswith(".scales") and v.dtype == mx.float32 for k, v in params
+        ), "no quantized layer's scales were cast to float32"
+        counts = Counter(str(v.dtype).removeprefix("mlx.core.") for _, v in params)
+        return self.stepped_logprobs(chunks), dict(counts)
+
+    def stepped_logprobs(self, chunks: list[list[int]]) -> np.ndarray:
+        """The decode path: every token of each chunk one per call through a fresh cache,
+        each evaluated before the next -> log probabilities (float32) at the scored positions
+        [positions, vocabulary]."""
+        mx = self.mx
+        rows = scored_rows()
+        out = []
+        for chunk in chunks:
+            cache = self.make_cache(self.model)
+            for i, token in enumerate(chunk[: rows.stop]):
+                logits = self.model(mx.array([[token]]), cache=cache)
+                if i < rows.start:
+                    mx.eval([c.state for c in cache])
+                    continue
+                lg = logits[0, -1].astype(mx.float32)
+                lp = lg - mx.logsumexp(lg, axis=-1, keepdims=True)
+                mx.eval(lp)
+                out.append(np.array(lp))
+        return np.stack(out)
 
 
 # ---------------------------------------------------------------------------- llama.cpp
@@ -658,38 +742,89 @@ def gguf_bos(path: Path, tokens: list[int]) -> int | None:
     return bos if add else None
 
 
-def llama_reference(
-    checkpoint: pins.Checkpoint, text: Path, out: Path
-) -> dict[str, Any]:
-    """llama-perplexity's log probabilities over the check's windows
-    (``--kl-divergence-base``, kept beside ``out``); its tokens are the file's own."""
+def llama_perplexity(
+    checkpoint: pins.Checkpoint, text: Path, base: Path, chunks: int, batch: list[str]
+) -> list[str]:
+    """llama-perplexity's log probabilities over the check's first ``chunks`` windows into
+    ``base`` (``--kl-divergence-base``), with the batch flags ``batch``; returns the command."""
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None
-    base = out.with_suffix(".kld")
     cmd = [
         str(pins.llama_cpp_dir() / "llama-perplexity"),
         "-m",
         str(root / checkpoint.gguf_file),
         *pins.LLAMA_CPP["bench_args"],
+        *batch,
         "-f",
         str(text),
         "-c",
         str(pins.TEXT["n_ctx"]),
         "--chunks",
-        str(pins.TEXT["chunks"]),
+        str(chunks),
         "--kl-divergence-base",
         str(base),
     ]
     subprocess.run(cmd, capture_output=True, text=True, check=True)
-    tokens, _, _ = read_kld_base(base)
+    return cmd
+
+
+def stepped_check(
+    decode: np.ndarray, stepped: np.ndarray, n_vocab: int
+) -> dict[str, Any]:
+    """llama.cpp's decode-path rows against a stepped run's over the same window (both
+    ``read_kld_base`` rows [positions, nv]): the largest difference of their stored values as
+    log probabilities and their top-1 agreement (both None when a value is not finite)."""
+    a, b = kld_values(decode, n_vocab), kld_values(stepped, n_vocab)
+    diff = np.abs(a - b)
+    finite = bool(np.isfinite(diff).all())
+    return {
+        "positions": len(a),
+        # None when a stored scale or minimum is not finite (nothing to state).
+        "max_abs_diff": float(diff.max()) if finite else None,
+        "top1": float((a.argmax(-1) == b.argmax(-1)).mean()) if finite else None,
+    }
+
+
+def llama_reference(
+    checkpoint: pins.Checkpoint, text: Path, out: Path
+) -> dict[str, Any]:
+    """llama-perplexity's log probabilities over the check's windows on both paths (files kept
+    beside ``out``), its tokens the files' own: ``prefill`` with a batch and micro-batch of one
+    window (``-b``/``-ub`` n_ctx), ``decode`` with one-token micro-batches (``-ub 1``), the latter
+    checked against a run of one-token batches (``-b 1``) over the first window."""
+    root = pins.checkpoint_dir(checkpoint)
+    assert root is not None
+    n_ctx = str(pins.TEXT["n_ctx"])
+    batches = {
+        "prefill": ["-b", n_ctx, "-ub", n_ctx],
+        "decode": ["-b", n_ctx, "-ub", "1"],
+    }
+    paths: dict[str, Any] = {}
+    tokens: list[int] | None = None
+    for path, batch in batches.items():
+        base = out.with_suffix(f".{path}.kld")
+        cmd = llama_perplexity(checkpoint, text, base, pins.TEXT["chunks"], batch)
+        got, _, _ = read_kld_base(base)
+        assert tokens in (None, got), "llama-perplexity's runs read different tokens"
+        tokens = got
+        paths[path] = {"command": cmd, "logprobs": str(base), "format": "kld"}
+    assert tokens is not None
+    stepped_base = out.with_suffix(".stepped.kld")
+    cmd = llama_perplexity(checkpoint, text, stepped_base, 1, ["-b", "1", "-ub", "1"])
+    _, decode_rows, n_vocab = read_kld_base(Path(paths["decode"]["logprobs"]))
+    _, stepped_rows, _ = read_kld_base(stepped_base)
+    stepped = {
+        "command": cmd,
+        **stepped_check(decode_rows[0], stepped_rows[0], n_vocab),
+    }
+    stepped_base.unlink()
     bos = gguf_bos(root / checkpoint.gguf_file, tokens)
     return {
-        "command": cmd,
         "tokens": tokens,
         "bos": bos,
         "chunks_sha256": chunks_digest(chunk_inputs(tokens, bos)),
-        "logprobs": str(base),
-        "format": "kld",
+        "paths": paths,
+        "stepped": stepped,
     }
 
 
@@ -716,14 +851,25 @@ def read_kld_base(path: Path) -> tuple[list[int], np.ndarray, int]:
     return tokens.tolist(), rows.reshape(n_chunk, n_rows, nv), n_vocab
 
 
-def kld_logprobs(rows: np.ndarray, n_vocab: int) -> np.ndarray:
-    """``read_kld_base``'s rows of one or more positions -> their log probabilities as
-    perplexity.cpp reads them back: scale * value + minimum (values below the 16-nat window
-    sit at the minimum)."""
+def kld_values(rows: np.ndarray, n_vocab: int) -> np.ndarray:
+    """``read_kld_base``'s rows of one or more positions -> their stored values as log
+    probabilities, as perplexity.cpp reads them back: scale * value + minimum, where the minimum
+    is the bottom of the 16-nat window below the largest logit (every token at or below it is
+    stored as 0)."""
 
     head = np.ascontiguousarray(rows[..., :4]).view(np.float32)
     scale, floor = head[..., 0:1], head[..., 1:2]
     return scale * rows[..., 4 : 4 + n_vocab].astype(np.float32) + floor
+
+
+def kld_logprobs(rows: np.ndarray, n_vocab: int) -> np.ndarray:
+    """``read_kld_base``'s rows -> log probabilities over the tokens the file resolves (those in
+    the 16-nat window), -inf for the rest: reading those as the window's bottom would give them
+    up to 1.4 % of the probability (128K tokens at e^-16 of the largest), and ``compare``
+    excludes tokens either side leaves unresolved."""
+
+    vals = rows[..., 4 : 4 + n_vocab]
+    return np.where(vals > 0, kld_values(rows, n_vocab), -np.inf).astype(np.float32)
 
 
 def kld_top1(rows: np.ndarray, n_vocab: int) -> list[list[int]]:
@@ -736,31 +882,139 @@ def kld_top1(rows: np.ndarray, n_vocab: int) -> list[list[int]]:
 
 
 # ---------------------------------------------------------------------------------- check
-def renormalized(lp: np.ndarray, n_vocab: int) -> np.ndarray:
-    """Log probabilities over the first ``n_vocab`` ids (float64), normalized over them when
-    that drops ids (vocabularies padded differently compare over the ids every engine knows).
-    An array of exactly ``n_vocab`` ids is left as it is: llama-perplexity's file stores
-    values more than 16 nats below the largest at that floor, which renormalizing would
-    count as probability mass."""
-    head = lp[:, :n_vocab].astype(np.float64)
-    if lp.shape[1] == n_vocab:
-        return head
-    top = head.max(axis=-1, keepdims=True)
-    return head - (top + np.log(np.exp(head - top).sum(axis=-1, keepdims=True)))
+# llama-perplexity resolves the tokens whose log probability lies within 16 nats of the
+# largest; every comparison keeps to the tokens within that window on both sides.
+WINDOW = 16.0
 
 
-def compare(lp: np.ndarray, ref: np.ndarray) -> dict[str, float]:
-    """Top-1 agreement of log probabilities ``lp`` with ``ref`` [positions, vocabulary], and
-    KL(ref || lp) per position: mean and max."""
+def windowed(x: np.ndarray) -> np.ndarray:
+    """A block of log probabilities with the tokens ``WINDOW`` nats or more below each
+    position's largest set to -inf, as llama-perplexity's file leaves them unresolved."""
+    return np.where(x > x.max(axis=-1, keepdims=True) - WINDOW, x, -np.inf)
 
-    kl = (np.exp(ref) * (ref - lp)).sum(-1).clip(min=0)
-    top1 = float((lp.argmax(-1) == ref.argmax(-1)).mean())
-    return {"top1": top1, "kl_mean": float(kl.mean()), "kl_max": float(kl.max())}
+
+def normalized(x: np.ndarray) -> np.ndarray:
+    """A block of log probabilities renormalized over the tokens each position resolves."""
+    top = x.max(axis=-1, keepdims=True)
+    return x - (top + np.log(np.exp(x - top).sum(axis=-1, keepdims=True)))
+
+
+def common_support(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Two blocks of log probabilities (float64) restricted to the tokens both resolve (finite
+    in both: llama-perplexity's file leaves the tokens below its window unresolved) and each
+    renormalized over them.  Renormalizing both makes a rounding error of the stored values a
+    second-order term of the KL divergence (half the variance of the error, about 2e-9 for the
+    file's 16 / 65535-nat steps); without it the first-order term would dominate."""
+    both = np.isfinite(a) & np.isfinite(b)
+    return normalized(np.where(both, a, -np.inf)), normalized(
+        np.where(both, b, -np.inf)
+    )
+
+
+def outside(x: np.ndarray, both: np.ndarray) -> np.ndarray:
+    """Per position, the probability a block of log probabilities ``x`` puts on the tokens it
+    resolves outside ``both`` (the common support), over the tokens it resolves."""
+    top = x.max(axis=-1, keepdims=True)
+    p = np.exp(np.where(np.isfinite(x), x - top, -np.inf))
+    return np.where(both, 0.0, p).sum(-1) / p.sum(-1)
+
+
+def invalid_rows(x: np.ndarray) -> np.ndarray:
+    """Per position of a block of log probabilities: a NaN, a +inf, or nothing resolved."""
+    return np.isnan(x).any(-1) | np.isposinf(x).any(-1) | ~np.isfinite(x).any(-1)
+
+
+def compare_rows(
+    lp: np.ndarray, ref: np.ndarray, n_vocab: int | None = None, window: bool = True
+) -> tuple[dict[str, Any], np.ndarray]:
+    """``compare``, with its mask of invalid positions."""
+    n_vocab = n_vocab or min(lp.shape[1], ref.shape[1])
+    kl, agree, out, invalid = [], [], [], []
+    for i in range(0, len(lp), 64):
+        a = lp[i : i + 64, :n_vocab].astype(np.float64)
+        b = ref[i : i + 64, :n_vocab].astype(np.float64)
+        bad = invalid_rows(a) | invalid_rows(b)
+        if not window:
+            bad |= (np.isfinite(b) & ~np.isfinite(a)).any(-1)
+        a, b = np.where(bad[:, None], 0.0, a), np.where(bad[:, None], 0.0, b)
+        agree.append((a.argmax(-1) == b.argmax(-1)) & ~bad)
+        if window:
+            a, b = windowed(a), windowed(b)
+        both = np.isfinite(a) & np.isfinite(b)
+        bad |= ~both.any(-1)
+        # Rows without a common support give -inf - -inf; they are invalid.
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out.append(np.maximum(outside(a, both), outside(b, both))[~bad])
+            if window:
+                a, b = common_support(a, b)
+            else:  # each side over its own tokens: the KL over every token
+                a, b = normalized(a), normalized(b)
+            terms = np.where(np.isfinite(b), np.exp(b) * (b - a), 0.0)
+        kl.append(terms.sum(-1).clip(min=0)[~bad])
+        invalid.append(bad)
+    kls, outs = np.concatenate(kl), np.concatenate(out)
+    top1, bad = np.concatenate(agree), np.concatenate(invalid)
+
+    def stat(x: np.ndarray, f: Callable[[np.ndarray], Any]) -> float | None:
+        return float(f(x)) if len(x) else None
+
+    got = {
+        "top1": float(top1.mean()),
+        "kl_mean": stat(kls, np.mean),
+        "kl_max": stat(kls, np.max),
+        "outside_mean": stat(outs, np.mean),
+        "outside_max": stat(outs, np.max),
+        "invalid": int(bad.sum()),
+    }
+    return got, bad
+
+
+def compare(
+    lp: np.ndarray, ref: np.ndarray, n_vocab: int | None = None, window: bool = True
+) -> dict[str, Any]:
+    """Log probabilities ``lp`` against ``ref`` [positions, vocabulary] over the first
+    ``n_vocab`` ids (by default the ids both know; vocabularies padded differently compare over
+    those), in blocks of positions (float64): top-1 agreement (of the full rows); KL(ref || lp)
+    per position, mean and max, over the tokens both resolve within the ``WINDOW``, each side
+    renormalized over them (``common_support``; ``window=False``: every token, each side over
+    its own, a token ``lp`` rules out that ``ref`` resolves making the position invalid); and
+    the probability either side puts on tokens outside the tokens both resolve
+    (``outside_mean``, ``outside_max``), which the window's KL cannot see.  A position with a
+    NaN or +inf, nothing resolved or no common support is ``invalid``: a top-1 disagreement,
+    left out of the KL and outside means (None when no position is valid)."""
+    return compare_rows(lp, ref, n_vocab, window)[0]
+
+
+def compare_float32(
+    lp: np.ndarray, ref: np.ndarray, n_vocab: int | None = None
+) -> dict[str, Any]:
+    """``compare`` of two full float32 arrays, with the KL over every token beside it
+    (``kl_mean_all``, ``kl_max_all``): the window's estimator against the plain one.  A position
+    either comparison finds invalid counts once."""
+    got, bad = compare_rows(lp, ref, n_vocab)
+    every, bad_every = compare_rows(lp, ref, n_vocab, window=False)
+    return {
+        **got,
+        "kl_mean_all": every["kl_mean"],
+        "kl_max_all": every["kl_max"],
+        "invalid": int((bad | bad_every).sum()),
+    }
+
+
+def top1_agreement(rows: np.ndarray, allowed: list[list[int]]) -> list[bool]:
+    """Per position, whether the top token of ``rows`` (log probabilities) is one of the
+    reference's ``allowed`` top tokens; a row with a NaN, an infinity or nothing resolved agrees
+    with nothing."""
+    best, valid = np.nan_to_num(rows).argmax(-1), ~invalid_rows(rows)
+    return [
+        bool(ok) and int(t) in ids
+        for t, ok, ids in zip(best, valid, allowed, strict=True)
+    ]
 
 
 def reference_logprobs(ref: dict[str, Any]) -> tuple[np.ndarray, list[list[int]]]:
-    """The reference engine's log probabilities [positions, vocabulary] and, per position,
-    its top-1 tokens."""
+    """The reference engine's log probabilities on one path (``ref``: the path's record)
+    [positions, vocabulary] and, per position, its top-1 tokens."""
 
     if ref["format"] == "kld":
         _, rows, file_vocab = read_kld_base(Path(ref["logprobs"]))
@@ -773,46 +1027,62 @@ def reference_logprobs(ref: dict[str, Any]) -> tuple[np.ndarray, list[list[int]]
 def check(
     eng: Helion, ref: dict[str, Any], dense: dict[str, Any], text: Path
 ) -> dict[str, Any]:
-    """Helion's log probabilities over the reference's windows, decoded one token per step
-    after each window's first half, against the reference engine's (top-1 agreement) and the
-    dense fp32 reference's (top-1, KL); the reference engine's against the dense one's; whether
-    all three ran the same token ids; and the decode parts (``PARTS``) against the dense
-    one's."""
+    """On each path (``PATHS``), Helion's log probabilities over the reference's windows against
+    the reference engine's on the same path (top-1 agreement) and the dense fp32 reference's
+    (top-1, KL), and the reference engine's against the dense one's; mlx-lm's with its model in
+    float32 against the dense one's; whether all of them ran the same token ids; the reference
+    engine's stepped check; and the decode parts (``PARTS``) against the dense one's."""
 
     chunks = chunk_inputs(ref["tokens"], ref["bos"])
     digest = chunks_digest(chunks)
-    lp = eng.decode_logprobs(chunks)
     dense_lp = np.load(dense["logprobs"])
-    ref_lp, ref_top1 = reference_logprobs(ref)
-    n_vocab = min(lp.shape[1], dense_lp.shape[1], ref_lp.shape[1])
-    lp, dense_lp, ref_lp = (renormalized(x, n_vocab) for x in (lp, dense_lp, ref_lp))
-    agree = [
-        int(t) in allowed for t, allowed in zip(lp.argmax(-1), ref_top1, strict=True)
-    ]
+    mine = {"prefill": eng.logprobs(chunks), "decode": eng.stepped_logprobs(chunks)}
+    paths = {}
+    # The ids every engine knows (vocabularies padded differently compare over those).
+    n_vocab = min(dense_lp.shape[1], *(lp.shape[1] for lp in mine.values()))
+    for path in PATHS:
+        ref_lp, ref_top1 = reference_logprobs(ref["paths"][path])
+        n_vocab = min(n_vocab, ref_lp.shape[1])
+        agree = top1_agreement(mine[path][:, :n_vocab], ref_top1)
+        stored = ref["paths"][path]["format"] == "kld"
+        paths[path] = {
+            "positions": len(agree),
+            "helion_vs_reference_top1": sum(agree) / len(agree),
+            "helion_vs_dense": compare_float32(mine[path], dense_lp, n_vocab),
+            "reference_vs_dense": (compare if stored else compare_float32)(
+                ref_lp, dense_lp, n_vocab
+            ),
+        }
+        del ref_lp
+    float32 = None
+    if ref.get("float32"):
+        float32 = {
+            **compare_float32(np.load(ref["float32"]["logprobs"]), dense_lp, n_vocab),
+            # Parameter arrays per dtype after the cast (packed weights stay uint32).
+            "param_dtypes": ref["float32"]["param_dtypes"],
+        }
     ids = text_ids(
         eng.encode, text, max(p["depth"] + p["steps"] for p in PARTS.values())
     )
     parts = {}
     for name, p in PARTS.items():
         d, n = p["depth"], p["steps"]
-        mine = eng.teacher_forced(ids[:d], ids[d : d + n])
+        steps = eng.teacher_forced(ids[:d], ids[d : d + n])
         theirs = np.load(dense[name]["logprobs"])
         parts[name] = {
             **p,
             "tokens_identical": chunks_digest([ids[: d + n]])
             == dense[name]["tokens_sha256"],
-            "helion_vs_dense": compare(
-                renormalized(mine, n_vocab), renormalized(theirs, n_vocab)
-            ),
+            "helion_vs_dense": compare_float32(steps, theirs, n_vocab),
         }
     return {
-        "positions": len(agree),
+        "positions": paths["prefill"]["positions"],
         "tokens_identical": digest == ref["chunks_sha256"] == dense["chunks_sha256"],
         "chunks_sha256": digest,
-        "helion_vs_reference_top1": sum(agree) / len(agree),
-        "helion_vs_dense": compare(lp, dense_lp),
-        "reference_vs_dense": compare(ref_lp, dense_lp),
         "n_vocab": n_vocab,
+        "paths": paths,
+        "reference_stepped": ref.get("stepped"),
+        "reference_float32_vs_dense": float32,
         **parts,
     }
 
@@ -895,13 +1165,30 @@ def main(argv: list[str] | None = None) -> int:
             ids = text_ids(eng.encode, args.text, n_check)
             bos = eng.tok.bos_token_id
             chunks = chunk_inputs(ids, bos)
-            np.save(side, eng.logprobs(chunks))
+            paths = {}
+            for path, run in (
+                ("prefill", eng.logprobs),
+                ("decode", eng.stepped_logprobs),
+            ):
+                path_side = args.out.with_suffix(f".{path}.logprobs.npy")
+                np.save(path_side, run(chunks))
+                paths[path] = {"logprobs": str(path_side), "format": "npy"}
+            # A definition check only (not timed, not an accuracy row): mlx-lm's model at
+            # float32 precision against the dense reference.
+            float32_side = args.out.with_suffix(".float32.logprobs.npy")
+            lp, params = eng.float32_logprobs(chunks)
+            np.save(float32_side, lp)
             rec.update(
                 tokens=ids,
                 bos=bos,
                 chunks_sha256=chunks_digest(chunks),
-                logprobs=str(side),
-                format="npy",
+                paths=paths,
+                stepped=None,
+                float32={
+                    "logprobs": str(float32_side),
+                    "format": "npy",
+                    "param_dtypes": params,
+                },
             )
     elif (args.engine, args.phase) == ("dense", "dense"):
         ref = json.loads(args.reference.read_text())
@@ -912,7 +1199,10 @@ def main(argv: list[str] | None = None) -> int:
             eng.encode, args.text, max(p["depth"] + p["steps"] for p in PARTS.values())
         )
         rec.update(
-            load_s=eng.load_s, chunks_sha256=chunks_digest(chunks), logprobs=str(side)
+            load_s=eng.load_s,
+            completed=eng.completed,
+            chunks_sha256=chunks_digest(chunks),
+            logprobs=str(side),
         )
         for name, p in PARTS.items():
             d, n = p["depth"], p["steps"]
@@ -931,6 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
             helionize_s=eng.helionize_s,
             dtype=str(eng.model.dtype),
             stand_in=eng.stand_in,
+            completed=eng.completed,
             linears=eng.linears,
             effort=os.environ.get("HELION_HUB_AUTOTUNE_EFFORT", "none"),
         )

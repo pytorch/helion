@@ -9,9 +9,16 @@ Writes ``t4_summary.json`` (the report's plot 4), ``t4_cells.csv`` and the markd
 report's appendix shows.  A checkpoint's rows fail (``status`` other than ``ok``) when one of
 its units failed, when a Helion run computed a linear outside Helion's kernels or loaded
 dense, when a timing run tuned, when the engines of the check did not run the same token ids,
-when top-1 agreement with the reference engine, or of Helion's decode parts with the dense
-reference (``engines.PARTS``), is below ``pins.TOP1_GATE``, or when fewer than ``MIN_ROUNDS`` rounds are clean
-(a timing unit still spoiled after its attempts drops its round).
+when the check recorded no two-path comparison or no measure of the model's definition (a run
+from before them), when the reference engine's log probabilities at float32 precision
+(``definition``) depart from the dense fp32 reference's by more than ``DEFINITION_GATE`` in KL or
+put more than ``OUTSIDE_LIMIT`` of their probability outside the tokens both resolve (Transformers
+builds another model than the engine runs), when llama.cpp's decode path differs from its
+stepped run by more than
+``engines.STEPPED_TOLERANCE``, when top-1 agreement with the reference engine on either path
+(``engines.PATHS``), or of Helion's decode parts with the dense reference (``engines.PARTS``),
+is below ``pins.TOP1_GATE``, or when fewer than ``MIN_ROUNDS`` rounds are clean (a timing unit
+still spoiled after its attempts drops its round).
 """
 
 from __future__ import annotations
@@ -26,6 +33,8 @@ from . import pins
 from .campaign import plan
 from .campaign import unit_path
 from .engines import PARTS
+from .engines import PATHS
+from .engines import STEPPED_TOLERANCE
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,11 +42,39 @@ if TYPE_CHECKING:
 MIN_ROUNDS = 3
 STOCK_ABSENT = "the stock Hub kernels have no build for torch 2.16"
 DECODE_RULE = "Decode: each engine in its faster mode (synced per step, or its own generation loop)."
+# The definition gate: the reference engine's mean KL to the dense fp32 reference, nats, with
+# the engine computing at float32 precision, one token per step (``definition``): llama.cpp's
+# decode path (one-token kernels in float32, its float16 KV cache), mlx-lm's model cast to
+# float32.  The dense reference is Transformers' definition of the model with the engine's own
+# quantized weights in float32, so a larger divergence is a model Transformers builds
+# differently from the engine's.  Measured on an Apple M5 Max with the five checkpoints'
+# definitions matching: 4.2e-8 to 9.3e-7 (llama.cpp) and 8e-11 (mlx-lm); transformers dropping a
+# GGUF file's RoPE scaling gave 1.7e-3 (Llama 3.1) and 2.9e-2 (Gemma 3).
+DEFINITION_GATE = 1e-4
+# The same comparison's mean probability, on either side, on tokens outside the ones both resolve
+# within the 16-nat window, which its KL cannot see (``engines.compare``'s ``outside_mean``).
+# With the definitions matching: 1.4e-7 to 4.6e-7 (llama.cpp's decode path, M4 Max) and 6e-9
+# (mlx-lm in float32); the window's prefill-path comparisons reach 8e-6.
+OUTSIDE_LIMIT = 1e-4
+# What each of the check's paths runs, in every engine (the summary's ``check_paths``).
+CHECK_PATHS = {
+    "prefill": (
+        "one forward over each window, keeping the logits of the scored positions "
+        "(llama.cpp: llama-perplexity with a batch and micro-batch of one window)"
+    ),
+    "decode": (
+        "every token of each window one per step through the KV cache (llama.cpp: "
+        "llama-perplexity with one-token micro-batches)"
+    ),
+}
 ENGINE_NAMES = {
     "helion": "Transformers + Helion",
     "llamacpp": "llama.cpp",
     "mlxlm": "mlx-lm",
 }
+# Differences of the window's KL estimator from the KL over every token that the notes report
+# pair by pair (``estimator_note``), nats.
+ESTIMATOR_TOLERANCE = 1e-8
 
 
 def load(t4: Path, name: str) -> dict[str, Any]:
@@ -89,6 +126,7 @@ def check_entry(c: pins.Checkpoint, rec: dict[str, Any] | None) -> dict[str, Any
     return {
         "panel": c.panel,
         "model": c.label,
+        "reference": c.reference,
         "engine": ENGINE_NAMES[c.reference],
         "n_ctx": n_ctx,
         "positions": result.get("positions"),
@@ -98,9 +136,26 @@ def check_entry(c: pins.Checkpoint, rec: dict[str, Any] | None) -> dict[str, Any
             "scores them"
         ),
         "tokens_identical": result.get("tokens_identical"),
-        "helion_vs_reference_top1": result.get("helion_vs_reference_top1"),
-        "helion_vs_dense": result.get("helion_vs_dense"),
-        "reference_vs_dense": result.get("reference_vs_dense"),
+        # The dtype Transformers + Helion computed the checkpoint in (mlx-lm computes an mlx
+        # checkpoint in the same one, the dtype its scales are stored in).
+        "dtype": result.get("dtype"),
+        # Per path (``CHECK_PATHS``): Helion's top-1 agreement with the engine on that path,
+        # and each one's KL and top-1 agreement with the dense fp32 reference.
+        "paths": {
+            path: {
+                k: (result.get("paths") or {}).get(path, {}).get(k)
+                for k in (
+                    "helion_vs_reference_top1",
+                    "helion_vs_dense",
+                    "reference_vs_dense",
+                )
+            }
+            for path in PATHS
+        },
+        # llama.cpp's decode path against its run of one-token batches (mlx-lm: null).
+        "reference_stepped": result.get("reference_stepped"),
+        # mlx-lm with its model cast to float32 against the dense reference (llama.cpp: null).
+        "reference_float32_vs_dense": result.get("reference_float32_vs_dense"),
         # Helion decoding one token per step from 1 and from 4096 cached tokens, against
         # the dense forward over the same tokens.
         **{
@@ -115,6 +170,79 @@ def check_entry(c: pins.Checkpoint, rec: dict[str, Any] | None) -> dict[str, Any
     }
 
 
+def definition(check: dict[str, Any]) -> tuple[str, float | None, float | None]:
+    """A ``check_entry``'s measure of the model's definition: what it compares, the reference
+    engine's mean KL to the dense fp32 reference at float32 precision, one token per step, and
+    the mean probability outside the tokens both resolve.  mlx-lm's model in float32 (two
+    float32 arrays: the KL over every token); llama.cpp's decode path, whose one-token kernels
+    compute in float32 (its file resolves 16 nats: the window's KL)."""
+    if check["reference"] == "mlxlm":
+        d = check["reference_float32_vs_dense"]
+        how, key = "with its model in float32, one token per step", "kl_mean_all"
+    else:
+        d = check["paths"]["decode"]["reference_vs_dense"]
+        how, key = "on the decode path", "kl_mean"
+    return (how, d[key], d["outside_mean"]) if d else (how, None, None)
+
+
+def float32_pairs(check: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """A ``check_entry``'s comparisons of two full float32 arrays (Helion's, mlx-lm's, the dense
+    reference's), each with its KL over the window's tokens and over every token, labelled."""
+    pairs = []
+    for path in PATHS:
+        for key in ("helion_vs_dense", "reference_vs_dense"):
+            d = check["paths"][path][key]
+            if d and "kl_mean_all" in d:
+                pairs.append((f"{check['model']}, {path} path, {key}", d))
+    d = check.get("reference_float32_vs_dense")
+    if d and "kl_mean_all" in d:
+        pairs.append((f"{check['model']}, reference_float32_vs_dense", d))
+    for name in PARTS:
+        if (
+            check.get(name)
+            and (d := check[name]["helion_vs_dense"])
+            and "kl_mean_all" in d
+        ):
+            pairs.append((f"{check['model']}, {name} decode part, helion_vs_dense", d))
+    return pairs
+
+
+def estimator_note(checks: list[dict[str, Any]]) -> str:
+    """The notes' sentence on the KL estimator: what it sums over, and how far it lies from the
+    KL over every token on the float32 comparisons (both values, pair by pair, past
+    ``ESTIMATOR_TOLERANCE``)."""
+    pairs = [
+        (label, d)
+        for c in checks
+        for label, d in float32_pairs(c)
+        if not d.get("invalid")
+        and d["kl_mean"] is not None
+        and d["kl_mean_all"] is not None
+    ]
+    text = (
+        "Every KL is over the tokens within 16 nats of the largest log probability on both sides, "
+        "each side renormalized over them, as llama-perplexity's file resolves no others"
+    )
+    if not pairs:
+        return text + "."
+    diffs = [(abs(d["kl_mean"] - d["kl_mean_all"]), label, d) for label, d in pairs]
+    worst = max(diff for diff, _, _ in diffs)
+    text += (
+        f"; on the {len(pairs)} comparisons of two float32 distributions (Transformers + Helion, "
+        f"mlx-lm, dense) its mean differs from the KL over every token by at most {worst:.1e}"
+    )
+    far = [
+        f"{label}: {d['kl_mean']:.3e} (window) / {d['kl_mean_all']:.3e} (every token)"
+        for diff, label, d in diffs
+        if diff > ESTIMATOR_TOLERANCE
+    ]
+    return (
+        text
+        + (f"; past {ESTIMATOR_TOLERANCE:.0e}: " + "; ".join(far) if far else "")
+        + "."
+    )
+
+
 def faster_mode(rounds: list[dict[str, Any]], side: str, label: str) -> str:
     """The mode of ``side``'s higher median tokens per second over the rounds (a tie, as
     llama-bench's single decode loop gives, is ``synced``)."""
@@ -127,33 +255,97 @@ def faster_mode(rounds: list[dict[str, Any]], side: str, label: str) -> str:
     return max(pins.MODES, key=lambda mode: (med[mode], mode == "synced"))
 
 
-def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
-    c = pins.CHECKPOINTS[name]
-    recs = load(t4, name)
-    problem = helion_problem(recs.get("tune"), "tune") or helion_problem(
-        recs.get("check"), "check"
-    )
+def check_problem(
+    c: pins.Checkpoint, recs: dict[str, Any], check: dict[str, Any]
+) -> str | None:
+    """Why a checkpoint's check does not count (None: it does): a unit of it failed or ran a
+    linear outside Helion's kernels; it recorded no two-path comparison, no measure of the
+    model's definition or (llama.cpp) no stepped run, as a run from before them would; the
+    engines ran different tokens; the model's definition differs from the engine's; llama.cpp's
+    decode path differs from its stepped run; or a top-1 agreement is below the gate."""
+    problem = helion_problem(recs.get("check"), "check")
     for phase in ("reference", "dense"):
         rec = recs.get(phase)
         if problem is None and (rec is None or rec.get("rc") != 0):
             problem = f"the {phase} run failed"
-    check = check_entry(c, recs.get("check"))
-    top1 = check["helion_vs_reference_top1"]
-    parts = [check[name] for name in PARTS if check[name]]
-    if problem is None and (
-        check["tokens_identical"] is False
-        or any(p["tokens_identical"] is False for p in parts)
+    if problem:
+        return problem
+    measured = [
+        check["paths"][path][k]
+        for path in PATHS
+        for k in ("helion_vs_reference_top1", "helion_vs_dense", "reference_vs_dense")
+    ]
+    if any(m is None for m in measured):
+        return "the check recorded no comparison on both paths (a run from before them)"
+    parts = [check[name] for name in PARTS]
+    if any(p is None or p["helion_vs_dense"] is None for p in parts):
+        return "the check recorded no decode parts"
+    compared = {
+        **{
+            f"{key} on the {path} path": check["paths"][path][key]
+            for path in PATHS
+            for key in ("helion_vs_dense", "reference_vs_dense")
+        },
+        "reference_float32_vs_dense": check["reference_float32_vs_dense"],
+        **{f"the {name} decode part": check[name]["helion_vs_dense"] for name in PARTS},
+    }
+    invalid = {k: d.get("invalid") for k, d in compared.items() if d}
+    if any(n is None for n in invalid.values()) or any(invalid.values()):
+        where = "; ".join(f"{k}: {n}" for k, n in invalid.items() if n != 0)
+        return (
+            "the check found positions with a NaN, an infinity or no tokens in common, or "
+            f"recorded none ({where})"
+        )
+    if check["tokens_identical"] is False or any(
+        p["tokens_identical"] is False for p in parts
     ):
-        problem = "the check's engines ran different token ids"
-    if problem is None and top1 is not None and top1 < pins.TOP1_GATE:
-        problem = f"top-1 agreement {top1:.1%} < {pins.TOP1_GATE:.0%}"
+        return "the check's engines ran different token ids"
+    how, kl, out = definition(check)
+    if kl is None or out is None:
+        return "the check recorded no measure of the model's definition"
+    if kl > DEFINITION_GATE or out > OUTSIDE_LIMIT:
+        return (
+            f"model definition differs from {ENGINE_NAMES[c.reference]} (its KL to dense fp32 "
+            f"{how} {kl:.2g}, gate {DEFINITION_GATE:.0e}; probability outside the tokens both "
+            f"resolve {out:.2g}, gate {OUTSIDE_LIMIT:.0e})"
+        )
+    stepped = check["reference_stepped"]
+    if c.reference == "llamacpp":
+        if not stepped or stepped.get("max_abs_diff") is None:
+            return (
+                "the check recorded no stepped run of llama.cpp, or one with a log "
+                "probability that is not finite"
+            )
+        if not stepped["max_abs_diff"] <= STEPPED_TOLERANCE:
+            return (
+                "llama.cpp's decode path differs from its stepped run (log probabilities by "
+                f"up to {stepped['max_abs_diff']:.2g} nats)"
+            )
+    for path in PATHS:
+        top1 = check["paths"][path]["helion_vs_reference_top1"]
+        if top1 < pins.TOP1_GATE:
+            return (
+                f"top-1 agreement on the {path} path {top1:.1%} < {pins.TOP1_GATE:.0%}"
+            )
     for p in parts:
-        part_top1 = (p["helion_vs_dense"] or {}).get("top1")
-        if problem is None and part_top1 is not None and part_top1 < pins.TOP1_GATE:
-            problem = (
+        part_top1 = p["helion_vs_dense"]["top1"]
+        if part_top1 < pins.TOP1_GATE:
+            return (
                 f"top-1 agreement of the decode after {p['depth']} tokens with the dense "
                 f"reference {part_top1:.1%} < {pins.TOP1_GATE:.0%}"
             )
+    return None
+
+
+def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
+    c = pins.CHECKPOINTS[name]
+    recs = load(t4, name)
+    check = check_entry(c, recs.get("check"))
+    failed = check_problem(c, recs, check)
+    # The check's verdict, apart from the timing's (the report's precision count keeps to the
+    # checkpoints whose check counts).
+    check["status"] = failed or "ok"
+    problem = helion_problem(recs.get("tune"), "tune") or failed
     rounds = []
     for r, engines in sorted(recs["time"].items()):
         h, b = engines.get("helion"), engines.get(c.reference)
@@ -272,8 +464,16 @@ def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
             "measurement after one untimed one; the median over rounds of the per-round ratio, "
             "with its range. The check compares log probabilities at positions "
             f"{n_ctx // 2}-{n_ctx - 2} of {pins.TEXT['chunks']} {n_ctx}-token chunks of "
-            "WikiText-2 test, the same token ids in every engine, with a dense fp32 reference "
-            "(every quantized weight unpacked to float32, float32 throughout)."
+            "WikiText-2 test, the same token ids in every engine, on two paths in every engine: "
+            f"prefill, {CHECK_PATHS['prefill']}; decode, {CHECK_PATHS['decode']}. Each is "
+            "compared with the engine's on the same path and with a dense fp32 reference (one "
+            "batched forward per window, every quantized weight unpacked to float32, float32 "
+            "throughout); the precision comparison between engines is the prefill path's. A "
+            "checkpoint fails when its engine's mean KL to dense fp32 at float32 precision, one "
+            "token per step (llama.cpp's decode path; mlx-lm with its model cast to float32, "
+            f"over every token), exceeds {DEFINITION_GATE:.0e} nats, or either side puts more "
+            f"than {OUTSIDE_LIMIT:.0e} of its probability on tokens outside the ones both "
+            "resolve: a model Transformers builds differently from the engine's."
         ),
         "",
         (
@@ -299,7 +499,137 @@ def markdown(settings: dict[str, Any], per: list[dict[str, Any]]) -> str:
                 f"| {row['model']} | {row['label']} | {row['system_tps'] or 0:.1f}{h_mode} | "
                 f"{row['baseline_tps'] or 0:.1f} ({row['baseline']}{b_mode}) | {sp} | {row['status']} |"
             )
+
+    def nats(x: float | None) -> str:
+        return "–" if x is None else f"{x:.2g}"
+
+    def share(x: float | None) -> str:
+        return "–" if x is None else f"{x:.1%}"
+
+    steps = [
+        f"| {p['check']['model']} | {stepped['positions']} | "
+        f"{nats(stepped['max_abs_diff'])} | {share(stepped['top1'])} |"
+        for p in per
+        if (stepped := p["check"]["reference_stepped"])
+    ]
+    if steps:
+        lines += [
+            "",
+            (
+                "llama.cpp's decode path (one-token micro-batches) against its run of "
+                "one-token batches over the first window:"
+            ),
+            "",
+            (
+                "| checkpoint | positions | largest difference of log probabilities (nats) "
+                "| top-1 agreement |"
+            ),
+            "|---|---|---|---|",
+            *steps,
+        ]
+
+    def kl(x: float | None) -> str:
+        return "–" if x is None else f"{x:.1e}"
+
+    parts = [
+        f"| {p['check']['model']} | {part['steps']} after {part['depth']} | "
+        f"{kl(h['kl_mean'])} / {kl(h['kl_max'])} | {h['top1']:.1%} |"
+        for p in per
+        for name in PARTS
+        if (part := p["check"][name]) and (h := part["helion_vs_dense"])
+    ]
+    if parts:
+        lines += [
+            "",
+            (
+                "Transformers + Helion decoding one token per step after an untimed fill, as "
+                "the timing does, against the dense fp32 reference's forward over the same "
+                "tokens:"
+            ),
+            "",
+            "| checkpoint | tokens decoded after cached tokens | KL mean / max | top-1 agreement |",
+            "|---|---|---|---|",
+            *parts,
+        ]
     return "\n".join(lines) + "\n"
+
+
+def mlx_note(checks: list[dict[str, Any]]) -> str:
+    """The notes' sentence on the mlx side: mlx-lm in float32 checks the definition only, and
+    the accuracy rows compare both engines in the dtype the checkpoint's scales are stored in,
+    bfloat16 ones named with their values."""
+    mlx = [c for c in checks if c["engine"] == ENGINE_NAMES["mlxlm"] and c.get("dtype")]
+    dtype = {c["model"]: str(c["dtype"]).removeprefix("torch.") for c in mlx}
+    text = (
+        "mlx-lm with its model cast to float32 is a definition check only, neither timed nor an "
+        "accuracy row: the rows compare each engine in the dtype it computes the checkpoint in, "
+        "for an mlx 4-bit checkpoint the dtype its scales are stored in"
+    )
+    if dtype:
+        text += " (" + "; ".join(f"{m}: {d}" for m, d in dtype.items()) + ")"
+    for c in mlx:
+        p = c["paths"]["prefill"]
+        h, r = (
+            (p["helion_vs_dense"] or {}).get("kl_mean"),
+            (p["reference_vs_dense"] or {}).get("kl_mean"),
+        )
+        if dtype[c["model"]] == "bfloat16" and h is not None and r is not None:
+            text += (
+                f". Both engines compute {c['model']} in bfloat16 (7 stored mantissa bits to "
+                "float16's "
+                f"10), so both sit further from dense fp32 there: prefill-path KL {h:.1e} "
+                f"(Transformers + Helion) and {r:.1e} (mlx-lm)"
+            )
+    return text + "."
+
+
+def check_notes(checks: list[dict[str, Any]], settings: dict[str, Any]) -> list[str]:
+    """What the check's numbers rest on, for the report beside its table: the definition gate,
+    the KL estimator, and which precision each path's numbers show."""
+    chip = settings.get("chip") or ""
+    m5 = (
+        "pass activations to matmul2d as float with relaxed precision, which the hardware "
+        "truncates to a 10-bit mantissa (round toward zero, float32's exponent range; a probe of "
+        "that kernel shape on an M5 Max matched such a reference to 1e-6 relative)"
+    )
+    llama = (
+        f"llama.cpp's matrix kernels {m5}"
+        if "M5" in chip
+        else "llama.cpp's matrix kernels stage activations as half"
+        if chip
+        else f"llama.cpp's matrix kernels stage activations as half on M1-M4 and on the M5 {m5}"
+    )
+    values = [
+        f"{c['model']} ({c['engine']}, {how}) {kl:.1e}"
+        for c in checks
+        for how, kl, _ in [definition(c)]
+        if kl is not None
+    ]
+    return [
+        (
+            "A checkpoint fails when its engine's mean KL to dense fp32 at float32 precision, one "
+            f"token per step, exceeds {DEFINITION_GATE:.0e} nats, or either side puts more than "
+            f"{OUTSIDE_LIMIT:.0e} of its probability on tokens outside the ones both resolve: "
+            "llama.cpp's decode path (its one-token kernels compute in float32, with a float16 KV "
+            "cache) and mlx-lm with its model cast to float32, so a larger divergence is a model "
+            "Transformers builds differently from the engine's"
+            + (": " + "; ".join(values) if values else "")
+            + "."
+        ),
+        estimator_note(checks),
+        mlx_note(checks),
+        (
+            "The prefill path's precision is each engine's on the GPU it ran on"
+            + (f" ({chip})" if chip else "")
+            + (
+                f": {llama}"
+                if any(c["reference"] == "llamacpp" for c in checks)
+                else ""
+            )
+            + "; Transformers + Helion's is the default of the pinned hub "
+            f"({settings['hub']['commit'][:9]})."
+        ),
+    ]
 
 
 def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
@@ -312,6 +642,9 @@ def reduce(t4: Path, out_dir: Path) -> dict[str, Any]:
         "helion_commit": settings["request"]["helion_head"],
         "stock_absent": STOCK_ABSENT,
         "decode_rule": DECODE_RULE,
+        "check_paths": CHECK_PATHS,
+        "definition_gate": DEFINITION_GATE,
+        "check_notes": check_notes([p["check"] for p in per], settings),
         "pins": {
             "checkpoints": settings["checkpoints"],
             "llama_cpp": settings["llama_cpp"],

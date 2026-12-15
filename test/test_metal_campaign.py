@@ -878,16 +878,68 @@ class TestReportTrack4(unittest.TestCase):
                 "panel": "gguf",
                 "model": "Llama Q4_K_M",
                 "tokens_identical": True,
-                "helion_vs_reference_top1": 0.97,
-                "helion_vs_dense": {"top1": 0.95, "kl_mean": 0.01, "kl_max": 0.5},
-                "reference_vs_dense": {"top1": 0.94, "kl_mean": 0.02, "kl_max": 0.6},
+                "status": "ok",
+                "paths": {
+                    "prefill": {
+                        "helion_vs_reference_top1": 0.97,
+                        "helion_vs_dense": {
+                            "top1": 0.95,
+                            "kl_mean": 0.01,
+                            "kl_max": 0.5,
+                        },
+                        "reference_vs_dense": {
+                            "top1": 0.94,
+                            "kl_mean": 0.02,
+                            "kl_max": 0.6,
+                        },
+                    },
+                    # Closer to dense on the decode path than Helion: the
+                    # precision claim takes the prefill path alone.
+                    "decode": {
+                        "helion_vs_reference_top1": 0.99,
+                        "helion_vs_dense": {
+                            "top1": 0.99,
+                            "kl_mean": 0.001,
+                            "kl_max": 0.05,
+                        },
+                        "reference_vs_dense": {
+                            "top1": 0.98,
+                            "kl_mean": 0.0005,
+                            "kl_max": 0.04,
+                        },
+                    },
+                },
+            },
+            # A failed check: shown, but outside the prefill path's count.
+            "gemma-gguf": {
+                "panel": "gguf",
+                "model": "Gemma Q4_K_M",
+                "status": "model definition differs from llama.cpp",
+                "paths": {
+                    "prefill": {
+                        "helion_vs_dense": {"top1": 1, "kl_mean": 0.03, "kl_max": 1},
+                        "reference_vs_dense": {
+                            "top1": 0.9,
+                            "kl_mean": 0.01,
+                            "kl_max": 0.1,
+                        },
+                    },
+                },
             },
             # No panel: the engine comes from the rows' panel for its model;
-            # JSON integers count as numbers.
+            # JSON integers count as numbers; a path the entry lacks has no row.
             "llama-mlx4": {
                 "model": "Llama 4-bit",
-                "helion_vs_dense": {"top1": 1, "kl_mean": 0, "kl_max": 0},
-                "reference_vs_dense": {"top1": 0.9, "kl_mean": 0.01, "kl_max": 0.1},
+                "paths": {
+                    "prefill": {
+                        "helion_vs_dense": {"top1": 1, "kl_mean": 0, "kl_max": 0},
+                        "reference_vs_dense": {
+                            "top1": 0.9,
+                            "kl_mean": 0.01,
+                            "kl_max": 0.1,
+                        },
+                    },
+                },
             },
         }
         t4 = out / "t4_summary.json"
@@ -897,6 +949,8 @@ class TestReportTrack4(unittest.TestCase):
                     "markdown": "TRACK 4 DETAILS",
                     "helion_commit": "b" * 40,
                     "decode_rule": "DECODE RULE.",
+                    "check_paths": {"prefill": "ONE FORWARD", "decode": "STEPPED"},
+                    "check_notes": ["GATE NOTE.", "ESTIMATOR NOTE."],
                     "numbers": {"rows": rows, "checks": dense},
                 }
             )
@@ -921,16 +975,30 @@ class TestReportTrack4(unittest.TestCase):
         self.assertEqual(report.mode_line(rows[1]), "own / sync")
         self.assertIsNone(report.mode_line(rows[0]))
         self.assertIn(
-            "| Llama Q4_K_M | llama.cpp | 0.0100 / 0.5000, 95.0% | "
-            "0.0200 / 0.6000, 94.0% | 97.0% | yes |",
+            "| Llama Q4_K_M | llama.cpp | prefill | 1.0e-02 / 5.0e-01, 95.0% | "
+            "2.0e-02 / 6.0e-01, 94.0% | 97.0% | yes |",
             plot4,
         )
         self.assertIn(
-            "| Llama 4-bit | mlx-lm | 0.0000 / 0.0000, 100.0% | "
-            "0.0100 / 0.1000, 90.0% | – | – |",
+            "| Llama Q4_K_M | llama.cpp | decode | 1.0e-03 / 5.0e-02, 99.0% | "
+            "5.0e-04 / 4.0e-02, 98.0% | 99.0% | yes |",
             plot4,
         )
-        self.assertIn("at most the engine's on 2 of 2 checkpoints.", plot4)
+        self.assertIn(
+            "| Llama 4-bit | mlx-lm | prefill | 0.0e+00 / 0.0e+00, 100.0% | "
+            "1.0e-02 / 1.0e-01, 90.0% | – | – |",
+            plot4,
+        )
+        self.assertNotIn("| Llama 4-bit | mlx-lm | decode |", plot4)
+        self.assertIn(
+            "- prefill: ONE FORWARD.\n- decode: STEPPED.\n\nGATE NOTE.\n\nESTIMATOR NOTE.\n",
+            plot4,
+        )
+        self.assertIn(
+            "On the prefill path, Helion's mean KL to dense fp32 is at most the "
+            "engine's on 2 of 2 checkpoints whose check passed.",
+            plot4,
+        )
         self.assertIn(
             "| Llama Q4_K_M | tg128 | 30.0 | 33.0 | 66.0 | 60.0 | own loop / synced |",
             text.split("### Transformers + Helion details")[1].split("\n### ")[0],
@@ -997,7 +1065,7 @@ class TestReportTrack4(unittest.TestCase):
             "Timing pending: Track 4's summary has no timing rows yet.", plot4
         )
         self.assertNotIn("Measurement pending", plot4)
-        self.assertIn("| Llama Q4_K_M | llama.cpp |", plot4)
+        self.assertIn("| Llama Q4_K_M | llama.cpp | prefill |", plot4)
         # No details section to point at without markdown or decode modes.
         self.assertNotIn("### Transformers + Helion details", text)
         self.assertNotIn("its commit, pins and method", text)

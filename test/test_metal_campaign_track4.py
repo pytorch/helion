@@ -4,6 +4,7 @@ reduction."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -59,9 +60,18 @@ class TestPlan(unittest.TestCase):
             rec = {"rc": 0, "spoiled": False}
             if u["phase"] in ("reference", "dense"):
                 path = campaign.unit_path(out, u).with_suffix(".engine.json")
-                files = {"logprobs": str(out / f"{u['phase']}.npy")}
-                if u["phase"] == "dense":
-                    files["deep"] = {"logprobs": str(out / "deep.npy")}
+                if u["phase"] == "reference":  # one file per path
+                    files: dict[str, object] = {
+                        "paths": {
+                            p: {"logprobs": str(out / f"{p}.kld")}
+                            for p in engines.PATHS
+                        }
+                    }
+                else:  # the batched forward's, and each decode part's
+                    files = {
+                        "logprobs": str(out / "dense.npy"),
+                        "deep": {"logprobs": str(out / "deep.npy")},
+                    }
                 campaign.write_json(path, files)
             campaign.write_json(campaign.unit_path(out, u), rec)
         self.assertEqual(campaign.left_over(out, units), [])
@@ -71,9 +81,14 @@ class TestPlan(unittest.TestCase):
             [campaign.unit_name(u) for u in campaign.left_over(out, units)],
             ["reference-llamacpp", "dense-dense", "check-helion"],
         )
-        for name in ("reference.npy", "dense.npy", "deep.npy"):
+        for name in ("prefill.kld", "decode.kld", "dense.npy", "deep.npy"):
             (out / name).write_bytes(b"")
         self.assertEqual(campaign.left_over(out, units), [check])
+        (out / "decode.kld").unlink()
+        self.assertEqual(
+            [campaign.unit_name(u) for u in campaign.left_over(out, units)],
+            ["reference-llamacpp", "check-helion"],
+        )
 
     def test_left_over_reruns_spoiled_timing_units(self) -> None:
         out = _tmpdir(self)
@@ -114,6 +129,20 @@ class TestPlan(unittest.TestCase):
 
 
 class TestLlamaCpp(unittest.TestCase):
+    def test_engines_run_without_ggml_variables(self) -> None:
+        # GGML_METAL_TENSOR_DISABLE/_ENABLE would choose llama.cpp's matrix kernels.
+        # LLAMA_ARG_* would set llama-perplexity's options (the KV cache type, the device).
+        keep = {
+            "GGML_METAL_TENSOR_DISABLE": "1",
+            "LLAMA_ARG_CACHE_TYPE_K": "f32",
+            "T4_KEEP": "1",
+        }
+        with patch.dict(os.environ, keep):
+            env = campaign.engine_env(_tmpdir(self))
+        self.assertNotIn("GGML_METAL_TENSOR_DISABLE", env)
+        self.assertNotIn("LLAMA_ARG_CACHE_TYPE_K", env)
+        self.assertEqual(env["T4_KEEP"], "1")
+
     def test_labels(self) -> None:
         row = {"n_prompt": 512, "n_gen": 0, "n_depth": 0}
         self.assertEqual(engines.test_label(row), "pp512")
@@ -164,9 +193,16 @@ class TestLlamaCpp(unittest.TestCase):
         self.assertEqual((got_tokens, got_vocab), (tokens, n_vocab))
         flat = rows.reshape(-1, nv)
         self.assertEqual(engines.kld_top1(flat, n_vocab), expected)
+        # The stored values as perplexity.cpp reads them back; as log probabilities, the
+        # tokens at the window's bottom (stored as 0) are unresolved.
+        values = engines.kld_values(flat, n_vocab)
+        self.assertEqual(values.shape, (n_chunk * n_rows, n_vocab))
+        np.testing.assert_allclose(
+            values[0], [0.1 * 65535 - 16.0] + [-16.0] * 4, rtol=1e-6
+        )
         lp = engines.kld_logprobs(flat, n_vocab)
-        self.assertEqual(lp.shape, (n_chunk * n_rows, n_vocab))
-        np.testing.assert_allclose(lp[0], [0.1 * 65535 - 16.0] + [-16.0] * 4, rtol=1e-6)
+        self.assertAlmostEqual(float(lp[0, 0]), 0.1 * 65535 - 16.0, places=3)
+        self.assertTrue(np.isneginf(lp[0, 1:]).all())
 
 
 class TestCheck(unittest.TestCase):
@@ -201,17 +237,151 @@ class TestCheck(unittest.TestCase):
         self.assertEqual(got["top1"], 0.5)
         self.assertAlmostEqual(got["kl_max"], kl, places=5)
         self.assertAlmostEqual(got["kl_mean"], kl / 2, places=5)
+        # Over more positions than one block, and over the ids both know.
+        many = engines.compare(np.tile(other, (100, 1)), np.tile(ref, (100, 1)))
+        self.assertAlmostEqual(many["kl_mean"], kl / 2, places=5)
+        padded = np.concatenate([other, np.full((2, 1), -30.0, np.float32)], axis=1)
+        self.assertAlmostEqual(engines.compare(padded, ref)["kl_max"], kl, places=4)
 
-    def test_renormalized(self) -> None:
+    def test_stepped_check(self) -> None:
+        # llama-perplexity's rows (scale, minimum, then rounded values): identical runs differ
+        # by nothing; a run one rounding step off differs by the scale.
         import numpy as np
 
-        lp = np.log(np.array([[0.5, 0.25, 0.25]]))
-        # All ids kept: as it is (a stored floor must not become mass); ids dropped: the rest
-        # renormalized.
-        np.testing.assert_allclose(engines.renormalized(lp, 3), lp)
-        np.testing.assert_allclose(
-            np.exp(engines.renormalized(lp, 2)), [[2 / 3, 1 / 3]], rtol=1e-12
+        n_vocab, nv = 3, 2 * ((3 + 1) // 2) + 4
+        rows = np.zeros((2, nv), dtype=np.uint16)
+        rows[:, :4] = np.array([[0.01, -16.0]], dtype=np.float32).view(np.uint16)
+        rows[:, 4 : 4 + n_vocab] = [[100, 900, 5], [700, 10, 20]]
+        same = engines.stepped_check(rows, rows.copy(), n_vocab)
+        self.assertEqual(
+            (same["positions"], same["max_abs_diff"], same["top1"]), (2, 0.0, 1.0)
         )
+        off = rows.copy()
+        off[0, 5] += 1
+        self.assertAlmostEqual(
+            engines.stepped_check(rows, off, n_vocab)["max_abs_diff"], 0.01, places=6
+        )
+        # A stored scale that is not finite: no difference to state.
+        broken = rows.copy()
+        broken[0, :2] = np.array([np.nan], dtype=np.float32).view(np.uint16)
+        got = engines.stepped_check(rows, broken, n_vocab)
+        self.assertEqual((got["max_abs_diff"], got["top1"]), (None, None))
+
+    def test_common_support(self) -> None:
+        import numpy as np
+
+        # Both sides restricted to the tokens both resolve, each renormalized over them.
+        a = np.log(np.array([[0.5, 0.25, 0.25]]))
+        b = np.array([[np.log(0.4), np.log(0.3), -np.inf]])
+        got_a, got_b = engines.common_support(a, b)
+        np.testing.assert_allclose(np.exp(got_a), [[2 / 3, 1 / 3, 0]], atol=1e-12)
+        np.testing.assert_allclose(np.exp(got_b), [[4 / 7, 3 / 7, 0]], atol=1e-12)
+
+    def test_compare_flags_what_the_window_cannot_see(self) -> None:
+        # Top-1 is the full rows'; a position with a NaN, or without a common support, is a
+        # disagreement with KL inf; probability either side puts outside the tokens both
+        # resolve is reported, as the window's KL cannot see it.
+        import numpy as np
+
+        def log_softmax(x: list[list[float]]) -> np.ndarray:
+            y = np.array(x)
+            return y - np.log(np.exp(y).sum(-1, keepdims=True))
+
+        ref = log_softmax([[0.0, -1.0, -2.0]])
+        got = engines.compare(np.full_like(ref, np.nan), ref)
+        self.assertEqual((got["top1"], got["kl_mean"], got["invalid"]), (0.0, None, 1))
+        rows = np.concatenate([np.full_like(ref, np.nan), ref])
+        both = engines.compare(rows, np.tile(ref, (2, 1)))
+        self.assertEqual(
+            (both["top1"], both["kl_mean"], both["invalid"]), (0.5, 0.0, 1)
+        )
+        # A Helion row with a NaN agrees with no reference top token, token 0 included.
+        self.assertEqual(engines.top1_agreement(rows, [[0], [0]]), [False, True])
+        # Over every token, a token the reference resolves and the other side rules out.
+        ruled_out = np.array([[0.0, -np.inf, -1.0]])
+        self.assertEqual(engines.compare(ruled_out, ref, window=False)["invalid"], 1)
+        # Different winners, 20 nats apart on each side: the common support is token 2 alone.
+        got = engines.compare(
+            log_softmax([[0.0, -20.0, -1.0]]), log_softmax([[-20.0, 0.0, -1.0]])
+        )
+        self.assertEqual(got["top1"], 0.0)
+        self.assertGreater(got["outside_max"], 0.7)
+        # The same winner, each side's runner-up beyond the other's window: KL 0 over the
+        # common support, and nearly half of each side's probability outside it.
+        a, b = log_softmax([[0.0, -0.1, -20.0]]), log_softmax([[0.0, -20.0, -0.1]])
+        got = engines.compare(a, b)
+        self.assertEqual((got["top1"], got["kl_mean"]), (1.0, 0.0))
+        self.assertAlmostEqual(got["outside_mean"], 1 / (1 + np.exp(0.1)), places=6)
+        self.assertGreater(engines.compare(a, b, window=False)["kl_mean"], 9.0)
+        # Unresolved everywhere on one side: no common support.
+        got = engines.compare(np.full((1, 3), -np.inf), ref)
+        self.assertEqual((got["top1"], got["kl_mean"], got["invalid"]), (0.0, None, 1))
+        # Over every token each side keeps its own normalization: a candidate's probability on
+        # a token the reference rules out counts.
+        every = engines.compare(
+            log_softmax([[0.0, -1.0]]), np.array([[0.0, -np.inf]]), window=False
+        )
+        self.assertAlmostEqual(every["kl_mean"], np.log1p(np.exp(-1.0)), places=9)
+        # compare_float32 counts a position once that either comparison finds invalid: the
+        # first row's windows share no token, the second's candidate rules out a token.
+        lp = np.concatenate(
+            [log_softmax([[0.0, -20.0, -40.0]]), np.array([[0.0, -np.inf, -1.0]])]
+        )
+        rf = np.concatenate(
+            [log_softmax([[-40.0, -20.0, 0.0]]), log_softmax([[0.0, -1.0, -1.0]])]
+        )
+        self.assertEqual(engines.compare_float32(lp, rf)["invalid"], 2)
+
+    def test_window(self) -> None:
+        # Tokens 16 nats or more below a position's largest are left out on both sides, as
+        # llama-perplexity's file leaves them out; compare_float32 adds the KL over every token.
+        import numpy as np
+
+        ref = np.array([[np.log(0.9), np.log(0.1) - 20.0, np.log(0.1)]])
+        lp = np.array([[np.log(0.9), np.log(0.05), np.log(0.05)]])
+        ref = ref - np.log(np.exp(ref).sum(-1, keepdims=True))
+        got = engines.compare_float32(lp, ref)
+        # Over tokens 0 and 2, each side renormalized: ref (0.9, 0.1), lp (0.9, 0.05) / 0.95.
+        window = 0.9 * np.log(0.95) + 0.1 * np.log(0.1 * 0.95 / 0.05)
+        self.assertAlmostEqual(got["kl_mean"], window, places=6)
+        every = float((np.exp(ref) * (ref - lp)).sum())
+        self.assertAlmostEqual(got["kl_mean_all"], every, places=9)
+        self.assertNotAlmostEqual(got["kl_mean"], got["kl_mean_all"], places=6)
+
+    def test_compare_against_a_stored_file(self) -> None:
+        # Log probabilities stored as llama-perplexity stores them (16 / 65535-nat steps, the
+        # tokens below the 16-nat window stored as 0) and read back by kld_logprobs: the
+        # rounding is a second-order term of the KL divergence, the unresolved tail carries no
+        # probability, and a real divergence comes out at its value.
+        import numpy as np
+
+        def stored(lp: np.ndarray) -> np.ndarray:
+            n, n_vocab = lp.shape
+            rows = np.zeros((n, 2 * ((n_vocab + 1) // 2) + 4), dtype=np.uint16)
+            top = lp.max(-1, keepdims=True)
+            low = np.maximum(lp.min(-1, keepdims=True), top - 16)
+            scale = (top - low) / 65535
+            head = np.concatenate([scale, low], axis=1).astype(np.float32)
+            rows[:, :4] = head.view(np.uint16)
+            rows[:, 4 : 4 + n_vocab] = np.where(
+                lp > low, np.rint((lp - low) / scale), 0
+            )
+            return rows
+
+        def log_softmax(x: np.ndarray) -> np.ndarray:
+            return x - np.log(np.exp(x).sum(-1, keepdims=True))
+
+        rng = np.random.default_rng(0)
+        logits = rng.normal(0.0, 4.0, size=(8, 4096))
+        lp = log_softmax(logits)
+        read = engines.kld_logprobs(stored(lp), lp.shape[1])
+        same = engines.compare(read, lp.astype(np.float32))
+        self.assertEqual(same["top1"], 1.0)
+        self.assertLess(same["kl_max"], 1e-7)
+        other = log_softmax(logits + rng.normal(0.0, 0.02, size=logits.shape))
+        true = (np.exp(lp) * (lp - other)).sum(-1).mean()
+        got = engines.compare(engines.kld_logprobs(stored(other), lp.shape[1]), lp)
+        self.assertAlmostEqual(got["kl_mean"] / true, 1.0, delta=0.05)
 
     def test_unpack_affine(self) -> None:
         # mlx's layout: eight 4-bit codes per uint32, the first in the low bits; one scale
@@ -290,20 +460,68 @@ def _run_dir(test: unittest.TestCase, name: str, rounds: int, **over: object) ->
                 **ok_helion,
                 "positions": 1020,
                 "tokens_identical": True,
-                "helion_vs_reference_top1": 0.985,
-                "helion_vs_dense": {"top1": 0.99, "kl_mean": 0.01, "kl_max": 0.5},
-                "reference_vs_dense": {"top1": 0.98, "kl_mean": 0.02, "kl_max": 0.7},
+                "paths": {
+                    "prefill": {
+                        "helion_vs_reference_top1": 0.985,
+                        "helion_vs_dense": {
+                            "top1": 0.99,
+                            "kl_mean": 0.01,
+                            "kl_max": 0.5,
+                            "invalid": 0,
+                        },
+                        "reference_vs_dense": {
+                            "top1": 0.98,
+                            "kl_mean": 0.02,
+                            "kl_max": 0.7,
+                            "invalid": 0,
+                        },
+                    },
+                    # llama.cpp's one-token kernels near float32: its definition matches.
+                    "decode": {
+                        "helion_vs_reference_top1": 0.995,
+                        "helion_vs_dense": {
+                            "top1": 1.0,
+                            "kl_mean": 9e-7,
+                            "kl_max": 1e-5,
+                            "invalid": 0,
+                        },
+                        "reference_vs_dense": {
+                            "top1": 1.0,
+                            "kl_mean": 2e-9,
+                            "kl_max": 2e-6,
+                            "outside_mean": 4e-7,
+                            "outside_max": 1e-5,
+                            "invalid": 0,
+                        },
+                    },
+                },
+                "reference_stepped": {
+                    "positions": 255,
+                    "max_abs_diff": 0.0,
+                    "top1": 1.0,
+                },
+                "reference_float32_vs_dense": None,
                 "short": {
                     "depth": 1,
                     "steps": 128,
                     "tokens_identical": True,
-                    "helion_vs_dense": {"top1": 1.0, "kl_mean": 0.002, "kl_max": 0.02},
+                    "helion_vs_dense": {
+                        "top1": 1.0,
+                        "kl_mean": 0.002,
+                        "kl_max": 0.02,
+                        "invalid": 0,
+                    },
                 },
                 "deep": {
                     "depth": 4096,
                     "steps": 64,
                     "tokens_identical": True,
-                    "helion_vs_dense": {"top1": 1.0, "kl_mean": 0.001, "kl_max": 0.01},
+                    "helion_vs_dense": {
+                        "top1": 1.0,
+                        "kl_mean": 0.001,
+                        "kl_max": 0.01,
+                        "invalid": 0,
+                    },
                 },
             }
         elif u["engine"] == "helion":
@@ -351,10 +569,212 @@ class TestReduction(unittest.TestCase):
             (check["panel"], check["engine"], check["n_ctx"], check["positions"]),
             ("gguf", "llama.cpp", 512, 1020),
         )
-        self.assertEqual(check["helion_vs_dense"]["kl_mean"], 0.01)
+        self.assertEqual(check["paths"]["prefill"]["helion_vs_dense"]["kl_mean"], 0.01)
+        self.assertEqual(check["paths"]["decode"]["helion_vs_reference_top1"], 0.995)
+        self.assertEqual(check["reference_stepped"]["max_abs_diff"], 0.0)
         self.assertEqual(check["deep"]["helion_vs_dense"]["top1"], 1.0)
+        self.assertEqual(summary["check_paths"], reduction.CHECK_PATHS)
+        self.assertEqual(summary["definition_gate"], reduction.DEFINITION_GATE)
+        self.assertEqual(
+            summary["numbers"]["checks"]["llama31-8b-gguf"]["status"], "ok"
+        )
+        gate, estimator, mlx, precision = summary["check_notes"]
+        self.assertIn("exceeds 1e-04 nats", gate)
+        self.assertIn(
+            "Llama-3.1-8B Q4_K_M (llama.cpp, on the decode path) 2.0e-09.", gate
+        )
+        self.assertIn("definition check only", mlx)
+        self.assertIn(
+            "within 16 nats of the largest log probability on both sides", estimator
+        )
+        self.assertIn("pinned hub", precision)
+        self.assertIn("| Llama-3.1-8B Q4_K_M | 255 | 0 | 100.0% |", summary["markdown"])
         self.assertTrue((out / "report" / "t4_cells.csv").exists())
         self.assertIn("| Llama-3.1-8B Q4_K_M | pp512 |", summary["markdown"])
+
+    def test_mlx_definition(self) -> None:
+        # mlx-lm's definition is checked with its model cast to float32: a bfloat16 checkpoint
+        # leaves both engines near 4e-4 from dense fp32 on both paths, which is precision.
+        def bfloat16(rec: dict) -> dict:
+            r = rec["result"]
+            r["dtype"] = "torch.bfloat16"
+            for path in engines.PATHS:
+                r["paths"][path]["helion_vs_dense"]["kl_mean"] = 4.9e-4
+                r["paths"][path]["reference_vs_dense"]["kl_mean"] = 4.3e-4
+            r["reference_stepped"] = None
+            r["reference_float32_vs_dense"] = {
+                "top1": 1.0,
+                "kl_mean": 1.5e-6,
+                "kl_max": 2e-4,
+                "kl_mean_all": 1.5e-6,
+                "kl_max_all": 2e-4,
+                "outside_mean": 6e-9,
+                "outside_max": 2e-7,
+                "invalid": 0,
+            }
+            return rec
+
+        out = _run_dir(self, "qwen35-27b-mlx4", 3, **{"check-helion": bfloat16})
+        summary = reduction.reduce(out, out / "report")
+        self.assertEqual(summary["numbers"]["rows"][0]["status"], "ok")
+        gate, _, mlx, _ = summary["check_notes"]
+        self.assertIn(
+            "Qwen3.5-27B 4-bit (mlx-lm, with its model in float32, one token per step) "
+            "1.5e-06.",
+            gate,
+        )
+        self.assertIn("(Qwen3.5-27B 4-bit: bfloat16)", mlx)
+        self.assertIn(
+            "Both engines compute Qwen3.5-27B 4-bit in bfloat16 (7 stored mantissa bits to "
+            "float16's 10), so both sit further from dense fp32 there: prefill-path KL "
+            "4.9e-04 (Transformers + Helion) and 4.3e-04 (mlx-lm).",
+            mlx,
+        )
+
+        def other_definition(rec: dict) -> dict:
+            rec = bfloat16(rec)
+            rec["result"]["reference_float32_vs_dense"]["kl_mean_all"] = 3e-4
+            return rec
+
+        out = _run_dir(self, "qwen35-27b-mlx4", 3, **{"check-helion": other_definition})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertEqual(
+            status,
+            "model definition differs from mlx-lm (its KL to dense fp32 with its model in "
+            "float32, one token per step 0.0003, gate 1e-04; probability outside the tokens "
+            "both resolve 6e-09, gate 1e-04)",
+        )
+
+    def test_checks_from_before_the_two_paths_fail(self) -> None:
+        # A check record of the one-path format: its comparisons are not gated on, so the
+        # rows fail instead of passing unchecked.
+        def one_path(rec: dict) -> dict:
+            r = rec["result"]
+            r["helion_vs_reference_top1"] = r["paths"]["decode"][
+                "helion_vs_reference_top1"
+            ]
+            del r["paths"], r["reference_stepped"]
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": one_path})
+        summary = reduction.reduce(out, out / "report")
+        status = (
+            "the check recorded no comparison on both paths (a run from before them)"
+        )
+        self.assertEqual(summary["numbers"]["rows"][0]["status"], status)
+        self.assertEqual(
+            summary["numbers"]["checks"]["llama31-8b-gguf"]["status"], status
+        )
+
+        # Probability moved beyond the window, which the KL cannot see, fails the definition.
+        def moved(rec: dict) -> dict:
+            rec["result"]["paths"]["decode"]["reference_vs_dense"]["outside_mean"] = 0.4
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": moved})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertIn(
+            "probability outside the tokens both resolve 0.4, gate 1e-04", status
+        )
+
+        # Every position of the deep part invalid: no KL; the summary still renders.
+        def all_invalid(rec: dict) -> dict:
+            rec["result"]["deep"]["helion_vs_dense"] = {
+                "top1": 0.0,
+                "kl_mean": None,
+                "kl_max": None,
+                "invalid": 64,
+            }
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": all_invalid})
+        summary = reduction.reduce(out, out / "report")
+        self.assertIn(
+            "(the deep decode part: 64)", summary["numbers"]["rows"][0]["status"]
+        )
+        self.assertIn("| 64 after 4096 | – / – | 0.0% |", summary["markdown"])
+
+        # A stepped run with a log probability that is not finite fails.
+        def unstated(rec: dict) -> dict:
+            rec["result"]["reference_stepped"]["max_abs_diff"] = None
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unstated})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertIn("a log probability that is not finite", status)
+
+        # One invalid position (a NaN in Helion's decode) fails the check whatever the top-1.
+        def nan_row(rec: dict) -> dict:
+            rec["result"]["deep"]["helion_vs_dense"]["invalid"] = 1
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": nan_row})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertEqual(
+            status,
+            "the check found positions with a NaN, an infinity or no tokens in common, or "
+            "recorded none (the deep decode part: 1)",
+        )
+
+    def test_precision_note_names_the_chip(self) -> None:
+        # llama.cpp's matrix kernels: half-staged activations on M1-M4, matmul2d with relaxed
+        # precision on the M5; no llama.cpp sentence without a GGUF checkpoint.
+        out = _run_dir(self, "llama31-8b-gguf", 3)
+        checks = [
+            reduction.reduce(out, out / "report")["numbers"]["checks"][
+                "llama31-8b-gguf"
+            ]
+        ]
+        hub = {"hub": pins.HUB}
+        m5 = reduction.check_notes(checks, {**hub, "chip": "Apple M5 Max"})[-1]
+        self.assertIn(
+            "(Apple M5 Max): llama.cpp's matrix kernels pass activations to matmul2d",
+            m5,
+        )
+        m4 = reduction.check_notes(checks, {**hub, "chip": "Apple M4 Max"})[-1]
+        self.assertIn(
+            "(Apple M4 Max): llama.cpp's matrix kernels stage activations as half;", m4
+        )
+        mlx = [{**checks[0], "reference": "mlxlm"}]
+        self.assertNotIn(
+            "llama.cpp", reduction.check_notes(mlx, {**hub, "chip": "Apple M5 Max"})[-1]
+        )
+
+    def test_estimator_note(self) -> None:
+        # The float32 comparisons' window KL against their KL over every token: the largest
+        # difference, and both values of a pair past the tolerance.
+        def kl(mean: float, every: float | None = None) -> dict:
+            d = {"top1": 1.0, "kl_mean": mean, "kl_max": mean}
+            return d if every is None else {**d, "kl_mean_all": every}
+
+        check = {
+            "model": "Llama",
+            "paths": {
+                "prefill": {
+                    "helion_vs_dense": kl(1e-6, 1e-6 + 2e-9),
+                    "reference_vs_dense": kl(2e-4),
+                },
+                "decode": {
+                    "helion_vs_dense": kl(9e-7, 9.5e-7),
+                    "reference_vs_dense": None,
+                },
+            },
+            # Every position invalid, or some: left out.
+            "short": {
+                "helion_vs_dense": {"top1": 0.0, "kl_mean": None, "kl_mean_all": None}
+            },
+            "reference_float32_vs_dense": {**kl(1e-6, 1e-3), "invalid": 1},
+            "deep": {"helion_vs_dense": kl(1e-7, 1e-7)},
+        }
+        note = reduction.estimator_note([check])
+        self.assertIn("on the 3 comparisons of two float32 distributions", note)
+        self.assertIn("by at most 5.0e-08", note)
+        self.assertIn(
+            "past 1e-08: Llama, decode path, helion_vs_dense: 9.000e-07 (window) / "
+            "9.500e-07 (every token).",
+            note,
+        )
+        self.assertNotIn("prefill path, helion_vs_dense:", note)
 
     def test_failures(self) -> None:
         def tuned(rec: dict) -> dict:
@@ -391,12 +811,34 @@ class TestReduction(unittest.TestCase):
         self.assertIn("decode after 4096 tokens", status)
 
         def low(rec: dict) -> dict:
-            rec["result"]["helion_vs_reference_top1"] = 0.9
+            rec["result"]["paths"]["decode"]["helion_vs_reference_top1"] = 0.9
             return rec
 
         out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": low})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
-        self.assertEqual(status, "top-1 agreement 90.0% < 95%")
+        self.assertEqual(status, "top-1 agreement on the decode path 90.0% < 95%")
+
+        def other_definition(rec: dict) -> dict:
+            # Transformers dropped the GGUF's RoPE scaling: llama.cpp departs from dense.
+            rec["result"]["paths"]["decode"]["reference_vs_dense"]["kl_mean"] = 1.2e-3
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": other_definition})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertEqual(
+            status,
+            "model definition differs from llama.cpp (its KL to dense fp32 on the decode "
+            "path 0.0012, gate 1e-04; probability outside the tokens both resolve 4e-07, "
+            "gate 1e-04)",
+        )
+
+        def unstepped(rec: dict) -> dict:
+            rec["result"]["reference_stepped"]["max_abs_diff"] = 0.5
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unstepped})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertIn("llama.cpp's decode path differs from its stepped run", status)
 
         def other_tokens(rec: dict) -> dict:
             rec["result"]["tokens_identical"] = False

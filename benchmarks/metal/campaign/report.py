@@ -43,10 +43,14 @@ and ``status`` ("ok", or why the row failed); decode rows add
 side's number took) and ``modes`` ({"helion"|"baseline": {"synced": tok/s,
 "own loop": tok/s}}). ``numbers.checks`` maps each checkpoint to its
 correctness against a dense fp32 reference: ``panel``, ``model``,
+``tokens_identical`` and ``paths`` ({"prefill"|"decode": {
 ``helion_vs_dense`` and ``reference_vs_dense`` ({top1, kl_mean, kl_max}),
-``helion_vs_reference_top1`` and ``tokens_identical``. At the top level:
-``markdown`` (the appendix's details), ``helion_commit``, ``decode_rule``
-and, when no stock Transformers row exists, ``stock_absent`` (why).
+``helion_vs_reference_top1``}}: each engine's log probabilities on that path)
+and ``status`` (the check's verdict: "ok" or why it does not count).
+At the top level: ``markdown`` (the appendix's details), ``helion_commit``,
+``decode_rule``, ``check_paths`` ({path: what it runs}), ``check_notes``
+(sentences on what the check's numbers rest on) and, when no stock
+Transformers row exists, ``stock_absent`` (why).
 """
 
 from __future__ import annotations
@@ -1237,11 +1241,15 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     return save(fig, out, "plot4_transformers.png")
 
 
+T4_CHECK_PATHS = ("prefill", "decode")
+
+
 def t4_checks(t4: dict[str, Any] | None) -> list[list[str]]:
     """Track 4's correctness against a dense fp32 reference, one row per
-    checkpoint: the engine, Helion's and the engine's KL (mean / max) and
-    top-1 agreement with dense fp32, Helion's top-1 agreement with the
-    engine, and whether the generated tokens were identical."""
+    checkpoint and path (``T4_CHECK_PATHS``, as the entry has them): the
+    engine, the path, Helion's and the engine's KL (mean / max) and top-1
+    agreement with dense fp32 on that path, Helion's top-1 agreement with the
+    engine on it, and whether all of them ran the same tokens."""
     panels: dict[str, set[object]] = {}
     for r in t4_rows(t4):
         panels.setdefault(str(r.get("model")), set()).add(r.get("panel"))
@@ -1254,36 +1262,50 @@ def t4_checks(t4: dict[str, Any] | None) -> list[list[str]]:
             return "–"
         mean, top, top1 = d.get("kl_mean"), d.get("kl_max"), d.get("top1")
         return (
-            f"{mean:.4f} / {top:.4f}, " if num(mean) and num(top) else "– / –, "
+            f"{mean:.1e} / {top:.1e}, " if num(mean) and num(top) else "– / –, "
         ) + (f"{top1:.1%}" if num(top1) else "–")
 
     out = []
     for name, c in t4_check_entries(t4).items():
         model = str(c.get("model") or name)
-        top1 = c.get("helion_vs_reference_top1")
         same = c.get("tokens_identical")
-        out.append(
-            [
-                model,
-                engine.get(str(c.get("panel") or panel_of.get(model)), "engine"),
-                kl(c.get("helion_vs_dense")),
-                kl(c.get("reference_vs_dense")),
-                f"{top1:.1%}" if num(top1) else "–",
-                {True: "yes", False: "no"}[same] if isinstance(same, bool) else "–",
-            ]
-        )
+        paths = c.get("paths") if isinstance(c.get("paths"), dict) else {}
+        for path in T4_CHECK_PATHS:
+            p = paths.get(path)
+            if not isinstance(p, dict):
+                continue
+            top1 = p.get("helion_vs_reference_top1")
+            out.append(
+                [
+                    model,
+                    engine.get(str(c.get("panel") or panel_of.get(model)), "engine"),
+                    path,
+                    kl(p.get("helion_vs_dense")),
+                    kl(p.get("reference_vs_dense")),
+                    f"{top1:.1%}" if num(top1) else "–",
+                    {True: "yes", False: "no"}[same] if isinstance(same, bool) else "–",
+                ]
+            )
     return out
 
 
 def t4_closer(t4: dict[str, Any] | None) -> tuple[int, int]:
-    """Checkpoints where Helion's mean KL to dense fp32 is at most the
-    engine's, and checkpoints with both."""
+    """Checkpoints where, on the prefill path (where the engines' precisions
+    are compared), Helion's mean KL to dense fp32 is at most the engine's, and
+    checkpoints with both, among those whose check counts (``status`` "ok", or
+    no status)."""
+    prefill = [
+        (c.get("paths") or {}).get("prefill") or {}
+        for c in t4_check_entries(t4).values()
+        if isinstance(c.get("paths"), dict) and c.get("status", "ok") == "ok"
+    ]
     pairs = [
         (
-            (c.get("helion_vs_dense") or {}).get("kl_mean"),
-            (c.get("reference_vs_dense") or {}).get("kl_mean"),
+            (p.get("helion_vs_dense") or {}).get("kl_mean"),
+            (p.get("reference_vs_dense") or {}).get("kl_mean"),
         )
-        for c in t4_check_entries(t4).values()
+        for p in prefill
+        if isinstance(p, dict)
     ]
     pairs = [(h, e) for h, e in pairs if num(h) and num(e)]
     return sum(h <= e for h, e in pairs), len(pairs)
@@ -2419,16 +2441,24 @@ def plots_section(
     checks = t4_checks(t4)
     if checks:
         closer, both = t4_closer(t4)
+        defined = (t4 or {}).get("check_paths")
+        defined = defined if isinstance(defined, dict) else {}
+        notes = (t4 or {}).get("check_notes")
+        notes = (
+            [n for n in notes if isinstance(n, str)] if isinstance(notes, list) else []
+        )
         L += [
             (
                 "Correctness against a dense fp32 reference (KL divergence of "
-                "the next-token distributions, mean / max, and top-1 agreement):"
+                "the next-token distributions, mean / max, and top-1 agreement), "
+                "each engine on each path:"
             ),
             "",
             table(
                 [
                     "checkpoint",
                     "engine",
+                    "path",
                     "Helion vs dense fp32",
                     "engine vs dense fp32",
                     "Helion vs engine, top-1",
@@ -2437,9 +2467,21 @@ def plots_section(
                 checks,
             ),
             "",
+            *(
+                f"- {path}: {defined[path]}."
+                for path in T4_CHECK_PATHS
+                if isinstance(defined.get(path), str)
+            ),
+            *(
+                [""]
+                if any(isinstance(defined.get(p), str) for p in T4_CHECK_PATHS)
+                else []
+            ),
+            *(line for n in notes for line in (n, "")),
             (
-                f"Helion's mean KL to dense fp32 is at most the engine's on "
-                f"{closer} of {plural(both, 'checkpoint')}."
+                f"On the prefill path, Helion's mean KL to dense fp32 is at most "
+                f"the engine's on {closer} of {plural(both, 'checkpoint')} whose "
+                "check passed."
             ),
             "",
         ]

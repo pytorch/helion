@@ -8,9 +8,9 @@ Per checkpoint, in order:
    some Mac takes the place of tuning), which writes the configs it picks to the run's own
    cache (``OUT/t4/hub-cache``);
 2. ``reference``, ``dense`` and ``check``: the reference engine's log probabilities over the
-   check's windows, the dense fp32 reference's over the same tokens, then Transformers +
-   Helion's against both (the check deletes the two files of log probabilities once it has
-   compared them);
+   check's windows on both paths (``engines.PATHS``), the dense fp32 reference's over the same
+   tokens, then Transformers + Helion's on both paths against both (the check deletes the
+   files of log probabilities once it has compared them);
 3. ``time``, ``rounds`` rounds: each engine once per round, the order alternating (Helion first
    in odd rounds).  Helion's runs keep the autotune on, so a shape the tune phase missed would
    be tuned and written to the cache: the unit records the keys it added, and such a cell
@@ -186,7 +186,14 @@ def problems(out: Path, checkpoints: list[str]) -> list[str]:
 
 
 def engine_env(out: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    """The engines' environment: the driver's, without ggml's and llama.cpp's variables
+    (``GGML_*``: ``GGML_METAL_TENSOR_DISABLE``/``_ENABLE`` choose llama.cpp's matrix kernels;
+    ``LLAMA_ARG_*``: every option's default, among them the KV cache type and the device), so
+    that llama.cpp runs its defaults for the chip with the flags Track 4 passes, plus Track 4's
+    own settings."""
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith(("GGML_", "LLAMA_ARG_"))
+    }
     env.update(
         PYTHONPATH=str(Path(__file__).resolve().parents[4]),
         HF_HUB_OFFLINE="1",
@@ -208,12 +215,20 @@ def record_of(out: Path, checkpoint: str, phase: str) -> Path:
 
 
 def logprob_files(out: Path, checkpoint: str, phase: str) -> list[Path]:
-    """The files of log probabilities a checkpoint's ``reference`` or ``dense`` unit wrote."""
-    rec = json.loads(record_of(out, checkpoint, phase).read_text())
-    parts = [
-        v["logprobs"] for v in rec.values() if isinstance(v, dict) and "logprobs" in v
-    ]
-    return [Path(rec["logprobs"]), *map(Path, parts)]
+    """The files of log probabilities a checkpoint's ``reference`` or ``dense`` unit wrote:
+    every ``logprobs`` path in its record (one per path, per decode part)."""
+    found: list[Path] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if k == "logprobs" and isinstance(v, str):
+                    found.append(Path(v))
+                else:
+                    walk(v)
+
+    walk(json.loads(record_of(out, checkpoint, phase).read_text()))
+    return found
 
 
 def drop_logprobs(out: Path, checkpoint: str) -> None:
