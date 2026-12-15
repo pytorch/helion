@@ -300,6 +300,23 @@ modes lower them.
   scores' dot of the next iteration with this one's last batch
   (`region_ahead_loops`).  The epilogue warps none of whose rows exists skip
   their work (`region_live_rows`).
+- A tile of few live rows (a decode token) is one long chain of iterations,
+  and its latency is what a mixed batch waits for.  Rows fill the warps in
+  order, so the last warp issues (`Tcgen05MmaDagEmitter.lead`) beside the
+  first warp's softmax; the boxes of a ring refill are shared by the four
+  warps' elected threads (`emit_ahead_iteration`); a tile of at most sixteen
+  live rows issues 64-row MMAs (`define_live_rows`: rows 0-15 sit in the same
+  tensor-memory lanes); and the accumulator's in-place rescale is skipped
+  where a warp vote finds every live row's factor at exactly 1.0
+  (`rescale_scaled`).
+- The uniform scalars that sum a recipe are summed by a warp's lanes
+  (`define_scalar_reductions`: one global load a round of 32 elements instead
+  of one an element), and the totals, trip counts and flags computed from
+  them are marked warp-uniform so the branches on them stay uniform.
+- The launch keeps a configured order of the root grid's dims
+  (`loop_orders`; `mma_dag_surface._keeps_root_order`): it is the order CTAs
+  start in.  The seeds try the KV heads first (`fixed_first_orders`): the
+  heads of one query tile, and a long decode's chains, then start together.
 
 The explicit paged-attention schedules honor `load_eviction_policies` on their
 four TMA inputs: raw K, K scales, raw V and V scales. Their original load slots
