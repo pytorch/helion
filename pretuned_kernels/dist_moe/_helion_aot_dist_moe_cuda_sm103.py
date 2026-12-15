@@ -10,8 +10,10 @@ kernel-declared configs and 28 Helion defaults. Subsequent measurements
 selected two A/B stages for the BF16 decode W2 weight gradient and tuned
 the G8 MXFP8 W13 projection for smoke and decode inference. The G8 W13
 that reads prepared SiTU factors has smoke, decode and large-batch presets.
-Four input layouts use the W13 that reads an ordinary or clamped SwiGLU
-gate factor during smoke and decode inference.
+Six input layouts use the W13 that reads an ordinary or clamped SwiGLU
+gate factor during smoke, decode and upstream inference. At 128 tokens per
+rank, the two upstream layouts reuse their direct G8 configurations, 7
+and 8 respectively.
 The clamped NVFP4 G8 W13 has a 128-token-per-rank binding.
 The BF16 clamped SwiGLU training projection also has a binding for a
 compact gather table with one pointer per received row.
