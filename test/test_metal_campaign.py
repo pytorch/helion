@@ -408,15 +408,20 @@ class TestTimerBuild(unittest.TestCase):
 
 
 def _record(
-    cell: str, label: str, params: dict, ratio: float, status: str = "ok"
+    cell: str,
+    label: str,
+    params: dict,
+    ratio: float,
+    status: str = "ok",
+    eager: float | None = None,
 ) -> dict:
-    """A dual-regime time record: Helion 1 ms, MLX ``ratio`` ms, every metric."""
-    names = ["helion", "mlx"]
-    blocks = [
-        _block(r, {"helion": (1.0, 1.0), "mlx": (ratio, ratio)})
-        for r in ("hold", "handoff")
-        for _ in range(3)
-    ]
+    """A dual-regime time record: Helion 1 ms, MLX ``ratio`` ms (and torch
+    eager ``eager`` ms when given), every metric."""
+    times = {"helion": (1.0, 1.0), "mlx": (ratio, ratio)}
+    if eager is not None:
+        times["torch_eager"] = (eager, eager)
+    names = list(times)
+    blocks = [_block(r, times) for r in ("hold", "handoff") for _ in range(3)]
     by_regime = {
         r: protocol.summarize([b for b in blocks if b["regime"] == r], names, "helion")
         for r in ("hold", "handoff")
@@ -440,22 +445,29 @@ def _record(
     }
 
 
-def _synthetic_run(test: unittest.TestCase) -> Path:
-    """A run directory with four Track 1 records (one supplementary)."""
+def _synthetic_run(test: unittest.TestCase, eager: bool = False) -> Path:
+    """A run directory with four Track 1 records (one supplementary); with
+    ``eager``, torch eager is timed too (Helion 4x, 0.5x and 8x faster)."""
     tmp = Path(tempfile.mkdtemp())
     test.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
     time_dir = tmp / "t1" / "time"
     time_dir.mkdir(parents=True)
     cells = {
-        "softmax:0": ("(2, 4)", {"M": 2, "N": 4}, 2.0),
-        "softmax:5": ("(2, 8)", {"M": 2, "N": 8}, 0.5),
-        "gemm:5": ("(4, 4, 4)", {}, 4.0),
+        "softmax:0": ("(2, 4)", {"M": 2, "N": 4}, 2.0, 4.0),
+        "softmax:5": ("(2, 8)", {"M": 2, "N": 8}, 0.5, 0.5),
+        "gemm:5": ("(4, 4, 4)", {}, 4.0, 8.0),
         # Supplementary shapes never enter the operator or suite figures.
-        "int4_gemm:@B=1,L=1,K=8,N=8": ("@", {"B": 1, "L": 1, "K": 8, "N": 8}, 9.0),
+        "int4_gemm:@B=1,L=1,K=8,N=8": (
+            "@",
+            {"B": 1, "L": 1, "K": 8, "N": 8},
+            9.0,
+            18.0,
+        ),
     }
-    for cell, (label, params, ratio) in cells.items():
+    for cell, (label, params, ratio, eager_ms) in cells.items():
         path = time_dir / (cell.replace(":", "__") + ".json")
-        path.write_text(json.dumps(_record(cell, label, params, ratio)))
+        record = _record(cell, label, params, ratio, eager=eager_ms if eager else None)
+        path.write_text(json.dumps(record))
     return tmp
 
 
@@ -530,7 +542,7 @@ class TestReport(unittest.TestCase):
         from benchmarks import run_metal_campaign
         from benchmarks.metal.campaign import report
 
-        tmp = _synthetic_run(self)
+        tmp = _synthetic_run(self, eager=True)
         out = tmp / "report"
         reduce.main(["--t1", str(tmp / "t1"), "--out", str(out)])
         # No environment.json: the machine and commit are reported unknown.
@@ -595,16 +607,29 @@ class TestReport(unittest.TestCase):
                 "- **Transformers + Helion**",
             ],
         )
-        # Track 1's three suite shapes: 2.0x, 0.5x and 4.0x against MLX.
-        self.assertIn("Helion **1.59x** (1.59x) over 3 shapes, 2 of them faster", tldr)
+        # Track 1's three suite shapes: Helion 4x, 0.5x and 8x torch eager,
+        # MLX 2x, 1x and 2x torch eager; Helion 2x, 0.5x and 4x MLX.
+        self.assertIn(
+            "against torch eager, Helion **2.52x** (2.52x), MLX 1.59x (1.59x); "
+            "Helion against MLX **1.59x** (1.59x), faster on 2 of 3 shapes.",
+            tldr,
+        )
         self.assertIn("Model fragments** (Plot 2): not measured in this run.", tldr)
         self.assertIn("**1.50x** in wall time per call (1.80x)", tldr)
         self.assertIn("Transformers + Helion** (Plot 4): measurement pending.", tldr)
         plots = text.split("## Plot 1.")[1].split("## Numbers to update")[0]
         self.assertIn("![Plot 1](plot1_operators.png)", plots)
-        self.assertIn("| Helion | 1.59x | 2/3 | 1.59x |", plots)
-        self.assertIn("below 1.00x: none.", plots)
-        self.assertIn("torch.compile and torch eager on gemm: no timing", plots)
+        self.assertIn("| system | latency geomean vs torch eager |", plots)
+        self.assertIn("| Helion | 2.52x | 2/3 | 2.52x |", plots)
+        self.assertIn("| MLX | 1.59x | 2/3 | 1.59x |", plots)
+        self.assertIn("Shapes: Helion 3 of 3;", plots)
+        # The shape Helion trails eager on, its GPU time trailing too: no
+        # host-side cause is named.
+        self.assertIn(
+            "Helion trails torch eager by latency on 1 of 3 shapes, latency (GPU "
+            "time): softmax (2, 8) 0.50x (0.50x).\n",
+            plots,
+        )
         # The summary's own GPU figure; no t3_graphs.csv beside it, so no
         # family GPU and no per-graph chart.
         self.assertIn("| all | 51 | 1.50x (1.80x) | 40 |", plots)
@@ -618,6 +643,7 @@ class TestReport(unittest.TestCase):
             "### How the numbers were taken",
             "### Machine and software",
             "### Plot 1 by GPU time",
+            "### Operators against MLX\n",
             "### Operators against MLX, both mappings (the draft's Figure 4)",
             "### Helion against every baseline\n",
             "### Helion against every baseline, per operator",
@@ -628,6 +654,9 @@ class TestReport(unittest.TestCase):
             self.assertIn(sub, appendix)
         self.assertIn("TRACK 3 DETAILS", appendix)
         self.assertNotIn("### Transformers + Helion details", appendix)
+        # The chart against MLX, with its own table.
+        self.assertIn("| Helion | 1.59x | 2/3 | 1.59x |", appendix)
+        self.assertIn("below 1.00x: none.", appendix)
         # The commit that generated the report is named beside the measured one.
         self.assertIn(
             f"measured at Helion commit {'a' * 40}; this report was generated from "
@@ -833,6 +862,62 @@ class TestReportTrack4(unittest.TestCase):
         with self.assertRaises(SystemExit):
             report.main([str(out), "--t4", str(tmp / "no.json"), "--out", str(out)])
 
+    def test_plot1_names_a_host_side_cause_only_within_one_regime(self) -> None:
+        from benchmarks.metal.campaign import report
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        base = {"status": "ok", "supplementary": "False", "regimes": "hold+handoff"}
+        cells = [
+            # Both latencies from hold; in hold Helion trails by latency
+            # while its GPU time is shorter: host-side.
+            {
+                "cell": "layer_norm:0",
+                "kernel": "layer_norm",
+                "label": "a",
+                "torch_eager_issue": "0.9",
+                "torch_eager_gpu": "1.2",
+                "helion_issue_regime": "hold",
+                "torch_eager_issue_regime": "hold",
+                "torch_eager_issue_hold": "0.9",
+                "torch_eager_gpu_hold": "1.2",
+            },
+            # The latencies come from different regimes: no cause.
+            {
+                "cell": "layer_norm:1",
+                "kernel": "layer_norm",
+                "label": "b",
+                "torch_eager_issue": "0.9",
+                "torch_eager_gpu": "1.2",
+                "helion_issue_regime": "hold",
+                "torch_eager_issue_regime": "handoff",
+                "torch_eager_issue_hold": "0.9",
+                "torch_eager_gpu_hold": "1.2",
+            },
+            # One regime ran: the unsuffixed ratios are that regime's.
+            {
+                "cell": "layer_norm:2",
+                "kernel": "layer_norm",
+                "label": "c",
+                "regimes": "hold",
+                "torch_eager_issue": "0.9",
+                "torch_eager_gpu": "1.2",
+                "helion_issue_regime": "hold",
+                "torch_eager_issue_regime": "hold",
+            },
+        ]
+        keys = list(dict.fromkeys(k for c in cells for k in {**base, **c}))
+        with open(tmp / "t1_cells.csv", "w") as f:
+            f.write(",".join(keys) + "\n")
+            for c in cells:
+                row = {**base, **c}
+                f.write(",".join(row.get(k, "") for k in keys) + "\n")
+        losses = report.eager_losses(tmp)
+        self.assertEqual(
+            [(x["shape"], x["host"]) for x in losses],
+            [("layer_norm a", True), ("layer_norm b", False), ("layer_norm c", True)],
+        )
+
     def test_plot1_rope_baseline_follows_the_cells(self) -> None:
         from benchmarks.metal.campaign import report
 
@@ -853,7 +938,7 @@ class TestReportTrack4(unittest.TestCase):
         )
         # Without Track 2's cells, RoPE's 1x is Track 1's composed-op MLX arm.
         (rope,) = report.operator_rows(tmp, "issue")
-        self.assertEqual(rope["baseline"], "MLX composed ops")
+        self.assertEqual(rope["mlx_as"], "MLX composed ops")
         self.assertEqual(rope["values"], {"helion": [2.0], "torch_compile": [0.5]})
         self.assertIn(
             "its composed ops for RoPE (no mx.fast.rope timing from Track 2)",
@@ -865,12 +950,12 @@ class TestReportTrack4(unittest.TestCase):
             ",".join(t2) + "\n" + ",".join(t2.values()) + "\n"
         )
         (rope,) = report.operator_rows(tmp, "issue")
-        self.assertEqual(rope["baseline"], "mx.fast.rope")
+        self.assertEqual(rope["mlx_as"], "mx.fast.rope")
         self.assertEqual(rope["values"], {"helion": [1.25]})
         self.assertEqual(rope["why"]["torch_compile"], "not timed against mx.fast.rope")
         # Track 2 without this metric: Track 1's arm again, as reduce does.
         self.assertEqual(
-            report.operator_rows(tmp, "gpu")[0]["baseline"], "MLX composed ops"
+            report.operator_rows(tmp, "gpu")[0]["mlx_as"], "MLX composed ops"
         )
 
 

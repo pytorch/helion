@@ -141,7 +141,7 @@ report's method section states them).
 In the output directory:
 
 - `report/report.md` with its charts: the TL;DR and the four plots
-  (`plot1_operators.png`: torch eager, torch.compile and Helion against MLX
+  (`plot1_operators.png`: Helion, torch.compile and MLX against torch eager
   per operator; `plot2_fragments.png`: one Helion kernel against mlx-lm's
   code; `plot3_inductor.png`: Helion as torch.compile's backend against stock
   Inductor; `plot4_transformers.png`: Transformers + Helion against llama.cpp
@@ -149,7 +149,9 @@ In the output directory:
   draft's numbers beside the new ones, the findings, and an appendix with the
   metric definitions, the method, shape adaptivity
   (`fig3_shape_adaptivity.png`, `int4_fixed_kn_sweep.png`), Plot 1 by GPU
-  time, the per-figure and per-operator tables with raw times, the run's
+  time, the operators against MLX (`operators_vs_mlx.png`,
+  `operators_vs_mlx_gpu.png`), the per-figure and per-operator tables with
+  raw times, the run's
   wake-up times, noise floor and cell statuses;
 - `report/t1_cells.csv` (one row per cell: every provider's latency, GPU time,
   synchronized wall time and wake-up, speedups per metric and per regime,
