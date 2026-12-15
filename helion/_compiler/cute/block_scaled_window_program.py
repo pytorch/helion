@@ -108,7 +108,7 @@ def _float_literal(value: object) -> bool:
         return False
     try:
         float.fromhex(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         return False
     return True
 
