@@ -2253,6 +2253,14 @@ class Backend(abc.ABC):
         """Expression broadcasting ``expr`` to ``shape``."""
         raise exc.BackendUnsupported(self.name, "broadcast_to")
 
+    def one_element_block_expr(self, expr: str, shape: str) -> str | None:
+        """Expression for the one element of ``expr``, a value typed with one
+        element, as a block of the dims ``shape``, where the backend's code
+        may hold such a value with other dims than its type has.  None where
+        the code holds the typed dims, so that a subscript by them is right.
+        """
+        return None
+
     def maybe_reshape_reduction(
         self,
         expr: str,

@@ -732,6 +732,15 @@ class TritonBackend(Backend):
     def broadcast_to_expr(self, expr: str, shape: str) -> str:
         return f"tl.broadcast_to({expr}, {shape})"
 
+    def one_element_block_expr(self, expr: str, shape: str) -> str | None:
+        # A value typed with one element is a block or a scalar in Triton's
+        # code: a load or an atomic through scalars and slices of one element
+        # is a scalar (KNOWN_GAPS.md, load-through-scalars-is-rank-0), and
+        # hl.full builds a block.  A subscript by the typed dims fails on
+        # the scalar ("too many indices for tensor of rank 0"); the reshape
+        # to no dims takes either form, and the broadcast gives the block.
+        return self.broadcast_to_expr(self.reshape_expr(expr, "[]"), shape)
+
     def maybe_reshape_reduction(
         self,
         expr: str,
