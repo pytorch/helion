@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
 
@@ -48,6 +49,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.inductor_cpu import restored_triton_libdevice
+from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
@@ -108,8 +110,29 @@ import helion.language as hl
 from helion.runtime.kernel import Kernel
 from helion.runtime.structural_policy import StructuralPolicyError
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 SOURCE_RE = re.compile(r'helion_\w+_source = """\\\n(.*?)"""', re.DOTALL)
 DOT_RE = re.compile(r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
+
+
+@pytest.fixture(autouse=True)
+def _stock_inductor_fusion() -> Iterator[None]:
+    # The tests expect Inductor's fusion at its open-source defaults, which
+    # fbcode's builds of PyTorch change (stock_inductor_fusion()).
+    with stock_inductor_fusion():
+        yield
+
+
+# Inductor's split of a reduction scales with the GPU's SMs. Tests whose
+# expected kernels were measured on a GB300, an H100 and an A10G (80 SMs and
+# up) take other splits on smaller GPUs and partitions, such as the 16 SMs of
+# an H100's MIG slice.
+needs_80_sms = skipIfFn(
+    lambda: torch.cuda.get_device_properties(DEVICE).multi_processor_count < 80,
+    "the expected splits are those of a GPU of 80 SMs or more",
+)
 
 
 # Inductor lowers matmuls natively for a backend through
@@ -4889,6 +4912,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
         self.assertEqual(len(self.compile(cat_var_mean, x, tol=1e-3)), 1)
 
+    @needs_80_sms
     def test_layout_split_pieces(self):
         # A run whose divisors skip the window around Inductor's split
         # (HelionChoices.split_runs()): the sum over N and W of a bf16
@@ -4905,6 +4929,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIn("for tile_z, tile_y, tile_x in hl.tile([8, 4, 151]):", first)
         self.assertNotIn("//", first)
 
+    @needs_80_sms
     def test_layout_split_in_a_subgraph_scales_its_mean(self):
         # The first kernel of a layout split in a cond's branch takes the
         # scaled mean where a run's sum overflows, as the enclosing graph's
@@ -5041,6 +5066,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             1,
         )
 
+    @needs_80_sms
     def test_masked_producer_veto_keeps_stock_fusion(self):
         # HelionChoices handles every compile once helion.inductor is
         # imported: with cuda_backend "triton", the cat of two [16, 65536]
