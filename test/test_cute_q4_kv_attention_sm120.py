@@ -56,6 +56,7 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_sm120_offline
 from helion._testing.cute_sm120 import not_sm100_or_sm120
+from helion._testing.cute_sm120 import sm89_render_target
 from helion._testing.cute_sm120 import sm100_as_sm120
 from helion._testing.cute_sm120 import sm120_render_target
 from helion._testing.q4_kv_attention import decode_q4_gs32_zpf16_rows
@@ -185,6 +186,17 @@ def test_source_takes_the_q4_plan(static: bool) -> None:
     assert staged == (
         {plan["attn_q_idx"]: False, plan["attn_out_idx"]: True} if static else {}
     )
+
+
+def test_sm89_keeps_the_q4_source_off_the_plan() -> None:
+    # The plan's chunk decode adds FP16 to FP32 with add.f32.f16, an sm_100 instruction: on a modelled RTX 4090 the
+    # q4_gs32_zpf16 source is not proved, while the BF16 source takes the plan.
+    with sm89_render_target():
+        q4 = _kernel(autotune_effort="none")._bind_isolated(_args())
+        assert not q4.config_spec.cute_bf16_kv_attention_available
+        bf16 = _kernel(bf16_kv_prefill_attention, autotune_effort="none")
+        bound = bf16._bind_isolated(bf16_kv_attention_args(256, 1000, 0, 1024))
+        assert bound.config_spec.cute_bf16_kv_attention_available
 
 
 def test_bf16_source_keeps_the_bf16_plan() -> None:

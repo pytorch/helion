@@ -48,6 +48,7 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_sm120_offline
 from helion._testing.cute_sm120 import not_sm100_or_sm120
+from helion._testing.cute_sm120 import sm89_render_target
 from helion._testing.cute_sm120 import sm100_as_sm120
 from helion._testing.cute_sm120 import sm120_render_target
 from helion._testing.nvfp4_pool_attention import decode_nvfp4_pool_rows
@@ -197,6 +198,14 @@ def test_absolute_offset_views_are_not_proved(tmp_path: Path, static: bool) -> N
         else:
             assert not static
             assert not bound.config_spec.cute_bf16_kv_attention_available
+
+
+def test_sm89_keeps_the_nvfp4_source_off_the_plan() -> None:
+    # The NVFP4 chunk decode's cvt.rn.f16x2.e2m1x2 is an sm_100 instruction: a modelled RTX 4090 does not prove the
+    # source.
+    with sm89_render_target():
+        bound = _kernel(autotune_effort="none")._bind_isolated(_args())
+        assert not bound.config_spec.cute_bf16_kv_attention_available
 
 
 @pytest.mark.parametrize(
