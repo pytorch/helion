@@ -142,6 +142,10 @@ LLAMA_CPP: dict[str, Any] = {
     "bench_args": ["-ngl", "99", "-fa", "on"],
 }
 HUB: dict[str, str] = {k: _INSTALL["hub"][k] for k in ("url", "commit")}
+# Whether the pinned hub's GGUF linears round their activations to float16 in calls of more than
+# 16 rows by default (llama.cpp's matrix-matrix contract); the check's linear-input limit applies
+# to them only then.
+HUB_GGUF_FLOAT16: bool = _INSTALL["hub"]["gguf_float16_activations"]
 VERSIONS: dict[str, str] = dict(
     p.split("==") for p in _INSTALL["packages"] if "==" in p
 )

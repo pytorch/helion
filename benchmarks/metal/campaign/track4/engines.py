@@ -45,9 +45,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 from functools import partial
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -57,6 +59,7 @@ import time
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import Iterator
 from typing import cast
 
 import numpy as np
@@ -84,6 +87,94 @@ PATHS = ("prefill", "decode")
 # one-token batches over the first window: their stored log probabilities may differ by at
 # most this many nats (the file rounds them to 16 nats / 65535).
 STEPPED_TOLERANCE = 1e-3
+# The largest |input| a quantized linear may receive in its calls of more than 16 rows in the check
+# where its operands are float16: a model computed in float16 (an mlx checkpoint whose scales are
+# stored in float16, which mlx-lm computes in float16 too), or a GGUF model on a hub whose GGUF
+# linears follow llama.cpp's matrix-matrix contract and round float32 activations to float16 there
+# (``pins.HUB_GGUF_FLOAT16``; HELION_HUB_GGUF_PRECISION=llamacpp in transformers-helion-kernels-hub
+# 450e778 and later), where llama.cpp's M5 matrix kernel truncates them to a 10-bit mantissa
+# within float32's range.  float16's largest finite value is 65504: an input of about half of it
+# or more fails the checkpoint's rows.  A non-finite input fails them whatever the operands.
+LINEAR_INPUT_LIMIT = 3e4
+
+
+class InputPeaks:
+    """The largest |input| of each of ``modules`` over the calls of more than 16 rows in the
+    blocks run under ``watch()`` (a forward pre-hook on each module while a block runs; a NaN or an
+    infinity counts as infinite; the maxima stay on the device until ``result()``)."""
+
+    def __init__(self, modules: list[tuple[str, torch.nn.Module]]) -> None:
+        self.modules = modules
+        self.peaks: dict[str, torch.Tensor] = {}
+
+    @contextlib.contextmanager
+    def watch(self) -> Iterator[None]:
+        import torch
+
+        def hook(name: str) -> Callable[..., None]:
+            def pre(_mod: torch.nn.Module, args: tuple[Any, ...]) -> None:
+                x = args[0]
+                if x.numel() <= 16 * x.shape[-1]:
+                    return  # 16 rows or fewer: float32 operands
+                m = torch.nan_to_num(
+                    x.detach().abs().amax().float(),
+                    nan=float("inf"),
+                    posinf=float("inf"),
+                )
+                old = self.peaks.get(name)
+                self.peaks[name] = m if old is None else torch.maximum(old, m)
+
+            return pre
+
+        handles = [m.register_forward_pre_hook(hook(name)) for name, m in self.modules]
+        try:
+            yield
+        finally:
+            for h in handles:
+                h.remove()
+
+    def result(self) -> dict[str, Any]:
+        """The largest input (``max``), the ``module`` that received it, and how many of the
+        modules ran a call of more than 16 rows under ``watch()`` (``seen``) of how many there
+        are (``total``)."""
+        values = {name: float(v) for name, v in self.peaks.items()}
+        top = max(values, key=values.__getitem__) if values else None
+        return {
+            "max": values[top] if top is not None else None,
+            "module": top,
+            "seen": len(values),
+            "total": len(self.modules),
+        }
+
+
+def float16_operands(checkpoint: pins.Checkpoint, dtype: str) -> bool:
+    """Whether the checkpoint's packed linears multiply float16 operands in their calls of more
+    than 16 rows (``LINEAR_INPUT_LIMIT``): a model computed in float16 (``dtype``, as torch
+    names it), or a GGUF model on a hub whose GGUF linears round their activations to float16
+    there by default (``pins.HUB_GGUF_FLOAT16``; the engines run the hub's defaults:
+    ``campaign.engine_env``)."""
+    return dtype == "torch.float16" or (
+        checkpoint.panel == "gguf" and pins.HUB_GGUF_FLOAT16
+    )
+
+
+def linear_inputs_record(
+    prefill: InputPeaks, fills: InputPeaks, float16: bool
+) -> dict[str, Any]:
+    """The check's record of its linears' inputs: the largest over the prefill path's forward and
+    the decode parts' fills, the module that received it, and the prefill path's coverage
+    (``seen`` of ``total``), with the limit and whether it applies (``float16``: the operands
+    are float16).  A NaN or an infinity is recorded as ``finite`` false with ``max`` None (the
+    record stays JSON numbers)."""
+    record = {**prefill.result(), "limit": LINEAR_INPUT_LIMIT, "float16": float16}
+    other = fills.result()
+    if other["max"] is not None and (
+        record["max"] is None or other["max"] > record["max"]
+    ):
+        record.update(max=other["max"], module=other["module"])
+    finite = record["max"] is None or math.isfinite(record["max"])
+    record.update(finite=finite, max=record["max"] if finite else None)
+    return record
 
 
 def text_ids(encode: Callable[[str], list[int]], text: Path, n: int) -> list[int]:
@@ -261,20 +352,39 @@ class Helion(Transformers):
         self.linears = self.linear_report()
         self.counts = self.count_stand_in()
 
+    def packed_class(self) -> type:
+        """transformers' packed linear of this checkpoint's format."""
+        if self.c.panel == "gguf":
+            from transformers.integrations.gguf.utils import (  # pyrefly: ignore[missing-import]
+                GgufLinear,
+            )
+
+            return GgufLinear
+        from transformers.integrations.metal_quantization import (  # pyrefly: ignore[missing-import]
+            MetalLinear,
+        )
+
+        return MetalLinear
+
+    def linear_inputs(self) -> InputPeaks:
+        """``InputPeaks`` of every packed linear.  In the prefill path's forward (512 tokens, the
+        last 256 positions' logits) every packed linear gets 512 rows, or 256 (the LM head, and
+        the last layer's MLP where the hub computes it for the kept positions alone), and the hub
+        computes each through its module (its fused kernels, which bypass the modules, take at
+        most 64 rows), so ``seen`` short of ``total`` there means a linear the hooks did not see:
+        one that ran outside its module, or did not run."""
+        Packed = self.packed_class()
+        return InputPeaks(
+            [(n, m) for n, m in self.model.named_modules() if isinstance(m, Packed)]
+        )
+
     def linear_report(self) -> dict[str, Any]:
         """Which linears Helion's kernels compute: every packed linear's forward must be the
         hub's, and the packed linears must hold nearly all linear parameters (a model that
         loaded dense holds none)."""
         import torch.nn as nn
 
-        if self.c.panel == "gguf":
-            from transformers.integrations.gguf.utils import (  # pyrefly: ignore[missing-import]
-                GgufLinear as Packed,
-            )
-        else:
-            from transformers.integrations.metal_quantization import (  # pyrefly: ignore[missing-import]
-                MetalLinear as Packed,
-            )
+        Packed = self.packed_class()
         packed = dense = 0
         not_helion: list[str] = []
         dense_names: list[str] = []
@@ -373,19 +483,28 @@ class Helion(Transformers):
                 self.sync()
             return time.perf_counter() - t0
 
-    def teacher_forced(self, prefix: list[int], follow: list[int]) -> np.ndarray:
+    def teacher_forced(
+        self, prefix: list[int], follow: list[int], fills: InputPeaks | None = None
+    ) -> np.ndarray:
         """``prefix`` into a fresh cache (``FILL_CHUNK`` tokens at a time), then ``follow`` one
         token per step through the cache, as the timed decode runs: the log probabilities of
-        each step [len(follow), vocabulary]."""
+        each step [len(follow), vocabulary].  ``fills`` watches the fills of more than 16
+        tokens."""
         torch = self.torch
         out = []
         with torch.inference_mode():
             cache = None
             for start in range(0, len(prefix), FILL_CHUNK):
                 step = torch.tensor([prefix[start : start + FILL_CHUNK]], device="mps")
-                res = self.model(
-                    step, past_key_values=cache, use_cache=True, logits_to_keep=1
+                watch = (
+                    fills.watch()
+                    if fills is not None and step.shape[1] > 16
+                    else contextlib.nullcontext()
                 )
+                with watch:
+                    res = self.model(
+                        step, past_key_values=cache, use_cache=True, logits_to_keep=1
+                    )
                 cache = self._cache_of(res)
             for token in follow:
                 res = self.model(
@@ -1031,12 +1150,20 @@ def check(
     the reference engine's on the same path (top-1 agreement) and the dense fp32 reference's
     (top-1, KL), and the reference engine's against the dense one's; mlx-lm's with its model in
     float32 against the dense one's; whether all of them ran the same token ids; the reference
-    engine's stepped check; and the decode parts (``PARTS``) against the dense one's."""
+    engine's stepped check; the decode parts (``PARTS``) against the dense one's; and the
+    largest input of Helion's linears over the prefill path's forward and the parts' fills of
+    more than 16 tokens (``linear_inputs``)."""
 
     chunks = chunk_inputs(ref["tokens"], ref["bos"])
     digest = chunks_digest(chunks)
     dense_lp = np.load(dense["logprobs"])
-    mine = {"prefill": eng.logprobs(chunks), "decode": eng.stepped_logprobs(chunks)}
+    # The prefill path's forward, and the decode parts' fills of more than 16 tokens below, are
+    # the check's forwards with more than 16 rows (``LINEAR_INPUT_LIMIT``).
+    inputs = eng.linear_inputs()
+    with inputs.watch():
+        prefill = eng.logprobs(chunks)
+    fills = eng.linear_inputs()
+    mine = {"prefill": prefill, "decode": eng.stepped_logprobs(chunks)}
     paths = {}
     # The ids every engine knows (vocabularies padded differently compare over those).
     n_vocab = min(dense_lp.shape[1], *(lp.shape[1] for lp in mine.values()))
@@ -1067,7 +1194,7 @@ def check(
     parts = {}
     for name, p in PARTS.items():
         d, n = p["depth"], p["steps"]
-        steps = eng.teacher_forced(ids[:d], ids[d : d + n])
+        steps = eng.teacher_forced(ids[:d], ids[d : d + n], fills)
         theirs = np.load(dense[name]["logprobs"])
         parts[name] = {
             **p,
@@ -1083,6 +1210,9 @@ def check(
         "paths": paths,
         "reference_stepped": ref.get("stepped"),
         "reference_float32_vs_dense": float32,
+        "linear_inputs": linear_inputs_record(
+            inputs, fills, float16_operands(eng.c, str(eng.model.dtype))
+        ),
         **parts,
     }
 

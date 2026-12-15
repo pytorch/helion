@@ -17,8 +17,11 @@ builds another model than the engine runs), when llama.cpp's decode path differs
 stepped run by more than
 ``engines.STEPPED_TOLERANCE``, when top-1 agreement with the reference engine on either path
 (``engines.PATHS``), or of Helion's decode parts with the dense reference (``engines.PARTS``),
-is below ``pins.TOP1_GATE``, or when fewer than ``MIN_ROUNDS`` rounds are clean (a timing unit
-still spoiled after its attempts drops its round).
+is below ``pins.TOP1_GATE``, when a linear's input in its calls of more than 16 rows in the check
+was not finite or, where the operands are float16 (``engines.float16_operands``), reached
+``engines.LINEAR_INPUT_LIMIT``, when a packed linear did not run through its module in the prefill
+path's forward or the check recorded no linear inputs (inputs unchecked), or when fewer than
+``MIN_ROUNDS`` rounds are clean (a timing unit still spoiled after its attempts drops its round).
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from typing import Any
 from . import pins
 from .campaign import plan
 from .campaign import unit_path
+from .engines import LINEAR_INPUT_LIMIT
 from .engines import PARTS
 from .engines import PATHS
 from .engines import STEPPED_TOLERANCE
@@ -156,6 +160,10 @@ def check_entry(c: pins.Checkpoint, rec: dict[str, Any] | None) -> dict[str, Any
         "reference_stepped": result.get("reference_stepped"),
         # mlx-lm with its model cast to float32 against the dense reference (llama.cpp: null).
         "reference_float32_vs_dense": result.get("reference_float32_vs_dense"),
+        # The largest |input| of Helion's packed linears in their calls of more than 16 rows in
+        # the check, the module that received it, and how many of them ran through their modules
+        # on the prefill path (``engines.linear_inputs_record``).
+        "linear_inputs": result.get("linear_inputs"),
         # Helion decoding one token per step from 1 and from 4096 cached tokens, against
         # the dense forward over the same tokens.
         **{
@@ -262,7 +270,9 @@ def check_problem(
     linear outside Helion's kernels; it recorded no two-path comparison, no measure of the
     model's definition or (llama.cpp) no stepped run, as a run from before them would; the
     engines ran different tokens; the model's definition differs from the engine's; llama.cpp's
-    decode path differs from its stepped run; or a top-1 agreement is below the gate."""
+    decode path differs from its stepped run; a linear input of Helion's was not finite, came near
+    float16's range where the operands are float16, went unchecked or was not recorded; or a
+    top-1 agreement is below the gate."""
     problem = helion_problem(recs.get("check"), "check")
     for phase in ("reference", "dense"):
         rec = recs.get(phase)
@@ -280,6 +290,23 @@ def check_problem(
     parts = [check[name] for name in PARTS]
     if any(p is None or p["helion_vs_dense"] is None for p in parts):
         return "the check recorded no decode parts"
+    # Before the invalid positions: a non-finite input would make them, and the status then
+    # names the module.
+    inputs = check["linear_inputs"]
+    if not inputs or "finite" not in inputs or "float16" not in inputs:
+        return "the check recorded no linear inputs (unchecked against float16's range)"
+    if not inputs["finite"]:
+        return f"a linear's input was not finite ({inputs['module']}) in a call of more than 16 rows"
+    if inputs["float16"] and (inputs["max"] or 0.0) >= LINEAR_INPUT_LIMIT:
+        return (
+            f"a linear's input reached {inputs['max']:.3g} ({inputs['module']}) in a call of more "
+            f"than 16 rows, >= {LINEAR_INPUT_LIMIT:g} (float16 activations)"
+        )
+    if inputs["seen"] < inputs["total"]:
+        return (
+            f"{inputs['total'] - inputs['seen']} of {inputs['total']} packed linears did not run "
+            "through their modules in the prefill path's forward (inputs unchecked)"
+        )
     compared = {
         **{
             f"{key} on the {path} path": check["paths"][path][key]

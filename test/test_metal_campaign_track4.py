@@ -17,6 +17,7 @@ from benchmarks.metal.campaign.track4 import engines
 from benchmarks.metal.campaign.track4 import pins
 from benchmarks.metal.campaign.track4 import reduction
 import pytest
+import torch
 
 pytestmark = pytest.mark.cpu_only
 
@@ -132,15 +133,21 @@ class TestLlamaCpp(unittest.TestCase):
     def test_engines_run_without_ggml_variables(self) -> None:
         # GGML_METAL_TENSOR_DISABLE/_ENABLE would choose llama.cpp's matrix kernels.
         # LLAMA_ARG_* would set llama-perplexity's options (the KV cache type, the device).
+        # HELION_HUB_* the hub's (the GGUF linears' precision): the hub runs its pinned defaults
+        # with Track 4's own settings.
         keep = {
             "GGML_METAL_TENSOR_DISABLE": "1",
             "LLAMA_ARG_CACHE_TYPE_K": "f32",
+            "HELION_HUB_PREFILL_F16": "1",
+            "HELION_HUB_AUTOTUNE_EFFORT": "full",
             "T4_KEEP": "1",
         }
         with patch.dict(os.environ, keep):
             env = campaign.engine_env(_tmpdir(self))
         self.assertNotIn("GGML_METAL_TENSOR_DISABLE", env)
         self.assertNotIn("LLAMA_ARG_CACHE_TYPE_K", env)
+        self.assertNotIn("HELION_HUB_PREFILL_F16", env)
+        self.assertEqual(env["HELION_HUB_AUTOTUNE_EFFORT"], "quick")
         self.assertEqual(env["T4_KEEP"], "1")
 
     def test_labels(self) -> None:
@@ -386,8 +393,6 @@ class TestCheck(unittest.TestCase):
     def test_unpack_affine(self) -> None:
         # mlx's layout: eight 4-bit codes per uint32, the first in the low bits; one scale
         # and bias per group of 64 inputs.
-        import torch
-
         gen = torch.Generator().manual_seed(0)
         codes = torch.randint(0, 16, (3, 128), generator=gen)
         shifts = torch.arange(0, 32, 4)
@@ -398,6 +403,81 @@ class TestCheck(unittest.TestCase):
         got = engines.unpack_affine(words, scales, biases, 64, 4)
         want = codes.view(3, 2, 64).float() * scales[..., None] + biases[..., None]
         torch.testing.assert_close(got, want.view(3, 128))
+
+
+class TestLinearInputs(unittest.TestCase):
+    def test_input_peaks(self) -> None:
+        # The largest |input| over every call under watch(), across blocks, the module that
+        # received it, and how many modules ran; no hook stays registered after a block.
+        def rows(*first: float, n: int = 17) -> torch.Tensor:
+            x = torch.zeros(n, 4)
+            x[0] = torch.tensor(first)
+            return x
+
+        a, b, c = (torch.nn.Linear(4, 4) for _ in range(3))
+        peaks = engines.InputPeaks([("a", a), ("b", b), ("c", c)])
+        with peaks.watch():
+            a(rows(1.0, -7.0, 2.0, 0.0))
+            a(rows(3.0, 0.0, 0.0, 0.0))
+            c(rows(50.0, 0.0, 0.0, 0.0, n=16))  # 16 rows: float32 operands, not counted
+        a(rows(100.0, 0.0, 0.0, 0.0))  # outside the blocks: not counted
+        with peaks.watch():
+            b(rows(0.5, 0.0, 0.0, -6.0))
+        self.assertEqual(
+            peaks.result(), {"max": 7.0, "module": "a", "seen": 2, "total": 3}
+        )
+        self.assertFalse(
+            a._forward_pre_hooks or b._forward_pre_hooks or c._forward_pre_hooks
+        )
+        # A NaN input counts as infinite, whatever came before it, as an infinite one does.
+        with peaks.watch():
+            c(rows(float("nan"), 0.0, 0.0, 0.0))
+        self.assertEqual(peaks.result()["max"], float("inf"))
+        self.assertEqual(peaks.result()["module"], "c")
+        other = engines.InputPeaks([("a", a), ("b", b), ("c", c)])
+        with other.watch():
+            b(rows(float("inf"), 0.0, 0.0, 0.0))
+        self.assertEqual(other.result()["max"], float("inf"))
+
+    def test_float16_operands(self) -> None:
+        # A model computed in float16, or GGUF linears on a hub that rounds to float16 there;
+        # not a bfloat16 mlx checkpoint, nor GGUF linears at this pin.
+        mlx = pins.CHECKPOINTS["qwen35-27b-mlx4"]
+        gguf = pins.CHECKPOINTS["llama31-8b-gguf"]
+        self.assertTrue(engines.float16_operands(mlx, "torch.float16"))
+        self.assertFalse(engines.float16_operands(mlx, "torch.bfloat16"))
+        self.assertEqual(
+            engines.float16_operands(gguf, "torch.float32"), pins.HUB_GGUF_FLOAT16
+        )
+        with patch.object(pins, "HUB_GGUF_FLOAT16", True):
+            self.assertTrue(engines.float16_operands(gguf, "torch.float32"))
+
+    def test_record_merges_the_fills(self) -> None:
+        # The record: the largest input over the prefill path and the fills; the coverage of the
+        # prefill path alone; whether the limit applies; a non-finite input as finite false.
+        a, b = torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)
+        prefill = engines.InputPeaks([("a", a), ("b", b)])
+        fills = engines.InputPeaks([("a", a), ("b", b)])
+        with prefill.watch():
+            a(torch.full((17, 4), 2.0))
+        with fills.watch():
+            b(torch.full((17, 4), 5.0))
+        self.assertEqual(
+            engines.linear_inputs_record(prefill, fills, True),
+            {
+                "max": 5.0,
+                "module": "b",
+                "seen": 1,
+                "total": 2,
+                "limit": 3e4,
+                "float16": True,
+                "finite": True,
+            },
+        )
+        with fills.watch():
+            b(torch.full((17, 4), float("nan")))
+        got = engines.linear_inputs_record(prefill, fills, False)
+        self.assertEqual((got["max"], got["module"], got["finite"]), (None, "b", False))
 
 
 def _measurements(scale: float, own: float) -> dict[str, dict[str, float]]:
@@ -501,6 +581,15 @@ def _run_dir(test: unittest.TestCase, name: str, rounds: int, **over: object) ->
                     "top1": 1.0,
                 },
                 "reference_float32_vs_dense": None,
+                "linear_inputs": {
+                    "max": 478.0,
+                    "module": "model.layers.1.mlp.down_proj",
+                    "seen": 225,
+                    "total": 225,
+                    "limit": 3e4,
+                    "float16": True,
+                    "finite": True,
+                },
                 "short": {
                     "depth": 1,
                     "steps": 128,
@@ -572,6 +661,7 @@ class TestReduction(unittest.TestCase):
         self.assertEqual(check["paths"]["prefill"]["helion_vs_dense"]["kl_mean"], 0.01)
         self.assertEqual(check["paths"]["decode"]["helion_vs_reference_top1"], 0.995)
         self.assertEqual(check["reference_stepped"]["max_abs_diff"], 0.0)
+        self.assertEqual(check["linear_inputs"]["max"], 478.0)
         self.assertEqual(check["deep"]["helion_vs_dense"]["top1"], 1.0)
         self.assertEqual(summary["check_paths"], reduction.CHECK_PATHS)
         self.assertEqual(summary["definition_gate"], reduction.DEFINITION_GATE)
@@ -839,6 +929,64 @@ class TestReduction(unittest.TestCase):
         out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unstepped})
         status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
         self.assertIn("llama.cpp's decode path differs from its stepped run", status)
+
+        def large_input(rec: dict) -> dict:
+            rec["result"]["linear_inputs"]["max"] = 4.0e4
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": large_input})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertEqual(
+            status,
+            "a linear's input reached 4e+04 (model.layers.1.mlp.down_proj) in a call of more "
+            "than 16 rows, >= 30000 (float16 activations)",
+        )
+
+        # float32 operands (the pinned hub's GGUF linears, or a bfloat16 model): no limit.
+        def float32_operands(rec: dict) -> dict:
+            rec = large_input(rec)
+            rec["result"]["linear_inputs"]["float16"] = False
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": float32_operands})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertEqual(status, "ok")
+
+        # A non-finite input, which made a position invalid too: the status names the module.
+        def not_finite(rec: dict) -> dict:
+            inputs = rec["result"]["linear_inputs"]
+            inputs.update(max=None, finite=False, float16=False)
+            rec["result"]["paths"]["prefill"]["helion_vs_dense"]["invalid"] = 1
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": not_finite})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertEqual(
+            status,
+            "a linear's input was not finite (model.layers.1.mlp.down_proj) in a call of more "
+            "than 16 rows",
+        )
+
+        def unhooked(rec: dict) -> dict:
+            rec["result"]["linear_inputs"]["seen"] = 224
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unhooked})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertIn(
+            "1 of 225 packed linears did not run through their modules", status
+        )
+
+        def unrecorded(rec: dict) -> dict:
+            del rec["result"]["linear_inputs"]
+            return rec
+
+        out = _run_dir(self, "llama31-8b-gguf", 3, **{"check-helion": unrecorded})
+        status = reduction.reduce(out, out / "report")["numbers"]["rows"][0]["status"]
+        self.assertEqual(
+            status,
+            "the check recorded no linear inputs (unchecked against float16's range)",
+        )
 
         def other_tokens(rec: dict) -> dict:
             rec["result"]["tokens_identical"] = False

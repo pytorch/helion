@@ -330,10 +330,12 @@ bfloat16 for Qwen3.5):
 `campaign/track4/pins.py` pins each by repository, revision and SHA-256, and
 the driver refuses a file whose hash differs, a llama.cpp build of another
 commit, another hub commit or other versions of transformers, kernels, gguf
-and accelerate; it runs the engines without ggml's `GGML_*` and llama.cpp's
-`LLAMA_ARG_*` variables, so llama.cpp takes its defaults for the chip with
-the flags Track 4 passes (`GGML_METAL_TENSOR_DISABLE` and `_ENABLE` would
-choose its matrix kernels, `LLAMA_ARG_*` its KV cache type or device). Stock
+and accelerate; it runs the engines without ggml's `GGML_*`, llama.cpp's
+`LLAMA_ARG_*` and the hub's `HELION_HUB_*` variables, so llama.cpp takes its
+defaults for the chip with the flags Track 4 passes and the hub its pinned
+defaults with Track 4's settings (`GGML_METAL_TENSOR_DISABLE` and `_ENABLE`
+would choose llama.cpp's matrix kernels, `LLAMA_ARG_*` its KV cache type or
+device, `HELION_HUB_*` the hub's GGUF linears' precision). Stock
 Transformers is not measured: its Hub kernels
 (ggml-org/ggml-quantization, kernels-community/mlx-quantization-metal-kernels)
 have no build for torch 2.16. Without a ggml-quantization build, transformers
@@ -429,8 +431,13 @@ tokens outside the ones both resolve, which the window's KL cannot see: a
 model Transformers builds differently from the engine's:
 with the definitions matching, an M5 Max measured 4e-8 to 9e-7 (llama.cpp)
 and 8e-11 (mlx-lm); transformers dropping a GGUF file's RoPE scaling gave
-1.7e-3 on Llama 3.1 and 3e-2 on Gemma 3. Helion runs
-without tuning. Two decode parts also decode one token per step after an
+1.7e-3 on Llama 3.1 and 3e-2 on Gemma 3. The check also records the largest
+input of every packed linear in its calls of more than 16 rows (the prefill
+path's forward and the decode parts' fills) and fails when one is not finite,
+when a packed linear did not run through its module in the prefill path's
+forward, or, where the operands are float16 (a model computed in float16, or
+GGUF linears on a hub that rounds their activations to float16 there), when
+one reaches 3e4, about half of float16's range. Helion runs without tuning. Two decode parts also decode one token per step after an
 untimed fill, as the timing does, 128 tokens from an
 empty cache and 64 tokens after filling 4096 (2048 at a time), against the
 dense reference's forward over the same tokens: at least 95 % top-1

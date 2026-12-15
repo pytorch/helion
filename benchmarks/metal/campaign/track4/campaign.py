@@ -186,13 +186,16 @@ def problems(out: Path, checkpoints: list[str]) -> list[str]:
 
 
 def engine_env(out: Path) -> dict[str, str]:
-    """The engines' environment: the driver's, without ggml's and llama.cpp's variables
-    (``GGML_*``: ``GGML_METAL_TENSOR_DISABLE``/``_ENABLE`` choose llama.cpp's matrix kernels;
-    ``LLAMA_ARG_*``: every option's default, among them the KV cache type and the device), so
-    that llama.cpp runs its defaults for the chip with the flags Track 4 passes, plus Track 4's
-    own settings."""
+    """The engines' environment: the driver's, without ggml's, llama.cpp's and the hub's
+    variables (``GGML_*``: ``GGML_METAL_TENSOR_DISABLE``/``_ENABLE`` choose llama.cpp's matrix
+    kernels; ``LLAMA_ARG_*``: every option's default, among them the KV cache type and the
+    device; ``HELION_HUB_*``: among them the GGUF linears' precision), so that llama.cpp runs its
+    defaults for the chip with the flags Track 4 passes and the hub its pinned defaults, plus
+    Track 4's own settings."""
     env = {
-        k: v for k, v in os.environ.items() if not k.startswith(("GGML_", "LLAMA_ARG_"))
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("GGML_", "LLAMA_ARG_", "HELION_HUB_"))
     }
     env.update(
         PYTHONPATH=str(Path(__file__).resolve().parents[4]),

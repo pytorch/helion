@@ -37,7 +37,9 @@
     "hub": {
       "url": "https://github.com/aditvenk/transformers-helion-kernels-hub",
       "commit": "b58b9615a75ffe8a0bb43d580893798bfa9a8eb0",
-      "install": "a clone at the commit, installed editable (its kernels are built from the clone's kernels/)"
+      "install": "a clone at the commit, installed editable (its kernels are built from the clone's kernels/)",
+      "gguf_float16_activations": false,
+      "gguf_float16_activations_note": "whether the pinned hub's GGUF linears round their activations to float16 in calls of more than 16 rows (llama.cpp's matrix-matrix contract) by default; at b58b961 they multiply float32 operands"
     },
     "llama_cpp": {
       "url": "https://github.com/ggml-org/llama.cpp",
