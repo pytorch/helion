@@ -25,26 +25,33 @@ same dispatch.
 
 ## What is here
 
-- The original 59 kernels and their helpers were captured from Dist-MoE's 330
-  benchmark cells. Their sources and docstrings were copied from the corresponding
-  Dist-MoE files, with the routing and helper corrections described below. Helion
-  also provides `_mxfp8_batched_table_rows`, a G8 W13 projection that reads
-  the SiTU factors prepared by the caller.
-- 54 kernels carry their `@helion.kernel` decorator and declared configuration
-  here. The six plain functions are `_gather_project`, `_gather_project_gated`
-  and `_gather_project_gated_arena` (`helion_bf16_gather_project.py`),
+- The original 330 benchmark cells reached 59 kernels in `helion_*.py`.
+  These functions and their helpers were copied from the corresponding
+  Dist-MoE files, including their docstrings. The source comparison below
+  describes the routing and helper corrections and the packaging changes.
+  Helion subsequently added G8 W13 projections that read prepared activation
+  factors and a setup kernel that computes ordinary or clamped SwiGLU gate
+  factors. Dist-MoE calls these operations through the installed provider.
+- Of the original kernels, 53 carry their `@helion.kernel` decorator and declared
+  configuration here. Six are plain functions whose decorating factories in
+  Dist-MoE were not copied: `_gather_project`, `_gather_project_gated` and
+  `_gather_project_gated_arena` (`helion_bf16_gather_project.py`),
   `_project_placed` and `_weight_gradient_rows_arena` (`helion_grouped.py`),
-  and `_mxfp8_gathered_gated_rows` (`helion_mxfp8_gathered.py`).
-  Dist-MoE supplies their decorating factories. For each of the 60 kernels,
-  the test table records the settings, overrides and configuration of a
-  representative measured call.
+  and `_mxfp8_gathered_gated_rows` (`helion_mxfp8_gathered.py`). Their
+  configuration, settings and config overrides are the ones the test table
+  records for them. The table records the settings and config of the binding a
+  cell ran, which can differ from a declared one (a stored search result, or
+  Dist-MoE wrapping the function with other settings).
 - `../formats.py`: the four activation coefficients the kernels read from
   Dist-MoE's `dist_moe/formats.py`.
-- `test/test_cute_dist_moe_kernels.py` checks every kernel's source hash and
-  binds and renders each kernel on the CPU with the configuration and argument
+- `test/test_cute_dist_moe_kernels.py` checks each recorded kernel's source
+  hash and renders it on the CPU with the configuration and argument
   facts of one binding the cells ran (`test/data/cute_dist_moe_kernels.json`),
   three of them (the gather-and-project kernels) at 256 rows instead of
-  24,576. Their `shrunk` fields list the changes.
+  24,576. Their `shrunk` fields list the changes. The SwiGLU factor setup
+  uses a fixed 256-element tile. A separate CPU bind covers both activation
+  modes, and `test/test_cute_batched_mxfp8_cuda.py` compares all table entries
+  with the direct device gate.
 
 The measurements for the original 59 kernels used Dist-MoE commit
 `cea504191cec` on a branch that was

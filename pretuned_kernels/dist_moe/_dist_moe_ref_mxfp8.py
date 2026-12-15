@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import ClassVar
 
 import torch
 
@@ -48,6 +49,12 @@ def _encode(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return payload.flatten(-2), code.to(torch.uint8)
 
 
+def _clamped_up(y: torch.Tensor, limit: float) -> torch.Tensor:
+    """Apply the G8 kernel's ordered comparisons before shifting the up value."""
+    lo = torch.where(y > -limit, y, -limit)
+    return torch.where(lo < limit, lo, limit) + 1.0
+
+
 @_bindings.register
 class BatchedGatedRows(_bindings.Reference):
     """Use finite, exactly representable FP8 inputs and the captured expert counts."""
@@ -72,7 +79,13 @@ class BatchedGatedRows(_bindings.Reference):
     def _activate(
         self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
     ) -> torch.Tensor:
-        return _gate.forward(x.float(), y.float(), *arguments.values[7:])
+        x, y = x.float(), y.float()
+        if arguments["clamped"]:
+            limit = arguments["limit"]
+            gate = torch.where(x < limit, x, limit)
+            sigmoid = 1.0 / (1.0 + torch.exp(-arguments["alpha"] * gate))
+            return (gate * sigmoid) * _clamped_up(y, limit)
+        return _gate.forward(x, y, *arguments.values[7:])
 
     def eager(self, arguments: Arguments) -> Callable[[], torch.Tensor]:
         a, w, sa, sw, q, sf, edges = arguments.values[:7]
@@ -113,11 +126,12 @@ class BatchedTableRows(BatchedGatedRows):
     """Check both table reads at the encodings produced by the BF16 round."""
 
     kernel = "helion_mxfp8_batched._mxfp8_batched_table_rows"
+    factor_names: ClassVar[tuple[str, ...]] = ("gate_table", "up_table")
 
     def fill(self, arguments: Arguments, seed: int) -> None:
         super().fill(arguments, seed)
         gen = torch.Generator().manual_seed(seed + 1)
-        for name in ("gate_table", "up_table"):
+        for name in self.factor_names:
             table = arguments[name]
             values = torch.randint(
                 -64, 65, table.shape, dtype=torch.int16, generator=gen
@@ -129,4 +143,21 @@ class BatchedTableRows(BatchedGatedRows):
     ) -> torch.Tensor:
         gate = arguments["gate_table"][x.view(torch.int16).int() & 65535]
         up = arguments["up_table"][y.view(torch.int16).int() & 65535]
+        return gate * up
+
+
+@_bindings.register
+class BatchedGateTableRows(BatchedTableRows):
+    """Use the stored gate factor and the native clamped or ordinary up operand."""
+
+    kernel = "helion_mxfp8_batched._mxfp8_batched_gate_table_rows"
+    factor_names = ("gate_table",)
+
+    def _activate(
+        self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
+    ) -> torch.Tensor:
+        gate = arguments["gate_table"][x.view(torch.int16).to(torch.int32) & 65535]
+        up = y.float()
+        if arguments["clamped"]:
+            up = _clamped_up(up, arguments["limit"])
         return gate * up

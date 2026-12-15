@@ -30,6 +30,7 @@ import torch
 
 import helion
 from helion._testing import DEVICE
+from helion._testing import skipIfRefEager
 from helion._testing.cute_batched_block_scaled import _offset
 from helion._testing.cute_batched_mxfp8 import FACTORS
 from helion._testing.cute_batched_mxfp8 import FLAT_FORMS
@@ -53,6 +54,7 @@ from helion._testing.cute_batched_mxfp8 import quant_rows
 from helion._testing.cute_batched_mxfp8 import reference_product
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion.dist_moe.kernels.helion_blockscaled_activation import _fill_swiglu_bf16_gate
 
 pytest.importorskip("cutlass.cute")
 pytest.importorskip("cuda.bindings.driver")
@@ -421,6 +423,30 @@ def test_an_fp32_gate_off_16_bytes_is_stored_by_element() -> None:
     same products at the same elements, and the element in front of the
     destination keeps what it held."""
     _matches_its_reference("glu8", _SHAPE, {}, shifted=True)
+
+
+@pytest.mark.parametrize("clamped", [False, True])
+@skipIfRefEager("compares the compiled table setup with the compiled direct gate")
+def test_prepared_swiglu_gate_matches_every_direct_bf16_encoding(clamped: bool) -> None:
+    domain = (
+        torch.arange(65536, device=DEVICE, dtype=torch.int32)
+        .to(torch.int16)
+        .view(torch.bfloat16)
+    )
+    gate = domain.view(256, 32, 8)
+    # The direct gate's up factor is one in either mode. Its clamped
+    # reference uses nondefault coefficients, so both affect this check.
+    up = torch.full_like(gate, 0 if clamped else 1)
+    panels = torch.stack((gate, up), dim=2)
+    expected = torch.empty_like(gate, dtype=torch.float32)
+    args = (panels, expected, "clamped" if clamped else "glu8")
+    gate_rows.bind(args).compile_config(helion.Config(block_sizes=[1, 4]))(*args)
+
+    storage = torch.full((65536 + 32,), -99.0, device=DEVICE, dtype=torch.float32)
+    table = storage[16:-16]
+    _fill_swiglu_bf16_gate(domain, table, clamped, 1.625, 4.75)
+    assert torch.equal(table.view(torch.int32), expected.flatten().view(torch.int32))
+    assert (storage[:16] == -99.0).all() and (storage[-16:] == -99.0).all()
 
 
 def test_dense_table_gate_preserves_its_fp32_product() -> None:
