@@ -1120,6 +1120,11 @@ class MetalBackend(Backend):
     def name(self) -> str:
         return "metal"
 
+    def renders_start_alike(self) -> bool:
+        # Every render runs in this process (no render workers off CUDA): a
+        # config's MSL is the one it gets rendered first, after any other.
+        return True
+
     @property
     def float_floor_division(self) -> FloorDivision:
         # Eager's kernel on Metal is ``c10::metal::div_floor``.

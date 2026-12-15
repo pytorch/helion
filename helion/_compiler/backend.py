@@ -3656,9 +3656,24 @@ class Backend(abc.ABC):
 
     def after_codegen(self, bound: BoundKernel[Any], config: Config) -> None:
         """Runs in ``BoundKernel.to_code`` after a successful render, once the
-        guarded input facts are published; backends register the
-        specializations their generated code depends on here."""
+        guarded input facts are published, or, on a backend whose renders
+        start alike (``renders_start_alike``), once they are taken, still
+        in the environment and under the compile lock, before they are
+        published; backends register the specializations their generated
+        code depends on here."""
         return None
+
+    def renders_start_alike(self) -> bool:
+        """Whether every render of a bound kernel starts from the shape facts
+        its first render started from (``BoundKernel._start_codegen``): the
+        guards a render records key the binding but don't reach the renders
+        after it, so a config's code doesn't depend on what was rendered
+        before it.  Only for a backend that renders in this process alone: a
+        render worker's guards stay in the worker, and the pool's check of a
+        worker's source (``render_pool.shape_env_state``) and the guard facts
+        published for it come from this process's state (KNOWN_GAPS.md,
+        to-code-specializes-sizes-for-later-configs)."""
+        return False
 
     def render_registers_specializations(self) -> bool:
         """Whether the backend's code generation hooks (``before_codegen``,
