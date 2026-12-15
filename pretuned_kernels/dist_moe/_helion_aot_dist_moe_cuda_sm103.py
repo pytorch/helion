@@ -17,6 +17,8 @@ and 8 respectively.
 The clamped NVFP4 G8 W13 has a 128-token-per-rank binding.
 The BF16 clamped SwiGLU training projection also has a binding for a
 compact gather table with one pointer per received row.
+For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
+improved the projection and the full step.
 ``helion.dist_moe._bindings`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment
