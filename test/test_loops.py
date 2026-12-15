@@ -1780,19 +1780,24 @@ class TestLoops(RefEagerTestBase, TestCase):
         # A loaded scalar index is one opaque value in every iteration of a
         # loop it is outside: stores at constant offsets from it never meet
         # (modulo 2**32), so their loops keep the knob; a value the loop
-        # carries, or a distance no count bounds, pins them.
+        # carries, or a distance no count bounds, pins them where the walk
+        # carries hazards across iterations (the backend's
+        # intra_loop_barriers_carry_iterations; CuTe's own barrier pass
+        # orders consecutive iterations instead).
         starts = torch.zeros([16], device=DEVICE, dtype=torch.int32)
         out = torch.zeros([16, 4096], device=DEVICE)
-        for kernel, pinned in (
-            (pages_from_loaded_start, [False, False]),
-            (pages_from_loaded_count, [False, False]),
-            (masked_pages_from_loaded_count, [True, True]),
-            (start_carried_by_loop, [True, True]),
+        for kernel, across_iterations in (
+            (pages_from_loaded_start, False),
+            (pages_from_loaded_count, False),
+            (masked_pages_from_loaded_count, True),
+            (start_carried_by_loop, True),
         ):
             with self.subTest(kernel=kernel.name):
-                spec = kernel.bind((starts, out)).config_spec
+                bound = kernel.bind((starts, out))
+                carries = bound.env.backend.intra_loop_barriers_carry_iterations
                 self.assertEqual(
-                    [item.pinned for item in spec.range_warp_specialize], pinned
+                    [item.pinned for item in bound.config_spec.range_warp_specialize],
+                    [across_iterations and carries] * 2,
                 )
 
     @skipIfRefEager("not supported in ref eager mode")
