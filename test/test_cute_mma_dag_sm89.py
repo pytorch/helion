@@ -63,3 +63,11 @@ def test_fp32_pairs_are_packed_from_sm_100(
     source = _source(capability, [64, 64], 1)
     assert "_helion_mma_dag" in source
     assert ("_packed_f32x2" in source) == packed
+
+
+def test_sm_89_takes_a_dynamic_ring_above_48_kib() -> None:
+    # A 64x128 tile's two-stage ring (64 KiB of operands) is the register-MMA
+    # runtime's dynamic memory, within the RTX 4090's 99 KiB opt-in: sm_89
+    # holds only static arrays to 48 KiB.
+    source = _source((8, 9), [64, 128], 2)
+    assert "_helion_mma_dag.alloc_smem(" in source
