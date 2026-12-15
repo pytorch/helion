@@ -304,6 +304,11 @@ project-excludes = [
   # Dist-MoE's kernels, verbatim (their source hash keys their tuning entries):
   # untyped helper arguments, checked by test/test_cute_dist_moe_kernels.py.
   "pretuned_kernels/dist_moe/kernels",
+  # The MXFP8 repro kernel is a Helion device body: pyrefly cannot type the
+  # hl.tile / hl.arange arithmetic on its block-size arguments (64 false
+  # bad-argument-type errors). The script is run end to end on GPU instead,
+  # and its kernels are checked against the FP64 reference before timing.
+  "benchmarks/cute/repro_mxfp8_latency_by_shape.py",
 ]
 python-version = "3.10"
 search-path = ["../pytorch"]
