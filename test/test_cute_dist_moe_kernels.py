@@ -10,6 +10,7 @@ that binding ran on. Three cases whose bindings all hold 24,576 rows bind at
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import hashlib
 import importlib
 import inspect
@@ -29,6 +30,9 @@ from helion._compiler.cute import launch_shape
 from helion._compiler.cute import target_facts
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
+from helion.dist_moe.kernels.helion_blockscaled_activation import (
+    _fill_situ_bf16_factors,
+)
 from helion.language.constexpr import ConstExpr
 from helion.runtime.kernel import Kernel
 from helion.runtime.ref_mode import RefMode
@@ -40,6 +44,52 @@ CASES = json.loads(
 )
 PACKAGE = "helion.dist_moe.kernels"
 PAGE = 4096
+
+
+def _factor_setup_code(
+    kernel: Kernel, args: tuple[object, ...], *, fp_contraction: bool
+) -> str:
+    """Render the declared CuTe setup even when the surrounding suite uses reference mode."""
+    physical = Kernel(
+        kernel.fn,
+        configs=list(kernel.configs),
+        settings=replace(
+            kernel.settings, ref_mode=RefMode.OFF, fp_contraction=fp_contraction
+        ),
+    )
+    with cpu_render_target(
+        target_facts.GB300, fake_device_sm_count=target_facts.GB300.num_sm
+    ):
+        return physical._bind_isolated(args).to_code(physical.configs[0])
+
+
+def test_situ_table_rounds_the_squared_tanh_and_one_once() -> None:
+    domain = torch.empty(65536, dtype=torch.bfloat16)
+    gate = torch.empty(65536, dtype=torch.float32)
+    args = (domain, gate, torch.empty_like(gate), 4.0, 25.0)
+    code = _factor_setup_code(_fill_situ_bf16_factors, args, fp_contraction=False)
+    # Direct G8 W13 explicitly fuses 1 + tanh(x / 4)**2. An intermediate
+    # product rounding gives gate -18 a different E4M3 payload and scale.
+    tree = ast.parse(code)
+    values = {
+        ast.unparse(node.targets[0]): ast.unparse(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+    }
+    [(tanh, denominator)] = [
+        (ast.unparse(node.left), ast.unparse(node.right))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Div)
+        and values.get(ast.unparse(node.left), "").startswith("cute.math.tanh(")
+    ]
+    factor = f"cutlass.Float32({tanh})"
+    assert any(
+        values[denominator]
+        == f"cute.math.fma({factor}, {factor}, cutlass.Float32({name}))"
+        for name, value in values.items()
+        if value == "cutlass.Float32(1.0)"
+    )
 
 
 def test_checkout_kernel_import_uses_the_pretuned_source() -> None:
@@ -161,7 +211,7 @@ def test_kernel_source_is_the_measured_one(case: dict) -> None:
     assert hashlib.sha256(source.encode()).hexdigest() == case["source_sha256"]
 
 
-# One case per kernel (59): each kernel is its own program, so none stands in
+# One case per measured kernel: each kernel is its own program, so none stands in
 # for another; every case binds once. The largest total argument storage per
 # case is _mxfp8_gathered_gated_rows's (0.39 GB), then _project_gated_mma's
 # (0.19 GB): numpy.zeros allocates the large payload storages lazily and they

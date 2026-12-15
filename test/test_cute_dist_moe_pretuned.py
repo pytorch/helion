@@ -88,6 +88,17 @@ def test_the_tables_hold_the_benchmark_kernels() -> None:
     assert TABLES["sm103"].rows == ROWS
 
 
+def test_nonfinite_mxfp8_windows_use_reserved_scale() -> None:
+    reference = import_path(ENTRY / "_dist_moe_ref_mxfp8.py")
+    values = torch.ones((3, 32), dtype=torch.float32)
+    values[0, 3] = float("nan")
+    values[1, 9] = -float("inf")
+    payload, scales = reference._encode(values)
+    assert scales[:2].tolist() == [[255], [255]]
+    assert payload[:2].float().isnan().all()
+    assert scales[2].item() < 255 and payload[2].float().isfinite().all()
+
+
 def test_a_call_finds_its_binding_by_layout() -> None:
     table = TABLES["sm103"]
     for row in ROWS:

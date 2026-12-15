@@ -52,7 +52,7 @@ def _activation_terms(x, y, clamped, alpha, limit, situ, gate_beta, up_beta, fas
         u = y
         sigmoid_arg = x
     if situ and gate_beta == 4.0:
-        s = 0.5 + tg / (1.0 + tg * tg)
+        s = 0.5 + tg / torch.addcmul(torch.full_like(tg, 1.0), tg, tg)
     elif fast:
         # Helion's FP32 sigmoid lowers to ex2.approx/rcp.approx.ftz.
         # Avoid globally enabling fast math: SiTU's tanhs are always precise.

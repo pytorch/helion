@@ -32,18 +32,18 @@ def _scale_indices(rows: int, groups: int, device: torch.device) -> torch.Tensor
 
 
 def _encode(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Scale each group of 32 finite FP32 values by its upward-rounded E8M0 exponent."""
+    """Scale each group of 32 values by its upward-rounded E8M0 exponent."""
     blocks = values.unflatten(-1, (-1, 32))
-    ratio = blocks.abs().amax(-1) * (1.0 / 448.0)
+    peak = blocks.abs().amax(-1)
+    ratio = torch.where(torch.isnan(peak), float("inf"), peak) * (1.0 / 448.0)
     bits = ratio.view(torch.int32)
     exponent = bits >> 23
     mantissa = bits & 0x7FFFFF
     # Code zero represents 2**-127, halfway through the FP32 subnormal range.
     rounded = exponent + (mantissa != 0)
-    code = torch.where(
-        exponent == 0, (mantissa > 0x400000).int(), rounded.clamp(max=254)
-    )
+    code = torch.where(exponent == 0, (mantissa > 0x400000).int(), rounded)
     inverse = ((254 - code) << 23).view(torch.float32)
+    inverse = torch.where(code == 255, float("nan"), inverse)
     payload = (blocks * inverse[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
     return payload.flatten(-2), code.to(torch.uint8)
 
@@ -69,8 +69,13 @@ class BatchedGatedRows(_bindings.Reference):
         arguments["q"].view(torch.uint8).fill_(42)
         arguments["sf"].fill_(120)
 
+    def _activate(
+        self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
+    ) -> torch.Tensor:
+        return _gate.forward(x.float(), y.float(), *arguments.values[7:])
+
     def eager(self, arguments: Arguments) -> Callable[[], torch.Tensor]:
-        a, w, sa, sw, q, sf, edges, *gate = arguments.values
+        a, w, sa, sw, q, sf, edges = arguments.values[:7]
         _, rows, k = a.shape
         width = q.size(-1)
         counts = [hi - lo for lo, hi in itertools.pairwise(edges.tolist())]
@@ -90,10 +95,10 @@ class BatchedGatedRows(_bindings.Reference):
                     sw[e].view(torch.uint8)[right],
                 ).to(torch.bfloat16)
                 # Each eight gate columns are followed by the corresponding up columns.
-                panels = h1.float().reshape(live, width // 8, 2, 8)
+                panels = h1.reshape(live, width // 8, 2, 8)
                 x, y = panels.unbind(dim=2)
-                gated = _gate.forward(
-                    x.reshape(live, width), y.reshape(live, width), *gate
+                gated = self._activate(
+                    x.reshape(live, width), y.reshape(live, width), arguments
                 )
                 payload, codes = _encode(gated)
                 q[e, :live].copy_(payload)
@@ -101,3 +106,27 @@ class BatchedGatedRows(_bindings.Reference):
             return q
 
         return program
+
+
+@_bindings.register
+class BatchedTableRows(BatchedGatedRows):
+    """Check both table reads at the encodings produced by the BF16 round."""
+
+    kernel = "helion_mxfp8_batched._mxfp8_batched_table_rows"
+
+    def fill(self, arguments: Arguments, seed: int) -> None:
+        super().fill(arguments, seed)
+        gen = torch.Generator().manual_seed(seed + 1)
+        for name in ("gate_table", "up_table"):
+            table = arguments[name]
+            values = torch.randint(
+                -64, 65, table.shape, dtype=torch.int16, generator=gen
+            )
+            table.copy_(values.float() * 0.125)
+
+    def _activate(
+        self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
+    ) -> torch.Tensor:
+        gate = arguments["gate_table"][x.view(torch.int16).int() & 65535]
+        up = arguments["up_table"][y.view(torch.int16).int() & 65535]
+        return gate * up
