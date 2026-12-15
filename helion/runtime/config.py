@@ -113,7 +113,18 @@ PidTypeLiteral = Literal[
     "persistent_interleaved",
 ]
 CrossLoopPipelineLiteral = Literal["barrier", "static", "dynamic", "companion"]
-EvictionPolicyLiteral = Literal["", "first", "last"]
+_CommonEvictionPolicy = Literal["", "first", "last"]
+EvictionPolicyLiteral = Literal[
+    _CommonEvictionPolicy,
+    "streaming",
+    "l2_last",
+    "l1_l2_first",
+    "l1_l2_last",
+    "nc_l2_first",
+]
+# Keep direct list literals contextually typed even with the larger scalar union.
+_ScalarEvictionPolicy = TypeVar("_ScalarEvictionPolicy", bound=EvictionPolicyLiteral)
+_EvictionPolicyList = list[EvictionPolicyLiteral] | list[_CommonEvictionPolicy]
 LoadCacheModifierLiteral = Literal["", ".cg"]
 StoreCacheModifierLiteral = Literal["", ".cs", ".wt"]
 CuteAsyncLoadCacheLiteral = Literal["cg", "ca"]
@@ -157,7 +168,7 @@ class Config(Mapping[str, object]):
         pallas_worklist_buffer_count: list[int] | None = None,
         pallas_worklist_bucket_rows: int | None = None,
         load_eviction_policies: (
-            EvictionPolicyLiteral | list[EvictionPolicyLiteral] | None
+            _ScalarEvictionPolicy | _EvictionPolicyList | None
         ) = None,
         load_cache_modifiers: list[LoadCacheModifierLiteral] | None = None,
         store_cache_modifiers: list[StoreCacheModifierLiteral] | None = None,
@@ -262,8 +273,11 @@ class Config(Mapping[str, object]):
                 0 (the default) runs the whole block.
             load_eviction_policies: Eviction policies for load operations. A single
                 value applies to every load; a list specifies one value per load.
-                Valid values are "", "first", and "last". CuTe also supports
-                "nc_l2_first" for proven read-only 16-byte or 32-byte packets.
+                Common values are "", "first", and "last". CuTe also supports
+                "streaming" and "l1_l2_first" (evict first at both levels),
+                "l2_last" (retain in L2), "l1_l2_last" (retain at both levels),
+                and "nc_l2_first" for eligible read-only loads. The selected
+                memory operation determines which hints it can carry.
             load_cache_modifiers: Cache modifiers for load operations ("", ".cg").
             store_cache_modifiers: Cache modifiers for store operations ("", ".cs", ".wt").
             cute_store_policy: Cache policy for proven full aligned 16-byte CuTe
@@ -1522,9 +1536,9 @@ class Config(Mapping[str, object]):
     @property
     def load_eviction_policies(
         self,
-    ) -> EvictionPolicyLiteral | list[EvictionPolicyLiteral]:
+    ) -> _EvictionPolicyList | EvictionPolicyLiteral:
         return cast(
-            "EvictionPolicyLiteral | list[EvictionPolicyLiteral]",
+            "_EvictionPolicyList | EvictionPolicyLiteral",
             self.config.get("load_eviction_policies", []),
         )
 
