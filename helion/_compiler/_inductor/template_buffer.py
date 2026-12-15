@@ -12,6 +12,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import ExactWeakKeyDictionary
 from torch._inductor.codecache import PyCodeCache
@@ -219,6 +220,8 @@ def render_inductor_ast(
     env.config_spec.normalize(config)
 
     def render(config: Config) -> ast.Module:
+        # As ``BoundKernel.to_code``'s renders do (``_start_codegen``).
+        bound_kernel._start_codegen()
         return generate_ast(
             bound_kernel.host_function,  # pyrefly: ignore[bad-argument-type]
             config,
@@ -229,6 +232,8 @@ def render_inductor_ast(
         )
 
     with (
+        # As ``BoundKernel.to_code`` holds it where renders start alike.
+        compile_lock if env.backend.renders_start_alike() else nullcontext(),
         env,
         inductor_call_facts(
             bound_kernel,
