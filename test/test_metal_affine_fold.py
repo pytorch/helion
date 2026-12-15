@@ -17,6 +17,7 @@ from helion._compiler.metal.affine_fold import floor_divide
 from helion._compiler.metal.affine_fold import fold
 from helion._compiler.metal.affine_fold import remainder
 from helion._compiler.metal.affine_fold import render
+from helion._compiler.metal.affine_fold import renders_within_int
 from helion._compiler.metal.fragment_mma import _assigned_from
 from helion._compiler.metal.fragment_mma import _early_load
 from helion._compiler.metal.msl_ast_walker import _aligned_steps
@@ -90,13 +91,149 @@ class TestAffineFold(unittest.TestCase):
         self.assertEqual(ast.unparse(render(rem)), "lane - lane / 4 * 4 + 1")
 
     def test_floor_term_of_several_names(self) -> None:
-        """A floor term divides the whole of its dividend."""
-        facts = {**FACTS, "off": Fact(8, 0)}
+        """A floor term divides the whole of its dividend where no coarse
+        part leaves the rest within one of its windows: lane + 1 spans 1 to
+        15, past off's multiples of 8."""
+        facts = {**FACTS, "off": Fact(8, 0), "lane": Fact(2, 0, 14)}
         value = Affine.term("off") + Affine.term("lane") + Affine.of(1)
         self.assertEqual(
             ast.unparse(render(floor_divide(value, 16, dict(facts)))),
             "(lane + off) / 16",
         )
+
+    def test_coarse_quotient(self) -> None:
+        """A K tile offset that is a multiple of 128 and a position below
+        128 within the tile: the offset's remainder mod 256 is 0 or 128, so
+        no position carries it past 256, and every position shares the
+        super-block index ``off / 256``, those 64 apart (one byte's two
+        codes) included.  The offset is bounded (a K of 4096): the quotient
+        leaves the position out, so it must bound what it keeps."""
+        facts = {"off": Fact(128, 0, 3968), "row": Fact(1, 0, 7)}
+
+        def quotient(c: int, facts: dict[str, Fact] = facts) -> str:
+            value = Affine.term("off") + Affine.term("row") + Affine.of(c)
+            folded = floor_divide(value, 256, dict(facts), coarse=True)
+            return ast.unparse(render(folded))
+
+        self.assertEqual({quotient(c) for c in (0, 16, 64, 120)}, {"off / 256"})
+        # The window past the offset's: one more super-block, or the offset
+        # moved by the window's start.
+        self.assertEqual(quotient(256 + 16), "off / 256 + 1")
+        self.assertEqual(quotient(130), "(off + 128) / 256")
+        # A position that may reach 128 straddles two windows: the floor
+        # term of the whole dividend.
+        self.assertEqual(quotient(121), "(off + row + 121) / 256")
+        # An offset unbounded above: no coarse split.
+        unbounded = {"off": Fact(128, 0), "row": Fact(1, 0, 7)}
+        self.assertEqual(quotient(16, unbounded), "(off + row + 16) / 256")
+        rem = remainder(
+            Affine.term("off") + Affine.term("row") + Affine.of(64),
+            256,
+            dict(facts),
+            coarse=True,
+        )
+        self.assertEqual(ast.unparse(render(rem)), "off + row - off / 256 * 256 + 64")
+        # Without the split (a caller that checks nothing it writes): the
+        # floor term of the whole dividend.
+        value = Affine.term("off") + Affine.term("row") + Affine.of(16)
+        quotient = floor_divide(value, 256, dict(facts))
+        self.assertEqual(ast.unparse(render(quotient)), "(off + row + 16) / 256")
+
+    def test_split_dividend_stays_an_int(self) -> None:
+        """The coarse split leaves terms of the dividend out, so what it
+        yields may compute past ``int`` where the dividend did not.  It is
+        taken only where its floor term's dividend, its quotient and a
+        remainder built from it compute within ``int`` (``renders_within_
+        int``), and only for a caller that checks what it writes: ``fold``
+        with a check, as a lane loop's runs."""
+        # A negative constant moved up, bounded: the split folds.
+        facts = {"off": Fact(128, 0, 1024), "row": Fact(1, 0, 7)}
+        value = Affine.term("off") + Affine.term("row") + Affine.of(-8)
+        folded = floor_divide(value, 256, dict(facts), coarse=True)
+        assert folded is not None
+        self.assertEqual(ast.unparse(render(folded)), "(off + 128) / 256 - 1")
+
+        def term(name: str, coeff: int) -> Affine:
+            return Affine.term(name).scale(Fraction(coeff))
+
+        # The split's dividend off * 268435455 + 8 reaches 2**31 at off = 8,
+        # with or without -16 * k taken whole; the last rule declines both
+        # (16 is no multiple of the steps' gcd, 3).
+        facts = {"off": Fact(8, 0, 8), "lane": Fact(1, 0, 1)}
+        value = term("off", 268435455) + term("lane", 3) + Affine.of(-8)
+        self.assertIsNone(floor_divide(value, 16, dict(facts), coarse=True))
+        k = floor_divide(Affine.term("off") + Affine.of(8), 16, facts)
+        assert k is not None
+        value = value + k.scale(Fraction(-16)) + Affine.of(16)
+        self.assertIsNone(floor_divide(value, 16, facts, coarse=True))
+        # Remainders of a coarse quotient that fits: the positive terms'
+        # sum reaches 2**31 + 9 (the last rule declines: 84 % 11); the
+        # floor term merges with a name of the dividend into 1.1e9 * q,
+        # 2.2e9 at off = 4.
+        facts = {"off": Fact(2, 0, 2), "lane": Fact(1, 0, 1)}
+        value = term("off", 1073741823) + term("lane", 11) + Affine.of(-84)
+        self.assertIsNone(remainder(value, 84, dict(facts), coarse=True))
+        facts = {"off": Fact(1, 0, 4), "lane": Fact(1, 0, 1)}
+        q = floor_divide(term("off", 500000000), 1000000000, facts)
+        assert q is not None
+        value = (
+            term("off", 500000000)
+            + q.scale(Fraction(-100000000))
+            + Affine.of(200000000)
+            + Affine.term("lane")
+        )
+        self.assertIsNone(remainder(value, 1000000000, facts, coarse=True))
+        # A product of 2**31 (off * 1073741824, off = 2), a constant past
+        # int, and a literal past int on a name pinned at 0.
+        facts = {"off": Fact(2, 2, 2), "row": Fact(1, 0, 7), "bias": Fact(1, 1, 1)}
+        for value in (
+            term("off", -1073741824)
+            + term("row", 6)
+            + term("bias", 1)
+            + Affine.of(2147483647),
+            term("off", -1073741822) + term("row", 6) + Affine.of(2147483643),
+        ):
+            self.assertIsNone(remainder(value, 12, dict(facts), coarse=True))
+        facts = {"off": Fact(1, 0, 0), "row": Fact(1, 0, 7), "bias": Fact(1, 1, 1)}
+        value = term("off", 2**150) + term("row", 6) + term("bias", -1)
+        self.assertIsNone(remainder(value, 12, dict(facts), coarse=True))
+        # A lane loop's fold writes only values that compute within int.
+        stmts = ast.parse("q = c10.metal.floor_divide(z, 3)").body
+        env = {"z": term("off", 3 * 2**150)}
+        out = fold(stmts, env, dict(facts), renders_within_int)
+        self.assertEqual(ast.unparse(out[0]), "q = c10.metal.floor_divide(z, 3)")
+
+    def test_no_split_without_a_check(self) -> None:
+        """Without a check, ``fold`` takes no coarse split: its quotient is
+        a new value, and what element runs build on it they write as is (a
+        later quotient multiplying a and b by 2**30, 2**31 each at a = 2;
+        a hoisted load's index adding off * 2**60).  Both dividends may
+        be negative, so the last rule declines them too."""
+        facts = {
+            "a": Fact(1, 2, 2),
+            "b": Fact(1, 2, 2),
+            "off": Fact(1, 0, 0),
+            "row": Fact(1, 0, 7),
+            "bias": Fact(1, 1, 1),
+        }
+        source = """\
+            delta = a - b
+            scaled = delta * 268435456
+            whole = scaled * 4
+            n = whole + row * 2 - bias
+            q = c10.metal.floor_divide(n, 4)
+            s = q * 16
+            t = c10.metal.floor_divide(s, 4)
+            m = row * 6 - bias
+            p = c10.metal.floor_divide(m, 12)
+            z = off * 1073741824
+            idx = p + z * 1073741824 + 1"""
+        stmts = ast.parse(textwrap.dedent(source)).body
+        env: dict[str, object] = {}
+        out = fold(stmts, env, dict(facts))
+        self.assertEqual(ast.unparse(out), textwrap.dedent(source))
+        self.assertIsNone(env["q"])
+        self.assertIsNone(env["idx"])
 
     def test_large_integers(self) -> None:
         """Ranges and quotients are exact past a float's 53 bits."""
@@ -107,9 +244,18 @@ class TestAffineFold(unittest.TestCase):
         """Every fold of ``(a * off + b * lane + c * row + d) // q`` and
         ``% q``, and of a remainder's ``// q2`` and ``% q2`` in turn (its
         floor terms and negative coefficients, as later statements fold
-        them), evaluates at each value of the names to Python's."""
+        them), evaluates at each value of the names to Python's: without
+        the coarse split, and with it over a bounded offset."""
         values = list(itertools.product(range(0, 129, 8), range(0, 7, 2), range(8)))
-        facts = {"off": Fact(8, 0), "lane": Fact(2, 0, 6), "row": Fact(1, 0, 7)}
+        for coarse in (False, True):
+            with self.subTest(coarse=coarse):
+                self._matches_floor_division(values, coarse)
+
+    def _matches_floor_division(
+        self, values: list[tuple[int, int, int]], coarse: bool
+    ) -> None:
+        off = Fact(8, 0, 128) if coarse else Fact(8, 0)
+        facts = {"off": off, "lane": Fact(2, 0, 6), "row": Fact(1, 0, 7)}
 
         def check(folded: Affine, expect: list[int]) -> None:
             # C's / is floor division here: every quotient's dividend is
@@ -132,20 +278,20 @@ class TestAffineFold(unittest.TestCase):
             )
             exact = [a * off + b * lane + c * row + d for off, lane, row in values]
             known = dict(facts)
-            quotient = floor_divide(value, q, known)
+            quotient = floor_divide(value, q, known, coarse)
             if quotient is not None:
                 folds += 1
                 check(quotient, [v // q for v in exact])
-            rem = remainder(value, q, known)
+            rem = remainder(value, q, known, coarse)
             if rem is None:
                 continue
             check(rem, [v % q for v in exact])
             for q2 in (2, 4):
-                again = floor_divide(rem, q2, dict(known))
+                again = floor_divide(rem, q2, dict(known), coarse)
                 if again is not None:
                     folds += 1
                     check(again, [v % q // q2 for v in exact])
-                again = remainder(rem, q2, dict(known))
+                again = remainder(rem, q2, dict(known), coarse)
                 if again is not None:
                     check(again, [v % q % q2 for v in exact])
         self.assertGreater(folds, 300)
