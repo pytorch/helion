@@ -584,11 +584,24 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
                 # The producers of a joined launch write the row operand
                 # while the tiles read the other tensors.
                 stored += ("lhs",)
+            tables = plan.get("window_table_idxs", ())
+            if not isinstance(tables, tuple) or not all(
+                type(i) is int and i >= 0 for i in tables
+            ):
+                raise exc.BackendUnsupported(
+                    "cute", "invalid gate window table operands"
+                )
             return {
                 "family": "block-scaled contraction",
-                "tensor_idx": [plan[name + "_idx"] for name in roles],
-                "tensor_names": roles,
-                "stored": [name in stored for name in roles],
+                "tensor_idx": [*(plan[name + "_idx"] for name in roles), *tables],
+                "tensor_names": [
+                    *roles,
+                    *(f"window_table_{i}" for i in range(len(tables))),
+                ],
+                "stored": [
+                    *(name in stored for name in roles),
+                    *([False] * len(tables)),
+                ],
             }
     return _singleton(plans, "helion_mma_dag_alias", "multiple mma_dag alias plans")
 

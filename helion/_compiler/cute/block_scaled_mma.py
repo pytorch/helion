@@ -213,6 +213,7 @@ class BlockScaledMmaPlan:
     # the (batches, atoms) plane that takes one code per row and window.
     window_program: tuple[object, ...] | None = None
     window_codes: torch.Tensor | None = None
+    window_tables: tuple[torch.Tensor, ...] = ()
 
     # Ordered FP32 loads: one value per logical output row and one per tensor.
     output_scales: tuple[torch.Tensor, ...] = ()
@@ -431,6 +432,10 @@ class BlockScaledMmaPlan:
             assert self.placement is None
             wrapper_plan["window_program"] = self.window_program
             wrapper_plan["window_codes_name"] = names[5 + len(self.output_scales)]
+            if self.window_tables:
+                wrapper_plan["window_table_names"] = list(
+                    names[-len(self.window_tables) :]
+                )
         if self.scale_fold_threads != 256:
             wrapper_plan["scale_fold_threads"] = self.scale_fold_threads
         if self.retain_rhs:
@@ -531,8 +536,9 @@ class BlockScaledMmaPlan:
         return padded_rows * padded_k // 2 + padded_rows * padded_k // 16
 
     def argument_tensors(self) -> tuple[torch.Tensor, ...]:
-        """The lhs, rhs, lhs scale, rhs scale and output tensors (``NativeBlockScaledPlan``), then
-        the multipliers, a placement's tensors and a window's codes ``to_wrapper_dict`` names after them."""
+        """The five contraction operands, followed by the optional multipliers,
+        placement, window codes, second RHS and its scales. Read-only window
+        tables come last, in the slot order used by ``to_wrapper_dict``."""
         return (
             self.lhs.source.tensor,
             self.rhs.source.tensor,
@@ -551,6 +557,7 @@ class BlockScaledMmaPlan:
                 if self.rhs1 is not None
                 else ()
             ),
+            *self.window_tables,
         )
 
 
@@ -1999,6 +2006,7 @@ def _plan_block_scaled(
         *((row_base.base,) if row_base is not None else ()),
         *output_scales,
         *((placement.routes, placement.owners, placement.other) if placement else ()),
+        *(program.tables if program else ()),
         *((program.codes,) if program else ()),
         output,
     )
@@ -2525,6 +2533,7 @@ def _plan_block_scaled(
         warp_route=warp_route,
         window_program=program.literals if program else None,
         window_codes=program.codes if program else None,
+        window_tables=program.tables if program else (),
     )
 
 
