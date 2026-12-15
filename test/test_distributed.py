@@ -2714,10 +2714,12 @@ class TestDistributedTileDependencies(TestCase):
             return bound.to_triton_code(helion.Config(**{**config, **ring}))
 
         def skip_marks(generated: str) -> int:
-            """Row presence words a guard-skipped task marks (no rows)."""
+            """Row presence words the guard's skipped tasks mark (no rows), a
+            task a lane."""
             return len(
                 re.findall(
-                    r"tl\.cast\(\w+ << 32, tl\.uint64\), \(tl\.arange\(0, \d+\) == 0\)",
+                    r"tl\.cast\(\w+ << 32, tl\.uint64\), "
+                    r"\(tile_dependency_skipped_lanes\w* < \d+\)",
                     generated,
                 )
             )
