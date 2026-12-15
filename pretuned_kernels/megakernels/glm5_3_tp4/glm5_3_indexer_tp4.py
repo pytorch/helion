@@ -17,18 +17,18 @@ this kernel's logits read. The roots (SGLang's
   row of the step (``lanes``) as FP32 partials of 8 K chunks; summed in chunk
   order and rounded to BF16 (the GEMM output).
 - q: wq_b (BF16 [32 * 128, 2048]) as FP32 partials of 4 K chunks.
-- query, per token: RoPE of each head's leading 64 dims, an FP8 scale per head
-  (q_scale).
-- logits (``_paged_logits``, shared with Mistral-Large-4 and Flash): every
-  request's pages (its last row's key count bounds them; the page table may be a
-  CUDA graph's, the max context's pages) flattened in contiguous runs over the
-  tasks, two pages a step; per page the FP8 scores of its keys against the
-  request's rows 4 to an MMA, then DeepGEMM's FP32 epilogue as sums (relu as
-  s + |s|, the head weights' products summed over h = 4 k + m by k,
-  (c0 + c2) + (c1 + c3), halved, times the key's scale). The queries and head
-  weights lie on each request's power-of-two lanes (8 for a 6-row window: two
-  whole 4-row MMAs a request); the logits go to SGLang's dense rows, the dead
-  lanes' not stored.
+- query, per (token, 8 or 16 heads): RoPE of each head's leading 64 dims, the
+  head weights (the gate * softmax_scale * heads^-0.5) folded in by magnitude, FP8
+  at one scale per 8 heads, the weights' signs (bits of the row's int32 word):
+  w_h relu(q_h . k) = sign(w_h) relu((|w_h| q_h) . k).
+- logits (``_paged_logits``' pair form): every request's page pairs (its last
+  row's key count bounds them; the page table may be a CUDA graph's, the max
+  context's pages) flattened in contiguous runs over the tasks; per pair the FP8
+  scores of its 128 keys against a row group's queries in one MMA (issued from an
+  MMA partition), then DeepGEMM's FP32 epilogue as sums with each head's sign
+  xor'd into its ReLU and each 8 heads' scale, times the key's scale. The queries
+  lie on each request's power-of-two lanes (8 for a 6-row window); the logits go
+  to SGLang's dense rows.
 
 The split-K partials are summed in a fixed order (no atomics): the outputs are
 run-to-run deterministic.
@@ -186,10 +186,35 @@ def glm5_3_indexer_tp4(
         (lane_rows, heads, head_dim), dtype=torch.float8_e4m3fn, device=dev
     )
     q8_rows = q8.view(lane_rows * heads, head_dim)
-    # a row's FP8 scale (the head weights' magnitudes are in its queries) and its
-    # head weights' signs (bit h: w_h < 0)
-    row_scale = torch.empty((lane_rows,), dtype=torch.float32, device=dev)
-    signs = torch.empty((lane_rows,), dtype=torch.int32, device=dev)
+    # a row's FP8 scales, one per 8 consecutive heads (the head weights' magnitudes
+    # are in its queries), and its head weights' signs (bit h of an int32 word: w_h
+    # < 0; a query task writes its part of the word: its bytes of signs8 [lanes, 4])
+    scale_heads = 8
+    row_scale = torch.empty(
+        (lane_rows, heads // scale_heads), dtype=torch.float32, device=dev
+    )
+    signs8 = torch.empty((lane_rows, 4), dtype=torch.int8, device=dev)
+    signs = signs8.view(torch.int32).view(lane_rows)
+    # The query tasks, (token, task_heads heads): the fewest heads (whole scale
+    # groups) whose tasks fit one wave of a B200's 148 workers (at 6-row windows: 8
+    # heads up to 6 requests, 16 up to 12, then 32).
+    task_heads = (
+        scale_heads
+        if rows * (heads // scale_heads) <= 148
+        else 2 * scale_heads
+        if rows * (heads // (2 * scale_heads)) <= 148
+        else heads
+    )
+    task_groups = task_heads // scale_heads
+    q_tasks = heads // task_heads
+    sign_dt = (
+        torch.int8
+        if task_heads == 8
+        else torch.int16
+        if task_heads == 16
+        else torch.int32
+    )
+    signs_t = signs8.view(sign_dt)
     logits = torch.empty((rows, pages_w * page), dtype=torch.float32, device=dev)
     # Logits tasks: each takes the pages s, s + logit_tasks, ... of the rows'
     # keys (the page table may be far wider, e.g. a CUDA graph's max context).
@@ -241,19 +266,21 @@ def glm5_3_indexer_tp4(
             )
         q_parts[qb_c.begin, qb_t, qb_n] = qb_acc.T
 
-    # The queries per token: RoPE, the head weights (the gate's K chunks in order,
-    # BF16, * softmax_scale * heads^-0.5) folded in by magnitude, FP8 at one scale
-    # (w_h relu(q_h . k) = sign(w_h) relu((|w_h| q_h) . k)), the weights' signs.
-    for qp_t in hl.tile(rows, block_size=1):
+    # The queries per (token, task_heads heads): RoPE, the head weights (the gate's K
+    # chunks in order, BF16, * softmax_scale * heads^-0.5) folded in by magnitude,
+    # FP8 at one scale per 8 heads (w_h relu(q_h . k) = sign(w_h) relu((|w_h| q_h) .
+    # k)), the weights' signs.
+    for qp_t, qp_g in hl.tile([rows, q_tasks], block_size=[1, 1]):
         qp_token = qp_t.begin
         qp_lane = qp_token + (lane_n - window) * (qp_token // window)
         qp_pos = positions[qp_token]
         qp_cos = cos_sin[qp_pos, :32]
         qp_sin = cos_sin[qp_pos, 32:]
-        qp_w = torch.sum(g_parts[:, qp_lane, :], dim=0)
+        qp_h = qp_g.begin * task_heads + hl.arange(task_heads)
+        qp_w = torch.sum(g_parts[:, qp_lane, qp_h], dim=0)
         qp_w = qp_w.to(torch.bfloat16).to(torch.float32) * weight_scale
-        qp_lo = torch.sum(q_parts_heads[:, qp_token, :, :64], dim=0)
-        qp_hi = torch.sum(q_parts_heads[:, qp_token, :, 64:], dim=0)
+        qp_lo = torch.sum(q_parts_heads[:, qp_token, qp_h, :64], dim=0)
+        qp_hi = torch.sum(q_parts_heads[:, qp_token, qp_h, 64:], dim=0)
         qp_lo = rope_interleaved(
             qp_lo.to(torch.bfloat16).to(torch.float32),
             qp_cos[None, :],
@@ -263,23 +290,27 @@ def glm5_3_indexer_tp4(
         qp_hi = qp_hi.to(torch.bfloat16).to(torch.float32)
         qp_lo = qp_lo * torch.abs(qp_w)[:, None]
         qp_hi = qp_hi * torch.abs(qp_w)[:, None]
-        qp_max = torch.maximum(
-            torch.amax(torch.abs(qp_lo), dim=[0, 1]),
-            torch.amax(torch.abs(qp_hi), dim=[0, 1]),
+        qp_hmax = torch.maximum(
+            torch.amax(torch.abs(qp_lo), dim=1), torch.amax(torch.abs(qp_hi), dim=1)
         )
-        qp_scale = torch.clamp(qp_max, min=1e-4) / 448.0
-        qp_inv_scale = 1.0 / qp_scale
-        q8[qp_lane, :, :64] = torch.clamp(qp_lo * qp_inv_scale, -448.0, 448.0).to(
+        qp_gmax = torch.amax(qp_hmax.reshape(task_groups, scale_heads), dim=1)
+        qp_scale = torch.clamp(qp_gmax, min=1e-4) / 448.0
+        qp_inv = (
+            (1.0 / qp_scale)[:, None]
+            .expand(task_groups, scale_heads)
+            .reshape(task_heads)
+        )
+        q8[qp_lane, qp_h, :64] = torch.clamp(qp_lo * qp_inv[:, None], -448.0, 448.0).to(
             torch.float8_e4m3fn
         )
-        q8[qp_lane, :, 64:] = torch.clamp(qp_hi * qp_inv_scale, -448.0, 448.0).to(
+        q8[qp_lane, qp_h, 64:] = torch.clamp(qp_hi * qp_inv[:, None], -448.0, 448.0).to(
             torch.float8_e4m3fn
         )
-        row_scale[qp_lane] = qp_scale
-        qp_bit = torch.where(qp_w < 0, 1, 0).to(torch.int64) << hl.arange(heads).to(
-            torch.int64
-        )
-        signs[qp_lane] = torch.sum(qp_bit).to(torch.int32)
+        row_scale[qp_lane, qp_g.begin * task_groups + hl.arange(task_groups)] = qp_scale
+        qp_bit = torch.where(qp_w < 0, 1, 0).to(torch.int64) << hl.arange(
+            task_heads
+        ).to(torch.int64)
+        signs_t[qp_lane, qp_g.begin] = torch.sum(qp_bit).to(sign_dt)
 
     hl.pdl_launch_dependents()
     # logits (``_paged_logits``' pair form): the requests' page pairs in contiguous
@@ -457,7 +488,7 @@ def _step(
     inps, refs, bases = [], [], []
     for b in range(requests):
         inp = _setup.indexer_inputs(WINDOW, contexts[b], seed=seed + 31 * b)
-        refs.append(_setup.indexer_reference(inp, w, folded=True))
+        refs.append(_setup.indexer_reference(inp, w, folded=True, scale_heads=8))
         if base:
             bases.append(_setup.indexer_reference(inp, w))
         front_side(inp, w)

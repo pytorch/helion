@@ -662,15 +662,20 @@ def indexer_key_reference(
 
 
 def indexer_reference(
-    inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE, folded: bool = False
+    inp: dict,
+    w: dict,
+    shape: IndexerShape = INDEXER_SHAPE,
+    folded: bool = False,
+    scale_heads: int = 0,
 ):
     """FP32 torch reference: the window's FP8 keys and scales, the head gates,
     the FP8 queries and head weights, and each row's logits over its keys (with
     the window's keys in place); the kernel's rounding points (BF16 GEMM
     outputs, BF16 keys before quantization). ``folded``: the head weights'
-    magnitudes folded into the queries before one FP8 scale a row (``row_scale``),
-    their signs (``signs``, bit h: w_h < 0) applied to the heads' ReLUs; else
-    DeepGEMM's FP8 scale a head, its weight times it."""
+    magnitudes folded into the queries before one FP8 scale a row (``row_scale``
+    [T]; with ``scale_heads``, one per that many consecutive heads: [T, heads /
+    scale_heads]), their signs (``signs``, bit h: w_h < 0) applied to the heads'
+    ReLUs; else DeepGEMM's FP8 scale a head, its weight times it."""
     T, D, H = inp["x"].shape[0], shape.head_dim, shape.heads
     k8, k_scale, gate_bf = indexer_key_reference(
         inp["x"], inp["positions"], inp["cos_sin"], w, shape
@@ -682,10 +687,13 @@ def indexer_reference(
     q = _rope_first(q.view(T, H, D), cos[:, None], sin[:, None])
     if folded:
         wt = gate * INDEXER_WEIGHT_SCALE
-        q8, row_scale = _fp8_rows((wt.abs()[:, :, None] * q).view(T, H * D))
+        n = scale_heads or H
+        q8, row_scale = _fp8_rows((wt.abs()[:, :, None] * q).view(T, H // n, n * D))
         q8 = q8.view(T, H, D)
         neg = wt < 0
-        weights_out = torch.where(neg, -1.0, 1.0) * row_scale[:, None]
+        weights_out = torch.where(neg, -1.0, 1.0) * row_scale.repeat_interleave(n, 1)
+        if not scale_heads:
+            row_scale = row_scale[:, 0]
         bit = torch.tensor([1 << h for h in range(H)], device=gate.device)
         signs = (neg.long() * bit).sum(1).to(torch.int64)
         signs = torch.where(signs >= 1 << 31, signs - (1 << 32), signs).to(torch.int32)

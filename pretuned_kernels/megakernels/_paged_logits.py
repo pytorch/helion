@@ -273,12 +273,13 @@ def paged_pair_request(
     words: a device loop carries named tensors, not tuples).
 
     - ``q8_rows`` [lanes * heads, head_dim]: FP8 queries whose head weights are
-      folded in (``|w_h| q_h`` at one scale a row): the logit is the row's scale
-      (``row_scales`` [lanes]) times the sum over heads of
-      ``sign(w_h) relu(q8_h . k)``, times the key's; ``signs`` [lanes] int32, bit
-      ``h`` set where ``w_h < 0``. The request's row scales are read here, once;
-      its sign words ride the steps (``paged_pair_step``), a row group's words a
-      carried tensor.
+      folded in (``|w_h| q_h`` at one scale a row, ``row_scales`` [lanes], or
+      one per ``heads / n`` consecutive heads, ``row_scales`` [lanes, n]): the
+      logit is the sum over heads of ``sign(w_h) relu(q8_h . k)`` times the
+      head's scale, times the key's; ``signs`` [lanes] int32, bit ``h`` set
+      where ``w_h < 0``. The request's row scales are read here, once; its sign
+      words ride the steps (``paged_pair_step``), a row group's words a carried
+      tensor.
     - ``group`` rows to an MMA (N = ``group * heads``), a divisor of ``window``:
       no dead lanes.
     - ``lanes``: request ``b``'s row ``t`` at lane ``b * lanes + t`` (queries,
@@ -308,7 +309,10 @@ def paged_pair_request(
         pair_scales(cache_scales, ids[2 * m], ids[2 * m + 1], page)
         for m in hl.static_range(2)
     ]
-    row_sc = [hl.load(row_scales, [lane]) for lane in lanes_g]
+    if row_scales.dim() == 1:
+        row_sc = [hl.load(row_scales, [lane]) for lane in lanes_g]
+    else:
+        row_sc = [hl.load(row_scales, [lane, slice(None)]) for lane in lanes_g]
     words = [hl.load(signs, [lane]) for lane in lanes_g]
     held = width % PAIR != 0
     return ((b, p0, pages, rows, lanes_g, queries, row_sc, held), *ids, *scales, *words)
@@ -377,10 +381,16 @@ def paged_pair_step(
         # (the bits after the group's accumulator read: not held across its wait)
         bit = (words[g][:, None] * lift[None, :]) & -(2**31)
         r = (r.view(torch.int32) ^ bit[None, :, :]).view(torch.float32)
-        r = r.reshape(PAIR * page, group, 8, 4)
-        c = torch.sum(r, dim=2)
-        c = torch.sum(c.reshape(PAIR * page, group, 2, 2), dim=2)
-        out = torch.sum(c, dim=2) * 0.5 * scales[0] * row_sc[g][None, :]
+        if row_sc[g].dim() == 1:
+            r = r.reshape(PAIR * page, group, 8, 4)
+            c = torch.sum(r, dim=2)
+            c = torch.sum(c.reshape(PAIR * page, group, 2, 2), dim=2)
+            out = torch.sum(c, dim=2) * 0.5 * scales[0] * row_sc[g][None, :]
+        else:
+            # a scale per n consecutive heads: each run's sum times its scale
+            n = row_sc[g].size(1)
+            c = torch.sum(r.reshape(PAIR * page, group, n, 32 // n), dim=3)
+            out = torch.sum(c * row_sc[g][None, :, :], dim=2) * 0.5 * scales[0]
         if held:
             hl.store(
                 logits,
