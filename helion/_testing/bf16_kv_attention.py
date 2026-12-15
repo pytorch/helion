@@ -24,10 +24,14 @@ from __future__ import annotations
 
 import inspect
 import math
+from typing import TYPE_CHECKING
 
 import torch
 
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def bf16_kv_prefill_attention(
@@ -235,13 +239,16 @@ def bf16_kv_prefill_attention_one_segment(
     return out
 
 
-def bf16_kv_prefill_attention_module_source(window: int, scale: float) -> str:
+def bf16_kv_prefill_attention_module_source(
+    window: int, scale: float, fn: Callable[..., torch.Tensor] | None = None
+) -> str:
     """The source of a module whose ``bf16_kv_prefill_attention(q, k_cache, v_cache, seq_info)`` is
     ``bf16_kv_prefill_attention`` with the window and the score scale written in as literals, line for line
     otherwise: the tensor-only form of the kernel, for callers that pass tensors only (a program export that compiles
-    each call with its config, for one)."""
+    each call with its config, for one).  With ``fn``, the same of that spelling
+    (``bf16_kv_prefill_attention_one_segment``), under its own name."""
     assert math.isfinite(scale), scale
-    source = inspect.getsource(bf16_kv_prefill_attention)
+    source = inspect.getsource(bf16_kv_prefill_attention if fn is None else fn)
     for spelling, literal in (
         ("    window: int,\n    scale: float,\n", ""),
         ("window = hl.specialize(window)", f"window = {int(window)!r}"),

@@ -62,7 +62,27 @@ export's tensors (`export.tensors`) and then its runtime scalars
 (dtype, sizes, the stride of every dimension of more than one element, and
 the alignment of its data pointer, `export.launches[0].tensors`) and the
 pairs of `export.disjoint_tensors` for overlap, and passes tensors on one GPU
-of the architecture the object holds code for (`export.arch`).
+of the architecture the object holds code for (`export.arch`). The pairs
+are those of tensors in separate memory that the kernel's code takes as
+apart, where the kernel writes one of them (a tensor the host code allocates
+counts as written, against every tensor in other memory): tensors the
+kernel only reads may overlap, such as K and V views into one cache storage.
+Where the kernel may write memory the export cannot place (a store through
+a stack tensor's pointers, inline assembly not declared pure, an opaque op),
+every pair the kernel's code takes as apart is checked, read-only ones
+included.
+The check compares declared spans (each tensor's sizes and strides from its
+data pointer), so the tensors of a pair must not overlap within their
+declared spans, even where the elements the kernel touches would not.
+Where a tensor's declared span is larger than the memory behind it (a cache
+a runtime grows on demand, whose views are declared at its full size),
+another tensor may lie in that span: `assume_disjoint=[i, ...]` names such
+arguments by position, and the export leaves the tensors in their memory out
+of every pair (`export.assume_disjoint`, `tensor.assumed_disjoint`), keeping
+their dtype, layout and alignment checks. The caller then guarantees that the
+memory the kernel accesses through them overlaps no other tensor of a call:
+the kernel's code takes them as apart from the tensors it writes, so a call
+that breaks the guarantee gives wrong results, unchecked.
 `export.check(*args)` makes those checks (of the device, that the tensors
 share one; which GPU is the program's to choose) and `export.launch(*args)`
 runs a call from Python after them, on the device the export was compiled on.
@@ -106,12 +126,16 @@ code around the exported launch runs it with a launcher of its own
 
 Given fake tensors whose sizes hold one symbol M, a tensor dimension,
 `export_cute_kernel_to_c` exports a kernel defined with `static_shapes=False`
-whose only size that varies from call to call is M, every other size and every
-stride fixed: one compiled launch per config, each config serving ranges of M,
+whose only size that varies from call to call is M, every other size fixed and
+every stride fixed or an expression of M: one compiled launch per config, each
+config serving ranges of M,
 as for a kernel whose best tile depends on M. The fake tensors may be a
 `torch.export` program's, or `symbolic_arguments` makes them from examples and
 `dynamic_shapes` in the format `torch.export.export` takes, with M one
-`torch.export.Dim`:
+`torch.export.Dim`. A stride may be an expression of M: `symbolic_arguments`
+keeps a dense example's layout over M (a contiguous `[H, M, D]` gets strides
+`(M * D, D, 1)`), and a tensor the host code makes like it (`empty_like`) has
+the same:
 
 ```python
 from torch.export import Dim
@@ -143,11 +167,16 @@ refused. Each config's launch is compiled once, as `build/my_kernel_r<i>.o` and
 `export.launches[i].grid` and `.integer_arguments` give the expressions as C on
 `int64_t m` (calling the functions `cute_export.C_EXPRESSION_HELPERS` defines,
 which a program that writes its own C includes), `export.tensors` the layouts
-with M marked (`None`), `export.m` where M is read, and `export.ranges` and
+with M marked (`None` in `shape`, and in `stride` for a stride that is an
+expression of M, whose `stride_c` gives each stride as C on `int64_t m` and
+`stride_at(m)` its value; a call's strides must be those at its M),
+`export.m` where M is read, and `export.ranges` and
 `export.bounds` the M each launch serves: the program's, each range up to the
 largest M for which, over every M of the range up to it, its own launch's
-tensors stay within the index type's reach, its grid within CUDA's limits and
-its integer arguments within int64 and no divisor is 0 (bounded over the
+tensors stay within the index type's reach (at their strides at M), its grid
+within CUDA's limits, every value its C computes (its integer arguments, its
+strides of M, each subexpression and partial result) within int64 and no
+divisor is 0 (bounded over the
 interval by value-range analysis, conservatively: a range can stop short of
 where its launches fit, never past it), the ranges stopping at the first that
 falls short of its end. The
