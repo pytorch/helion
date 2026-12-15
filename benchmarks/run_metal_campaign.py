@@ -23,9 +23,13 @@ duration; it takes no GPU lock, so wrap it in yours.  In order:
   4. one retry pass: cells that ended without enough clean blocks (or
      crashed, timed out, compiled or re-tuned while timing) run once more;
      the first record moves to time/attempts/;
-  5. the DRAM copy roofline (OUT/roof.jsonl), measured once;
-  6. ``report``: reduce into OUT/report (per-cell CSVs, reduced.json), the
-     run's pins.json, and report.md with its charts.
+  5. Track 3 (OUT/t3, ``campaign/track3``): the TorchInductor graphs, each in
+     a fresh process; it needs better-benchmark at its pinned commit (the
+     run refuses to start without it unless ``--tracks`` leaves 3 out);
+  6. the DRAM copy roofline (OUT/roof.jsonl), measured once;
+  7. ``report``: reduce into OUT/report (per-cell CSVs, reduced.json, Track
+     3's t3_summary.json against the roofline), the run's pins.json, and
+     report.md with its charts.
 
 It is resumable: rerun the same command after an interruption; finished
 cells are skipped (the supervisor's fingerprints) and the report is redone.
@@ -35,7 +39,7 @@ the running command's pid) keeps a second command out of OUT.  The exit
 status is nonzero when a step failed, after the report of what finished.
 
 ``--cells TRACK=CELLS`` (repeatable; CELLS comma-separated) times those
-cells instead of the track's suite; ``--extra-cells TRACK=CELLS`` (CELLS
+cells instead of the track's suite (``t3=ID,...``: those graphs of Track 3); ``--extra-cells TRACK=CELLS`` (CELLS
 ';'-separated) replaces its supplementary cells (Track 1's default: the int4
 row sweep, none with --cells).  ``--foreign-gate PROC,TOTAL`` raises the
 foreign-CPU gate for a machine whose own background services pass the
@@ -64,8 +68,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.metal.campaign import roofline  # noqa: E402
+from benchmarks.metal.campaign import track3  # noqa: E402
 from benchmarks.metal.campaign.supervisor import TRACKS  # noqa: E402
 from benchmarks.metal.campaign.supervisor import t2_mlx_lm_problem  # noqa: E402
+from benchmarks.metal.campaign.track3 import reduction as track3_reduction  # noqa: E402
 
 CAMPAIGN = REPO_ROOT / "benchmarks" / "metal" / "campaign"
 INT4_SWEEP = ";".join(
@@ -332,7 +338,11 @@ def provenance(
                     f"{out} holds a run with another {key}: {was} (now {now})",
                 )
         return before, None
-    if any(out.glob("t*/*/*.json")) or (out / "roof.jsonl").exists():
+    if (
+        any(out.glob("t*/*/*.json"))
+        or (out / "t3" / "settings.json").exists()
+        or (out / "roof.jsonl").exists()
+    ):
         return environment, (
             f"{out} holds records but no environment.json, so where they were "
             "measured is unknown; use a new output directory"
@@ -385,10 +395,48 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     rc = steps.run("reduce", cmd)
     if rc:
         return rc
+    # Track 3's outputs in report/ come from this call's reduction or not
+    # at all: a summary left there by an earlier or standalone reduction
+    # did not pass the check.
+    for name in track3_reduction.OUTPUTS:
+        (rdir / name).unlink(missing_ok=True)
+    reduced_t3 = False
+    if (out / "t3" / "matrix.csv").exists():
+        env_path = out / "environment.json"
+        t3_problem = (
+            track3.provenance_problem(out / "t3", json.loads(env_path.read_text()))
+            if env_path.exists()
+            else f"{out} has no environment.json to check Track 3 against"
+        )
+        if t3_problem:
+            steps.say(f"t3 reduce: REFUSED: {t3_problem}")
+            steps.failed.append("t3 reduce")
+        else:
+            roof = (
+                ["--roof-gbps", repr(roofline.roof_gbps(out / "roof.jsonl"))]
+                if (out / "roof.jsonl").exists()
+                else []
+            )
+            rc = steps.run(
+                "t3 reduce",
+                [
+                    py,
+                    "-m",
+                    "benchmarks.metal.campaign.track3",
+                    "reduce",
+                    str(out / "t3"),
+                    *roof,
+                    "--to",
+                    str(rdir),
+                ],
+            )
+            if rc:
+                return rc
+            reduced_t3 = True
     (rdir / "pins.json").write_text(json.dumps(pins_for_run(out), indent=2) + "\n")
     cmd = [py, "-m", "benchmarks.metal.campaign.report", str(rdir), "--out", str(rdir)]
     cmd += ["--pins", str(rdir / "pins.json")]
-    if (rdir / "t3_summary.json").exists():
+    if reduced_t3:
         cmd += ["--t3", str(rdir / "t3_summary.json")]
     for flag in ("findings", "session2", "archive_url"):
         value = getattr(args, flag)
@@ -416,9 +464,14 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
         )
         return 2
     # The tracks and their prerequisites, before provenance() records this run.
-    tracks = (
-        [f"t{n}" for n in args.tracks.split(",")] if args.tracks else sorted(TRACKS)
+    wanted = (
+        args.tracks.split(",")
+        if args.tracks
+        else [*(t[1:] for t in sorted(TRACKS)), "3"]
     )
+    # Track 3 is no supervisor track: its own driver runs it after the others.
+    with_t3 = "3" in wanted
+    tracks = [f"t{n}" for n in wanted if n != "3"]
     unknown = [t for t in tracks if t not in TRACKS]
     if unknown:
         steps.say(f"REFUSED: no track {unknown} in this checkout ({sorted(TRACKS)})")
@@ -428,6 +481,13 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
         steps.say(
             f"REFUSED: Track 2: {problem}; install it (benchmarks/metal/README.md) "
             "or leave Track 2 out with --tracks"
+        )
+        return 2
+    problem = track3.better_benchmark_problem() if with_t3 else None
+    if problem:
+        steps.say(
+            f"REFUSED: Track 3: {problem}; check it out (benchmarks/metal/README.md) "
+            "or leave Track 3 out with --tracks"
         )
         return 2
     sha = git("rev-parse", "HEAD")
@@ -463,6 +523,22 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
                     "--only-retry",
                 ],
             )
+    if with_t3:
+        cells = dict(x.split("=", 1) for x in args.cells)
+        ids = ["--ids", cells["t3"]] if "t3" in cells else []
+        steps.run(
+            "t3",
+            [
+                sys.executable,
+                "-m",
+                "benchmarks.metal.campaign.track3",
+                "run",
+                str(out / "t3"),
+                "--expected-head",
+                sha,
+                *ids,
+            ],
+        )
     if not (out / "roof.jsonl").exists():
         steps.run(
             "copy roofline",
