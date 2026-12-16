@@ -1023,8 +1023,8 @@ def mk_config(bound) -> helion.Config:
     tiles at every row (each weight tile streams once a step); the q rows' K step
     128 (their 128-row weight box and the BF16 input box: K step 256 is out of
     shared memory from 32 lanes; 3 stages of it +0.4 us at B=3, 3148424), the q,
-    k | v and gate K steps 64 at 64 lanes; 4 ring stages up to 32 lanes, 5 at 64;
-    the partial's in-band words Lamport words (as the GDN mixer's); over
+    k | v and gate K steps 64 from 32 lanes; 4 ring stages at 16 lanes, 5 from
+    32; the partial's in-band words Lamport words (as the GDN mixer's); over
     2 requests up to 32 rows the norm's row sums and input over DSMEM (the
     all-reduce's 2 tasks a token one wave, clusters of 2: B=3 -0.7 us; at 2
     requests its 8 tasks a token would make clusters of 8, +8.3 us, 3150787)."""
@@ -1039,7 +1039,7 @@ def mk_config(bound) -> helion.Config:
     for i in (0, 2, 4, 6):  # the q, k | v, gate and o_proj token tiles
         blocks[i] = lanes
     for i in (1, 3, 5):  # the q, k | v and gate K steps
-        blocks[i] = 128 if lanes <= 32 else 64
+        blocks[i] = 128 if lanes <= 16 else 64
     config = dict(base.config)
     config.update(
         block_sizes=blocks,
@@ -1055,14 +1055,15 @@ def mk_config(bound) -> helion.Config:
     config["cross_loop_transport"] = lamport_transports(bound)
     # The rings as deep as shared memory holds (227 KB a CTA): the MMA partition
     # issues the projections' and the split loop's dots on a channel of its own
-    # beside the body's, each num_stages deep. Up to 32 lanes 4 stages (B=2
-    # 192 KB, B=3-4 208 KB; 5 took 228-248 KB; K step 64 at 5 stages: B=2 32K /
-    # 8K +0.8 / +0.5 us). At 64 lanes the projections' slot is a 16 KB weight box
-    # and a 16 KB input box at K step 128, so 3 stages (192 KB): the split loop's
-    # page boxes too shallow at long context (B=5-8 128K +8.2..+12.4 us vs
-    # 500b8bbcc's 5). K step 64 halves the slot: 5 stages in 213 KB, B=5-8 128K
-    # +1.1..+2.5 (8K +0.0..+1.0; 4 stages of it +3.0..+5.1 at 128K).
-    config["num_stages"] = 4 if lanes <= 32 else 5
+    # beside the body's, each num_stages deep. At 16 lanes 4 stages (B=2 192 KB;
+    # 5 took 228 KB; K step 64 at 5 stages: 128K flat, 32K / 8K +0.8 / +0.5 us).
+    # At 64 lanes the projections' slot is a 16 KB weight box and a 16 KB input
+    # box at K step 128, so 3 stages (192 KB): the split loop's page boxes too
+    # shallow at long context (B=5-8 128K +8.2..+12.4 us vs 500b8bbcc's 5). K
+    # step 64 halves the slot: 5 stages in 213 KB, B=5-8 128K +1.1..+2.5 (8K
+    # +0.0..+1.0; 4 stages of it +3.0..+5.1 at 128K). At 32 lanes too (213 KB):
+    # B=3-4 128K -0.5 / -0.8 vs 4 stages at K step 128, 32K +0.3 / -0.3.
+    config["num_stages"] = 4 if lanes <= 16 else 5
     if os.environ.get("Q35_ATTN_STAGES"):  # (probe)
         config["num_stages"] = int(os.environ["Q35_ATTN_STAGES"])
     # The ring's two one-warp producers recompute the proportional plan: 40 registers
