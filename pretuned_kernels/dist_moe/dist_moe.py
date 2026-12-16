@@ -109,9 +109,19 @@ def _compare(
     actual: torch.Tensor,
     expected: torch.Tensor,
     tolerance: tuple[float, float] | None,
+    written_rows: torch.Tensor | None = None,
 ) -> None:
     assert actual.dtype == expected.dtype, (name, actual.dtype, expected.dtype)
     assert actual.shape == expected.shape, (name, actual.shape, expected.shape)
+    if written_rows is not None:
+        assert (
+            written_rows.dtype == torch.bool and written_rows.shape == actual.shape[:1]
+        ), name
+        untouched = ~written_rows
+        assert torch.equal(_bits(actual[untouched]), _bits(expected[untouched])), (
+            f"{name}: an unowned row changed"
+        )
+        actual, expected = actual[written_rows], expected[written_rows]
     if tolerance is None:
         assert torch.equal(_bits(actual), _bits(expected)), (
             f"{name}: the kernel and the eager program differ"
@@ -176,13 +186,20 @@ def check(binding: Binding, device: torch.device | str = "cuda") -> None:
     result = chosen(*ran.values)
     wanted = program()
     tolerance = reference.tolerances(ran)
+    written_rows = reference.written_rows(expected)
     for name, got, want in zip(ran.names, ran.values, expected.values, strict=True):
         if name in addresses:
             assert torch.equal(got, addresses[name]), (
                 f"{binding.name}: the kernel wrote the addresses of {name}"
             )
         elif isinstance(got, torch.Tensor):
-            _compare(f"{binding.name}: {name}", got, want, tolerance.get(name))
+            _compare(
+                f"{binding.name}: {name}",
+                got,
+                want,
+                tolerance.get(name),
+                written_rows.get(name),
+            )
     assert ran.extra.keys() == expected.extra.keys(), binding.name
     memory = {**ran.regions, **ran.extra}
     wanted_memory = {**expected.regions, **expected.extra}
@@ -208,8 +225,14 @@ def check(binding: Binding, device: torch.device | str = "cuda") -> None:
     got_results = _result_tensors(reference.written(ran, result))
     want_results = _result_tensors(reference.written(expected, wanted))
     assert len(got_results) == len(want_results), binding.name
-    for got, want in zip(got_results, want_results, strict=True):
-        _compare(f"{binding.name}: result", got, want, tolerance.get("result"))
+    for i, (got, want) in enumerate(zip(got_results, want_results, strict=True)):
+        _compare(
+            f"{binding.name}: result{i}",
+            got,
+            want,
+            tolerance.get("result"),
+            written_rows.get(f"result{i}"),
+        )
 
 
 def use_cudagraph() -> bool:

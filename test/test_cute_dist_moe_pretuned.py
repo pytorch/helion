@@ -13,6 +13,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import threading
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -40,6 +41,9 @@ from helion.dist_moe.weighted_return import _weighted_return_pair
 from helion.dist_moe.weighted_return import weighted_return_pair
 from helion.language.constexpr import ConstExpr
 from helion.runtime.ref_mode import RefMode
+
+if TYPE_CHECKING:
+    from pretuned_kernels.dist_moe._dist_moe_bindings import Arguments
 
 pytestmark = pytest.mark.cpu_only
 
@@ -666,14 +670,31 @@ def _smallest(name: str) -> object:
 # program.  The kernels themselves need a GPU; this runs what does not.
 @pytest.mark.parametrize("name", sorted(entry.REFERENCES))
 def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
-    """The reference's inputs are a function of the seed, its eager program
-    runs on them, and it leaves its outputs finite and not all zero."""
+    """Check seeded repeatability, finite outputs and at least one nonzero value.
+
+    For caller-owned fields in ``reference.tolerance``, a nonzero value must
+    differ from its initial contents. An exact reference can retain its
+    initialized output when no rows are active.
+    """
     reference = entry.REFERENCES[name]
     row = _smallest(name)
     assert not row.has_pointers or reference.writes_pointers
     one, two = (bindings.Arguments(row, "cpu") for _ in range(2))
     for arguments in (one, two):
         reference.fill(arguments, entry.SEED)
+
+    def fields(arguments: Arguments) -> dict[str, torch.Tensor]:
+        return reference.views(arguments) | {
+            n: v
+            for n, v in zip(arguments.names, arguments.values, strict=True)
+            if isinstance(v, torch.Tensor) and not arguments.holds_pointers(n)
+        }
+
+    initial_outputs = {
+        field: tensor.clone()
+        for field, tensor in fields(one).items()
+        if field in reference.tolerance
+    }
     results = [reference.eager(arguments)() for arguments in (one, two)]
     outputs = []
     for arguments, result in zip((one, two), results, strict=True):
@@ -684,12 +705,7 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
                     entry._result_tensors(reference.written(arguments, result))
                 )
             },
-            **reference.views(arguments),
-            **{
-                n: v
-                for n, v in zip(arguments.names, arguments.values, strict=True)
-                if isinstance(v, torch.Tensor) and not arguments.holds_pointers(n)
-            },
+            **fields(arguments),
         }
         outputs.append(named)
     assert outputs[0].keys() == outputs[1].keys()
@@ -703,7 +719,62 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
     assert written, name
     for tensor in written:
         assert tensor.float().isfinite().all(), name
-    assert any(bool(tensor.float().count_nonzero()) for tensor in written), name
+    if initial_outputs:
+        for field, rows in reference.written_rows(one).items():
+            if field in initial_outputs:
+                entry._compare(
+                    f"{name}: {field} unowned",
+                    outputs[0][field][~rows],
+                    initial_outputs[field][~rows],
+                    None,
+                )
+        assert any(
+            bool(
+                (
+                    (entry._bits(outputs[0][field]) != entry._bits(initial))
+                    & (outputs[0][field].float() != 0)
+                ).any()
+            )
+            for field, initial in initial_outputs.items()
+        ), name
+    else:
+        assert any(bool(tensor.float().count_nonzero()) for tensor in written), name
+
+
+@pytest.mark.parametrize("target", ["unowned argument", "unowned result", "routed row"])
+def test_placed_reference_checks_the_rows_owned_by_the_caller(target: str) -> None:
+    name = "helion_grouped._project_placed"
+    binding = _smallest(name)
+    ran = bindings.Arguments(binding, "cpu")
+    expected = bindings.Arguments(binding, "cpu")
+    reference = entry.REFERENCES[name]
+
+    def program(*_args: object) -> tuple[torch.Tensor, torch.Tensor]:
+        dest, peer = reference.eager(ran)()
+        if target == "unowned result":
+            dest = dest.clone()
+        untouched = (dest == 37).all(dim=1)
+        if target == "routed row":
+            row = (~untouched).nonzero()[0, 0]
+            value = dest[row, 0]
+            dest[row, 0] = torch.nextafter(value, torch.full_like(value, torch.inf))
+        else:
+            dest[untouched.nonzero()[0, 0], 0] = 37.25
+        return dest, peer
+
+    with (
+        patch.object(entry._bindings, "Arguments", side_effect=[ran, expected]),
+        patch.object(entry, "find_pretuned_kernel", return_value=program),
+        patch.object(entry, "kernel_of", return_value=program),
+    ):
+        if target == "routed row":
+            entry.check(binding, "cpu")
+        else:
+            field = "dest0" if target == "unowned argument" else "result0"
+            with pytest.raises(
+                AssertionError, match=f"{field}: an unowned row changed"
+            ):
+                entry.check(binding, "cpu")
 
 
 def test_mxfp8_gate_reference_writes_only_live_payload_and_scales() -> None:

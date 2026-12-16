@@ -20,7 +20,8 @@ compact gather table with one pointer per received row.
 A measured five-stage schedule serves the canonical MXFP8 W13 projection
 at 128 tokens per rank.
 For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
-improved the projection and the full step.
+improved the projection and the full step. One additional binding uses five
+stages for the W2 projection into peer slots at 16 tokens per rank and 256 features.
 ``helion.dist_moe._bindings`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment
