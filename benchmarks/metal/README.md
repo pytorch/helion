@@ -499,7 +499,22 @@ beside it with its source, Helion tree, hub commit and torch version (and a
 one), which the driver refuses unless the Helion tree and torch are this
 run's, and the settings and the report record; the shapes it lacks tune in
 the run), then 3 rounds of timing over every checkpoint, then the
-correctness checks. The check scores the same token ids in every engine:
+correctness checks. The autotune's accuracy check compares each candidate
+with another config of the same kernel (normally its execution default) and
+skips a candidate that differs from it past its tolerance: in Plot 4's
+Qwen3.5 mlx 4-bit attention tunes it skipped 23 candidates that differed at
+a single bfloat16 element just past the tolerance. A skipped candidate
+narrows the search, so a given tune can end on a faster config or a slower
+one; the effect on Plot 4 is not measured. A shape whose search accepts no
+candidate gets no cache entry, so each Transformers + Helion timing unit
+searches it again until one succeeds: a unit whose search succeeds caches
+the config and does not count (it tuned during timing), and later units run
+that config; a unit whose search again accepts nothing is not disqualified
+by it (it still has to pass the timing gates, and no other shape's search in
+it may have added a key), and the shape runs the hub's default config, after
+a search in that unit: for a decode or verify shape in its warm-up after the
+cooldown, for a prefill shape in the untimed prefill before the cooldowns.
+The correctness check scores the same token ids in every engine:
 positions 256-510 of 4 chunks of 512 tokens of WikiText-2's test split (BOS
 first when the model adds one), as llama-perplexity scores them, with the
 tokens llama-perplexity ran (GGUF) or mlx-lm's tokens (mlx 4-bit). Every
