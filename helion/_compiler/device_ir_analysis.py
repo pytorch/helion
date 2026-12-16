@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..autotuner.config_spec import ConfigSpec
+    from ..autotuner.config_spec import ReductionKernelFact
     from .device_ir import DeviceIR
     from .device_ir import GraphInfo
     from .host_function import CompilerState
@@ -2470,6 +2471,9 @@ class DeviceIRAnalysis:
     def pointwise_fact(
         self,
         spec: ConfigSpec,
+        memory_op_facts: list[MemoryOpFact],
+        reduction_fact: ReductionKernelFact,
+        accumulator_facts: list[AccumulatorFact],
     ) -> PointwiseElementwiseFact | None:
         """Build the fact for a pure, tile-independent elementwise kernel.
 
@@ -2485,14 +2489,9 @@ class DeviceIRAnalysis:
         from ..language.reduce_ops import _reduce
         from ..language.scan_ops import _associative_scan
 
-        reduction_fact = spec.reduction_kernel_fact
-        if (
-            (reduction_fact is not None and reduction_fact.reductions)
-            or spec.matmul_facts
-            or spec.accumulator_facts
-        ):
+        if reduction_fact.reductions or spec.matmul_facts or accumulator_facts:
             return None
-        if not spec.memory_op_facts or not spec.block_sizes:
+        if not memory_op_facts or not spec.block_sizes:
             return None
 
         unsafe_pointwise_ops = frozenset(
@@ -2614,7 +2613,7 @@ class DeviceIRAnalysis:
         rolled_graph_ids = {
             graph.graph_id for graph in self.graphs if graph.is_reduction_loop
         }
-        for memory_fact in spec.memory_op_facts:
+        for memory_fact in memory_op_facts:
             if memory_fact.kind == "load" and memory_fact.row_gather is not None:
                 if memory_fact.row_gather:
                     row_load = True
