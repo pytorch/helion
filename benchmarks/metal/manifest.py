@@ -29,7 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4+mlx-compile+llm-3"
+VERSION = "nightly-17-v4+mlx-compile+llm-7"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
 PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
@@ -61,6 +61,10 @@ class Kernel:
     baseline_tolerance: dict[str, dict[str, tuple[float, float]]] = field(
         hash=False, default_factory=dict
     )
+    # The operator module's ``tolerance(*inputs)`` gives every provider's
+    # (rtol, atol) instead: its reference is exact math, and the module
+    # states the error its contract allows for the cell's inputs.
+    op_tolerance: bool = False
     notes: str = ""
 
     @property
@@ -198,6 +202,7 @@ NIGHTLY_KERNELS: tuple[Kernel, ...] = (
             + [{"hidden": h, "T": 2048} for h in (512, 2048, 8192)]
         ),
         tolerance=FP32,
+        op_tolerance=True,
     ),
     Kernel(
         name="gemm",
@@ -333,10 +338,11 @@ LLM_KERNELS: tuple[Kernel, ...] = (
             for m in _DECODE_ROWS
         ),
         dtype="float16",
-        # Outputs reach |20| (fp16 ulp 0.016): fp16-rounded weights (eager)
-        # are off by up to 0.015 at K = 14336; Helion's fp32 operands (up to
-        # 3 rows), 0.008, and its weight rounded once to fp16 from 4 rows, as
-        # MLX's neural-accelerator kernels round it, 0.011.
+        # Outputs reach |20| (fp16 ulp 0.016): at K = 14336 torch's int4pack
+        # matmul (its zero rounded to fp16) is off by up to 0.008 and its
+        # fp16-rounded weights past the kernel's rows by up to 0.015; Helion's
+        # fp32 operands (up to 3 rows), 0.008, and its weight rounded once to
+        # fp16 from 4 rows, as MLX's neural-accelerator kernels round it, 0.011.
         tolerance={"float16": (1e-2, 2e-2)},
         notes="q/o projection, fused gate+up, down projection; M = decode, "
         "draft-verify and prefill rows.",
@@ -361,7 +367,8 @@ LLM_KERNELS: tuple[Kernel, ...] = (
     Kernel(
         name="q6k_matmul",
         module="q6k_matmul",
-        source="GGUF Q6_K linears (llama.cpp's block_q6_K), read as raw bytes",
+        source="GGUF Q6_K linears (llama.cpp's block_q6_K), read as raw bytes, "
+        "times fp32 activations as llama.cpp keeps them",
         available=6,
         num_inputs=20,
         rows=tuple(
@@ -369,10 +376,12 @@ LLM_KERNELS: tuple[Kernel, ...] = (
             for n, k in ((4096, 14336), (128256, 4096))
             for m in (1, 8, 64)
         ),
-        dtype="float16",
-        tolerance={"float16": (1e-2, 1e-2)},
+        dtype="float32",
+        tolerance=FP32,
+        # fp32's bound up to 16 rows, fp16's past them (q6k_matmul.tolerance).
+        op_tolerance=True,
         notes="down projection and output head; MLX has no Q6_K format, so "
-        "its column runs llama.cpp's Metal kernels.",
+        "its column runs llama.cpp b13311's Metal kernels.",
     ),
     Kernel(
         name="rms_norm_add_rms_norm",
@@ -453,7 +462,8 @@ def sentinel() -> tuple[Kernel, Case]:
 def tolerance(kernel: Kernel, provider: str, dtype: str) -> tuple[float, float]:
     """The strict (rtol, atol) for ``provider``'s output on ``kernel``.
     ``mlx_compile`` runs MLX's formulation, so it takes MLX's tolerance
-    unless the kernel names one for it."""
+    unless the kernel names one for it.  A kernel with ``op_tolerance``
+    takes its module's instead (``harness.check_tolerance``)."""
     tolerances = kernel.baseline_tolerance
     if provider == "mlx_compile" and provider not in tolerances:
         provider = "mlx"

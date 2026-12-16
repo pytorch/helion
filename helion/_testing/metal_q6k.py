@@ -3,8 +3,9 @@ arithmetic: the CPU-only ``test/test_metal_lane_index_fold.py`` renders it at
 one row.  It decodes llama.cpp's Q6_K bytes over a tunable K tile, whose
 positions divide by the super-block, the half and the quarter as a packed
 format's decode does: the benchmark's ``q6k_qmm`` before it took a mat-vec
-form at one row, whose matmul form from two rows it repeats (the GPU module
-``test/test_metal_lane_index_fold_mps.py`` runs that form of ``q6k_qmm``)."""
+form at one row, whose matmul form past 16 rows it repeats for fp16 x (the
+GPU module ``test/test_metal_lane_index_fold_mps.py`` runs ``q6k_qmm``'s
+float32 matmul form, at two rows)."""
 
 from __future__ import annotations
 

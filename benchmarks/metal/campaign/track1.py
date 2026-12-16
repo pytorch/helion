@@ -211,9 +211,13 @@ def build(
         "dtype": case.dtype,
         "input_hash": input_hash(host),
         "helion_path": str(Path(helion.__file__).parent.parent),
+        # Which suite definition timed the cell (reduce tells rope's MLX arm
+        # by it: mx.fast.rope from llm-4 on, composed ops before).
+        "manifest_version": manifest.VERSION,
     }
     t0 = time.perf_counter()
     expected = op.reference(*host.values())
+    gates = harness.check_gates(kern, op, host)
     meta["reference_s"] = time.perf_counter() - t0
     dtypes = harness.expected_dtypes(op, host)
     device: dict[str, Any] = {}
@@ -241,12 +245,14 @@ def build(
                     kernel.configs = [pinned[kernel.name]]
             if pinned:
                 rec["pinned_from_tune_record"] = {k: repr(v) for k, v in pinned.items()}
-        rtol, atol = manifest.tolerance(kern, name, case.dtype)
+        rtol, atol = harness.check_tolerance(kern, op, name, case.dtype, host)
 
         def compare(
-            host_out: object, rtol: float = rtol, atol: float = atol
+            host_out: object, rtol: float = rtol, atol: float = atol, name: str = name
         ) -> dict[str, Any]:
-            check = harness._compare(host_out, expected, rtol, atol, dtypes)
+            check = harness.gated_compare(
+                host_out, expected, rtol, atol, dtypes, name, gates
+            )
             return vars(check)
 
         p = Provider(
