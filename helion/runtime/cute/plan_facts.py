@@ -20,7 +20,17 @@ from .arg_signature import tensor_map_describes
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Mapping
     from collections.abc import Sequence
+
+
+def uses_dedicated_mxfp8_consumer(plan: Mapping[str, object]) -> bool:
+    """Whether this plan runs the dedicated, single-matrix MXFP8 pipeline."""
+    return (
+        plan.get("format") == "mxfp8"
+        and "block_scaled_batch_size" not in plan
+        and plan.get("fused") is None
+    )
 
 
 def plan_int_value(plan: dict[str, object], key: str) -> int:

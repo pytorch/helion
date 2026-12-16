@@ -33,6 +33,7 @@ from ... import exc
 from .plan_facts import tcgen05_has_worklist_tensormaps
 from .plan_facts import tcgen05_plan_orientation
 from .plan_facts import tcgen05_static_tensor_maps
+from .plan_facts import uses_dedicated_mxfp8_consumer
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -299,24 +300,22 @@ FASTPATH_EXCLUDED_KINDS = frozenset(
 )
 
 
-def _single_mxfp8(plan: Mapping[str, object]) -> bool:
-    """The single-matrix MXFP8 consumer. A batched MXFP8 plan is the direct
-    consumer the NVFP4 batch uses: it TMAs both payloads and both scales, and
-    its launch checks the caller's output against every read."""
-    return plan.get("format") == "mxfp8" and "block_scaled_batch_size" not in plan
-
-
 def block_scaled_aligned_inputs(plan: Mapping[str, object]) -> tuple[str, ...]:
     """Index keys of a block-scaled plan's inputs read with an alignment
-    assumption: MXFP8 TMA reads the original FP8 allocations; the fused NVFP4
-    consumer TMAs the packed sources and their scales; the linear preparation
-    reads a side with a proved qword recipe as 8-byte words."""
-    if _single_mxfp8(plan):
+    assumption. The fused consumer TMAs each packed operand and its scales,
+    including dual-B's second weights. Linear preparation reads sides with
+    a proved qword recipe as 8-byte words."""
+    if uses_dedicated_mxfp8_consumer(plan):
         if plan.get("sf_tma") is True:
             return ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
         return ("lhs_idx", "rhs_idx")
     if plan.get("prepare") == "fused":
-        return ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
+        inputs = ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
+        return (
+            (*inputs, "rhs1_idx", "rhs1_scale_idx")
+            if plan.get("dual_b") is True
+            else inputs
+        )
     return tuple(
         f"{side}_idx"
         for side in ("lhs", "rhs")
@@ -525,12 +524,13 @@ def _compiled_dtypes(
 
 
 def _staged_strided_reads(plans: Sequence[dict[str, object]]) -> frozenset[int]:
-    """Staged inputs copied element by element through their own strides: the
-    physically indexed NVFP4 reads, whose view may leave gaps between rows or
-    read one byte through several overlapping windows."""
+    """Staged, physically indexed inputs must preserve their original strides,
+    including gaps between rows and reads through overlapping windows."""
     indices: set[int] = set()
     for plan in plans:
-        if plan.get("kind") != "block_scaled_mma" or _single_mxfp8(plan):
+        if plan.get("kind") != "block_scaled_mma" or uses_dedicated_mxfp8_consumer(
+            plan
+        ):
             continue
         for key in block_scaled_aligned_inputs(plan):
             index = plan.get(key)
@@ -550,23 +550,27 @@ def _singleton(
 
 def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
     for plan in plans:
-        if (
-            plan.get("kind") == "block_scaled_mma"
-            and not _single_mxfp8(plan)
-            and all(
-                key in plan
-                for key in (
-                    "lhs_idx",
-                    "rhs_idx",
-                    "lhs_scale_idx",
-                    "rhs_scale_idx",
-                    "out_idx",
-                )
+        if plan.get("kind") == "block_scaled_mma" and all(
+            key in plan
+            for key in (
+                "lhs_idx",
+                "rhs_idx",
+                "lhs_scale_idx",
+                "rhs_scale_idx",
+                "out_idx",
             )
         ):
             # Source-specialized single-root plans still need to check the
             # caller's writable byte interval against every actual read.
             roles = ["lhs", "rhs", "lhs_scale", "rhs_scale"]
+            if plan.get("dual_b") is True:
+                if not all(
+                    type(plan.get(k)) is int for k in ("rhs1_idx", "rhs1_scale_idx")
+                ):
+                    raise exc.BackendUnsupported(
+                        "cute", "invalid dual-B block-scaled plan"
+                    )
+                roles.extend(("rhs1", "rhs1_scale"))
             if "row_prefix_idx" in plan:
                 roles.append("row_prefix")
             if "k_prefix_idx" in plan:

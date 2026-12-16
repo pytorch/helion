@@ -31,6 +31,7 @@ from ...._compiler.cute.block_scaled_epilogue import validate_pointwise_epilogue
 from ...._compiler.cute.block_scaled_window_program import BF16_TABLE_SIZE
 from ...._compiler.cute.block_scaled_window_program import valid_window_program
 from ...._compiler.cute.companion_device import state_bytes
+from ..plan_facts import uses_dedicated_mxfp8_consumer
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
 
@@ -55,9 +56,7 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or plan.get("scale_fold_threads", 256) == 0
         )
     )
-    single_mxfp8 = (
-        plan.get("format") == "mxfp8" and not batched_mxfp8 and not direct_2d_unfolded
-    )
+    single_mxfp8 = uses_dedicated_mxfp8_consumer(plan)
     plan_format = cast("str", plan.get("format", "nvfp4"))
     if (
         plan_format not in ("nvfp4", "mxfp4", "mxfp8")
