@@ -134,9 +134,27 @@ it converges instead: a generation is a window of ``convergence_window`` timed
 configs, of the seeds first and of the stages after them, and the search goes
 on for as long as a generation makes the incumbent faster by
 ``convergence_progress`` (the incumbent before and after it, read together),
-at most ``max_generations`` of them. The first generation of seeds has
-nothing to be compared with, so two are always timed where the cap allows:
-every seed of a kernel that has no more than that.
+at most ``max_generations`` of them and at least one (``max_generations=0``
+is one generation of ``convergence_window`` timed configs). The first
+generation of seeds has nothing to be compared with, so two are always timed
+where the cap allows: every seed of a kernel that has no more than that.
+
+``autotune_budget_seconds`` bounds every mode. The stages ask it before each
+batch of candidates (``_out_of_budget``) and take none once it is spent; a
+step whose batch was timed is still decided, by a reading of its candidates
+beside the incumbent. The confirmation asks it before each of its rounds
+and, once it is spent, returns the incumbent without reading it again
+(``_confirm``). The time budget does not hold back the first seeds: they
+are handed to the provider whatever the budget says, until it attempted
+one of them (``_run_seeds``), and past the budget the provider attempts a
+few configs of a batch for as long as the search has no reading. So a
+search whose time budget is spent before its first batch returns the first
+of its seeds that runs, as one whose time runs out in that batch does;
+where none of those runs it times the untuned config and one batch of
+random configs (``_recover``), each batch with the provider's attempts of
+its own. A multi-shape search has those attempts once for all its batches,
+and its provider times every one of them: it returns the fastest of the
+first seeds that ran.
 """
 
 from __future__ import annotations
@@ -150,6 +168,7 @@ from typing import TYPE_CHECKING
 from typing import NamedTuple
 
 from .. import exc
+from .._dist_utils import all_gather_object
 from ..runtime.config import _config_value_key
 from ..runtime.config_cache import ConfigCache
 from ..runtime.config_cache import ConfigSet
@@ -369,6 +388,11 @@ class HeuristicSearch(PopulationBasedSearch):
     on the other seeds and random configs, within a budget of timed configs or
     until the stages stop paying (module docstring)."""
 
+    # The search takes ``finishing_rounds`` and runs none: a kernel that asks
+    # for some does not get it as its backend's default search
+    # (``default_autotuner_fn``).
+    runs_finishing_rounds = False
+
     def __init__(
         self,
         kernel: _AutotunableKernel,
@@ -445,7 +469,9 @@ class HeuristicSearch(PopulationBasedSearch):
                 fastest of them is returned.
             confirm_rounds: How often they are read.
             finishing_rounds: Unused: the search's own steps already try each
-                knob's other values.
+                knob's other values. Where the search is a backend's
+                default, a kernel that asks for finishing rounds keeps
+                LFBOTreeSearch, which runs them (``runs_finishing_rounds``).
         """
         super().__init__(kernel, args, finishing_rounds=finishing_rounds)
         self.max_trials = max_trials
@@ -519,12 +545,16 @@ class HeuristicSearch(PopulationBasedSearch):
         # them.
         self._seed_ran = False
         # Of the batch that ``_time`` timed last: the configs it counted
-        # and those of them that timed out, as the batch left them. And
+        # and those of them that timed out, as the batch left them, and the
+        # configs that the provider attempted (it generated their code, at
+        # the least: every config of the batch but those the user's filter
+        # dropped and those the time budget left out). And
         # whether half or more of the configs that a batch of random
         # configs counted timed out, which ends them for the search
         # (``_run_leftover``).
         self._batch_counted = 0
         self._batch_timeouts = 0
+        self._batch_attempted = 0
         self._restarts_ended = False
         # The policy's loop axes, what the geometry stage may still time,
         # how many of its steps the search took and how many loop layouts
@@ -544,9 +574,15 @@ class HeuristicSearch(PopulationBasedSearch):
     ) -> dict[str, object]:
         # (``autotune_max_generations`` arrives as ``max_generations``, as
         # for the searches whose generations it caps)
-        assert profile.heuristic_search is not None
+        # A profile can lack the section: the field is the profile's last,
+        # with a default, and a profile made without it shrinks the other
+        # searches. It gives none of the section's fields then: where the
+        # search is a backend's default the backend's answer stands in for
+        # them (``default_autotuner_fn``), and the constructor's defaults
+        # for what neither gives.
+        section = profile.heuristic_search
         return {
-            **dataclasses.asdict(profile.heuristic_search),
+            **({} if section is None else dataclasses.asdict(section)),
             **super().get_kwargs_from_profile(profile, settings),
         }
 
@@ -562,7 +598,11 @@ class HeuristicSearch(PopulationBasedSearch):
             # has room (``_RECOVERY_TRIALS`` at most), where it drew one;
             # and the random configs of the last stage end once half or
             # more of the configs that a batch of them counted timed out.
-            "heuristic_version": 3,
+            # 4: under a time budget, the first seeds are timed where the
+            # budget is spent before them (the search took no seed there,
+            # and returned the untuned config or a random one), and the
+            # confirmation reads no round once the budget is spent.
+            "heuristic_version": 4,
             "max_trials": self.max_trials,
             "max_generations": self.max_generations,
             "seed_trials": self.seed_trials,
@@ -607,11 +647,31 @@ class HeuristicSearch(PopulationBasedSearch):
         ]
 
     def _out_of_budget(self) -> bool:
-        # The time budget's answer is agreed across the ranks of a process
-        # group, as in the other searches' loops: every rank takes the same
-        # steps, so every rank asks at the same points.
+        # The time budget is asked as in the other searches' loops
+        # (``_autotune_budget_exceeded_across_ranks``). For a kernel with the
+        # CuTe flash search surface the ranks of a process group gather
+        # their answers: every rank takes the same steps, so every rank
+        # asks at the same points. The ranks of another kernel's process
+        # group each read their own clock (the confirmation has them agree:
+        # ``_out_of_time_on_a_rank``).
         return (
             self._timed >= self._budget or self._autotune_budget_exceeded_across_ranks()
+        )
+
+    def _out_of_time_on_a_rank(self) -> bool:
+        """Whether the time budget is spent on any rank: the stages'
+        question about it (the one in ``_out_of_budget``), with the answers
+        of a process group's ranks gathered for every kernel, not only for
+        one with the CuTe flash search surface. The confirmation asks it
+        (``_confirm``): its rounds are re-timings that the ranks of a group
+        make together (``rebenchmark`` takes rank 0's readings on every
+        rank), so a rank that left by its own clock would leave the others
+        waiting for it. Outside a process group it is the stages' answer."""
+        return any(
+            all_gather_object(
+                self._autotune_budget_exceeded_across_ranks(),
+                process_group_name=self.kernel.env.process_group_name,
+            )
         )
 
     def _note_declined(
@@ -662,7 +722,7 @@ class HeuristicSearch(PopulationBasedSearch):
         batches of its recovery (``_recover``, which gives ``free``) and
         the seeds that take their slots between those."""
         results: list[PopulationMember | None] = [None] * len(flats)
-        self._batch_counted = self._batch_timeouts = 0
+        self._batch_counted = self._batch_timeouts = self._batch_attempted = 0
         fresh: list[tuple[int, PopulationMember, Config]] = []
         in_batch: ConfigCache[PopulationMember] = ConfigCache()
         repeats: list[tuple[int, PopulationMember]] = []
@@ -703,6 +763,7 @@ class HeuristicSearch(PopulationBasedSearch):
         for member in kept:
             if not member.perfs:
                 member.perfs.append(math.inf)
+            self._batch_attempted += member.status not in ("filtered", "skipped")
             if self._counted(member):
                 self._timed += 1
                 self._batch_counted += 1
@@ -1128,7 +1189,34 @@ class HeuristicSearch(PopulationBasedSearch):
         can take the whole budget, only where none of them ran either.
         Where no config runs at all, the search ends with the first compile
         error that a batch kept (``_first_batch``), and with
-        ``NoConfigFound`` where none did."""
+        ``NoConfigFound`` where none did.
+
+        ``autotune_budget_seconds`` ends the seeds once the provider
+        attempted one of them, or a config ran, and not before. A search
+        whose time budget is spent ahead of its first batch still hands
+        that to the provider, and the batches after it for as long as the
+        user's filter dropped every config of theirs: the provider attempts
+        a few configs of a batch for as long as the search has no reading
+        (``LocalBenchmarkProvider.benchmark``), as it does for a batch that
+        the time runs out in. A seed it attempted ends the seeds whatever
+        came of it: it ran, it failed, the backend declined it (which costs
+        no trial, and the time to generate its code). So such a search
+        returns the first of its seeds that runs among those attempts, the
+        user's ahead of the compiler's, as a search that starts from an
+        initial population returns the first config of that; and a kernel
+        whose ``autotune_config_filter`` admits a seed and neither the
+        untuned config nor a random one does not end in ``NoConfigFound``
+        after a recovery whose every config the filter drops. Where none of
+        the seeds that were attempted runs, the search goes to that
+        recovery, whose two batches have the provider's attempts of their
+        own. The seeds that wait behind a batch take what the allowance has
+        left, as always: the recovery's configs count against it, and a
+        recovery of up to four trials leaves them no slot where the
+        allowance is that small (``seed_trials`` of four or fewer, for a
+        kernel with few seeds). (A multi-shape search has the provider's
+        attempts once for all its batches, and its provider times every
+        one of them, ``MultiShapeBenchmarkProvider``: the fastest of the
+        first seeds that ran is the incumbent.)"""
         seeds, count, requested = self._seed_flats()
         converge = self.max_generations is not None
         if converge:
@@ -1139,12 +1227,17 @@ class HeuristicSearch(PopulationBasedSearch):
             many = min(self._budget // 2, -(-count // 4))
             allowance = max(self.seed_trials, requested, many)
         taken = 0
+        # The seeds that the provider attempted: the time budget ends the
+        # seeds once it attempted one, or a config ran (the docstring).
+        attempted = 0
         checkpoint: PopulationMember | None = None
         while True:
             window: list[PopulationMember | None] = []
             # A seed whose code was already timed is free: the next one
             # takes its place.
-            while taken < count and not self._out_of_budget():
+            while taken < count and not (
+                self._out_of_budget() and (attempted or self._timer_settled)
+            ):
                 # No more of them than can be timed: a seed taken here and
                 # cut by the budget would never be attempted.
                 room = min(allowance, self._budget) - self._timed
@@ -1154,6 +1247,7 @@ class HeuristicSearch(PopulationBasedSearch):
                 taken += len(batch)
                 first = not self._begun
                 members = self._time(batch, "Initial population" if first else "Seeds")
+                attempted += self._batch_attempted
                 window.extend(members)
                 # (without any seed, the config asked for is the default)
                 if (requested or self._compiler_seeds) and any(
@@ -2172,7 +2266,23 @@ class HeuristicSearch(PopulationBasedSearch):
         """Read the fastest configs again, together, and return the fastest
         of those that were read. The incumbent keeps its place where no
         confirmation ran, and where its own readings went missing without a
-        failure: it was decided by readings beside its challengers."""
+        failure: it was decided by readings beside its challengers.
+
+        The rounds are timing work that ``autotune_budget_seconds`` covers.
+        The time budget is asked before each of them, by the question the
+        stages ask about it (``_autotune_budget_exceeded_across_ranks``,
+        the one in ``_out_of_budget``), and once it is spent no further
+        round is read and the incumbent is returned, as the single-pass
+        verification of the other searches returns their best there
+        (``final_rebenchmark_best``, which asks the same question). The
+        ranks of a process group gather their answers to it here, for
+        every kernel (``_out_of_time_on_a_rank``): they read each round
+        together, and none of them reads one that another leaves out. A
+        round that was read before the budget ran out confirms nothing by
+        itself, but an incumbent that failed in it is not returned. A
+        search that ended on its budget of timed configs still confirms:
+        that budget counts candidates, and these are readings of configs
+        it has timed."""
         incumbent = self._incumbent
         assert incumbent is not None
         ranked = sorted(filter(self._standing, self.population), key=self._first)
@@ -2184,9 +2294,12 @@ class HeuristicSearch(PopulationBasedSearch):
                 and len(finalists) < self.confirm_top
             ):
                 finalists.append(member)
-        rounds = [
-            self._reread(finalists, "Confirming") for _ in range(self.confirm_rounds)
-        ]
+        rounds: list[list[float]] = []
+        for _ in range(self.confirm_rounds):
+            if self._out_of_time_on_a_rank():
+                rounds = []
+                break
+            rounds.append(self._reread(finalists, "Confirming"))
         medians = (
             [statistics.median(column) for column in zip(*rounds, strict=True)]
             if rounds
@@ -2235,7 +2348,7 @@ class HeuristicSearch(PopulationBasedSearch):
         self._recovery = None
         self._first_error = None
         self._seed_ran = False
-        self._batch_counted = self._batch_timeouts = 0
+        self._batch_counted = self._batch_timeouts = self._batch_attempted = 0
         self._restarts_ended = False
         self.stopped_because = ""
         self.population = []

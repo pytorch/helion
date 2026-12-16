@@ -22,10 +22,12 @@ import pytest
 
 from helion._testing.search_harness import mock_kernel
 from helion._testing.search_harness import skip_accuracy_baseline
+from helion.autotuner import heuristic_search
 from helion.autotuner import search_algorithms
 from helion.autotuner.base_search import BenchmarkResult
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import PreludeStep
+from helion.autotuner.benchmark_prelude import followed_in_sequence
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
@@ -709,8 +711,9 @@ class TestHeuristicSearch(unittest.TestCase):
         )
         # (a result cached by a search that had no lead moves, and one batch
         # of random configs for a first batch that did not run, is not this
-        # search's)
-        self.assertGreaterEqual(cast("int", described["heuristic_version"]), 3)
+        # search's; nor is one of a search that took no seed past a spent
+        # time budget, and confirmed past it)
+        self.assertGreaterEqual(cast("int", described["heuristic_version"]), 4)
 
     def test_user_seeds_are_all_timed_first_in_the_users_order(self):
         compiler = [flat(b0=1 << i) for i in range(6)]
@@ -4227,6 +4230,400 @@ class TestHeuristicSearch(unittest.TestCase):
             best = search.autotune()
         self.assertEqual(ScriptedGeneration(()).flatten(best), flat(b0=16))
         self.assertEqual(len(run.rereads[-1]), 3)
+
+    def test_the_confirmation_reads_nothing_once_the_time_budget_is_spent(self):
+        """The confirmation's rounds are timing work that
+        ``autotune_budget_seconds`` covers. The time budget is asked before
+        each round, and once it is spent the search returns its incumbent
+        without a further reading, as the single-pass verification of the
+        other searches returns their best there: a round that was read
+        before confirms nothing by itself, but an incumbent that failed in
+        it is not returned. A search that ended on its budget of timed
+        configs, with time left, still confirms."""
+
+        def first(values: list[object]) -> float:
+            return {8: 1.0, 16: 1.005, 32: 1.008}.get(cast("int", values[B0]), 2.0)
+
+        def searched(
+            rounds_within_the_time: int | None, fails: bool = False
+        ) -> tuple[list[object], list[int], list[int]]:
+            # The finalists of each confirmation round, and the rounds read
+            # at each question about the time budget.
+            confirmed: list[int] = []
+            asked: list[int] = []
+            reread = HeuristicSearch._reread
+
+            def beside(values: list[object]) -> float:
+                # As in the test above: the incumbent holds during the
+                # search, and the confirmation's median picks 16.
+                if fails and confirmed and values == flat():
+                    # the incumbent errors when it is confirmed
+                    return math.inf
+                return {8: 1.0, 16: 0.995, 32: 1.02}.get(cast("int", values[B0]), 2.0)
+
+            def counted(
+                self: HeuristicSearch, members: list[PopulationMember], desc: str
+            ) -> list[float]:
+                if desc == "Confirming":
+                    confirmed.append(len(members))
+                return reread(self, members, desc)
+
+            def spent(self: HeuristicSearch) -> bool:
+                asked.append(len(confirmed))
+                # (not before the seeds, which ask ahead of their batch)
+                return (
+                    rounds_within_the_time is not None
+                    and bool(run.batches)
+                    and len(confirmed) >= rounds_within_the_time
+                )
+
+            with (
+                scripted(
+                    first,
+                    seeds=[flat(), flat(b0=16), flat(b0=32)],
+                    reread=beside,
+                    max_trials=3,
+                    seed_trials=3,
+                ) as (search, run),
+                patch.object(
+                    HeuristicSearch, "_reread", autospec=True, side_effect=counted
+                ),
+                patch.object(
+                    HeuristicSearch,
+                    "_autotune_budget_exceeded_across_ranks",
+                    autospec=True,
+                    side_effect=spent,
+                ),
+            ):
+                best = ScriptedGeneration(()).flatten(search.autotune())
+                # (the budget of timed configs ended every one of them)
+                self.assertEqual(search.stopped_because, "budget")
+            return best, confirmed, asked
+
+        # Time left: both rounds, each asked for, and the median's pick.
+        best, confirmed, asked = searched(None)
+        self.assertEqual(best, flat(b0=16))
+        self.assertEqual(confirmed, [3, 3])
+        self.assertEqual(asked, [0, 0, 1])
+        # Spent before the first round: the incumbent, and no reading.
+        best, confirmed, asked = searched(0)
+        self.assertEqual(best, flat())
+        self.assertEqual(confirmed, [])
+        self.assertEqual(asked, [0, 0])
+        # Spent before the second: the round that was read decides nothing.
+        best, confirmed, asked = searched(1)
+        self.assertEqual(best, flat())
+        self.assertEqual(confirmed, [3])
+        self.assertEqual(asked, [0, 0, 1])
+        # Unless the incumbent failed in it: the fastest config that stands.
+        best, confirmed, asked = searched(1, fails=True)
+        self.assertEqual(best, flat(b0=16))
+        self.assertEqual(confirmed, [3])
+
+    def test_the_ranks_of_a_process_group_confirm_together(self):
+        """A confirmation round is a re-timing that the ranks of a process
+        group make together, so they agree on whether to read it: before
+        each round the ranks gather their answers about the time budget,
+        for every kernel, and no rank reads a round once the budget is
+        spent on one of them. (The stages' question about the time budget
+        gathers the answers only for a kernel with the CuTe flash search
+        surface: here each rank would read its own clock.)"""
+
+        def first(values: list[object]) -> float:
+            return {8: 1.0, 16: 1.005, 32: 1.008}.get(cast("int", values[B0]), 2.0)
+
+        def beside(values: list[object]) -> float:
+            return {8: 1.0, 16: 0.995, 32: 1.02}.get(cast("int", values[B0]), 2.0)
+
+        def searched(
+            rounds_of_the_peer: int | None, group: str | None = "ranks"
+        ) -> tuple[list[object], list[int], list[tuple[bool, str | None]]]:
+            # The finalists of each confirmation round, and what was
+            # gathered: this rank's answer and the group asked.
+            confirmed: list[int] = []
+            gathered: list[tuple[bool, str | None]] = []
+            reread = HeuristicSearch._reread
+
+            def counted(
+                self: HeuristicSearch, members: list[PopulationMember], desc: str
+            ) -> list[float]:
+                if desc == "Confirming":
+                    confirmed.append(len(members))
+                return reread(self, members, desc)
+
+            def gather(answer: bool, process_group_name: str | None = None) -> list:
+                gathered.append((answer, process_group_name))
+                if process_group_name is None:
+                    return [answer]
+                # (the other rank: out of time after that many rounds)
+                peer = (
+                    rounds_of_the_peer is not None
+                    and len(confirmed) >= rounds_of_the_peer
+                )
+                return [answer, peer]
+
+            with (
+                scripted(
+                    first,
+                    seeds=[flat(), flat(b0=16), flat(b0=32)],
+                    reread=beside,
+                    max_trials=3,
+                    seed_trials=3,
+                ) as (search, run),
+                patch.object(
+                    HeuristicSearch, "_reread", autospec=True, side_effect=counted
+                ),
+                # This rank has time left at every question.
+                patch.object(
+                    HeuristicSearch,
+                    "_autotune_budget_exceeded_across_ranks",
+                    autospec=True,
+                    return_value=False,
+                ),
+                patch.object(heuristic_search, "all_gather_object", side_effect=gather),
+            ):
+                search.kernel.env.process_group_name = group
+                best = ScriptedGeneration(()).flatten(search.autotune())
+            return best, confirmed, gathered
+
+        # Every rank has time: both rounds, each agreed on, and the pick.
+        best, confirmed, gathered = searched(None)
+        self.assertEqual(best, flat(b0=16))
+        self.assertEqual(confirmed, [3, 3])
+        # (only the confirmation gathers: the seeds asked before it)
+        self.assertEqual(gathered, [(False, "ranks")] * 2)
+        # Another rank is out of time before the first round: this one
+        # reads none either, and returns its incumbent.
+        best, confirmed, gathered = searched(0)
+        self.assertEqual(best, flat())
+        self.assertEqual(confirmed, [])
+        self.assertEqual(gathered, [(False, "ranks")])
+        # And before the second: no rank reads it.
+        best, confirmed, gathered = searched(1)
+        self.assertEqual(best, flat())
+        self.assertEqual(confirmed, [3])
+        self.assertEqual(gathered, [(False, "ranks")] * 2)
+        # Outside a group the answer is this process's.
+        best, confirmed, gathered = searched(0, group=None)
+        self.assertEqual(best, flat(b0=16))
+        self.assertEqual(confirmed, [3, 3])
+        self.assertEqual(gathered, [(False, None)] * 2)
+
+    def test_a_spent_time_budget_leaves_the_search_its_first_batch(self):
+        """The time budget ends the seeds once the provider attempted one
+        of them, or a config ran, and not before. A search whose time
+        budget is spent ahead of its first batch still hands that to the
+        provider, which attempts a few of its configs while nothing was
+        measured (a ``skipped`` config here is one it left out), as it
+        does for a batch that the time runs out in; and it hands over the
+        seeds after a batch of which the user's filter dropped every
+        config. So the search returns the first of its seeds that runs,
+        the user's ahead of the compiler's, where it took no seed and went
+        to its recovery (the untuned config, one batch of random configs):
+        a kernel whose filter drops those and admits a seed ended in
+        ``NoConfigFound``. Where no seed that was attempted runs, the
+        search goes to that recovery, as it did."""
+        user = [flat(b0=16, warps=8), flat(b0=32, warps=8)]
+        compiler = [flat(b0=1), flat(b0=2), flat(b0=4)]
+        # (the order the search takes the compiler's seeds in)
+        order = list(most_different_first(compiler))
+        draws = [flat(b0=16), flat(b0=32)]
+
+        def searched(
+            group: bool = False, **kwargs: Any
+        ) -> tuple[Run, list[object] | type[Exception]]:
+            with (
+                scripted(
+                    kwargs.pop("perf_of", bowl),
+                    **{
+                        "seeds": compiler,
+                        "draws": draws,
+                        "restart_batch": 2,
+                        "max_trials": 20,
+                        **kwargs,
+                    },
+                ) as (search, run),
+                patch.object(
+                    HeuristicSearch,
+                    "_autotune_budget_exceeded_across_ranks",
+                    autospec=True,
+                    return_value=True,
+                ),
+            ):
+                if group:
+                    search.kernel.env.process_group_name = "ranks"
+                try:
+                    return run, ScriptedGeneration(()).flatten(search.autotune())
+                except (NoConfigFound, ScriptedCompileError) as error:
+                    return run, type(error)
+
+        # The filter admits one seed of the user's: it is timed once, in
+        # the first batch, and returned without a further reading (the
+        # confirmation is past the time budget too).
+        run, best = searched(
+            user_seeds=user[:1], filtered=lambda values: values != user[0]
+        )
+        self.assertEqual(best, user[0])
+        self.assertEqual(run.batches, ["Initial population"])
+        self.assertEqual(run.batch_sizes, [4])
+        self.assertEqual(run.timed, user[:1])
+        self.assertEqual(run.rereads, [])
+        # It admits one seed of the compiler's, of a kernel without a
+        # user's: that one, where the recovery found no config.
+        run, best = searched(filtered=lambda values: values != compiler[0])
+        self.assertEqual(best, compiler[0])
+        self.assertEqual(run.batches, ["Initial population"])
+        self.assertEqual(run.timed, compiler[:1])
+        # The provider stops at the first config that runs: the user's
+        # first seed that does, ahead of the compiler's.
+        run, best = searched(
+            user_seeds=user,
+            perf_of=lambda values: math.inf if values == user[0] else bowl(values),
+            skipped=lambda values: values in compiler,
+        )
+        self.assertEqual(best, user[1])
+        self.assertEqual(run.batches, ["Initial population"])
+        self.assertEqual(run.timed, user)
+        # Without a user's seed, the compiler's first.
+        run, best = searched(skipped=lambda values: values in order[1:])
+        self.assertEqual(best, order[0])
+        self.assertEqual(run.batches, ["Initial population"])
+        self.assertEqual(run.timed, order[:1])
+        # As for the ranks of a process group, which take the batch
+        # whatever their own clocks say.
+        run, best = searched(group=True, skipped=lambda values: values in order[1:])
+        self.assertEqual(best, order[0])
+        self.assertEqual(run.batches, ["Initial population"])
+        # The budget of timed configs cuts the first batch as it cuts any.
+        run, best = searched(user_seeds=user, max_trials=1)
+        self.assertEqual(best, user[0])
+        self.assertEqual(run.batch_sizes, [1])
+        self.assertEqual(run.timed, user[:1])
+        # The seeds end with the batch of which the provider attempted a
+        # config: one that waits for the slot which a config the filter
+        # dropped left is not taken.
+        run, best = searched(seed_trials=2, filtered=lambda values: values == order[0])
+        self.assertEqual(best, order[1])
+        self.assertEqual(run.batches, ["Initial population"])
+        self.assertEqual(run.batch_sizes, [2])
+        self.assertEqual(run.timed, order[1:2])
+        # Also where the backend declined that config, which costs no
+        # trial: the provider spent an attempt on it. (Nothing of the
+        # recovery runs here, and the seed that waits is not taken.)
+        run, best = searched(
+            seed_trials=2,
+            declined=lambda values: values in order[:2],
+            filtered=lambda values: values in draws,
+            perf_of=lambda values: math.inf if values == flat() else bowl(values),
+        )
+        self.assertIs(best, ScriptedCompileError)
+        self.assertEqual(run.batches, RECOVERY_BEGUN)
+        self.assertEqual(run.declined, order[:2])
+        self.assertEqual(run.timed, [flat()])
+        # The provider attempted no config of a batch of which the filter
+        # dropped every one: the seeds go on behind it (and behind its
+        # recovery, whose configs the filter drops too) to the one the
+        # filter admits.
+        run, best = searched(seed_trials=2, filtered=lambda values: values != order[2])
+        self.assertEqual(best, order[2])
+        self.assertEqual(run.batches, [*RECOVERY_BEGUN, "Seeds"])
+        self.assertEqual(run.batch_sizes, [2, 1, 2, 1])
+        self.assertEqual(run.timed, order[2:])
+        # And behind a recovery whose untuned config was attempted and did
+        # not run: the time budget ends the seeds by the seeds' attempts.
+        run, best = searched(
+            seed_trials=2,
+            filtered=lambda values: values in [*order[:2], *draws],
+            perf_of=lambda values: math.inf if values == flat() else bowl(values),
+        )
+        self.assertEqual(best, order[2])
+        self.assertEqual(run.batches, [*RECOVERY_BEGUN, "Seeds"])
+        self.assertEqual(run.timed, [flat(), order[2]])
+        # Not behind one whose untuned config ran: the search has a
+        # reading, and the provider would attempt no further seed.
+        run, best = searched(seed_trials=2, filtered=lambda values: values in order[:2])
+        self.assertEqual(best, flat())
+        self.assertEqual(run.batches, ["Initial population", "Untuned config"])
+        self.assertEqual(run.timed, [flat()])
+        # The seeds that wait take what the allowance has left, as in a
+        # search with time: a recovery whose trials used it up leaves them
+        # none.
+        run, best = searched(
+            seed_trials=2,
+            filtered=lambda values: values in order[:2],
+            perf_of=lambda values: bowl(values) if values == order[2] else math.inf,
+        )
+        self.assertIs(best, ScriptedCompileError)
+        self.assertEqual(run.batches, RECOVERY_BEGUN)
+        self.assertEqual(run.timed, [flat(), *draws])
+        # No seed of the batch runs: the recovery, which draws one batch
+        # past the time budget, and its untuned config where that runs.
+        run, best = searched(
+            perf_of=lambda values: math.inf if values in compiler else bowl(values)
+        )
+        self.assertEqual(best, flat())
+        self.assertEqual(run.batches, ["Initial population", "Untuned config"])
+        self.assertEqual(run.timed, [*order, flat()])
+        run, best = searched(perf_of=lambda values: math.inf)
+        self.assertIs(best, ScriptedCompileError)
+        self.assertEqual(run.batches, RECOVERY_BEGUN)
+        self.assertEqual(run.timed, [*order, flat(), *draws])
+        # And where the filter drops every config, no config.
+        run, best = searched(filtered=lambda values: True)
+        self.assertIs(best, NoConfigFound)
+        self.assertEqual(run.batches, RECOVERY_BEGUN)
+        self.assertEqual(run.timed, [])
+
+    def test_the_search_of_a_followed_kernel_ends_in_the_confirmation_too(self):
+        """This search, named for a kernel that another kernel of its
+        sequence runs right behind (``followed_in_sequence``, helion.inductor's
+        mark), searches it as any other. The mark is read by the final
+        verification of the searches that end in it
+        (``final_rebenchmark_best``: the releasing twin of the fastest
+        finalist, and the band in which the backend's preference decides).
+        This search holds the mark and runs none of that step: it times the
+        same configs in the same batches, reads the same ones again and
+        returns the same one. (Which is why CuTe's default at quick effort
+        leaves such a kernel to LFBOTreeSearch: test_default_autotuner.py.)"""
+        verification = (
+            "_finalize",
+            "final_rebenchmark_best",
+            "_releasing_twins",
+            "_select_finalist",
+            "_prefer_backend_preference_within_tolerance",
+        )
+
+        def searched(followed: bool) -> tuple[Run, list[object]]:
+            with (
+                followed_in_sequence(followed),
+                scripted(bowl, seeds=[flat(), flat(b0=16)], max_trials=20) as (
+                    search,
+                    run,
+                ),
+                contextlib.ExitStack() as stack,
+            ):
+                steps = [
+                    stack.enter_context(
+                        patch.object(HeuristicSearch, name, autospec=True)
+                    )
+                    for name in verification
+                ]
+                best = search.autotune()
+                self.assertIs(search._followed_in_sequence, followed)
+                for step in steps:
+                    step.assert_not_called()
+            return run, ScriptedGeneration(()).flatten(best)
+
+        (marked, kept), (plain, expected) = searched(True), searched(False)
+        self.assertEqual(kept, expected)
+        self.assertEqual(marked.timed, plain.timed)
+        self.assertEqual(marked.stages, plain.stages)
+        self.assertEqual(marked.batches, plain.batches)
+        self.assertEqual(marked.batch_sizes, plain.batch_sizes)
+        self.assertEqual(marked.rereads, plain.rereads)
+        # (a search that did something: its confirmation among the re-timings)
+        self.assertEqual(len(plain.timed), 20)
+        self.assertEqual(len(plain.rereads[-1]), 3)
 
 
 # The flat coordinates of a scripted kernel with two loops that a config lays
