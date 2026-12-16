@@ -650,6 +650,13 @@ def test_search_configs_open_the_hint_forms() -> None:
         # The flat layout holds neither knob, and the round trip is stable.
         assert not set(_BOTH) & set(spec._flat_fields())
         assert generation.flatten(decoded) == flat
+        # Configs read from Python can use a tuple for the same per-load values.
+        tuple_donor = helion.Config.from_dict(
+            decoded.config
+            | {"load_eviction_policies": tuple(decoded["load_eviction_policies"])}
+        )
+        transferred = generation.transfer_seed(tuple_donor)
+        assert transferred is not None and transferred[1] == decoded
         # A config without a policy decodes without either.
         plain = generation.unflatten(generation.flatten(policy_config(bound, ["", ""])))
         assert not set(_BOTH) & set(plain.config)
