@@ -334,6 +334,115 @@ def unwrap_terminal_transpose_2d(
     return node, False
 
 
+def _colvec_row_reduce_stores_valid(
+    graphs: Sequence[GraphInfo],
+    mma_node: torch.fx.Node,
+    analyzed_stores: Sequence[tuple[torch.fx.Node, Tcgen05UnaryEpilogueChain]],
+) -> bool:
+    """Verify every ``colvec_row_reduce`` leaf in ``analyzed_stores`` is
+    read-only, exclusively consumed by the fused store chains, and positioned
+    after the matmul K-loop in its owning root graph.
+
+    Requiring post-loop position ensures ``_emit_mma_pipeline`` can suppress
+    the load and reduction nodes at the exact moment the owning matmul commits
+    to tcgen05 (never prematurely before a quiet decline).
+    """
+    rr_leaves = [
+        leaf
+        for _sn, chain in analyzed_stores
+        for leaf in chain.auxiliary_tensor_loads
+        if leaf.colvec_row_reduce_node is not None
+    ]
+    if not rr_leaves:
+        return True
+
+    mma_graph_id = next(
+        (gi.graph_id for gi in graphs if gi.graph is mma_node.graph), None
+    )
+    if mma_graph_id is None:
+        return False
+
+    env = CompileEnvironment.current()
+    store_nodes = {sn for sn, _ in analyzed_stores}
+    # Collect every node on a backwards path from the fused store nodes inside
+    # the store graph(s); any user of a colvec_row_reduce node outside this set
+    # (or an output node) escapes the fused epilogue.
+    chain_ancestors: set[torch.fx.Node] = set()
+    work = list(store_nodes)
+    while work:
+        cur = work.pop()
+        if cur in chain_ancestors:
+            continue
+        chain_ancestors.add(cur)
+        for inp in cur.all_input_nodes:
+            if inp.graph is cur.graph and inp not in chain_ancestors:
+                work.append(inp)
+
+    pos_by_graph: dict[torch.fx.Graph, tuple[int, dict[torch.fx.Node, int]]] = {}
+    for leaf in rr_leaves:
+        rr_node = leaf.colvec_row_reduce_node
+        assert rr_node is not None
+        rr_graph = rr_node.graph
+        if rr_graph not in pos_by_graph:
+            g_nodes = list(rr_graph.nodes)
+            loop_pos = next(
+                (
+                    idx
+                    for idx, gn in enumerate(g_nodes)
+                    if gn.op == "call_function"
+                    and _tracing_ops.is_for_loop_target(gn.target)
+                    and gn.args
+                    and gn.args[0] == mma_graph_id
+                ),
+                -1,
+            )
+            pos_by_graph[rr_graph] = (
+                loop_pos,
+                {gn: idx for idx, gn in enumerate(g_nodes)},
+            )
+        loop_pos, node_pos = pos_by_graph[rr_graph]
+        if (
+            loop_pos < 0
+            or leaf.load_node.graph is not rr_graph
+            or node_pos.get(leaf.load_node, -1) <= loop_pos
+            or node_pos.get(rr_node, -1) <= loop_pos
+        ):
+            return False
+        if not host_load_is_readonly(leaf.load_node, env, graphs, allow_unbound=True):
+            return False
+        seen: set[torch.fx.Node] = set()
+        stack = list(rr_node.users)
+        if not stack:
+            return False
+        while stack:
+            u = stack.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            if u in store_nodes:
+                continue
+            if u not in chain_ancestors or u.op == "output":
+                return False
+            if not u.users:
+                return False
+            stack.extend(u.users)
+        cur_arg: object = rr_node.args[0] if rr_node.args else None
+        allowed_chain = {rr_node}
+        while (
+            isinstance(cur_arg, torch.fx.Node)
+            and cur_arg is not leaf.load_node
+            and cur_arg.graph is rr_node.graph
+            and len(cur_arg.users) == 1
+        ):
+            allowed_chain.add(cur_arg)
+            cur_arg = cur_arg.args[0] if cur_arg.args else None
+        if cur_arg is not leaf.load_node or not all(
+            u in allowed_chain for u in leaf.load_node.users
+        ):
+            return False
+    return True
+
+
 def analyze_tcgen05_matmul_store_chains(
     graphs: Sequence[GraphInfo],
     matmul_fx_node: torch.fx.Node,
@@ -397,17 +506,22 @@ def analyze_tcgen05_matmul_store_chains(
             analyzed_stores.append((store_node, chain))
     if not analyzed_stores:
         return None
-    if not adopt_aux_only:
-        return tuple(analyzed_stores)
-    return (
-        *analyzed_stores,
-        *tcgen05_aux_only_epilogue_stores(
-            graphs,
-            matmul_fx_node,
-            [store for store, _chain in analyzed_stores],
-            prove_reorder=prove_aux_only_reorder,
-        ),
+    result: tuple[tuple[torch.fx.Node, Tcgen05UnaryEpilogueChain], ...] = (
+        tuple(analyzed_stores)
+        if not adopt_aux_only
+        else (
+            *analyzed_stores,
+            *tcgen05_aux_only_epilogue_stores(
+                graphs,
+                matmul_fx_node,
+                [store for store, _chain in analyzed_stores],
+                prove_reorder=prove_aux_only_reorder,
+            ),
+        )
     )
+    if not _colvec_row_reduce_stores_valid(graphs, matmul_fx_node, result):
+        return None
+    return result
 
 
 def tcgen05_aux_only_epilogue_stores(

@@ -496,6 +496,12 @@ def analyze_pipeline_smem_facts(
     for cur_chain, leaf in chain_leaf_pairs:
         if leaf.broadcast_axis is None and not fp8:
             continue
+        if leaf.colvec_row_reduce is not None:
+            # Small 2-D [M, P] FP32 auxiliary row reductions read directly in
+            # registers with zero SMEM staging.
+            if not allow_broadcasts:
+                return None
+            continue
         allowed_dtypes = (
             (torch.float16, torch.bfloat16, torch.float32)
             if (

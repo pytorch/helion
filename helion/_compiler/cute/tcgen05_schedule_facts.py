@@ -270,6 +270,15 @@ def analyze_native_gemm(
     state = env.config_spec._cute_tcgen05_config
     shape = state.matmul_compile_time_static_extents
     axes = state.matmul_block_ids
+    # Local imports avoid a circular import through
+    # tcgen05_config -> one_cta_pipeline -> tcgen05_schedule_facts -> device_ir.
+    from .materialized_fission import MaterializedFissionPlan
+    from .materialized_fission_codegen import stage1_graphs_and_reduction_block_ids
+
+    fission = cute_env_state(env).fission_plan
+    is_row_stats_fission = isinstance(fission, MaterializedFissionPlan) and bool(
+        fission.row_stats_region_indices
+    )
     if (
         not state.search_enabled
         or device_ir.host_function is None
@@ -279,17 +288,32 @@ def analyze_native_gemm(
         or axes is None
         or not state.matmul_operands_tma_provable
         or state.materialized_matmul_block_ids
-        or len(device_ir.root_ids) != 1
-        or env.config_spec.reduction_block_ids - {axes[2]}
     ):
         return None
+    if is_row_stats_fission:
+        assert fission is not None
+        stage1 = stage1_graphs_and_reduction_block_ids(device_ir, fission)
+        if stage1 is None:
+            return None
+        target_graphs, stage1_red_bids = stage1
+        if stage1_red_bids - {axes[2]}:
+            return None
+        owns_output_ring = True
+    else:
+        if len(device_ir.root_ids) != 1 or env.config_spec.reduction_block_ids - {
+            axes[2]
+        }:
+            return None
+        target_graphs = device_ir.graphs
+        owns_output_ring = fission is None
     return _analyze_native_gemm_in(
         env,
         device_ir,
-        device_ir.graphs,
+        target_graphs,
         cast("tuple[int, int, int]", shape),
         axes,
-        owns_output_ring=cute_env_state(env).fission_plan is None,
+        owns_output_ring=owns_output_ring,
+        allow_swapped_grid=is_row_stats_fission,
     )
 
 
@@ -325,6 +349,7 @@ def _analyze_native_gemm_in(
     axes: tuple[int, int, int],
     *,
     owns_output_ring: bool,
+    allow_swapped_grid: bool = False,
 ) -> NativeGemm | None:
     """The native GEMM of ``graphs`` (its one MMA node), ``owns_output_ring``
     false where the launch shares a materialized chain's outputs."""
@@ -373,19 +398,21 @@ def _analyze_native_gemm_in(
             stack.enter_context(env)
         stack.enter_context(host)
         candidate = analyze_cute_mma_node(node, device_ir=device_ir)
-        if (
-            candidate is None
-            or (
-                candidate.requires_accumulator_seed
-                and not (
-                    k_parts_anchor is not None
-                    and candidate.k_parts is not None
-                    and candidate.k_parts.anchor_dot is node
-                )
+        if candidate is None or (
+            candidate.requires_accumulator_seed
+            and not (
+                k_parts_anchor is not None
+                and candidate.k_parts is not None
+                and candidate.k_parts.anchor_dot is node
             )
-            or candidate.operands.output_block_ids
-            not in {tuple(ids) for ids in device_ir.grid_block_ids}
         ):
+            return None
+        grid_key = (
+            candidate.operands.grid_block_ids
+            if allow_swapped_grid
+            else candidate.operands.output_block_ids
+        )
+        if grid_key not in {tuple(ids) for ids in device_ir.grid_block_ids}:
             return None
         if (
             k_parts_anchor is not None

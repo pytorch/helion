@@ -31,6 +31,7 @@ from ..compile_environment import CompileEnvironment
 from ..device_ir import KernelPhase
 from ..device_ir import RootGraphInfo
 from ..host_function import HostFunction
+from ..inductor_lowering import ReductionLowering
 from ..output_header import get_needed_import_lines
 from .host_zero_fills import lower_host_zero_fills
 from .phase_load_policies import project_load_policies
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ...runtime.config import Config
+    from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from .materialized_fission import MaterializedFissionPlan
     from .tcgen05.merged_phase_sync import MergedPhaseSyncPlan
@@ -147,6 +149,75 @@ def project_flat_stage_pid(config: Config) -> None:
     config.config.pop("maxnreg", None)
 
 
+def _restore_row_stats_stage0_seed(
+    result: Config, state: CuteTcgen05Config | None
+) -> None:
+    """Restore ``row_stats_reduction_seed``'s Stage-0 vector width and thread
+    count when ``ConfigGeneration.flatten -> unflatten`` stripped them to
+    unsearched defaults (``1`` / ``0`` or absent), clamping cleanly against any
+    explicit rolled ``reduction_loops`` value."""
+    tc_state = (
+        state
+        if state is not None
+        else CompileEnvironment.current().config_spec._cute_tcgen05_config
+    )
+    red_seed = tc_state.row_stats_reduction_seed
+    if red_seed is None:
+        return
+    (
+        rl_len,
+        rl_idx,
+        nt_len,
+        nt_idx,
+        seed_threads,
+        vw_len,
+        vw_idx,
+        seed_vec,
+        _seed_rl,
+    ) = red_seed
+    rls = result.config.get("reduction_loops")
+    cur_rl = (
+        rls[rl_idx]
+        if (isinstance(rls, list) and len(rls) == rl_len and 0 <= rl_idx < rl_len)
+        else None
+    )
+    eff_vec = seed_vec
+    if isinstance(cur_rl, int) and cur_rl > 0 and cur_rl % eff_vec != 0:
+        eff_vec = 1
+    if vw_idx >= 0 and eff_vec > 1:
+        raw_vw = result.config.get("cute_vector_widths")
+        if raw_vw is None:
+            vw_list = [1] * vw_len
+            vw_list[vw_idx] = eff_vec
+            result.config["cute_vector_widths"] = vw_list
+        elif isinstance(raw_vw, list) and len(raw_vw) == vw_len and raw_vw[vw_idx] == 1:
+            vw_list = list(raw_vw)
+            vw_list[vw_idx] = eff_vec
+            result.config["cute_vector_widths"] = vw_list
+    if nt_idx >= 0 and seed_threads > 0:
+        eff_threads = seed_threads
+        if isinstance(cur_rl, int) and cur_rl > 0:
+            eff_threads = min(eff_threads, max(1, cur_rl // eff_vec))
+            while eff_threads > 32 and cur_rl % (eff_threads * eff_vec) != 0:
+                eff_threads //= 2
+            if cur_rl % (eff_threads * eff_vec) != 0:
+                eff_threads = 0
+        if eff_threads > 0:
+            raw_nt = result.config.get("num_threads")
+            if raw_nt is None:
+                nt_list = [0] * nt_len
+                nt_list[nt_idx] = eff_threads
+                result.config["num_threads"] = nt_list
+            elif (
+                isinstance(raw_nt, list)
+                and len(raw_nt) == nt_len
+                and raw_nt[nt_idx] == 0
+            ):
+                nt_list = list(raw_nt)
+                nt_list[nt_idx] = eff_threads
+                result.config["num_threads"] = nt_list
+
+
 def _stage_config(
     config: Config,
     plan: MaterializedFissionPlan,
@@ -178,7 +249,10 @@ def _stage_config(
                     )
                 _normalize_mma_dag_owned_fields(spec, config.config)
     pointwise = stage_index in plan.pointwise_region_indices
-    project_ffi = pointwise and config.get(TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY) is True
+    row_stats = stage_index in plan.row_stats_region_indices
+    project_ffi = (pointwise or row_stats) and (
+        config.get(TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY) is True
+    )
     has_region_stages = any(
         key in config.config
         for key in (
@@ -215,6 +289,7 @@ def _stage_config(
     gemm_launch = stage_index in positions
     if (
         not gemm_launch
+        and not row_stats
         and "cute_pointwise_pid_type" not in config.config
         and not project_ffi
         and not has_region_stages
@@ -285,8 +360,12 @@ def _stage_config(
     # This option belongs to the bundle, not either emitted stage. In
     # particular, the native consumer keeps its original scheduling config.
     pid_type = result.config.pop("cute_pointwise_pid_type", "inherit")
-    if pointwise and pid_type == "flat":
+    if row_stats or (pointwise and pid_type == "flat"):
         project_flat_stage_pid(result)
+    if row_stats and result.get("tcgen05_tile_n", 0) != 0:
+        result.config["tcgen05_tile_n"] = 0
+    if row_stats:
+        _restore_row_stats_stage0_seed(result, state)
     if project_ffi:
         result.config[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY] = False
     return result
@@ -320,6 +399,51 @@ def _region_graph_ids(
                 assert isinstance(child, int)
                 pending.append(child)
     return frozenset(result)
+
+
+def stage1_graphs_and_reduction_block_ids(
+    device_ir: DeviceIR,
+    plan: MaterializedFissionPlan,
+) -> tuple[list[GraphInfo], set[int]] | None:
+    """Return ``(stage1_graphs, stage1_reduction_block_ids)`` for the single
+    non-row-stats consumer stage of a ``row_stats_fission`` plan, or ``None``."""
+    row_stats_roots = set(plan.row_stats_region_indices)
+    stage1_roots = [
+        root_gid
+        for idx, root_gid in enumerate(device_ir.root_ids)
+        if idx not in row_stats_roots
+    ]
+    if len(stage1_roots) != 1:
+        return None
+    stage1_gids = _region_graph_ids(device_ir.graphs, stage1_roots[0])
+    target_graphs = [g for g in device_ir.graphs if g.graph_id in stage1_gids]
+    stage1_red_bids = {
+        lw.block_index
+        for gi in target_graphs
+        for n in gi.graph.nodes
+        if isinstance((lw := n.meta.get("lowering")), ReductionLowering)
+        and lw.block_index is not None
+    }
+    return target_graphs, stage1_red_bids
+
+
+def is_single_consumer_row_stats_fission(
+    device_ir: DeviceIR | None,
+    plan: MaterializedFissionPlan | None,
+    *,
+    graph: torch.fx.Graph | None = None,
+) -> bool:
+    """Whether ``device_ir`` is a ``row_stats_fission`` plan with one
+    separately-launched Stage-1 consumer root (and optionally whether ``graph``
+    belongs to that Stage-1 root)."""
+    if device_ir is None or plan is None or not plan.row_stats_region_indices:
+        return False
+    stage1 = stage1_graphs_and_reduction_block_ids(device_ir, plan)
+    if stage1 is None:
+        return False
+    if graph is None:
+        return True
+    return any(g.graph is graph for g in stage1[0])
 
 
 def _empty_graph(graph_id: int) -> RootGraphInfo:

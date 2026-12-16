@@ -86,6 +86,7 @@ def plan_bound_kernel(
     ):
         from .materialize_operand import plan_operand_materialization
         from .materialized_fission import plan_materialized_fission
+        from .row_stats_fission import plan_row_stats_fission
 
         env = bound.env
         env_state = cute_env_state(env)
@@ -101,6 +102,8 @@ def plan_bound_kernel(
                 env_state.fission_plan = plan_materialized_fission(
                     bound.kernel, args, env
                 )
+            if env_state.fission_plan is None:
+                env_state.fission_plan = plan_row_stats_fission(bound.kernel, args, env)
 
 
 def record_host_structural_facts(

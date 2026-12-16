@@ -2813,8 +2813,15 @@ class CuteBackend(Backend):
         from .tcgen05.row_reduction import TCGEN05_2D_SINK_OWNER_KEY
 
         cute_state = cg.device_function.cute_state
-        if node in cute_state.tcgen05.prologue_suppressed_nodes:
-            if node.op == "call_function" and node.target is _tracing_ops._if:
+        if (
+            node in cute_state.tcgen05.prologue_suppressed_nodes
+            or node in cute_state.tcgen05.colvec_row_reduce_suppressed_root_nodes
+        ):
+            if (
+                node in cute_state.tcgen05.prologue_suppressed_nodes
+                and node.op == "call_function"
+                and node.target is _tracing_ops._if
+            ):
                 return []
             return expr_from_string("cutlass.Float32(0.0)")
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
