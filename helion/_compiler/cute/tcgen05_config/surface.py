@@ -86,6 +86,7 @@ from ..strategies import Tcgen05PersistenceModel
 from ..strategies import Tcgen05Strategy
 from ..strategies import derive_persistence_model_from_pid_type
 from ..tcgen05.tmem_a_xform import tmem_a_prologue_eligible
+from ..tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CHOICES
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
@@ -918,17 +919,42 @@ def dense_swap_ab_search_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
+def side_k_stats_cache_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether ``tcgen05_a_side_k_stats_cache`` is offered on the search surface:
+    an unbatched, non-grouped read-only SMEM side K-reduction with static N
+    spanning multiple N tiles (at least 2 tiles of the narrowest 128-col MMA)."""
+    if (
+        not state.a_side_k_reduction
+        or state.a_side_k_reduction_with_prologue
+        or state.prologue_is_batched
+        or state.matmul_has_leading_passthrough
+        or state.matmul_rhs_is_grouped
+        or state.grouped_worklist_smem_facts is not None
+    ):
+        return False
+    ext = state.matmul_compile_time_static_extents
+    return ext is not None and isinstance(ext[1], int) and ext[1] > 128
+
+
 def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     """``tcgen05_fallback_cluster`` on the search surface (beside a
     searched ``tcgen05_cluster_n=2``): an unbatched GEMM without an operand
-    prologue (operand prologues require ``tcgen05_fallback_cluster=False``)
-    whose analyzed stores (adopted aux-only stores included) load no
-    non-broadcast auxiliary tensor (plain epilogue, or 1-D broadcast SIMT
-    auxiliary loads such as bias/scale); ``repair._normalize_fallback_cluster``
-    keeps it on the 4-CTA pair cluster of the persistent pipelines only."""
+    prologue — or an SMEM side K-reduction (``a_side_k_reduction``, excluding
+    paired-K and dual-AB prologues) — whose analyzed stores (adopted aux-only
+    stores included) load no non-broadcast auxiliary tensor (plain epilogue,
+    or 1-D broadcast SIMT auxiliary loads such as bias/scale);
+    ``repair._normalize_fallback_cluster`` keeps it on the 4-CTA pair cluster
+    of the persistent pipelines only."""
     return (
         not state.matmul_has_leading_passthrough
-        and not state.prologue_active
+        and (
+            not state.prologue_active
+            or (
+                state.a_side_k_reduction
+                and not state.prologue_paired_k
+                and state.prologue_side != "AB"
+            )
+        )
         and state.grouped_worklist_smem_facts is None
         and (
             not state.non_broadcast_aux_kernel_detected
@@ -2057,6 +2083,8 @@ def optional_fragments(
             fragments[TCGEN05_A_SOURCE_CONFIG_KEY] = EnumFragment(
                 TCGEN05_A_SOURCE_CHOICES
             )
+    if not for_search or side_k_stats_cache_search_enabled(state):
+        fragments[TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.member_major_offered:
         # A members loop that stacks its members into one MMA may run
         # member-major tiles instead (``CuteTcgen05Config.member_major_tiles``).

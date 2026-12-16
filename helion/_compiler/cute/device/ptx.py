@@ -1550,6 +1550,55 @@ ld_relaxed_gpu_u32 = ptx_op(
     ),
 )
 
+st_release_gpu_u32 = ptx_op(
+    "st_release_gpu_u32",
+    "st.release.gpu.global.u32 [$0], $1;",
+    (cutlass.Int64, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.release.gpu`` of a u32 to the address (publishes this CTA's "
+        "earlier global writes to peers that acquire this flag)."
+    ),
+)
+
+st_relaxed_gpu_u32 = ptx_op(
+    "st_relaxed_gpu_u32",
+    "st.relaxed.gpu.global.u32 [$0], $1;",
+    (cutlass.Int64, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.relaxed.gpu`` of a u32 to the address (resets a self-resetting "
+        "synchronization word after every peer has arrived)."
+    ),
+)
+
+ld_relaxed_gpu_f32 = ptx_op(
+    "ld_relaxed_gpu_f32",
+    "ld.relaxed.gpu.global.f32 $0, [$1];",
+    (cutlass.Int64,),
+    (cutlass.Float32,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.relaxed.gpu`` of one fp32 at the address (bypasses stale L1 "
+        "after an acquire edge on a peer's published workspace)."
+    ),
+)
+
+st_relaxed_gpu_f32 = ptx_op(
+    "st_relaxed_gpu_f32",
+    "st.relaxed.gpu.global.f32 [$0], $1;",
+    (cutlass.Int64, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.relaxed.gpu`` of one fp32 to the address (writes a workspace "
+        "value published by a subsequent ``st.release.gpu``)."
+    ),
+)
+
 stg_u32_l2 = ptx_op(
     "stg_u32_l2",
     "st.global.L2::cache_hint.u32 [$0], $1, $2;",

@@ -162,6 +162,9 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         # A grouped worklist carries the same guard under its own family.
         "helion_paged_attention",
         "helion_mma_dag_alias",
+        # Scalar Int64 workspace pointer sized from compile-time constants;
+        # imposes no runtime-layout requirement on the GEMM operands.
+        "helion_tcgen05_side_k_stats",
         "helion_small_biased_attention",
         "helion_flash_row_mma",
         "helion_warp_mma_gemm",
@@ -615,6 +618,7 @@ class CuteLaunchDescriptor:
     grouped_static_plans: tuple[dict[str, object], ...]
     split_k_plan: dict[str, object] | None
     merged_sync_plan: dict[str, object] | None
+    side_k_stats_plan: dict[str, object] | None
     fixup_plan: dict[str, object] | None
     chunk_prepare_plan: dict[str, object] | None
     chunk_recurrence_plan: dict[str, object] | None
@@ -685,6 +689,11 @@ class CuteLaunchDescriptor:
                 plans,
                 "helion_tcgen05_merged_sync",
                 "multiple tcgen05 merged-sync wrapper plans",
+            ),
+            side_k_stats_plan=_singleton(
+                plans,
+                "helion_tcgen05_side_k_stats",
+                "multiple tcgen05 side-K stats wrapper plans",
             ),
             fixup_plan=_singleton(
                 plans, "helion_mma_dag_fixup", "multiple mma_dag fixup wrapper plans"

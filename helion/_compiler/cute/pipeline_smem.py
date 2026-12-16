@@ -1013,8 +1013,11 @@ def side_k_extra_smem_bytes(
         n_terms if a_side_k_reduction_with_prologue and not a_source_tmem else 0
     )
     # Round up to 1024 B because ``tcgen05_sD_ptr`` (alignment=1024) follows
-    # ``sStats`` and ``stats_{ready,empty}`` mbarriers in SMEM.
-    return tcgen05_round_up_smem_bytes(cta_m * 4 * sstats_cols + 16 * acc_stages, 1024)
+    # ``sStats``, ``stats_{ready,empty}`` mbarriers, and the 4 B stats-cache
+    # broadcast flag in SMEM.
+    return tcgen05_round_up_smem_bytes(
+        cta_m * 4 * sstats_cols + 16 * acc_stages + 16, 1024
+    )
 
 
 def prologue_extra_smem_bytes(

@@ -1583,7 +1583,11 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             ),
         )
     prologue_bk_raw = bk // 2 if prologue_is_packed_int4 else bk
-    tmem_a_mcast_vmnk = cluster_layout_vmnk if (a_source_tmem and cluster_n > 1) else ""
+    tmem_a_mcast_vmnk = (
+        cluster_layout_vmnk
+        if (a_source_tmem or bool(plan.get("a_side_k_mcast_n"))) and cluster_n > 1
+        else ""
+    )
     a_tma_lines: tuple[str, ...]
     if a_no_tma or lhs_member_idxs is not None:
         a_tma_lines = coop_slice_lines

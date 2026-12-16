@@ -119,6 +119,16 @@ _STREAM_WORKSPACE_PLANS: dict[str, tuple[dict[str, object], tuple[int, int, int]
         },
         (6, 1, 1),
     ),
+    "side_k_stats": (
+        {
+            "kind": "helion_tcgen05_side_k_stats",
+            "slots": 4,
+            "rows_per_slot": 128,
+            "n_posts": 2,
+            "param": "workspace",
+        },
+        (4, 1, 1),
+    ),
 }
 
 
