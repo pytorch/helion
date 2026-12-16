@@ -233,6 +233,13 @@ python benchmarks/run_metal_campaign.py report ~/metal-campaign \
   --findings findings.md --previous-t1 <report_tip dir> --previous-t2 <audit dir>
 ```
 
+To re-time some Track 1 cells and report them with the rest, run them into a
+new directory on the same machine and software stack (`run OUT2 --tracks 1
+--cells t1=...`), then join it: `report OUT --t1-rerun OUT2` takes OUT2's
+cells in place of OUT's same cells (`t1_cells.csv`'s `run_dir` names their
+directory), refuses a directory from another machine or other runtime
+versions, and names its Helion commit in the report.
+
 ### Running part of it
 
 `--tracks 1` runs one track; `--cells t1=softmax:0,gemm:5` times those cells

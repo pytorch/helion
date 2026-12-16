@@ -497,6 +497,268 @@ class TestReduce(unittest.TestCase):
         rows = (tmp / "out" / "t1_cells.csv").read_text().splitlines()
         self.assertEqual(len(rows), 1 + 4)
 
+    def test_a_later_run_replaces_the_cells_it_retimed(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for run, cell, label, ratio in (
+            ("main", "softmax:0", "(2, 8)", 2.0),
+            ("main", "rope:0", "(8192, 1024)", 2.0),
+            ("rerun", "rope:0", "(8192, 1024)", 3.0),
+        ):
+            (tmp / run / "t1" / "time").mkdir(parents=True, exist_ok=True)
+            record = _record(cell, label, {}, ratio)
+            if run == "rerun":
+                record["manifest_version"] = "nightly-17-v4+mlx-compile+llm-5"
+            name = cell.replace(":", "__") + ".json"
+            (tmp / run / "t1" / "time" / name).write_text(json.dumps(record))
+        out = tmp / "out"
+        reduce.main(
+            [
+                "--t1",
+                str(tmp / "main" / "t1"),
+                "--t1-rerun",
+                str(tmp / "rerun" / "t1"),
+                "--out",
+                str(out),
+            ]
+        )
+        with open(out / "t1_cells.csv") as f:
+            rows = {r["cell"]: r for r in csv.DictReader(f)}
+        self.assertEqual(sorted(rows), ["rope:0", "softmax:0"])
+        self.assertEqual(rows["rope:0"]["run_dir"], str(tmp / "rerun" / "t1"))
+        self.assertEqual(float(rows["rope:0"]["mlx_issue"]), 3.0)
+        self.assertEqual(rows["softmax:0"]["run_dir"], "")
+        red = json.loads((out / "reduced.json").read_text())
+        self.assertEqual(
+            red["t1_reruns"],
+            [
+                {
+                    "dir": str(tmp / "rerun" / "t1"),
+                    "cells": ["rope:0"],
+                    "held": ["rope:0"],
+                }
+            ],
+        )
+        # The blocks counted are those of the records the tables take: the
+        # re-timed cell's, not the one it replaced.
+        self.assertEqual(red["blocks"]["blocks"], 12)
+        with self.assertRaises(SystemExit):
+            reduce.main(
+                [
+                    "--t1",
+                    str(tmp / "main" / "t1"),
+                    "--t1-rerun",
+                    str(tmp / "none"),
+                    "--out",
+                    str(out),
+                ]
+            )
+        # A join that re-times some of an operator's cells on a later manifest
+        # and leaves the rest is refused: its MLX bar would mix two arms.
+        main2 = tmp / "main2" / "t1" / "time"
+        main2.mkdir(parents=True)
+        for cell, label in (("rope:0", "(8192, 1024)"), ("rope:1", "(8192, 2048)")):
+            name = cell.replace(":", "__") + ".json"
+            main2.joinpath(name).write_text(json.dumps(_record(cell, label, {}, 2.0)))
+        with self.assertRaisesRegex(SystemExit, "rope would time two MLX arms"):
+            reduce.main(
+                [
+                    "--t1",
+                    str(main2.parent),
+                    "--t1-rerun",
+                    str(tmp / "rerun" / "t1"),
+                    "--out",
+                    str(out),
+                ]
+            )
+        # So is a re-timed cell that failed, in place of one that finished.
+        failed = tmp / "failed" / "t1" / "time"
+        failed.mkdir(parents=True)
+        record = _record("softmax:0", "(2, 8)", {}, 2.0, status="failed_correctness")
+        failed.joinpath("softmax__0.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(SystemExit, "softmax:0 .* in place of an ok"):
+            reduce.main(
+                [
+                    "--t1",
+                    str(tmp / "main" / "t1"),
+                    "--t1-rerun",
+                    str(failed.parent),
+                    "--out",
+                    str(out),
+                ]
+            )
+
+        def write(name: str, *records: dict) -> Path:
+            d = tmp / name / "t1" / "time"
+            d.mkdir(parents=True)
+            for r in records:
+                d.joinpath(r["cell"].replace(":", "__") + ".json").write_text(
+                    json.dumps(r)
+                )
+            return d.parent
+
+        def join(main: Path, *reruns: Path) -> tuple[list, list, list]:
+            return reduce.join_reruns(reduce.load_rows(main), list(reruns))
+
+        main = tmp / "main" / "t1"
+        # A re-timed cell must be the same workload as the one it replaces,
+        # and one the main run has; a directory counts once.
+        moved = write("moved", _record("softmax:0", "(4, 8)", {}, 2.0))
+        self.assertIn("another workload", join(main, moved)[2][0])
+        extra = write("extra", _record("gemm:0", "(8, 8, 8)", {}, 2.0))
+        self.assertIn("no cell of the main run", join(main, extra)[2][0])
+        rerun = tmp / "rerun" / "t1"
+        self.assertIn("given twice", join(main, rerun, rerun)[2][0])
+        # The arm check takes only the operators re-timed, and their cells
+        # that can give a timing: a softmax-only re-run joins onto a run whose
+        # rope cells mix an ok llm-5 record and an early crash.
+        new = _record("rope:0", "(8192, 1024)", {}, 3.0)
+        new["manifest_version"] = "nightly-17-v4+mlx-compile+llm-5"
+        crashed = _record("rope:1", "(8192, 2048)", {}, 2.0, status="running")
+        main3 = write("main3", new, crashed, _record("softmax:0", "(2, 8)", {}, 2.0))
+        softmax = write("softmax", _record("softmax:0", "(2, 8)", {}, 2.5))
+        self.assertEqual(join(main3, softmax)[2], [])
+        _, given, problems = join(main3, rerun)
+        self.assertEqual(problems, [])
+        self.assertEqual(
+            given, [{"dir": str(rerun), "cells": ["rope:0"], "held": ["rope:0"]}]
+        )
+        # A later directory wins a cell; the provenance credits only it, and a
+        # directory left with no cell is refused.
+        again = write("again", dict(new))
+        both = write("both", dict(new), _record("softmax:0", "(2, 8)", {}, 2.5))
+        _, given, problems = join(main3, both, again)
+        self.assertEqual(problems, [])
+        self.assertEqual(
+            given,
+            [
+                {
+                    "dir": str(both),
+                    "cells": ["softmax:0"],
+                    "held": ["rope:0", "softmax:0"],
+                },
+                {"dir": str(again), "cells": ["rope:0"], "held": ["rope:0"]},
+            ],
+        )
+        self.assertIn("left with no cell", join(main3, rerun, again)[2][0])
+        # A directory without records gets that reason alone.
+        self.assertEqual(len(join(main3, tmp / "none")[2]), 1)
+        # A main record from a worker that died before building its workload
+        # names none: any re-timing of it joins.
+        bare = {"cell": "rope:1", "status": "crash", "error": "worker died"}
+        main4 = write("main4", dict(new), bare)
+        crash_rerun = write(
+            "crash_rerun",
+            {
+                **_record("rope:1", "(8192, 2048)", {}, 3.0),
+                "manifest_version": new["manifest_version"],
+            },
+        )
+        self.assertEqual(join(main4, crash_rerun)[2], [])
+        # dtype is part of the workload, except for the operators whose whole
+        # change at a later manifest the arm check covers.
+        f32 = {**_record("softmax:0", "(2, 8)", {}, 2.0), "dtype": "float32"}
+        main5 = write("main5", f32)
+        bf16 = write("bf16", {**f32, "dtype": "bfloat16"})
+        self.assertIn("another workload", join(main5, bf16)[2][0])
+        q6k = {
+            **_record("q6k_matmul:0", "(1, 4096, 4096)", {}, 2.0),
+            "dtype": "float16",
+        }
+        main6 = write("main6", q6k)
+        q6k_new = {
+            **q6k,
+            "dtype": "float32",
+            "manifest_version": new["manifest_version"],
+        }
+        self.assertEqual(join(main6, write("q6k_new", q6k_new))[2], [])
+        # A re-timed supplementary cell leaves the arm check alone, even where
+        # the main run's suite cells already mix arms; a directory holding
+        # only supplementary cells is refused (the campaign's run re-times
+        # them beside suite cells).
+        sweep = _record("q6k_matmul:@B=1", "(1, 4096, 4096)", {}, 2.0)
+        softmax0 = _record("softmax:0", "(2, 8)", {}, 2.0)
+        main7 = write(
+            "main7",
+            q6k_new,
+            {**q6k_new, "cell": "q6k_matmul:1", "manifest_version": None},
+            sweep,
+            softmax0,
+        )
+        self.assertEqual(join(main7, write("sweep", dict(sweep), softmax0))[2], [])
+        self.assertIn(
+            "holds no suite cell", join(main7, write("sweep_only", dict(sweep)))[2][0]
+        )
+        # A re-timing whose worker died before building its workload is not
+        # compared with the main record (over a failed one it changes nothing).
+        bare_rerun = write(
+            "bare_rerun", {"cell": "softmax:0", "status": "crash"}, dict(new)
+        )
+        failed_main3 = write(
+            "failed_main3",
+            {**softmax0, "status": "failed_correctness"},
+            {**new, "manifest_version": None},
+        )
+        self.assertEqual(join(failed_main3, bare_rerun)[2], [])
+        # A later re-run is compared with the cell's workload, not with the
+        # unlabelled record an earlier re-run left.
+        moved_ok = write("moved_ok", _record("softmax:0", "(4, 8)", {}, 2.5))
+        self.assertIn(
+            "another workload", join(failed_main3, bare_rerun, moved_ok)[2][0]
+        )
+        # So does a re-timing that failed again.
+        failed_again = {**q6k_new, "cell": "q6k_matmul:2", "status": "crash"}
+        main9 = write(
+            "main9",
+            q6k_new,
+            {**q6k_new, "cell": "q6k_matmul:1", "manifest_version": None},
+            failed_again,
+        )
+        self.assertEqual(join(main9, write("again2", dict(failed_again)))[2], [])
+        # A dtype may differ only where the two records are on different arms.
+        q6k_f32 = write("q6k_f32", {**q6k, "dtype": "float32"})
+        self.assertIn("another workload", join(main6, q6k_f32)[2][0])
+        # A later re-run is compared with the record it follows: float16 on
+        # llama.cpp b13311 after a float32 re-run on it is another workload.
+        q6k_b16 = write("q6k_b16", {**q6k_new, "dtype": "float16"})
+        problems = join(main6, write("q6k_new2", q6k_new), q6k_b16)[2]
+        self.assertIn("another workload", problems[0])
+        # ... and with the cell's dtype on that arm, after a switch away from
+        # it and back: float32 on b13311 in the main run, float16 on the
+        # earlier arm in a re-run, then float16 on b13311 is refused.
+        main10 = write("main10", q6k_new, _record("softmax:0", "(2, 8)", {}, 2.0))
+        away = write("away", q6k, _record("softmax:0", "(2, 8)", {}, 2.5))
+        self.assertEqual(join(main10, away)[2], [])
+        self.assertIn("another workload", join(main10, away, q6k_b16)[2][0])
+        # Re-runs of different cells may not leave an operator at two dtypes
+        # on one arm either.
+        q6k_1 = {**q6k, "cell": "q6k_matmul:1"}
+        main11 = write("main11", q6k, q6k_1)
+        b16_1 = write("b16_1", {**q6k_new, "cell": "q6k_matmul:1", "dtype": "float16"})
+        problems = join(main11, write("b32_0", q6k_new), b16_1)[2]
+        self.assertIn("q6k_matmul would time two dtypes", problems[0])
+        # Nor may an operator with one arm, where a crashed main cell gave the
+        # re-timing nothing to compare with.
+        main12 = write(
+            "main12",
+            {**softmax0, "dtype": "float32"},
+            {"cell": "softmax:1", "status": "crash"},
+        )
+        bf16_1 = write(
+            "bf16_1", {**_record("softmax:1", "(2, 16)", {}, 2.0), "dtype": "bfloat16"}
+        )
+        self.assertIn("softmax would time two dtypes", join(main12, bf16_1)[2][0])
+        # A failed re-timing over an ok record sets no workload reference: a
+        # later ok re-timing of the cell is refused for nothing else.
+        failed_b16 = {**q6k_new, "dtype": "float16", "status": "crash"}
+        problems = join(
+            main6, write("failed_b16", failed_b16), write("ok_b32", q6k_new)
+        )[2]
+        self.assertEqual(len(problems), 1)
+        self.assertIn("in place of an ok record", problems[0])
+        rope16 = write("rope16", {**new, "dtype": "float16"})
+        self.assertIn("another workload", join(write("main8", new), rope16)[2][0])
+
     def test_rope_comes_from_track1_once_it_times_mx_fast_rope(self) -> None:
         # Track 1's rope cell runs 2x MLX's arm, Track 2's rope_fast cell 1.25x
         # mx.fast.rope. Records before manifest llm-4 time composed ops in
@@ -1648,6 +1910,104 @@ class TestProvenance(unittest.TestCase):
         self.assertIn("unknown", rmc.provenance(roof_only, env)[1] or "")
         no_id = {**env, "machine": {**env["machine"], "id": None}}
         self.assertIn("machine id", rmc.provenance(tmp, no_id)[1] or "")
+
+
+class TestTrack1Rerun(unittest.TestCase):
+    def test_a_rerun_joins_only_from_the_same_machine_and_stack(self) -> None:
+        from benchmarks import run_metal_campaign as rmc
+        from benchmarks.metal.campaign import report
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        machine = {"id": "m1", "chip": "Apple M5 Max", "macos": "27.2.1"}
+        env = {
+            "helion_commit": "a" * 40,
+            "machine": machine,
+            "runtime_versions": {"torch": "2.16.0"},
+            "started": "2026-12-12T16:16:53-0800",
+        }
+        out, rerun = tmp / "out", tmp / "rerun"
+        for d in (out, rerun):
+            d.mkdir()
+        (out / "environment.json").write_text(json.dumps(env))
+        self.assertIn("no Track 1 records", rmc.t1_rerun_problem(env, rerun) or "")
+        (rerun / "t1" / "time").mkdir(parents=True)
+        for name in ("q6k_matmul__0.json", "q6k_matmul__1.json", "rope__0.json"):
+            (rerun / "t1" / "time" / name).write_text("{}")
+        self.assertIn("no environment.json", rmc.t1_rerun_problem(env, rerun) or "")
+        # Another commit and macOS join; the report names them.
+        later = {
+            **env,
+            "helion_commit": "b" * 40,
+            "machine": {**machine, "macos": "27.3"},
+            "started": "2026-12-16T00:30:00-0800",
+        }
+        (rerun / "environment.json").write_text(json.dumps(later))
+        self.assertIsNone(rmc.t1_rerun_problem(env, rerun))
+        cells = ["q6k_matmul:0", "q6k_matmul:1", "rope:0"]
+        pins = rmc.t1_rerun_pins(rerun, cells, cells)
+        self.assertEqual(
+            pins,
+            {
+                "dir": str(rerun),
+                "helion_commit": "b" * 40,
+                "macos": "27.3",
+                "started": "2026-12-16T00:30:00-0800",
+                "cells": cells,
+                "kernels": ["q6k_matmul", "rope"],
+                "held": cells,
+            },
+        )
+        # The Reproduction appendix: the re-run's command at its commit, the
+        # join, and which directory gave which cells.
+        lines = "\n".join(report.rerun_reproduction([pins], "c" * 40))
+        self.assertIn(f"# from a clean checkout of {'b' * 40}:", lines)
+        self.assertIn(
+            "run OUT2 --tracks 1 \\\n  --cells t1=q6k_matmul:0,q6k_matmul:1,rope:0",
+            lines,
+        )
+        # The report runs from a checkout that has the join.
+        self.assertIn(
+            f"# from a checkout that has --t1-rerun, such as {'c' * 40}:\n"
+            "python benchmarks/run_metal_campaign.py report OUT --t1-rerun OUT2",
+            lines,
+        )
+        self.assertIn(f"OUT2 is {rerun}, which gave q6k_matmul:0", lines)
+        self.assertEqual(report.rerun_reproduction([], None), [])
+        # The command times every cell the directory holds, supplementary
+        # ones (their ids hold commas) by --extra-cells, even when a later
+        # directory wins its suite cell and the report takes only the sweep.
+        sweep = ["int4_gemm:@B=1,L=1,K=8192,N=7168", "int4_gemm:@B=2,L=1,K=8192,N=7168"]
+        lines = "\n".join(
+            report.rerun_reproduction(
+                [{**pins, "cells": sweep, "held": ["int4_gemm:0", *sweep]}], None
+            )
+        )
+        self.assertIn(
+            f"--cells t1=int4_gemm:0 \\\n  --extra-cells 't1={sweep[0]};{sweep[1]}'",
+            lines,
+        )
+        self.assertIn(f"which gave {sweep[0]}, {sweep[1]}.", lines)
+        self.assertEqual(
+            report.rerun_clause({"machine": machine, "t1_reruns": [pins]}),
+            f" (q6k_matmul and rope re-timed at {'b' * 9} on macOS 27.3 in a later "
+            "run)",
+        )
+        self.assertEqual(report.rerun_clause({"machine": machine}), "")
+        # Another machine, or another software stack, does not; nor does a
+        # directory that records no machine id or runtime versions to show it.
+        for other in (
+            {**later, "machine": {**machine, "id": "m2"}},
+            {**later, "runtime_versions": {"torch": "2.17.0"}},
+        ):
+            (rerun / "environment.json").write_text(json.dumps(other))
+            self.assertIn("ran with another", rmc.t1_rerun_problem(env, rerun) or "")
+        for unproven, why in (
+            ({**later, "machine": {**machine, "id": None}}, "no machine id"),
+            ({**later, "runtime_versions": {}}, "no runtime versions"),
+        ):
+            (rerun / "environment.json").write_text(json.dumps(unproven))
+            self.assertIn(why, rmc.t1_rerun_problem(env, rerun) or "")
 
 
 if __name__ == "__main__":

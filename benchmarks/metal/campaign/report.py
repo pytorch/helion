@@ -2117,6 +2117,24 @@ def t4_checkpoint_label(name: str) -> str:
     return f"{model} {'GGUF' if name.endswith('gguf') else 'MLX 4-bit'}"
 
 
+def rerun_clause(pins: dict[str, Any]) -> str:
+    """The Track 1 operators a later run re-timed (``--t1-rerun``), with
+    the commit it ran at: " (q6k_matmul and rope re-timed at 1234567ab in a
+    later run)"; empty without one."""
+    parts = [
+        f"{' and '.join(r.get('kernels') or ['some cells'])} re-timed at "
+        f"{str(r.get('helion_commit') or 'an unrecorded commit')[:9]}"
+        + (
+            f" on macOS {r['macos']}"
+            if r.get("macos")
+            and r.get("macos") != (pins.get("machine") or {}).get("macos")
+            else ""
+        )
+        for r in pins.get("t1_reruns") or []
+    ]
+    return f" ({'; '.join(parts)} in a later run)" if parts else ""
+
+
 def header_lines(
     pins: dict[str, Any], chip: str, t4: dict[str, Any] | None
 ) -> list[str]:
@@ -2140,6 +2158,7 @@ def header_lines(
         )
     elif isinstance(t4c, str) and t4c and not (commit and t4c.startswith(commit[:9])):
         at += f" (Plot 4 at {t4c[:9]})"
+    at += rerun_clause(pins)
     return [
         f"# Helion on Metal on the {chip} (blog benchmarks)",
         "",
@@ -2151,6 +2170,12 @@ def header_lines(
                 f", except Plot 4, which joins {directories} Track 4 run directories, each "
                 "run on its own"
                 if directories > 1
+                else ""
+            )
+            + (
+                ", except the re-timed Track 1 cells, which a later run took and "
+                "`report OUT --t1-rerun OUT2` joins"
+                if pins.get("t1_reruns")
                 else ""
             )
             + "."
@@ -3340,6 +3365,61 @@ def status_lines(red: dict[str, Any]) -> list[str]:
     return L
 
 
+def rerun_reproduction(
+    reruns: list[dict[str, Any]], generator: str | None
+) -> list[str]:
+    """How to reproduce the Track 1 cells later runs re-timed (``--t1-rerun``):
+    each re-run from a checkout of its commit, timing the cells its
+    directory holds (suite cells by ``--cells``, supplementary ones by
+    ``--extra-cells``; the join takes what a later directory does not win),
+    then the report joining them in order from a checkout that has
+    ``--t1-rerun`` (the ``generator`` commit), and which directory gave
+    which cells; nothing without a re-run."""
+    if not reruns:
+        return []
+    commands = []
+    for i, r in enumerate(reruns):
+        held = r.get("held") or []
+        suite = [c for c in held if not c.partition(":")[2].startswith("@")]
+        extra = [c for c in held if c.partition(":")[2].startswith("@")]
+        commands += [
+            f"# from a clean checkout of {r.get('helion_commit') or 'its commit'}:",
+            f"python benchmarks/run_metal_campaign.py run OUT{i + 2} --tracks 1"
+            f" \\\n  --cells t1={','.join(suite)}"
+            + (
+                f" \\\n  --extra-cells {shlex.quote('t1=' + ';'.join(extra))}"
+                if extra
+                else ""
+            ),
+            "# from a checkout that has --t1-rerun"
+            + (f", such as {generator}" if generator else "")
+            + ":"
+            if i == len(reruns) - 1
+            else "",
+        ]
+    return [
+        (
+            "The report takes some Track 1 cells from later runs on the same machine "
+            "and software stack, joined in this order (a later one wins a cell):"
+        ),
+        "",
+        "```",
+        *[c for c in commands if c],
+        "python benchmarks/run_metal_campaign.py report OUT "
+        + " ".join(f"--t1-rerun OUT{i + 2}" for i in range(len(reruns))),
+        "```",
+        "",
+        "where "
+        + "; ".join(
+            f"OUT{i + 2} is {shlex.quote(str(r.get('dir')))}, which gave "
+            f"{', '.join(r.get('cells') or [])}"
+            for i, r in enumerate(reruns)
+        )
+        + ".",
+        "",
+    ]
+
+
 def reproduction_lines(
     pins: dict[str, Any],
     archive_url: str | None,
@@ -3364,6 +3444,8 @@ def reproduction_lines(
         "```",
         "",
     ]
+    gen = generator_commit()
+    L += rerun_reproduction(pins.get("t1_reruns") or [], gen[0] if gen else None)
     joined = (t4 or {}).get("runs") or []
     if t4_present(t4) and len(joined) > 1:
         L += [
@@ -3433,7 +3515,7 @@ def reproduction_lines(
             "```",
             "",
         ]
-    measured, gen = measured_commit(pins), generator_commit()
+    measured = measured_commit(pins)
     if measured and gen and (gen[1] or not gen[0].startswith(measured)):
         L += [
             (
@@ -3444,6 +3526,7 @@ def reproduction_lines(
                     if len(joined) > 1
                     else ""
                 )
+                + rerun_clause(pins)
                 + f"; this report was generated from those records by commit {gen[0]}"
                 + (" with local changes" if gen[1] else "")
                 + ", whose reduction and report code made the tables and charts."

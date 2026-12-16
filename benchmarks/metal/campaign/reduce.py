@@ -1,7 +1,11 @@
 """Reduce a campaign's cell records into the report's tables.
 
-usage: python -m benchmarks.metal.campaign.reduce [--t1 DIR] [--t2 DIR]
-           [--roof JSONL] [--previous-t1 DIR] [--previous-t2 DIR] --out DIR
+usage: python -m benchmarks.metal.campaign.reduce [--t1 DIR] [--t1-rerun DIR]...
+           [--t2 DIR] [--roof JSONL] [--previous-t1 DIR] [--previous-t2 DIR]
+           --out DIR
+
+--t1-rerun takes a later run's Track 1 directory whose cells replace the same
+cells of --t1 (``join_reruns`` says when it refuses).
 
 Speedup per cell and baseline, baseline / helion (> 1: Helion faster): in
 dual-regime records (the default), the baseline's time over Helion's, each
@@ -161,6 +165,8 @@ Columns (t1_cells.csv, t2_cells.csv):
 | `<p>_max_abs_<gate>` | the same call against an operator's further reference (rope's `tables`: the product of the tables the table readers read, at FP32) |
 | `helion_configs`, `helion_lowerings`, `helion_msl` | Helion's configs, matmul lowerings and MSL hashes |
 | `status`, `reason`, `attempt`, `previous_status`, `attempt_history` | the cell's outcome (ok: enough clean blocks in every regime) and earlier attempts |
+| `run_dir` | the later run's Track 1 directory a re-timed cell comes from (`--t1-rerun`); empty for the main run's |
+| `dtype` | t1_cells.csv: the dtype the cell's record names (empty for a record from before its workload was built) |
 | `manifest_version` | the suite definition that timed the cell (Track 1; empty in records before llm-4) |
 | `regimes`, `clean_blocks`, `blocks_run`, `thermal_flagged_blocks`, `foreign_flagged_blocks` | the blocks a cell ran and why some did not count |
 | `clean_block_dev`, `flagged_block_dev` | spread of the MLX wall ratio over clean blocks, and of flagged blocks against them |
@@ -312,6 +318,8 @@ def row_of(d: dict[str, Any], tune: dict[str, Any] | None) -> dict[str, Any]:
         "attempt": d.get("attempt", 1),
         "previous_status": d.get("previous_status"),
         "manifest_version": d.get("manifest_version"),
+        # Track 1's records name it once their workload is built.
+        **({"dtype": d["dtype"]} if "dtype" in d else {}),
     }
     provs = d.get("providers") or {}
     for name, rec in provs.items():
@@ -442,6 +450,152 @@ def row_of(d: dict[str, Any], tune: dict[str, Any] | None) -> dict[str, Any]:
     return row
 
 
+def record_files(dirpath: Path | None) -> list[Path]:
+    """A track directory's cell records (time/*.json), in file-name order."""
+    if dirpath is None or not (dirpath / "time").exists():
+        return []
+    return sorted((dirpath / "time").glob("*.json"))
+
+
+def cell_of(f: Path, d: dict[str, Any]) -> str:
+    """A record's cell; a record written before supervisors filled it in (a
+    worker that died early) is named by its file."""
+    kernel, sep, rest = f.stem.partition("__")
+    return str(d.get("cell") or (f"{kernel}:{rest}" if sep else f.stem))
+
+
+def join_reruns(
+    rows: list[dict[str, Any]], reruns: list[Path]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """``rows`` with every cell a later run re-timed taken from that run
+    (``run_dir`` names it; a later directory wins), in cell-file order; per
+    re-run directory the cells the result takes from it and every cell it
+    holds; and why the join is refused, if it is:
+    - a directory given twice, holding no Track 1 records or no suite cell
+      (the campaign's ``run --cells`` re-times suite cells, with any
+      supplementary ones beside them), or left with no cell (later
+      directories re-time all of the cells it gave);
+    - a re-timed cell the main run lacks, or that is another workload (a
+      manifest change moved or changed it): another label or parameters than
+      the cell's latest accepted record that names them, or another dtype
+      than the cell's accepted records on the same arm (``arm_of``: a
+      ``VERSIONED_ARMS`` operator's change of arm may change its dtype, as
+      q6k_matmul's float16 became float32 with llama.cpp b13311 at llm-5); a
+      record from a worker that died before building its workload names
+      none, and is not compared;
+    - a re-timed cell that did not finish ok in place of one that did;
+    - an operator with an ok suite cell re-timed, left with ok suite cells
+      on two MLX arms (``VERSIONED_ARMS``) or at two dtypes, some re-timed on
+      a later manifest and the rest not: its value would come from some of
+      its shapes, or merge two baselines or workloads."""
+    joined = {r["cell"]: r for r in rows}
+    # What each cell times: the latest accepted record that names its
+    # workload (the main run's, or a re-run's that passed against it), and
+    # the dtype of its accepted records per arm. A record whose worker died
+    # before building its workload is neither, so every re-timing is
+    # compared with a workload.
+    named = {r["cell"]: r for r in rows if r["label"]}
+    dtypes = {(r["cell"], arm_of(r)): r.get("dtype") for r in rows if r["label"]}
+    problems = []
+    dirs: list[Path] = []
+    gave: dict[str, int] = {}
+    held: dict[str, list[str]] = {}
+    for d in reruns:
+        if d in dirs:
+            problems.append(f"{d} is given twice")
+            continue
+        dirs.append(d)
+        found = load_rows(d)
+        if not found:
+            problems.append(f"no Track 1 records in {d}")
+        elif all(r["supplementary"] for r in found):
+            problems.append(
+                f"{d} holds no suite cell: re-time supplementary cells beside the "
+                "suite cells of their run (run --cells t1=... --extra-cells t1=...)"
+            )
+        held[str(d)] = [r["cell"] for r in found]
+        for r in found:
+            was = joined.get(r["cell"])
+            if was is None:
+                problems.append(f"{r['cell']} in {d} is no cell of the main run")
+                continue
+            ref = named.get(r["cell"])
+            arm = (r["cell"], arm_of(r))
+            if (
+                r["label"]
+                and ref is not None
+                and (
+                    (r["label"], r["params"]) != (ref["label"], ref["params"])
+                    or dtypes.get(arm, r.get("dtype")) != r.get("dtype")
+                )
+            ):
+                problems.append(
+                    f"{r['cell']} in {d} is another workload ({r['label']}, "
+                    f"{r.get('dtype')}; the cell's: {ref['label']}, "
+                    f"{dtypes.get(arm, ref.get('dtype'))})"
+                )
+                continue
+            if was["status"] == "ok" and r["status"] != "ok":
+                problems.append(
+                    f"{r['cell']} in {d} is {r['status']}, in place of an ok record"
+                )
+                continue
+            if r["label"]:
+                named[r["cell"]] = r
+                dtypes[arm] = r.get("dtype")
+            joined[r["cell"]] = {**r, "run_dir": str(d)}
+            gave[str(d)] = gave.get(str(d), 0) + 1
+    order = sorted(joined, key=lambda c: c.replace(":", "__"))
+    out = [joined[c] for c in order]
+    retimed = {
+        r["kernel"]
+        for r in out
+        if r.get("run_dir") and not r["supplementary"] and r["status"] == "ok"
+    }
+    for kernel in sorted(retimed):
+        cells = [
+            r
+            for r in out
+            if r["kernel"] == kernel and not r["supplementary"] and r["status"] == "ok"
+        ]
+        pairs = {(arm_of(r), r.get("dtype")) for r in cells}
+        if len(pairs) > 1:
+            what = "two MLX arms" if len({a for a, _ in pairs}) > 1 else "two dtypes"
+            later = [r["cell"] for r in cells if r.get("run_dir")]
+            problems.append(
+                f"{kernel} would time {what}: {len(later)} of its {len(cells)} "
+                f"cells are re-timed ({', '.join(later)})"
+                + (
+                    " on another manifest than the rest; re-time all of them"
+                    if len(later) < len(cells)
+                    else "; re-time them on one manifest"
+                )
+            )
+    given = [
+        {
+            "dir": str(d),
+            "cells": [r["cell"] for r in out if r.get("run_dir") == str(d)],
+            "held": held[str(d)],
+        }
+        for d in dirs
+    ]
+    problems += [
+        f"{g['dir']} is left with no cell: later directories re-time all of the "
+        "cells it gave"
+        for g in given
+        if gave.get(g["dir"]) and not g["cells"]
+    ]
+    return out, given, problems
+
+
+def arm_of(r: dict[str, Any]) -> bool | None:
+    """A record's MLX arm for ``join_reruns``' dtype check: for a
+    ``VERSIONED_ARMS`` operator, whether it is on the later arm; for any
+    other operator, one arm (None)."""
+    arm = VERSIONED_ARMS.get(r["kernel"])
+    return arm(r) if arm is not None else None
+
+
 def load_rows(dirpath: Path | None) -> list[dict[str, Any]]:
     if dirpath is None or not (dirpath / "time").exists():
         return []
@@ -449,12 +603,9 @@ def load_rows(dirpath: Path | None) -> list[dict[str, Any]]:
     for f in (dirpath / "tune").glob("*.json") if (dirpath / "tune").exists() else []:
         tunes[f.name] = json.loads(f.read_text())
     rows = []
-    for f in sorted((dirpath / "time").glob("*.json")):
+    for f in record_files(dirpath):
         d = json.loads(f.read_text())
-        # A record written before supervisors filled in the cell (a worker
-        # that died early): its file name is the cell's.
-        kernel, sep, rest = f.stem.partition("__")
-        d.setdefault("cell", f"{kernel}:{rest}" if sep else f.stem)
+        d["cell"] = cell_of(f, d)
         row = row_of(d, tunes.get(f.name))
         # Earlier attempts, each classified by the binding constraint like
         # the current record (attempts written before that classification
@@ -515,6 +666,12 @@ def fast_rope(row: dict[str, Any]) -> bool:
     manifest llm-4 on carry ``manifest_version``; earlier records time
     MLX's composed ops."""
     return bool(row.get("manifest_version"))
+
+
+# The operators whose MLX arm a manifest version changed, and what tells the
+# arms apart in a row: q6k_matmul's llama.cpp kernels (b13311 from llm-5 on),
+# rope's mx.fast.rope (from llm-4 on).
+VERSIONED_ARMS = {"q6k_matmul": q6k_b13311, "rope": fast_rope}
 
 
 def operator_table(
@@ -595,6 +752,14 @@ def main(argv: list[str] | None = None) -> None:
         description="Reduce a campaign's cell records into the report's tables."
     )
     ap.add_argument("--t1", type=Path)
+    ap.add_argument(
+        "--t1-rerun",
+        type=Path,
+        action="append",
+        default=[],
+        help="a later run's Track 1 directory whose cells replace the same cells "
+        "of --t1 (repeatable; a later one wins)",
+    )
     ap.add_argument("--t2", type=Path)
     ap.add_argument("--roof", type=Path, help="roofline.py's output")
     ap.add_argument(
@@ -605,7 +770,9 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    t1 = load_rows(args.t1)
+    t1, reruns, problems = join_reruns(load_rows(args.t1), args.t1_rerun)
+    if problems:
+        raise SystemExit("reduce: REFUSED to join: " + "; ".join(problems))
     t2 = load_rows(args.t2)
     old1, old2 = old_t1(args.previous_t1), old_t2(args.previous_t2)
     for given, found in ((args.previous_t1, old1), (args.previous_t2, old2)):
@@ -1004,19 +1171,28 @@ def main(argv: list[str] | None = None) -> None:
         s: sum(1 for r in t2 if r["status"] == s) for s in {r["status"] for r in t2}
     }
     blocks = {"blocks": 0, "flagged": 0}
-    # The foreign-CPU gates (one process, total) the records were timed with.
+    # The foreign-CPU gates (one process, total) the records were timed with,
+    # over the records the tables take (a re-timed cell's, not the one it
+    # replaced).
     gates: set[tuple[float, float]] = set()
-    for track in (args.t1, args.t2):
-        for f in sorted((track / "time").glob("*.json")) if track else []:
-            d = json.loads(f.read_text())
-            t = d.get("timing") or {}
-            blocks["blocks"] += len(t.get("blocks", []))
-            blocks["flagged"] += sum(1 for b in t.get("blocks", []) if not b["clean"])
-            proto = d.get("protocol") or {}
-            if t and "foreign_proc_pct" in proto:
-                gates.add((proto["foreign_proc_pct"], proto["foreign_total_pct"]))
+    taken = {(r.get("run_dir"), r["cell"]) for r in t1}
+    files = [(None, f) for f in record_files(args.t1)]
+    files += [(str(d), f) for d in args.t1_rerun for f in record_files(d)]
+    t1_files = len(files)
+    files += [(None, f) for f in record_files(args.t2)]
+    for i, (run_dir, f) in enumerate(files):
+        d = json.loads(f.read_text())
+        if i < t1_files and (run_dir, cell_of(f, d)) not in taken:
+            continue
+        t = d.get("timing") or {}
+        blocks["blocks"] += len(t.get("blocks", []))
+        blocks["flagged"] += sum(1 for b in t.get("blocks", []) if not b["clean"])
+        proto = d.get("protocol") or {}
+        if t and "foreign_proc_pct" in proto:
+            gates.add((proto["foreign_proc_pct"], proto["foreign_total_pct"]))
     summary["blocks"] = blocks
     summary["gates"] = sorted(gates)
+    summary["t1_reruns"] = reruns
     if args.roof and args.roof.exists():
         big = roof_record(args.roof)
         summary["roof"] = {

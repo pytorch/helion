@@ -426,12 +426,82 @@ def joined_entry_problem(summary: Path, t4: Path) -> str | None:
     return f"{summary} records no path to {t4}"
 
 
+def t1_rerun_problem(main: dict[str, Any], rerun: Path) -> str | None:
+    """Why ``rerun``, a later run directory whose Track 1 cells the report
+    takes in place of the main run's, cannot be joined to the run whose
+    environment is ``main``: it holds no Track 1 records or no
+    environment.json, either environment records no machine id or no
+    runtime versions, or it ran on another machine or software stack. Its
+    Helion commit and macOS may differ: the report names them."""
+    if not any((rerun / "t1" / "time").glob("*.json")):
+        return f"{rerun} holds no Track 1 records (t1/time)"
+    env_path = rerun / "environment.json"
+    if not env_path.exists():
+        return f"{rerun} has no environment.json to check the join against"
+    envs = (main, json.loads(env_path.read_text()))
+    for env, name in zip(envs, ("the main run", str(rerun)), strict=True):
+        # The same machine and stack are shown by recorded values only.
+        if (env.get("machine") or {}).get("id") is None:
+            return f"{name}: no machine id to check the join by (Hardware UUID)"
+        if not env.get("runtime_versions"):
+            return f"{name}: no runtime versions to check the join by"
+    for key in ("machine", "runtime_versions"):
+        was, now = envs[0].get(key), envs[1].get(key)
+        if key == "machine":
+            was, now = (
+                {k: m.get(k) for k in MACHINE_IDENTITY if k != "macos"}
+                for m in (was or {}, now or {})
+            )
+        if was != now:
+            return f"{rerun} ran with another {key}: {now} (the main run: {was})"
+    return None
+
+
+def t1_rerun_pins(rerun: Path, cells: list[str], held: list[str]) -> dict[str, Any]:
+    """What the report says of a joined re-run: its directory, the Helion
+    commit and macOS it ran with, when it started, the cells (and their
+    operators) the report takes from it, and every cell it holds (the
+    selection that reproduces it)."""
+    env = json.loads((rerun / "environment.json").read_text())
+    return {
+        "dir": str(rerun),
+        "helion_commit": env.get("helion_commit"),
+        "macos": (env.get("machine") or {}).get("macos"),
+        "started": env.get("started"),
+        "cells": cells,
+        "kernels": sorted({c.partition(":")[0] for c in cells}),
+        "held": held,
+    }
+
+
 def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     held: list[IO[str]] = []
-    busy = writing_supervisor(out, held)
-    if busy is not None:
-        steps.say(f"REFUSED: a supervisor is still writing {busy}")
+    for d in (out, *args.t1_rerun):
+        busy = writing_supervisor(d, held)
+        if busy is not None:
+            steps.say(f"REFUSED: a supervisor is still writing {busy}")
+            return 2
+    if args.t1_rerun and not (out / "environment.json").exists():
+        steps.say(f"REFUSED: {out} has no environment.json to check the join against")
         return 2
+    for rerun in args.t1_rerun:
+        main_env = json.loads((out / "environment.json").read_text())
+        problem = t1_rerun_problem(main_env, rerun)
+        if problem:
+            steps.say(f"REFUSED: {problem}")
+            return 2
+    given: list[dict[str, Any]] = []
+    if args.t1_rerun:
+        # The join's own refusals (reduce applies them too), before any step;
+        # and the cells the report takes from each directory.
+        from benchmarks.metal.campaign import reduce as t1_reduce
+
+        _, given, problems = t1_reduce.join_reruns(
+            t1_reduce.load_rows(out / "t1"), [d / "t1" for d in args.t1_rerun]
+        )
+        if problems:
+            steps.say(f"REFUSED to join: {'; '.join(problems)}")
+            return 2
     # Imported here: the report pulls in matplotlib and torch, which the
     # driver's measurement steps do not need in this process.
     from benchmarks.metal.campaign.report import input_problem
@@ -447,6 +517,8 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     for name in ("t1", "t2"):
         if (out / name / "time").exists():
             cmd += [f"--{name}", str(out / name)]
+    for rerun in args.t1_rerun:
+        cmd += ["--t1-rerun", str(rerun / "t1")]
     if (out / "roof.jsonl").exists():
         cmd += ["--roof", str(out / "roof.jsonl")]
     for flag in ("previous_t1", "previous_t2"):
@@ -551,7 +623,13 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
             if rc:
                 return rc
             reduced_t4 = True
-    (rdir / "pins.json").write_text(json.dumps(pins_for_run(out), indent=2) + "\n")
+    pins = pins_for_run(out)
+    if args.t1_rerun:
+        pins["t1_reruns"] = [
+            t1_rerun_pins(d, g["cells"], g["held"])
+            for d, g in zip(args.t1_rerun, given, strict=True)
+        ]
+    (rdir / "pins.json").write_text(json.dumps(pins, indent=2) + "\n")
     cmd = [py, "-m", "benchmarks.metal.campaign.report", str(rdir), "--out", str(rdir)]
     cmd += ["--pins", str(rdir / "pins.json")]
     if reduced_t3:
@@ -633,6 +711,13 @@ def run(args: argparse.Namespace, out: Path, steps: Steps) -> int:
         "runtime_versions": runtime_versions(sys.executable),
         "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    # The report step joins these: refuse one from elsewhere before
+    # provenance() records this run, so a refusal leaves OUT as it was.
+    for rerun in args.t1_rerun:
+        problem = t1_rerun_problem(environment, rerun)
+        if problem:
+            steps.say(f"REFUSED: {problem}")
+            return 2
     environment, refusal = provenance(out, environment)
     if refusal:
         steps.say(f"REFUSED: {refusal}")
@@ -719,6 +804,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         )
         p.add_argument("--session2", type=Path, help="a second session's report dir")
         p.add_argument("--archive-url", help="the data archive's URL")
+        p.add_argument(
+            "--t1-rerun",
+            type=Path,
+            action="append",
+            default=[],
+            metavar="OUT2",
+            help="a later run directory on the same machine and software stack "
+            "whose Track 1 cells replace OUT's same cells (repeatable)",
+        )
         if name == "run":
             p.add_argument(
                 "--tracks", help="track numbers, comma-separated (default: all)"
@@ -736,6 +830,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     for name in ("previous_t1", "previous_t2", "findings", "session2"):
         if getattr(args, name) is not None:
             setattr(args, name, getattr(args, name).resolve())
+    args.t1_rerun = [d.resolve() for d in args.t1_rerun]
     return args
 
 
