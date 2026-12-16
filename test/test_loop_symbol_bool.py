@@ -556,6 +556,69 @@ def test_the_traced_uses_of_a_loop_symbol_bool_stay(
     torch.testing.assert_close(out, expected)
 
 
+def _combine_with_a_mask(mask: torch.Tensor, flag: bool) -> tuple[torch.Tensor, ...]:
+    # Elementwise operations that take the bool as a scalar operand beside a
+    # bool tensor.  For `&`, `|`, `^` and `==` PyTorch's reference converts
+    # the scalar with `bool()` to compute their metadata, which the window
+    # refused; `!=` and `torch.where` (a `scalar_tensor` and `where.self`)
+    # took other paths and traced before.  The operations themselves are
+    # traced.
+    return (
+        mask & flag,
+        mask | flag,
+        mask ^ flag,
+        mask == flag,
+        mask != flag,
+        torch.where(mask, flag, False),
+    )
+
+
+def _bool_beside_a_mask_in_a_helper(
+    out: torch.Tensor, x: torch.Tensor, n: int
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        both, either, one, same, differ, picked = _combine_with_a_mask(
+            x[tile] < 2, tile.begin == 0
+        )
+        out[0, tile] = x[tile] + both
+        out[1, tile] = x[tile] + either
+        out[2, tile] = x[tile] + one
+        out[3, tile] = x[tile] + same
+        out[4, tile] = x[tile] + differ
+        out[5, tile] = x[tile] + picked
+    return out
+
+
+def test_a_helper_combines_a_loop_symbol_bool_with_a_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A function that the kernel calls may combine the bool with a bool
+    tensor by an elementwise operation (``mask & (row < rows)``): the bool
+    stays symbolic and follows each tile, as it does in the kernel's own
+    code, and is not refused as a conversion."""
+    code = _triton_code(_bool_beside_a_mask_in_a_helper)
+    assert _conversions() == _TORCHS_CONVERSIONS
+    out, x, n = _args()
+    interpret_triton_selection(
+        code, (out, x, n), tmp_path / "bool_beside_a_mask.py", monkeypatch
+    )
+    first = torch.arange(16) // 4 == 0
+    small = x < 2
+    expected = torch.full((11, 16), -7.0)
+    for row, value in enumerate(
+        (
+            small & first,
+            small | first,
+            small ^ first,
+            small == first,
+            small != first,
+            small & first,
+        )
+    ):
+        expected[row] = x + value
+    torch.testing.assert_close(out, expected)
+
+
 def test_a_nested_window_restores_the_one_around_it() -> None:
     """torch's conversions are replaced for the window only: a nested window
     whose body raises restores the outer one, and the outer one torch's
