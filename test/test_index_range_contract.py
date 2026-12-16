@@ -518,9 +518,12 @@ def _contract(kernel, args, config=None, megakernel=False) -> _Checked:
                 except (oracle.Skip, oracle._DataDependent) as skip:
                     contract.checked[f"skipped {what}: {skip}"[:70]] += 1
 
-        def dims_hook(self, node):
-            found = dims(self, node)
-            if found is not None:
+        def dims_hook(self, node, branches=()):
+            found = dims(self, node, branches)
+            # The values enumerated are those of the branch the run takes: a
+            # footprint under assigned branches (``_Evaluator.branches``) is
+            # checked through the pairs it calls apart instead.
+            if found is not None and not branches:
                 checked("dims", lambda c: c.dims(node, found, self.graphs))
             return found
 
