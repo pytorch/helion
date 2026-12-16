@@ -3871,6 +3871,43 @@ class TestGluonRing(TestCase):
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
+    def test_lane_reads_stress(self) -> None:
+        """Lane reads over many steps and launches: 64 N steps a task, so each
+        lane entry (5 deep at 2 stages) recycles a dozen times a task; each
+        launch's output allocated where a NaN block was just freed, its scales
+        new: exactly the pointer-loaded scales' results at every launch, one
+        box and a cat of two."""
+        x = torch.randn([384, 64], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([64, 8192], device=DEVICE, dtype=torch.bfloat16)
+        config = {**RING, "block_sizes": [128], "range_warp_specializes": [None, True]}
+        for kernel, rows in ((lane_scaled_mm, 128), (lane_paired_scales_mm, 64)):
+            scales = torch.randn([8192 // rows, rows], device=DEVICE)
+            args = (x, w, scales)
+            bound = kernel.bind(args)  # pyrefly: ignore [missing-attribute]
+            pointer = [
+                "tensor_descriptor" if f.tensor_name in ("x", "w", "out") else "pointer"
+                for f in bound.config_spec.memory_op_facts
+            ]
+            self.assertIn(
+                "ring_lane_read(", bound.to_triton_code(helion.Config(**config))
+            )
+            laned = bound.compile_config(helion.Config(**config))
+            plain = bound.compile_config(
+                helion.Config(**{**config, "indexing": pointer})
+            )
+            for launch in range(16):
+                scales.copy_(torch.randn_like(scales))
+                # (The lane launch's output allocated where a NaN block was
+                # just freed.)
+                torch.full(
+                    [384, 8192], float("nan"), device=DEVICE, dtype=torch.bfloat16
+                )
+                out = laned(*args)
+                with self.subTest(kernel=kernel.name, launch=launch):  # pyrefly: ignore [missing-attribute]
+                    self.assertTrue(torch.equal(out, plain(*args)))
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
     def test_lanes_of_two_descriptors_fall_back(self) -> None:
         """Register reads of two descriptors ahead of one step's dot: a
         channel's lane boxes are of one descriptor, so the kernel regenerates
