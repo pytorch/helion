@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import csv
 import importlib.util
+import io
+import itertools
 import json
 import math
 from pathlib import Path
@@ -18,6 +21,7 @@ from benchmarks.metal.campaign import reduce
 from benchmarks.metal.campaign import supervisor
 from benchmarks.metal.campaign import trace
 from benchmarks.metal.campaign import track1
+from benchmarks.metal.campaign import track4
 import pytest
 
 import helion
@@ -985,7 +989,7 @@ class TestReport(unittest.TestCase):
                 "## Plot 1. Operators: torch eager, torch.compile, MLX and Helion",
                 "## Plot 2. Model fragments: mlx-lm's code vs one Helion kernel",
                 "## Plot 3. Helion as torch.compile's backend vs stock Inductor",
-                "## Plot 4. Transformers + Helion vs llama.cpp and mlx-lm",
+                "## Plot 4. Transformers on Metal: speedups by checkpoint format",
                 "## Numbers to update in the draft",
                 "## What changed since the draft",
                 "## Appendix",
@@ -1201,6 +1205,11 @@ class TestPlot1(unittest.TestCase):
         self.assertEqual(name, "plot1_operators.png")
         (fig,) = figs
         self.addCleanup(plt.close, fig)
+        # One color per system, Plot 4's for Helion, MLX and llama.cpp.
+        self.assertEqual(report.T4_HELION_C, report.HELION_C)
+        self.assertEqual(
+            report.T4_ENGINE_C, {"llamacpp": report.LLAMACPP_C, "mlxlm": report.MLX_C}
+        )
         ax = fig.axes[0]
         # Families left to right, sorted by Helion within each; chains marked †.
         self.assertEqual(
@@ -1607,6 +1616,247 @@ class TestReportTrack4(unittest.TestCase):
         # Above the 1x line and the family geomean lines (zorder 5).
         self.assertGreater(label.get_zorder(), 5)
 
+    def test_plot4_values_and_label_clearance(self) -> None:
+        # Values as the figure writes them, and a label over its neighbour raised clear.
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        self.assertEqual(
+            [report.t4_value(v) for v in (1.004, 1.134, 1.999, 2.04, 6.84)],
+            ["1.00×", "1.13×", "2.00×", "2.0×", "6.8×"],
+        )
+        fig = plt.figure(figsize=(4, 3), dpi=report.DPI)
+        self.addCleanup(plt.close, fig)
+        ax = fig.add_axes((0.1, 0.1, 0.8, 0.8))
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 2)
+        renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
+        # The taller bar's label goes above, whichever side it is on, near-equal bars
+        # printing different values included; a label clear of its neighbours stays.
+        for left, right in ((1.13, 1.14), (1.14, 1.13), (1.1351, 1.1349)):
+            for t in list(ax.texts):
+                t.remove()
+            a = ax.text(
+                0.50, 1.0, report.t4_value(left), ha="center", va="bottom", fontsize=8
+            )
+            b = ax.text(
+                0.52, 1.0, report.t4_value(right), ha="center", va="bottom", fontsize=8
+            )
+            c = ax.text(0.95, 1.0, "2.0×", ha="center", va="bottom", fontsize=8)
+            report.t4_unclash(fig, [a, b, c], [left, right, 2.0])
+            ea, eb = report.extent(a, renderer), report.extent(b, renderer)
+            self.assertFalse(ea.overlaps(eb))
+            low, high = (eb, ea) if left > right else (ea, eb)
+            self.assertGreaterEqual(high.y0, low.y1)
+            unmoved = b if left > right else a
+            self.assertEqual(unmoved.get_position()[1], 1.0)
+            self.assertEqual(c.get_position()[1], 1.0)
+        # Two labels that print the same value sit side by side at the higher one's
+        # height, whichever bar is taller, the left one left.
+        for t in list(ax.texts):
+            t.remove()
+        a = ax.text(0.30, 1.02, "1.16×", ha="center", va="bottom", fontsize=8)
+        b = ax.text(0.32, 1.0, "1.16×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [a, b], [1.1600, 1.1604])
+        ea, eb = report.extent(a, renderer), report.extent(b, renderer)
+        self.assertFalse(ea.overlaps(eb))
+        self.assertEqual(a.get_position()[1], b.get_position()[1])
+        self.assertAlmostEqual(a.get_position()[1], 1.02)
+        self.assertLess(ea.x1, eb.x0 + 0.5)
+        # A third label that overlaps one of the pair lifts both, or neither: the pair
+        # stays level.
+        for t in list(ax.texts):
+            t.remove()
+        ax.set_xlim(-0.6, 4.6)
+        a = ax.text(-0.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        b = ax.text(0.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        c = ax.text(0.79, 1.0, "1239.0×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [a, b, c], [1240.0, 1240.04, 1239.0])
+        # Again after a raised limit (plot_transformers' fit loop): the pair is found again.
+        ax.set_ylim(0, 4)
+        report.t4_unclash(fig, [a, b, c], [1240.0, 1240.04, 1239.0])
+        boxes = [report.extent(t, renderer) for t in (a, b, c)]
+        self.assertEqual(a.get_position()[1], b.get_position()[1])
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        # Labels of two measurements that print the same value are no pair: a tie within a
+        # measurement levels its own two labels.
+        for t in list(ax.texts):
+            t.remove()
+        ax.set_ylim(0, 2)
+        d = ax.text(0.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        e = ax.text(0.79, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        f = ax.text(1.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [d, e, f], [1240.0, 1240.01, 1240.04], [0, 1, 1])
+        self.assertEqual(e.get_position()[1], f.get_position()[1])
+        boxes = [report.extent(t, renderer) for t in (d, e, f)]
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        # A measurement's two same-value labels are one group even when apart at first:
+        # a third label lifting the lower one cannot stack them.
+        for t in list(ax.texts):
+            t.remove()
+        g = ax.text(0.21, 1.0, "1239.0×", ha="center", va="bottom", fontsize=8)
+        h = ax.text(0.79, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        k = ax.text(1.21, 1.3, "1240.0×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [g, h, k], [1239.0, 1240.0, 1240.04], [0, 1, 1])
+        self.assertEqual(h.get_position()[1], k.get_position()[1])
+        boxes = [report.extent(t, renderer) for t in (g, h, k)]
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        ax.set_xlim(0, 1)
+        # A chain: lifting a left label above its right neighbour must not leave it on
+        # the label further left; the passes repeat until no two overlap.
+        for t in list(ax.texts):
+            t.remove()
+        chain = [
+            ax.text(x, y, s, ha="center", va="bottom", fontsize=8)
+            for x, y, s in (
+                (0.46, 1.06, "1.24×"),
+                (0.50, 1.0, "1.10×"),
+                (0.54, 1.0, "1.09×"),
+            )
+        ]
+        report.t4_unclash(fig, chain, [1.24, 1.10, 1.09])
+        boxes = [report.extent(t, renderer) for t in chain]
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        # The labels of overlapping bars stack in the bars' order.
+        self.assertGreaterEqual(boxes[0].y0, boxes[1].y1)
+        self.assertGreaterEqual(boxes[1].y0, boxes[2].y1)
+
+    def test_plot4_stacked_labels_stay_inside_their_axes(self) -> None:
+        # A tall stack of near-equal labels (each lifted above its right neighbour)
+        # ends inside its axes, below the panel's title: the row's y-limit grows.
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        rows = [
+            {
+                "panel": "gguf",
+                "checkpoint": "qwen35-27b-gguf",
+                "label": label,
+                "system": system,
+                "baseline": "stock Transformers",
+                "speedup": v,
+                "speedup_range": [1200.0, 1250.0],
+                "rounds": 3,
+                "status": "ok",
+            }
+            for (label, system), v in zip(
+                (
+                    ("tg128", "llamacpp"),
+                    ("tg128", "helion"),
+                    ("verify1", "llamacpp"),
+                    ("verify1", "helion"),
+                    ("verify4", "llamacpp"),
+                ),
+                (1240.0, 1239.0, 1238.0, 1237.0, 1236.0),
+                strict=True,
+            )
+        ]
+        seen: list[bool] = []
+        clear: list[bool] = []
+        limits: list[tuple[float, ...]] = []
+
+        def check(fig: object, out: Path, name: str) -> str:
+            renderer = fig.canvas.get_renderer()  # type: ignore[attr-defined]
+            for ax in fig.axes:  # type: ignore[attr-defined]
+                box = ax.get_window_extent(renderer)
+                boxes = [
+                    report.extent(t, renderer)
+                    for t in ax.texts
+                    if t.get_text().endswith("×")
+                ]
+                seen.extend(b.y1 <= box.y1 + 0.5 for b in boxes)
+                clear.extend(
+                    not a.overlaps(b) for a, b in itertools.combinations(boxes, 2)
+                )
+            # The GGUF row's three panels (the first three axes) share one limit.
+            limits.extend(ax.get_ylim() for ax in fig.axes[:3])  # type: ignore[attr-defined]
+            plt.close(fig)  # pyrefly: ignore[bad-argument-type]
+            return name
+
+        with patch.object(report, "save", side_effect=check):
+            report.plot_transformers({"numbers": {"rows": rows}}, Path("."), "CHIP")
+        self.assertEqual(len(seen), 5)
+        self.assertTrue(all(seen))
+        self.assertTrue(clear and all(clear))
+        self.assertEqual(len(set(limits)), 1)
+        self.assertGreater(limits[0][1], 1250 * 1.28)
+
+    def test_plot4_footnote(self) -> None:
+        # The footnote's run line: the chip, the rounds the bars took (none when a bar
+        # has no count) and the range lines; then the summary's decode rule on its own
+        # line (empty without it).
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        row = {
+            "panel": "gguf",
+            "checkpoint": "llama31-8b-gguf",
+            "label": "pp2048",
+            "system": "helion",
+            "baseline": "stock Transformers",
+            "speedup": 2.0,
+            "rounds": 3,
+            "status": "ok",
+        }
+        seen: list[list[str]] = []
+
+        def capture(fig: object, out: Path, name: str) -> str:
+            seen.append([t.get_text() for t in fig.texts])  # type: ignore[attr-defined]
+            plt.close(fig)  # pyrefly: ignore[bad-argument-type]
+            return name
+
+        ranged = {**row, "label": "tg128", "rounds": 5, "speedup_range": [1.5, 2.5]}
+        with patch.object(report, "save", side_effect=capture):
+            report.plot_transformers(
+                {"numbers": {"rows": [row]}, "decode_rule": "DECODE RULE."},
+                Path("."),
+                "CHIP",
+            )
+            report.plot_transformers(
+                {"numbers": {"rows": [row, ranged]}}, Path("."), "CHIP"
+            )
+            report.plot_transformers(
+                {"numbers": {"rows": [{**row, "rounds": None}]}}, Path("."), "CHIP"
+            )
+        # The chip with the rounds on one line, the decode rule on its own.
+        self.assertIn("CHIP.  Each bar: the median of 3 rounds.", seen[0])
+        self.assertIn("DECODE RULE.", seen[0])
+        self.assertIn(
+            "CHIP.  Each bar: the median of 3-5 rounds.  Thin lines span the rounds.",
+            seen[1],
+        )
+        self.assertIn("CHIP.", seen[2])
+        self.assertFalse(any("the median" in t for t in seen[2]))
+        # Prefill's first repetition with a summary that has the record of it
+        # (first_rep_capped), plain prefill with one from before it; the capped clause when
+        # a drawn checkpoint's first repetitions are listed; the GGUF line when a GGUF row
+        # is drawn, its Qwen3.5 clause with Qwen3.5-27B GGUF.
+        self.assertIn("Prefill: one 2,048-token prompt.", seen[0])
+        self.assertIn(report.T4_GGUF + ".", seen[0])
+        qwen = {**row, "checkpoint": "qwen35-27b-gguf"}
+        mlx = {**row, "panel": "mlx4", "checkpoint": "llama31-8b-mlx4"}
+        listed = {"qwen35-27b-gguf": [{"listed": True}]}
+        with patch.object(report, "save", side_effect=capture):
+            report.plot_transformers(
+                {"numbers": {"rows": [qwen], "first_rep_capped": listed}},
+                Path("."),
+                "CHIP",
+            )
+            report.plot_transformers(
+                {"numbers": {"rows": [mlx], "first_rep_capped": listed}},
+                Path("."),
+                "CHIP",
+            )
+        self.assertIn(report.T4_PREFILL + report.T4_CAPPED + ".", seen[3])
+        self.assertIn(report.T4_GGUF + report.T4_GDN + ".", seen[3])
+        # The listed checkpoint is not drawn: no capped clause, no GGUF line.
+        self.assertIn(report.T4_PREFILL + ".", seen[4])
+        self.assertFalse(any(t.startswith("GGUF verify") for t in seen[4]))
+
     def test_plot4_renders_from_track4_rows(self) -> None:
         from benchmarks import run_metal_campaign
         from benchmarks.metal.campaign import report
@@ -1619,31 +1869,38 @@ class TestReportTrack4(unittest.TestCase):
         (out / "pins.json").write_text(json.dumps(pins))
 
         def row(panel: str, model: str, label: str, system: str, v: float | None):
+            phase = {"pp": "prefill", "tg": "decode", "ve": "verify"}[label[:2]]
+            engine = {"helion": "Transformers + Helion", "llamacpp": "llama.cpp"}
             return {
                 "panel": panel,
+                "checkpoint": f"llama31-8b-{panel}",
                 "model": model,
-                "phase": "prefill" if label.startswith("pp") else "decode",
+                "phase": phase,
                 "label": label,
                 "system": system,
+                "engine": engine.get(system, "mlx-lm"),
+                "baseline": "stock Transformers",
                 "speedup": v,
                 "speedup_range": None if v is None else [v * 0.9, v * 1.1],
                 "status": "ok" if v is not None else "top1 91% < gate",
             }
 
         rows = [
-            row("gguf", "Llama Q4_K_M", "pp512", "helion", 2.0),
+            row("gguf", "Llama Q4_K_M", "pp2048", "helion", 2.0),
             row("gguf", "Llama Q4_K_M", "tg128", "helion", 0.5),
-            row("gguf", "Llama Q4_K_M", "tg128@4096", "helion", 2.0),
-            row("gguf", "Llama Q4_K_M", "pp512", "stock", 0.25),
-            row("mlx4", "Llama 4-bit", "pp512", "helion", 1.5),
+            row("gguf", "Llama Q4_K_M", "verify4", "helion", 2.0),
+            row("gguf", "Llama Q4_K_M", "pp2048", "llamacpp", 2.5),
+            row("gguf", "Llama Q4_K_M", "tg128", "llamacpp", 1.2),
+            row("gguf", "Llama Q4_K_M", "verify4", "llamacpp", 0.9),
+            row("mlx4", "Llama 4-bit", "pp2048", "helion", 1.5),
             row("mlx4", "Llama 4-bit", "tg128", "helion", None),
         ]
-        # Decode in both modes; each side's headline took its faster one.
+        # Decode in both modes; the system's and stock's numbers took their faster one.
         rows[1] |= {
             "system_mode": "own loop",
             "baseline_mode": "synced",
             "modes": {
-                "helion": {"synced": 30.0, "own loop": 33.0},
+                "system": {"synced": 30.0, "own loop": 33.0},
                 "baseline": {"synced": 66.0, "own loop": 60.0},
             },
         }
@@ -1652,16 +1909,68 @@ class TestReportTrack4(unittest.TestCase):
                 "panel": "gguf",
                 "model": "Llama Q4_K_M",
                 "tokens_identical": True,
-                "helion_vs_reference_top1": 0.97,
-                "helion_vs_dense": {"top1": 0.95, "kl_mean": 0.01, "kl_max": 0.5},
-                "reference_vs_dense": {"top1": 0.94, "kl_mean": 0.02, "kl_max": 0.6},
+                "status": "ok",
+                "paths": {
+                    "prefill": {
+                        "helion_vs_reference_top1": 0.97,
+                        "helion_vs_dense": {
+                            "top1": 0.95,
+                            "kl_mean": 0.01,
+                            "kl_max": 0.5,
+                        },
+                        "reference_vs_dense": {
+                            "top1": 0.94,
+                            "kl_mean": 0.02,
+                            "kl_max": 0.6,
+                        },
+                    },
+                    # Closer to dense on the decode path than Helion: the
+                    # precision claim takes the prefill path alone.
+                    "decode": {
+                        "helion_vs_reference_top1": 0.99,
+                        "helion_vs_dense": {
+                            "top1": 0.99,
+                            "kl_mean": 0.001,
+                            "kl_max": 0.05,
+                        },
+                        "reference_vs_dense": {
+                            "top1": 0.98,
+                            "kl_mean": 0.0005,
+                            "kl_max": 0.04,
+                        },
+                    },
+                },
+            },
+            # A failed check: shown, but outside the prefill path's count.
+            "gemma-gguf": {
+                "panel": "gguf",
+                "model": "Gemma Q4_K_M",
+                "status": "model definition differs from llama.cpp",
+                "paths": {
+                    "prefill": {
+                        "helion_vs_dense": {"top1": 1, "kl_mean": 0.03, "kl_max": 1},
+                        "reference_vs_dense": {
+                            "top1": 0.9,
+                            "kl_mean": 0.01,
+                            "kl_max": 0.1,
+                        },
+                    },
+                },
             },
             # No panel: the engine comes from the rows' panel for its model;
-            # JSON integers count as numbers.
+            # JSON integers count as numbers; a path the entry lacks has no row.
             "llama-mlx4": {
                 "model": "Llama 4-bit",
-                "helion_vs_dense": {"top1": 1, "kl_mean": 0, "kl_max": 0},
-                "reference_vs_dense": {"top1": 0.9, "kl_mean": 0.01, "kl_max": 0.1},
+                "paths": {
+                    "prefill": {
+                        "helion_vs_dense": {"top1": 1, "kl_mean": 0, "kl_max": 0},
+                        "reference_vs_dense": {
+                            "top1": 0.9,
+                            "kl_mean": 0.01,
+                            "kl_max": 0.1,
+                        },
+                    },
+                },
             },
         }
         t4 = out / "t4_summary.json"
@@ -1671,6 +1980,8 @@ class TestReportTrack4(unittest.TestCase):
                     "markdown": "TRACK 4 DETAILS",
                     "helion_commit": "b" * 40,
                     "decode_rule": "DECODE RULE.",
+                    "check_paths": {"prefill": "ONE FORWARD", "decode": "STEPPED"},
+                    "check_notes": ["GATE NOTE.", "ESTIMATOR NOTE."],
                     "numbers": {"rows": rows, "checks": dense},
                 }
             )
@@ -1679,40 +1990,83 @@ class TestReportTrack4(unittest.TestCase):
         self.assertTrue((out / "plot4_transformers.png").exists())
         text = (out / "report.md").read_text()
         self.assertIn("at Helion commit aaaaaaaaa (Plot 4 at bbbbbbbbb).", text)
-        tldr = text.split("## TL;DR")[1].split("\n## ")[0]
-        # Geomeans over models and measurements: GGUF decode 0.5x and 2.0x.
+        # Track 4 from several run directories at different heads names each.
+        two = {
+            "helion_commit": "b" * 40,
+            "runs": [
+                {"helion_head": "b" * 40, "checkpoints": ["llama31-8b-gguf"]},
+                {"helion_head": "c" * 40, "checkpoints": ["qwen35-27b-gguf"]},
+            ],
+        }
+        header = "\n".join(report.header_lines(pins, "Apple M5 Max", two))
         self.assertIn(
-            "against llama.cpp on GGUF checkpoints, prefill **2.00x** and decode "
-            "**1.00x**; against mlx-lm on MLX 4-bit checkpoints, prefill **1.50x** "
-            "(geomean over models and measurements)",
+            "(Plot 4 at bbbbbbbbb for Llama 3.1 8B GGUF and ccccccccc for Qwen3.5-27B "
+            "GGUF). One command takes every number here: `python "
+            "benchmarks/run_metal_campaign.py run OUT` (Appendix: Reproduction), except "
+            "Plot 4, which joins 2 Track 4 run directories, each run on its own.",
+            header,
+        )
+        # The Plot 4 heads show without the report's own commit too.
+        bare = "\n".join(
+            report.header_lines(
+                {**pins, "helion_commit": None, "pinned_versions": {}}, "M5", two
+            )
+        )
+        self.assertIn("(Plot 4 at bbbbbbbbb for Llama 3.1 8B GGUF and", bare)
+        tldr = text.split("## TL;DR")[1].split("\n## ")[0]
+        # Geomeans over models: Helion's per phase, the engine's over every measurement.
+        self.assertIn(
+            "over stock Transformers on GGUF Q4_K_M checkpoints, prefill **2.00x** and "
+            "decode **0.50x** (llama.cpp: 1.39x over stock across measurements); over "
+            "stock Transformers on MLX 4-bit checkpoints, prefill **1.50x** (mlx-lm: – "
+            "over stock across measurements) (geomean over models).",
             tldr,
         )
         plot4 = text.split("## Plot 4.")[1].split("## Numbers to update")[0]
         self.assertIn("![Plot 4](plot4_transformers.png)", plot4)
         self.assertIn("failed: Llama 4-bit tg128 (helion): top1 91% < gate.", plot4)
-        self.assertIn("Light bars: stock Transformers on the same checkpoints.", plot4)
-        self.assertIn("DECODE RULE. Decode ticks name each side's mode", plot4)
-        self.assertEqual(report.mode_line(rows[1]), "own / sync")
-        self.assertIsNone(report.mode_line(rows[0]))
+        self.assertIn("(the dashed line at 1x)", plot4)
+        self.assertIn("DECODE RULE.", plot4)
+        self.assertIn("over llama.cpp and mlx-lm directly: Appendix.", plot4)
         self.assertIn(
-            "| Llama Q4_K_M | llama.cpp | 0.0100 / 0.5000, 95.0% | "
-            "0.0200 / 0.6000, 94.0% | 97.0% | yes |",
+            "Below stock Transformers, to be looked at before publishing: "
+            "Llama Q4_K_M verify4 llama.cpp 0.90x.",
             plot4,
         )
         self.assertIn(
-            "| Llama 4-bit | mlx-lm | 0.0000 / 0.0000, 100.0% | "
-            "0.0100 / 0.1000, 90.0% | – | – |",
+            "| Llama Q4_K_M | llama.cpp | prefill | 1.0e-02 / 5.0e-01, 95.0% | "
+            "2.0e-02 / 6.0e-01, 94.0% | 97.0% | yes |",
             plot4,
         )
-        self.assertIn("at most the engine's on 2 of 2 checkpoints.", plot4)
         self.assertIn(
-            "| Llama Q4_K_M | tg128 | 30.0 | 33.0 | 66.0 | 60.0 | own loop / synced |",
+            "| Llama Q4_K_M | llama.cpp | decode | 1.0e-03 / 5.0e-02, 99.0% | "
+            "5.0e-04 / 4.0e-02, 98.0% | 99.0% | yes |",
+            plot4,
+        )
+        self.assertIn(
+            "| Llama 4-bit | mlx-lm | prefill | 0.0e+00 / 0.0e+00, 100.0% | "
+            "1.0e-02 / 1.0e-01, 90.0% | – | – |",
+            plot4,
+        )
+        self.assertNotIn("| Llama 4-bit | mlx-lm | decode |", plot4)
+        self.assertIn(
+            "- prefill: ONE FORWARD.\n- decode: STEPPED.\n\nGATE NOTE.\n\nESTIMATOR NOTE.\n",
+            plot4,
+        )
+        self.assertIn(
+            "On the prefill path, Helion's mean KL to dense fp32 is at most the "
+            "engine's on 2 of 2 checkpoints whose check passed.",
+            plot4,
+        )
+        self.assertIn(
+            "| Llama Q4_K_M | Transformers + Helion | 30.0 | 33.0 | 66.0 | 60.0 | "
+            "own loop / synced |",
             text.split("### Transformers + Helion details")[1].split("\n### ")[0],
         )
         details = text.split("### Transformers + Helion details")[1]
         self.assertIn("TRACK 4 DETAILS", details.split("\n### ")[0])
-        self.assertIn("Plot 4 comes from Track 4's summary", text.split("## TL;DR")[0])
-        self.assertIn("Plot 4 is drawn from Track 4's summary", text)
+        self.assertIn("One command takes every number here", text.split("## TL;DR")[0])
+        self.assertIn("Plot 4 comes from Track 4 of the same run", text)
         # This render had no Track 3 summary, so the call shown takes none.
         self.assertIn("\n  --t4 t4_summary.json \\\n", text)
         self.assertNotIn("--t3 OUT/report", text)
@@ -1724,43 +2078,23 @@ class TestReportTrack4(unittest.TestCase):
             "  --t3 OUT/report/t3_summary.json --t4 t4_summary.json \\", shown
         )
 
-        # Every Helion row failed and stock was not run: the records are
-        # reported, not called pending.
-        failed = [r for r in rows if r["system"] == "helion"]
+        # Every row failed: the records are reported, not called pending, and
+        # no chart is drawn.
+        failed = [dict(r) for r in rows]
         for r in failed:
             r.update(speedup=None, status="top1 50% < gate")
-        t4.write_text(
-            json.dumps(
-                {
-                    "numbers": {"rows": failed},
-                    "stock_absent": "the stock Hub kernels have no torch 2.16 build.",
-                }
-            )
-        )
+        t4.write_text(json.dumps({"numbers": {"rows": failed}}))
+        (out / "plot4_transformers.png").unlink()
         report.main([str(out), "--t4", str(t4), "--out", str(out)])
         text = (out / "report.md").read_text()
+        self.assertFalse((out / "plot4_transformers.png").exists())
         self.assertIn("(Plot 4): no Helion row passed its checks", text)
         plot4 = text.split("## Plot 4.")[1].split("## Numbers to update")[0]
         self.assertNotIn("Measurement pending", plot4)
         self.assertIn("No Transformers + Helion row passed its checks.", plot4)
-        self.assertIn("Llama Q4_K_M pp512 (helion): top1 50% < gate", plot4)
-        self.assertIn(
-            "No stock Transformers bar: the stock Hub kernels have no torch 2.16 "
-            "build.\n",
-            plot4,
-        )
-        # Without the summary's decode rule the report states none, and with
-        # no chart drawn no tick notation is explained.
+        self.assertIn("Llama Q4_K_M pp2048 (helion): top1 50% < gate", plot4)
+        # Without the summary's decode rule the report states none.
         self.assertNotIn("faster mode", plot4)
-        self.assertNotIn("Decode ticks name", plot4)
-        # Stock rows that failed are said to have failed, not to be unmeasured.
-        stock_failed = {**failed[0], "system": "stock"}
-        t4.write_text(json.dumps({"numbers": {"rows": [*failed, stock_failed]}}))
-        report.main([str(out), "--t4", str(t4), "--out", str(out)])
-        self.assertIn(
-            "No stock Transformers bar: its rows failed (listed above).",
-            (out / "report.md").read_text(),
-        )
         # Checks without timing rows: the checks are shown, timing is pending.
         t4.write_text(json.dumps({"numbers": {"rows": [], "checks": dense}}))
         report.main([str(out), "--t4", str(t4), "--out", str(out)])
@@ -1771,7 +2105,7 @@ class TestReportTrack4(unittest.TestCase):
             "Timing pending: Track 4's summary has no timing rows yet.", plot4
         )
         self.assertNotIn("Measurement pending", plot4)
-        self.assertIn("| Llama Q4_K_M | llama.cpp |", plot4)
+        self.assertIn("| Llama Q4_K_M | llama.cpp | prefill |", plot4)
         # No details section to point at without markdown or decode modes.
         self.assertNotIn("### Transformers + Helion details", text)
         self.assertNotIn("its commit, pins and method", text)
@@ -2082,6 +2416,364 @@ class TestReportTrack4(unittest.TestCase):
         (rope,) = report.operator_rows(tmp, "issue", "torch_eager")
         self.assertNotIn("mlx", rope["values"])
         self.assertEqual(rope["why"]["mlx"], "wrong results")
+
+
+class TestJoinedTrack4(unittest.TestCase):
+    def test_a_joined_summary_is_recognized(self) -> None:
+        # The report step keeps a Track 4 summary that joins run directories; one directory,
+        # a missing or an unreadable summary is reduced again.
+        from benchmarks import run_metal_campaign as rmc
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        summary = tmp / "t4_summary.json"
+        self.assertEqual(rmc.joined_run_directories(summary), [])
+        summary.write_text(json.dumps({"runs": [{"dir": "a"}]}))
+        self.assertEqual(rmc.joined_run_directories(summary), [])
+        summary.write_text('{"runs": [')
+        self.assertEqual(rmc.joined_run_directories(summary), [])
+        summary.write_text(json.dumps({"runs": [{"dir": "a"}, {"dir": "b c"}]}))
+        self.assertEqual(rmc.joined_run_directories(summary), ["a", "b c"])
+        # One run directory joined with a verify-only run is a join too.
+        summary.write_text(
+            json.dumps({"runs": [{"dir": "a"}], "verify_runs": [{"dir": "v"}]})
+        )
+        self.assertEqual(rmc.joined_run_directories(summary), ["a"])
+        # A recorded path is relative to the summary's directory.
+        summary.write_text(
+            json.dumps(
+                {"runs": [{"dir": "a", "path": "../a"}, {"dir": "b", "path": "b"}]}
+            )
+        )
+        self.assertEqual(
+            rmc.joined_run_directories(summary),
+            [str((tmp / ".." / "a").resolve()), str((tmp / "b").resolve())],
+        )
+
+    def test_a_joined_summary_matches_its_own_run(self) -> None:
+        # The report step keeps a joined summary only if its entry for OUT/t4 is that run as
+        # its settings hold it: a summary copied from another campaign is refused.
+        from benchmarks import run_metal_campaign as rmc
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        t4 = tmp / "t4"
+        t4.mkdir()
+        (t4 / "settings.json").write_text(
+            json.dumps(
+                {
+                    "request": {
+                        "helion_head": "a" * 40,
+                        "checkpoints": ["llama31-8b-gguf"],
+                        "python": "3.14.10",
+                        "torch": "2.16.0",
+                    },
+                    "chip": "Apple M5 Max",
+                }
+            )
+        )
+        (tmp / "report").mkdir()
+        summary = tmp / "report" / "t4_summary.json"
+        ours = {
+            "path": "../t4",
+            "helion_head": "a" * 40,
+            "checkpoints": ["llama31-8b-gguf"],
+            "python": "3.14.10",
+            "torch": "2.16.0",
+            "chip": "Apple M5 Max",
+        }
+        other = {**ours, "path": "../b"}
+        summary.write_text(json.dumps({"runs": [ours, other]}))
+        self.assertIsNone(rmc.joined_entry_problem(summary, t4))
+        summary.write_text(
+            json.dumps({"runs": [{**ours, "chip": "Apple M4 Max"}, other]})
+        )
+        self.assertIn(
+            "differs from it: chip", rmc.joined_entry_problem(summary, t4) or ""
+        )
+        summary.write_text(json.dumps({"runs": [other, {**other, "path": "../c"}]}))
+        self.assertIn("records no path to", rmc.joined_entry_problem(summary, t4) or "")
+
+    def test_reproduction_of_a_joined_summary(self) -> None:
+        # The Reproduction appendix gives the multi-directory reduce (the record's flag only
+        # when the summary has one; paths quoted).
+        from benchmarks.metal.campaign import report
+
+        t4 = {
+            "numbers": {
+                "rows": [
+                    {"baseline": "stock Transformers", "status": "ok", "speedup": 1.5}
+                ]
+            },
+            "runs": [
+                {"dir": "A/t4", "helion_head": "a" * 40, "checkpoints": ["x"]},
+                {"dir": "B dir/t4", "helion_head": "b" * 40, "checkpoints": ["y"]},
+            ],
+            "msl_identity": {"heads": []},
+        }
+        pins = {"helion_commit": "c" * 40, "machine": {}, "pinned_versions": {}}
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn("Plot 4 joins 2 Track 4 run directories", text)
+        self.assertIn(
+            "reduce DIR1 DIR2 --to OUT/report --msl-identity MSL_IDENTITY.json", text
+        )
+        self.assertIn("where DIR1 is A/t4; DIR2 is 'B dir/t4'.", text)
+        self.assertIn("--t4 OUT/report/t4_summary.json", text)
+        self.assertIn("the report module renders any joined summary", text)
+        same_head = {**t4, "msl_identity": None}
+        self.assertIn(
+            "reduce DIR1 DIR2 --to OUT/report\n",
+            "\n".join(report.reproduction_lines(pins, None, same_head, False)),
+        )
+
+
+class TestTrack4Runs(unittest.TestCase):
+    """``report OUT --t4-run DIR ...``: Plot 4 from Track 4 run directories measured apart
+    from the campaign, each on its machine with its Python and torch."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.env = {
+            "helion_commit": "c" * 40,
+            "helion_ref": "c" * 40,
+            "machine": {"id": "m1", "chip": "Apple M5 Max"},
+            "runtime_versions": {"python": "3.14.10", "torch": "2.16.0"},
+        }
+        self.out = self.tmp / "out"
+        self.out.mkdir()
+        (self.out / "environment.json").write_text(json.dumps(self.env))
+
+    def run_dir(self, name: str, **request: object) -> Path:
+        t4 = self.tmp / name / "t4"
+        t4.mkdir(parents=True)
+        req = {
+            "helion_head": "a" * 40,
+            "checkpoints": ["llama31-8b-gguf"],
+            "python": "3.14.10",
+            "torch": "2.16.0",
+            "machine_id": "m1",
+            **request,
+        }
+        (t4 / "settings.json").write_text(
+            json.dumps({"request": req, "chip": "Apple M5 Max"})
+        )
+        return t4
+
+    def test_a_run_from_another_commit_joins(self) -> None:
+        # Another Helion commit joins; another Python, torch, chip or machine does not, nor a
+        # directory without settings, nor a campaign or run without a machine id.
+        from benchmarks import run_metal_campaign as rmc
+
+        self.assertIsNone(rmc.t4_run_problem(self.env, self.run_dir("a")))
+        for name, req in (
+            ("py", {"python": "3.13.1"}),
+            ("torch", {"torch": "2.15.0"}),
+            ("mac", {"machine_id": "m2"}),
+            ("noid", {"machine_id": None}),
+        ):
+            self.assertIn(
+                "was measured with another",
+                rmc.t4_run_problem(self.env, self.run_dir(name, **req)) or "",
+            )
+        chip = self.run_dir("chip")
+        settings = json.loads((chip / "settings.json").read_text())
+        (chip / "settings.json").write_text(
+            json.dumps({**settings, "chip": "Apple M4 Max"})
+        )
+        self.assertIn("chip", rmc.t4_run_problem(self.env, chip) or "")
+        self.assertIn("no settings.json", rmc.t4_run_problem(self.env, self.tmp) or "")
+        no_id = {**self.env, "machine": {"chip": "Apple M5 Max"}}
+        self.assertIn(
+            "no machine id", rmc.t4_run_problem(no_id, self.run_dir("b")) or ""
+        )
+        # OUT/t4 itself still has to match the campaign's commit.
+        self.assertIn(
+            "commit", track4.provenance_problem(self.run_dir("c"), self.env) or ""
+        )
+
+    def test_report_reduces_the_runs_given(self) -> None:
+        # The report step reduces the --t4-run directories (with the MSL-identity record)
+        # into OUT/report and renders Plot 4 from that summary; a directory measured
+        # elsewhere leaves Plot 4 out, and a record without --t4-run is refused.
+        from benchmarks import run_metal_campaign as rmc
+
+        class Steps:
+            def __init__(self) -> None:
+                self.cmds: dict[str, list[str]] = {}
+                self.said: list[str] = []
+                self.failed: list[str] = []
+
+            def say(self, text: str) -> None:
+                self.said.append(text)
+
+            def run(self, name: str, cmd: list[str]) -> int:
+                self.cmds[name] = cmd
+                return 0
+
+        a, b = self.run_dir("a"), self.run_dir("b", helion_head="b" * 40)
+        record = self.tmp / "msl.json"
+        record.write_text("{}")
+        argv = ["report", str(self.out), "--t4-run", str(a), "--t4-run", str(b)]
+        steps = Steps()
+        args = rmc.parse_args([*argv, "--t4-msl-identity", str(record)])
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        self.assertEqual(
+            steps.cmds["t4 reduce"][2:],
+            [
+                "benchmarks.metal.campaign.track4",
+                "reduce",
+                str(a.resolve()),
+                str(b.resolve()),
+                "--to",
+                str(self.out / "report"),
+                "--msl-identity",
+                str(record.resolve()),
+            ],
+        )
+        self.assertIn("--t4", steps.cmds["report"])
+        steps = Steps()
+        other = self.run_dir("other", torch="2.15.0")
+        args = rmc.parse_args([*argv, "--t4-run", str(other)])
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        self.assertNotIn("t4 reduce", steps.cmds)
+        self.assertEqual(steps.failed, ["t4 reduce"])
+        self.assertNotIn("--t4", steps.cmds["report"])
+        steps = Steps()
+        args = rmc.parse_args(
+            ["report", str(self.out), "--t4-msl-identity", str(record)]
+        )
+        self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
+        self.assertIn("--t4-msl-identity needs --t4-run", steps.said[-1])
+        # OUT/t4 among the directories: its lock, taken with OUT's tracks, is not taken
+        # twice (a finished run keeps its lock file).
+        own = self.out / "t4"
+        own.mkdir()
+        (own / "settings.json").write_text((a / "settings.json").read_text())
+        (own / track4.LOCK).write_text("")
+        (b / track4.LOCK).write_text("")
+        steps = Steps()
+        args = rmc.parse_args(
+            ["report", str(self.out), "--t4-run", str(own), "--t4-run", str(b)]
+        )
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        self.assertIn("t4 reduce", steps.cmds)
+        # One directory alone at another commit than the campaign's is refused.
+        steps = Steps()
+        args = rmc.parse_args(["report", str(self.out), "--t4-run", str(b)])
+        self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
+        self.assertIn("alone is at Helion bbbbbbbbb", steps.said[-1])
+        # A verify-only run joins under the same machine check, as --verify-run; alone, it
+        # is refused.
+        steps = Steps()
+        v = self.run_dir("v", helion_head="d" * 40)
+        args = rmc.parse_args(
+            [*argv, "--t4-msl-identity", str(record), "--t4-verify-run", str(v)]
+        )
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        cmd = steps.cmds["t4 reduce"]
+        self.assertEqual(cmd[cmd.index("--verify-run") + 1], str(v.resolve()))
+        steps = Steps()
+        args = rmc.parse_args(["report", str(self.out), "--t4-verify-run", str(v)])
+        self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
+        self.assertIn("--t4-verify-run needs --t4-run", steps.said[-1])
+        # run measures OUT/t4 for its report; it takes no --t4-run.
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            rmc.parse_args(["run", str(self.out), "--t4-run", str(a)])
+        self.assertEqual(rmc.parse_args(["run", str(self.out)]).t4_run, [])
+
+    def test_reproduction_with_track1_reruns_and_a_joined_plot4(self) -> None:
+        # With Track 1 re-runs and a joined Plot 4, each report command carries the other's
+        # arguments, so either rebuilds the whole report.
+        from benchmarks.metal.campaign import report
+
+        t4 = {
+            "numbers": {
+                "rows": [
+                    {"baseline": "stock Transformers", "status": "ok", "speedup": 1.5}
+                ]
+            },
+            "runs": [
+                {"dir": "A/t4", "helion_head": "a" * 40, "checkpoints": ["x"]},
+                {"dir": "B/t4", "helion_head": "b" * 40, "checkpoints": ["y"]},
+            ],
+            "msl_identity": {"heads": []},
+        }
+        pins = {
+            "helion_commit": "c" * 40,
+            "machine": {},
+            "pinned_versions": {},
+            "t1_reruns": [
+                {
+                    "dir": "R",
+                    "helion_commit": "d" * 40,
+                    "cells": ["rope:0"],
+                    "held": ["rope:0"],
+                }
+            ],
+        }
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn(
+            "report OUT --t1-rerun OUT2 --t4-run DIR1 --t4-run DIR2 "
+            "--t4-msl-identity MSL_IDENTITY.json\n",
+            text,
+        )
+        self.assertIn(
+            "report OUT --t1-rerun OUT2 --t4-run DIR1 --t4-run DIR2 "
+            "--t4-msl-identity MSL_IDENTITY.json [--findings MD] [--archive-url URL]",
+            text,
+        )
+        # Verify-only runs: both commands, the two-step reduce and the header name them.
+        t4["verify_runs"] = [
+            {"dir": "E/t4", "helion_head": "e" * 40, "checkpoints": ["llama31-8b-gguf"]}
+        ]
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn(
+            "report OUT --t1-rerun OUT2 --t4-run DIR1 --t4-run DIR2 --t4-verify-run VDIR1 "
+            "--t4-msl-identity MSL_IDENTITY.json\n",
+            text,
+        )
+        self.assertIn("reduce DIR1 DIR2 --verify-run VDIR1 --to OUT/report", text)
+        self.assertIn("VDIR1 is E/t4.", text)
+        self.assertIn("takes its verify rows from 1 verify-only run", text)
+        header = "\n".join(report.header_lines(pins, "Apple M5 Max", t4))
+        self.assertIn(
+            "(Plot 4's verify bars re-timed at eeeeeeeee for Llama 3.1 8B GGUF)",
+            header,
+        )
+        self.assertIn(
+            "and takes its verify bars from verify-only runs (`track4 run --verify-only`)",
+            header,
+        )
+        # One run directory and a verify-only run: Plot 4's verify bars are the exception.
+        one = {**t4, "runs": t4["runs"][:1]}
+        header = "\n".join(report.header_lines(pins, "Apple M5 Max", one))
+        self.assertIn(
+            "except Plot 4's verify bars, which verify-only runs took", header
+        )
+
+    def test_reproduction_names_the_one_step_command(self) -> None:
+        from benchmarks.metal.campaign import report
+
+        t4 = {
+            "numbers": {
+                "rows": [
+                    {"baseline": "stock Transformers", "status": "ok", "speedup": 1.5}
+                ]
+            },
+            "runs": [
+                {"dir": "A/t4", "helion_head": "a" * 40, "checkpoints": ["x"]},
+                {"dir": "B/t4", "helion_head": "b" * 40, "checkpoints": ["y"]},
+            ],
+            "msl_identity": {"heads": []},
+        }
+        pins = {"helion_commit": "c" * 40, "machine": {}, "pinned_versions": {}}
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn(
+            "run_metal_campaign.py report OUT --t4-run DIR1 --t4-run DIR2 "
+            "--t4-msl-identity MSL_IDENTITY.json",
+            text,
+        )
 
 
 class TestProvenance(unittest.TestCase):

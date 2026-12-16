@@ -285,7 +285,7 @@ class TestManifest(unittest.TestCase):
         torch.testing.assert_close(stepped, whole, rtol=1e-12, atol=1e-12)
 
     def test_q6k_baseline_is_llama_cpp_b13311(self) -> None:
-        """The Q6_K port names the llama.cpp commit pins.json pins, takes its
+        """The Q6_K port names the llama.cpp release Track 4 pins, takes its
         16-row cutoff where the cell's bound does, and tiles the 8-row cells
         as b13311's host code does."""
         from benchmarks.metal.ops import _llama_q6k
@@ -293,6 +293,11 @@ class TestManifest(unittest.TestCase):
 
         pins = json.loads(
             (Path(manifest.__file__).parent / "campaign" / "pins.json").read_text()
+        )
+        llama = pins["install_track4"]["llama_cpp"]
+        self.assertEqual(
+            (llama["tag"], llama["commit"]),
+            (_llama_q6k.LLAMA_CPP_TAG, _llama_q6k.LLAMA_CPP_COMMIT),
         )
         self.assertIn(
             _llama_q6k.LLAMA_CPP_COMMIT, pins["pinned_versions"]["llama_cpp_q6k"]

@@ -7,7 +7,12 @@
     "llama_cpp_q6k": "llama.cpp b13311 (ea417547250a2b6ce1a9dbb31589df5979e70769)'s kernel_mul_mv_q6_K_f32 / kernel_mul_mv_mma_q6_K_f32 / kernel_mul_mm_tensor_q6_K_f32 and its M5 dispatch, embedded in benchmarks/metal/ops/_llama_q6k.py (pinned by the Helion commit)",
     "llama_cpp_q6k_until_llm4": "llama.cpp's kernel_mul_mv_q6_K_f32_impl / kernel_mul_mm as ported in ExecuTorch 8c3f75df, embedded in benchmarks/metal/ops/_llama_q6k.py (pinned by the Helion commit); manifest llm-4 and earlier",
     "python": "3.14.10 (uv: cpython-3.14.10-macos-aarch64)",
-    "better_benchmark": "f65c998a8bcee982ccbf67b52fd9788bbae7b1bb (github.com/eellison/better-benchmark), Track 3's graphs"
+    "better_benchmark": "f65c998a8bcee982ccbf67b52fd9788bbae7b1bb (github.com/eellison/better-benchmark), Track 3's graphs",
+    "track4_transformers": "transformers 5.27.0, kernels 0.19.1, gguf 0.19.0, accelerate 1.16.0 (PyPI): Track 4's Transformers side",
+    "track4_hub": "github.com/aditvenk/transformers-helion-kernels-hub at 8cc724e196e0ef9af81e5c68bb02eb38e352e646: the Helion kernels for Transformers (Hugging Face Kernels Hub packages, helionize())",
+    "track4_llama_cpp": "llama.cpp b13311 (ea417547250a2b6ce1a9dbb31589df5979e70769, github.com/ggml-org/llama.cpp) built with Metal (install_track4.llama_cpp); llama-bench -ngl 99 -fa on",
+    "track4_checkpoints": "by repository, revision and SHA-256 in benchmarks/metal/campaign/track4/pins.py: Llama 3.1 8B (Q4_K_M GGUF, mlx 4-bit), Gemma 3 12B (Q4_K_M GGUF), Qwen3.5 27B (Q4_K_M GGUF, mlx 4-bit), Muse Glimmer 30B (mlx 4-bit)",
+    "track4_stock_kernels": "the Hugging Face Kernels Hub kernels transformers 5.27 loads, by revision (install_track4.stock_kernels): ggml-org/ggml-quantization, ggml-attn, ggml-norm and ggml-gated-delta-net for packed GGUF models; kernels-community/mlx-quantization-metal-kernels version 2 for MetalConfig's linears (transformers 5.27 asks for version 1, which has no build for torch 2.15 or later)"
   },
   "install": {
     "versions": {"python": "3.14.10", "torch": "2.16.0", "mlx": "0.32.5"},
@@ -22,8 +27,41 @@
       "pytest"
     ]
   },
+  "install_track4": {
+    "packages": [
+      "transformers==5.27.0",
+      "kernels==0.19.1",
+      "gguf==0.19.0",
+      "accelerate==1.16.0",
+      "cmake",
+      "ninja"
+    ],
+    "hub": {
+      "url": "https://github.com/aditvenk/transformers-helion-kernels-hub",
+      "commit": "8cc724e196e0ef9af81e5c68bb02eb38e352e646",
+      "install": "a clone at the commit, installed editable (its kernels are built from the clone's kernels/)",
+      "gguf_float16_activations": true,
+      "gguf_float16_activations_note": "whether the pinned hub's GGUF linears round their activations to float16 in calls of more than 16 rows (llama.cpp's matrix-matrix contract) by default; they do since 450e778 (float32 operands up to 16 rows)"
+    },
+    "stock_kernels": {
+      "ggml-quantization": {"panel": "gguf", "repo": "ggml-org/ggml-quantization", "version": 1, "revision": "bc0a1c082807d92f5f0b072ed0ff537acbca6024"},
+      "ggml-attn": {"panel": "gguf", "repo": "ggml-org/ggml-attn", "version": 1, "revision": "139a01c28791b90686ba5feab20a2d8daa70b2ab"},
+      "ggml-norm": {"panel": "gguf", "repo": "ggml-org/ggml-norm", "version": 1, "revision": "af4cb250b80a5d63254ed5f4b2fb4960f276b69a"},
+      "ggml-gated-delta-net": {"panel": "gguf", "repo": "ggml-org/ggml-gated-delta-net", "version": 1, "revision": "d2da90d838048adff6989477fe6810cb3e9ca75f"},
+      "mlx-quantization-metal-kernels": {"panel": "mlx4", "repo": "kernels-community/mlx-quantization-metal-kernels", "version": 2, "revision": "6a1607f5d73fb8da4fd2ac50bf2d4c4fc47d21eb"},
+      "note": "the Hugging Face Kernels Hub kernels transformers 5.27 loads for each format, by revision (their torch 2.16 builds), each loaded from its pinned snapshot through kernels' LOCAL_KERNELS override, whatever version transformers asks for (no Hub lookup, no transformers patch): a packed GGUF model's linears (ggml-quantization), its attention (transformers sets ggml-attn unless the caller names one), its norms and gated delta net (kernelize_ggml_layers); MetalConfig's linears (mlx-quantization-metal-kernels: transformers 5.27 asks for version 1, whose builds stop at torch 2.14; version 2 keeps its API and has torch 2.16 builds). transformers also looks up transformers-community/topk (mixture-of-experts routers), whose version 1 has builds for torch 2.12-2.13 only, so the lookup fails and no layer takes it. Stock Transformers keeps Qwen3.5's own gated delta net: ggml-gated-delta-net at this revision reads its cache from cache_params, which transformers 5.27 passes as cache, so the grafted layer would lose its state"
+    },
+    "llama_cpp": {
+      "url": "https://github.com/ggml-org/llama.cpp",
+      "tag": "b13311",
+      "commit": "ea417547250a2b6ce1a9dbb31589df5979e70769",
+      "cmake": ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_METAL=ON", "-DGGML_METAL_EMBED_LIBRARY=ON", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF"],
+      "targets": ["llama-bench", "llama-perplexity"]
+    }
+  },
   "autotuning": {
     "tracks_1_2": "HELION_AUTOTUNE_EFFORT=quick, HELION_AUTOTUNE_RANDOM_SEED=1, configs cached in HELION_CACHE_DIR by the tune phase and replayed by the time phase (a re-tune fails the cell)",
-    "track3": "6 s per kernel, 2 generations, seed 73, accuracy check on; untuned default on graphs of 3 GiB and more"
+    "track3": "6 s per kernel, 2 generations, seed 73, accuracy check on; untuned default on graphs of 3 GiB and more",
+    "track4": "the hub's runtime autotune (HELION_HUB_AUTOTUNE_EFFORT=quick) without the hub's shipped tables (HELION_HUB_SHIPPED_CONFIGS=0), a tune phase per checkpoint into the run's own cache; timing runs keep it on, and a run that tunes fails its cells"
   }
 }
