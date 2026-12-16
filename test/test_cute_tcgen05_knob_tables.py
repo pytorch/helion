@@ -52,6 +52,8 @@ _FORMER_SURFACE = frozenset(
     {
         "cute_matmul_family",
         "cute_warp_mma_warps",
+        "tcgen05_a_side_k_stats_cache",
+        "tcgen05_a_source",
         "tcgen05_ab_stages",
         "tcgen05_ab_startup_prefill",
         "tcgen05_acc_stages",
@@ -112,6 +114,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_merge_roots",
         "tcgen05_num_epi_warps",
         "tcgen05_persistent_grid_cap",
+        "tcgen05_prologue_xform_warps",
         "tcgen05_region_ab_stages",
         "tcgen05_region_c_stages",
         "tcgen05_region_split_k",

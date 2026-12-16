@@ -75,9 +75,26 @@ PreparedGuardFactory = typing.Callable[
     ],
     typing.Callable[[typing.Sequence[object]], bool],
 ]
+# (source projections, expected classifier result, another specialization's
+# source projections and expected result) -> predicate over call args
+GivenPreparedGuardFactory = typing.Callable[
+    [
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+    ],
+    typing.Callable[[typing.Sequence[object]], bool],
+]
 # CUDA TMA limits each box dimension to 256 elements. Other descriptor
 # backends have their own legality checks and must not inherit this cap.
 CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE = 256
+# Set while Inductor lowering (``lower_helion_kernel``) binds example inputs
+# whose storage offsets reflect Inductor's coarse unaligned-buffer tracking
+# rather than Dynamo capture's outer FakeTensor offsets.
+_IN_INDUCTOR_LOWERING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_in_inductor_lowering", default=False
+)
 
 
 @dataclasses.dataclass(eq=False)
@@ -219,6 +236,18 @@ class RuntimeInputSpecialization:
     ] = frozenset()
     prepared_guard_factory: PreparedGuardFactory | None = dataclasses.field(
         default=None, compare=False, repr=False
+    )
+    # The key of another specialization of the kernel, and a factory of this
+    # one's prepared guard that may assume that one holds: a prepared call
+    # checks every specialization of its key on each call, so this guard
+    # need only read the facts that one's expected result leaves open.  It
+    # gets that one's source projections and expected result after its own,
+    # and raises ValueError where it does not apply.  Where the call has no
+    # specialization of the key, or that one assumes another in turn (whose
+    # check would then not be whole), ``prepared_guard_factory`` builds the
+    # guard.
+    prepared_guard_given: tuple[str, GivenPreparedGuardFactory] | None = (
+        dataclasses.field(default=None, compare=False, repr=False)
     )
     # Captured objects distinguish otherwise identical classifiers between
     # bindings. Retain them, compare only identity, and never serialize them.
@@ -532,6 +561,7 @@ if TYPE_CHECKING:
 
     from torch._guards import Source
     from torch.fx.experimental.symbolic_shapes import ShapeGuard
+    from torch.fx.experimental.symbolic_shapes import SymbolicContext
 
     from .. import Config
     from ..autotuner.config_fragment import ConfigSpecFragment
@@ -769,6 +799,59 @@ class _GuardedShapeEnv(ShapeEnv):
         super().__init__(*args, **kwargs)
         self.axioms = _GuardAxioms(self)
 
+    def _create_symbolic_sizes_strides_storage_offset(
+        self,
+        ex_size: Sequence[int | SymInt],
+        ex_stride: Sequence[int | SymInt],
+        ex_storage_offset: int | SymInt,
+        is_dim_dynamic: Sequence[bool],
+        source: Source,
+        *,
+        symbolic_context: SymbolicContext | None = None,
+        hint_overrides: dict[int, int] | None = None,
+    ) -> tuple[tuple[int | SymInt, ...], tuple[int | SymInt, ...], int | SymInt]:
+        """A tensor with a dynamic size gets a storage offset symbol at any
+        offset, 0 too, unless zero and one specialize (static shapes).
+        PyTorch's nightlies since 2.17.0.dev20261212 make a zero offset static
+        whatever ``specialize_zero_one`` says (for Inductor's alignment
+        proof).  The bound kernel keys no storage offset, so a trace that took
+        it as 0 would serve a call at another offset with code built for 0:
+        a view the trace placed a constant distance past the input's storage
+        base would lie elsewhere."""
+        sizes, strides, offset = super()._create_symbolic_sizes_strides_storage_offset(
+            ex_size,
+            ex_stride,
+            ex_storage_offset,
+            is_dim_dynamic,
+            source,
+            symbolic_context=symbolic_context,
+            hint_overrides=hint_overrides,
+        )
+        dynamic_sizes = (
+            [DimDynamic.DUCK] * len(ex_size)
+            if symbolic_context is None
+            else getattr(symbolic_context, "dynamic_sizes", ())
+        )
+        if (
+            self.specialize_zero_one
+            or isinstance(offset, SymInt)
+            or offset != 0
+            or all(dim == DimDynamic.STATIC for dim in dynamic_sizes)
+        ):
+            return sizes, strides, offset
+        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+        symbol = self.create_symbol(
+            0,
+            offset_source,
+            dynamic_dim=DimDynamic.DYNAMIC,
+            symbolic_context=symbolic_context,
+        )
+        return (
+            sizes,
+            strides,
+            self.create_symintnode(symbol, hint=0, source=offset_source),
+        )
+
 
 class CompileEnvironment:
     """
@@ -786,6 +869,7 @@ class CompileEnvironment:
         index_dtype: torch.dtype | None = None,
         wide_empty_grid: bool = False,
         is_distributed: bool = False,
+        symbolic_storage_offsets: bool = False,
     ) -> None:
         from ..autotuner.config_spec import ConfigSpec
 
@@ -793,6 +877,15 @@ class CompileEnvironment:
         # pyrefly: ignore [read-only]
         self.device = device
         self.settings = settings
+        # Trace each tensor argument that would be traced at a concrete storage
+        # offset (every one with static shapes; with dynamic shapes, one whose
+        # dims are all static, and one that starts its storage on a PyTorch
+        # that keeps a zero offset static) at a symbolic storage offset
+        # instead, its sizes and strides the argument's: a proof then holds at
+        # every offset a call's tensor may start at, which the binding does not
+        # key (``_at_symbolic_storage_offset``).  A probe binding sets it,
+        # never a binding that compiles.
+        self.symbolic_storage_offsets = symbolic_storage_offsets
         self.index_dtype: torch.dtype = (
             index_dtype or settings.index_dtype or torch.int32
         )
@@ -1005,6 +1098,10 @@ class CompileEnvironment:
         # its hints are the ones that trace chose, recorded here so that code
         # generation refuses them whether or not the FakeTensor is still alive.
         self._binds_outer_trace_inputs = False
+        # Set when bound inside Inductor lowering (``inductor_lowering_context``)
+        # so runtime-only pointer-alignment rewrites stay consistent with Dynamo
+        # capture's host semantic fingerprint.
+        self._binds_inductor_lowering = _IN_INDUCTOR_LOWERING.get()
         # With ``Backend.orders_overlapping_inputs``: the fake storage id of
         # each tensor argument that overlaps an earlier one at runtime, mapped
         # to that one's, for the barrier walks (``_storage_ids``) and the tile
@@ -2440,6 +2537,54 @@ class CompileEnvironment:
             )
         )
 
+    def layout_is_non_overlapping(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` maps distinct elements to distinct addresses in
+        every call: a fresh allocation torch lays out itself
+        (``allocation_is_non_overlapping``), or each dimension's stride,
+        smallest first, passes the offsets the dimensions with smaller strides
+        reach.  Symbolic strides count when the generated wrapper lays the
+        tensor out from its sizes; the order is taken only where it is
+        provable, never guarded."""
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        if self.allocation_is_non_overlapping(tensor):
+            return True
+        if not self.traced_strides_hold(tensor):
+            return False
+        exact = self.tensor_layout_is_symbolically_exact(tensor)
+        dims: list[tuple[int | torch.SymInt, int | torch.SymInt]] = []
+        for dim, size in enumerate(tensor.size()):
+            if statically_known_true(size == 1):
+                continue
+            # A stride the cache key leaves open, as under dynamic shapes, may
+            # be any in a later call, an expanded view's 0 included; one the
+            # wrapper computes from the sizes (an allocation) is that
+            # expression in every call.
+            stride = self.known_stride(tensor, dim)
+            if stride is None and exact:
+                stride = tensor.stride(dim)
+            if stride is None:
+                return False
+            dims.append((size, stride))
+        reach: int | torch.SymInt = 0
+        while dims:
+            # The provably smallest stride (sorting symbolic strides would guard).
+            smallest = next(
+                (
+                    i
+                    for i, (_, stride) in enumerate(dims)
+                    if all(statically_known_true(stride <= other) for _, other in dims)
+                ),
+                None,
+            )
+            if smallest is None:
+                return False
+            size, stride = dims.pop(smallest)
+            if not statically_known_true(stride > reach):
+                return False
+            reach = reach + (size - 1) * stride
+        return True
+
     def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
         return tensor.untyped_storage() in self._runtime_layout_storages
 
@@ -2860,6 +3005,15 @@ class CompileEnvironment:
             return True
         owner = self.tensor_alignment_owner(tensor)
         return owner is not None and owner[0] not in symbolic
+
+    @staticmethod
+    @contextlib.contextmanager
+    def inductor_lowering_context() -> typing.Iterator[None]:
+        token = _IN_INDUCTOR_LOWERING.set(True)
+        try:
+            yield
+        finally:
+            _IN_INDUCTOR_LOWERING.reset(token)
 
     def exact_input_metadata_holds(self) -> bool:
         """Whether the binding's exact input sizes and strides hold in every
@@ -3627,6 +3781,26 @@ class CompileEnvironment:
 
     def should_broadcast_tensor_indexers(self, index: typing.Sequence[object]) -> bool:
         return self.tensor_indexer_broadcast_group(index) is not None
+
+    def definition_constants(self, expr: sympy.Expr) -> sympy.Expr:
+        """``expr`` with its sourced unbacked symbols no tensor input names at
+        their values: module-global ints and closure captures, constants of
+        the kernel's definition (the bound kernel does not rebind when one
+        changes, and codegen emits their values)."""
+        sources = self.shape_env.var_to_sources
+        hints = shape_env_var_hints(self.shape_env)
+        return expr.xreplace(
+            {
+                symbol: hints[symbol]
+                for symbol in free_unbacked_symbols(expr)
+                if sources.get(symbol)
+                and symbol in hints
+                and not any(
+                    _is_supported_tensor_input_source(source)
+                    for source in sources[symbol]
+                )
+            }
+        )
 
     def tensor_indexer_broadcast_group(
         self, index: typing.Sequence[object]
@@ -4426,6 +4600,8 @@ class CompileEnvironment:
                 dtype=tensor.dtype,
                 device=tensor.device,
             )
+            if self.symbolic_storage_offsets:
+                result = self._at_symbolic_storage_offset(result, source)
         else:
             result = self.fake_mode.fake_tensor_converter.from_real_tensor(
                 self.fake_mode,
@@ -4434,6 +4610,13 @@ class CompileEnvironment:
                 source=source,
                 symbolic_context=_static_dims_symbolic_context(tensor),
             )
+            # a concrete offset: the tensor's dims are all static (or it has
+            # none), or it starts its storage on a PyTorch that keeps a zero
+            # offset static with dynamic sizes (pytorch/pytorch#208616)
+            if self.symbolic_storage_offsets and not isinstance(
+                result.storage_offset(), torch.SymInt
+            ):
+                result = self._at_symbolic_storage_offset(result, source)
         result = self.backend.normalize_input_fake_tensor(result)
         previous_source = self.input_sources.get(result)
         if previous_source is not None and previous_source != source:
@@ -4450,6 +4633,40 @@ class CompileEnvironment:
                         f"{source.local_name}_size{i}", integer=True
                     )
         return result
+
+    def _at_symbolic_storage_offset(
+        self, tensor: torch.Tensor, source: Source
+    ) -> torch.Tensor:
+        """``tensor``'s sizes and strides at a storage offset that is a symbol
+        of its own (``symbolic_storage_offsets``): a view of a fresh storage
+        that holds it past that many elements.  The symbol's hint is 16 bytes
+        in, an aligned offset other than 0, which guards on it evaluate at;
+        the symbol admits 0 (it is not declared positive)."""
+        hint = max(1, 16 // tensor.element_size())
+        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+        offset = self.shape_env.create_symintnode(
+            self.shape_env.create_symbol(
+                hint,
+                offset_source,
+                dynamic_dim=DimDynamic.DYNAMIC,
+                # not positive: offset 0 is one of the offsets, so a comparison
+                # with it records a guard rather than folding to False
+                positive=None,
+                do_not_specialize_zero_one=True,
+            ),
+            hint=hint,
+            source=offset_source,
+        )
+        extent = (
+            1
+            + sum(
+                (n - 1) * s for n, s in zip(tensor.size(), tensor.stride(), strict=True)
+            )
+            if tensor.numel()
+            else 0
+        )
+        storage = torch.empty(offset + extent, dtype=tensor.dtype, device=tensor.device)
+        return storage.as_strided(tensor.size(), tensor.stride(), offset)
 
     def try_concretize_symint(self, size: int | torch.SymInt) -> int | torch.SymInt:
         """Convert a SymInt to a plain int when the value is provably concrete.
@@ -5135,6 +5352,25 @@ class CompileEnvironment:
     def has_current() -> bool:
         return tls.env is not None
 
+    def fixed_block_id(self, size: sympy.Symbol) -> int | None:
+        """The block whose fixed size is the host value ``size`` -- a tile
+        loop over an int argument or a global, ``hl.tile(n,
+        block_size=block)`` -- when exactly one block has it.
+
+        The size of such a tile is its block's own symbol to the tracer,
+        and PyTorch 2.16 hands the lowering the host value's symbol
+        instead (its ``SymNode.expr`` replaces through the shape
+        environment before caching): ``get_block_id`` knows the first
+        alone.  Two blocks of one host value are not told apart here."""
+        blocks = [
+            info.block_id
+            for info in self.block_sizes
+            if isinstance(info.block_size_source, FixedBlockSizeSource)
+            and isinstance(info.block_size_source.value, torch.SymInt)
+            and _symint_expr(info.block_size_source.value) == size
+        ]
+        return blocks[0] if len(blocks) == 1 else None
+
     def get_block_id(self, size: int | torch.SymInt | sympy.Basic) -> int | None:
         """
         Get the block ID associated with a given size expression.
@@ -5527,12 +5763,7 @@ class BlockSizeInfo:
                 f"block {self.block_id}'s size {expr} reads a scalar argument, "
                 "whose value the bound kernel does not key; hl.specialize it"
             )
-        # The other sourced unbacked symbols are module-global ints and
-        # closure captures, constants of the kernel's definition.
-        hints = shape_env_var_hints(env.shape_env)
-        expr = expr.xreplace(
-            {symbol: hints[symbol] for symbol in unbacked if sources.get(symbol)}
-        )
+        expr = env.definition_constants(expr)
         value = env.config_value(expr, config)
         if value is not None:
             return value
@@ -5575,6 +5806,11 @@ class BlockSizeInfo:
         spec = CompileEnvironment.current().config_spec
         with contextlib.suppress(KeyError):
             spec.block_sizes.block_id_lookup(self.block_id).update_max(value)
+
+    def update_default_floor(self, value: int) -> None:
+        spec = CompileEnvironment.current().config_spec
+        with contextlib.suppress(KeyError):
+            spec.block_sizes.block_id_lookup(self.block_id).update_default_floor(value)
 
 
 class BlockSizeSource:

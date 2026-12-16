@@ -78,7 +78,7 @@ def _cast_2d_symbolic_fixed_outer(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@pytest.mark.parametrize("n", [32, 48, 216, 3328])
+@pytest.mark.parametrize("n", [48, 216, 3328])
 def test_1d_pointwise_floors_block_size_and_threads_to_warp(n: int) -> None:
     x = torch.empty(n, dtype=torch.float32)
     with cpu_target():
@@ -111,7 +111,7 @@ def test_1d_pointwise_floors_block_size_and_threads_to_warp(n: int) -> None:
 
 def test_1d_pointwise_subwarp_extents_are_untouched() -> None:
     with cpu_target():
-        for n in (1, 8, 16, 28):
+        for n in (1, 8, 16, 28, 32):
             bound = cpu_bind(_cast_1d, (torch.empty(n, dtype=torch.float32),))
             spec = bound.config_spec
             assert spec.block_sizes[0]._fragment(spec).low == 1

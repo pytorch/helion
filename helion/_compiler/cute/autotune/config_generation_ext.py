@@ -1803,6 +1803,20 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
             for block_id in self.generation.config_spec.cute_sequence_reduction_blocks
         ):
             flat_config[sequence[0][0]] = "scalar"
+            return
+        # Search aliasing rule: keep cute_pdl off for threaded resident/reload
+        # reduction sequences (stalls back-to-back norm+GEMM chains by 2.5-3.2
+        # us on GB200) while leaving explicit user configs valid in normalize().
+        layout = self.generation._key_to_flat_indices
+        pdl = layout.get("cute_pdl")
+        if pdl is not None and flat_config[pdl[0][0]] is True:
+            flat_config[pdl[0][0]] = False
+            release = layout.get("cute_pdl_release")
+            if release is not None:
+                flat_config[release[0][0]] = CUTE_PDL_RELEASE_DEFAULT
+            spread = layout.get(CUTE_PDL_SPREAD_KEY)
+            if spread is not None:
+                flat_config[spread[0][0]] = False
 
     def _repair_collective_thread_layouts(self, flat_config: FlatConfig) -> None:
         """Give an enabled collective MMA the thread layout its lowering admits."""
@@ -1871,11 +1885,13 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         the search does not own it, the packet prefetch, the reduction
         pipeline and sequence, the thread layouts and the store policy.
 
-        Two repairs are a search's aliasing rules instead: a row the config
+        Three repairs are a search's aliasing rules instead: a row the config
         contract can keep becomes the row at the option's default, for a
         lead of the tail release where it renders nothing
-        (``_repair_release_lead``) and for a deeper raw V ring on a
-        persistent partition (``_repair_value_ring``)."""
+        (``_repair_release_lead``), for a deeper raw V ring on a
+        persistent partition (``_repair_value_ring``), and for ``cute_pdl``
+        on threaded resident/reload reduction sequences
+        (``_repair_reduction_sequence``)."""
         self._keep_capture_policy(flat_config)
         self._keep_launch_release_behind_a_prelude(flat_config)
         self._repair_release_lead(flat_config)

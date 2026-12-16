@@ -3,13 +3,16 @@ tensors it streams through tensor descriptors (the TMA ring)."""
 
 from __future__ import annotations
 
+import functools
 from itertools import pairwise
 from typing import TYPE_CHECKING
 from typing import Literal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
 
+    import helion
     from helion.runtime.kernel import BoundKernel
 
 
@@ -18,12 +21,15 @@ def ring_config_fields(
     loads: Collection[str],
     stores: Collection[str] = (),
     warp_specialize: Literal["roots", "root_loops", "k_loops"] = "roots",
+    gathers: Collection[str] = (),
 ) -> dict[str, list[object]]:
     """``indexing`` and ``range_warp_specializes`` for ``bound``.
 
     ``indexing``: tensor descriptors for the loads of the tensors named in
-    ``loads`` and the stores of those in ``stores`` (host argument names),
-    pointers for every other memory op (``config_spec.memory_op_facts``).
+    ``loads`` and the stores of those in ``stores`` (host argument names), and
+    for the loads of those in ``gathers`` (row gathers: TMA gathers, which make
+    no root a ring root), pointers for every other memory op
+    (``config_spec.memory_op_facts``).
 
     ``range_warp_specializes``, with ``warp_specialize``:
 
@@ -44,7 +50,7 @@ def ring_config_fields(
     ring = {
         fact.indexing_index
         for fact in facts
-        if fact.tensor_name in (loads if fact.kind == "load" else stores)
+        if fact.tensor_name in ((*loads, *gathers) if fact.kind == "load" else stores)
     }
     grid = spec.kernel_grid_fact
     assert grid is not None
@@ -75,3 +81,23 @@ def ring_config_fields(
         ],
         "range_warp_specializes": [True if c else None for c in chosen],
     }
+
+
+def compiled(
+    kernel: helion.Kernel,
+    mk_config: Callable[[BoundKernel], helion.Config],
+    args: tuple[object, ...],
+) -> Callable[..., object]:
+    """``kernel`` compiled for ``args`` with the config ``mk_config`` derives from
+    its binding: derived and compiled once per binding, which the kernel caches
+    by its specialization key. The kernels whose positional config lists follow
+    from their source this way (``ring_config_fields``) serve every world size
+    and window from one source."""
+    return _compiled(kernel.bind(args), mk_config)
+
+
+@functools.cache
+def _compiled(
+    bound: BoundKernel, mk_config: Callable[[BoundKernel], helion.Config]
+) -> Callable[..., object]:
+    return bound.compile_config(mk_config(bound))

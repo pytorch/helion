@@ -3312,14 +3312,16 @@ _DEFAULT_OUTPUT = _meta((_ROWS, _N), torch.bfloat16)
 
 
 def test_a_default_of_the_kernel_is_held_where_it_is_a_constant() -> None:
-    """A call that leaves an argument out is keyed by the arguments that it
-    passes, so no key holds a default, and every such call gets the bind of
-    the first, whatever the default has become. A default is held where it
-    can become nothing else: a constant (``host_values._constant``), with
-    which a bind is held whether the call passes the argument or leaves it
-    out, and a later call that leaves it out gets the bind of the first. A
-    tensor for a default is not, whichever the call does: no call of such a
-    kernel is held, whatever the call brings."""
+    """A call that leaves out a default that keys the same in every call is
+    keyed by the arguments that it passes, so the shorter key holds nothing
+    of such a default, and every such call gets the bind of the first (with
+    a function for a default, while the function keeps its code). A
+    default is held where it can become nothing else: a constant
+    (``host_values._constant``), with which a bind is held whether the
+    call passes the argument or leaves it out, and a later call that
+    leaves it out gets the bind of the first. A tensor for a default is
+    not, whichever the call does: no call of such a kernel is held,
+    whatever the call brings."""
     require_cute_codegen()
     constant = helion.kernel(
         _hosted("_constant_default", parameters=", flag: hl.constexpr = False"),

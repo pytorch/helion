@@ -13,6 +13,12 @@ on:
 
 jobs:
   dispatch-pretuned-benchmark:
+    name: Dispatch ${{ matrix.platforms }}
+    # Each group publishes as soon as its hardware finishes.
+    strategy:
+      fail-fast: false
+      matrix:
+        platforms: [h100-b200, gb300]
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -23,13 +29,15 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
+            const gb300 = '${{ matrix.platforms }}' === 'gb300'
             await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'benchmark_pretuned_dispatch.yml',
               ref: 'main',
               inputs: {
-                run_h100: 'true',
-                run_b200: 'true'
+                run_h100: String(!gb300),
+                run_b200: String(!gb300),
+                run_gb300: String(gb300)
               }
             })

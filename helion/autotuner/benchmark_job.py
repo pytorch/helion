@@ -6,14 +6,17 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import os
 from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
 from torch.utils._pytree import tree_flatten
+from torch.utils._pytree import tree_unflatten
 
 from .accuracy import assert_close
 from .accuracy import poison_cached_device_memory
+from .accuracy import relative_l2_disagreement
 from .benchmark_prelude import LoadedPrelude
 from .benchmark_prelude import PreludeFailed
 from .benchmark_prelude import load_prelude
@@ -21,6 +24,7 @@ from .benchmark_prelude import time_sequence_cycles
 from .benchmark_worker import PHASE_COMPILED
 from .benchmark_worker import PhasedJob
 from .benchmarking import KernelTraceUnreadable
+from .benchmarking import ReplayTimerArgs
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import central_mean
 from .benchmarking import check_prelude_regime
@@ -44,9 +48,11 @@ from .logger import capture_output
 from .logger import runtime_error_message
 from .precompile_future import _load_compiled_fn
 from .precompile_future import _unload_compiled_fn
+from .tensor_serialization import save_tensor_tree
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ..runtime.kernel import CompiledConfig
     from .precompile_future import SerializedCompiledFunction
@@ -168,6 +174,16 @@ class BenchmarkJob(PhasedJob):
     # one phase (``_WorkerFinalSelectionMeasurer``). ``None`` unloads the
     # module after this single job.
     phase_cache_key: tuple[str, int] | None = None
+    # Read the window from batched graph replays that hold this much kernel
+    # time each (``do_bench``'s ``default_cudagraph`` and ``replay_batch_us``):
+    # the windows of a search that settled on them in the worker
+    # (``PopulationBasedSearch._settle_on_graph_replays``). None keeps the
+    # timer of the other fields. With ``replay_batch_only`` a window that no
+    # such batch reads returns ``inf`` (``do_bench``'s ``replay_batch_only``),
+    # which the parent takes as no reading; without it (a candidate's first
+    # reading) such a window is read with CUDA events.
+    replay_batch_us: float | None = None
+    replay_batch_only: bool = False
 
     def _check_prelude_mode(self) -> None:
         """A prelude needs a timer that flushes before every call and can
@@ -178,6 +194,32 @@ class BenchmarkJob(PhasedJob):
                 "trace timer"
             )
         check_prelude_regime(_resolve_l2_flush_mode(self.l2_flush_mode))
+
+    def _check_replay_mode(self) -> None:
+        """Graph-replay windows (``replay_batch_us``) are ``do_bench``'s, on
+        one input bank, without a prelude (a replay would run the candidate
+        on the arguments of its capture) and without the trace."""
+        if (
+            self.use_wall_clock
+            or self.input_banks > 1
+            or self.prelude_path is not None
+            or self.trace_kernel_durations
+        ):
+            raise ValueError(
+                "graph-replay windows (replay_batch_us) need one input bank, "
+                "no prelude, the CUDA event timer and no trace"
+            )
+
+    def _replay_kwargs(self) -> ReplayTimerArgs:
+        """What ``do_bench`` takes to read this job's window from batched
+        graph replays (``replay_batch_us``); nothing otherwise."""
+        if self.replay_batch_us is None:
+            return {}
+        return {
+            "default_cudagraph": True,
+            "replay_batch_us": self.replay_batch_us,
+            "replay_batch_only": self.replay_batch_only,
+        }
 
     def _warm_prelude(self, device: torch.device | None) -> LoadedPrelude:
         """The job's prelude, loaded (once per process) and run once on the
@@ -202,6 +244,8 @@ class BenchmarkJob(PhasedJob):
         return prelude
 
     def __call__(self, report_phase: Callable[[str], None] | None = None) -> float:
+        if self.replay_batch_us is not None:
+            self._check_replay_mode()
         # Subprocess inherits parent stderr; capture so Triton runtime
         # diagnostics don't leak to the user's terminal.
         check_input_bank_mode(
@@ -439,6 +483,8 @@ class BenchmarkJob(PhasedJob):
                             # (named only behind a prelude: a job without
                             # one calls the timer as it always did)
                             **({} if prelude is None else {"prelude": prelude}),
+                            # (likewise named only for graph replays)
+                            **self._replay_kwargs(),
                         )
                 latency = cast("float", result) / self.input_banks
             except BaseException as error:
@@ -499,13 +545,69 @@ class KernelTimerProbeJob:
             return reason
 
 
+def _load_uncached_baseline_output(path: str) -> object:
+    # Uncached load for per-shape baseline overlay files so the worker never
+    # retains unbounded shape-specific GPU tensors in ``@functools.cache``.
+    return resolve_portable_args(torch.load(path, weights_only=False))
+
+
 @functools.cache
 def _load_trusted_baseline_output(path: str) -> object:
     # The baseline's post-call arguments carry the same function leaves as
     # the arguments file, always serialized by code (``PortableFunction``);
     # rebuild them as ``load_trusted_kernel_args``
     # does so both sides of the comparison hold the same kinds of leaves.
-    return resolve_portable_args(torch.load(path, weights_only=False))
+    return _load_uncached_baseline_output(path)
+
+
+@dataclasses.dataclass(frozen=True)
+class _PrimaryBaselineLeafRef:
+    """Placeholder saved in a shape-matched baseline overlay file where a
+    fixed-shape output leaf reuses the primary baseline's cached tensor."""
+
+
+_PRIMARY_BASELINE_LEAF_REF = _PrimaryBaselineLeafRef()
+
+
+def _resolve_baseline_overlay(overlay: object, primary_path: str) -> object:
+    """Splice cached primary baseline tensors into ``_PrimaryBaselineLeafRef``
+    slots of a shape-matched baseline overlay."""
+    overlay_leaves, overlay_spec = tree_flatten(overlay)
+    if not any(isinstance(leaf, _PrimaryBaselineLeafRef) for leaf in overlay_leaves):
+        return overlay
+    primary_leaves, primary_spec = tree_flatten(
+        _load_trusted_baseline_output(primary_path)
+    )
+    assert primary_spec == overlay_spec
+    resolved = [
+        p_leaf if isinstance(o_leaf, _PrimaryBaselineLeafRef) else o_leaf
+        for p_leaf, o_leaf in zip(primary_leaves, overlay_leaves, strict=True)
+    ]
+    return tree_unflatten(resolved, overlay_spec)
+
+
+def strip_primary_baseline_leaves(
+    primary_output: object, merged_output: object
+) -> object:
+    """Replace any leaf identical to (or same-shape/dtype as) the primary
+    baseline with ``_PRIMARY_BASELINE_LEAF_REF`` before writing a shape-matched
+    overlay file to disk."""
+    prim_leaves, prim_spec = tree_flatten(primary_output)
+    merged_leaves, merged_spec = tree_flatten(merged_output)
+    if prim_spec != merged_spec:
+        return merged_output
+    stripped = [
+        _PRIMARY_BASELINE_LEAF_REF
+        if (
+            isinstance(p_leaf, torch.Tensor)
+            and isinstance(m_leaf, torch.Tensor)
+            and p_leaf.shape == m_leaf.shape
+            and p_leaf.dtype == m_leaf.dtype
+        )
+        else m_leaf
+        for p_leaf, m_leaf in zip(prim_leaves, merged_leaves, strict=True)
+    ]
+    return tree_unflatten(stripped, merged_spec)
 
 
 def _cuda_device_of(args: object) -> torch.device | None:
@@ -542,6 +644,7 @@ class AccuracyCheckJob:
     mutated_arg_indices: tuple[int, ...] = ()
     baseline_post_args_path: str | None = None
     check_input_accuracy: bool = True
+    primary_baseline_path: str | None = None
 
     def __call__(self) -> AccuracyCheckResult:
         # Keep compile/launch diagnostics out of the autotune progress stream.
@@ -555,7 +658,16 @@ class AccuracyCheckJob:
                     args = _clone_args(
                         args, None, idx_to_clone=self.mutated_arg_indices
                     )
-                baseline_output = _load_trusted_baseline_output(self.baseline_path)
+                if (
+                    self.primary_baseline_path is not None
+                    and self.baseline_path != self.primary_baseline_path
+                ):
+                    baseline_output = _resolve_baseline_overlay(
+                        _load_uncached_baseline_output(self.baseline_path),
+                        self.primary_baseline_path,
+                    )
+                else:
+                    baseline_output = _load_trusted_baseline_output(self.baseline_path)
                 device = _cuda_device_of(args)
                 # The worker ran the previous candidates on these arguments:
                 # a fresh output must not inherit their (correct) values.
@@ -600,3 +712,146 @@ class AccuracyCheckJob:
         except AssertionError as e:
             return AccuracyCheckResult(ok=False, message=str(e))
         return AccuracyCheckResult(ok=True)
+
+
+def merge_shape_matched_baseline(
+    primary_output: object,
+    new_output: object,
+    primary_post_args: Sequence[object] | None,
+    new_post_args: Sequence[object],
+    mutated_arg_indices: Sequence[int],
+    max_relative_l2: float,
+    *,
+    for_disk_overlay: bool = False,
+) -> tuple[object | None, str | None]:
+    """Cross-check a shape-matched baseline against the primary baseline on
+    every same-shaped output leaf and flattened mutated input argument, then
+    reuse the primary baseline's tensor references (or
+    ``_PRIMARY_BASELINE_LEAF_REF`` placeholders when ``for_disk_overlay`` is
+    set) for all fixed-shape siblings."""
+    prim_leaves, prim_spec = tree_flatten(primary_output)
+    new_leaves, new_spec = tree_flatten(new_output)
+    if prim_spec != new_spec:
+        return None, "output pytree structure differs from primary baseline"
+    merged_leaves: list[object] = []
+    for p_leaf, n_leaf in zip(prim_leaves, new_leaves, strict=True):
+        if (
+            isinstance(p_leaf, torch.Tensor)
+            and isinstance(n_leaf, torch.Tensor)
+            and p_leaf.shape == n_leaf.shape
+        ):
+            if p_leaf.dtype != n_leaf.dtype:
+                return (
+                    None,
+                    f"fixed-shape sibling dtype differed ({n_leaf.dtype} vs {p_leaf.dtype})",
+                )
+            reason = relative_l2_disagreement(n_leaf, p_leaf, max_relative_l2)
+            if reason is not None:
+                return None, f"fixed-shape sibling disagreed with primary ({reason})"
+            merged_leaves.append(
+                _PRIMARY_BASELINE_LEAF_REF if for_disk_overlay else p_leaf
+            )
+        else:
+            merged_leaves.append(n_leaf)
+    if mutated_arg_indices and primary_post_args is not None:
+        prim_arg_leaves = tree_flatten(primary_post_args)[0]
+        new_arg_leaves = tree_flatten(new_post_args)[0]
+        if len(prim_arg_leaves) != len(new_arg_leaves):
+            return None, "mutated argument tree differs from primary baseline"
+        for idx in mutated_arg_indices:
+            if idx < len(new_arg_leaves):
+                reason = relative_l2_disagreement(
+                    new_arg_leaves[idx],
+                    prim_arg_leaves[idx],
+                    max_relative_l2,
+                )
+                if reason is not None:
+                    return None, f"mutated arg {idx} disagreed with primary ({reason})"
+    return tree_unflatten(merged_leaves, new_spec), None
+
+
+@dataclasses.dataclass(frozen=True)
+class ShapeMatchedBaselineResult:
+    ok: bool
+    message: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class ShapeMatchedBaselineJob(PhasedJob):
+    """Run one shape-matched baseline template in the killable benchmark worker.
+
+    Inherits ``PhasedJob`` so the first call (backend JIT + launch) runs under
+    ``compile_timeout`` (``autotune_compile_timeout``), reports
+    :data:`PHASE_COMPILED`, and cross-checks/writes a compact overlay file
+    (storing only newly-shaped leaves while fixed-shape siblings reference the
+    worker's single cached primary baseline) under ``timeout``.
+    """
+
+    fn_spec: SerializedCompiledFunction
+    args_path: str
+    primary_baseline_path: str
+    out_path: str
+    max_relative_l2: float
+    mutated_arg_indices: tuple[int, ...] = ()
+    primary_post_args_path: str | None = None
+
+    def __call__(
+        self, report_phase: Callable[[str], None] | None = None
+    ) -> ShapeMatchedBaselineResult:
+        with capture_output():
+            if _PHASE_CACHE_ID is not None:
+                release_phase_benchmark_cache()
+            fn = _load_compiled_fn_for_worker(self.fn_spec)
+            try:
+                args = load_trusted_kernel_args(self.args_path)
+                if self.mutated_arg_indices:
+                    args = _clone_args(
+                        args, None, idx_to_clone=self.mutated_arg_indices
+                    )
+                primary_output = _load_trusted_baseline_output(
+                    self.primary_baseline_path
+                )
+                primary_post_args = (
+                    cast(
+                        "Sequence[object]",
+                        _load_trusted_baseline_output(self.primary_post_args_path),
+                    )
+                    if self.mutated_arg_indices
+                    and self.primary_post_args_path is not None
+                    else None
+                )
+                device = _cuda_device_of(args)
+                poison_cached_device_memory(device)
+                with (
+                    torch.cuda.device(device)
+                    if device is not None
+                    else contextlib.nullcontext()
+                ):
+                    output = fn(*args)
+                    synchronize_device()
+            finally:
+                _unload_compiled_fn(fn)
+
+        if report_phase is not None:
+            report_phase(PHASE_COMPILED)
+
+        overlay_out, disagreement = merge_shape_matched_baseline(
+            primary_output,
+            output,
+            primary_post_args,
+            args,
+            self.mutated_arg_indices,
+            self.max_relative_l2,
+            for_disk_overlay=True,
+        )
+        if disagreement is not None:
+            return ShapeMatchedBaselineResult(ok=False, message=disagreement)
+        tmp_path = f"{self.out_path}.tmp.{os.getpid()}"
+        try:
+            save_tensor_tree(overlay_out, tmp_path)
+            os.replace(tmp_path, self.out_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        return ShapeMatchedBaselineResult(ok=True)

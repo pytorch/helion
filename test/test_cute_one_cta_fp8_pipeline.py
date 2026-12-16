@@ -182,6 +182,13 @@ def test_unproved_graph_cannot_gain_deep_stages(kind: str) -> None:
         args[0] = torch.empty(64 * 4096 + 1, dtype=torch.float8_e4m3fn)[1:].view(
             64, 4096
         )
+        # Pin staging off so the misaligned base reaches the TMA refusal path.
+        kernel = helion.kernel(
+            scaled_mm.fn,
+            backend="cute",
+            static_shapes=True,
+            cute_stage_unaligned_operands=False,
+        )
     elif kind == "half_input":
         args[:2] = [x.to(torch.bfloat16) for x in args[:2]]
     else:

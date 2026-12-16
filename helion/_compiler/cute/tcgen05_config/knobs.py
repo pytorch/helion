@@ -47,6 +47,8 @@ from ..tcgen05.knobs import CLUSTER_M_KEY
 from ..tcgen05.knobs import CLUSTER_N_KEY
 from ..tcgen05.knobs import GROUPED_WORKLIST_ORIENTATION_KEY
 from ..tcgen05.knobs import MATERIALIZED_PDL_KEY
+from ..tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -89,6 +91,7 @@ from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_MIN_TILES
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_AB_STAGES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_C_STAGES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
@@ -390,6 +393,9 @@ CUTE_TCGEN05_TUNABLE_KEYS: tuple[str, ...] = (
     C_STAGES_KEY,
     TCGEN05_SPLIT_K_CONFIG_KEY,
     TCGEN05_MEMBER_MAJOR_CONFIG_KEY,
+    TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY,
+    TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY,
+    TCGEN05_A_SOURCE_CONFIG_KEY,
     TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY,
     TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY,
     TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY,

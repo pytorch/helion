@@ -334,6 +334,10 @@ def _ink_mini_moe_nvfp4(
     # The next kernel's launch overlaps C (its wait still follows this kernel's end).
     hl.pdl_launch_dependents()
 
+    # Each C task reads its columns of every routed slot: one barrier after R2 costs less here than a release per
+    # R2 task for C's per-chunk waits.
+    hl.barrier()
+
     # C. Stock: routed_sconv_epilogue (sconv.cuh, MTP verify): each verify row's combine of its routed rows (bf16 of
     # the fp32 sum in top-k order), the short conv over rows t - 3 .. t (rows before the window from the request's
     # conv-state slot, 0 without one), its window saved for the commit, residual, (W + 1)^-0.5, then partial +

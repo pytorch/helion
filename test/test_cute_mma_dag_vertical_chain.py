@@ -78,6 +78,28 @@ def _b2b_relu(x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor) -> torch.Tens
 
 
 @helion.kernel(backend="cute", static_shapes=True)
+def _b2b_relu_behind_a_guard(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    enabled: torch.Tensor,
+    y: torch.Tensor,
+) -> torch.Tensor:
+    m, k0 = x.size()
+    n_last = w1.size(0)
+    for tile_m in hl.tile(m):
+        if enabled[0] != 0:
+            acc0 = hl.zeros([tile_m, w0.size(0)], dtype=torch.float32)
+            for tile_k in hl.tile(k0):
+                acc0 = hl.dot(x[tile_m, tile_k], w0[:, tile_k].T, acc=acc0)
+            t0 = torch.relu(acc0.to(x.dtype).to(torch.float32)).to(x.dtype)
+            for tile_n in hl.tile(n_last):
+                accl = hl.dot(t0, w1[tile_n, :].T)
+                y[tile_m, tile_n] = accl.to(x.dtype)
+    return y
+
+
+@helion.kernel(backend="cute", static_shapes=True)
 def _b2b_relu_mn_major(
     x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
 ) -> torch.Tensor:
@@ -516,6 +538,37 @@ def _ref_chain(
         else:
             h = acc
     return h
+
+
+def test_vertical_chain_is_not_taken_behind_a_root_guard() -> None:
+    """The chain's kernel renders no root guard (``MmaDagProgram.guard``):
+    a chain behind one keeps the owner's other modes and gets no chain
+    plan and no chain seed, where its twin without the guard gets both."""
+    with gb300_target(), forbid_cuda_work():
+        args = (
+            torch.empty((256, 32), dtype=torch.bfloat16),
+            torch.empty((64, 32), dtype=torch.bfloat16),
+            torch.empty((32, 64), dtype=torch.bfloat16),
+        )
+        guarded = (
+            *args,
+            torch.ones(1, dtype=torch.int32),
+            torch.empty((256, 32), dtype=torch.bfloat16),
+        )
+        for kernel, kernel_args, chain in (
+            (_b2b_relu, args, True),
+            (_b2b_relu_behind_a_guard, guarded, False),
+        ):
+            spec = kernel._bind_isolated(kernel_args).config_spec
+            facts = spec.cute_mma_dag_facts
+            assert facts is not None and facts.tcgen05 is not None
+            assert (facts.tcgen05.vertical_chain is not None) == chain
+            seeds = [
+                seed
+                for seed in spec.compiler_seed_configs
+                if seed.config.get(MMA_DAG_EPILOGUE_KEY) == MMA_DAG_EPILOGUE_CHAIN
+            ]
+            assert bool(seeds) == chain
 
 
 @_SM100_GPU

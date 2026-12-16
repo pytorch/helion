@@ -406,19 +406,21 @@ def _late_pdl_wait_names(fn: DeviceFunction) -> set[str]:
     argument whose fake tensor shares their storage (a host view or
     alias, a tensor descriptor built on them).  The first mention of any
     of these bounds the late wait.  Empty when the wait stays at the top:
-    no fill kernel (none admitted or every fill elided as dead, so the
-    kernel's primary is an unknown predecessor), the tcgen05 entry-wait
-    path, no filled tensor the kernel touches, or a kernel with access
-    paths the names cannot account for (wrapper-only or extra
-    parameters: a lowering's own tensor maps and pointers, the flash
-    backward's ``_fbwd_tma_dq``, which reduce into a tensor without
-    naming it)."""
+    no fill kernel (none admitted, every fill elided as dead, or a stage of
+    a bundle of separately launched roots, whose fills are its wrapper's:
+    the kernel's primary is an unknown predecessor, or the stage before
+    it), the tcgen05 entry-wait path, no filled tensor the kernel touches,
+    or a kernel with access paths the names cannot account for
+    (wrapper-only or extra parameters: a lowering's own tensor maps and
+    pointers, the flash backward's ``_fbwd_tma_dq``, which reduce into a
+    tensor without naming it)."""
     from ..host_zero_fill_launches import zero_fill_launch_tensors
     from ..host_zero_fill_launches import zero_fill_launches_apply
 
     env = CompileEnvironment.current()
+    host = HostFunction.current()
     if fn.cute_state.tcgen05.pdl_entry_wait or not zero_fill_launches_apply(
-        fn, env, fn.config
+        host, fn, env, fn.config
     ):
         return set()
     if (
@@ -427,7 +429,6 @@ def _late_pdl_wait_names(fn: DeviceFunction) -> set[str]:
         or fn.sourceless_prologue_params
     ):
         return set()
-    host = HostFunction.current()
     storages = {
         fake.untyped_storage()
         for fake in zero_fill_launch_tensors(host, env, fn.config)

@@ -4908,6 +4908,179 @@ def test_dual_output_masked_batched_transpose_seeds_staged_store() -> None:
         assert "_cute_store_u16_vec(" in code_dual
 
 
+def test_batched_staged_store_seed_pairs_its_lanes_into_the_image() -> None:
+    """The seeds of ``_batched_staged_store_seeds`` leave ``cute_pair_lane_math``
+    out, so they render with it on: the masked half's product is one packed
+    multiply per two lanes, and ``stage_cta_loads``, which runs after the
+    pairs, still stages the transposed output, both lanes of a pair storing
+    into the image.  With the knob off the lanes are scalar and the staging
+    is the same."""
+    in0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out1 = torch.empty_strided((128, 16, 256), (1, 32768, 128), dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _dual_output_masked_batched_transpose,
+            (in0, out0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        seed = next(
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        )
+        assert "cute_pair_lane_math" not in seed.config
+        paired = bound.to_code(seed)
+        scalar = bound.to_code(
+            helion.Config(**{**seed.config, "cute_pair_lane_math": False})
+        )
+    assert paired.count("cute.arch.mul_packed_f32x2(") == 1
+    assert "_packed_f32x2(" not in scalar
+    staging = [
+        line
+        for line in scalar.splitlines()
+        if "_cta_" in line and "indices_2" not in line
+    ]
+    assert any("_cta_store = cute.arch.alloc_smem(" in line for line in staging)
+    for code, stores in ((paired, 2), (scalar, 1)):
+        # The image, the barrier and the flush are the same; each lane's
+        # store goes to the image and none to ``out1`` itself.
+        assert [
+            line
+            for line in code.splitlines()
+            if "_cta_" in line and "indices_2" not in line
+        ] == staging
+        assert code.count(")).store(cutlass.BFloat16(") == stores
+        assert code.count("(_cta_store + (") == stores + 1
+        assert code.count("out1.iterator") == 1
+        assert code.count("cute.arch.store(out1.iterator + ") == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gathered_odd_store_cat(
+    in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor
+) -> None:
+    b, g, c, s = out0.size()
+    for tile_b, tile_g, tile_c, tile_s in hl.tile([b, g, c, s]):
+        use0 = (tile_b.index < b // 2).reshape([tile_b, 1, 1, 1])
+        idx0 = (
+            tile_s.index
+            + s * tile_g.index.reshape([tile_g, 1])
+            + (s * g) * tile_b.index.reshape([tile_b, 1, 1])
+        )
+        v0 = (
+            hl.load(in0, [idx0, tile_c], extra_mask=use0)
+            .permute(0, 1, 3, 2)
+            .to(torch.float32)
+        )
+        idx1 = (
+            tile_s.index
+            + s * tile_c.index.reshape([tile_c, 1])
+            + (s * c) * tile_g.index.reshape([tile_g, 1, 1])
+            + (s * c * g) * (tile_b.index - b // 2).reshape([tile_b, 1, 1, 1])
+        )
+        v1 = hl.load(in1, [idx1], extra_mask=~use0).to(torch.float32)
+        out0[tile_b, tile_g, tile_c, tile_s] = torch.where(use0, v0, v1).to(
+            torch.bfloat16
+        )
+
+
+def test_gathered_wide_store_load_packet_seeds_odd_store() -> None:
+    """A gathered transposed store with odd inner store dim > 32 (e.g. 49) has
+    no >=8B store packet (``flush_width is None``) so ``_gathered_staged_store_seeds``
+    falls back to unstaged wide-store (64 store threads) 16B/32B load-packet
+    seeds with unit batch blocks and predicated/guarded lanes."""
+    bf16 = torch.bfloat16
+    b, g, c, s = 8, 6, 128, 49
+    in0 = torch.empty_strided(((b // 2) * g * s, c), (c, 1), dtype=bf16)
+    in1 = torch.empty((b // 2) * g * c * s, dtype=bf16)
+    out0 = torch.empty((b, g, c, s), dtype=bf16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _gathered_odd_store_cat, (in0, in1, out0), capability=(10, 3), num_sm=160
+        )
+        wide_seeds = [
+            s_cfg
+            for s_cfg in bound.config_spec.compiler_seed_configs
+            if not s_cfg.config.get("cute_staged_load")
+            and s_cfg.config.get("cute_vector_widths", [1, 1, 1, 1])[2] in (8, 16)
+            and s_cfg.config.get("block_sizes", [0, 0, 0, 0])[3] == 64
+        ]
+        assert len(wide_seeds) == 2
+        for cfg in wide_seeds:
+            assert cfg.config["block_sizes"][:2] == [1, 1]
+            assert cfg.config["num_threads"][3] == 64
+            assert cfg.config.get("cute_guarded_lanes") is True
+            assert cfg.config.get("cute_predicated_element_loads") is True
+            assert cfg.config["loop_orders"] == [[3, 2, 0, 1]]
+        code = bound.to_code(wide_seeds[0])
+        assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code
+        assert "alloc_smem(" not in code
+        gen = bound.config_spec.create_config_generation()
+        assert any(
+            cfg.config["block_sizes"] == [1, 1, 16, 64]
+            and cfg.config["cute_vector_widths"] == [1, 1, 8, 1]
+            for _, cfg in gen.seed_flat_config_pairs()
+        )
+        # Narrow odd store dim <= 32 (e.g. 25) gets no 64-thread wide-store seed.
+        s_small = 25
+        bound_small = cpu_bind(
+            _gathered_odd_store_cat,
+            (
+                torch.empty_strided(((b // 2) * g * s_small, c), (c, 1), dtype=bf16),
+                torch.empty((b // 2) * g * c * s_small, dtype=bf16),
+                torch.empty((b, g, c, s_small), dtype=bf16),
+            ),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        assert not any(
+            not s_cfg.config.get("cute_staged_load")
+            and s_cfg.config.get("block_sizes", [0, 0, 0, 0])[3] == 64
+            and s_cfg.config.get("cute_vector_widths", [1, 1, 1, 1])[2] >= 8
+            for s_cfg in bound_small.config_spec.compiler_seed_configs
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_transpose_scale(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile(x.shape):
+        out[tile_n, tile_c, tile_s] = x[tile_n, tile_c, tile_s] * 2
+    return out
+
+
+def test_register_transpose_seeds_include_128b_line_and_half_reg_shapes() -> None:
+    """On SM100+, ``_register_transpose_seeds`` supplements the 64B-load
+    ``[1, 32, 128]`` seeds with a 128B-load-line ``[1, 64, 64]`` 1-warp seed
+    (``vec=[1, 16, 8]``) and a half-register 16B-load ``[1, 32, 64]`` 1-warp
+    seed (``vec=[1, 8, 8]``), both rendering zero-SMEM 2D register transposes."""
+    bf16 = torch.bfloat16
+    x = torch.empty_strided((16, 256, 128), (32768, 1, 256), dtype=bf16)
+    with cpu_render_target():
+        bound = cpu_bind(_batched_transpose_scale, (x,), capability=(10, 3), num_sm=160)
+        reg = _register_transpose_seeds(bound)
+        shapes = [
+            (s["block_sizes"], s["num_threads"], s["cute_vector_widths"]) for s in reg
+        ]
+        assert ([1, 64, 64], [1, 4, 8], [1, 16, 8]) in shapes
+        assert ([1, 32, 64], [1, 4, 8], [1, 8, 8]) in shapes
+        for target_vw in ([1, 16, 8], [1, 8, 8]):
+            seed = next(
+                s
+                for s in reg
+                if s["cute_vector_widths"] == target_vw and s["block_sizes"][2] == 64
+            )
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**seed))
+            )
+            assert "_reg2d_vec" in code
+            assert "_cute_store_u16_vec(" in code
+            assert "alloc_smem(" not in code
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
@@ -5397,3 +5570,59 @@ class TestCuteTransposedStoreSeeds(TestCase):
         )
         torch.testing.assert_close(out0, expected, rtol=0, atol=0)
         torch.testing.assert_close(out1, expected, rtol=0, atol=0)
+
+    def test_gathered_wide_store_load_packet_seed_is_bitwise_torch(self) -> None:
+        b, g, c, s = 8, 6, 128, 49
+        raw0 = torch.randn(b // 2, g, s, c, dtype=torch.bfloat16, device=DEVICE)
+        raw1 = torch.randn(b // 2, g, c, s, dtype=torch.bfloat16, device=DEVICE)
+        in0 = raw0.reshape((b // 2) * g * s, c)
+        in1 = raw1.reshape(-1)
+        out0 = torch.empty(b, g, c, s, dtype=torch.bfloat16, device=DEVICE)
+        bound = _gathered_odd_store_cat.bind((in0, in1, out0))
+        wide_seed = next(
+            dict(s_cfg.config)
+            for s_cfg in bound.config_spec.compiler_seed_configs
+            if not s_cfg.config.get("cute_staged_load")
+            and s_cfg.config.get("block_sizes") == [1, 1, 16, 64]
+            and s_cfg.config.get("cute_vector_widths") == [1, 1, 8, 1]
+        )
+        code, _ = code_and_output(
+            _gathered_odd_store_cat, (in0, in1, out0), **wide_seed
+        )
+        assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code
+        assert "alloc_smem(" not in code
+        expected = torch.cat([raw0.permute(0, 1, 3, 2), raw1], dim=0)
+        torch.testing.assert_close(out0, expected, rtol=0, atol=0)
+
+    def test_register_transpose_half_reg_seed_is_bitwise_torch(self) -> None:
+        raw = torch.randn(16, 128, 256, dtype=torch.bfloat16, device=DEVICE)
+        x = raw.transpose(1, 2)
+        bound = _batched_transpose_scale.bind((x,))
+        reg = _register_transpose_seeds(bound)
+        half_seed = next(
+            s
+            for s in reg
+            if s["block_sizes"] == [1, 32, 64] and s["cute_vector_widths"] == [1, 8, 8]
+        )
+        code, out = code_and_output(_batched_transpose_scale, (x,), **half_seed)
+        assert "_reg2d_vec" in code
+        assert "alloc_smem(" not in code
+        torch.testing.assert_close(out, x * 2, rtol=0, atol=0)
+
+    @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
+    def test_register_transpose_128b_line_seed_is_bitwise_torch(self) -> None:
+        raw = torch.randn(16, 128, 256, dtype=torch.bfloat16, device=DEVICE)
+        x = raw.transpose(1, 2)
+        bound = _batched_transpose_scale.bind((x,))
+        reg = _register_transpose_seeds(bound)
+        line128_seed = next(
+            s
+            for s in reg
+            if s["block_sizes"] == [1, 64, 64]
+            and s["num_threads"] == [1, 4, 8]
+            and s["cute_vector_widths"] == [1, 16, 8]
+        )
+        code, out = code_and_output(_batched_transpose_scale, (x,), **line128_seed)
+        assert "_reg2d_vec" in code
+        assert "alloc_smem(" not in code
+        torch.testing.assert_close(out, x * 2, rtol=0, atol=0)

@@ -481,6 +481,44 @@ def test_the_per_block_check_holds_a_resident_stage_to_the_static_limit(
             check_smem_budget(kernel, {})
 
 
+@pytest.mark.parametrize(
+    ("dynamic", "static", "refused"),
+    [
+        (65536, 4096, None),
+        (65536, 49156, "49156 bytes of shared memory, over the 49152-byte"),
+        (98304, 4096, "102400 bytes of shared memory, over the 101376-byte"),
+    ],
+)
+def test_below_sm_90_dynamic_memory_counts_toward_the_opt_in_capacity(
+    dynamic: int, static: int, refused: str | None
+) -> None:
+    # Below sm_90 libNVVM caps static arrays at 48 KiB; the register-MMA
+    # runtime's buffers come from dynamic memory, which counts toward the
+    # block's opt-in capacity (99 KiB on an RTX 4090) instead.
+    kernel = ast.parse(
+        "def kernel(x):\n"
+        "    ring = _helion_mma_dag.alloc_smem("
+        f"cutlass.Uint8, {dynamic}, 128)\n"
+        "    stage = cute.arch.alloc_smem("
+        f"cutlass.Uint8, {static}, alignment=16)\n"
+        "    x[0] = ring[0] + stage[0]\n"
+    ).body[0]
+    assert isinstance(kernel, ast.FunctionDef)
+    env = SimpleNamespace(
+        device=torch.device("cpu"),
+        config_spec=SimpleNamespace(target_device_capability=(8, 9)),
+    )
+    with (
+        patch.object(CompileEnvironment, "current", return_value=env),
+        patch.object(target_facts, "per_cta_smem_capacity_bytes", return_value=101376),
+    ):
+        if refused is None:
+            check_smem_budget(kernel, {})
+        else:
+            with pytest.raises(helion.exc.BackendUnsupported, match=refused):
+                check_smem_budget(kernel, {})
+
+
 def test_a_read_counts_for_the_binding_it_sees() -> None:
     # Two 160000-byte buffers, of which the code reads one: counted both,
     # they would pass the 232448-byte maximum.

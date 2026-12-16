@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import subprocess
@@ -23,14 +24,11 @@ import sys
 import textwrap
 import threading
 import time
-from typing import TYPE_CHECKING
+import types
 
 import pytest
 
 from test import conftest as test_conftest
-
-if TYPE_CHECKING:
-    import types
 
 pytestmark = pytest.mark.cpu_only
 
@@ -72,7 +70,7 @@ OWNERS = {1001: "vasiliy", 1002: "vasiliy", 2001: "vasiliy", 3001: "me"}
 def _gpus() -> list:
     gpus = gpu_board.parse_gpu_csv(GPU_CSV)
     by_uuid = {g.uuid: g for g in gpus}
-    for uuid, pid in gpu_board.parse_process_csv(PROC_CSV):
+    for uuid, pid, _memory in gpu_board.parse_process_csv(PROC_CSV):
         gpu = by_uuid[uuid]
         gpu.processes[OWNERS[pid]] = gpu.processes.get(OWNERS[pid], 0) + 1
     return gpus
@@ -162,10 +160,15 @@ def test_parse_nvidia_smi_csv():
     assert gpus[1].utilization == 96.0
     assert gpus[5].utilization == 0.0  # [N/A]
     assert gpu_board.parse_process_csv(PROC_CSV + "garbage\n") == [
-        ("GPU-bbb", 1001),
-        ("GPU-bbb", 1002),
-        ("GPU-ccc", 2001),
-        ("GPU-eee", 3001),
+        ("GPU-bbb", 1001, None),
+        ("GPU-bbb", 1002, None),
+        ("GPU-ccc", 2001, None),
+        ("GPU-eee", 3001, None),
+    ]
+    # With used_memory (MiB), which nvidia-smi may not know.
+    assert gpu_board.parse_process_csv("GPU-a, 7, 512\nGPU-a, 8, [N/A]\n") == [
+        ("GPU-a", 7, 512),
+        ("GPU-a", 8, None),
     ]
 
 
@@ -830,6 +833,9 @@ def test_guide_prints_the_bootstrap_doc(board, capsys):
     assert out.startswith("# GPU board for this machine") and str(board) in out
     assert "iflag=nofollow" in out and "umask 077" in out
     assert "~/.cache/gpu-board/gpu_board.py" in out
+    # The monitoring daemons it ignores, for other readers of the board.
+    words = " ".join(out.split())
+    assert "are `dynolog` and all 0 does not count as a process" in words
 
 
 def test_mine_matches_names_exactly(board):
@@ -3009,7 +3015,7 @@ def test_cpu_lane_does_not_discover_or_claim_gpus(tmp_path, monkeypatch):
 
 
 def test_nvidia_smi_is_asked_again_when_it_does_not_answer(monkeypatch):
-    monkeypatch.setattr(gpu_board, "sample_rocm", lambda owner_of: None)
+    monkeypatch.setattr(gpu_board, "sample_rocm", lambda identify: None)
     # It answers in a fraction of a second, but took 20 while a thousand
     # test workers started; a call that times out says nothing about the GPUs.
     calls = []
@@ -3098,19 +3104,795 @@ def test_sample_rocm_joins_kfd_gpu_ids_to_drm_and_processes(monkeypatch, tmp_pat
     queue.mkdir(parents=True)
     (queue / "gpuid").write_text("19")
     (process / "vram_28").write_text("64")
-    gpus = gpu_board.sample_gpus(samples=2, interval=0, owner_of=lambda pid: str(pid))
+    gpus = gpu_board.sample_gpus(
+        samples=2, interval=0, identify=lambda pid: (str(pid), None)
+    )
     assert [(g.index, g.uuid, g.processes) for g in gpus] == [
         (0, "GPU-0000000000000002", {"1234": 1}),
         (1, "GPU-000000000000000a", {"1234": 1}),
+    ]
+    # KFD reports the process's memory on gpu_id 28 (64 bytes: 0 MiB), and
+    # none on 19, where it has only a queue and no vram_19 (an older kernel).
+    assert [(g.process_memory_mib, g.processes_reported) for g in gpus] == [
+        (0, 0),
+        (0, 1),
     ]
     assert (gpus[0].memory_used_mib, gpus[0].memory_total_mib, gpus[0].utilization) == (
         8,
         512,
         7,
     )
+    # With 2 GiB in use, the process's unreported memory on 19 may be all of
+    # it; on 28 KFD says that it holds none, so someone else does. A zero
+    # counter is such a report too.
+    for minor in (129, 130):
+        card = drm / f"renderD{minor}/device"
+        (card / "mem_info_vram_used").write_text(str(2048 << 20))
+        (card / "mem_info_vram_total").write_text(str(65536 << 20))
+    gpus = gpu_board.sample_gpus(identify=lambda pid: ("me", None))
+    assert [gpu_board.classify(g, "me") for g in gpus] == ["mine", "idle"]
+    (process / "vram_19").write_text("0")
+    gpus = gpu_board.sample_gpus(identify=lambda pid: ("me", None))
+    assert [(g.processes, g.processes_reported) for g in gpus] == [
+        ({"me": 1}, 1),
+        ({"me": 1}, 1),
+    ]
+    assert [gpu_board.classify(g, "me") for g in gpus] == ["idle", "idle"]
     (drm / "renderD129/device/gpu_busy_percent").unlink()
     with pytest.raises(gpu_board.GpuDiscoveryError, match="AMD GPU state"):
         gpu_board.sample_gpus()
+
+
+def _amd_host(monkeypatch, root: Path, processes: dict) -> Path:
+    """A two-GPU AMD host under ``root`` (KFD gpu_ids 100 and 101) with
+    ``processes``: pid -> (MiB in its vram_<gpu_id> files, the gpu_ids of
+    its queues). Returns KFD's proc directory."""
+    monkeypatch.setattr(gpu_board, "_nvidia_smi", lambda *args: "")
+    kfd, drm = root / "kfd", root / "drm"
+    monkeypatch.setattr(gpu_board, "KFD", kfd)
+    monkeypatch.setattr(gpu_board, "DRM", drm)
+    for index in range(2):
+        node = kfd / f"topology/nodes/{index + 1}"
+        node.mkdir(parents=True)
+        (node / "gpu_id").write_text(str(100 + index))
+        (node / "properties").write_text(
+            f"drm_render_minor {128 + index}\nunique_id {index + 1}\n"
+        )
+        card = drm / f"renderD{128 + index}/device"
+        card.mkdir(parents=True)
+        (card / "mem_info_vram_used").write_text(str(4096 << 20))
+        (card / "mem_info_vram_total").write_text(str(294896 << 20))
+        (card / "gpu_busy_percent").write_text("0")
+    for pid, (vram, queues) in processes.items():
+        process = kfd / f"proc/{pid}"
+        (process / "queues").mkdir(parents=True)
+        for qid, gpu_id in enumerate(queues):
+            (process / f"queues/{qid}").mkdir()
+            (process / f"queues/{qid}/gpuid").write_text(str(gpu_id))
+        for gpu_id, mib in vram.items():
+            (process / f"vram_{gpu_id}").write_text(str(mib << 20))
+    return kfd / "proc"
+
+
+class _KfdDriver:
+    """amdkfd changing processes while the board scans. The next
+    Path.read_text, iterdir or stat of a (method name, path) key in
+    ``failures`` calls its value, which may change the tree, and raises the
+    OSError that returns; every such call of a key in ``broken`` raises an
+    OSError with the errno it maps to. The board's clock (time.monotonic)
+    reads ``now``, which the board's pauses (time.sleep) advance, and a
+    slow failing read (``appear``'s ``took``); the pauses go to ``pauses``
+    and first run what the driver does next, the callables in ``later``."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.failures: dict = {}
+        self.broken: dict = {}
+        self.later: list = []
+        self.pauses: list = []
+        self.now = 0.0
+        for name in ("read_text", "iterdir", "stat"):
+            monkeypatch.setattr(Path, name, self._wrap(name, getattr(Path, name)))
+        monkeypatch.setattr(
+            gpu_board,
+            "time",
+            types.SimpleNamespace(monotonic=lambda: self.now, sleep=self._sleep),
+        )
+
+    def _wrap(self, name, original):
+        def method(path, *args, **kwargs):
+            fail = self.failures.pop((name, path), None)
+            if fail is not None:
+                raise fail()
+            number = self.broken.get((name, path))
+            if number is not None:
+                raise _error(number, path)
+            return original(path, *args, **kwargs)
+
+        return method
+
+    def _sleep(self, seconds) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+        while self.later:
+            self.later.pop(0)()
+
+    def vanish(self, call, path, number, now, then=None) -> None:
+        """``path`` fails with ``number`` as the driver removes ``now``, and
+        ``then`` at the board's next pause."""
+
+        def fail() -> OSError:
+            _remove(now)
+            if then is not None:
+                self.later.append(lambda: _remove(then))
+            return _error(number, path)
+
+        self.failures[(call, path)] = fail
+
+    def appear(self, call, path, create, took: float = 0.0) -> None:
+        """``path``, which is not there yet, fails with ENOENT after ``took``
+        seconds; the driver calls ``create`` at the board's next pause."""
+
+        def fail() -> OSError:
+            self.now += took
+            self.later.append(create)
+            return _error(errno.ENOENT, path)
+
+        self.failures[(call, path)] = fail
+
+
+def _error(number: int, path: Path) -> OSError:
+    return OSError(number, os.strerror(number), str(path))
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def test_sample_rocm_leaves_out_processes_that_exit_during_the_scan(
+    monkeypatch, tmp_path
+):
+    """amdkfd removes an exited process's files one at a time and then its
+    directory: the board saw "[Errno 2] No such file or directory:
+    '.../proc/233807/vram_37977'" (the file gone, its directory not yet)
+    and "[Errno 19] No such device" (a file opened before it was removed).
+    Such a process is left out, as one that exited before the scan is."""
+    proc = _amd_host(
+        monkeypatch,
+        tmp_path,
+        {
+            10: ({100: 500, 101: 0}, [101]),  # runs on
+            20: ({100: 300, 101: 300}, []),  # vram_101 goes, then the rest
+            30: ({100: 300, 101: 300}, [100]),  # vram_100 was open: ENODEV
+            40: ({100: 300, 101: 0}, [100]),  # queues/ goes, then the rest
+            50: ({100: 0, 101: 0}, [100, 101]),  # destroys its queue on 101
+            60: ({100: 0, 101: 200}, []),  # reaped, then KFD removes it
+            70: ({100: 0, 101: 100}, []),  # /proc does not show it (hidepid)
+        },
+    )
+    driver = _KfdDriver(monkeypatch)
+    driver.vanish(
+        "read_text",
+        proc / "20/vram_101",
+        errno.ENOENT,
+        proc / "20/vram_101",
+        proc / "20",
+    )
+    driver.vanish("read_text", proc / "30/vram_100", errno.ENODEV, proc / "30")
+    driver.vanish(
+        "iterdir", proc / "40/queues", errno.ENOENT, proc / "40/queues", proc / "40"
+    )
+    driver.vanish(
+        "read_text", proc / "50/queues/1/gpuid", errno.ENODEV, proc / "50/queues/1"
+    )
+    asked = []
+
+    def identify(pid):
+        asked.append(pid)
+        if pid == 60:
+            _remove(proc / "60")
+        return {10: "vasiliy", 50: "mallory"}.get(pid, "?"), None
+
+    gpus = gpu_board.sample_gpus(identify=identify)
+    assert driver.failures == {} and driver.later == []
+    # The board read 20 and 40 again once, and found their directories gone.
+    assert len(driver.pauses) == 2
+    assert sorted(asked) == [10, 50, 60, 70]
+    # (processes, MiB they hold, how many reported it); 50's queue on 101
+    # is gone and it holds no memory there, so it counts on 100 alone.
+    assert [
+        (g.processes, g.process_memory_mib, g.processes_reported) for g in gpus
+    ] == [
+        ({"vasiliy": 1, "mallory": 1}, 500, 2),
+        ({"vasiliy": 1, "?": 1}, 100, 2),
+    ]
+
+
+def test_sample_rocm_reads_again_live_processes_whose_files_are_missing(
+    monkeypatch, tmp_path
+):
+    """amdkfd creates a process's directory before its queues/ and vram_<id>
+    files and a queue's directory before its gpuid, and removes a queue's
+    gpuid before its directory: a scan can find a file missing while the
+    process lives on. Such a process is read again, and counted."""
+    proc = _amd_host(
+        monkeypatch,
+        tmp_path,
+        {
+            10: ({100: 500, 101: 0}, [101]),  # runs on
+            80: ({}, []),  # being created: its directory alone so far
+            90: ({100: 0, 101: 0}, [101]),  # creating a queue on 101
+            95: ({100: 0, 101: 0}, [100, 101]),  # destroying its queue on 100
+        },
+    )
+    (proc / "80/queues").rmdir()
+    (proc / "90/queues/0/gpuid").unlink()
+    driver = _KfdDriver(monkeypatch)
+
+    def create_80() -> None:
+        # By the board's next read 80 has its files and a queue on 100.
+        (proc / "80/queues/0").mkdir(parents=True)
+        (proc / "80/queues/0/gpuid").write_text("100")
+        for gpu_id in (100, 101):
+            (proc / f"80/vram_{gpu_id}").write_text("0")
+
+    driver.appear("iterdir", proc / "80/queues", create_80)
+    # A loaded host: this read takes longer than KFD_SETTLE_SECONDS, which
+    # count from the first read that misses a file.
+    driver.appear(
+        "read_text",
+        proc / "90/queues/0/gpuid",
+        lambda: (proc / "90/queues/0/gpuid").write_text("101"),
+        took=2 * gpu_board.KFD_SETTLE_SECONDS,
+    )
+    driver.vanish(
+        "read_text",
+        proc / "95/queues/0/gpuid",
+        errno.ENOENT,
+        proc / "95/queues/0/gpuid",
+        proc / "95/queues/0",
+    )
+    asked = []
+
+    def identify(pid):
+        asked.append(pid)
+        return {10: "vasiliy", 80: "trent", 90: "peggy", 95: "walter"}[pid], None
+
+    gpus = gpu_board.sample_gpus(identify=identify)
+    assert driver.failures == {} and driver.later == []
+    # 80, 90 and 95 were each read once more.
+    assert len(driver.pauses) == 3
+    assert sorted(asked) == [10, 80, 90, 95]
+    assert [
+        (g.processes, g.process_memory_mib, g.processes_reported) for g in gpus
+    ] == [
+        ({"vasiliy": 1, "trent": 1}, 500, 2),
+        ({"vasiliy": 1, "peggy": 1, "walter": 1}, 0, 3),
+    ]
+
+
+def test_sample_rocm_times_each_missing_file_from_its_own_first_miss(
+    monkeypatch, tmp_path
+):
+    """KFD_SETTLE_SECONDS count for each missing file from the first read
+    that missed it: a read that misses another file starts that file's time,
+    so a slow read that crosses the first file's second does not stop
+    selection for a file that has only just gone missing."""
+    proc = _amd_host(monkeypatch, tmp_path, {90: ({100: 0, 101: 0}, [101])})
+    (proc / "90/queues/0/gpuid").unlink()
+    driver = _KfdDriver(monkeypatch)
+    # The queue's gpuid is created after the first read. The second read is
+    # slow (a loaded host), and vram_100, which it listed, is not there when
+    # it reads the file; the next read finds it.
+    driver.appear(
+        "read_text",
+        proc / "90/queues/0/gpuid",
+        lambda: (proc / "90/queues/0/gpuid").write_text("101"),
+    )
+    driver.appear(
+        "read_text",
+        proc / "90/vram_100",
+        lambda: (proc / "90/vram_100").write_text("0"),
+        took=2 * gpu_board.KFD_SETTLE_SECONDS,
+    )
+    gpus = gpu_board.sample_gpus(identify=lambda pid: ("peggy", None))
+    assert driver.failures == {} and driver.later == []
+    assert len(driver.pauses) == 2
+    assert [(g.processes, g.processes_reported) for g in gpus] == [
+        ({}, 0),
+        ({"peggy": 1}, 1),
+    ]
+
+
+def test_sample_rocm_names_the_file_of_a_read_that_fails(monkeypatch, tmp_path):
+    """An error of the read itself (ENODEV for a file removed after it was
+    opened) carries no file name. The board gives it the path it read, so
+    that two such files in turn are timed apart (here across a read that
+    takes twice KFD_SETTLE_SECONDS), and its error names the file."""
+    proc = _amd_host(monkeypatch, tmp_path, {90: ({100: 0, 101: 0}, [101])})
+    driver = _KfdDriver(monkeypatch)
+
+    def unnamed(took: float):
+        def fail() -> OSError:
+            driver.now += took
+            return OSError(errno.ENODEV, os.strerror(errno.ENODEV))
+
+        return fail
+
+    driver.failures[("read_text", proc / "90/queues/0/gpuid")] = unnamed(0.0)
+    driver.failures[("read_text", proc / "90/vram_100")] = unnamed(
+        2 * gpu_board.KFD_SETTLE_SECONDS
+    )
+    gpus = gpu_board.sample_gpus(identify=lambda pid: ("peggy", None))
+    assert driver.failures == {} and len(driver.pauses) == 2
+    assert [g.processes for g in gpus] == [{}, {"peggy": 1}]
+    driver.failures[("read_text", proc / "90/vram_100")] = unnamed(0.0)
+    with pytest.raises(OSError) as info:
+        gpu_board._read_text(proc / "90/vram_100")
+    assert info.value.errno == errno.ENODEV
+    assert info.value.filename == str(proc / "90/vram_100")
+
+
+def test_sample_rocm_stops_reading_a_process_whose_files_keep_changing(
+    monkeypatch, tmp_path
+):
+    """Files that keep coming and going, each missing for less than
+    KFD_SETTLE_SECONDS, stop selection KFD_SETTLE_LIMIT_SECONDS after the
+    first read that missed one."""
+    proc = _amd_host(monkeypatch, tmp_path, {90: ({100: 0, 101: 0}, [101])})
+    monkeypatch.setattr(gpu_board, "KFD_SETTLE_POLL_SECONDS", 0.25)
+    driver = _KfdDriver(monkeypatch)
+    gpuid, vram = proc / "90/queues/0/gpuid", proc / "90/vram_100"
+
+    def flip(this: Path, other: Path):
+        def fail() -> OSError:
+            driver.failures[("read_text", other)] = flip(other, this)
+            return _error(errno.ENOENT, this)
+
+        return fail
+
+    driver.failures[("read_text", gpuid)] = flip(gpuid, vram)
+    with pytest.raises(gpu_board.GpuDiscoveryError, match="AMD GPU state"):
+        gpu_board.sample_gpus(identify=lambda pid: ("peggy", None))
+    limit = gpu_board.KFD_SETTLE_LIMIT_SECONDS
+    assert driver.pauses == [0.25] * int(limit / 0.25)
+
+
+def test_sample_rocm_stops_on_missing_or_unreadable_telemetry(monkeypatch, tmp_path):
+    """A file that stays missing while its process's directory stands (the
+    driver does not provide it), other errors of a process's files, and any
+    error of the topology or of DRM stop selection, as before."""
+    proc = _amd_host(monkeypatch, tmp_path, {10: ({100: 500, 101: 0}, [101])})
+    monkeypatch.setattr(gpu_board, "KFD_SETTLE_SECONDS", 1.0)
+    monkeypatch.setattr(gpu_board, "KFD_SETTLE_POLL_SECONDS", 0.25)
+    kfd, card = gpu_board.KFD, gpu_board.DRM / "renderD129/device"
+    vram = proc / "10/vram_100"
+    driver = _KfdDriver(monkeypatch)
+
+    def sample() -> str:
+        driver.pauses.clear()
+        with pytest.raises(gpu_board.GpuDiscoveryError, match="AMD GPU state") as info:
+            gpu_board.sample_gpus(identify=lambda pid: ("vasiliy", None))
+        driver.broken.clear()
+        return str(info.value)
+
+    # (method, path, errno that every such call gets, whether the board reads
+    # the process again until KFD_SETTLE_SECONDS have passed: it pauses 4
+    # times, and raises at the fifth read, 1 s after the first)
+    for call, path, number, retries in [
+        # The process's directory stays: the file is missing, not the process.
+        ("read_text", vram, errno.ENOENT, True),
+        ("read_text", vram, errno.ENODEV, True),
+        # A queue's file is missing while the queue's directory stays.
+        ("read_text", proc / "10/queues/0/gpuid", errno.ENOENT, True),
+        # Not a file that is missing.
+        ("read_text", vram, errno.EACCES, False),
+        ("read_text", vram, errno.EIO, False),
+        ("iterdir", proc / "10", errno.EACCES, False),
+        ("iterdir", kfd / "proc", errno.EACCES, False),
+        # The topology and DRM are never a process that comes or goes.
+        ("iterdir", kfd / "topology/nodes", errno.EACCES, False),
+        ("read_text", kfd / "topology/nodes/2/gpu_id", errno.ENOENT, False),
+        ("read_text", kfd / "topology/nodes/2/properties", errno.ENODEV, False),
+        ("read_text", kfd / "topology/nodes/2/properties", errno.EACCES, False),
+        ("read_text", card / "mem_info_vram_used", errno.ENODEV, False),
+    ]:
+        driver.broken[(call, path)] = number
+        message = sample()
+        assert f"[Errno {number}]" in message and str(path) in message, (call, path)
+        assert driver.pauses == ([0.25] * 4 if retries else []), (call, path)
+    # Whether the directory went cannot be told.
+    driver.broken[("read_text", vram)] = errno.ENOENT
+    driver.broken[("stat", proc / "10")] = errno.EACCES
+    assert "[Errno 13]" in sample() and not driver.pauses
+    # A kernel without queues/.
+    (proc / "10/queues").rename(tmp_path / "queues")
+    assert "queues" in sample() and driver.pauses == [0.25] * 4
+    (tmp_path / "queues").rename(proc / "10/queues")
+    gpus = gpu_board.sample_gpus(identify=lambda pid: ("vasiliy", None))
+    assert [g.processes for g in gpus] == [{"vasiliy": 1}, {"vasiliy": 1}]
+
+
+def _proc_status(proc: Path, pid: int, name: bytes, uids: str) -> None:
+    """A /proc/<pid>/status under ``proc`` for a process ``name`` (the bytes
+    the kernel writes) with the real, effective, saved and filesystem
+    ``uids``."""
+    (proc / str(pid)).mkdir(parents=True)
+    (proc / str(pid) / "status").write_bytes(
+        b"Name:\t"
+        + name
+        + b"\nUmask:\t0022\nState:\tS (sleeping)\n"
+        + f"Tgid:\t{pid}\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n".encode()
+    )
+
+
+UID_NAMES = {0: "root", 999: "dyno", 1001: "vasiliy", 1002: "mallory", 3001: "me"}
+
+
+def _uid_names(monkeypatch) -> None:
+    monkeypatch.setattr(
+        gpu_board, "name_of_uid", lambda uid: UID_NAMES.get(uid, f"uid{uid}")
+    )
+
+
+def test_monitoring_daemons_need_their_name_and_uid(monkeypatch, tmp_path):
+    monkeypatch.setattr(gpu_board, "PROC", tmp_path)
+    _uid_names(monkeypatch)
+    _proc_status(tmp_path, 1, b"dynolog", "0\t0\t0\t0")
+    # dynolog runs as root: another system account's is not ignored.
+    _proc_status(tmp_path, 2, b"dynolog", "999\t999\t999\t999")
+    # Anyone can name a process dynolog; a setuid program keeps its real uid.
+    _proc_status(tmp_path, 3, b"dynolog", "1001\t1001\t1001\t1001")
+    _proc_status(tmp_path, 4, b"dynolog", "1001\t0\t0\t0")
+    _proc_status(tmp_path, 5, b"dynologd", "0\t0\t0\t0")  # not a listed name
+    # The kernel escapes only newline and backslash in a name, so no other
+    # byte ends a line (here a carriage return before a forged Uid, and a
+    # vertical tab), and a name need not decode.
+    _proc_status(tmp_path, 6, b"\rUid:\t0", "1002\t1002\t1002\t1002")
+    _proc_status(tmp_path, 7, b"dynolog\x0bX", "0\t0\t0\t0")
+    _proc_status(tmp_path, 8, b"\xff\xfe", "1002\t1002\t1002\t1002")
+    # 9 has exited.
+    assert [gpu_board.process_identity(pid) for pid in range(1, 10)] == [
+        ("root", "dynolog"),
+        ("dyno", None),
+        ("vasiliy", None),
+        ("vasiliy", None),
+        ("root", None),
+        ("mallory", None),
+        ("root", None),
+        ("mallory", None),
+        ("?", None),
+    ]
+    assert [gpu_board.pid_user(pid) for pid in (1, 6, 8, 9)] == [
+        "root",
+        "mallory",
+        "mallory",
+        "?",
+    ]
+
+
+def test_monitoring_daemons_do_not_count_as_use_on_amd(monkeypatch, tmp_path):
+    """root's dynolog holds a context and memory on every GPU of an MI350
+    host: a GPU with nothing else is free, the memory KFD reports for it and
+    for the other processes does not pass for a container's, and root does
+    not lower the fair share; anything else there counts as it did."""
+    monkeypatch.setattr(gpu_board, "_nvidia_smi", lambda *args: "")
+    _uid_names(monkeypatch)
+    kfd, drm, proc = tmp_path / "kfd", tmp_path / "drm", tmp_path / "proc"
+    monkeypatch.setattr(gpu_board, "KFD", kfd)
+    monkeypatch.setattr(gpu_board, "DRM", drm)
+    monkeypatch.setattr(gpu_board, "PROC", proc)
+    # GPU: (memory used in MiB, busy percent); the driver itself holds about
+    # 290 MiB of each, which no process reports.
+    cards = [
+        (777, 0),  # 0: only the daemon (487 MiB)
+        (1400, 0),  # 1: only the daemon: free once its memory is subtracted
+        (900, 0),  # 2: another account's idle process beside it
+        (1800, 0),  # 3: 1 GiB that no process explains (a container)
+        (777, 60),  # 4: busy, whoever runs there
+        (1750, 0),  # 5: a login account's "dynolog" and root's other work
+        (6300, 0),  # 6: this account's process (5527 MiB) beside it
+        (2900, 0),  # 7: this account's process (128 MiB) beside a hidden job
+    ]
+    for index, (used, busy) in enumerate(cards):
+        node = kfd / f"topology/nodes/{index + 1}"
+        node.mkdir(parents=True)
+        (node / "gpu_id").write_text(str(100 + index))
+        (node / "properties").write_text(
+            f"drm_render_minor {128 + index}\nunique_id {index + 1}\n"
+        )
+        card = drm / f"renderD{128 + index}/device"
+        card.mkdir(parents=True)
+        (card / "mem_info_vram_used").write_text(str(used << 20))
+        (card / "mem_info_vram_total").write_text(str(294896 << 20))
+        (card / "gpu_busy_percent").write_text(str(busy))
+    # pid: (name, uids, MiB it holds per GPU)
+    processes = {
+        10: (b"dynolog", "0\t0\t0\t0", dict.fromkeys(range(8), 487)),
+        20: (b"python", "1001\t1001\t1001\t1001", {2: 100}),
+        30: (b"dynolog", "1002\t1002\t1002\t1002", {5: 487}),
+        40: (b"python", "0\t0\t0\t0", {5: 487}),
+        50: (b"python", "3001\t3001\t3001\t3001", {6: 5527, 7: 128}),
+    }
+    for pid, (name, uids, held) in processes.items():
+        _proc_status(proc, pid, name, uids)
+        (kfd / f"proc/{pid}/queues").mkdir(parents=True)
+        for index, mib in held.items():
+            (kfd / f"proc/{pid}/vram_{100 + index}").write_text(str(mib << 20))
+    gpus = gpu_board.sample_gpus()
+    daemon = {"dynolog (root)": 1}
+    # (processes, MiB they hold, how many reported it, daemons, their MiB)
+    assert [
+        (
+            g.processes,
+            g.process_memory_mib,
+            g.processes_reported,
+            g.daemons,
+            g.daemon_memory_mib,
+        )
+        for g in gpus
+    ] == [
+        ({}, 0, 0, daemon, 487),
+        ({}, 0, 0, daemon, 487),
+        ({"vasiliy": 1}, 100, 1, daemon, 487),
+        ({}, 0, 0, daemon, 487),
+        ({}, 0, 0, daemon, 487),
+        ({"mallory": 1, "root": 1}, 974, 2, daemon, 487),
+        ({"me": 1}, 5527, 1, daemon, 487),
+        ({"me": 1}, 128, 1, daemon, 487),
+    ]
+    assert [gpu_board.classify(g, "me") for g in gpus] == [
+        "free",
+        "free",
+        "idle",
+        "idle",
+        "busy",
+        "idle",
+        "mine",
+        "idle",
+    ]
+    # Without the daemon's 487 MiB, GPU 1's 1400 would be a container's.
+    assert gpu_board.classify(replace(gpus[1], daemon_memory_mib=0), "me") == "idle"
+    assert gpu_board.active_accounts(gpus[:5], [], "me", NOW) == {"me", "vasiliy"}
+    assert gpu_board.active_accounts(gpus, [], "me", NOW) == {
+        "me",
+        "vasiliy",
+        "mallory",
+        "root",
+    }
+    # The MI350 host as it is between jobs: the daemon on each of 8 GPUs.
+    host = [replace(gpus[0], index=index) for index in range(8)]
+    views = gpu_board.build_views(host, [], "me", NOW)
+    status = gpu_board.render_status(views, [], [], "me", NOW, truth=True)
+    assert "ignored on GPUs 0, 1, 2, 3, 4, 5, 6, 7: dynolog (root)" in status
+    assert "free: 0, 1, 2, 3, 4, 5, 6, 7\n" in status
+    assert "fair share: 8 of 8 GPUs per account; 1 active: me" in status
+
+
+def test_monitoring_daemons_do_not_count_as_use_on_nvidia(monkeypatch):
+    gpu_csv = "".join(
+        f"{index}, GPU-{index}, NVIDIA B200, {used}, 183359, 0\n"
+        for index, used in enumerate([600, 600, 1400, 9000, 9000, 9000, 1200, 9000])
+    )
+    # gpu: [(pid, MiB or [N/A])]; pid 100 is root's dynolog, 300 another
+    # account's process, 400-600 this account's.
+    apps = {
+        0: [(100, "500")],
+        1: [(100, "[N/A]"), (300, "50")],
+        2: [(100, "500")],
+        3: [(100, "500"), (400, "[N/A]")],
+        4: [(100, "500"), (500, "300")],
+        5: [(600, "[N/A]")],
+        6: [(100, "500"), (400, "[N/A]")],
+        7: [(100, "500"), (400, "8000"), (500, "[N/A]")],
+    }
+    proc_csv = "".join(
+        f"GPU-{index}, {pid}, {mib}\n"
+        for index, rows in apps.items()
+        for pid, mib in rows
+    )
+    queries = []
+
+    def run(argv, **kwargs):
+        queries.extend(arg for arg in argv if arg.startswith("--query-"))
+        compute_apps = any(arg.startswith("--query-compute-apps") for arg in argv)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=proc_csv if compute_apps else gpu_csv
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    identities = {
+        100: ("root", "dynolog"),
+        300: ("mallory", None),
+        **dict.fromkeys((400, 500, 600), ("me", None)),
+    }
+    gpus = gpu_board.sample_gpus(identify=identities.__getitem__)
+    assert "--query-compute-apps=gpu_uuid,pid,used_memory" in queries
+    daemon = {"dynolog (root)": 1}
+    # (processes, MiB they hold, how many reported it, daemons, their MiB)
+    assert [
+        (
+            g.processes,
+            g.process_memory_mib,
+            g.processes_reported,
+            g.daemons,
+            g.daemon_memory_mib,
+        )
+        for g in gpus
+    ] == [
+        ({}, 0, 0, daemon, 500),
+        ({"mallory": 1}, 50, 1, daemon, 0),  # the daemon's memory is not reported
+        ({}, 0, 0, daemon, 500),
+        ({"me": 1}, 0, 0, daemon, 500),
+        ({"me": 1}, 300, 1, daemon, 500),
+        ({"me": 1}, 0, 0, {}, 0),
+        ({"me": 1}, 0, 0, daemon, 500),
+        ({"me": 2}, 8000, 1, daemon, 500),
+    ]
+    # 2: free once the daemon's 500 MiB are subtracted; 3: this account's
+    # process may hold the 8.5 GiB, as nvidia-smi does not say, but beside a
+    # daemon that is not taken on trust; 4: it holds 300 MiB, so 8.2 GiB are
+    # someone else's; 5: without a daemon, an unreported process may hold
+    # it all; 6: 700 MiB beside the daemon leave no room for a hidden job;
+    # 7: neither do the 500 MiB beside the daemon and the 8000 reported.
+    assert [gpu_board.classify(g, "me") for g in gpus] == [
+        "free",
+        "idle",
+        "free",
+        "idle",
+        "idle",
+        "mine",
+        "mine",
+        "mine",
+    ]
+    views = gpu_board.build_views(gpus, [], "me", NOW)
+    assert gpu_board.choose(views, 2, shared=False) == [0, 2]  # no --shared needed
+    # Not where this account's processes run, though 3 and 4 are idle.
+    assert gpu_board.choose(views, 8, shared=True) == [0, 2, 1]
+    status = gpu_board.render_status(views, [], [], "me", NOW, truth=True)
+    assert (
+        "ignored on GPUs 0, 1, 2, 3, 4, 6, 7: dynolog (root), a system monitoring "
+        "daemon" in status
+    )
+    assert "free: 0, 2   idle (shared use): 1\n" in status
+
+
+def test_memory_freed_between_the_readings_is_no_hidden_job_on_amd(
+    monkeypatch, tmp_path
+):
+    """A card's memory is read before its processes' and again after them:
+    memory that this account's process freed in between does not pass for a
+    hidden job, and memory that no process explains in both readings
+    does."""
+    _amd_host(monkeypatch, tmp_path, {10: ({100: 2048, 101: 2048}, [100, 101])})
+    card = gpu_board.DRM / "renderD128/device/mem_info_vram_used"
+
+    def identify(pid):
+        # Both cards read 4096 MiB in use, while the process held 4096 on
+        # the first; it freed 2048 of them before its vram_100 was read.
+        card.write_text(str(2048 << 20))
+        return "me", None
+
+    gpus = gpu_board.sample_gpus(identify=identify)
+    assert [(g.memory_used_mib, g.memory_used_after_mib) for g in gpus] == [
+        (4096, 2048),
+        (4096, 4096),
+    ]
+    assert [gpu_board.classify(g, "me") for g in gpus] == ["mine", "idle"]
+    # The first reading alone leaves 2 GiB on the first card unexplained.
+    assert (
+        gpu_board.classify(replace(gpus[0], memory_used_after_mib=None), "me") == "idle"
+    )
+
+
+def test_the_lower_reading_counts_beside_this_accounts_processes_alone():
+    """Elsewhere the first reading counts: a process that gives up its
+    memory after its own reading is still subtracted from the second, so
+    the lower reading would hide a job that holds memory throughout. A
+    second reading near full makes a GPU busy."""
+    gpu = gpu_board.Gpu(0, "GPU-0", "AMD GPU", 1600, 294896, 0.0, backend="rocm")
+    # A hidden job's 1200 MiB and root's dynolog with 400, which exits
+    # after its own reading.
+    gpu.add_process("root", "dynolog", 400)
+    gpu.memory_used_after_mib = 1200
+    assert gpu_board.classify(gpu, "me") == "idle"
+    # Beside this account's process, which freed 2 GiB in between.
+    mine = gpu_board.Gpu(1, "GPU-1", "AMD GPU", 4096, 294896, 0.0, backend="rocm")
+    mine.add_process("me", None, 2048)
+    mine.memory_used_after_mib = 2048
+    assert gpu_board.classify(mine, "me") == "mine"
+    full = gpu_board.Gpu(2, "GPU-2", "AMD GPU", 128, 10000, 0.0, backend="rocm")
+    full.memory_used_after_mib = 9500
+    assert gpu_board.classify(full, "me") == "busy"
+
+
+def test_nvidia_memory_is_read_again_where_processes_leave_some_unexplained(
+    monkeypatch,
+):
+    """nvidia-smi reports the GPUs' memory and their processes' in two
+    queries: where the processes leave 1 GiB or more unexplained it is
+    asked again, and the lower reading counts. Without an answer the first
+    reading stands."""
+    first = "".join(
+        f"{index}, GPU-{index}, NVIDIA B200, 4096, 183359, 0\n" for index in range(2)
+    )
+    answers: list = []
+    queries: list[str] = []
+    apps = "GPU-0, 400, 2048\nGPU-1, 400, 2048\n"
+
+    def run(argv, **kwargs):
+        query = next(arg for arg in argv if arg.startswith("--query-"))
+        queries.append(query.split("=")[0])
+        if query.startswith("--query-compute-apps"):
+            return subprocess.CompletedProcess(argv, 0, stdout=apps)
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return subprocess.CompletedProcess(argv, 0, stdout=answer)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def sample() -> list:
+        queries.clear()
+        return gpu_board.sample_gpus(identify=lambda pid: ("me", None))
+
+    # The process on GPU 0 freed 2 GiB between the queries; GPU 1 holds
+    # 2 GiB that no process explains in both.
+    answers[:] = [
+        first,
+        first.replace("0, GPU-0, NVIDIA B200, 4096", "0, GPU-0, NVIDIA B200, 2048"),
+    ]
+    gpus = sample()
+    assert queries == ["--query-gpu", "--query-compute-apps", "--query-gpu"]
+    assert [(g.memory_used_mib, g.memory_used_after_mib) for g in gpus] == [
+        (4096, 2048),
+        (4096, 4096),
+    ]
+    assert [gpu_board.classify(g, "me") for g in gpus] == ["mine", "idle"]
+    # A second query that fails leaves the first reading.
+    timeout = subprocess.TimeoutExpired(["nvidia-smi"], 20)
+    answers[:] = [first, timeout, timeout, timeout]
+    gpus = sample()
+    assert queries == ["--query-gpu", "--query-compute-apps"] + ["--query-gpu"] * 3
+    assert [g.memory_used_after_mib for g in gpus] == [None, None]
+    assert [gpu_board.classify(g, "me") for g in gpus] == ["idle", "idle"]
+    # Processes that explain the memory: no second query.
+    apps = "GPU-0, 400, 4096\nGPU-1, 400, 3500\n"
+    answers[:] = [first]
+    gpus = sample()
+    assert queries == ["--query-gpu", "--query-compute-apps"]
+    assert [gpu_board.classify(g, "me") for g in gpus] == ["mine", "mine"]
+    # Nor on a machine with one GPU, which is not shared.
+    apps = "GPU-0, 400, 2048\n"
+    answers[:] = [first.splitlines(keepends=True)[0]]
+    gpus = sample()
+    assert queries == ["--query-gpu", "--query-compute-apps"]
+    assert [g.memory_used_after_mib for g in gpus] == [None]
+
+
+def test_gpus_with_my_processes_are_not_offered_to_shared_picks(board, monkeypatch):
+    gpus = gpu_board.parse_gpu_csv(
+        "0, GPU-aaa, NVIDIA B200, 9000, 183359, 0\n"
+        "1, GPU-bbb, NVIDIA B200, 9000, 183359, 0\n"
+        "2, GPU-ccc, NVIDIA B200, 900, 183359, 0\n"
+    )
+    gpus[0].add_process("me", None, 300)  # beside 8.7 GiB no process explains
+    gpus[1].add_process("me", None, 300)  # beside another account's process
+    gpus[1].add_process("vasiliy", None, 8000)
+    gpus[2].add_process("vasiliy", None, 500)
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda *args, **kwargs: gpus)
+    with pytest.raises(gpu_board.NotEnoughGpus) as info:
+        gpu_board.pick_and_claim(2, True, [], "shared", 60, samples=1)
+    assert info.value.chosen == [2]
+    _, explicit, problems = gpu_board.claim_gpus([0, 1], "explicit", 60)
+    assert explicit.gpus == [0, 1]
+    assert problems == {
+        0: "holds memory that no visible process explains beside processes of "
+        "yours (--shared)",
+        1: "has idle processes of vasiliy (--shared)",
+    }
 
 
 def test_rocm_hip_ordinals_are_relative_to_the_visible_rocr_inventory(monkeypatch):

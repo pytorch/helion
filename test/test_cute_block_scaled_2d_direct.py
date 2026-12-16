@@ -17,6 +17,8 @@ from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
+from helion.runtime.cute.launch_descriptor import _alias_plan
+from helion.runtime.cute.launch_descriptor import block_scaled_aligned_inputs
 
 pytestmark = pytest.mark.cpu_only
 
@@ -151,6 +153,14 @@ def test_2d_dot_scaled_mxfp8_emits_direct_plan() -> None:
         assert seeds
         plan = sole_block_scaled_plan(bound.to_code(seeds[0]))
     assert plan["format"] == "mxfp8"
+    guard = _alias_plan([plan])
+    assert guard is not None
+    roles = ("lhs", "rhs", "lhs_scale", "rhs_scale", "out")
+    assert guard["tensor_idx"] == [plan[f"{role}_idx"] for role in roles]
+    assert guard["stored"] == [False, False, False, False, True]
+    assert block_scaled_aligned_inputs(plan) == tuple(
+        f"{role}_idx" for role in roles[:-1]
+    )
     assert plan["scale_fold_threads"] == 0
     assert plan["accumulator_stages"] == 2
     assert plan["tma_output"] is True

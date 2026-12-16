@@ -70,7 +70,6 @@ from .block_scaled_mma import _metadata_resolver
 from .fx_matcher import node_calling
 from .fx_matcher import operand
 from .fx_matcher import require_same
-from .fx_matcher import same_constant
 from .fx_matcher import through
 from .kv_attention_proof import ALL as _ALL
 from .kv_attention_proof import CONVERT as _convert
@@ -85,6 +84,7 @@ from .kv_attention_proof import require_index as _require_index
 from .kv_attention_proof import scalar_tensor as _scalar_tensor
 from .kv_attention_proof import subscript as _subscript
 from .nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
+from .nvfp4_pool_proof import e2m1_code
 from .state import cute_codegen_state
 from .state import cute_env_state
 
@@ -135,52 +135,6 @@ class _KvRow(NamedTuple):
     slot: object
 
 
-def _e2m1(value: object, what: str) -> object:
-    """``code`` of ``value = _e2m1(code)`` (``helion._testing.nvfp4_kv_attention._e2m1``), op for op: the fp32 value
-    of the E2M1 code in the low four bits of ``code``."""
-    sign_test, negative, positive = node_calling(value, _aten.where.self, 3, what).args
-    # torch.where((code & 8) != 0, -value, value)
-    code = operand(
-        operand(sign_test, _aten.ne.Scalar, what, 0), _aten.bitwise_and.Scalar, what, 8
-    )
-    require_same(operand(negative, _aten.neg.default, what), positive, what)
-    # value = torch.where(exponent == 0, mantissa * 0.5, (1 << exponent).to(f32) * 0.5 * (mantissa * 0.5 + 1.0))
-    subnormal, small, normal = node_calling(positive, _aten.where.self, 3, what).args
-    exponent = operand(subnormal, _aten.eq.Scalar, what, 0)
-    # exponent = magnitude >> 1, magnitude = code & 7
-    magnitude = operand(exponent, _aten.__rshift__.Scalar, what, 1)
-    require_same(operand(magnitude, _aten.bitwise_and.Scalar, what, 7), code, what)
-    # mantissa = (magnitude & 1).to(torch.float32)
-    mantissa = operand(small, _aten.mul.Tensor, what, 0.5)
-    bit = operand(mantissa, _convert, what, torch.float32)
-    require_same(operand(bit, _aten.bitwise_and.Scalar, what, 1), magnitude, what)
-    for power, fraction in _commuted(normal, _aten.mul.Tensor, what):
-        try:
-            shifted = operand(
-                operand(power, _aten.mul.Tensor, what, 0.5),
-                _convert,
-                what,
-                torch.float32,
-            )
-            one, shift = node_calling(
-                shifted, _aten.bitwise_left_shift.Scalar_Tensor, 2, what
-            ).args
-            if not same_constant(one, 1):
-                raise MatchFailure(what)
-            require_same(shift, exponent, what)
-            half = operand(
-                operand(fraction, _aten.add.Tensor, what, 1.0),
-                _aten.mul.Tensor,
-                what,
-                0.5,
-            )
-            require_same(half, mantissa, what)
-            return code
-        except MatchFailure:
-            continue
-    raise MatchFailure(what)
-
-
 class _Proof(KvAttentionProof):
     """The structural proof of an NVFP4-KV attention source (``_prove_source``): ``KvAttentionProof``'s form with
     fp16 queries and probabilities, the NVFP4 decodes of the K and V tiles, the per-key K scale in the scores, the
@@ -228,7 +182,7 @@ class _Proof(KvAttentionProof):
                 try:
                     found.append(
                         (
-                            operand(_e2m1(decoded, what), target, what, constant),
+                            operand(e2m1_code(decoded, what), target, what, constant),
                             self.broadcast_scales(scale, block, what),
                         )
                     )

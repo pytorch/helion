@@ -62,24 +62,39 @@ class TestSplitReductionSeeds(unittest.TestCase):
         self.assertEqual([b for b, _, _ in _seeds(bound)], [[32, 4, 4], [32, 4, 2]])
 
     def test_k_seed(self) -> None:
-        """At 1 row the K seed leads, the pass block on 256 threads (8 SIMD
-        groups) for one column; at 2 rows it comes last; a K of 64 puts it
-        on 64 threads (2 SIMD groups)."""
+        """At 1 row the K seeds lead, the pass block on 256, 128 and 64
+        threads (8, 4 and 2 SIMD groups) for one column, all planted at bind;
+        at 2 rows they come last; a K of 64 leaves one, on 64 threads, and a
+        K of 128 two."""
+        bound = split_gemv.bind(split_gemv_args(1, 512, 1024))
+        expected = [
+            ([256, 1, 1], [256, 1, 1], 8),
+            ([128, 1, 1], [128, 1, 1], 4),
+            ([64, 1, 1], [64, 1, 1], 2),
+            ([32, 1, 4], [32, 1, 1], 1),
+            ([32, 1, 2], [32, 1, 1], 1),
+        ]
+        self.assertEqual(_seeds(bound), expected)
+        planted = [
+            (c.config["block_sizes"], c.config["num_threads"], c.config["num_warps"])
+            for c in bound.config_spec.compiler_seed_configs
+        ]
+        self.assertEqual(planted, expected)
         self.assertEqual(
-            _seeds(split_gemv.bind(split_gemv_args(1, 512, 1024))),
+            _seeds(split_gemv.bind(split_gemv_args(2, 512, 1024)))[-3:],
             [
-                ([256, 1, 1], [256, 1, 1], 8),
-                ([32, 1, 4], [32, 1, 1], 1),
-                ([32, 1, 2], [32, 1, 1], 1),
+                ([256, 2, 1], [256, 1, 1], 8),
+                ([128, 2, 1], [128, 1, 1], 4),
+                ([64, 2, 1], [64, 1, 1], 2),
             ],
         )
         self.assertEqual(
-            _seeds(split_gemv.bind(split_gemv_args(2, 512, 1024)))[-1],
-            ([256, 2, 1], [256, 1, 1], 8),
+            _seeds(split_gemv.bind(split_gemv_args(1, 512, 64)))[:2],
+            [([64, 1, 1], [64, 1, 1], 2), ([32, 1, 4], [32, 1, 1], 1)],
         )
         self.assertEqual(
-            _seeds(split_gemv.bind(split_gemv_args(1, 512, 64)))[0],
-            ([64, 1, 1], [64, 1, 1], 2),
+            [b for b, _, _ in _seeds(split_gemv.bind(split_gemv_args(1, 512, 128)))],
+            [[128, 1, 1], [64, 1, 1], [32, 1, 4], [32, 1, 2]],
         )
 
     def test_no_seed(self) -> None:

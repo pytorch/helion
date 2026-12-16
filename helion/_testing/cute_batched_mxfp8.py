@@ -125,6 +125,8 @@ def batched_mxfp8(
     k_bounds: torch.Tensor | None = None,
     base: torch.Tensor | None = None,
     batch_count: torch.Tensor | None = None,
+    gate_table: torch.Tensor | None = None,
+    up_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``out[e] = a[e] @ b[e].T`` on E4M3 data with E8M0 scales per 32 K
     elements, each batch on its own device-bounded rows.
@@ -250,9 +252,22 @@ def batched_mxfp8(
         if quantized or form in ("glu8", "glu8_bf16", "clamped"):
             pairs = value.reshape(m.block_size, n.block_size // 16, 2, 8)
             x, y = hl.split(pairs.permute(0, 1, 3, 2))
-            x = x.reshape(m.block_size, n.block_size // 2).float()
-            y = y.reshape(m.block_size, n.block_size // 2).float()
-            gate = paired_gate(form, x, y)
+            x = x.reshape(m.block_size, n.block_size // 2)
+            y = y.reshape(m.block_size, n.block_size // 2)
+            if gate_table is None and up_table is None:
+                gate = paired_gate(form, x.float(), y.float())
+            else:
+                gate_factor = x.float()
+                if gate_table is not None:
+                    gate_factor = hl.load(
+                        gate_table, [x.view(torch.int16).to(torch.int32) & 65535]
+                    )
+                up_factor = y.float()
+                if up_table is not None:
+                    up_factor = hl.load(
+                        up_table, [y.view(torch.int16).to(torch.int32) & 65535]
+                    )
+                gate = gate_factor * up_factor
             if form == "mx_deep":
                 # More than twice the entries of a window program.
                 for _ in hl.static_range(600):

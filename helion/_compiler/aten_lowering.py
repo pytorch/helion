@@ -463,16 +463,23 @@ def codegen_unsqueeze(ctx: LoweringContext, node: Node) -> object:
     tensor, dim = map_arg(node.args, lambda arg: _env_arg(ctx, arg))
     assert isinstance(tensor, ast.AST)
     assert isinstance(dim, int)
-    # pyrefly: ignore [missing-attribute]
-    ndim = node.args[0].meta["val"].ndim
+    source = node.args[0]
+    assert isinstance(source, Node)
+    ndim = source.meta["val"].ndim
     if dim < 0:
         dim += ndim + 1
     assert 0 <= dim <= ndim, f"Invalid dim {dim} for tensor with {ndim} dims"
+    tile_strategy = ctx.cg.device_function.tile_strategy
+    # A value of one element may be a scalar in the code, which takes no
+    # subscript by its typed dims
+    block = tile_strategy.one_element_block(
+        tensor, source.meta["val"].shape, node.meta["val"].size()
+    )
+    if block is not None:
+        return block
     args = [":"] * ndim
     args.insert(dim, "None")
-    args = ctx.cg.device_function.tile_strategy.physical_keys(
-        node.meta["val"].size(), args
-    )
+    args = tile_strategy.physical_keys(node.meta["val"].size(), args)
     return expr_from_string(
         f"{{tensor}}[{', '.join(args)}]",
         tensor=tensor,

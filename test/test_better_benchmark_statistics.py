@@ -51,7 +51,6 @@ import dataclasses
 import functools
 from typing import TYPE_CHECKING
 
-from benchmarks.cute.better_benchmark import common
 import pytest
 import torch
 
@@ -94,11 +93,31 @@ _RowStatistics = tuple[
 ]
 
 
+def _common() -> types.ModuleType:
+    """``benchmarks/cute/better_benchmark/common.py``, which loads the ports.
+    A test that needs a port skips where the import cannot find
+    ``benchmarks.cute.better_benchmark``, as in fbcode's test targets, which
+    do not package ``benchmarks/``; imported at module level, it failed the
+    module's listing there. Any other failing import still fails the test."""
+    try:
+        from benchmarks.cute.better_benchmark import common
+    except ModuleNotFoundError as error:
+        if error.name not in {
+            "benchmarks",
+            "benchmarks.cute",
+            "benchmarks.cute.better_benchmark",
+        }:
+            raise
+        pytest.skip("benchmarks/ is not packaged with the tests")
+
+    return common
+
+
 @functools.cache
 def _port(repro: str) -> types.ModuleType:
     """The port of ``repro`` on the backend under test, loaded once per test
     process: its kernels keep what they compiled from one test to the next."""
-    return common.load_port(repro, _get_backend())
+    return _common().load_port(repro, _get_backend())
 
 
 def _f32(value: float) -> float:
@@ -607,6 +626,7 @@ _LAYERNORM_CONFIG = helion.Config(block_sizes=[1], num_warps=8)
 def _layernorm_port(repro: str) -> types.ModuleType:
     """The LayerNorm port of ``repro`` on the backend under test, its kernel
     at ``_LAYERNORM_CONFIG`` on Triton, loaded once per test process."""
+    common = _common()
     port = common.load_port(repro, _get_backend())
     if _get_backend() == "triton":
         for name, kernel in common.port_kernels(port).items():

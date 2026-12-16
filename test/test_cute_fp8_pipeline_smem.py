@@ -201,6 +201,13 @@ def test_unproved_inputs_cannot_bypass_old_budget(kind: str) -> None:
         args[3] = torch.empty(4096, dtype=torch.float32)[::2]
     elif kind == "unaligned":
         args[0] = torch.empty(256 * 4096 + 1, dtype=args[0].dtype)[1:].view(256, 4096)
+        # Pin staging off so the misaligned base reaches the TMA refusal path.
+        kernel = helion.kernel(
+            vector_scaled_mm.fn,
+            backend="cute",
+            static_shapes=True,
+            cute_stage_unaligned_operands=False,
+        )
     else:
         kernel = extra_store_mm
         args = args[:2]

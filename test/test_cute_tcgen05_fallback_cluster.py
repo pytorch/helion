@@ -846,14 +846,41 @@ def test_aligned_n_bias_admits_fallback_clc_and_l2_warmup() -> None:
             and c.config.get("tcgen05_persistence_model") == "clc_persistent"
             for c in gen_seeds
         )
-        # Pure N-edge (M=1024, N=5120) refuses aligned-N CLC/cluster_n=2 cleanly.
+        # Pure N-edge with an even N-tile count (M=1024, N=5120 -> 36 tiles at
+        # width 144) admits aligned-N CLC/cluster_n=2 cleanly; an odd N-tile
+        # count (N=4352 = 17 * 256 -> 31 tiles at width 144, where 2x1 static
+        # is admitted) refuses whole-M 2x2 and CLC, while K-major double-edge
+        # (M=1000, N=4352) keeps 2x1 CLC (cluster_n=1).
         a2, b2, bias2, out2 = _bias_args(1024, 5120, 2880)
         b_pure = bias_mm_into._bind_isolated((a2, b2, bias2, out2))
         rep = dict(clc_seeds[0].config)
         b_pure.config_spec.normalize(rep, _fix_invalid=True)
-        assert rep.get("tcgen05_cluster_n") == 1
-        assert rep.get("tcgen05_fallback_cluster", False) is False
-        assert rep.get("tcgen05_persistence_model") == "static_persistent"
+        assert rep.get("tcgen05_cluster_n") == 2
+        assert rep.get("tcgen05_fallback_cluster") is True
+        assert rep.get("tcgen05_persistence_model") == "clc_persistent"
+        a3, b3, bias3, out3 = _bias_args(1024, 4352, 2880)
+        b_odd = bias_mm_into._bind_isolated((a3, b3, bias3, out3))
+        rep_odd = dict(clc_seeds[0].config)
+        b_odd.config_spec.normalize(rep_odd, _fix_invalid=True)
+        assert rep_odd.get("tcgen05_cluster_n") == 1
+        assert rep_odd.get("tcgen05_fallback_cluster", False) is False
+        assert rep_odd.get("tcgen05_persistence_model") == "static_persistent"
+        assert (
+            facts._dense_aligned_n_plan(b_odd.config_spec._cute_tcgen05_config, rep_odd)
+            is not None
+        )
+        a4, b4, bias4, out4 = _bias_args(1000, 4352, 2880)
+        b_de_odd = bias_mm_into._bind_isolated((a4, b4, bias4, out4))
+        de_odd_clc = dict(clc_seeds[0].config) | {
+            "tcgen05_cluster_n": 1,
+            "tcgen05_fallback_cluster": False,
+        }
+        assert (
+            facts._dense_aligned_n_plan(
+                b_de_odd.config_spec._cute_tcgen05_config, de_odd_clc
+            )
+            is not None
+        )
         # Oversized grids (> 65,535 CLC clusters) refuse aligned-N CLC (plan +
         # seed) and standalone CLC through full normalize (fallback on and off,
         # cluster_n=2 and cluster_n=1), while a swizzle-8 M-first 2x2 grid
@@ -1265,3 +1292,151 @@ def test_power_of_two_bias_pre_acc_wait_fallback_matches_addmm() -> None:
     out.fill_(float("nan"))
     module.bias_mm_into(a, b, bias, out)
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.cpu_only
+def test_clipped_even_n_tiles_aligned_n_fallback_seeds_both_b_layouts() -> None:
+    """Whole-M clipped even-n_tiles aligned-N GEMMs (K-major B at width 144 and
+    N-major B at width 192) admit and seed 2x2 fallback-cluster static and CLC
+    configs, while odd n_tiles still refuses cluster_n=2."""
+    with gb300_target(), forbid_cuda_work():
+        # K-major B: 2048x2560x2560 -> width 144 has 18 (even) N tiles.
+        a1 = torch.empty(2048, 2560, dtype=torch.bfloat16)
+        b1 = torch.empty(2560, 2560, dtype=torch.bfloat16).t()
+        out1 = torch.empty(2048, 2560, dtype=torch.bfloat16)
+        b_nk = plain_mm_into._bind_isolated((a1, b1, out1))
+        nk_seeds = tcgen05_seeds.dense_aligned_n_search_seed_configs(
+            b_nk.config_spec._cute_tcgen05_config
+        )
+        nk_clc = [
+            s
+            for s in nk_seeds
+            if s.config.get("tcgen05_tile_n") == 144
+            and s.config.get("tcgen05_cluster_n") == 2
+            and s.config.get("tcgen05_fallback_cluster") is True
+            and s.config.get("tcgen05_persistence_model") == "clc_persistent"
+        ]
+        nk_stat = [
+            s
+            for s in nk_seeds
+            if s.config.get("tcgen05_tile_n") == 144
+            and s.config.get("tcgen05_cluster_n") == 2
+            and s.config.get("tcgen05_fallback_cluster") is True
+            and s.config.get("tcgen05_persistence_model") == "static_persistent"
+        ]
+        assert len(nk_clc) == 1 and nk_clc[0].config.get("tcgen05_ab_stages") == 8
+        assert len(nk_stat) == 1 and nk_stat[0].config.get("tcgen05_ab_stages") == 8
+        assert "tcgen05_fallback_cluster" in b_nk.to_code(nk_clc[0])
+
+        # N-major B (wgrad): 2560x2560x2048 -> width 192 has 14 (even) N tiles.
+        a2 = torch.empty(2048, 2560, dtype=torch.bfloat16).t()
+        b2 = torch.empty(2048, 2560, dtype=torch.bfloat16)
+        out2 = torch.empty(2560, 2560, dtype=torch.bfloat16)
+        b_tn = plain_mm_into._bind_isolated((a2, b2, out2))
+        tn_seeds = tcgen05_seeds.dense_aligned_n_search_seed_configs(
+            b_tn.config_spec._cute_tcgen05_config
+        )
+        tn_clc = [
+            s
+            for s in tn_seeds
+            if s.config.get("tcgen05_tile_n") == 192
+            and s.config.get("tcgen05_cluster_n") == 2
+            and s.config.get("tcgen05_fallback_cluster") is True
+            and s.config.get("tcgen05_persistence_model") == "clc_persistent"
+        ]
+        assert len(tn_clc) == 1 and tn_clc[0].config.get("tcgen05_ab_stages") == 7
+        assert "tcgen05_fallback_cluster" in b_tn.to_code(tn_clc[0])
+
+        # N not divisible by the 256-wide power-of-two carrier (2624 % 256 = 64,
+        # ceil(2624 / 192) = 14 even physical N tiles): search repair must keep
+        # tcgen05_cluster_n=2, fallback_cluster, and clc_persistent intact, and
+        # the 512-row M-paired tile must still refuse clipped-N cluster_n=2.
+        a3 = torch.empty(2048, 2560, dtype=torch.bfloat16).t()
+        b3 = torch.empty(2048, 2624, dtype=torch.bfloat16)
+        out3 = torch.empty(2560, 2624, dtype=torch.bfloat16)
+        b_nc = plain_mm_into._bind_isolated((a3, b3, out3))
+        nc_cfg = dict(tn_clc[0].config)
+        b_nc.config_spec.normalize(nc_cfg, _fix_invalid=True)
+        assert nc_cfg.get("tcgen05_tile_n") == 192
+        assert nc_cfg.get("tcgen05_cluster_n") == 2
+        assert nc_cfg.get("tcgen05_fallback_cluster") is True
+        assert nc_cfg.get("tcgen05_persistence_model") == "clc_persistent"
+
+        mpair_base = dict(nk_stat[0].config) | {
+            "block_sizes": [512, 256, 64],
+            "tcgen05_cluster_n": 1,
+            "tcgen05_fallback_cluster": False,
+            "tcgen05_ab_stages": 4,
+        }
+        assert (
+            facts._dense_aligned_n_plan(
+                b_nk.config_spec._cute_tcgen05_config, mpair_base
+            )
+            is not None
+        )
+        mpair_cfg = mpair_base | {"tcgen05_cluster_n": 2}
+        assert (
+            facts._dense_aligned_n_plan(
+                b_nk.config_spec._cute_tcgen05_config, mpair_cfg
+            )
+            is None
+        )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_clipped_even_n_tiles_aligned_n_fallback_matches_mm() -> None:
+    if not _sm100():
+        pytest.skip("tcgen05 needs an SM100-family GPU")
+    # K-major B (2048x2560x2560, width 144 -> 18 N tiles, 2x2f CLC ab=8) and
+    # N-major B (2560x2560x2048, width 192 -> 14 N tiles, 2x2f CLC ab=7).
+    torch.manual_seed(23)
+    a1 = torch.randn(2048, 2560, device=DEVICE, dtype=torch.bfloat16) * 0.125
+    b1 = torch.randn(2560, 2560, device=DEVICE, dtype=torch.bfloat16).t() * 0.125
+    out1 = torch.empty(2048, 2560, device=DEVICE, dtype=torch.bfloat16)
+    ref1 = (a1.float() @ b1.float()).to(torch.bfloat16)
+    cfg1 = helion.Config(
+        block_sizes=[256, 256, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="clc_persistent",
+        tcgen05_strategy="role_local_with_scheduler",
+        tcgen05_warp_spec_scheduler_warps=1,
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=2,
+        tcgen05_fallback_cluster=True,
+        tcgen05_cta_group="two",
+        tcgen05_ab_stages=8,
+        tcgen05_c_stages=2,
+        tcgen05_acc_stages=2,
+        tcgen05_tile_n=144,
+        l2_groupings=[1],
+        cute_pdl=True,
+    )
+    out1.fill_(float("nan"))
+    plain_mm_into._bind_isolated((a1, b1, out1)).compile_config(cfg1)(a1, b1, out1)
+    torch.testing.assert_close(out1, ref1, atol=5e-2, rtol=2e-2)
+
+    a2 = torch.randn(2048, 2560, device=DEVICE, dtype=torch.bfloat16).t() * 0.125
+    b2 = torch.randn(2048, 2560, device=DEVICE, dtype=torch.bfloat16) * 0.125
+    out2 = torch.empty(2560, 2560, device=DEVICE, dtype=torch.bfloat16)
+    ref2 = (a2.float() @ b2.float()).to(torch.bfloat16)
+    cfg2 = helion.Config(
+        block_sizes=[256, 256, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="clc_persistent",
+        tcgen05_strategy="role_local_with_scheduler",
+        tcgen05_warp_spec_scheduler_warps=1,
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=2,
+        tcgen05_fallback_cluster=True,
+        tcgen05_cta_group="two",
+        tcgen05_ab_stages=7,
+        tcgen05_c_stages=2,
+        tcgen05_acc_stages=2,
+        tcgen05_tile_n=192,
+        l2_groupings=[1],
+        cute_pdl=True,
+    )
+    out2.fill_(float("nan"))
+    plain_mm_into._bind_isolated((a2, b2, out2)).compile_config(cfg2)(a2, b2, out2)
+    torch.testing.assert_close(out2, ref2, atol=5e-2, rtol=2e-2)

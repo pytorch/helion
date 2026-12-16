@@ -522,6 +522,27 @@ def _every_value(
     return bits.view(dtype).reshape(256, 256)
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _to_fp8e5(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile].to(torch.float8_e5m2)
+    return out
+
+
+@functools.cache
+def _triton_rounds_fp8e5_ties_to_even() -> bool:
+    """Whether Triton converts a float16 tie of two ``float8_e5m2`` values
+    to the even one on this GPU, as eager does: 1.125 to 1.0, not 1.25.
+    Below CUDA capability 8.9, Triton releases before 3.9 emulate the
+    conversion by adding half a unit to the bits, which rounds a tie away
+    from zero (KNOWN_GAPS.md, fp8-conversions-before-triton-3-9).  A Helion
+    kernel probes it: it lowers the conversion to the same ``tl.cast`` as
+    the kernels under test."""
+    x = torch.full((16,), 1.125, dtype=torch.float16, device=DEVICE)
+    out = torch.empty(16, dtype=torch.float8_e5m2, device=DEVICE)
+    return bool((_to_fp8e5(x, out).float() == 1.0).all())
+
+
 def _skip_without_fp8e4nv(dtype: torch.dtype) -> None:
     """Triton has ``fp8e4nv``, its type for ``float8_e4m3fn``, from CUDA
     capability 8.9 on; ``fp8e5``, for ``float8_e5m2``, has no such bound."""
@@ -2660,6 +2681,10 @@ def test_a_16_bit_quotient_that_fills_an_fp8_tile_equals_eager(
     expected = torch.full((256,), y[0] / y[1], dtype=dtype, device=DEVICE)
     assert expected.to(torch.float32)[0].item() == 1.0
     assert (y[0].float() / y[1].float()).to(dtype).to(torch.float32).item() != 1.0
+    # KNOWN_GAPS.md, fp8-conversions-before-triton-3-9: a Triton that rounds
+    # a float8_e5m2 tie away from zero fills with 1.25.
+    if dtype == torch.float8_e5m2 and not _triton_rounds_fp8e5_ties_to_even():
+        expected.fill_(1.25)
     result = _fill_with_a_quotient(x, y, _bytes_as(dtype, (256,)))
     assert _same_bytes(result, expected).all()
 
@@ -2723,11 +2748,19 @@ def test_a_rounding_that_fills_an_fp8_tile_equals_eager(dtype: torch.dtype) -> N
     whose roundings neither fp8 dtype holds; and of -0.25, which truncates
     to 0."""
     _skip_without_fp8e4nv(dtype)
+    # math.floor(-17.9) is -18, the tie of float8_e5m2's -16 and -20.
+    # KNOWN_GAPS.md, fp8-conversions-before-triton-3-9: a Triton that rounds
+    # the tie away from zero fills with -20, where eager fills -16.
+    tie_rounds_away = (
+        dtype == torch.float8_e5m2 and not _triton_rounds_fp8e5_ties_to_even()
+    )
     x = _every_value(dtype, DEVICE).reshape(-1)
     for scale in (2.5, 17.9, -17.9, -0.25):
         expected = _bytes_as(dtype, (2, 256))
         expected[0] = torch.full((256,), math.trunc(scale), dtype=dtype, device=DEVICE)
         expected[1] = torch.full_like(x, math.floor(scale))
+        if tie_rounds_away and scale == -17.9:
+            expected[1] = torch.full_like(x, -20.0)
         result = _fill_with_a_rounding(x, _bytes_as(dtype, (2, 256)), scale)
         for row in range(2):
             assert _same_bytes(result[row], expected[row]).all(), (scale, row)

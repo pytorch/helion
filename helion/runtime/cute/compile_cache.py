@@ -580,7 +580,11 @@ def merge_default_compile_options(compile_options: str | None) -> str:
 
 
 def compile_with_options(
-    jit_func: object, args: Sequence[object], compile_options: str | None
+    jit_func: object,
+    args: Sequence[object],
+    compile_options: str | None,
+    *,
+    tvm_ffi: bool = True,
 ) -> object:
     """``cute.compile`` of *jit_func* under *compile_options*.
 
@@ -593,11 +597,12 @@ def compile_with_options(
     module's text into exported files, so the code lives there) and merges
     the launcher's defaults in as ``merge_default_compile_options`` does, so
     no caller, with options or without, compiles with the DSL's own
-    division.
+    division.  ``tvm_ffi=False`` leaves the FFI bridge out (the ahead-of-time
+    C export, ``helion.experimental.cute_export``).
     """
     from .standalone_launcher import _standalone_compile
 
-    return _standalone_compile(jit_func, args, compile_options)
+    return _standalone_compile(jit_func, args, compile_options, tvm_ffi=tvm_ffi)
 
 
 def function_globals(function: object) -> Mapping[str, object]:

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import torch
-from torch._inductor import config as inductor_config
 from torch._inductor.codegen.triton import TritonOverrides
+from torch._inductor.codegen.triton import maybe_upcast_float32
 from torch._inductor.codegen.triton import triton_compute_type
 from torch._inductor.utils import device_supports_fp64
 from torch._inductor.utils import triton_type
@@ -12,58 +12,11 @@ from torch._inductor.virtualized import V
 from torch._prims_common import Number
 from torch._prims_common import is_integer_dtype
 
-from ..._utils import next_power_of_2
-from ...language._decorators import is_api_func
-from ...language._tracing_ops import _get_symnode
-from ...language._tracing_ops import symnode_value
 from ..compile_environment import CompileEnvironment
-from ..compile_environment import _symint_sympy_expr
 from ..device_function import DeviceFunction
-from ..device_function import find_block_size_symbols
-from ..host_function import HostFunction
 from ..inductor_lowering_extra import in_place_overload
 from ..inductor_lowering_extra import keeps_negative_nan_literal
 from .backend import _FP8
-
-# Tile coordinates and metadata of a canonical, zero-origin traversal.
-_NON_NEGATIVE_TILE_FUNCS = frozenset(
-    {
-        "tile_index",
-        "tile_begin",
-        "tile_end",
-        "tile_id",
-        "tile_count",
-        "tile_block_size",
-    }
-)
-
-
-def _static_integer(value: object) -> int | None:
-    """The integer the code computes for ``value`` under the config: a
-    constant, or a symbolic value that ``config_value`` evaluates, such as
-    ``tile.block_size * 64``. None when it stays dynamic."""
-    if isinstance(value, torch.fx.Node):
-        if value.target is _get_symnode:
-            value = symnode_value(value)
-        else:
-            value = value.meta.get("val")
-            # Another scalar prints a reduction dim's symbol as the dim's
-            # extent (``user_sympy_expr``), not its chunk or padded size.
-            if isinstance(value, torch.SymInt):
-                block_ids = find_block_size_symbols(_symint_sympy_expr(value))[0]
-                if any(
-                    CompileEnvironment.current().block_sizes[block_id].reduction
-                    for block_id in block_ids.values()
-                ):
-                    return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, torch.SymInt):
-        return CompileEnvironment.current().config_value(
-            value, DeviceFunction.current().config
-        )
-    return None
-
 
 # The integer dtypes that Triton promotes to int32 beside an int32 value.
 _NARROWER_THAN_INT32 = frozenset({torch.int8, torch.uint8, torch.int16, torch.uint16})
@@ -71,101 +24,72 @@ _NARROWER_THAN_INT32 = frozenset({torch.int8, torch.uint8, torch.int16, torch.ui
 _NARROWER_THAN_FLOAT64 = frozenset({torch.float16, torch.bfloat16, torch.float32})
 
 
-def _is_provably_non_negative(
-    node: torch.fx.Node,
-    _visited: frozenset[torch.fx.Node] = frozenset(),
-) -> bool:
-    """Check if an FX node produces a provably non-negative integer value.
+# The dtypes whose exp is computed in fp32 (fp16 and bf16 are upcast for it).
+_FAST_EXP_DTYPES = frozenset({torch.float32, torch.float16, torch.bfloat16})
 
-    Recognized non-negative sources:
-    - Tile API calls on a canonical traversal from zero
-    - ``prims.iota`` whose emitted lanes are nonnegative in its output dtype
-    - ``aten.div.Tensor_mode`` (floordiv) with non-negative dividend AND
-      positive divisor: result >= 0
-    - ``aten.remainder`` with non-negative dividend AND positive divisor:
-      result >= 0
 
-    Uses a visited set to guard against cycles in the FX graph.
+def _fast_expf_function() -> str:
+    """The function a ``fast_math`` fp32 exp calls: libdevice's ``fast_expf``,
+    under that name unless the kernel's host or device function or its
+    inline Triton code can take it.
+
+    On the Triton backend it is a module-level ``@triton.jit`` wrapper whose
+    constexpr branch runs ``tl.exp`` (Inductor's ``tl_math.exp``) under
+    Triton's interpreter, where libdevice's functions are stubs that return
+    None, so that a module rendered for the GPU also runs interpreted (the
+    bf16 combine helpers of ``TritonHandlerOpOverrides`` test for an
+    interpreter tensor the same way); compiled, the branch folds away and
+    the call inlines to libdevice's ``fast_expf``.  Gluon imports the
+    function itself (``libdevice_import``).
     """
-    if not isinstance(node, torch.fx.Node) or node.op != "call_function":
-        return False
-    if node in _visited:
-        return False
-    visited = _visited | {node}
+    from ..inductor_lowering import libdevice_import
+    from .inline_triton_ops import inline_module_names
+    from .reduce_ops import interpreter_hasattr
 
-    target = node.target
-    name = getattr(target, "__name__", "")
-
-    # An index in a tile starting at a negative offset can itself be negative.
-    if is_api_func(target) and name in _NON_NEGATIVE_TILE_FUNCS:
-        tile = node.args[0]
-        size = tile.meta.get("val") if isinstance(tile, torch.fx.Node) else tile
-        if not isinstance(size, (int, torch.SymInt)):
-            return False
-        block_id = CompileEnvironment.current().get_block_id(size)
-        return (
-            block_id is not None
-            and block_id
-            not in HostFunction.current().device_ir.noncanonical_task_origin_block_ids
+    if CompileEnvironment.current().backend_name != "triton":
+        return libdevice_import("fast_expf", "_helion_libdevice_fast_expf")
+    fn = DeviceFunction.current()
+    # ``fast_expf`` is one of the library names that the device namespace
+    # reserves, but an ``hl.triton_kernel`` source's functions after the first
+    # keep their names, and a raw ``hl.inline_triton`` snippet's locals can
+    # take it; another name is reserved against the inline Triton code's
+    # names (a marker under raw snippets), as ``interpreter_hasattr``
+    # reserves its helper.
+    names = inline_module_names(fn)
+    name = "fast_expf"
+    if (
+        name in names
+        or fn.codegen.device_function._has_raw_inline
+        or fn.module_helper_name(name, "_helion_fast_expf") != name
+    ):
+        name = fn.reserve_module_helper_name(
+            "_helion_fast_expf",
+            "_helion_fast_expf_",
+            _fast_expf_function,
+            source_names=names,
+            libdevice="fast_expf",
         )
-
-    # Iota also supports signed offsets and increments.
-    if target is torch.ops.prims.iota.default:
-        length_arg = node.args[0]
-        logical_length = (
-            length_arg.meta.get("val")
-            if isinstance(length_arg, torch.fx.Node)
-            else length_arg
-        )
-        if isinstance(logical_length, torch.SymInt):
-            env = CompileEnvironment.current()
-            block_id = env.resolve_block_id(logical_length)
-            if block_id is not None and env.block_sizes[block_id].reduction:
-                # A rolled iota reuses the absolute reduction index. The
-                # configured chunk does not bound later iterations.
-                return False
-        length = _static_integer(length_arg)
-        start = _static_integer(node.kwargs.get("start", 0))
-        step = _static_integer(node.kwargs.get("step", 1))
-        result = node.meta.get("val")
-        if (
-            length is None
-            or length < 1
-            or start is None
-            or step is None
-            or not isinstance(result, torch.Tensor)
-            or not is_integer_dtype(result.dtype)
-        ):
-            return False
-        last = start + step * (next_power_of_2(length) - 1)
-        return (
-            min(start, last) >= 0 and max(start, last) <= torch.iinfo(result.dtype).max
-        )
-
-    # floordiv / remainder: non-negative when dividend >= 0 AND divisor > 0
-    if target in (torch.ops.aten.div.Tensor_mode, torch.ops.aten.remainder.Scalar):
-        if len(node.args) >= 2:
-            dividend, divisor = node.args[0], node.args[1]
-            result = node.meta.get("val")
-            if (
-                isinstance(dividend, torch.fx.Node)
-                and isinstance(result, torch.Tensor)
-                and _is_provably_non_negative(dividend, visited)
-                and _is_provably_positive_divisor(divisor, result.dtype)
-            ):
-                return True
-
-    return False
-
-
-def _is_provably_positive_divisor(node: object, dtype: torch.dtype) -> bool:
-    """Prove the sign of the integer that the division actually consumes."""
-    value = _static_integer(node)
-    return (
-        value is not None
-        and is_integer_dtype(dtype)
-        and 0 < value <= torch.iinfo(dtype).max
+    # The wrapper reads no module that a kernel could be named after but
+    # ``tl``: libdevice's function under a name of its own (the one
+    # ``libdevice_import`` gives it), and ``tl.exp``, which is Inductor's
+    # ``tl_math.exp``.
+    native = fn.reserve_module_helper_name(
+        "_helion_libdevice_fast_expf",
+        "_helion_libdevice_fast_expf_",
+        libdevice_import,
+        source_names=names,
+        libdevice="fast_expf",
     )
+    check = interpreter_hasattr(fn)
+    fn.codegen.ensure_module_statements(
+        f"from triton.language.extra.libdevice import fast_expf as {native}\n"
+        f"@triton.jit\ndef {name}(x):\n"
+        f"    if tl.constexpr({check}(x, 'handle') and {check}(x.handle, 'data')):\n"
+        "        return tl.exp(x)\n"
+        f"    return {native}(x)",
+        generated_helpers=True,
+    )
+    return name
 
 
 # The bit pattern of -nan in each float compute type.
@@ -295,14 +219,65 @@ class HelionTritonOverrides(TritonOverrides):
         return TritonOverrides._shaped_constant(value, dtype, shape)
 
     @staticmethod
+    def exp(x: str) -> str:
+        """Inductor's exp, except that under ``fast_math`` fp32 math on the
+        Triton compiler takes ``fast_expf``: the hardware exponential of
+        ``x * log2(e)`` (``ex2.approx.ftz`` on NVIDIA GPUs, ``v_exp_f32`` on
+        AMD GPUs), whose results below the normal range are 0 there (Intel
+        XPU's ``fast_expf`` can keep the subnormal).
+
+        Inductor's ``tl_math.exp`` is that exponential on NVIDIA GPUs
+        (``ex2.approx.f32``, without the flush), but on AMD GPUs LLVM expands
+        it with an extended-precision range reduction and a denormal rescale:
+        seven vector instructions per element on gfx950, against two.  fp16
+        and bf16 values reach the exp as fp32; fp64 keeps Inductor's.
+        """
+        # The kernel's own setting, as Inductor's use_fast_math is while
+        # Helion lowers (``_patched_inductor_config``).
+        env = CompileEnvironment.current()
+        if (
+            env.settings.fast_math
+            and HelionTritonOverrides._node_dtype() in _FAST_EXP_DTYPES
+            and env.backend.uses_triton_compiler
+        ):
+            return f"{_fast_expf_function()}({x})"
+        return TritonOverrides.exp(x)
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def exp2(x: str) -> str:
+        """``libdevice.exp2``; under ``fast_math``, the hardware ``tl.exp2``.
+
+        Inductor's ``exp2`` keeps libdevice under ``use_fast_math`` (its
+        ``exp`` switches to ``tl_math.exp``).  On fp32, ``tl.exp2`` (which
+        Gluon's namespace has too) is a bare ``v_exp_f32`` on AMD GPUs and
+        ``ex2.approx`` on NVIDIA GPUs.  On AMD GPUs libdevice wraps the
+        instruction in a rescaling that keeps results below the normal range
+        (``x < -126``), which the hardware form flushes to zero; on MI350 it
+        matches libdevice bit for bit on every other fp32 input.  On NVIDIA
+        GPUs Triton compiles libdevice flush-to-zero, so ``libdevice.exp2``
+        returns zero for those results as well (KNOWN_GAPS.md,
+        triton-libdevice-flushes-subnormals).  fp64 calls libdevice either
+        way.
+        """
+        # The kernel's own setting, as for exp.
+        if CompileEnvironment.current().settings.fast_math:
+            return f"tl.exp2({x})"
+        return f"libdevice.exp2({x})"
+
+    @staticmethod
     def maximum(a: str, b: str) -> str:
-        if inductor_config.use_fast_math:
+        """``tl.maximum`` without NaN propagation under the kernel's
+        ``fast_math``, as the max/min reductions (``reduction_expr``);
+        Inductor's NaN-propagating form otherwise."""
+        if CompileEnvironment.current().settings.fast_math:
             return f"tl.maximum({a}, {b})"
         return TritonOverrides.maximum(a, b)
 
     @staticmethod
     def minimum(a: str, b: str) -> str:
-        if inductor_config.use_fast_math:
+        """``tl.minimum`` under the kernel's ``fast_math``, as ``maximum``."""
+        if CompileEnvironment.current().settings.fast_math:
             return f"tl.minimum({a}, {b})"
         return TritonOverrides.minimum(a, b)
 
@@ -315,26 +290,30 @@ class HelionTritonOverrides(TritonOverrides):
 
     @staticmethod
     def _can_simplify_div() -> bool:
-        """Check if the current floordiv/remainder can use simple ``//``/``%``.
+        """Whether the current floordiv/remainder can use plain ``//``/``%``:
+        under the config, every dividend is nonnegative and the divisor is one
+        positive integer of the result's dtype (``DeviceFunction.index_range``),
+        where Triton's truncating ``//`` and ``%`` equal Python's."""
+        from ..tile_dependency import _nonnegative
 
-        Returns True when the dividend is provably non-negative (derived from
-        tile indices or prior non-negative arithmetic) AND the divisor is
-        positive in the selected integer dtype.
-
-        When both conditions hold, Triton's truncation ``//`` equals Python's
-        floor ``//``, and Triton's ``%`` equals Python's ``%``.
-        """
         node = V.current_node
         if node is None or len(node.args) < 2:
             return False
         dtype = HelionTritonOverrides._node_dtype()
-        if dtype is None or dtype.is_floating_point:
+        if dtype is None or not is_integer_dtype(dtype):
             return False
-        dividend, divisor = node.args[0], node.args[1]
+        device_function = DeviceFunction.current()
+        dividend = device_function.index_range(node.args[0])
+        divisor = device_function.index_range(node.args[1])
         return (
-            isinstance(dividend, torch.fx.Node)
-            and _is_provably_non_negative(dividend)
-            and _is_provably_positive_divisor(divisor, dtype)
+            dividend is not None
+            and divisor is not None
+            and divisor.point
+            and _nonnegative(dividend.lo)
+            # pyrefly: ignore [unsupported-operation]
+            and _nonnegative(divisor.lo - 1)
+            # pyrefly: ignore [unsupported-operation]
+            and _nonnegative(torch.iinfo(dtype).max - divisor.lo)
         )
 
     @staticmethod

@@ -31,7 +31,8 @@ def default_metal_launcher(
     ``_thread_layout`` is the layout of a threadgroup ``_block_dims``
     dispatches as one row of threads (``_MetalKernel.lay_out``).
     """
-    check_launcher_kwargs(kwargs)
+    if kwargs:
+        check_launcher_kwargs(kwargs)
     metal_kernel.lay_out(_thread_layout)
     try:
         metal_kernel.launch(grid, _block_dims, args, _by_value)

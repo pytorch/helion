@@ -645,7 +645,11 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "lds_bf16_as_f32",
         "lds_f16_as_f32",
         "lds_s32",
+        "lds_v2_b32",
         "lds_v4_b32",
+        "mask_bool_zero_false_u4_b16",
+        "mask_bool_zero_true_u4_b16",
+        "mask_range_u4_b16",
         "mma_e4m3",
         "mma_tf32",
         "round_bf16_f32",
@@ -769,17 +773,25 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "tma_store_commit_group",
     ),
     "partial_sum_runtime": ("ldcg_f32", "ldcg_v4_f32"),
-    "sm120_bf16_kv_attention_runtime": ("stg_lo_b16",),
+    "bf16_kv_attention_runtime": ("cp_async_8_zfill", "stg_lo_b16"),
     # Rows generated kernels import from ``device.ptx`` itself
     # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them), and
     # the rows the SM120 W4A8 host entry calls as ``ptx.<row>``
     # (``sm120_block_scaled_entry``).
     "device.ptx": (
+        "bf16x4_to_f32x4",
         "exact_div_fast_f32x2",
         "exp_f32x2_parts",
+        "fp16x4_to_f32x4",
+        "ld_relaxed_gpu_f32",
         "ldg_nc_b32",
+        "round_f32x2_to_bf16_f32x2",
+        "round_f32x2_to_fp16_f32x2",
         "scale_e2m1x8_to_e4m3x8",
         "splat_f16x2",
+        "st_relaxed_gpu_f32",
+        "st_relaxed_gpu_u32",
+        "st_release_gpu_u32",
     ),
     "device.half_extrema": (
         "max_nan_bf16x2",
@@ -848,6 +860,69 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         None,
         None,
     ),
+    "bf16x4_to_f32x4": (
+        (
+            "shl.b32 $0, $4, 16;\n"
+            "and.b32 $1, $4, 0xffff0000;\n"
+            "shl.b32 $2, $5, 16;\n"
+            "and.b32 $3, $5, 0xffff0000;"
+        ),
+        "=f,=f,=f,=f,r,r",
+        False,
+        ("i32", "i32"),
+        _F32_QUAD,
+        ("Float32", "Float32", "Float32", "Float32"),
+    ),
+    "fp16x4_to_f32x4": (
+        (
+            "{\n"
+            ".reg .b16 h0, h1, h2, h3;\n"
+            "mov.b32 {h0, h1}, $4;\n"
+            "mov.b32 {h2, h3}, $5;\n"
+            "cvt.f32.f16 $0, h0;\n"
+            "cvt.f32.f16 $1, h1;\n"
+            "cvt.f32.f16 $2, h2;\n"
+            "cvt.f32.f16 $3, h3;\n"
+            "}"
+        ),
+        "=f,=f,=f,=f,r,r",
+        False,
+        ("i32", "i32"),
+        _F32_QUAD,
+        ("Float32", "Float32", "Float32", "Float32"),
+    ),
+    "round_f32x2_to_bf16_f32x2": (
+        (
+            "{\n"
+            ".reg .b32 p;\n"
+            "cvt.rn.bf16x2.f32 p, $3, $2;\n"
+            "shl.b32 $0, p, 16;\n"
+            "and.b32 $1, p, 0xffff0000;\n"
+            "}"
+        ),
+        "=f,=f,f,f",
+        False,
+        ("f32", "f32"),
+        _F32_PAIR,
+        ("Float32", "Float32"),
+    ),
+    "round_f32x2_to_fp16_f32x2": (
+        (
+            "{\n"
+            ".reg .b32 p;\n"
+            ".reg .b16 h0, h1;\n"
+            "cvt.rn.f16x2.f32 p, $3, $2;\n"
+            "mov.b32 {h0, h1}, p;\n"
+            "cvt.f32.f16 $0, h0;\n"
+            "cvt.f32.f16 $1, h1;\n"
+            "}"
+        ),
+        "=f,=f,f,f",
+        False,
+        ("f32", "f32"),
+        _F32_PAIR,
+        ("Float32", "Float32"),
+    ),
     "cp_async_16": (
         "cp.async.cg.shared.global [$0], [$1], 16;",
         "r,l,~{memory}",
@@ -882,6 +957,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
     ),
     "cp_async_16_zfill": (
         "cp.async.cg.shared.global [$0], [$1], 16, $2;",
+        "r,l,r,~{memory}",
+        True,
+        ("i32", "i64", "i32"),
+        None,
+        None,
+    ),
+    "cp_async_8_zfill": (
+        "cp.async.ca.shared.global [$0], [$1], 8, $2;",
         "r,l,r,~{memory}",
         True,
         ("i32", "i64", "i32"),
@@ -996,6 +1079,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("i64",),
         "i32",
         "Uint32",
+    ),
+    "ld_relaxed_gpu_f32": (
+        "ld.relaxed.gpu.global.f32 $0, [$1];",
+        "=f,l,~{memory}",
+        True,
+        ("i64",),
+        "f32",
+        "Float32",
     ),
     "ld_relaxed_gpu_u32": (
         "ld.relaxed.gpu.global.u32 $0, [$1];",
@@ -1189,6 +1280,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         _F32_PAIR,
         ("Float32", "Float32"),
     ),
+    "lds_v2_b32": (
+        "ld.shared.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,r,~{memory}",
+        True,
+        ("i32",),
+        _I32_PAIR,
+        ("Uint32", "Uint32"),
+    ),
     "lds_v4_b32": (
         "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,r,~{memory}",
@@ -1212,6 +1311,64 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("f32", "i32", "i32"),
         "f32",
         "Float32",
+    ),
+    "mask_bool_zero_false_u4_b16": (
+        (
+            "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+            "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+            "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+            "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+            "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+            "and.b32 $0, $4, k0; and.b32 $1, $5, k1; "
+            "and.b32 $2, $6, k2; and.b32 $3, $7, k3; }"
+        ),
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32", "i32", "i32"),
+        _I32_QUAD,
+        ("Uint32", "Uint32", "Uint32", "Uint32"),
+    ),
+    "mask_range_u4_b16": (
+        (
+            "{ .reg .pred p0, p1, q0, q1; .reg .b32 m0, m1; "
+            "setp.le.s32 p0, $8, 0; setp.gt.s32 q0, $9, 0; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 1; setp.gt.s32 q1, $9, 1; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $0, $4, m0; "
+            "setp.le.s32 p0, $8, 2; setp.gt.s32 q0, $9, 2; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 3; setp.gt.s32 q1, $9, 3; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $1, $5, m0; "
+            "setp.le.s32 p0, $8, 4; setp.gt.s32 q0, $9, 4; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 5; setp.gt.s32 q1, $9, 5; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $2, $6, m0; "
+            "setp.le.s32 p0, $8, 6; setp.gt.s32 q0, $9, 6; and.pred p0, p0, q0; "
+            "setp.le.s32 p1, $8, 7; setp.gt.s32 q1, $9, 7; and.pred p1, p1, q1; "
+            "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+            "or.b32 m0, m0, m1; and.b32 $3, $7, m0; }"
+        ),
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32", "i32", "i32"),
+        _I32_QUAD,
+        ("Uint32", "Uint32", "Uint32", "Uint32"),
+    ),
+    "mask_bool_zero_true_u4_b16": (
+        (
+            "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+            "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+            "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+            "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+            "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+            "lop3.b32 $0, $4, k0, 0, 0x30; lop3.b32 $1, $5, k1, 0, 0x30; "
+            "lop3.b32 $2, $6, k2, 0, 0x30; lop3.b32 $3, $7, k3, 0, 0x30; }"
+        ),
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32", "i32", "i32"),
+        _I32_QUAD,
+        ("Uint32", "Uint32", "Uint32", "Uint32"),
     ),
     "mma_e4m3": (
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
@@ -1495,6 +1652,30 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "l,f,~{memory}",
         True,
         ("i64", "f32"),
+        None,
+        None,
+    ),
+    "st_relaxed_gpu_f32": (
+        "st.relaxed.gpu.global.f32 [$0], $1;",
+        "l,f,~{memory}",
+        True,
+        ("i64", "f32"),
+        None,
+        None,
+    ),
+    "st_relaxed_gpu_u32": (
+        "st.relaxed.gpu.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        True,
+        ("i64", "i32"),
+        None,
+        None,
+    ),
+    "st_release_gpu_u32": (
+        "st.release.gpu.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        True,
+        ("i64", "i32"),
         None,
         None,
     ),

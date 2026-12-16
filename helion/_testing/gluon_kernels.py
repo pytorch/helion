@@ -698,3 +698,45 @@ def gathered_attention(
         prob = torch.exp2(scores - torch.amax(scores, dim=0)[None, :])
         out[block, :, :] = hl.dot(keys.T, prob.to(cache.dtype), out_dtype=torch.float32)
     return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    backend="gluon",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def paired_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Flash attention a pair of 64-key blocks a step (``k`` / ``v``:
+    [pairs, 2, 64, d]): both scores, one online-softmax rescale, then both P V
+    products, the second accumulating onto the first's result."""
+    m, d = q.size()
+    out = torch.empty([m, d], dtype=torch.float32, device=q.device)
+    for tile_m in hl.tile(m, block_size=64):
+        q_tile = q[tile_m, :]
+        run_max = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        run_sum = hl.zeros([tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_m, d], dtype=torch.float32)
+        for pair in hl.grid(k.size(0)):
+            s_a = hl.dot(q_tile, k[pair, 0, :, :].T, out_dtype=torch.float32)
+            s_b = hl.dot(q_tile, k[pair, 1, :, :].T, out_dtype=torch.float32)
+            new_max = torch.maximum(
+                run_max, torch.maximum(torch.amax(s_a, dim=1), torch.amax(s_b, dim=1))
+            )
+            correction = torch.exp2(run_max - new_max)
+            p_a = torch.exp2(s_a - new_max[:, None])
+            p_b = torch.exp2(s_b - new_max[:, None])
+            acc = hl.dot(
+                p_a.to(q.dtype),
+                v[pair, 0, :, :],
+                acc=acc * correction[:, None],
+                out_dtype=torch.float32,
+            )
+            acc = hl.dot(
+                p_b.to(q.dtype), v[pair, 1, :, :], acc=acc, out_dtype=torch.float32
+            )
+            run_sum = (
+                run_sum * correction + torch.sum(p_a, dim=1) + torch.sum(p_b, dim=1)
+            )
+            run_max = new_max
+        out[tile_m, :] = acc / run_sum[:, None]
+    return out

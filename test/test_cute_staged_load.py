@@ -299,10 +299,11 @@ def test_threads_relabel_only_where_every_read_is_rewritten(
     assert _thread_index_subscripted_only(ast.parse(body).body) is relabels
 
 
-@functools.cache
-def _captured_stage() -> tuple[tuple[ast.stmt, ...], dict[str, Any]]:
-    """The kernel body and the arguments ``stage_cta_loads`` takes when the
-    transposing copy renders with the knob on (a body it stages)."""
+def _capture_stage(
+    kernel: Any, args: tuple[object, ...], config: dict[str, object]
+) -> tuple[tuple[ast.stmt, ...], dict[str, Any]]:
+    """The kernel body and the arguments ``stage_cta_loads`` takes when
+    ``kernel`` renders ``config``."""
     seen: dict[str, Any] = {}
     original = staged_loads.stage_cta_loads
 
@@ -312,8 +313,17 @@ def _captured_stage() -> tuple[tuple[ast.stmt, ...], dict[str, Any]]:
         return original(body, **kwargs)
 
     with patch.object(staged_loads, "stage_cta_loads", capture):
-        _code(copy3d, _transposed(), {**_STORE_SIDE, "cute_staged_load": True})
+        _code(kernel, args, config)
     return seen["body"], seen["kwargs"]
+
+
+@functools.cache
+def _captured_stage() -> tuple[tuple[ast.stmt, ...], dict[str, Any]]:
+    """The kernel body and the arguments ``stage_cta_loads`` takes when the
+    transposing copy renders with the knob on (a body it stages)."""
+    return _capture_stage(
+        copy3d, _transposed(), {**_STORE_SIDE, "cute_staged_load": True}
+    )
 
 
 def _stages(*extra: str, **overrides: Any) -> bool:
@@ -365,6 +375,57 @@ def test_the_staging_declines_what_it_cannot_prove(
     extra: tuple[str, ...], overrides: dict[str, Any], staged: bool
 ) -> None:
     assert _stages(*extra, **overrides) is staged
+
+
+# A name bound to a 16-byte bf16 packet of a tensor, and the packed half
+# fold of a name.
+_PACKET = (
+    "{} = cute.arch.load({}.iterator, ir.VectorType.get([8], cutlass.Uint16.mlir_type))"
+)
+_HALF_FOLD = "m = _cute_half_packet_extremum_f32({}, 8, cutlass.BFloat16, 'max')"
+_HALF_FOLD_CALL = _HALF_FOLD.format("packet").removeprefix("m = ")
+
+
+def test_the_packed_calls_of_paired_lanes_do_not_end_the_staging() -> None:
+    # ``pair_lane_math`` and ``pack_half_extremum_folds`` run before this
+    # pass, and by default.  What they put into a lane loop stands for
+    # arithmetic the effects proof takes, and is register arithmetic too.
+    lanes = "(a, a_b)"
+    for pair in (
+        (f"p, p_b = cute.arch.mul_packed_f32x2({lanes}, {lanes})",),
+        (f"p, p_b = cute.arch.add_packed_f32x2({lanes}, {lanes})",),
+        (f"p, p_b = cute.arch.sub_packed_f32x2({lanes}, {lanes})",),
+        (f"p, p_b = cute.arch.fma_packed_f32x2({lanes}, {lanes}, {lanes})",),
+        (f"p, p_b, s, s_b = _cute_exp_f32x2_parts{lanes}",),
+        # The half fold reads a loaded packet, as the pass that emits it
+        # requires.
+        (_PACKET.format("packet", "out"), _HALF_FOLD.format("packet")),
+    ):
+        assert _stages(*pair), pair
+    # The exact division's helper is no call the proof takes, paired or not.
+    assert not _stages("q, q_b = _cute_exact_div_fast_f32x2(a, a_b, d, y)")
+    assert not _stages("q = _cute_exact_div_fast_f32(a, d, y)")
+
+
+def test_a_packed_call_is_taken_only_under_the_module_s_name() -> None:
+    # The proof knows the calls of paired lanes by name, and it runs apart
+    # from the passes that emit them.  So it takes one only in a body the
+    # pairing takes: no statement of it, and no parameter of the kernel,
+    # binds a name the pairing reads as the generated module's.  Bound to
+    # ``cute.arch.lane_idx``, the helper's name gives each thread its lane,
+    # which the relabeling of the threads does not rewrite
+    # (``_thread_index_subscripted_only`` sees no ``lane_idx()``).
+    call = "lane = _cute_exp_f32x2_parts()"
+    assert _stages(call)
+    assert not _stages("_cute_exp_f32x2_parts = cute.arch.lane_idx", call)
+    # Bound in an expression that is none of the pairing's forms.
+    walrus = "unset = (_cute_exp_f32x2_parts := cute.arch.lane_idx) is None"
+    assert not _stages(walrus, call)
+    # The pipeline hands the pass the kernel's parameters.
+    _, kwargs = _captured_stage()
+    assert kwargs["parameters"] == {"x", "out"}
+    parameters = {*kwargs["parameters"], "_cute_exp_f32x2_parts"}
+    assert not _stages(call, parameters=parameters)
 
 
 def test_the_image_fits_the_budget_and_its_packets() -> None:
@@ -632,6 +693,110 @@ def test_transposed_store_stages_alongside_staged_loads_and_before_pdl() -> None
     assert "_cute_store_u16_vec(" in code
     assert "cute.arch.store(out_nhwc.iterator" in code
     assert not re.search(r"out_nhwc\.iterator.*?\.store\(", code)
+
+
+@functools.cache
+def _captured_dual_layout_stage() -> tuple[tuple[ast.stmt, ...], dict[str, Any]]:
+    """As ``_captured_stage``, for ``_dual_layout_add``: a body whose
+    transposed stores of ``out_nhwc`` the pass stages beside the loads of
+    ``a`` and ``b``."""
+    a = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    b = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    out_nchw = torch.empty(16, 40, 784, dtype=torch.bfloat16)
+    out_nhwc = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    config = {
+        "block_sizes": [1, 32, 64],
+        "num_threads": [1, 16, 8],
+        "cute_vector_widths": [1, 1, 8],
+        "cute_staged_load": True,
+    }
+    return _capture_stage(_dual_layout_add, (a, b, out_nchw, out_nhwc), config)
+
+
+@pytest.mark.parametrize(
+    ("extra", "image", "store"),
+    [
+        ((), True, True),
+        # A packet of ``a``, which is proven apart from every output: the
+        # fold reads a register value, and the load is one more read of
+        # ``a`` (as a packet, so only the loads of ``b`` still stage).
+        ((_PACKET.format("packet", "a"), _HALF_FOLD.format("packet")), True, True),
+        # A packet of ``other``: the load is counted, and ``other`` may
+        # overlap ``out_nhwc``, whose stores stay direct.
+        ((_PACKET.format("packet", "other"), _HALF_FOLD.format("packet")), True, False),
+        # ``other`` itself, an unbound name, and the parameter ``other``
+        # read ahead of a statement that binds its name to a packet: none
+        # is a loaded packet, and the helper may read memory.
+        ((_HALF_FOLD.format("other"),), False, False),
+        ((_HALF_FOLD.format("packet"),), False, False),
+        ((_HALF_FOLD.format("other"), _PACKET.format("other", "a")), False, False),
+        # Names bound from that parameter while it still holds the caller's
+        # tensor, and a lambda's parameter named like a packet of the body.
+        (
+            ("p = other", _HALF_FOLD.format("p"), _PACKET.format("other", "a")),
+            False,
+            False,
+        ),
+        (
+            (
+                "box = [other]",
+                "p = box[0]",
+                _HALF_FOLD.format("p"),
+                _PACKET.format("other", "a"),
+            ),
+            False,
+            False,
+        ),
+        (
+            (
+                _PACKET.format("packet", "a"),
+                f"m = max([other], key=lambda packet: {_HALF_FOLD_CALL})",
+            ),
+            False,
+            False,
+        ),
+    ],
+    ids=[
+        "control",
+        "packet",
+        "packet-of-a-tensor-that-may-overlap",
+        "tensor",
+        "unbound-name",
+        "parameter-bound-later",
+        "alias-of-a-parameter-bound-later",
+        "element-of-a-holder-of-that-parameter",
+        "lambda-parameter-named-like-a-packet",
+    ],
+)
+def test_a_half_fold_reads_a_loaded_packet_or_ends_the_staging(
+    extra: tuple[str, ...], image: bool, store: bool
+) -> None:
+    """``_cute_half_packet_extremum_f32`` reads its first argument lane by
+    lane: a register value for a loaded packet, which is what the fold gives
+    it, and memory for a tensor.  The proof stages the stores of ``out_nhwc``
+    only where every tensor the kernel reads is proven apart from it, and it
+    counts the loads it knows: a tensor read through the helper alone would
+    be no read, and the stores would stage across it.  ``other`` is a
+    tensor that nothing proves apart from ``out_nhwc``."""
+    body, kwargs = _captured_dual_layout_stage()
+    names = itertools.count()
+    statements = [deep_clone(statement) for statement in body]
+    statements += [ast.parse(text).body[0] for text in extra]
+    arguments = {
+        **kwargs,
+        "tensors": {
+            **kwargs["tensors"],
+            "other": torch.empty(64, dtype=torch.bfloat16),
+        },
+        "parameters": {*kwargs["parameters"], "other"},
+        "base_aligned": lambda tensor: True,
+        "new_var": lambda name: f"{name}_{next(names)}",
+    }
+    staged = staged_loads.stage_cta_loads(statements, **arguments)
+    code = ast.unparse(ast.Module(body=statements, type_ignores=[]))
+    assert staged is (image or store)
+    assert ("_cta_image_" in code) is image
+    assert ("_cta_store_" in code) is store
 
 
 def test_flat_row_shifted_disjoint_stores_vectorize_and_stage_transposed_load() -> None:

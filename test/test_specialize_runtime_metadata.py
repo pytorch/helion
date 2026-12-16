@@ -28,9 +28,12 @@ from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing.binding_observation import observe_compiled_binding
+from helion._testing.binding_observation import scalar_additions
 from helion._testing.tunable_fragments import load_host_function
 from helion.exc import TypeInferenceError
 import helion.language as hl
+from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import _HostModesTrustedExtractor
 
 pytestmark = pytest.mark.cpu_only
@@ -769,7 +772,6 @@ def test_a_host_call_is_known_under_a_fake_mode_of_the_callers(monkeypatch):
 
 _TENSOR_DEFAULT = torch.zeros(8)
 _LIST_DEFAULT = [torch.zeros(8)]
-_DEVICE_DEFAULT = torch.device("cpu")
 
 
 def _plus_a_tensor_default(x, y=_TENSOR_DEFAULT):
@@ -788,13 +790,6 @@ def _plus_a_list_default(x, more=_LIST_DEFAULT):
     return out
 
 
-def _filled_on_a_device_default(n: int, device=_DEVICE_DEFAULT):
-    out = torch.empty([n], device=device)
-    for tile in hl.tile(n):
-        out[tile] = 1.0
-    return out
-
-
 # The two tests below read which tensor arguments overlap out of a key. A
 # key holds that for a backend that orders overlapping inputs
 # (``Backend.orders_overlapping_inputs``), which TileIR does not.
@@ -804,43 +799,36 @@ _NO_OVERLAP_IN_THE_KEY = "TileIR keys no overlap of tensor arguments"
 @skipUnlessBackends(["triton"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 @skipIfTileIR(_NO_OVERLAP_IN_THE_KEY)
-def test_a_call_that_leaves_a_default_out_is_keyed_without_the_default():
-    # KNOWN_GAPS.md, call-without-a-default-is-keyed-without-it: a call
-    # that leaves a default out is looked up by the key of the arguments it
-    # passes, and that key holds nothing of the default. What the key of
-    # all the arguments holds of it is lost to such a call.
+def test_a_call_that_leaves_a_default_out_is_keyed_with_a_default_that_changes():
+    # A call that leaves out a default whose part of the key is not the
+    # same in every call is keyed as the call that passes it
+    # (``Kernel._keyed_default_args``), so it gets what the key of all the
+    # arguments holds of the default.
     with cpu_render_target():
         # Whether a passed tensor overlaps a tensor default (the Triton
         # backend orders the accesses of inputs that overlap): the two calls
-        # have two keys with the default and one without it.
+        # get two binds, with the default passed and with it left out.
         kernel = helion.kernel(_plus_a_tensor_default, static_shapes=True)
         apart, overlapping = _TENSOR_DEFAULT.clone(), _TENSOR_DEFAULT[:]
         assert kernel._base_specialization_key(
             (apart, _TENSOR_DEFAULT)
         ) != kernel._base_specialization_key((overlapping, _TENSOR_DEFAULT))
         bound = kernel.bind((apart,))
-        assert kernel.bind((overlapping,)) is bound
-        assert kernel.bind((overlapping, _TENSOR_DEFAULT)) is not bound
+        overlapped = kernel.bind((overlapping,))
+        assert overlapped is not bound
+        assert kernel.bind((overlapping, _TENSOR_DEFAULT)) is overlapped
         # A list default that grows in place between two calls: the second
-        # call gets the bind that was traced over the shorter list.
+        # call gets a bind that is traced over the longer list.
         kernel = helion.kernel(_plus_a_list_default, static_shapes=True)
         x = torch.zeros(8)
         bound = kernel.bind((x,))
         _LIST_DEFAULT.append(torch.zeros(8))
         try:
-            assert kernel.bind((x,)) is bound
-            assert kernel.bind((x, _LIST_DEFAULT)) is not bound
+            grown = kernel.bind((x,))
+            assert grown is not bound
+            assert kernel.bind((x, _LIST_DEFAULT)) is grown
         finally:
             _LIST_DEFAULT.pop()
-    # A device default where no argument that is passed has a device: the
-    # key of the passed arguments holds no device entry, and the key of all
-    # the arguments holds one. This shows the missing entry alone, with a
-    # CPU device, which cannot reach a stale bind: the entry's sequence (an
-    # accelerator default without an index, and a current device that
-    # changes capability between two calls) needs two such devices.
-    kernel = helion.kernel(_filled_on_a_device_default, static_shapes=True)
-    assert "cpu" not in kernel._base_specialization_key((8,))
-    assert "cpu" in kernel._base_specialization_key((8, torch.device("cpu")))
 
 
 class _Moving:
@@ -876,11 +864,12 @@ def _plus_with_a_constant_default(x, y, flag: hl.constexpr = False):
 @skipIfTileIR(_NO_OVERLAP_IN_THE_KEY)
 def test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with():
     # KNOWN_GAPS.md, bind-kept-under-a-shorter-key-that-disagrees-with-its-own:
-    # a call that leaves a default out is keyed twice, before the default is
-    # applied and after, and reading a key runs code of the caller's. Here
-    # the second reading moves one of two overlapping views onto storage of
-    # its own: the bind is traced for tensors that lie apart and kept under
-    # the shorter key as well, which holds the overlap. A later call with
+    # a call that leaves out a default that keys the same in every call, as
+    # the constant here, is keyed twice, before the default is applied and
+    # after, and reading a key runs code of the caller's. Here the second
+    # reading moves one of two overlapping views onto storage of its own:
+    # the bind is traced for tensors that lie apart and kept under the
+    # shorter key as well, which holds the overlap. A later call with
     # overlapping views gets it; the same call with the default passed gets
     # a bind of its own.
     def views():
@@ -897,3 +886,102 @@ def test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with():
         assert kernel._specialization_aliases
         assert kernel.bind(views()) is apart
         assert kernel.bind((*views(), False)) is not apart
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("default", ["function", "tuple"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_call_that_leaves_a_function_default_out_follows_its_code(
+    monkeypatch, default
+):
+    # A function default without cells and without defaults of its own
+    # counts among the defaults that key the same in every call, so a call
+    # that leaves it out is looked up by the key of the arguments it
+    # passes. That key holds nothing of the function, where the key of all
+    # the arguments holds its code object, which an assignment to
+    # ``__code__`` replaces. The shorter key is held to the code object
+    # that it was made for (``Kernel._default_codes``): while the function
+    # has it the call keeps its bind, and with another it gets the bind of
+    # the call that passes the function, which is traced over the new code.
+    # So it is for a function in a tuple default, through the tuples that
+    # the default holds.
+    def add(value):
+        return value + 1
+
+    def add_two(value):
+        return value + 2
+
+    def add_three(value):
+        return value + 3
+
+    if default == "tuple":
+
+        def plus(x, adds=(2.0, (add,))):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = adds[1][0](x[tile])
+            return out
+
+    else:
+
+        def plus(x, add=add):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = add(x[tile])
+            return out
+
+    # A call returns its bind in place of a launch.
+    monkeypatch.setattr(BoundKernel, "ensure_config_exists", observe_compiled_binding)
+    kernel = helion.kernel(plus, static_shapes=True, autotune_effort="none")
+    x = torch.zeros(8)
+    (value,) = plus.__defaults__
+    code = add.__code__
+    with cpu_render_target():
+        bound = kernel(x)
+        assert scalar_additions(bound) == [1]
+        # The code that the bind was made for: the prepared call, the
+        # dispatch cache and a bind all give that bind.
+        assert kernel(x) is bound
+        kernel._prepared_call = None
+        assert kernel(x) is bound
+        assert kernel._prepared_call is not None
+        assert kernel.bind((x,)) is bound
+        assert kernel.bind((x, value)) is bound
+        (alias,) = kernel._specialization_aliases.values()
+        # Another code: the prepared call was made for the first.
+        add.__code__ = add_two.__code__
+        changed = kernel(x)
+        assert changed is not bound
+        assert scalar_additions(changed) == [2]
+        assert kernel(x) is changed
+        assert kernel.bind((x,)) is changed
+        assert kernel(x, value) is changed
+        assert kernel.bind((x, value)) is changed
+        # The alias was made anew, for the bind of the new code, and is
+        # what the schema of the shorter key holds. It holds the call to
+        # that code in turn: a bind reads the next change.
+        (renewed,) = kernel._specialization_aliases.values()
+        assert renewed is not alias
+        assert renewed.canonical_signature == changed._base_spec_key
+        shorter = kernel._base_specialization_key((x,))
+        assert all(held is renewed for held in kernel._specialize_extra[shorter])
+        add.__code__ = add_three.__code__
+        third = kernel.bind((x,))
+        assert scalar_additions(third) == [3]
+        assert kernel(x) is third
+        # The first code again: its bind is in the cache under the key of
+        # all the arguments.
+        add.__code__ = code
+        assert kernel(x) is bound
+        assert kernel.bind((x,)) is bound
+        assert kernel.bind((x, value)) is bound
+        # The comparison is of the code object itself. An equal one that is
+        # another object makes the alias anew, for the bind that the key of
+        # all the arguments finds, which compares code objects by value.
+        (alias,) = kernel._specialization_aliases.values()
+        add.__code__ = code.replace()
+        assert add.__code__ == code
+        assert kernel.bind((x,)) is bound
+        (renewed,) = kernel._specialization_aliases.values()
+        assert renewed is not alias
+    assert len(set(kernel._bound_kernels.values())) == 3

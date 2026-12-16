@@ -1559,23 +1559,24 @@ class TestDotScaled(TestCase):
         """A flattened store keeps pointer stores unless the block store
         writes exactly its lanes: a store without a bound per dimension rules
         the block store out.  A tile loop whose tile mask stops inside
-        ``out`` (rows 100 to 127 stay untouched) cannot take it either: its
-        stores may overlap across iterations, which pins the loop out of
-        warp specialization (``intra_loop_raw_reread_block_ids``)."""
+        ``out`` (rows 100 to 127 stay untouched) cannot take it either.  Each
+        iteration of that loop stores its own rows, which the barrier walk
+        proves apart on the store's footprint, so the loop takes no
+        intra-loop barrier and stays free to warp-specialize
+        (``intra_loop_raw_reread_block_ids``)."""
         args, expected = _packed_mxfp8_inputs(100, 256, 256, scales=(124, 130))
         rows_of_out = torch.empty(128, device=DEVICE)
-        # Ask to warp-specialize the tile loop (the second of the kernel's
-        # loops); its pinned slot ignores the request.
+        # Warp-specialize the tile loop (the second of the kernel's loops).
         config = {
             "block_sizes": [4],
             "range_warp_specializes": [None, True, None, None],
         }
         bound = _tiled_packed_mxfp8_gemm_into.bind((*args, rows_of_out))
-        self.assertTrue(bound.config_spec.range_warp_specialize[1].pinned)
+        self.assertFalse(bound.config_spec.range_warp_specialize[1].pinned)
         code, result = code_and_output(
             _tiled_packed_mxfp8_gemm_into, (*args, rows_of_out), **config
         )
-        self.assertNotIn("warp_specialize=True", code)
+        self.assertIn("warp_specialize=True", code)
         self.assertIn("(x_desc.load(", code)
         self.assertNotIn("_desc.store(", code)
         torch.testing.assert_close(result[:100].float(), expected, atol=2e-2, rtol=1e-2)

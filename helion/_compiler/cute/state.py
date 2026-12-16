@@ -52,8 +52,8 @@ if TYPE_CHECKING:
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
     from .attention_plan import AttentionScorePlan
-    from .bf16_kv_attention_sm120 import Bf16KvAttentionMatch
-    from .bf16_kv_attention_sm120 import Bf16KvAttentionPlan
+    from .bf16_kv_attention import Bf16KvAttentionMatch
+    from .bf16_kv_attention import Bf16KvAttentionPlan
     from .block_scaled_mma import NativeBlockScaledPlan
     from .chunk_prepare import CuteChunkPreparePlan
     from .chunk_recurrence import CuteChunkRecurrencePlan
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from .cute_mma import _Tcgen05SchedPipelinePlan
     from .cute_mma_dag import MmaDagPlan
     from .cute_register_subblocks import RegisterSubblockPlan
+    from .cute_simt_gemv import CuteSimtGemvMatch
     from .cute_warp_mma_gemm import CuteWarpMmaGemmMatch
     from .dependent_phases import DependentPhasePlan
     from .device_state import CuteDeviceFunctionState
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
+    from .tcgen05.side_k_reduction import SideKReductionEpilogueHandles
     from .warp_row_unroll import WarpRowUnroll
 
 
@@ -142,7 +144,7 @@ class CuteEnvState:
 
     # The proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``), set by the expose pass.
     nvfp4_attention_match: Nvfp4AttentionMatch | None = None
-    # The proved SM120 BF16-KV pool attention (``bf16_kv_attention_sm120``), set by the expose pass.
+    # The proved BF16-KV pool attention (``bf16_kv_attention``), set by the expose pass.
     bf16_kv_attention_match: Bf16KvAttentionMatch | None = None
 
     resolved_wrapper_plans: list[dict[str, object]] = dataclasses.field(
@@ -163,6 +165,13 @@ class CuteEnvState:
     dependent_phase_plan: DependentPhasePlan | None = None
     active_merged_phase_sync: MergedPhaseSyncPlan | None = None
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
+        default_factory=dict
+    )
+    # Unit-M shared-weight batch collapses applied by
+    # ``collapse_unit_m_shared_weight_batch_pass``: maps the original root
+    # ``block_ids`` tuple to ``(b_pos, m_pos)`` so ``hl.tile`` codegen drops
+    # ``b_pos`` and uses its extent as the collapsed M extent.
+    unit_m_batch_collapse: dict[tuple[int, ...], tuple[int, int]] = dataclasses.field(
         default_factory=dict
     )
     # The first construct of the host code, as the trace left it, that is
@@ -250,6 +259,14 @@ class CuteCodegenState:
     table_mask_values: dict[tuple[torch.fx.Node, int, int], str] = dataclasses.field(
         default_factory=dict
     )
+    # What is known at compile time of the (begin, end, step) of each range
+    # of a nested ND loop, None for a runtime operand, by the loop's region
+    # instance and the range's offset variable: what decides, once the body
+    # is rendered, whether a counter that no gather widened can run its
+    # range (``_check_unwidened_range``).
+    known_device_ranges: dict[
+        int, dict[str, tuple[int | None, int | None, int | None]]
+    ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
@@ -608,12 +625,29 @@ class CuteTcgen05State:
     )
     grouped_pre_rows: Tcgen05GroupedPreRowsSpec | None = None
     grouped_a_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    prologue_xform_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    prologue_xform_role_pdl_wait: bool = False
+    prologue_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    prologue_suppressed_nodes: set[Node] = dataclasses.field(default_factory=set)
+    # Verified side K-reduction handoff and suppressed root/loop nodes
+    # (``tcgen05/side_k_reduction.py``).
+    side_k_reduction_epilogue: SideKReductionEpilogueHandles | None = None
+    side_k_reduction_absorbed_loops: set[Node] = dataclasses.field(default_factory=set)
+    side_k_reduction_suppressed_root_nodes: set[Node] = dataclasses.field(
+        default_factory=set
+    )
+    side_k_reduction_active_anchors: set[Node] = dataclasses.field(default_factory=set)
     epi_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_prelude_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_full_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_edge_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_tile_counter_var: str | None = None
     epi_role_tile_counter_increment_per_tile: bool = True
+    # Root-graph FX nodes of small 2-D auxiliary row reductions lowered inline
+    # inside the tcgen05 epilogue (``_AuxiliaryTensorLoadExpr.colvec_row_reduce``).
+    colvec_row_reduce_suppressed_root_nodes: set[Node] = dataclasses.field(
+        default_factory=set
+    )
     cluster_shape: tuple[int, int, int] | None = None
     # ``tcgen05_fallback_cluster``: the fallback cluster the preferred
     # ``cluster_shape`` launches with, and the ``cutlass.Constexpr`` body
@@ -644,6 +678,13 @@ class CuteTcgen05State:
     grouped_dual_b_owner_results: dict[Node, str] = dataclasses.field(
         default_factory=dict
     )
+    # Hierarchical K-loop contraction: outer ``_for_loop`` FX node mapped to
+    # ``(inner_graph_id, k_total_size)`` so codegen bypasses the outer loop
+    # header and emits one flattened K loop over the hierarchical TMA layout.
+    hier_k_bypassed_outer_loops: dict[Node, tuple[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    hier_k_bypassed_block_ids: set[int] = dataclasses.field(default_factory=set)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``
@@ -880,6 +921,17 @@ class CuteLaneState:
     lane_fold_site_identities: dict[str, set[tuple[str, str]]] = dataclasses.field(
         default_factory=dict
     )
+    # The sums after a device loop that read a carry which folded the lanes
+    # of that loop's own blocks (``cute/lane_merged_carries.py``): each with
+    # those blocks (canonical ids) and the thread-block-cluster width that
+    # loop divided each by (``lane_cluster_split.loop_cluster_n``).  A thread
+    # holds the sum of the lanes it ran in the loop, so the sum adds across
+    # that width.  The width is the one of the carry's own loop: a loop of
+    # another strategy over the same block may be split where this one is
+    # not.
+    lane_merged_carry_sums: dict[Node, dict[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
     resident_reduction_layouts: dict[str, ResidentReductionLayout] = dataclasses.field(
         default_factory=dict
     )
@@ -1044,7 +1096,7 @@ class CuteRootPlans:
     block_scaled_plan: NativeBlockScaledPlan | None = None
     # Whole-root SM120 NVFP4-KV prefill attention (``nvfp4_attention_sm120``).
     nvfp4_attention_plan: Nvfp4AttentionPlan | None = None
-    # Whole-root SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``).
+    # Whole-root BF16-KV pool prefill attention (``bf16_kv_attention``).
     bf16_kv_attention_plan: Bf16KvAttentionPlan | None = None
     # Whole-root BT16 KDA recurrence/output schedule. Like the
     # prepare plan, this exists only after the complete semantic graph and
@@ -1059,6 +1111,7 @@ class CuteRootPlans:
     # its tile; the dedicated codegen emits the whole device body and
     # the launch runs ``32 * warps`` threads per CTA.
     warp_mma_gemm_plan: CuteWarpMmaGemmMatch | None = None
+    simt_gemv_plan: CuteSimtGemvMatch | None = None
     # Set by ``plan_register_subblocks`` (``cute_register_subblocks=
     # "on"``, cute_register_subblocks.py): the flattened static
     # sub-block program of the root and its knobs; the dedicated

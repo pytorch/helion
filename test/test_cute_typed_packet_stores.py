@@ -601,3 +601,182 @@ def test_flattened_multidim_inner_row_packets_gpu_numerics() -> None:
     cat = torch.cat([in0, in1.view(4, 8, 48)], dim=1).float()
     expected = (cat + bias.float()[None, :, None]).to(torch.bfloat16)
     torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_row_shifted_3d(in0: torch.Tensor, out0: torch.Tensor) -> None:
+    m, k, n = out0.size()
+    for tile_z, tile_y, tile_x in hl.tile([m, k, n]):
+        idx = (
+            tile_x.index
+            + 40 * (tile_z.index.reshape([tile_z, 1, 1]) % 16)
+            + 640 * tile_y.index.reshape([tile_y, 1])
+            + 2560 * (tile_z.index.reshape([tile_z, 1, 1]) // 16)
+        )
+        out0[tile_z, tile_y, tile_x] = in0[idx].to(torch.float32).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_row_shifted_masked(in0: torch.Tensor, out0: torch.Tensor) -> None:
+    m, n = out0.size()
+    for tile_y, tile_x in hl.tile([m, n]):
+        mask = (tile_y.index > 0).reshape([tile_y, 1])
+        idx = tile_x.index + 40 * tile_y.index.reshape([tile_y, 1]) - 40
+        out0[tile_y, tile_x] = hl.load(in0, [idx], extra_mask=mask)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_row_shifted_unaligned_factor(in0: torch.Tensor, out0: torch.Tensor) -> None:
+    m, n = out0.size()
+    for tile_y, tile_x in hl.tile([m, n]):
+        idx = tile_x.index + 42 * tile_y.index.reshape([tile_y, 1])
+        out0[tile_y, tile_x] = in0[idx]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_row_shifted_lane_mask(in0: torch.Tensor, out0: torch.Tensor) -> None:
+    m, n = out0.size()
+    for tile_y, tile_x in hl.tile([m, n]):
+        mask = (tile_x.index < 30).reshape([1, tile_x])
+        idx = tile_x.index + 40 * tile_y.index.reshape([tile_y, 1])
+        out0[tile_y, tile_x] = hl.load(in0, [idx], extra_mask=mask)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_row_shifted_inplace(in0: torch.Tensor) -> None:
+    for tile_y, tile_x in hl.tile([8, 36]):
+        idx = tile_x.index + 40 * tile_y.index.reshape([tile_y, 1])
+        in0[idx] = in0[idx] + 1.0
+
+
+def test_flattened_multidim_1d_flat_row_shifted_loads_codegen() -> None:
+    """1-D flat-row shifted loads inside flattened multi-dim tiles emit vector
+    loads when inner_numel, shift factors, alignment, and bounds match V, and
+    stay scalar when any soundness guard fails."""
+    bf16 = torch.bfloat16
+    cfg3 = helion.Config(
+        block_sizes=[16, 1, 4],
+        num_threads=[4, 1, 4],
+        cute_vector_widths=[1, 1, 4],
+        cute_lane_layouts=["strided", "strided", "strided"],
+        cute_proven_bounds=True,
+        flatten_loops=[True],
+    )
+    cfg2 = helion.Config(
+        block_sizes=[8, 16],
+        num_threads=[8, 4],
+        cute_vector_widths=[1, 4],
+        flatten_loops=[True],
+    )
+    with cpu_render_target():
+        # Positive: 3-D flattened tile with padded 1-D row stride 40 (mult of 4).
+        b = cpu_bind(
+            _flat_row_shifted_3d,
+            (torch.empty(64 * 4 * 40, dtype=bf16), torch.empty(64, 4, 36, dtype=bf16)),
+            capability=(10, 3),
+        )
+        code = b.to_triton_code(cfg3)
+        assert "ir.VectorType.get([4], cutlass.Uint16.mlir_type)" in code
+        assert "_cute_store_u16_vec(" in code
+
+        # Positive: uniform outer extra_mask with negative row offset at tile_y==0.
+        b_mask = cpu_bind(
+            _flat_row_shifted_masked,
+            (torch.empty(400, dtype=bf16), torch.empty(8, 36, dtype=bf16)),
+            capability=(10, 3),
+        )
+        code_mask = b_mask.to_triton_code(cfg2)
+        assert "ir.VectorType.get([4], cutlass.Uint16.mlir_type)" in code_mask
+
+        # Negative guards: non-multiple shift factor (42), non-multiple inner
+        # extent (34), non-uniform lane mask (tile_x < 30), non-uniform
+        # unelided tensor bounds check (idx < 318 where 318 % 4 != 0 under
+        # cute_proven_bounds=False), unaligned storage offset (+2), in-place
+        # write, and non-identity loop order must all stay scalar.
+        for fn, args, cfg in (
+            (
+                _flat_row_shifted_unaligned_factor,
+                (torch.empty(400, dtype=bf16), torch.empty(8, 36, dtype=bf16)),
+                cfg2,
+            ),
+            (
+                _flat_row_shifted_masked,
+                (torch.empty(400, dtype=bf16), torch.empty(8, 34, dtype=bf16)),
+                cfg2,
+            ),
+            (
+                _flat_row_shifted_lane_mask,
+                (torch.empty(400, dtype=bf16), torch.empty(8, 36, dtype=bf16)),
+                cfg2,
+            ),
+            (
+                _flat_row_shifted_masked,
+                (torch.empty(318, dtype=bf16), torch.empty(8, 36, dtype=bf16)),
+                cfg2,
+            ),
+            (
+                _flat_row_shifted_masked,
+                (
+                    torch.empty(500, dtype=bf16)[2:402],
+                    torch.empty(8, 36, dtype=bf16),
+                ),
+                cfg2,
+            ),
+            (
+                _flat_row_shifted_inplace,
+                (torch.empty(400, dtype=bf16),),
+                cfg2,
+            ),
+            (
+                _flat_row_shifted_masked,
+                (torch.empty(400, dtype=bf16), torch.empty(8, 36, dtype=bf16)),
+                helion.Config(
+                    block_sizes=[8, 16],
+                    num_threads=[8, 4],
+                    cute_vector_widths=[1, 4],
+                    flatten_loops=[True],
+                    loop_orders=[[1, 0]],
+                ),
+            ),
+        ):
+            code_neg = cpu_bind(fn, args, capability=(10, 3)).to_triton_code(cfg)
+            assert "ir.VectorType.get([4], cutlass.Uint16.mlir_type)" not in code_neg
+
+
+@pytest.mark.cuda
+def test_flattened_multidim_1d_flat_row_shifted_loads_gpu_numerics() -> None:
+    x = torch.randn((4, 4, 16, 40), device=DEVICE, dtype=torch.bfloat16)
+    in0 = x.reshape(-1)
+    out0 = torch.empty((64, 4, 36), device=DEVICE, dtype=torch.bfloat16)
+    b = _flat_row_shifted_3d.bind((in0, out0))
+    cfg = helion.Config(
+        block_sizes=[16, 1, 4],
+        num_threads=[4, 1, 4],
+        cute_vector_widths=[1, 1, 4],
+        cute_lane_layouts=["strided", "strided", "strided"],
+        cute_proven_bounds=True,
+        flatten_loops=[True],
+    )
+    assert "ir.VectorType.get([4], cutlass.Uint16.mlir_type)" in b.to_triton_code(cfg)
+    b.compile_config(cfg)(in0, out0)
+    expected = x[:, :, :, :36].permute(0, 2, 1, 3).contiguous().view(64, 4, 36)
+    torch.testing.assert_close(out0, expected, rtol=0, atol=0)
+
+    # Also verify uniform outer mask + negative offset at tile_y == 0 + tail CTA.
+    in_m = torch.randn(400, device=DEVICE, dtype=torch.bfloat16)
+    out_m = torch.empty((7, 36), device=DEVICE, dtype=torch.bfloat16)
+    bm = _flat_row_shifted_masked.bind((in_m, out_m))
+    cfg_m = helion.Config(
+        block_sizes=[8, 16],
+        num_threads=[8, 4],
+        cute_vector_widths=[1, 4],
+        flatten_loops=[True],
+    )
+    assert "ir.VectorType.get([4], cutlass.Uint16.mlir_type)" in bm.to_triton_code(
+        cfg_m
+    )
+    bm.compile_config(cfg_m)(in_m, out_m)
+    ref_m = torch.zeros_like(out_m)
+    for y in range(1, 7):
+        ref_m[y] = in_m[(y - 1) * 40 : (y - 1) * 40 + 36]
+    torch.testing.assert_close(out_m, ref_m, rtol=0, atol=0)

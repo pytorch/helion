@@ -25,14 +25,21 @@ verify step (``N x K`` from 256 x 6656 to 202048 x 6656), the 4-column
 seed ran within 3% of the best of earlier tuned configs and a hand-written
 kernel on every shape above 16 MB, the 2-column one on the 6-bit ones.
 
-At 1 and 2 rows a K seed joins them: one output column per threadgroup and
-the pass block on 256 threads, 8 SIMD groups, their partials combined after
-the loop.  Its K loop's last step leaves the threads past K idle, behind
-one branch (``masked_branch``).  At 1 row it ran 3-6% faster than the
-earlier tuned configs on the four large 4-, 5- and 6-bit shapes (6656 x
-19968 4-bit: 177 µs against 187) and leads; at 2 rows it was faster on the
-two 6656 x 19968 shapes and slower on the two with K = 6656, and comes
-last; at 4 rows it was slower on all four.
+At 1 and 2 rows K seeds join them: one output column per threadgroup and
+the pass block on 256, 128 or 64 threads (8, 4 or 2 SIMD groups, at most
+the pass block's size rounded up to a power of two), their partials
+combined after the loop.  Their K loop's last step leaves the threads past
+K idle, behind one branch (``masked_branch``).  At 1 row the 256-thread
+seed ran 3-6% faster than the earlier tuned configs on the four large 4-,
+5- and 6-bit shapes (6656 x 19968 4-bit: 177 µs against 187); at 2 rows it
+was faster on the two 6656 x 19968 shapes and slower on the two with K =
+6656; at 4 rows it was slower on all four.  So the K seeds lead at 1 row
+and come last at 2.  The smaller threadgroups walk a pass in more steps,
+and more of them fit a GPU core at once: q6k_matmul's one-row mat-vec at
+1 x 4096 x 14336 on an M5 Max, a pass of 224 chunks, ran 65.3-67.3 µs on
+64 threads, 67.2-67.8 on 128 and 70.7 on 256 (the best picks of quick
+tunes), and quick searches seeded with 256 threads alone ended at
+67.5-73.4.  The 128- and 64-thread seeds are unmeasured at 2 rows.
 """
 
 from __future__ import annotations
@@ -57,9 +64,9 @@ if TYPE_CHECKING:
 MAX_ROWS = 32
 #: Output columns per thread.
 COLUMNS = (4, 2)
-#: The K seed's threads along the pass block, 8 SIMD groups.
-K_THREADS = 256
-#: Most rows the K seed takes.
+#: The K seeds' threads along the pass block: 8, 4 and 2 SIMD groups.
+K_THREADS = (256, 128, 64)
+#: Most rows the K seeds take.
 K_ROWS = 2
 
 
@@ -113,11 +120,16 @@ class MetalSplitReductionHeuristic(AutotunerHeuristic):
         # (pass block = its threads, output columns) of each seed.
         layouts = [(SIMD_WIDTH, columns) for columns in COLUMNS]
         if rows <= K_ROWS:
-            k = (min(K_THREADS, next_power_of_2(blocks[pass_block].size_hint)), 1)
+            pass_threads = next_power_of_2(blocks[pass_block].size_hint)
+            ks: list[tuple[int, int]] = []
+            for threads in K_THREADS:
+                k = (min(threads, pass_threads), 1)
+                if k not in ks:
+                    ks.append(k)
             if rows == 1:
-                layouts.insert(0, k)
+                layouts[:0] = ks
             else:
-                layouts.append(k)
+                layouts.extend(ks)
         seeds: list[Config] = []
         for threads, columns in layouts:
             chosen = {pass_block: threads, rows_block: rows, cols_block: columns}

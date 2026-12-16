@@ -2910,6 +2910,14 @@ class TestPretunedKernelsCorrectness(TestCase):
         module = _import_pretuned_kernel_module("mxfp8_gemm")
         module.correctness_check()
 
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute("mxfp4_gemm is pinned to backend='triton'")
+    def test_mxfp4_gemm(self):
+        if not is_rocm() or torch.cuda.get_device_capability() != (9, 5):
+            self.skipTest("mxfp4_gemm is pretuned for AMD gfx950.")
+        _import_pretuned_kernel_module("mxfp4_gemm").correctness_check()
+
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_deepseek_v3_moe_nvfp4(self):

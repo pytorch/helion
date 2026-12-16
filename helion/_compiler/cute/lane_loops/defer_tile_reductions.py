@@ -44,6 +44,29 @@ bits where the addends cancel.  So the knob is off by default.  Only fp32 and
 fp64 sums are deferred: integer and half-precision sums reach the carry
 through casts, which the pass declines, and stay per tile.
 
+A loop that runs no tile adds nothing to its carry, and the moved add would:
+the accumulators combine to ``+0.0``, and ``-0.0 + +0.0`` is ``+0.0``.  So
+where the loop's bounds are no static int32s (a size of a dynamic shape, a
+bound passed in, computed or loaded into a name), the pass takes the loop's
+own test of them ahead of it, and the moved add keeps the carry of a loop
+that ran no tile::
+
+    tile_ran = rows > 0
+    lane_acc = 0
+    for tile_offset in range(0, rows, BLOCK):
+        for lane in range(ROWS):
+            lane_acc += ...
+    tile_sum = grouped_reduce(lane_acc, "sum")
+    acc = acc + tile_sum if tile_ran else acc
+
+The combine stays as it is, run by every thread whether or not the loop ran:
+it holds the warp shuffles or the barriers of a shared-memory round, and
+under a branch the vector-loop sink would combine each vector lane by itself
+(``_hoist_fragment_reductions`` reads the combine as a statement of its
+segment).  A loop whose bounds are static int32s (``_static_int32``) either
+runs a tile in every call, and keeps the plain add, or runs none, and is
+left as it is.
+
 The pass reads what the lane split recorded on the accumulate loop it built
 (``LaneSplitRecord``: the markers, their accumulators, resets and finalizers)
 and declines unless
@@ -51,6 +74,11 @@ and declines unless
 - the device loop has no ``else``, ``break``, ``continue`` or ``return`` and
   holds exactly one split lane loop, whose resets and finalizers are its own
   statements;
+- the device loop's ``range`` says whether it runs a tile (``_runs_a_tile``):
+  its step is a static positive int32, and each bound is a static int32 or
+  stands under a cast to ``Int32`` or ``Int64``, which the loop compares as
+  the signed ints the test compares, and holds no load call or other call
+  that may have an effect, as the test evaluates it once more;
 - every marker is a plain sum whose result keeps the accumulator's dtype;
 - a finalizer combines threads: with one thread on the tile each sum is
   finalized as that thread's own accumulator, and moving it would change the
@@ -76,11 +104,12 @@ The search offers the knob where the device IR shows such a loop
 (``carried_tile_sum_blocks``): every reduction over the loop's tile is an
 fp32 or fp64 sum read only by ``carried + sum``, in the carry's dtype, and
 the loop reads the carry nowhere else.  That is the part of the conditions
-above that the kernel fixes; the rest (several threads on the tile, each
-with several of its elements, so that the split this pass reads folds them
-in a lane loop) is the config's, and where it fails the pass leaves the code
-as it is.  A loop that runs one tile (a tile that covers a static extent) is
-rewritten like any other: its statements run once, in the order they had.
+above that the search reads; the rest is the config's (several threads on
+the tile, each with several of its elements, so that the split this pass
+reads folds them in a lane loop) or the range's (``_runs_a_tile``), and
+where it fails the pass leaves the code as it is.  A loop that runs one tile
+(a tile that covers a static extent) is rewritten like any other: its
+statements run once, in the order they had.
 
 A kernel with a matmul is not offered the knob and rejects it
 (``register_search_surface``), the rule ``cute_tail_peel`` and
@@ -101,13 +130,20 @@ import torch
 from ....language._tracing_ops import _for_loop
 from ....language._tracing_ops import _new_var
 from ....language._tracing_ops import _phi
+from ...ast_extension import expr_from_string
+from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import _symint_expr
 from ...device_ir import ForLoopGraphInfo
 from ...inductor_lowering import ReductionLowering
+from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import _self_addend
+from .._ast_pass_utils import call_path_str
+from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import name_assignment
+from ..peel_partial_chunks import _int_cast_arg
+from ..peel_partial_chunks import static_int
 from .markers import HELION_FINALIZED
 from .markers import HELION_LANE_SPLIT_ATTR
 from .markers import LaneSplitRecord
@@ -115,6 +151,7 @@ from .markers import _dtype_ctor_from_identity
 from .markers import _is_constexpr_lane_iter
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -241,7 +278,9 @@ def _carried_sum(
     )
 
 
-def _uses(nodes: Iterable[ast.AST], rename_groups: Mapping[str, str]) -> dict[str, int]:
+def _uses(
+    nodes: Iterable[ast.AST], rename_groups: Mapping[str, str]
+) -> collections.Counter[str]:
     """How often each name occurs in ``nodes``, read or written, under its
     rename group's first spelling."""
     counts: collections.Counter[str] = collections.Counter()
@@ -343,11 +382,109 @@ def _is_serial_device_loop(loop: ast.For) -> bool:
     ) is None and not _is_constexpr_lane_iter(loop)
 
 
+def _static_int32(node: ast.expr, constexpr_values: Mapping[str, int]) -> int | None:
+    """The value of a static int32: a literal or a static constexpr of the
+    int32 range (``static_int``) or its negation, under ``Int32`` or
+    ``Int64`` casts or not.  Each such cast holds an int32 as it is, so the
+    value is the one the code computes; an int past that range is none (a
+    narrowing cast would change it, before a negation as well)."""
+    while (arg := _int_cast_arg(node)) is not None:
+        node = arg
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        sign, node = -1, node.operand
+    value = static_int(node, constexpr_values)
+    if value is None or not -(2**31) <= value < 2**31:
+        return None
+    return sign * value if sign * value < 2**31 else None
+
+
+def _runs_a_tile(
+    loop: ast.For, constexpr_values: Mapping[str, int]
+) -> ast.AST | bool | None:
+    """Whether ``loop`` runs a tile, read from ``range([LO,] HI[, STEP])``:
+    ``True`` or ``False`` where both bounds are static int32s
+    (``_static_int32``), else the test ``HI > LO`` of the range's own
+    arguments.  ``None`` where the range does not say: it is no plain
+    ``range``; its step is not a static positive int32 (as a block size is);
+    or a bound that is no static int32 does not stand under a cast to
+    ``Int32`` or ``Int64``, or holds a named expression or a call not known
+    to be free of effects, a load call among them.  The loop brings its
+    arguments to one integer type and compares them as signed (``scf.for``),
+    which the test of an argument of another type (unsigned, or a name of a
+    type the code does not show) might not; and the test evaluates the
+    bounds once more than the loop does, so a second load call could see
+    another value than the loop's (an ordered load reads what another CTA
+    publishes).  A plain read of a scalar (``(n)[0]``) is no call and is
+    evaluated twice: nothing runs between the two reads."""
+    call = loop.iter
+    if not (
+        isinstance(call, ast.Call)
+        and call_path_str(call.func) == "range"
+        and not call.keywords
+        and 1 <= len(call.args) <= 3
+    ):
+        return None
+    if len(call.args) == 3:
+        step = _static_int32(call.args[2], constexpr_values)
+        if step is None or step <= 0:
+            return None
+    # ``range(HI)`` starts at 0.
+    lo, hi = (None, call.args[0]) if len(call.args) == 1 else call.args[:2]
+    lo_value = 0 if lo is None else _static_int32(lo, constexpr_values)
+    hi_value = _static_int32(hi, constexpr_values)
+    if lo_value is not None and hi_value is not None:
+        return lo_value < hi_value
+    for bound, value in ((lo, lo_value), (hi, hi_value)):
+        if bound is None or value is not None:
+            continue
+        if _int_cast_arg(bound) is None or any(
+            isinstance(node, ast.NamedExpr)
+            or (
+                isinstance(node, ast.Call)
+                and not _is_proven_relocatable_call(node, allow_load=False)
+            )
+            for node in ast.walk(bound)
+        ):
+            return None
+    if lo is None:
+        return expr_from_string("{hi} > 0", hi=deep_clone(hi))
+    return expr_from_string("{hi} > {lo}", hi=deep_clone(hi), lo=deep_clone(lo))
+
+
+def _kept_carry(value: ast.expr, ctor: str | None, carried: str) -> ast.expr:
+    """A copy of ``value``, a sum that ``_sum_operands`` reads, with its
+    operand ``carried`` in place of the sum, under the casts the sum stands
+    under: the value of the carried add where nothing is added."""
+    kept = deep_clone(value)
+    parent: ast.Call | None = None
+    node = kept
+    while not isinstance(node, ast.BinOp):
+        # A cast to ``ctor`` (``_below_casts``).
+        assert isinstance(node, ast.Call)
+        parent, node = node, node.args[0]
+    left = _below_casts(node.left, ctor)
+    operand = (
+        node.left if isinstance(left, ast.Name) and left.id == carried else node.right
+    )
+    if parent is None:
+        return operand
+    parent.args[0] = operand
+    return kept
+
+
 def _deferred(
-    loop: ast.For, kernel_uses: Mapping[str, int], rename_groups: Mapping[str, str]
+    loop: ast.For,
+    kernel_uses: collections.Counter[str],
+    rename_groups: Mapping[str, str],
+    constexpr_values: Mapping[str, int],
+    new_var: Callable[[str], str],
 ) -> list[ast.AST] | None:
     """``[resets..., loop, combine and carried adds...]`` for a device loop
-    whose split lane loop's sums can combine after it, else ``None``."""
+    whose split lane loop's sums can combine after it, else ``None``.  Where
+    the loop's bounds are no static int32s, the loop's test of them stands
+    ahead of it and the carried adds keep the carry of a loop that ran no
+    tile; ``kernel_uses`` then counts the names that adds."""
     if loop.orelse or any(
         isinstance(node, (ast.Break, ast.Continue, ast.Return))
         for node in ast.walk(loop)
@@ -386,6 +523,8 @@ def _deferred(
     copies: dict[str, tuple[str, ast.AST]] = {}
     moved_ids = set(finalize_ids)
     carries: set[str] = set()
+    # Each carried add, with its sum's dtype and the operand it carries.
+    adds: list[tuple[ast.Assign, str | None, str]] = []
     for stmt in loop.body[at + 1 :]:
         if id(stmt) in finalize_ids:
             continue
@@ -397,12 +536,13 @@ def _deferred(
             copies[target] = (value.id, stmt)
             continue
         for result, marker in results.items():
-            operands = _sum_operands(
-                value, _dtype_ctor_from_identity(marker.identity_expr)
-            )
+            ctor = _dtype_ctor_from_identity(marker.identity_expr)
+            operands = _sum_operands(value, ctor)
             if operands is None or result not in operands:
                 continue
             carried = operands[1] if operands[0] == result else operands[0]
+            assert isinstance(stmt, ast.Assign)
+            adds.append((stmt, ctor, carried))
             # Each copy is made before the statement that reads it.
             chain: list[ast.AST] = []
             reader = stmt
@@ -460,17 +600,45 @@ def _deferred(
         for name in moved_uses
     ):
         return None
+    ran = _runs_a_tile(loop, constexpr_values)
+    # ``False``: a loop that never runs has nothing to defer.
+    if ran is None or ran is False:
+        return None
+    before: list[ast.AST] = list(record.resets)
+    if ran is not True and adds:
+        # The test is taken where the loop takes its bounds, so it holds
+        # whatever the loop binds.
+        tile_ran = new_var("tile_ran")
+        added: list[ast.AST] = [statement_from_string(f"{tile_ran} = {{ran}}", ran=ran)]
+        before.append(added[0])
+        for stmt, ctor, carried in adds:
+            select = expr_from_string(
+                f"{{add}} if {tile_ran} else {{kept}}",
+                add=stmt.value,
+                kept=_kept_carry(stmt.value, ctor, carried),
+            )
+            assert isinstance(select, ast.IfExp)
+            stmt.value = select
+            added += [select.test, select.orelse]
+        # The names this adds, for the loops still to be visited.
+        kernel_uses.update(_uses(added, rename_groups))
 
     reset_ids = {id(stmt) for stmt in record.resets}
     loop.body = [stmt for stmt in loop.body if id(stmt) not in reset_ids | moved_ids]
-    return [*record.resets, loop, *moved]
+    return [*before, loop, *moved]
 
 
 def defer_tile_reductions(
-    body: Sequence[ast.AST], rename_groups: Mapping[str, str]
+    body: Sequence[ast.AST],
+    rename_groups: Mapping[str, str],
+    *,
+    constexpr_values: Mapping[str, int],
+    new_var: Callable[[str], str],
 ) -> list[ast.AST]:
     """``body`` with the cross-thread combine of every carried tile sum that
-    qualifies (see the module docstring) moved after its device loop."""
+    qualifies (see the module docstring) moved after its device loop.
+    ``constexpr_values`` holds the static constexprs (the block sizes) and
+    ``new_var`` names the test of a loop that may run no tile."""
     kernel_uses = _uses(body, rename_groups)
 
     def visit(statements: Sequence[ast.AST]) -> list[ast.AST]:
@@ -483,7 +651,7 @@ def defer_tile_reductions(
                 ):
                     setattr(stmt, field, visit(inner))
             replaced = (
-                _deferred(stmt, kernel_uses, rename_groups)
+                _deferred(stmt, kernel_uses, rename_groups, constexpr_values, new_var)
                 if isinstance(stmt, ast.For) and _is_serial_device_loop(stmt)
                 else None
             )

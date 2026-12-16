@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import ast
 from copy import deepcopy
+import json
 from textwrap import dedent
 from types import SimpleNamespace
+from typing import Annotated
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +17,7 @@ from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
 from test.cute_population_contracts import _target
 
 import helion
+from helion._compiler.cute.cute_mma import _first_config_dependent_eviction_slot
 from helion._compiler.cute.grouped_d_shift import bounded_d_shift_index_domain
 from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
@@ -25,6 +29,8 @@ from helion._testing.cute_flash import seeds_per_codegen_branch
 from helion._testing.cute_grouped_gemm import _observed_logical_k
 from helion._testing.cute_grouped_gemm import grouped_d_shift_args as _args
 from helion._testing.cute_grouped_gemm import grouped_d_shift_config as _config
+from helion.autotuner.config_fragment import PowerOfTwoFragment
+from helion.autotuner.llm.configs import parse_response_configs
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -251,6 +257,99 @@ def test_default_off_matches_the_original_source(orientation: str) -> None:
         generated = bound.to_code(config)
         assert "TensorMapManager" in generated
         assert "bounded_output_shift" not in generated
+
+
+@pytest.mark.parametrize("derived", [False, True])
+def test_folded_load_precedes_only_later_operand_policy_sites(derived: bool) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def conditional(
+        x: torch.Tensor, metadata: torch.Tensor, computed: Annotated[bool, hl.constexpr]
+    ) -> torch.Tensor:
+        out = torch.empty_like(x)
+        width = hl.register_tunable("width", PowerOfTwoFragment(32, 128, 32))
+        for rows in hl.tile(
+            x.size(0), block_size=helion.next_power_of_2(width) if computed else None
+        ):
+            value = metadata[rows]
+            if rows.block_size > 64:
+                value = value + metadata[rows]
+            out[rows] = x[rows] * value
+        return out
+
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        inputs = (torch.empty(256), torch.empty(256))
+        bound = cpu_bind(conditional, (*inputs, derived))
+        with bound.env, bound.host_function:
+            assert (
+                _first_config_dependent_eviction_slot(bound.host_function.device_ir)
+                == 1
+            )
+        facts = bound.config_spec.memory_op_facts
+        assert [
+            (op.tensor_name, op.eviction_index) for op in facts if op.kind == "load"
+        ] == [("metadata", 0), ("metadata", 1), ("x", 2)]
+        if derived:
+            assert [
+                bound.to_code(helion.Config(width=w)).count("metadata.iterator +")
+                for w in (32, 128)
+            ] == [1, 2]
+
+
+@pytest.mark.parametrize("orientation", ["mn", "nm"])
+def test_grouped_tma_cache_policy_follows_logical_operand(orientation: str) -> None:
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_observed_logical_k, _args("fp32", torch.int32))
+        config = _config(orientation)
+        assert "_cute_tma_l2_" not in bound.to_code(config)
+        sites = bound.config_spec.load_eviction_policies.length
+        # The two offset reads precede the matrix operands in the program.
+        policies = [""] * (sites - 2) + [
+            "l2_last",
+            "streaming",
+        ]
+        # This float32 diagnostic graph accepts a specified grouped config but
+        # its flat search cannot choose that worklist.
+        dimensions = {dim.name for dim in bound.config_spec.iter_search_dimensions()}
+        assert "tcgen05_grouped_mode" not in dimensions
+        assert "load_eviction_policies" not in dimensions
+        key = "load_eviction_policies"
+        assert key not in config.config
+        candidates = parse_response_configs(
+            json.dumps(
+                {
+                    "configs": [
+                        {key: 7},
+                        {key: ["streaming", 7]},
+                        {key: "streaming"},
+                        {key: policies},
+                    ]
+                }
+            ),
+            config_spec=bound.config_spec,
+            default_config_dict=config.config,
+            log=Mock(),
+        )
+        assert [candidate.get(key) for candidate in candidates] == [
+            "streaming",
+            policies,
+        ]
+        generated = bound.to_code(candidates[1])
+    observed = {
+        (ast.unparse(node.args[0]), ast.unparse(kw.value))
+        for node in ast.walk(ast.parse(generated))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "cute.copy"
+        for kw in node.keywords
+        if kw.arg == "cache_policy"
+    }
+    a, b = (
+        ("tma_atom_a", "tma_atom_b")
+        if orientation == "mn"
+        else ("tma_atom_b", "tma_atom_a")
+    )
+    assert observed == {
+        (a, "_cute_tma_l2_evict_last()"),
+        (b, "_cute_tma_l2_evict_first()"),
+    }
 
 
 @pytest.mark.parametrize("variant", [0, 1])

@@ -70,6 +70,50 @@ class MaterializedFissionPlan:
     # Populated only by the original typed operand-materialization proof.
     # Optional fused schedules must still recheck the owning producer/consumer.
     operand_interleave_factor: int | None = None
+    # Complete, separately launched 1-D row-statistics producer roots hoisted
+    # before a 2-D matmul root (``row_stats_fission``). Always launched flat
+    # without TVM-FFI so the consumer GEMM keeps its native persistent schedule.
+    row_stats_region_indices: tuple[int, ...] = ()
+
+
+def create_fission_analysis_env(owning_env: CompileEnvironment) -> CompileEnvironment:
+    """Construct an isolated :class:`CompileEnvironment` for bind-time AST
+    fission analysis without mutating the owning environment's block IDs."""
+    return CompileEnvironment(
+        owning_env.device,
+        owning_env.settings,
+        index_dtype=owning_env.index_dtype,
+        is_distributed=False,
+    )
+
+
+def collect_fresh_host_captures(host: HostFunction, root_idx: int) -> list[str] | None:
+    """Collect names of fresh host-allocated tensors bound before ``root_idx``
+    for :attr:`MaterializedFissionPlan.materialized_names`. Returns ``None`` if
+    a pre-root tensor binding is not a single-Name fresh allocation."""
+    fresh = _fresh_tensors(host)
+    captures: list[str] = []
+    for stmt in host.body[:root_idx]:
+        if isinstance(stmt, ast.Assign) and isinstance(
+            vt := cast("ExtendedAST", stmt.value)._type_info, TensorType
+        ):
+            if (
+                vt.proxy() not in fresh
+                or len(stmt.targets) != 1
+                or not isinstance(stmt.targets[0], ast.Name)
+            ):
+                return None
+            captures.append(stmt.targets[0].id)
+    return captures
+
+
+def fresh_local_name(used: set[str], base: str) -> str:
+    """Allocate a fresh identifier not in ``used`` and record it in ``used``."""
+    name = base
+    while name in used:
+        name += "_"
+    used.add(name)
+    return name
 
 
 class _Ineligible(Exception):
@@ -762,12 +806,7 @@ def plan_materialized_fission(
         for value, annotation in zip(args, kernel._annotations, strict=True)
     ):
         return None
-    analysis_env = CompileEnvironment(
-        owning_env.device,
-        owning_env.settings,
-        index_dtype=owning_env.index_dtype,
-        is_distributed=False,
-    )
+    analysis_env = create_fission_analysis_env(owning_env)
     with analysis_env:
         fake_args = [
             analysis_env.to_fake(value, ArgumentOrigin(name))

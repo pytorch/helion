@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import abc
+import ast
+from collections import OrderedDict
 import contextlib
 import contextvars
 import copy
@@ -29,6 +31,7 @@ from typing import NoReturn
 from typing import cast
 import uuid
 
+import sympy
 import torch
 import torch.distributed as dist
 from torch.utils._pytree import keystr
@@ -41,6 +44,7 @@ from .._compat import is_hip
 from ..runtime.config import Config
 from ..runtime.config import _config_key
 from ..runtime.config import _ConfigObjectIdentity
+from ..runtime.config import _copy_config_structure
 from ..runtime.config_cache import ConfigCache
 from ..runtime.config_cache import ConfigSet
 from ..runtime.config_cache import _stored_config
@@ -64,10 +68,14 @@ from .benchmark_job import AccuracyCheckResult
 from .benchmark_job import BenchmarkJob
 from .benchmark_job import CompiledFunctionLoadError
 from .benchmark_job import KernelTimerProbeJob
+from .benchmark_job import ShapeMatchedBaselineJob
+from .benchmark_job import ShapeMatchedBaselineResult
 from .benchmark_job import _cuda_device_of
+from .benchmark_job import merge_shape_matched_baseline
 from .benchmark_job import (
     release_phase_benchmark_cache as _worker_release_phase_benchmark_cache,
 )
+from .benchmark_job import strip_primary_baseline_leaves
 from .benchmark_prelude import BenchmarkPrelude
 from .benchmark_prelude import PreludeFailed
 from .benchmark_prelude import PreludeRefused
@@ -86,6 +94,7 @@ from .benchmarking import PRELUDE_REGIMES
 from .benchmarking import SEARCH_REPLAY_BATCH_US
 from .benchmarking import KernelTraceUnreadable
 from .benchmarking import ReplayTimerArgs
+from .benchmarking import _cudagraph_unavailable_reason
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import clear_jit_fast_path_caches
 from .benchmarking import do_bench
@@ -95,6 +104,7 @@ from .benchmarking import final_selection_second_regime
 from .benchmarking import interleaved_bench
 from .benchmarking import l2_flush_sweep_enabled
 from .benchmarking import synchronize_device
+from .handoff import _active_handoff
 from .input_banks import InputBankError
 from .input_banks import InputBankMemoryError
 from .input_banks import _tensor_operands
@@ -112,6 +122,7 @@ from .logger import classify_triton_exception
 from .logger import format_triton_compile_failure
 from .logger import log_candidate_compile_failure
 from .logger import log_generated_triton_code_debug
+from .logger import match_device_out_of_memory
 from .logger import match_unrecoverable_runtime_error
 from .logger import maybe_dump_triton_failure
 from .logger import runtime_error_message
@@ -258,6 +269,25 @@ def _baseline_failure_is_unrecoverable(error: BaseException) -> bool:
         return True
     cause = error.__cause__
     return isinstance(cause, BaseException) and match_unrecoverable_runtime_error(cause)
+
+
+def _baseline_failure_is_oom(error: BaseException) -> bool:
+    """Whether a baseline attempt failed due to transient device OOM (including
+    an ``exc.InvalidConfig`` wrapper raised *from* an OOM error)."""
+    if match_device_out_of_memory(error):
+        return True
+    cause = error.__cause__
+    return isinstance(cause, BaseException) and match_device_out_of_memory(cause)
+
+
+# Cap on in-process shape-matched baselines retained in GPU memory (primary
+# baseline excluded from eviction; subprocess checks run in the benchmark
+# worker or serialize to disk and release any in-memory copy immediately).
+_MAX_CACHED_SHAPE_MATCHED_BASELINES = 8
+# Maximum number of transient-OOM retries per shape key before permanently
+# marking the key failed so a persistently OOMing shape does not recompile
+# templates on every candidate.
+_MAX_SHAPE_MATCHED_OOM_RETRIES = 2
 
 
 def _drop_tracebacks(error: BaseException) -> None:
@@ -439,12 +469,46 @@ class _MultiShapeAutotuneArgs:
     defer_selected_log: bool = False
     search_started: bool = False
     found_valid_config: bool = False
+    allow_resident_timing: bool = False
+    # A later search stage reuses both the shape's reference and its clock.
+    batched_reference_cases: tuple[int, ...] = ()
 
     def __len__(self) -> int:
         return len(self.cases[0][1])
 
     def __getitem__(self, index: int | slice) -> object:
         return self.cases[0][1][index]
+
+
+class _RetryMultiShapeOnEvents(BaseException):
+    """A valid candidate could not use the shape's clock. Unwind the search
+    without candidate-error suppression or writing a provisional winner."""
+
+
+def _resident_baseline_graphs(
+    settings: Settings, device: torch.device, backend: Backend | None
+) -> bool:
+    """Whether a short multi-input baseline can use resident, in-process CUDA replays."""
+    return (
+        settings.autotune_benchmark_subprocess is False
+        and device.type == "cuda"
+        # A capture miss can restart the search. Keep budgeted searches on
+        # their ordinary timer, including backends' implicit cheaper efforts.
+        and settings.autotune_effort == "full"
+        and settings.autotune_budget_seconds is None
+        and not settings.autotune_handoff
+        and not settings.autotune_l2_flush_sweep
+        and _resolve_l2_flush_mode(None) == "off"
+        # Respect an explicit choice of ordinary events or global graph timing.
+        and _BENCHMARK_CUDAGRAPH_ENV not in os.environ
+        and (backend is None or backend.get_do_bench() in (None, do_bench))
+        and _active_handoff.get() is None
+        # NVIDIA only: HIP graphs are captured as well
+        # (``_cudagraph_unavailable_reason``), but this clock's batches and its
+        # restart on a capture miss have not run on ROCm.
+        and torch.version.hip is None
+        and _cudagraph_unavailable_reason() is None
+    )
 
 
 def _aggregate_values(
@@ -749,6 +813,13 @@ IsolatedBenchmarkTiming = float | None | IsolatedBenchmarkFailure
 CANDIDATE_WINDOW_MS = 50
 
 
+_RESIDENT_BATCH: ReplayTimerArgs = {
+    "default_cudagraph": True,
+    "replay_batch_us": SEARCH_REPLAY_BATCH_US,
+    "replay_batch_only": True,
+}
+
+
 @dataclasses.dataclass(frozen=True)
 class _PendingEffectiveSourceFailure:
     config: Config
@@ -848,6 +919,13 @@ class BenchmarkProvider(abc.ABC):
     # config compiled); kept for the search's batch summary and surfaced as
     # the no-viable-config error when a budget cut ends the batch early.
     batch_first_compile_error: Exception | None = None
+    # The configs of the last batch that the backend declined when it
+    # generated their code (``exc.InvalidConfig``, ``exc.BackendUnsupported``):
+    # the compiler never saw them and nothing was timed, so a search that
+    # counts its trials need not count them. Empty for a provider that does
+    # not tell them from other failures, and for a kernel of a process
+    # group, whose ranks must count alike and need not decline alike.
+    batch_declined_configs: Sequence[Config] = ()
 
     @abc.abstractmethod
     def __init__(
@@ -1088,6 +1166,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # ``_timed_out_config_role``). Created on first use so a provider built
     # without ``__init__`` keeps working.
     _input_bank_count: int = 1
+    _output_shape_block_indices: tuple[int, ...] = ()
     # The prelude the search's candidates are timed behind
     # (``benchmark_prelude.timed_behind``; None: alone, as always outside
     # such a block) and its file for the benchmark worker (``setup``).
@@ -1151,8 +1230,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # this process sets it once, after its initial population
     # (``PopulationBasedSearch._settle_candidate_timer``). An event pair
     # around one launch also holds the launch's time on the host, which a
-    # replay leaves out. False: CUDA events time them.
+    # replay leaves out. A search on ROCm, whose benchmark worker cannot
+    # trace, sets it as well, and the worker's jobs then read the same
+    # batches (``_worker_replay_batch_us``). False: CUDA events time them.
     replay_search_candidates: bool = False
+    # This shape's multi-input baseline was measured in a resident graph.
+    # Its candidates must all give comparable readings.
+    resident_baseline: bool = False
     # Whether the benchmark worker was asked for a profiling session (the
     # trace probe, a traced window, a ``kernel`` window) since
     # ``restart_profiled_benchmark_worker`` last gave it a new process. A
@@ -1228,6 +1312,19 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._subprocess_wrapper_unloadable: bool = False
         self._precompile_baseline_path: str | None = None
         self._precompile_baseline_post_args_path: str | None = None
+        self._output_shape_block_indices: tuple[int, ...] = (
+            self._compute_output_shape_block_indices()
+        )
+        self._last_baseline_config: Config | None = None
+        self._primary_baseline_shape_key: tuple[int, ...] | None = None
+        self._shape_matched_baselines: OrderedDict[
+            tuple[int, ...], tuple[object, Sequence[object] | None]
+        ] = OrderedDict()
+        self._shape_matched_baseline_paths: dict[
+            tuple[int, ...], tuple[str, str | None]
+        ] = {}
+        self._shape_matched_baseline_failures: set[tuple[int, ...]] = set()
+        self._shape_matched_baseline_oom_retries: dict[tuple[int, ...], int] = {}
         self._precompile_result_counter: count[int] = count()
         self._benchmark_worker: BenchmarkWorker | None = None
         # ``worker_kernel_timer_available``'s answer, once asked.
@@ -1238,6 +1335,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
         # installs to price the initial population.
         self.batch_configs_started: int = 0
+        # With a pool, whether a config of the batch in progress has compiled
+        # on every rank, as its budget steps learn it (``_budget_step_synced``).
+        self._batch_compiled_on_every_rank: bool = False
         self._effective_source_hashes: set[str] = set()
         self._effective_source_results: dict[str, BenchmarkResult] = {}
         self._invalid_effective_source_hashes: set[str] = set()
@@ -1279,6 +1379,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the search.
         if not self.mutated_arg_indices:
             self._baseline_post_args = None
+        if (
+            self._output_shape_block_indices
+            and self._last_baseline_config is not None
+            and self.settings.autotune_baseline_fn is None
+        ):
+            primary_key = self._output_shape_key(self._last_baseline_config)
+            self._primary_baseline_shape_key = primary_key
+            if primary_key is not None:
+                self._shape_matched_baselines[primary_key] = (
+                    self._baseline_output,
+                    self._baseline_post_args,
+                )
         # The baseline runs -- two configs, each on its own copy of the
         # arguments, and the comparison of their outputs in fp32 -- leave this
         # process's caching allocator holding several times the arguments'
@@ -1345,8 +1457,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         of the size of a batch of candidates, which the budget covers as it
         covers theirs.  The hook is asked as it is, without agreeing the
         cutoff across a process group: only a search that reads its
-        candidates from the CUDA activity trace runs such a pass, and none
-        in a process group does.  Without ``autotune_budget_seconds`` the
+        candidates from the CUDA activity trace, or from graph replays in
+        the worker on ROCm, runs such a pass, and none in a process group
+        does.  Without ``autotune_budget_seconds`` the
         hook never says stop and every function is timed.
         """
         previous = self._isolated_timings_budgeted
@@ -2017,36 +2130,66 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # shipped a 0.997 relative error).  A reference config the device
         # rejects where the default ran is reported and skips the check, as
         # it never ran before.
-        try:
-            conservative = self._run_baseline_config(
-                reference, "Autotuning reference config"
+        # When output tensor shapes depend on a tuned block size (e.g.
+        # ``hl.register_block_size``), match the reference config's output-shape
+        # block sizes to ``execution`` and disable shrinking so the consistency
+        # check always compares identical shapes elementwise (or logs and skips
+        # on any recoverable refusal, never crashing with a false shape mismatch
+        # or escaping ``BackendUnsupported``).
+        consistency_ref = reference
+        has_var_out = bool(self._output_shape_block_indices)
+        consistency_shrink = not has_var_out
+        skip_consistency = False
+        if has_var_out:
+            exec_key = self._output_shape_key(execution)
+            if exec_key is not None and exec_key != self._output_shape_key(reference):
+                matched_ref = self._config_with_output_block_sizes(reference, execution)
+                if matched_ref is not None:
+                    consistency_ref = matched_ref
+                else:
+                    skip_consistency = True
+                    self.log.warning(
+                        "The autotuning reference config cannot match the execution "
+                        "default's config-dependent output shape; the execution "
+                        "default's output is the accuracy baseline unchecked"
+                    )
+        if not skip_consistency:
+            try:
+                conservative = self._run_baseline_config(
+                    consistency_ref,
+                    "Autotuning reference config",
+                    shrink=consistency_shrink,
+                )
+            except Exception as e:
+                if (
+                    not has_var_out and not isinstance(e, exc.InvalidConfig)
+                ) or _baseline_failure_is_unrecoverable(e):
+                    raise
+                self.log.warning(
+                    "The autotuning reference config failed to run; the execution "
+                    f"default's output is the accuracy baseline unchecked ({e})"
+                )
+                self._last_baseline_config = execution
+                return promoted
+            reason = relative_l2_disagreement(
+                promoted, conservative, BASELINE_CONSISTENCY_MAX_RELATIVE_L2
             )
-        except exc.InvalidConfig as e:
-            if _baseline_failure_is_unrecoverable(e):
-                raise
-            self.log.warning(
-                "The autotuning reference config failed to run; the execution "
-                f"default's output is the accuracy baseline unchecked ({e})"
-            )
-            return promoted
-        reason = relative_l2_disagreement(
-            promoted, conservative, BASELINE_CONSISTENCY_MAX_RELATIVE_L2
-        )
-        if reason is not None:
-            self.kernel.maybe_log_repro(self.log.error, self.args, execution)
-            raise exc.AutotuneError(
-                "The execution default and the autotuning reference config "
-                f"disagree on the kernel's outputs ({reason}): one of the two "
-                "lowerings is wrong, so neither output can be the accuracy "
-                "baseline the candidates are judged against.\n"
-                "Execution default: "
-                f"{self.kernel.format_kernel_decorator(execution, self.settings)}\n"
-                "Autotuning reference config: "
-                f"{self.kernel.format_kernel_decorator(reference, self.settings)}\n"
-                "Set HELION_AUTOTUNE_ACCURACY_CHECK=0 to skip every accuracy check, "
-                "or `@helion.kernel(autotune_baseline_fn=...)` to provide the "
-                "baseline (e.g. a PyTorch eager implementation of your kernel)."
-            )
+            if reason is not None:
+                self.kernel.maybe_log_repro(self.log.error, self.args, execution)
+                raise exc.AutotuneError(
+                    "The execution default and the autotuning reference config "
+                    f"disagree on the kernel's outputs ({reason}): one of the two "
+                    "lowerings is wrong, so neither output can be the accuracy "
+                    "baseline the candidates are judged against.\n"
+                    "Execution default: "
+                    f"{self.kernel.format_kernel_decorator(execution, self.settings)}\n"
+                    "Autotuning reference config: "
+                    f"{self.kernel.format_kernel_decorator(consistency_ref, self.settings)}\n"
+                    "Set HELION_AUTOTUNE_ACCURACY_CHECK=0 to skip every accuracy check, "
+                    "or `@helion.kernel(autotune_baseline_fn=...)` to provide the "
+                    "baseline (e.g. a PyTorch eager implementation of your kernel)."
+                )
+        self._last_baseline_config = execution
         return promoted
 
     def _run_reference_or_sampled_baseline(
@@ -2382,6 +2525,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     "accuracy baseline; the autotuning reference config "
                     f"{failure[1]} failed to run"
                 )
+            self._last_baseline_config = config
             return baseline_output, new_args
 
         assert failure is not None
@@ -2923,6 +3067,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._baseline_precompile_args = None
         self._precompile_baseline_path = None
         self._precompile_baseline_post_args_path = None
+        self._last_baseline_config = None
+        self._primary_baseline_shape_key = None
+        self._shape_matched_baselines.clear()
+        self._shape_matched_baseline_paths.clear()
+        self._shape_matched_baseline_failures.clear()
+        self._shape_matched_baseline_oom_retries.clear()
         self._precompile_result_counter = count()
         self._cuda_facts = None
         self._effective_source_hashes.clear()
@@ -3042,19 +3192,618 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             and self._subprocess_benchmark_enabled()
         )
 
+    def _compute_output_shape_block_indices(self) -> tuple[int, ...]:
+        """Indices into ``config.block_sizes`` whose tuned block size
+        determines a returned tensor's shape (e.g. a per-tile partial reduction
+        output ``torch.empty([m, helion.cdiv(n, block_n)])`` backed by
+        ``hl.register_block_size``).
+
+        Combines exact ``BlockSizeOrigin`` / ``env.block_sizes`` symbol
+        provenance with host-level variable taint propagation across statements
+        such as ``n_tiles = helion.cdiv(n, block_n)`` (whose traced result is a
+        fresh unbacked ``SymInt``) while verifying that the returned tensor
+        actually carries a non-input symbolic shape dimension, so unrelated
+        unbacked host symbols such as ``Tensor.item()`` and fixed-shape tensors
+        whose *values* depend on a block size are never matched."""
+        from .._compiler.ast_extension import ExtendedAST
+        from .._compiler.variable_origin import BlockSizeOrigin
+        from ..runtime.kernel import BoundKernel
+
+        kernel = self.kernel
+        if not isinstance(kernel, BoundKernel):
+            return ()
+        hf = kernel.host_function
+        if hf is None:
+            return ()
+        env = kernel.env
+        block_id_to_spec_idx: dict[int, int] = {}
+        sym_to_spec_idx: dict[sympy.Symbol, int] = {}
+        for spec_idx, bs_spec in enumerate(kernel.config_spec.block_sizes):
+            if bs_spec.block_id < 0 or bs_spec.block_id >= len(env.block_sizes):
+                continue
+            block_id_to_spec_idx[bs_spec.block_id] = spec_idx
+            info = env.block_sizes[bs_spec.block_id]
+            if isinstance(info.var, torch.SymInt):
+                for sym in info.var.node.expr.free_symbols:
+                    if isinstance(sym, sympy.Symbol):
+                        sym_to_spec_idx[sym] = spec_idx
+        if not block_id_to_spec_idx:
+            return ()
+
+        input_syms: set[object] = set()
+        for arg in tree_flatten(hf.params.arguments)[0]:
+            if isinstance(arg, torch.Tensor):
+                for sz in arg.shape:
+                    if isinstance(sz, torch.SymInt):
+                        input_syms.update(sz.node.expr.free_symbols)
+            elif isinstance(arg, torch.SymInt):
+                input_syms.update(arg.node.expr.free_symbols)
+
+        tainted: dict[str, set[int]] = {}
+
+        def _expr_block_indices(expr: ast.AST | None) -> set[int]:
+            if expr is None:
+                return set()
+            found: set[int] = set()
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Name) and sub.id in tainted:
+                    found.update(tainted[sub.id])
+                if isinstance(sub, ExtendedAST) and sub._type_info is not None:
+                    origin = sub._type_info.origin
+                    if isinstance(origin, BlockSizeOrigin):
+                        idx = block_id_to_spec_idx.get(origin.block_id)
+                        if idx is not None:
+                            found.add(idx)
+                    try:
+                        proxy = sub._type_info.proxy()
+                    except NotImplementedError:
+                        proxy = None
+                    if isinstance(proxy, torch.SymInt):
+                        for sym in proxy.node.expr.free_symbols:
+                            if isinstance(sym, sympy.Symbol):
+                                idx = sym_to_spec_idx.get(sym)
+                                if idx is not None:
+                                    found.add(idx)
+            return found
+
+        def _has_non_input_symbolic_shape(expr: ast.AST | None) -> bool:
+            if not isinstance(expr, ExtendedAST) or expr._type_info is None:
+                return False
+            try:
+                proxy = expr._type_info.proxy()
+            except NotImplementedError:
+                return False
+            for leaf in tree_flatten(proxy)[0]:
+                if isinstance(leaf, torch.Tensor):
+                    for sz in leaf.shape:
+                        if isinstance(sz, torch.SymInt) and any(
+                            sym not in input_syms for sym in sz.node.expr.free_symbols
+                        ):
+                            return True
+            return False
+
+        matched: set[int] = set()
+
+        def _taint_target(
+            tgt: ast.AST, rhs_ids: set[int], *, additive: bool = False
+        ) -> None:
+            if isinstance(tgt, ast.Name):
+                if additive:
+                    if rhs_ids:
+                        tainted.setdefault(tgt.id, set()).update(rhs_ids)
+                elif rhs_ids:
+                    tainted[tgt.id] = set(rhs_ids)
+                else:
+                    tainted.pop(tgt.id, None)
+            elif isinstance(tgt, (ast.Tuple, ast.List)):
+                for elt in tgt.elts:
+                    _taint_target(elt, rhs_ids, additive=additive)
+
+        def _visit_stmts(stmts: Sequence[ast.stmt]) -> None:
+            nonlocal tainted
+            for stmt in stmts:
+                if isinstance(
+                    stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.For)
+                ):
+                    continue
+                if isinstance(stmt, ast.Assign):
+                    if isinstance(stmt.value, (ast.Tuple, ast.List)):
+                        for tgt in stmt.targets:
+                            if isinstance(tgt, (ast.Tuple, ast.List)) and len(
+                                tgt.elts
+                            ) == len(stmt.value.elts):
+                                for t_elt, v_elt in zip(
+                                    tgt.elts, stmt.value.elts, strict=True
+                                ):
+                                    _taint_target(t_elt, _expr_block_indices(v_elt))
+                            else:
+                                _taint_target(tgt, _expr_block_indices(stmt.value))
+                    else:
+                        rhs_ids = _expr_block_indices(stmt.value)
+                        for tgt in stmt.targets:
+                            _taint_target(tgt, rhs_ids)
+                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                    _taint_target(stmt.target, _expr_block_indices(stmt.value))
+                elif isinstance(stmt, ast.AugAssign):
+                    _taint_target(
+                        stmt.target, _expr_block_indices(stmt.value), additive=True
+                    )
+                elif isinstance(stmt, ast.Return) and stmt.value is not None:
+                    ret_elts = (
+                        list(stmt.value.elts)
+                        if isinstance(stmt.value, (ast.Tuple, ast.List))
+                        else [stmt.value]
+                    )
+                    for elt in ret_elts:
+                        if _has_non_input_symbolic_shape(elt):
+                            matched.update(_expr_block_indices(elt))
+                elif isinstance(stmt, ast.If):
+                    before = {k: set(v) for k, v in tainted.items()}
+                    _visit_stmts(stmt.body)
+                    after_body = tainted
+                    tainted = before
+                    _visit_stmts(stmt.orelse)
+                    merged: dict[str, set[int]] = {}
+                    for name in set(after_body) | set(tainted):
+                        ids = after_body.get(name, set()) | tainted.get(name, set())
+                        if ids:
+                            merged[name] = ids
+                    tainted = merged
+                elif isinstance(stmt, ast.With):
+                    _visit_stmts(stmt.body)
+
+        _visit_stmts(hf.body)
+        return tuple(sorted(matched))
+
+    def _output_shape_key(self, config: Config) -> tuple[int, ...] | None:
+        """Normalized tuple of output-shape-determining block sizes, or
+        ``None`` if any entry is missing or not an integer."""
+        try:
+            norm = self.config_spec.normalized_config(config)
+        except Exception:
+            norm = config
+        bs = norm.block_sizes
+        key: list[int] = []
+        for i in self._output_shape_block_indices:
+            if i >= len(bs):
+                return None
+            val = bs[i]
+            if not isinstance(val, int) or isinstance(val, bool):
+                return None
+            key.append(val)
+        return tuple(key)
+
+    def _config_with_output_block_sizes(
+        self, base: Config, target: Config
+    ) -> Config | None:
+        """Clone ``base`` with ``target``'s output-shape-determining block sizes
+        substituted and normalized, returning ``None`` if normalization cannot
+        preserve those block sizes."""
+        target_key = self._output_shape_key(target)
+        if target_key is None:
+            return None
+        try:
+            base_norm = self.config_spec.normalized_config(base)
+        except Exception:
+            base_norm = base
+        cfg_dict: dict[str, Any] = {
+            k: _copy_config_structure(v) for k, v in base_norm.config.items()
+        }
+        bs = list(base_norm.block_sizes)
+        if any(i >= len(bs) for i in self._output_shape_block_indices):
+            return None
+        for i, val in zip(self._output_shape_block_indices, target_key, strict=True):
+            bs[i] = val
+        cfg_dict["block_sizes"] = bs
+        try:
+            self.config_spec.normalize(cfg_dict, _fix_invalid=True)
+        except exc.InvalidConfig:
+            return None
+        candidate = Config.from_dict(cfg_dict)
+        if self._output_shape_key(candidate) != target_key:
+            return None
+        return candidate
+
+    def _shape_matched_baseline_templates(self, config: Config) -> list[Config]:
+        """Deduplicated, normalized baseline templates for ``config``'s output
+        shape, preferring the primary baseline's template (preserving promoted
+        execution-default arithmetic) over ``autotune_reference_config()``."""
+        raw_templates: list[Config] = []
+        if self._last_baseline_config is not None:
+            raw_templates.append(self._last_baseline_config)
+        raw_templates.append(self.config_spec.autotune_reference_config())
+
+        candidates: list[Config] = []
+        seen_cfg_keys: set[object] = set()
+        for tmpl in raw_templates:
+            ref_cfg = self._config_with_output_block_sizes(tmpl, config)
+            if ref_cfg is None:
+                continue
+            cfg_key = self._baseline_config_key(ref_cfg)
+            if cfg_key in seen_cfg_keys:
+                continue
+            seen_cfg_keys.add(cfg_key)
+            candidates.append(ref_cfg)
+        return candidates
+
+    def _record_shape_matched_baseline_failure(
+        self, key: tuple[int, ...], *, saw_oom: bool
+    ) -> None:
+        if saw_oom:
+            retries = self._shape_matched_baseline_oom_retries.get(key, 0) + 1
+            self._shape_matched_baseline_oom_retries[key] = retries
+            if retries <= _MAX_SHAPE_MATCHED_OOM_RETRIES:
+                return
+        self._shape_matched_baseline_failures.add(key)
+
+    def _raise_unrecoverable_shape_matched_baseline(
+        self, ref_cfg: Config, error: BaseException
+    ) -> NoReturn:
+        cause = error.__cause__ if isinstance(error.__cause__, BaseException) else error
+        message = runtime_error_message(cause)
+        self.kernel.maybe_log_repro(self.log.error, self.args, ref_cfg)
+        raise exc.TritonUnrecoverableRuntimeError(
+            reason=message,
+            decorator=self.kernel.format_kernel_decorator(ref_cfg, self.settings),
+            error=f"{type(cause).__qualname__}: {message}",
+            isolation="a shape-matched accuracy baseline ran in the parent process",
+        ) from error
+
+    def _compute_shape_matched_baseline(
+        self, config: Config, key: tuple[int, ...]
+    ) -> tuple[bool, object]:
+        """Compute one shape-matched baseline output in-process for ``key``.
+
+        Prefers the primary baseline's config template (preserving promoted
+        execution-default arithmetic) and falls back to the autotuning
+        reference template if normalizing, running, or cross-checking the first
+        template fails recoverably. Unrecoverable runtime errors raise
+        ``exc.TritonUnrecoverableRuntimeError`` (skipping ``empty_cache()`` so
+        a sticky CUDA error during cleanup cannot mask the fatal error). In a
+        distributed search, every rank decides each template's outcome in one
+        collective so ranks stay aligned on template attempts, retries, and
+        failure state (including recoverable errors during cross-check).
+        """
+        candidates = self._shape_matched_baseline_templates(config)
+        pg = self.kernel.env.process_group_name
+        saw_oom = False
+        unrecoverable = False
+        saved_last = self._last_baseline_config
+        try:
+            for ref_cfg in candidates:
+                merged_out: object | None = None
+                rank_ok = False
+                rank_oom = False
+                out: object = None
+                post_args: Sequence[object] = ()
+                try:
+                    out, post_args = self._run_baseline_config(
+                        ref_cfg, f"Shape-matched accuracy baseline {key}", shrink=False
+                    )
+                    merged_out, disagreement = merge_shape_matched_baseline(
+                        self._baseline_output,
+                        out,
+                        self._baseline_post_args,
+                        post_args,
+                        self.mutated_arg_indices,
+                        BASELINE_CONSISTENCY_MAX_RELATIVE_L2,
+                    )
+                    out = None
+                    post_args = ()
+                    if disagreement is not None:
+                        self.log.warning(
+                            f"Rejected shape-matched accuracy baseline for block sizes "
+                            f"{key} with {ref_cfg!r}: {disagreement}"
+                        )
+                        merged_out = None
+                    else:
+                        rank_ok = True
+                except Exception as e:
+                    out = None
+                    post_args = ()
+                    merged_out = None
+                    if _baseline_failure_is_unrecoverable(e):
+                        unrecoverable = True
+                        self._raise_unrecoverable_shape_matched_baseline(ref_cfg, e)
+                    rank_oom = _baseline_failure_is_oom(e)
+                    self.log.warning(
+                        f"Failed to compute shape-matched accuracy baseline for "
+                        f"block sizes {key} with {ref_cfg!r}: {e}"
+                    )
+
+                outcomes = all_gather_object((rank_ok, rank_oom), process_group_name=pg)
+                if all(ok for ok, _ in outcomes):
+                    return True, merged_out
+                if rank_ok:
+                    self.log.warning(
+                        f"Shape-matched accuracy baseline for block sizes {key} "
+                        f"with {ref_cfg!r} failed on a peer rank"
+                    )
+                    merged_out = None
+                    gc.collect()
+                if any(oom for _, oom in outcomes):
+                    saw_oom = True
+        finally:
+            self._last_baseline_config = saved_last
+            self._drop_baseline_precompile_args()
+            if not unrecoverable and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        self._record_shape_matched_baseline_failure(key, saw_oom=saw_oom)
+        return False, self._baseline_output
+
+    def _compute_shape_matched_baseline_in_worker(
+        self, config: Config, key: tuple[int, ...], baseline_path: str
+    ) -> bool | None:
+        """Compile and run shape-matched baseline templates inside the killable
+        ``BenchmarkWorker`` (using ``compile_timeout`` for JIT+first call and
+        ``autotune_benchmark_timeout`` for cross-check+save), writing a compact
+        overlay file directly to ``baseline_path``.
+
+        Returns ``True`` on success, ``False`` when every template failed, or
+        ``None`` when the wrapper cannot be serialized/loaded in the worker and
+        the caller should fall back to in-process execution.
+        """
+        if (
+            self._precompile_args_path is None
+            or self._precompile_baseline_path is None
+            or not self._subprocess_benchmark_enabled()
+        ):
+            return None
+        if (
+            len(self.mutated_arg_indices) > 0
+            and self._precompile_baseline_post_args_path is None
+        ):
+            return None
+
+        candidates = self._shape_matched_baseline_templates(config)
+        saw_oom = False
+        try:
+            for ref_cfg in candidates:
+                compiled = self._compile_baseline_config(ref_cfg)
+                if isinstance(compiled, Exception):
+                    if _baseline_failure_is_unrecoverable(compiled):
+                        self._raise_unrecoverable_shape_matched_baseline(
+                            ref_cfg, compiled
+                        )
+                    if _baseline_failure_is_oom(compiled):
+                        saw_oom = True
+                    _drop_tracebacks(compiled)
+                    self.log.warning(
+                        f"Failed to compile shape-matched accuracy baseline for "
+                        f"block sizes {key} with {ref_cfg!r}: {compiled}"
+                    )
+                    continue
+                try:
+                    fn_spec = _serialize_compiled_fn(compiled)
+                except RuntimeError:
+                    if self._input_bank_count > 1:
+                        self.log.warning(
+                            f"Could not serialize shape-matched accuracy baseline for "
+                            f"block sizes {key} with {ref_cfg!r}"
+                        )
+                        continue
+                    return None
+                worker = self._get_benchmark_worker()
+                job = ShapeMatchedBaselineJob(
+                    fn_spec=fn_spec,
+                    args_path=self._precompile_args_path,
+                    primary_baseline_path=self._precompile_baseline_path,
+                    out_path=baseline_path,
+                    max_relative_l2=BASELINE_CONSISTENCY_MAX_RELATIVE_L2,
+                    mutated_arg_indices=tuple(self.mutated_arg_indices),
+                    primary_post_args_path=self._precompile_baseline_post_args_path,
+                )
+                try:
+                    try:
+                        res = cast(
+                            "ShapeMatchedBaselineResult",
+                            worker.run(
+                                job,
+                                timeout=float(self.settings.autotune_benchmark_timeout),
+                                compile_timeout=self._worker_compile_timeout(),
+                            ),
+                        )
+                    except BenchmarkCompileTimeout as error:
+                        if (
+                            error.cold_start_seconds is None
+                            or self.budget_exceeded_fn()
+                        ):
+                            raise
+                        self.log(
+                            f"Retrying shape-matched baseline {key} once: it "
+                            f"exceeded the benchmark worker's compile deadline "
+                            f"({error}) as the first job of a fresh worker "
+                            f"that took {error.cold_start_seconds:.1f}s to start"
+                        )
+                        res = cast(
+                            "ShapeMatchedBaselineResult",
+                            worker.run(
+                                job,
+                                timeout=float(self.settings.autotune_benchmark_timeout),
+                                compile_timeout=self._worker_compile_timeout(),
+                            ),
+                        )
+                except BenchmarkWorkerUnkillable:
+                    raise
+                except CompiledFunctionLoadError as error:
+                    if (
+                        self._input_bank_count > 1
+                        or self._benchmark_prelude is not None
+                    ):
+                        self.log.warning(
+                            f"Failed to load shape-matched accuracy baseline for "
+                            f"block sizes {key} with {ref_cfg!r}: "
+                            f"{runtime_error_message(error)}"
+                        )
+                        continue
+                    self._disable_unloadable_benchmark_worker(error)
+                    return None
+                except (BenchmarkSubprocessError, Exception) as e:
+                    if _baseline_failure_is_oom(e):
+                        saw_oom = True
+                    self.log.warning(
+                        f"Shape-matched accuracy baseline subprocess failed for "
+                        f"block sizes {key} with {ref_cfg!r}: "
+                        f"{runtime_error_message(e)}"
+                    )
+                    continue
+                if res.ok:
+                    return True
+                self.log.warning(
+                    f"Rejected shape-matched accuracy baseline for block sizes "
+                    f"{key} with {ref_cfg!r}: {res.message}"
+                )
+        finally:
+            self._drop_baseline_precompile_args()
+
+        self._record_shape_matched_baseline_failure(key, saw_oom=saw_oom)
+        return False
+
+    def _baseline_for_config(
+        self, config: Config
+    ) -> tuple[object, Sequence[object] | None]:
+        """Return ``(baseline_output, baseline_post_args)`` matching
+        ``config``'s output shape, computing and caching a shape-matched
+        baseline on demand (with bounded LRU retention) when return tensor
+        shapes depend on a tuned block size."""
+        if (
+            not self._output_shape_block_indices
+            or self.settings.autotune_baseline_fn is not None
+        ):
+            return self._baseline_output, self._baseline_post_args
+        key = self._output_shape_key(config)
+        if key is None or key == self._primary_baseline_shape_key:
+            return self._baseline_output, self._baseline_post_args
+        cached = self._shape_matched_baselines.get(key)
+        if cached is not None:
+            self._shape_matched_baselines.move_to_end(key)
+            return cached
+        if key in self._shape_matched_baseline_failures:
+            return self._baseline_output, self._baseline_post_args
+
+        ok, merged_out = self._compute_shape_matched_baseline(config, key)
+        if not ok:
+            return self._baseline_output, self._baseline_post_args
+
+        entry: tuple[object, Sequence[object] | None] = (
+            merged_out,
+            self._baseline_post_args,
+        )
+        self._shape_matched_baselines[key] = entry
+        evicted = False
+        while len(self._shape_matched_baselines) > _MAX_CACHED_SHAPE_MATCHED_BASELINES:
+            evict_key = next(
+                (
+                    k
+                    for k in self._shape_matched_baselines
+                    if k != self._primary_baseline_shape_key
+                ),
+                None,
+            )
+            if evict_key is None:
+                break
+            del self._shape_matched_baselines[evict_key]
+            evicted = True
+        if evicted and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return entry
+
+    def _subprocess_baseline_paths_for_config(
+        self, config: Config
+    ) -> tuple[str | None, str | None]:
+        """Return ``(baseline_path, baseline_post_args_path)`` for subprocess
+        accuracy checking.
+
+        When the benchmark worker is active, computes and writes a compact
+        overlay file inside the killable worker using the same phased deadlines
+        as candidate runs (``_worker_compile_timeout()`` for JIT+first call and
+        ``autotune_benchmark_timeout`` for cross-check+save; parent-side
+        ``_compile_baseline_config`` still runs precompilation as for the
+        primary baseline). Otherwise serializes an in-process baseline overlay
+        to disk and drops its parent references before ``empty_cache()``.
+        """
+        primary_paths = (
+            self._precompile_baseline_path,
+            self._precompile_baseline_post_args_path,
+        )
+        if (
+            not self._output_shape_block_indices
+            or self.settings.autotune_baseline_fn is not None
+        ):
+            return primary_paths
+        key = self._output_shape_key(config)
+        if key is None or key == self._primary_baseline_shape_key:
+            return primary_paths
+        cached_paths = self._shape_matched_baseline_paths.get(key)
+        if cached_paths is not None:
+            return cached_paths
+        if key in self._shape_matched_baseline_failures:
+            return primary_paths
+
+        tmpdir = self._precompile_dir()
+        tag = "_".join(str(v) for v in key)
+        baseline_path = os.path.join(tmpdir, f"baseline_shape_{tag}.pt")
+
+        existing = self._shape_matched_baselines.pop(key, None)
+        if existing is not None:
+            out: object = existing[0]
+            del existing
+            overlay: object = None
+            try:
+                overlay = (
+                    strip_primary_baseline_leaves(self._baseline_output, out)
+                    if self._precompile_baseline_path is not None
+                    else out
+                )
+                save_tensor_tree(overlay, baseline_path)
+            finally:
+                out = None
+                overlay = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        else:
+            worker_status = self._compute_shape_matched_baseline_in_worker(
+                config, key, baseline_path
+            )
+            if worker_status is False:
+                return primary_paths
+            if worker_status is None:
+                ok, out = self._compute_shape_matched_baseline(config, key)
+                if not ok:
+                    return primary_paths
+                overlay = None
+                try:
+                    overlay = (
+                        strip_primary_baseline_leaves(self._baseline_output, out)
+                        if self._precompile_baseline_path is not None
+                        else out
+                    )
+                    save_tensor_tree(overlay, baseline_path)
+                finally:
+                    out = None
+                    overlay = None
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+        paths = (baseline_path, self._precompile_baseline_post_args_path)
+        self._shape_matched_baseline_paths[key] = paths
+        return paths
+
     def _validate_against_baseline(
         self, config: Config, output: object, args: Sequence[object]
     ) -> bool:
+        baseline_output, baseline_post_args = self._baseline_for_config(config)
         try:
             custom_check = self.settings.autotune_baseline_accuracy_check_fn
             if custom_check is not None:
-                custom_check(output, self._baseline_output)
+                custom_check(output, baseline_output)
                 if len(self.mutated_arg_indices) > 0:
-                    custom_check(args, self._baseline_post_args)
+                    custom_check(args, baseline_post_args)
             else:
                 _assert_close(
                     output,
-                    self._baseline_output,
+                    baseline_output,
                     atol=self._effective_atol,
                     rtol=self._effective_rtol,
                     scale_atol_by_expected_rms=self._scale_atol,
@@ -3065,10 +3814,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         # For distributed kernel, group_name may also be a argument.
                         # torch.testing.assert_close does not handle str argument.
                         # Filter needed.
-                        assert self._baseline_post_args is not None
+                        assert baseline_post_args is not None
                         _assert_close(
                             args,
-                            self._baseline_post_args,
+                            baseline_post_args,
                             atol=self._effective_atol,
                             rtol=self._effective_rtol,
                             scale_atol_by_expected_rms=self._scale_atol,
@@ -3130,7 +3879,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             args_path=args_path,
         )
 
-    def _budget_step_synced(self, *, protected: bool) -> tuple[bool, bool]:
+    def _budget_step_synced(
+        self, *, protected: bool, compiled_last: bool | None = None
+    ) -> tuple[bool, bool]:
         """Ask the budget hook before a compile or benchmark step.
 
         Returns ``(exceeded, stop)``. ``exceeded`` is whether any rank's hook
@@ -3145,16 +3896,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         collectives would deadlock the group); a protected step still asks
         the hook (a hook that counts or logs sees every step) and still takes
         part in the collective so every rank runs the same number of them.
+        ``protected`` is this rank's reading, of its own measurements, which
+        a failure on one rank only makes differ: the step is protected on
+        every rank when it is on one. ``compiled_last``, for a compile with
+        a pool, is whether this rank compiled the config the batch attempted
+        before this one: that compile is protected only while no config of
+        the batch has compiled on every rank, which is what the batch goes
+        on to time (``compile_unit``).
         Single-process autotune skips the all-gather because
         ``all_gather_object`` returns ``[obj]`` when distributed is not
         initialized.
         """
-        exceeded = any(
-            all_gather_object(
-                self.budget_exceeded_fn(),
-                process_group_name=self.kernel.env.process_group_name,
-            )
+        steps = all_gather_object(
+            (self.budget_exceeded_fn(), protected, compiled_last),
+            process_group_name=self.kernel.env.process_group_name,
         )
+        exceeded = any(step[0] for step in steps)
+        protected = any(step[1] for step in steps)
+        if compiled_last is not None:
+            if all(step[2] for step in steps):
+                self._batch_compiled_on_every_rank = True
+            protected = protected and not self._batch_compiled_on_every_rank
         return exceeded, exceeded and not protected
 
     def _precompile_pool_enabled(self) -> bool:
@@ -3336,14 +4098,26 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         batch still attempts up to ``_BUDGET_EXEMPT_CANDIDATES`` more
         candidates (compiles; with a pool also that many timings of already
         compiled configs, and no further compile once something in the batch
-        is compiled) so a budget that runs out early returns a config when
-        one of those works instead of ``NoConfigFound``; a runtime failure
-        or a compile failure uses one of those attempts. The cutoff is
-        synchronized across the process group via ``_budget_step_synced``.
+        is compiled, on every rank of a process group) so a budget that runs
+        out early returns a config when one of those works instead of
+        ``NoConfigFound``; a runtime failure or a compile failure uses one of
+        those attempts. The cutoff and the exemption are synchronized across
+        the process group via ``_budget_step_synced``: a rank goes on while
+        a peer has nothing measured.
         Without a pool a compiler seed's source is known only once the seed
         itself is compiled: a representative of that source timed earlier
         is not treated as a seed (no timeout retry), the seed is when its
         turn comes.
+
+        The no-viable-config error (see :meth:`BenchmarkProvider.benchmark`)
+        is raised, or kept, when the batch ends: a rank of a process group on
+        which no config compiled first takes part in every collective of the
+        batch, as its peers do. A peer drops the configs that failed on that
+        rank (``peer_compilation_fail``), and the ranks share the error: a
+        rank with no such error of its own raises, or keeps, an
+        ``AutotuneError`` naming a peer's, so the ranks end the search
+        together. (Not ``NoConfigFound``, after which some callers go on: a
+        best-of-K trial, a stage of the LLM-seeded hybrid.)
 
         The precompile-phase wait (``PrecompileFuture.wait_for_all``)
         is not budget-aware: once the compile loop has queued
@@ -3366,7 +4140,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         self._no_viable_config_error = None
         self.batch_configs_started = 0
+        self._batch_compiled_on_every_rank = False
         self.batch_first_compile_error = None
+        declined: list[Config] = []
+        self.batch_declined_configs = declined
         all_configs = configs
         compiled: dict[int, Callable[..., object]] = {}
         inline_compile_times: dict[int, float] = {}
@@ -3491,13 +4268,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # Past the budget, a few more candidates still compile while
                 # the search has no successful measurement (streaming times
                 # each at once; with a pool, only while nothing in the batch
-                # is compiled yet, since compiled configs are timed first).
+                # has compiled on every rank yet, since compiled configs are
+                # timed first).
                 protected = (
                     metrics.num_successful_candidate_measurements == 0
                     and exemptions["compile"] < _BUDGET_EXEMPT_CANDIDATES
-                    and (streaming or not compiled)
                 )
-                exceeded, stop = self._budget_step_synced(protected=protected)
+                exceeded, stop = self._budget_step_synced(
+                    protected=protected,
+                    compiled_last=None
+                    if streaming
+                    else bool(attempted) and attempted[-1] in compiled,
+                )
                 if stop:
                     return False
                 if exceeded:
@@ -3608,6 +4390,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     )
                     self._record_compile_failure(config, e)
                     record_compile_failure_row(i)
+                    if (
+                        isinstance(e, (exc.InvalidConfig, exc.BackendUnsupported))
+                        and self.kernel.env.process_group_name is None
+                    ):
+                        declined.append(config)
                     maybe_dump_triton_failure(
                         self.kernel, config, e, captured_output=captured[0] or None
                     )
@@ -3622,8 +4409,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     if first_error["value"] is None:
                         first_error["value"] = e
                     if no_viable_config:
-                        if raise_if_no_viable_config:
-                            raise
+                        # Kept, or raised at the end of the batch: a rank
+                        # that raised here would leave its peers waiting in
+                        # the collectives between here and there. (The end
+                        # of the batch finds the error without this, but
+                        # takes the batch's first one.)
                         self._no_viable_config_error = e
                 return True
 
@@ -4025,9 +4815,33 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             and metrics.num_successful_candidate_measurements == 0
             and self._no_viable_config_error is None
         ):
-            if raise_if_no_viable_config:
-                raise first_error["value"]
             self._no_viable_config_error = first_error["value"]
+        if self.batch_configs_started and not compiled:
+            # No config of the batch compiled on every rank, which the ranks
+            # of a process group agree on (``compile_unit``). They share the
+            # no-viable-config error too: a rank with none of its own has a
+            # peer's, so the ranks end the search together, where a rank
+            # that went on waited in collectives the others never join. An
+            # ``AutotuneError`` ends a search as a compile error does; after
+            # ``NoConfigFound`` some callers go on to another trial or stage.
+            own = self._no_viable_config_error
+            reasons = all_gather_object(
+                None if own is None else _first_line(own),
+                process_group_name=self.kernel.env.process_group_name,
+            )
+            on_a_peer = next((reason for reason in reasons if reason is not None), None)
+            if own is None and on_a_peer is not None:
+                self._no_viable_config_error = exc.AutotuneError(
+                    "No config compiled on every rank of the process group; "
+                    f"on a peer rank: {on_a_peer}"
+                )
+        # The one place the no-viable-config error leaves the batch, past
+        # every collective of it: a rank on which nothing compiled has paired
+        # each of them with its peers, as a rank that keeps the error does.
+        no_viable_config_error = self._no_viable_config_error
+        if raise_if_no_viable_config and no_viable_config_error is not None:
+            self._no_viable_config_error = None
+            raise no_viable_config_error
 
         # Repairs discovered in this batch update its positional results. The
         # provider also retains them for the search to apply to members and
@@ -4139,14 +4953,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "rotating input banks cannot fall back to in-process benchmarking"
             )
 
-        if len(self.mutated_arg_indices) > 0:
-            working_args = _clone_args(
-                self.args,
-                self.kernel.env.process_group_name,
-                idx_to_clone=self.mutated_arg_indices,
-            )
-        else:
-            working_args = self.args
+        working_args = self.fresh_benchmark_args()
 
         # precompile in the current process for distributed kernels.
         # The reason we need this is due to some tricky distributed kernels
@@ -4248,7 +5055,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 benchmark_callable = functools.partial(
                     benchmark_function, *working_args
                 )
-                if benchmark_runner in (do_bench, do_bench_generic):
+                if self.resident_baseline:
+                    res = self.resident_batch_latency(benchmark_function)
+                    if not 0 < res < inf:
+                        raise _RetryMultiShapeOnEvents
+                elif benchmark_runner in (do_bench, do_bench_generic):
                     # The exact callable ran immediately above.
                     res = benchmark_runner(
                         benchmark_callable,
@@ -4278,6 +5089,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 lambda: f"result: {res:.4f}ms (took {t1 - t0:.1f}s + {t2 - t1:.1f}s)",
             )
             return res
+        except exc.TritonUnrecoverableRuntimeError:
+            raise
         except Exception as e:
             # e.__traceback__ holds references to all local variables in the call stack frames.
             # When a Triton kernel fails, the output tensors allocated by the Helion kernel function
@@ -4397,6 +5210,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     warmup=1,
                     rep=CANDIDATE_WINDOW_MS,
                     fixed_repetitions=retry_repetitions,
+                    candidate=True,
                 )
             if latency is None:
                 return None
@@ -4447,8 +5261,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         if self.settings.autotune_accuracy_check:
             try:
-                accuracy_result = self._run_subprocess_accuracy_check_job(fn)
-            except BenchmarkWorkerUnkillable:
+                accuracy_result = self._run_subprocess_accuracy_check_job(
+                    fn, config=config
+                )
+            except (BenchmarkWorkerUnkillable, exc.TritonUnrecoverableRuntimeError):
                 raise
             except BenchmarkSubprocessError as e:
                 self.log.warning(
@@ -4499,6 +5315,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 if not self._validate_against_baseline(config, output, working_args):
                     self._record_accuracy_failure(config)
                     return inf
+            except exc.TritonUnrecoverableRuntimeError:
+                raise
             except Exception as e:
                 e.__traceback__ = None
                 message = runtime_error_message(e)
@@ -4569,7 +5387,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         try:
             return self._run_subprocess_benchmark_job(
-                fn, warmup=1, rep=CANDIDATE_WINDOW_MS
+                fn, warmup=1, rep=CANDIDATE_WINDOW_MS, candidate=True
             )
         except BenchmarkCompileTimeout as error:
             if error.cold_start_seconds is None or self.budget_exceeded_fn():
@@ -4579,14 +5397,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"compile deadline ({error}) as the first job of a fresh worker "
                 f"that took {error.cold_start_seconds:.1f}s to start"
             )
-        return self._run_subprocess_benchmark_job(fn, warmup=1, rep=CANDIDATE_WINDOW_MS)
+        return self._run_subprocess_benchmark_job(
+            fn, warmup=1, rep=CANDIDATE_WINDOW_MS, candidate=True
+        )
 
     def _run_subprocess_accuracy_check_job(
-        self, fn: CompiledConfig
+        self, fn: CompiledConfig, *, config: Config | None = None
     ) -> AccuracyCheckResult | None:
         if not self._subprocess_accuracy_check_enabled():
             return None
-        if self._precompile_args_path is None or self._precompile_baseline_path is None:
+        if config is not None:
+            baseline_path, baseline_post_args_path = (
+                self._subprocess_baseline_paths_for_config(config)
+            )
+        else:
+            baseline_path = self._precompile_baseline_path
+            baseline_post_args_path = self._precompile_baseline_post_args_path
+        if self._precompile_args_path is None or baseline_path is None:
             return None
         try:
             fn_spec = _serialize_compiled_fn(fn)
@@ -4597,22 +5424,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         worker = self._get_benchmark_worker()
 
-        if (
-            len(self.mutated_arg_indices) > 0
-            and self._precompile_baseline_post_args_path is None
-        ):
+        if len(self.mutated_arg_indices) > 0 and baseline_post_args_path is None:
             return None
         job = AccuracyCheckJob(
             fn_spec=fn_spec,
             args_path=self._precompile_args_path,
-            baseline_path=self._precompile_baseline_path,
+            baseline_path=baseline_path,
             atol=self._effective_atol,
             rtol=self._effective_rtol,
             scale_atol=self._scale_atol,
             fp8_accuracy=self._fp8_accuracy,
             mutated_arg_indices=tuple(self.mutated_arg_indices),
-            baseline_post_args_path=self._precompile_baseline_post_args_path,
+            baseline_post_args_path=baseline_post_args_path,
             check_input_accuracy=os.getenv("CHECK_INPUT_ACCURACY", "1") == "1",
+            primary_baseline_path=self._precompile_baseline_path,
         )
         try:
             return cast(
@@ -4641,7 +5466,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         args_slot: int | None = None,
         timeout: float | None = None,
         l2_flush_mode: str | None = None,
+        candidate: bool = False,
     ) -> float | None:
+        """Time ``fn`` in the benchmark worker; ``None`` when the worker
+        cannot take it (the caller falls back in-process, or a re-timing has
+        no reading). A ``candidate``'s first reading is the one that may fall
+        back to the CUDA events in a search that reads graph replays
+        (``replay_timer_kwargs``); any other window of such a search that the
+        replays do not read, which the worker's timer returns as ``inf``, is
+        no reading."""
         if self._precompile_args_path is None or self._subprocess_wrapper_unloadable:
             return None
         phase_cache_key: tuple[str, int] | None = None
@@ -4667,6 +5500,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         worker = self._get_benchmark_worker()
         if phase_cache_key is not None:
             self._phase_worker_touched = True
+        # a search that reads graph replays in the worker reads them in its
+        # candidates', re-timings' and per-call flushed final windows, as
+        # the in-process timers do (``replay_timer_kwargs``)
+        replay_batch_us = self._worker_replay_batch_us(l2_flush_mode)
 
         job = BenchmarkJob(
             fn_spec=fn_spec,
@@ -4690,6 +5527,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.trace_search_candidates and l2_flush_mode is None
             ),
             phase_cache_key=phase_cache_key,
+            replay_batch_us=replay_batch_us,
+            replay_batch_only=replay_batch_us is not None and not candidate,
         )
         if timeout is None:
             timeout = float(self.settings.autotune_benchmark_timeout)
@@ -4699,7 +5538,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # the window runs a profiling session in the worker
             self.worker_profiled = True
         try:
-            return float(
+            timing = float(
                 worker.run(
                     job,
                     timeout=timeout,
@@ -4714,6 +5553,55 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 raise
             self._disable_unloadable_benchmark_worker(error)
             return None
+        if job.replay_batch_only and not math.isfinite(timing):
+            # (a launch or a batch that could not be captured, samples the
+            # flushes left nothing of: the member keeps the reading it has)
+            return None
+        return timing
+
+    def _worker_replay_batch_us(self, l2_flush_mode: str | None) -> float | None:
+        """The kernel time of a batched graph replay that a benchmark job in
+        the window of ``l2_flush_mode`` reads (``BenchmarkJob.replay_batch_us``)
+        in a search that settled on graph replays in the worker
+        (``replay_search_candidates``; the in-process timers take
+        ``replay_timer_kwargs``): the search's own windows (no regime named)
+        and the final selection's per-call flushed ones. ``None`` for other
+        regimes, other searches and a wall-clock worker."""
+        if (
+            not self.replay_search_candidates
+            or l2_flush_mode not in (None, "call")
+            or self._subprocess_benchmark_uses_wall_clock()
+        ):
+            return None
+        return SEARCH_REPLAY_BATCH_US
+
+    def worker_graph_replay_window(
+        self, fn: CompiledConfig
+    ) -> IsolatedBenchmarkTiming | None:
+        """One re-timing window of ``fn`` in the benchmark worker on the
+        batched graph replays of a search that settles on them there
+        (``_worker_replay_batch_us``): whether the worker reads ``fn`` from
+        them. A reading says it does. ``None`` says it does not: a launch
+        or a batch that cannot be captured (one that synchronizes with the
+        host), a job the worker cannot take or that fails, a worker that
+        cannot time at all. An ``IsolatedBenchmarkFailure`` is a window
+        that timed out or left a sticky device error (``benchmark_isolated``).
+        ``graph_replay_reads`` asks this process the same; asking the worker
+        keeps the probe's graph capture out of the autotuning process, whose
+        cooperative launches side-stream launches can slow on ROCm
+        (``benchmarking._capture_stream``)."""
+        previous = self.replay_search_candidates
+        self.replay_search_candidates = True
+        try:
+            timings = self.benchmark_isolated(
+                [fn],
+                warmup=1,
+                rep=CANDIDATE_WINDOW_MS,
+                desc="Graph replay probe",
+            )
+        finally:
+            self.replay_search_candidates = previous
+        return None if timings is None else timings[0]
 
     def _get_benchmark_worker(self) -> BenchmarkWorker:
         if self._benchmark_worker is None:
@@ -4764,6 +5652,30 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f"Benchmark worker could not load the generated wrapper; "
             f"falling back in-process: {error}"
         )
+
+    def fresh_benchmark_args(self) -> Sequence[object]:
+        if self.mutated_arg_indices:
+            return _clone_args(
+                self.args,
+                self.kernel.env.process_group_name,
+                idx_to_clone=self.mutated_arg_indices,
+            )
+        return self.args
+
+    def resident_batch_latency(self, fn: Callable[..., object]) -> float:
+        """Try an independent resident batch, preserving the ordinary timer's inputs."""
+        try:
+            value = do_bench(
+                functools.partial(fn, *self.fresh_benchmark_args()),
+                return_mode="median",
+                warmup=1,
+                rep=CANDIDATE_WINDOW_MS,
+                probe_long_kernel=self._probe_long_kernel(),
+                **_RESIDENT_BATCH,
+            )
+        except torch.OutOfMemoryError:
+            return inf
+        return float(value[0] if isinstance(value, tuple) else value)
 
     def replay_timer_kwargs(
         self, timer: object, *, candidate: bool = False
@@ -5040,6 +5952,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return None
         if args_slots is None:
             args_slots = [None] * len(fns)
+        run_job = self._run_subprocess_benchmark_job
+        if fixed_repetitions is not None:
+            # (named only where given: a job without them is asked as before)
+            run_job = functools.partial(run_job, fixed_repetitions=fixed_repetitions)
 
         timings: list[IsolatedBenchmarkTiming] = []
         for index, (fn, args_slot) in enumerate(zip(fns, args_slots, strict=True)):
@@ -5052,18 +5968,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self._shutdown_isolated_worker(index - 1 if index else None, timings)
             try:
                 try:
-                    timing = self._run_subprocess_benchmark_job(
+                    timing = run_job(
                         cast("CompiledConfig", fn),
                         warmup=warmup,
                         rep=rep,
                         args_slot=args_slot,
                         timeout=timeout,
                         l2_flush_mode=l2_flush_mode,
-                        **(
-                            {"fixed_repetitions": fixed_repetitions}
-                            if fixed_repetitions is not None
-                            else {}
-                        ),
                     )
                 except BenchmarkWorkerUnkillable as error:
                     # the worker that could not be reaped ran this candidate;
@@ -5281,6 +6192,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             for index, child in enumerate(self.children):
                 case_index = index
                 child.setup()
+                child.resident_baseline = index in self.args.batched_reference_cases
             if (
                 self.args.relative_to is not None
                 and self.args.reference_latencies is None
@@ -5294,6 +6206,11 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                         "Multi-shape reference timings must be finite and positive"
                     )
                 self.args.reference_latencies = references
+                self.args.batched_reference_cases = tuple(
+                    i
+                    for i, child in enumerate(self.children)
+                    if child.resident_baseline
+                )
         except Exception as error:
             self._cleanup_children()
             if f"arg_sets[{case_index}]" in str(error):
@@ -5353,21 +6270,13 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 "relative_to='baseline' requires autotune_baseline_fn for "
                 f"arg_sets[{case_index}]"
             )
-        if child.mutated_arg_indices:
-            reference_args = _clone_args(
-                child.args,
-                child.kernel.env.process_group_name,
-                idx_to_clone=child.mutated_arg_indices,
-            )
-        else:
-            reference_args = child.args
         backend = getattr(child.config_spec, "backend", None)
         benchmark_runner = (
             backend.get_do_bench() if backend is not None else None
         ) or do_bench
         try:
             timing = benchmark_runner(
-                functools.partial(baseline_fn, *reference_args),
+                functools.partial(baseline_fn, *child.fresh_benchmark_args()),
                 return_mode="median",
                 warmup=1,
                 rep=CANDIDATE_WINDOW_MS,
@@ -5380,6 +6289,20 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         if isinstance(timing, tuple):
             timing = timing[0]
         timing = float(timing)
+        if (
+            self.args.allow_resident_timing
+            and 0 < timing * 1000 < SEARCH_REPLAY_BATCH_US
+        ):
+            # The baseline can call a Python wrapper around the very
+            # kernel that a candidate launches directly. With resident
+            # inputs a short event window measures both host dispatches.
+            # Move this case's candidates and reference together, only
+            # if the baseline actually produced a batched device timing.
+            batched = child.resident_batch_latency(baseline_fn)
+            if 0 < batched < inf:
+                child.resident_baseline = True
+                self.log(f"Timing arg_sets[{case_index}] with batched CUDA graphs")
+                timing = batched
         if not math.isfinite(timing) or timing <= 0:
             raise exc.AutotuneError(
                 "Baseline reference benchmark returned invalid timing "

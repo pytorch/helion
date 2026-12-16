@@ -720,11 +720,12 @@ def test_failed_pipeline_retries_only_a_render_with_a_pair() -> None:
     kernel = _metal_kernel(row_sums, (x,), config, "pair_pipeline_retry")
     sources, shaders = _shaders(lambda source: pair in source)
     with shaders:
-        kernel._plan((128, 1, 1), (x, out), ())
+        _, _, source = kernel._plan((128, 1, 1), (x, out), ())
     scalar = kernel._msl((x, out), (), (128, 1, 1), compensate_sums=False).render()
     assert len(sources) == 2
     assert pair in sources[0]
-    assert sources[1] == scalar
+    # The plan keeps the render it was built from: the retry's.
+    assert sources[1] == source == scalar
     # A library that does not build is an error in the MSL: it is not retried.
     build = patch.object(
         torch.mps, "compile_shader", side_effect=RuntimeError("bad MSL"), create=True
