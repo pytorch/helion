@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import csv
 import importlib.util
+import io
 import itertools
 import json
 import math
@@ -19,6 +21,7 @@ from benchmarks.metal.campaign import reduce
 from benchmarks.metal.campaign import supervisor
 from benchmarks.metal.campaign import trace
 from benchmarks.metal.campaign import track1
+from benchmarks.metal.campaign import track4
 import pytest
 
 import helion
@@ -2324,6 +2327,213 @@ class TestJoinedTrack4(unittest.TestCase):
         self.assertIn(
             "reduce DIR1 DIR2 --to OUT/report\n",
             "\n".join(report.reproduction_lines(pins, None, same_head, False)),
+        )
+
+
+class TestTrack4Runs(unittest.TestCase):
+    """``report OUT --t4-run DIR ...``: Plot 4 from Track 4 run directories measured apart
+    from the campaign, each on its machine with its Python and torch."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.env = {
+            "helion_commit": "c" * 40,
+            "helion_ref": "c" * 40,
+            "machine": {"id": "m1", "chip": "Apple M5 Max"},
+            "runtime_versions": {"python": "3.14.10", "torch": "2.16.0"},
+        }
+        self.out = self.tmp / "out"
+        self.out.mkdir()
+        (self.out / "environment.json").write_text(json.dumps(self.env))
+
+    def run_dir(self, name: str, **request: object) -> Path:
+        t4 = self.tmp / name / "t4"
+        t4.mkdir(parents=True)
+        req = {
+            "helion_head": "a" * 40,
+            "checkpoints": ["llama31-8b-gguf"],
+            "python": "3.14.10",
+            "torch": "2.16.0",
+            "machine_id": "m1",
+            **request,
+        }
+        (t4 / "settings.json").write_text(
+            json.dumps({"request": req, "chip": "Apple M5 Max"})
+        )
+        return t4
+
+    def test_a_run_from_another_commit_joins(self) -> None:
+        # Another Helion commit joins; another Python, torch, chip or machine does not, nor a
+        # directory without settings, nor a campaign or run without a machine id.
+        from benchmarks import run_metal_campaign as rmc
+
+        self.assertIsNone(rmc.t4_run_problem(self.env, self.run_dir("a")))
+        for name, req in (
+            ("py", {"python": "3.13.1"}),
+            ("torch", {"torch": "2.15.0"}),
+            ("mac", {"machine_id": "m2"}),
+            ("noid", {"machine_id": None}),
+        ):
+            self.assertIn(
+                "was measured with another",
+                rmc.t4_run_problem(self.env, self.run_dir(name, **req)) or "",
+            )
+        chip = self.run_dir("chip")
+        settings = json.loads((chip / "settings.json").read_text())
+        (chip / "settings.json").write_text(
+            json.dumps({**settings, "chip": "Apple M4 Max"})
+        )
+        self.assertIn("chip", rmc.t4_run_problem(self.env, chip) or "")
+        self.assertIn("no settings.json", rmc.t4_run_problem(self.env, self.tmp) or "")
+        no_id = {**self.env, "machine": {"chip": "Apple M5 Max"}}
+        self.assertIn(
+            "no machine id", rmc.t4_run_problem(no_id, self.run_dir("b")) or ""
+        )
+        # OUT/t4 itself still has to match the campaign's commit.
+        self.assertIn(
+            "commit", track4.provenance_problem(self.run_dir("c"), self.env) or ""
+        )
+
+    def test_report_reduces_the_runs_given(self) -> None:
+        # The report step reduces the --t4-run directories (with the MSL-identity record)
+        # into OUT/report and renders Plot 4 from that summary; a directory measured
+        # elsewhere leaves Plot 4 out, and a record without --t4-run is refused.
+        from benchmarks import run_metal_campaign as rmc
+
+        class Steps:
+            def __init__(self) -> None:
+                self.cmds: dict[str, list[str]] = {}
+                self.said: list[str] = []
+                self.failed: list[str] = []
+
+            def say(self, text: str) -> None:
+                self.said.append(text)
+
+            def run(self, name: str, cmd: list[str]) -> int:
+                self.cmds[name] = cmd
+                return 0
+
+        a, b = self.run_dir("a"), self.run_dir("b", helion_head="b" * 40)
+        record = self.tmp / "msl.json"
+        record.write_text("{}")
+        argv = ["report", str(self.out), "--t4-run", str(a), "--t4-run", str(b)]
+        steps = Steps()
+        args = rmc.parse_args([*argv, "--t4-msl-identity", str(record)])
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        self.assertEqual(
+            steps.cmds["t4 reduce"][2:],
+            [
+                "benchmarks.metal.campaign.track4",
+                "reduce",
+                str(a.resolve()),
+                str(b.resolve()),
+                "--to",
+                str(self.out / "report"),
+                "--msl-identity",
+                str(record.resolve()),
+            ],
+        )
+        self.assertIn("--t4", steps.cmds["report"])
+        steps = Steps()
+        other = self.run_dir("other", torch="2.15.0")
+        args = rmc.parse_args([*argv, "--t4-run", str(other)])
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        self.assertNotIn("t4 reduce", steps.cmds)
+        self.assertEqual(steps.failed, ["t4 reduce"])
+        self.assertNotIn("--t4", steps.cmds["report"])
+        steps = Steps()
+        args = rmc.parse_args(
+            ["report", str(self.out), "--t4-msl-identity", str(record)]
+        )
+        self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
+        self.assertIn("--t4-msl-identity needs --t4-run", steps.said[-1])
+        # OUT/t4 among the directories: its lock, taken with OUT's tracks, is not taken
+        # twice (a finished run keeps its lock file).
+        own = self.out / "t4"
+        own.mkdir()
+        (own / "settings.json").write_text((a / "settings.json").read_text())
+        (own / track4.LOCK).write_text("")
+        (b / track4.LOCK).write_text("")
+        steps = Steps()
+        args = rmc.parse_args(
+            ["report", str(self.out), "--t4-run", str(own), "--t4-run", str(b)]
+        )
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        self.assertIn("t4 reduce", steps.cmds)
+        # One directory alone at another commit than the campaign's is refused.
+        steps = Steps()
+        args = rmc.parse_args(["report", str(self.out), "--t4-run", str(b)])
+        self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
+        self.assertIn("alone is at Helion bbbbbbbbb", steps.said[-1])
+        # run measures OUT/t4 for its report; it takes no --t4-run.
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            rmc.parse_args(["run", str(self.out), "--t4-run", str(a)])
+        self.assertEqual(rmc.parse_args(["run", str(self.out)]).t4_run, [])
+
+    def test_reproduction_with_track1_reruns_and_a_joined_plot4(self) -> None:
+        # With Track 1 re-runs and a joined Plot 4, each report command carries the other's
+        # arguments, so either rebuilds the whole report.
+        from benchmarks.metal.campaign import report
+
+        t4 = {
+            "numbers": {
+                "rows": [
+                    {"baseline": "stock Transformers", "status": "ok", "speedup": 1.5}
+                ]
+            },
+            "runs": [
+                {"dir": "A/t4", "helion_head": "a" * 40, "checkpoints": ["x"]},
+                {"dir": "B/t4", "helion_head": "b" * 40, "checkpoints": ["y"]},
+            ],
+            "msl_identity": {"heads": []},
+        }
+        pins = {
+            "helion_commit": "c" * 40,
+            "machine": {},
+            "pinned_versions": {},
+            "t1_reruns": [
+                {
+                    "dir": "R",
+                    "helion_commit": "d" * 40,
+                    "cells": ["rope:0"],
+                    "held": ["rope:0"],
+                }
+            ],
+        }
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn(
+            "report OUT --t1-rerun OUT2 --t4-run DIR1 --t4-run DIR2 "
+            "--t4-msl-identity MSL_IDENTITY.json\n",
+            text,
+        )
+        self.assertIn(
+            "report OUT --t1-rerun OUT2 --t4-run DIR1 --t4-run DIR2 "
+            "--t4-msl-identity MSL_IDENTITY.json [--findings MD] [--archive-url URL]",
+            text,
+        )
+
+    def test_reproduction_names_the_one_step_command(self) -> None:
+        from benchmarks.metal.campaign import report
+
+        t4 = {
+            "numbers": {
+                "rows": [
+                    {"baseline": "stock Transformers", "status": "ok", "speedup": 1.5}
+                ]
+            },
+            "runs": [
+                {"dir": "A/t4", "helion_head": "a" * 40, "checkpoints": ["x"]},
+                {"dir": "B/t4", "helion_head": "b" * 40, "checkpoints": ["y"]},
+            ],
+            "msl_identity": {"heads": []},
+        }
+        pins = {"helion_commit": "c" * 40, "machine": {}, "pinned_versions": {}}
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn(
+            "run_metal_campaign.py report OUT --t4-run DIR1 --t4-run DIR2 "
+            "--t4-msl-identity MSL_IDENTITY.json",
+            text,
         )
 
 

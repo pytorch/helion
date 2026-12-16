@@ -11,9 +11,10 @@ driver, ``reduction`` the report's summary.
 from __future__ import annotations
 
 from . import pins
+from .campaign import LOCK
 from .campaign import provenance_problem
 from .campaign import quick_problems
 from .campaign import run
 from .reduction import reduce
 
-__all__ = ["pins", "provenance_problem", "quick_problems", "reduce", "run"]
+__all__ = ["LOCK", "pins", "provenance_problem", "quick_problems", "reduce", "run"]

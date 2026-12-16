@@ -4140,7 +4140,7 @@ def status_lines(red: dict[str, Any]) -> list[str]:
 
 
 def rerun_reproduction(
-    reruns: list[dict[str, Any]], generator: str | None
+    reruns: list[dict[str, Any]], generator: str | None, also: str = ""
 ) -> list[str]:
     """How to reproduce the Track 1 cells later runs re-timed (``--t1-rerun``):
     each re-run from a checkout of its commit, timing the cells its
@@ -4148,7 +4148,8 @@ def rerun_reproduction(
     ``--extra-cells``; the join takes what a later directory does not win),
     then the report joining them in order from a checkout that has
     ``--t1-rerun`` (the ``generator`` commit), and which directory gave
-    which cells; nothing without a re-run."""
+    which cells; nothing without a re-run.  ``also``: the report command's other
+    arguments (a joined Plot 4's ``--t4-run``), so that it rebuilds the whole report."""
     if not reruns:
         return []
     commands = []
@@ -4180,7 +4181,8 @@ def rerun_reproduction(
         "```",
         *[c for c in commands if c],
         "python benchmarks/run_metal_campaign.py report OUT "
-        + " ".join(f"--t1-rerun OUT{i + 2}" for i in range(len(reruns))),
+        + " ".join(f"--t1-rerun OUT{i + 2}" for i in range(len(reruns)))
+        + (f" {also}" if also else ""),
         "```",
         "",
         "where "
@@ -4219,8 +4221,20 @@ def reproduction_lines(
         "",
     ]
     gen = generator_commit()
-    L += rerun_reproduction(pins.get("t1_reruns") or [], gen[0] if gen else None)
+    reruns = pins.get("t1_reruns") or []
     joined = (t4 or {}).get("runs") or []
+    # A joined Plot 4's arguments, which the Track 1 re-runs' report command carries too.
+    t4_args = (
+        " ".join(f"--t4-run DIR{i + 1}" for i in range(len(joined)))
+        + (
+            " --t4-msl-identity MSL_IDENTITY.json"
+            if (t4 or {}).get("msl_identity")
+            else ""
+        )
+        if t4_present(t4) and len(joined) > 1
+        else ""
+    )
+    L += rerun_reproduction(reruns, gen[0] if gen else None, t4_args)
     if t4_present(t4) and len(joined) > 1:
         L += [
             (
@@ -4232,14 +4246,21 @@ def reproduction_lines(
                     if t4.get("msl_identity")
                     else ""
                 )
-                + " are in Transformers + Helion details. `run_metal_campaign.py report` "
-                "keeps that summary when the campaign's OUT/t4 is one of its directories and "
-                "matches the run's environment (it leaves Plot 4 out otherwise); the report "
-                "module renders any joined summary. To make the summary and the report "
-                "again:"
+                + " are in Transformers + Helion details. `run_metal_campaign.py report "
+                "OUT --t4-run DIR ...` reduces the directories into that summary itself "
+                "(each run on the campaign's machine with its Python and torch; their Helion "
+                "commits may differ); without --t4-run it keeps a summary whose directories "
+                "include the campaign's OUT/t4, matching the run's environment (it leaves "
+                "Plot 4 out otherwise); the report module renders any joined summary. To make "
+                "the summary and the report again, in one step or two:"
             ),
             "",
             "```",
+            "python benchmarks/run_metal_campaign.py report OUT "
+            + "".join(f"--t1-rerun OUT{i + 2} " for i in range(len(reruns)))
+            + t4_args
+            + " [--findings MD] [--archive-url URL]",
+            "# or",
             "python -m benchmarks.metal.campaign.track4 reduce "
             + " ".join(f"DIR{i + 1}" for i in range(len(joined)))
             + " --to OUT/report"

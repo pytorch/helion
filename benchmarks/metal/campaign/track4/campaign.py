@@ -1042,10 +1042,13 @@ def quick_problems(checkpoints: list[str]) -> list[str]:
     return found
 
 
-def provenance_problem(out: Path, environment: dict[str, Any]) -> str | None:
+def provenance_problem(
+    out: Path, environment: dict[str, Any], commit: bool = True
+) -> str | None:
     """Why the Track 4 run in ``out`` was not measured where ``environment``
-    (run_metal_campaign.py's environment.json) says: another commit, Python, torch, chip or
-    Mac (or a Mac without an id); None when it was."""
+    (run_metal_campaign.py's environment.json) says: another commit (unless ``commit`` is
+    False: a run the report takes from elsewhere names its own), Python, torch, chip or Mac
+    (or a Mac without an id); None when it was."""
     settings = json.loads((out / "settings.json").read_text())
     have = settings.get("request") or {}
     versions = environment.get("runtime_versions") or {}
@@ -1060,6 +1063,6 @@ def provenance_problem(out: Path, environment: dict[str, Any]) -> str | None:
     differ = [
         f"{k} {a} (run: {b})"
         for k, (a, b) in pairs.items()
-        if a != b or (k == "machine" and a is None)
+        if (a != b and (commit or k != "commit")) or (k == "machine" and a is None)
     ]
     return f"{out} was measured with another " + ", ".join(differ) if differ else None

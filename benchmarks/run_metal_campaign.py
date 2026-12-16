@@ -7,6 +7,10 @@ usage:
       [--extra-cells TRACK=CELLS] [--no-retry] [--foreign-gate PROC,TOTAL] [report options]
   python benchmarks/run_metal_campaign.py report OUT [report options]
 
+report options: [--findings MD] [--previous-t1 DIR] [--previous-t2 DIR] [--session2 DIR]
+  [--archive-url URL] [--t1-rerun OUT2 ...]; report alone: [--t4-run DIR ...]
+  [--t4-msl-identity JSON]
+
 ``run`` is the whole campaign, about 11 hours on an M5 Max without Track 4, which adds its
 tune phases and cooled timing rounds (a 24-hour wall budget, past which it stops after the
 unit in progress).  It needs the GPU
@@ -52,6 +56,13 @@ cells instead of the track's suite (``t3=ID,...``: those graphs of Track 3;
 row sweep, none with --cells).  ``--foreign-gate PROC,TOTAL`` raises the
 foreign-CPU gate for a machine whose own background services pass the
 default (80 % for one process, 300 % in total) all the time.
+
+``report --t4-run DIR`` (repeatable) takes Plot 4 from those Track 4 run directories (each
+made by ``python -m benchmarks.metal.campaign.track4 run``) instead of OUT/t4: the report
+step reduces them into one summary (``--t4-msl-identity JSON``: the MSL-identity record a
+join of runs at different Helion heads cites).  Each must have run on OUT's machine with
+its Python and torch; its Helion commit may differ, and the report names each directory's
+(one directory alone must be at the campaign's commit).
 """
 
 from __future__ import annotations
@@ -474,6 +485,62 @@ def t1_rerun_pins(rerun: Path, cells: list[str], held: list[str]) -> dict[str, A
     }
 
 
+def t4_run_problem(main: dict[str, Any], t4: Path) -> str | None:
+    """Why ``t4``, a Track 4 run directory the report takes Plot 4 from in place of OUT/t4
+    (``--t4-run``), cannot join the campaign whose environment is ``main``: it is no Track 4
+    run directory (no settings.json), or it ran on another machine or chip, with another
+    Python or torch, or either side records no machine id.  Its Helion commit may differ:
+    the report names each directory's."""
+    if not (t4 / "settings.json").is_file():
+        return f"--t4-run {t4} has no settings.json (not a Track 4 run directory)"
+    if (main.get("machine") or {}).get("id") is None:
+        return "the campaign records no machine id to check --t4-run by"
+    return track4.provenance_problem(t4, main, commit=False)
+
+
+def t4_writing(runs: list[Path], held: list[IO[str]]) -> Path | None:
+    """A ``--t4-run`` directory whose Track 4 driver still holds its supervisor lock; the free
+    locks are taken into ``held`` and kept while its records are read (a lock already held,
+    such as OUT/t4's from ``writing_supervisor``, is not taken twice)."""
+    taken = {Path(lock.name).resolve() for lock in held}
+    for t4 in runs:
+        lock_path = t4 / track4.LOCK
+        if not lock_path.exists() or lock_path.resolve() in taken:
+            continue
+        taken.add(lock_path.resolve())
+        lock = open(lock_path)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            return t4
+        held.append(lock)
+    return None
+
+
+def t4_input_problem(runs: list[Path], identity: Path | None, out: Path) -> str | None:
+    """Why ``--t4-run``/``--t4-msl-identity`` cannot be used: a record without directories or
+    naming no file, or one directory at another Helion commit than the campaign's (the report
+    would credit Plot 4 to the campaign's commit: join it with another run directory, or
+    measure it as OUT/t4)."""
+    if identity and not runs:
+        return "--t4-msl-identity needs --t4-run"
+    if identity and not identity.is_file():
+        return f"--t4-msl-identity {identity} is not a file"
+    env_path, settings = (
+        out / "environment.json",
+        runs[0] / "settings.json" if runs else None,
+    )
+    if len(runs) == 1 and settings and settings.is_file() and env_path.is_file():
+        head = json.loads(settings.read_text())["request"].get("helion_head")
+        if head != json.loads(env_path.read_text()).get("helion_commit"):
+            return (
+                f"--t4-run {runs[0]} alone is at Helion {str(head)[:9]}, not the campaign's "
+                "commit: join it with another run directory, or measure it as OUT/t4"
+            )
+    return None
+
+
 def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     held: list[IO[str]] = []
     for d in (out, *args.t1_rerun):
@@ -481,6 +548,10 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
         if busy is not None:
             steps.say(f"REFUSED: a supervisor is still writing {busy}")
             return 2
+    busy = t4_writing(args.t4_run, held)
+    if busy is not None:
+        steps.say(f"REFUSED: a supervisor is still writing {busy}")
+        return 2
     if args.t1_rerun and not (out / "environment.json").exists():
         steps.say(f"REFUSED: {out} has no environment.json to check the join against")
         return 2
@@ -506,7 +577,9 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     # driver's measurement steps do not need in this process.
     from benchmarks.metal.campaign.report import input_problem
 
-    problem = input_problem(args.findings, args.session2)
+    problem = input_problem(args.findings, args.session2) or t4_input_problem(
+        args.t4_run, args.t4_msl_identity, out
+    )
     if problem:
         steps.say(f"REFUSED: {problem}")
         return 2
@@ -566,12 +639,36 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
                 return rc
             reduced_t3 = True
     # Track 4 likewise, but a summary that joins several run directories (made by
-    # track4's reduce of them) is kept: reducing OUT/t4 alone would drop the join.
+    # track4's reduce of them) is kept: reducing OUT/t4 alone would drop the join.  With
+    # --t4-run, Plot 4 comes from the directories given instead, whatever OUT/t4 holds.
     joined = rdir / "t4_summary.json"
-    dirs = joined_run_directories(joined)
+    dirs = [] if args.t4_run else joined_run_directories(joined)
     env_path = out / "environment.json"
     reduced_t4 = False
-    if dirs:
+    if args.t4_run:
+        main_env = json.loads(env_path.read_text()) if env_path.exists() else None
+        problem = (
+            f"{out} has no environment.json to check --t4-run against"
+            if main_env is None
+            else next(
+                filter(None, (t4_run_problem(main_env, t4) for t4 in args.t4_run)), None
+            )
+        )
+        for name in track4_reduction.OUTPUTS:
+            (rdir / name).unlink(missing_ok=True)
+        if problem:
+            steps.say(f"t4 reduce: REFUSED: {problem}")
+            steps.failed.append("t4 reduce")
+        else:
+            cmd = [py, "-m", "benchmarks.metal.campaign.track4", "reduce"]
+            cmd += [*map(str, args.t4_run), "--to", str(rdir)]
+            if args.t4_msl_identity:
+                cmd += ["--msl-identity", str(args.t4_msl_identity)]
+            rc = steps.run("t4 reduce", cmd)
+            if rc:
+                return rc
+            reduced_t4 = True
+    elif dirs:
         # A joined summary is kept, never reduced over: it counts with OUT/t4 among its
         # directories (which agree on machine and Python side: track4's reduce) and OUT/t4
         # matching this run's environment; otherwise Plot 4 is left out, and the summary kept.
@@ -598,7 +695,7 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     else:
         for name in track4_reduction.OUTPUTS:
             (rdir / name).unlink(missing_ok=True)
-    if not dirs and (out / "t4" / "settings.json").exists():
+    if not args.t4_run and not dirs and (out / "t4" / "settings.json").exists():
         t4_problem = (
             track4.provenance_problem(out / "t4", json.loads(env_path.read_text()))
             if env_path.exists()
@@ -813,6 +910,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             help="a later run directory on the same machine and software stack "
             "whose Track 1 cells replace OUT's same cells (repeatable)",
         )
+        if name == "report":
+            p.add_argument(
+                "--t4-run",
+                type=Path,
+                action="append",
+                default=[],
+                metavar="DIR",
+                help="Track 4 run directory for Plot 4 instead of OUT/t4 (repeatable)",
+            )
+            p.add_argument(
+                "--t4-msl-identity",
+                type=Path,
+                metavar="JSON",
+                help="the MSL-identity record a join of --t4-run directories cites",
+            )
+        else:
+            # run's report step takes Plot 4 from OUT/t4, which it measures.
+            p.set_defaults(t4_run=[], t4_msl_identity=None)
         if name == "run":
             p.add_argument(
                 "--tracks", help="track numbers, comma-separated (default: all)"
@@ -827,10 +942,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             p.add_argument("--foreign-gate", metavar="PROC,TOTAL")
     args = ap.parse_args(argv)
     # Steps run from the checkout's root: resolve paths against the caller's.
-    for name in ("previous_t1", "previous_t2", "findings", "session2"):
+    for name in (
+        "previous_t1",
+        "previous_t2",
+        "findings",
+        "session2",
+        "t4_msl_identity",
+    ):
         if getattr(args, name) is not None:
             setattr(args, name, getattr(args, name).resolve())
     args.t1_rerun = [d.resolve() for d in args.t1_rerun]
+    args.t4_run = [d.resolve() for d in args.t4_run]
     return args
 
 

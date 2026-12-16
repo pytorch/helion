@@ -1137,7 +1137,8 @@ def markdown(
                 f"{k['repo']} version {k['version']} at {k['revision'][:9]}"
                 for k in (settings.get("stock_kernels") or {}).values()
             )
-            + "; mlx-lm and MLX as Tracks 1-3."
+            + "; mlx-lm at Tracks 1-3's pinned build (checked before the run; MLX's version "
+            "is not recorded)."
             + (
                 " The hub cache was seeded from "
                 f"{settings['hub_cache_seed']['source']} (Helion tree "

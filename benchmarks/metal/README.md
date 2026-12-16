@@ -241,6 +241,22 @@ cells in place of OUT's same cells (`t1_cells.csv`'s `run_dir` names their
 directory), refuses a directory from another machine or other runtime
 versions, and names its Helion commit in the report.
 
+Plot 4 can come from Track 4 run directories measured apart from the campaign
+(each made by Track 4's own driver, as under "Track 4" below, for instance at
+a later Helion commit): `report --t4-run DIR` (repeatable) makes the report
+step reduce them into one summary instead of OUT/t4, with
+`--t4-msl-identity JSON` for a join of runs at different Helion heads (the
+record the join cites). Each directory must have run on the campaign's
+machine with its Python and torch; its Helion commit may differ, and the
+report names each directory's (one directory alone must be at the
+campaign's commit):
+
+```bash
+python benchmarks/run_metal_campaign.py report ~/metal-campaign \
+  --findings findings.md --t4-run runA/t4 --t4-run runB/t4 \
+  --t4-msl-identity msl_identity.json
+```
+
 ### Running part of it
 
 `--tracks 1` runs one track; `--cells t1=softmax:0,gemm:5` times those cells
@@ -738,7 +754,9 @@ empty `differing`, `how` and `file`), which the appendix cites; a record given
 is checked whatever the heads. `run_metal_campaign.py report` keeps a summary
 that joins directories, never reducing over it, when OUT/t4 is among them and
 matches the run's environment, and otherwise leaves Plot 4 out (the report
-module itself takes any summary: `--t4 OUT/report/t4_summary.json`):
+module itself takes any summary: `--t4 OUT/report/t4_summary.json`);
+`report OUT --t4-run DIR ...` reduces the directories it is given itself (see
+"To redo the reduction and the report"):
 
 ```bash
 python -m benchmarks.metal.campaign.track4 reduce OUT/t4 B/t4 --to OUT/report \
