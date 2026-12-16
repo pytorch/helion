@@ -8,9 +8,10 @@ report.md leads with four plots, each a speedup against one baseline: a
 title, what was measured and how to read a number, a TL;DR of one bullet per
 plot, then
 
-1. operators: Helion, torch.compile and MLX against torch eager per operator
-   (MLX as reduce's compiled mapping takes it), with a suite table; the
-   appendix holds the same chart by GPU time and the charts against MLX;
+1. operators: Helion, torch.compile and MLX (llama.cpp for Q6_K) against
+   torch eager per operator by latency (MLX as reduce's compiled mapping
+   takes it), with a suite table holding GPU time too; the appendix holds
+   the charts against MLX;
 2. model fragments: Track 2's cells, one Helion kernel against mlx-lm's code;
 3. Helion as torch.compile's backend against stock Inductor (``--t3``);
 4. Transformers + Helion against llama.cpp and mlx-lm (``--t4``), or a line
@@ -19,7 +20,7 @@ plot, then
 Then the draft's numbers beside the new ones and the findings ("What changed
 since the draft", from ``--findings``; default REDUCED_DIR/findings.md when it
 exists).  An appendix holds the rest: the metric definitions, the method notes
-(report_notes.md beside this module), the machine, Plot 1 by GPU time, the
+(report_notes.md beside this module), the machine, the
 draft's Figure 3 and the Figure 4/5 tables with raw times, Helion against
 every baseline, Tracks 3's and 4's details, statuses and failures, and how to
 reproduce the run.
@@ -29,10 +30,13 @@ call to the GPU's end of the call's last command buffer, so Python, launch
 and GPU time together); GPU time per call (the span of the call's command
 buffers) stands beside it, in parentheses in the text, to separate kernel
 quality from launch cost; the suite aggregates add synchronized wall time.
-Plot 1 gives each system its own color; Plots 2 and 3 draw latency (or wall
-time) dark and GPU time light, red marking Helion slower; Plot 4 draws
-Transformers + Helion blue and the format's engine orange (llama.cpp) or
-purple (mlx-lm) against stock Transformers' dashed 1x line.
+Plots 1 and 4 take one color per system (HELION_C, INDUCTOR_C, MLX_C,
+LLAMACPP_C): Plot 1 is a scorecard in Plot 4's style, a cell per operator
+and system holding its speedup over torch eager, white at 1x, green faster,
+red slower, its rows labelled in the system colors; Plots 2 and 3 draw
+latency (or wall time) dark and GPU time light, red marking Helion slower;
+Plot 4 draws Transformers + Helion blue and the format's engine orange
+(llama.cpp) or purple (mlx-lm) against stock Transformers' dashed 1x line.
 
 Track 4's summary (``--t4``, t4_summary.json) holds ``numbers.rows``, one per
 (panel, model, label, system): ``panel`` "gguf" (Q4_K_M files) or "mlx4"
@@ -70,6 +74,7 @@ import re
 import shlex
 import statistics
 import subprocess
+import textwrap
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import TypeGuard
@@ -82,6 +87,7 @@ import operator
 
 from matplotlib.lines import Line2D  # pyrefly: ignore[missing-import]
 from matplotlib.patches import Patch  # pyrefly: ignore[missing-import]
+from matplotlib.patches import Rectangle  # pyrefly: ignore[missing-import]
 import matplotlib.pyplot as plt  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import FixedLocator  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import FuncFormatter  # pyrefly: ignore[missing-import]
@@ -89,6 +95,7 @@ from matplotlib.ticker import NullFormatter  # pyrefly: ignore[missing-import]
 
 from . import claims
 from .reduce import CHAINS
+from .reduce import COMPOSED
 from .reduce import HANDWRITTEN
 from .reduce import Q6K_B13311
 from .reduce import Q6K_MIXED
@@ -104,6 +111,18 @@ if TYPE_CHECKING:
     from matplotlib.text import Text  # pyrefly: ignore[missing-import]
     from matplotlib.transforms import Bbox  # pyrefly: ignore[missing-import]
 
+# One color per system, for Plots 1 and 4 and the appendix's MLX = 1x charts
+# (Plots 2 and 3 keep LAT_C and GPU_C): Helion blue, MLX and mlx-lm purple
+# and llama.cpp orange as Plot 4 has them, and torch.compile with its default
+# backend (Inductor) green. A baseline is a dashed line at 1x; torch eager,
+# which no plot draws as bars against itself, is grey.
+HELION_C = "#3a6bc5"
+INDUCTOR_C = "#3a9a68"
+MLX_C = "#8a5aad"
+LLAMACPP_C = "#c47a3a"
+EAGER_C = "#8c8c8c"
+PLOT_INK = "#1c2b3a"
+PLOT_NOTE_C = "#5a6470"
 LAT_C = "#1f6fd1"
 GPU_C = "#8fbcf0"
 LOSS_C = "#d9534f"
@@ -414,10 +433,11 @@ def fig3(red: dict[str, Any], out: Path, chip: str) -> str | None:
 # A color per system, Helion's the strongest; stock Transformers is Plot 4's
 # light reference.
 SYSTEM_C = {
-    "helion": "#1546b8",
-    "torch_compile": "#f28e2b",
-    "torch_eager": "#3f9b8f",
-    "mlx": "#8e44ad",
+    "helion": HELION_C,
+    "torch_compile": INDUCTOR_C,
+    "torch_eager": EAGER_C,
+    "mlx": MLX_C,
+    "llamacpp": LLAMACPP_C,
     "stock": "#c4c4c4",
 }
 SYSTEM_NAME = {
@@ -425,10 +445,12 @@ SYSTEM_NAME = {
     "torch_compile": "torch.compile",
     "torch_eager": "torch eager",
     "mlx": "MLX",
+    "llamacpp": "llama.cpp",
     "stock": "stock Transformers",
 }
-# The operator charts' baselines: the name at 1x and the systems drawn as
-# bars, Helion first. Plot 1 takes torch eager; the appendix takes MLX.
+# The operator charts' baselines: the name at 1x and the systems compared,
+# Helion first. Plot 1 (a scorecard) takes torch eager; the appendix's bar
+# charts take MLX.
 OPERATOR_BASES = {
     "torch_eager": ("torch eager", ("helion", "torch_compile", "mlx")),
     "mlx": ("MLX", ("helion", "torch_compile", "torch_eager")),
@@ -478,6 +500,11 @@ def speedup_over(
 ROPE_NOT_TIMED = "mx.fast.rope not timed against torch eager"
 
 
+# How an operator chart names MLX's arm when it is MLX's composed library ops
+# (reduce.COMPOSED), not its own kernel.
+MLX_OPS = "MLX ops"
+
+
 def operator_rows(rdir: Path, metric: str, base: str = "mlx") -> list[dict[str, Any]]:
     """An operator chart's data: per operator, each system's speedup over
     the chart's baseline per shape, and why a system has none. MLX is what
@@ -519,6 +546,8 @@ def operator_rows(rdir: Path, metric: str, base: str = "mlx") -> list[dict[str, 
             if k in CHAINS
             else q6k_baseline(rows)
             if k == "q6k_matmul"
+            else MLX_OPS
+            if k in COMPOSED
             else "MLX"
         )
         src, base_col = rows, mlx_col if base == "mlx" else base
@@ -722,6 +751,335 @@ def plot_operators(
     clear_labels(ax, labels)
     place_notes(ax, notes, labels, lo, hi)
     return save(fig, out, name)
+
+
+# Plot 1, a scorecard in Plot 4's style: a wide figure with a bold title, a
+# grey subtitle and a footnote; per operator a column of cells, one per system
+# (Helion, torch.compile, MLX, or llama.cpp for q6k_matmul), each holding the
+# system's speedup over torch eager, colored white at 1x, green faster, red
+# slower. Columns are grouped by family, sorted by Helion within each.
+SCORE_W = 13.4
+# Characters of a 10 pt footnote line that fit SCORE_W's text width.
+FOOTNOTE_CHARS = 165
+SCORE_VALUE_PT = 9
+# Where the cell color saturates: green at 16x faster, red at 2x slower.
+SCORE_FAST, SCORE_SLOW = 16.0, 0.5
+SCORE_GREEN, SCORE_RED = "#1a7f45", "#c0392b"
+SCORE_MISSING = "#eeeeee"
+# The q6k_matmul llama.cpp cell's outline: inset (in cells) and width.
+SCORE_INSET, SCORE_OUTLINE_PT = 0.0, 1.4
+# Plot 1's families, column blocks left to right; the last takes every
+# operator not in the others.
+OPERATOR_FAMILIES = (
+    (
+        "Matmuls and attention",
+        (
+            "gemm",
+            "grouped_gemm",
+            "int4_gemm",
+            "q6k_matmul",
+            "qmm_affine4",
+            "qmv_affine4",
+            "flash_attention",
+            "decode_attention",
+        ),
+    ),
+    (
+        "Scans, RoPE and losses",
+        (
+            "gdn_fwd_h",
+            "mamba2_chunk_scan",
+            "mamba2_chunk_state",
+            "rope",
+            "qk_norm_rope",
+            "cross_entropy",
+            "jsd",
+            "kl_div",
+        ),
+    ),
+    ("Norms and softmax", ()),
+)
+# Plot 1's rows: the system, its name on the row, its color.
+SCORE_ROWS = (
+    ("helion", "Helion", HELION_C),
+    ("torch_compile", "torch.compile\n(Inductor)", INDUCTOR_C),
+    ("mlx", "MLX", MLX_C),
+)
+
+
+def column_value(v: float) -> str:
+    """Plot 1's values: two decimals below 10x, one from 10x up ("2.42×",
+    "14.1×"), so that near-equal values read apart."""
+    return f"{v:.2f}×" if v < 10 else f"{v:.1f}×"
+
+
+def score_color(v: float) -> tuple[tuple[float, float, float], bool]:
+    """A cell's color for speedup ``v``: white at 1x, toward green on a log
+    scale up to ``SCORE_FAST``, toward red up to ``SCORE_SLOW``; and whether
+    its text should be white (a dark cell)."""
+    if v >= 1:
+        f = min(math.log(v) / math.log(SCORE_FAST), 1.0)
+        target = matplotlib.colors.to_rgb(SCORE_GREEN)
+    else:
+        f = min(math.log(v) / math.log(SCORE_SLOW), 1.0)
+        target = matplotlib.colors.to_rgb(SCORE_RED)
+    r, g, b = (1 - f * (1 - c) for c in target)
+    # Relative luminance (sRGB weights): white text below about the middle.
+    return (r, g, b), 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.55
+
+
+def operator_plot_text(
+    ops: list[dict[str, Any]], suite: dict[str, dict[str, Any]], chip: str
+) -> tuple[str, str, list[str]]:
+    """Plot 1's title, subtitle and footnote lines, from the data: the shapes
+    Helion is faster on, what each system is (MLX as its cells took it,
+    q6k_matmul's third system, the chains marked †), why the quantized
+    operators' speedups are large, and the values missing."""
+    h = suite.get("helion") or {}
+    subtitle = "Latency per call, geometric mean over each operator's shapes" + (
+        f"; Helion faster than torch eager on {h['wins']} of {h['n']} shapes"
+        if h
+        else ""
+    )
+    row = mlx_row(ops)
+    quantized = sorted(o["kernel"] for o in ops if o["kernel"] in QUANTIZED)
+    missing = [
+        f"{SYSTEM_NAME[third(o) if s == 'mlx' else s]} on {o['kernel']} "
+        f"({o['why'].get(s) or 'no timing'})"
+        for o in ops
+        for s in ("helion", "torch_compile", "mlx")
+        if not o["values"].get(s)
+    ]
+    lines = [
+        (
+            "Each cell: torch eager's latency / the system's, geometric mean over "
+            "the operator's shapes; torch eager on MPS = 1×. Latency: host call to "
+            "GPU end. Color: white at 1×, green faster (log scale, full at "
+            f"{SCORE_FAST:g}×), red slower (full at {SCORE_SLOW:g}×)."
+        ),
+        "torch.compile: its default backend, Inductor." + (f" {row}" if row else ""),
+        *(
+            [
+                (
+                    f"{', '.join(quantized)}: torch eager and torch.compile run "
+                    "PyTorch code that dequantizes the whole weight on every call; "
+                    "Helion, MLX and llama.cpp read the packed weight."
+                )
+            ]
+            if quantized
+            else []
+        ),
+        *([f"No value (grey): {'; '.join(missing)}."] if missing else []),
+        f"{chip}.",
+    ]
+    return "Operators on Metal: speedups over torch eager", subtitle, lines
+
+
+def third(o: dict[str, Any]) -> str:
+    """The system of an operator's third cell: llama.cpp on q6k_matmul,
+    else MLX."""
+    return "llamacpp" if o["kernel"] == "q6k_matmul" else "mlx"
+
+
+def plot_operator_scorecard(
+    ops: list[dict[str, Any]],
+    suite: dict[str, dict[str, Any]],
+    out: Path,
+    chip: str,
+) -> str | None:
+    """Plot 1: per operator a column of cells, Helion, torch.compile and MLX
+    (llama.cpp for q6k_matmul), each the system's latency speedup over
+    torch eager (geomean over the operator's shapes), its value printed and
+    its color by ``score_color``. Columns are grouped by family under a
+    header, separated by thin rules, sorted by Helion within each; the
+    operators whose MLX arm is mx.compile are marked †; a missing value is
+    a grey "—" with its reason in the footnote."""
+    ops = [o for o in ops if o["values"].get("helion")]
+    if not ops:
+        return None
+    named = {k for _, members in OPERATOR_FAMILIES for k in members}
+    cols: list[dict[str, Any]] = []
+    blocks: list[tuple[int, int, str]] = []
+    for header, members in OPERATOR_FAMILIES:
+        group = sorted(
+            (
+                o
+                for o in ops
+                if (o["kernel"] in members if members else o["kernel"] not in named)
+            ),
+            key=lambda o: -(gmean(o["values"]["helion"]) or 0),
+        )
+        if group:
+            blocks.append((len(cols), len(cols) + len(group), header))
+            cols += group
+    title, subtitle, footnote = operator_plot_text(ops, suite, chip)
+    footnote = [w for line in footnote for w in textwrap.wrap(line, FOOTNOTE_CHARS)]
+    top_in, cells_in, labels_in, note_in = 1.45, 1.35, 1.35, 0.22
+    height = top_in + cells_in + labels_in + note_in * len(footnote) + 0.3
+    fig = plt.figure(figsize=(SCORE_W, height), dpi=DPI)
+
+    def fy(inches: float) -> float:
+        """A height ``inches`` below the figure's top, as a figure fraction."""
+        return 1 - inches / height
+
+    left, right = 0.105, 0.985
+    fig.text(
+        0.054,
+        fy(0.42),
+        title,
+        fontsize=21,
+        fontweight="bold",
+        color=PLOT_INK,
+        ha="left",
+        va="center",
+    )
+    fig.text(
+        0.054,
+        fy(0.78),
+        subtitle,
+        fontsize=13,
+        color=PLOT_NOTE_C,
+        ha="left",
+        va="center",
+    )
+    ax = fig.add_axes((left, fy(top_in + cells_in), right - left, cells_in / height))
+    renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
+    n = len(SCORE_ROWS)
+    # The limits first: fit_in_cell measures a cell in display space.
+    ax.set_xlim(0, len(cols))
+    ax.set_ylim(0, n)
+    for x, o in enumerate(cols):
+        for i, (system, _, _) in enumerate(SCORE_ROWS):
+            y = n - 1 - i
+            vals = o["values"].get(system)
+            if not vals:
+                ax.add_patch(
+                    Rectangle(
+                        (x, y), 1, 1, facecolor=SCORE_MISSING, edgecolor="white", lw=1.5
+                    )
+                )
+                ax.text(
+                    x + 0.5,
+                    y + 0.5,
+                    "—",
+                    ha="center",
+                    va="center",
+                    fontsize=SCORE_VALUE_PT,
+                    color="#999999",
+                )
+                continue
+            v = gmean(vals) or 1.0
+            color, dark = score_color(v)
+            ink = "white" if dark else PLOT_INK
+            ax.add_patch(
+                Rectangle((x, y), 1, 1, facecolor=color, edgecolor="white", lw=1.5)
+            )
+            tagged = system == "mlx" and third(o) == "llamacpp"
+            ax.text(
+                x + 0.5,
+                y + (0.62 if tagged else 0.5),
+                column_value(v),
+                ha="center",
+                va="center",
+                fontsize=SCORE_VALUE_PT,
+                fontweight="bold",
+                color=ink,
+            )
+            if tagged:
+                ax.add_patch(
+                    Rectangle(
+                        (x + SCORE_INSET, y + SCORE_INSET),
+                        1 - 2 * SCORE_INSET,
+                        1 - 2 * SCORE_INSET,
+                        facecolor="none",
+                        edgecolor=LLAMACPP_C,
+                        lw=SCORE_OUTLINE_PT,
+                        # Above the neighbouring cells' white edges.
+                        zorder=3,
+                    )
+                )
+                fit_in_cell(ax, renderer, x, y + 0.27, "llama.cpp", ink)
+    for a, b, header in blocks:
+        if a:
+            ax.axvline(a, color=PLOT_INK, lw=1.2)
+        ax.text(
+            (a + b) / 2,
+            n + 0.12,
+            header,
+            ha="center",
+            va="bottom",
+            fontsize=12,
+            fontweight="bold",
+            color=PLOT_INK,
+        )
+    ax.set_yticks([n - 1 - i + 0.5 for i in range(n)])
+    ax.set_yticklabels([name for _, name, _ in SCORE_ROWS], fontsize=11.5)
+    for label, (_, _, color) in zip(ax.get_yticklabels(), SCORE_ROWS, strict=True):
+        label.set_color(color)
+        label.set_fontweight("bold")
+    ax.set_xticks([x + 0.5 for x in range(len(cols))])
+    ax.set_xticklabels(
+        [o["kernel"] + (" †" if o["mlx_as"] == "mx.compile" else "") for o in cols],
+        rotation=45,
+        ha="right",
+        rotation_mode="anchor",
+        fontsize=10,
+        color=PLOT_INK,
+    )
+    ax.tick_params(length=0)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    score_key(fig, fy(0.36))
+    for j, line in enumerate(footnote):
+        fig.text(
+            0.054,
+            fy(height - 0.22 - note_in * (len(footnote) - 1 - j)),
+            line,
+            fontsize=10,
+            color=PLOT_NOTE_C,
+            ha="left",
+            va="center",
+        )
+    return save(fig, out, "plot1_operators.png")
+
+
+def fit_in_cell(
+    ax: Axes, renderer: RendererBase, x: int, y: float, text: str, ink: str
+) -> Text:
+    """``text`` centered in cell column ``x`` at height ``y``, at the largest
+    size from 7 pt down that leaves 2 px either side of it inside the cell's
+    outline (``SCORE_INSET``, ``SCORE_OUTLINE_PT``)."""
+    cell = ax.transData.transform((x + 1, 0))[0] - ax.transData.transform((x, 0))[0]
+    line = SCORE_OUTLINE_PT * ax.figure.dpi / 72
+    room = cell * (1 - 2 * SCORE_INSET) - 2 * line - 4
+    label = ax.text(x + 0.5, y, text, ha="center", va="center", color=ink, zorder=4)
+    for size in (7.0, 6.5, 6.0, 5.5, 5.0):
+        label.set_fontsize(size)
+        if label.get_window_extent(renderer).width <= room:
+            break
+    return label
+
+
+def score_key(fig: Figure, y: float) -> None:
+    """The cell colors' key, top right: the colors at 0.5x to 16x."""
+    stops = (SCORE_SLOW, 0.71, 1.0, 2.0, 4.0, 8.0, SCORE_FAST)
+    key = fig.add_axes((0.72, y, 0.265, 0.13 / fig.get_figheight()))
+    for i, v in enumerate(stops):
+        key.add_patch(
+            Rectangle((i, 0), 1, 1, facecolor=score_color(v)[0], edgecolor="white")
+        )
+        key.text(
+            i + 0.5,
+            -0.25,
+            f"{v:g}×",
+            ha="center",
+            va="top",
+            fontsize=8.5,
+            color=PLOT_NOTE_C,
+        )
+    key.set_xlim(0, len(stops))
+    key.set_ylim(0, 1)
+    key.axis("off")
 
 
 def extent(text: Text, renderer: RendererBase) -> Bbox:
@@ -1093,10 +1451,10 @@ T4_LABEL_NAME = {
 }
 # The figure's colors: Transformers + Helion blue, llama.cpp orange, mlx-lm
 # purple (each row's header in its engine's color), text in a dark slate.
-T4_ENGINE_C = {"llamacpp": "#c47a3a", "mlxlm": "#8a5aad"}
-T4_HELION_C = "#3a6bc5"
-T4_INK = "#1c2b3a"
-T4_NOTE_C = "#5a6470"
+T4_ENGINE_C = {"llamacpp": LLAMACPP_C, "mlxlm": MLX_C}
+T4_HELION_C = HELION_C
+T4_INK = PLOT_INK
+T4_NOTE_C = PLOT_NOTE_C
 T4_FOOTNOTE = (
     (
         "Decode: time per generated token.  Verify: one forward pass over new "
@@ -2187,9 +2545,10 @@ def header_lines(
             "on each plot). Latency per call is the headline (from the Python call "
             "until the GPU finishes that call's work; Plot 3: wall time per call; "
             "Plot 4: time per prompt or generated token), with GPU time per call in "
-            "parentheses where it was measured. Plot 1 gives each system its own "
-            "color; Plots 2 and 3 draw the headline dark and GPU time light; red "
-            "marks Helion slower than the baseline."
+            "parentheses where it was measured. Plot 1 prints every speedup in a "
+            "cell, green where the system is faster than torch eager and red where "
+            "it is slower; Plots 2 and 3 draw the headline dark and GPU time light, "
+            "red marking Helion slower than the baseline."
         ),
         "",
     ]
@@ -2309,10 +2668,20 @@ def q6k_kernels(baseline: str) -> str:
     )
 
 
-def mlx_meaning(ops: list[dict[str, Any]]) -> str:
-    """What MLX is on an operator chart, from how its rows took it."""
+def q6k_footnote(baseline: str) -> str:
+    """The Q6_K kernels ``reduce.q6k_baseline`` named, as Plot 1's footnote
+    writes them ("llama.cpp b13311's Q6_K kernels")."""
+    return q6k_kernels(baseline).replace("kernels", "Q6_K kernels", 1)
+
+
+def mlx_meaning(ops: list[dict[str, Any]], dagger: bool = False) -> str:
+    """What MLX is on an operator chart, from how its rows took it (with
+    ``dagger``, the chains are named as marked with a dagger)."""
     took = {o["mlx_as"] for o in ops}
-    parts = ["its hand-written kernel where it has one"]
+    parts = ["its hand-written kernel where it has one"] if "MLX" in took else []
+    composed = sorted(o["kernel"] for o in ops if o["mlx_as"] == MLX_OPS)
+    if composed:
+        parts.append(f"its composed ops for {' and '.join(composed)}")
     for baseline in (Q6K_B13311, Q6K_PORT, Q6K_MIXED):
         if baseline in took:
             parts.append(f"{q6k_kernels(baseline)} for Q6_K")
@@ -2321,11 +2690,63 @@ def mlx_meaning(ops: list[dict[str, Any]]) -> str:
     if "MLX composed ops" in took:
         parts.append("its composed ops for RoPE (no mx.fast.rope timing from Track 2)")
     if "mx.compile" in took:
-        parts.append("its composed ops under mx.compile for the fused chains")
+        parts.append(
+            "its composed ops under mx.compile for the fused chains"
+            + (" (†)" if dagger else "")
+        )
+    if not parts:
+        return ""
     listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1])
     if len(parts) > 1:
         listed += (", and " if len(parts) > 2 else " and ") + parts[-1]
     return listed
+
+
+def operator_gpu_table(ops: list[dict[str, Any]]) -> str:
+    """Plot 1's systems by GPU time: per operator (by Helion's value), each
+    system's geomean speedup over torch eager, with its shape count where it
+    timed fewer than the operator's shapes, or why it has none."""
+    body = []
+    for o in sorted(ops, key=lambda o: -(gmean(o["values"].get("helion") or []) or 0)):
+        cells = [o["kernel"], str(o["shapes"])]
+        for system in ("helion", "torch_compile", "mlx"):
+            vals = o["values"].get(system)
+            cells.append(
+                f"{fx(gmean(vals))}"
+                + (f" ({len(vals)})" if len(vals) < o["shapes"] else "")
+                if vals
+                else f"– ({o['why'].get(system) or 'no timing'})"
+            )
+        body.append(cells)
+    return table(
+        [
+            "operator",
+            "shapes",
+            "Helion",
+            "torch.compile",
+            "MLX (q6k_matmul: llama.cpp)",
+        ],
+        body,
+    )
+
+
+def mlx_row(ops: list[dict[str, Any]]) -> str:
+    """What Plot 1's MLX row is, from how its cells took MLX, as one or two
+    sentences: MLX's arms (the chains marked †), and q6k_matmul's third
+    cell, llama.cpp's; empty when no cell has an MLX value."""
+    drawn = [o for o in ops if o["values"].get("mlx")]
+    meaning = mlx_meaning([o for o in drawn if o["kernel"] != "q6k_matmul"], True)
+    q6k = next((o for o in drawn if o["kernel"] == "q6k_matmul"), None)
+    return " ".join(
+        part
+        for part in (
+            f"MLX: {meaning}." if meaning else "",
+            f"q6k_matmul's third cell (orange outline): {q6k_footnote(q6k['mlx_as'])}."
+            if q6k
+            else "",
+        )
+        if part
+    )
 
 
 def eager_losses(rdir: Path) -> list[dict[str, Any]]:
@@ -2523,7 +2944,6 @@ def plots_section(
         wrong = [
             o["kernel"] for o in ops if o["why"].get("torch_compile") == "wrong results"
         ]
-        drawn = [o for o in ops if o["values"].get("mlx")]
         bullets(
             [
                 (
@@ -2531,9 +2951,9 @@ def plots_section(
                     + ", ".join(f"{k} {fx(v)}" for k, v in quantized)
                     + " for Helion) PyTorch has no MPS kernel for the format, so "
                     "eager dequantizes the whole weight on every call and then "
-                    "multiplies. These bars measure that, not kernel quality alone"
+                    "multiplies. These values measure that, not kernel quality alone"
                     + (
-                        f"; Plot 1's {len(lead)} largest Helion bars are "
+                        f"; Plot 1's {len(lead)} largest Helion values are "
                         f"{', '.join(lead)}."
                         if len(lead) > 1
                         else "."
@@ -2565,16 +2985,14 @@ def plots_section(
                 " ".join(
                     part
                     for part in (
-                        f"MLX's bars are {mlx_meaning(drawn)} (bracketed on the chart)."
-                        if drawn
-                        else None,
+                        mlx_row(ops),
                         (
-                            "Its RoPE baseline, mx.fast.rope, was timed only in the "
-                            "fragments track, never against torch eager, so the MLX "
-                            "RoPE bar is left out"
+                            "Its RoPE baseline, mx.fast.rope, was not timed against "
+                            "torch eager, so the MLX RoPE cell is grey"
                             + (
-                                f"; there Helion runs at {fx(fast['lat'])} "
-                                f"({fx(fast['gpu'])}) against mx.fast.rope"
+                                "; the fragments track timed it, and there Helion "
+                                f"runs at {fx(fast['lat'])} ({fx(fast['gpu'])}) "
+                                "against mx.fast.rope"
                                 if fast
                                 else ""
                             )
@@ -2587,7 +3005,10 @@ def plots_section(
                         f"torch.compile returns wrong results on {', '.join(wrong)}."
                         if wrong
                         else None,
-                        "By GPU time, and against MLX: Appendix.",
+                        (
+                            "By GPU time: the table above and Plot 1 by GPU time in "
+                            "the Appendix; against MLX: the Appendix."
+                        ),
                     )
                     if part
                 ),
@@ -2964,7 +3385,7 @@ def figure_tables(
                 }.get(q6k, "llama.cpp Q6_K kernels (b13311 and ExecuTorch port)")
             if k in HANDWRITTEN:
                 return "MLX hand-written kernel"
-            if k in CHAINS or k == "rope":
+            if k in CHAINS or k in COMPOSED or k == "rope":
                 return "MLX composed ops"
             return b
 
@@ -3604,10 +4025,16 @@ def write_md(
     A("")
     A(machine_table(pins, red.get("roof"), q6k_baseline(rows)))
     A("")
-    if charts.get("plot1_gpu"):
+    if data.get("ops_gpu"):
         A("### Plot 1 by GPU time")
         A("")
-        A(f"![Plot 1 by GPU time]({charts['plot1_gpu']})")
+        A(
+            "Plot 1's comparison by GPU time per call: each system's speedup over "
+            "torch eager, geometric mean over the shapes it timed (its count in "
+            "parentheses where it is not every shape of the operator)."
+        )
+        A("")
+        A(operator_gpu_table(data["ops_gpu"]))
         A("")
     lines += mlx_operator_lines(
         charts, data["ops_mlx"], data["mlx_suite"], data.get("rope_accuracy")
@@ -3854,6 +4281,7 @@ def main(argv: list[str] | None = None) -> None:
     data = {
         "ops": ops,
         "op_suite": operator_suite(ops, ops_gpu, "torch_eager"),
+        "ops_gpu": ops_gpu,
         "losses": eager_losses(args.reduced),
         "ops_mlx": ops_mlx,
         "mlx_suite": operator_suite(ops_mlx, ops_mlx_gpu),
@@ -3862,12 +4290,7 @@ def main(argv: list[str] | None = None) -> None:
         "graphs": inductor_graphs(t3, args.t3.parent / "t3_graphs.csv" if t3 else None),
     }
     charts = {
-        "plot1": plot_operators(
-            ops, args.out, chip, LAT, "plot1_operators.png", "torch_eager"
-        ),
-        "plot1_gpu": plot_operators(
-            ops_gpu, args.out, chip, GPU, "plot1_operators_gpu.png", "torch_eager"
-        ),
+        "plot1": plot_operator_scorecard(ops, data["op_suite"], args.out, chip),
         "mlx_ops": plot_operators(ops_mlx, args.out, chip, LAT, "operators_vs_mlx.png"),
         "mlx_ops_gpu": plot_operators(
             ops_mlx_gpu, args.out, chip, GPU, "operators_vs_mlx_gpu.png"

@@ -73,12 +73,14 @@ HANDWRITTEN = (
     "rms_norm",
     "welford",
     "qmv_affine4",
-    "cross_entropy",
     "gemm",
     "softmax",
     "layer_norm",
-    "grouped_gemm",
 )
+# Operators whose MLX arm is MLX's composed library ops, not one kernel and not
+# a chain mx.compile fuses: grouped_gemm (concatenate, then one matmul) and
+# cross_entropy (mlx.nn.losses.cross_entropy), 5 kernels per call each.
+COMPOSED = ("grouped_gemm", "cross_entropy")
 # Operators MLX writes as composed ops (no single hand-written kernel).
 CHAINS = (
     "jsd",
@@ -803,7 +805,7 @@ def main(argv: list[str] | None = None) -> None:
     write_csv(out / "t2_cells.csv", t2)
     (out / "columns.md").write_text(COLUMNS_MD)
 
-    legacy = dict.fromkeys(HANDWRITTEN + CHAINS + ("rope",), "mlx")
+    legacy = dict.fromkeys(HANDWRITTEN + COMPOSED + CHAINS + ("rope",), "mlx")
     compiled = {**legacy, **dict.fromkeys(CHAINS, "mlx_compile")}
     # RoPE against mx.fast.rope, per metric, from one source: Track 1's own
     # rope rows whose MLX arm is mx.fast.rope (records from manifest llm-4

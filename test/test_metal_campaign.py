@@ -973,7 +973,6 @@ class TestReport(unittest.TestCase):
             "### How to read the numbers",
             "### How the numbers were taken",
             "### Machine and software",
-            "### Plot 1 by GPU time",
             "### Operators against MLX\n",
             "### Operators against MLX, both mappings (the draft's Figure 4)",
             "### Helion against every baseline\n",
@@ -985,6 +984,14 @@ class TestReport(unittest.TestCase):
             self.assertIn(sub, appendix)
         self.assertIn("TRACK 3 DETAILS", appendix)
         self.assertNotIn("### Transformers + Helion details", appendix)
+        # Plot 1 is latency only; by GPU time it is a table in the appendix.
+        self.assertIn("### Plot 1 by GPU time", appendix)
+        self.assertIn(
+            "| operator | shapes | Helion | torch.compile | MLX (q6k_matmul: "
+            "llama.cpp) |",
+            appendix,
+        )
+        self.assertIn("By GPU time: the table above and Plot 1 by GPU time", plots)
         # The chart against MLX, with its own table.
         self.assertIn("| Helion | 1.59x | 2/3 | 1.59x |", appendix)
         self.assertIn("below 1.00x: none.", appendix)
@@ -1017,6 +1024,141 @@ class TestReport(unittest.TestCase):
         self.assertIsNone(report.machine_short({"chassis": "unknown machine"}))
         cpu_only = {**m5, "soc": "Apple M1; 8 CPU cores)"}
         self.assertIn("Apple M1, 64 GB", report.machine_short(cpu_only) or "")
+
+
+@unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")
+class TestPlot1(unittest.TestCase):
+    def test_plot1_scorecard(self) -> None:
+        from benchmarks.metal.campaign import report
+        import matplotlib
+        import matplotlib.pyplot as plt
+
+        def op(kernel: str, mlx_as: str, why: dict, **values: float) -> dict:
+            return {
+                "kernel": kernel,
+                "mlx_as": mlx_as,
+                "shapes": 1,
+                "values": {k: [v] for k, v in values.items()},
+                "why": why,
+            }
+
+        ops = [
+            op(
+                "q6k_matmul",
+                report.Q6K_B13311,
+                {},
+                helion=89.92,
+                torch_compile=11.57,
+                mlx=38.39,
+            ),
+            op(
+                "int4_gemm",
+                "MLX",
+                {"torch_compile": "wrong results"},
+                helion=3.83,
+                mlx=3.59,
+            ),
+            op("jsd", "mx.compile", {}, helion=14.13, torch_compile=14.03, mlx=6.87),
+            op(
+                "rope",
+                "MLX",
+                {"mlx": report.ROPE_NOT_TIMED},
+                helion=3.95,
+                torch_compile=3.29,
+            ),
+            op(
+                "cross_entropy",
+                report.MLX_OPS,
+                {},
+                helion=2.42,
+                torch_compile=2.34,
+                mlx=2.44,
+            ),
+            op("layer_norm-bwd", "MLX", {}, helion=1.47, torch_compile=0.48, mlx=0.84),
+        ]
+        suite = {"helion": {"wins": 155, "n": 165}}
+        figs = []
+
+        def keep(fig: object, out: Path, name: str) -> str:
+            figs.append(fig)
+            return name
+
+        with patch.object(report, "save", keep):
+            name = report.plot_operator_scorecard(ops, suite, Path("."), "Apple M5 Max")
+        self.assertEqual(name, "plot1_operators.png")
+        (fig,) = figs
+        self.addCleanup(plt.close, fig)
+        # One color per system, Plot 4's for Helion, MLX and llama.cpp.
+        self.assertEqual(report.T4_HELION_C, report.HELION_C)
+        self.assertEqual(
+            report.T4_ENGINE_C, {"llamacpp": report.LLAMACPP_C, "mlxlm": report.MLX_C}
+        )
+        ax = fig.axes[0]
+        # Families left to right, sorted by Helion within each; chains marked †.
+        self.assertEqual(
+            [t.get_text() for t in ax.get_xticklabels()],
+            [
+                "q6k_matmul",
+                "int4_gemm",
+                "jsd †",
+                "rope",
+                "cross_entropy",
+                "layer_norm-bwd",
+            ],
+        )
+        rows = ax.get_yticklabels()
+        self.assertEqual(
+            [t.get_text() for t in rows], ["Helion", "torch.compile\n(Inductor)", "MLX"]
+        )
+        self.assertEqual(
+            [matplotlib.colors.to_hex(t.get_color()) for t in rows],
+            [report.HELION_C, report.INDUCTOR_C, report.MLX_C],
+        )
+        # Every cell prints its value, two decimals below 10x; missing ones a
+        # grey dash.
+        texts = [t.get_text() for t in ax.texts]
+        for value in ("89.9×", "11.6×", "38.4×", "2.42×", "2.44×", "0.48×", "1.47×"):
+            self.assertIn(value, texts)
+        self.assertEqual(texts.count("—"), 2)
+        # The cell colors: white at 1x, green faster, red slower, saturating.
+        self.assertEqual(report.score_color(1.0)[0], (1.0, 1.0, 1.0))
+        self.assertEqual(
+            matplotlib.colors.to_hex(report.score_color(32.0)[0]), report.SCORE_GREEN
+        )
+        self.assertEqual(
+            matplotlib.colors.to_hex(report.score_color(0.25)[0]), report.SCORE_RED
+        )
+        self.assertTrue(report.score_color(89.9)[1])
+        self.assertFalse(report.score_color(1.1)[1])
+        # q6k_matmul's third cell: an orange outline with a llama.cpp tag that
+        # fits inside it.
+        renderer = fig.canvas.get_renderer()
+        (tag,) = [t for t in ax.texts if t.get_text() == "llama.cpp"]
+        outlines = [
+            p
+            for p in ax.patches
+            if matplotlib.colors.to_hex(p.get_edgecolor()) == report.LLAMACPP_C
+        ]
+        self.assertEqual(len(outlines), 1)
+        box = outlines[0].get_window_extent(renderer)
+        tag_box = tag.get_window_extent(renderer)
+        self.assertTrue(box.x0 < tag_box.x0 and tag_box.x1 < box.x1)
+        # The text from the data.
+        notes = " ".join(t.get_text() for t in fig.texts)
+        self.assertIn("Helion faster than torch eager on 155 of 165 shapes", notes)
+        self.assertIn("its composed ops for cross_entropy", notes)
+        self.assertIn("mx.compile for the fused chains (†)", notes)
+        self.assertNotIn("mx.fast.rope for RoPE", notes)
+        self.assertIn(
+            "q6k_matmul's third cell (orange outline): llama.cpp b13311's Q6_K kernels.",
+            notes,
+        )
+        self.assertIn("int4_gemm, q6k_matmul: torch eager and torch.compile run", notes)
+        self.assertIn("torch.compile on int4_gemm (wrong results)", notes)
+        # Footnote lines fit the figure.
+        width = fig.get_window_extent(renderer).width
+        for t in fig.texts:
+            self.assertLess(t.get_window_extent(renderer).x1, width, t.get_text())
 
 
 @unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")
