@@ -189,8 +189,8 @@ def _baseline_unless_tpu(fn: Callable[..., Any]) -> Callable[..., Any] | None:
 # fast_math: the CuTe flash backend offers its polynomial (degree-2) exp2
 # packets, an approximation of ex2.approx, only under this setting; the Triton
 # backend takes the approximate divide (fast_dividef, div.approx.ftz.f32) for
-# the output normalization and Inductor's use_fast_math (torch.exp lowers to
-# the flush-to-zero tl.math.exp; exp2 keeps libdevice).
+# the output normalization, and torch.exp / torch.exp2 lower to fast_expf /
+# tl.exp2 (flush-to-zero on NVIDIA and AMD GPUs) instead of libdevice.
 @helion.kernel(
     # Static shapes provides a speedup for attention
     static_shapes=True,
