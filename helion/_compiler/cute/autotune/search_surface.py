@@ -302,6 +302,7 @@ from .flash_surface import fingerprint_extra
 from .flash_surface import pdl_searched
 from .flash_surface import prepare_config_generation_overrides
 from .flash_surface import prepare_override_normalization
+from .heuristic_search_policy import CUTE_HEURISTIC_POLICY
 from .heuristics.cute_fragment_topk_network import active_network_roots
 from .indexed_row_epilogue import reusable_row_axes
 from .indexed_row_epilogue import supports_row_epilogue
@@ -345,6 +346,7 @@ if TYPE_CHECKING:
     from ....autotuner.config_spec import ConfigSpec
     from ....autotuner.config_spec import MatmulFact
     from ....autotuner.config_spec import MemoryOpFact
+    from ....autotuner.heuristic_policy import HeuristicPolicy
     from ....runtime.config import Config
     from ...device_ir import DeviceIR
     from ..loop_nesting import TileLoopPath
@@ -9136,6 +9138,9 @@ class CuteSearchSurface(BackendSearchSurface):
         if key == "num_threads" and not config_spec.target_device_capability:
             return "CuTe requires CUDA target"
         return None
+
+    def heuristic_search_policy(self, config_spec: ConfigSpec) -> HeuristicPolicy:
+        return CUTE_HEURISTIC_POLICY
 
     def eviction_policy_search_choices(
         self, config_spec: ConfigSpec, choices: Sequence[str]
