@@ -4730,7 +4730,13 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         n = len(spec.block_sizes)
         specs = [cast("BlockSizeSpec", spec.block_sizes[i]) for i in range(n)]
         # Positions whose block-id is a contiguous (stride-1) axis for some full-extent op.
-        contig_pos = [i for i in range(n) if specs[i].block_id in contig_block_ids]
+        # Ignore unit-extent axes (max_size <= 1): they never step in memory and cannot
+        # create a coalescing conflict with another stride-1 axis.
+        contig_pos = [
+            i
+            for i in range(n)
+            if specs[i].block_id in contig_block_ids and specs[i].max_size > 1
+        ]
         if len(contig_pos) >= 2:
             return cls._balanced_block_sizes(specs, contig_pos, balance_cap)
         block = [1] * n
