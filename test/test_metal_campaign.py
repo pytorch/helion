@@ -761,6 +761,45 @@ class TestReduce(unittest.TestCase):
         self.assertIn("in place of an ok record", problems[0])
         rope16 = write("rope16", {**new, "dtype": "float16"})
         self.assertIn("another workload", join(write("main8", new), rope16)[2][0])
+        # The arms llm-6 changed: rms_norm's and the 4-bit operators' torch
+        # arms, qk_norm_rope's MLX. Re-timing some of an operator's cells on
+        # llm-6 is refused, all of them joins.
+        llm6 = "nightly-17-v4+mlx-compile+llm-6"
+        for kernel, system in (
+            ("rms_norm", "torch"),
+            ("qk_norm_rope", "MLX"),
+            ("int4_gemm", "torch"),
+            ("qmm_affine4", "torch"),
+            ("qmv_affine4", "torch"),
+        ):
+            with self.subTest(kernel=kernel):
+                cells = [
+                    {
+                        **_record(f"{kernel}:{i}", f"({i}, 8)", {}, 2.0),
+                        "manifest_version": "nightly-17-v4+mlx-compile+llm-5",
+                        "dtype": "float16",
+                    }
+                    for i in (0, 1)
+                ]
+                old_run = write(f"{kernel}_old", *cells)
+                retimed = [{**c, "manifest_version": llm6} for c in cells]
+                some = write(f"{kernel}_some", retimed[0])
+                problems = join(old_run, some)[2]
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f"{kernel} would time two {system} arms", problems[0])
+                self.assertEqual(join(old_run, write(f"{kernel}_all", *retimed))[2], [])
+                # Their dtype did not change at llm-6: re-timing them all at
+                # another one is refused.
+                bf16 = [{**c, "dtype": "bfloat16"} for c in retimed]
+                problems = join(old_run, write(f"{kernel}_bf16", *bf16))[2]
+                self.assertIn("another workload", problems[0])
+                # A single run with both arms (a retry pass with later code)
+                # is refused too.
+                mixed = write(f"{kernel}_mixed", cells[0], retimed[1])
+                problems = join(mixed)[2]
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f"{kernel} would time two {system} arms", problems[0])
+                self.assertIn("two suite definitions", problems[0])
 
     def test_rope_comes_from_track1_once_it_times_mx_fast_rope(self) -> None:
         # Track 1's rope cell runs 2x MLX's arm, Track 2's rope_fast cell 1.25x
@@ -1226,6 +1265,22 @@ class TestPlot1(unittest.TestCase):
                 },
             },
         )
+        # A cell whose kernel names are only the tracer's placeholders (a
+        # dispatch it could not name: "?", or "pso:..." for a pipeline it did
+        # not see created) and blits recorded no kernel names: it does not
+        # count as dequantizing.
+        tmp2 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp2, ignore_errors=True)
+        (tmp2 / "t1_cells.csv").write_text(
+            "cell,kernel,status,supplementary,torch_eager_kernels,"
+            "torch_compile_kernels,torch_eager_issue,torch_compile_issue\n"
+            "qmm_affine4:0,qmm_affine4,ok,False,pso:?x1,?x2;pso:?x1,2.0,2.0\n"
+            "qmm_affine4:1,qmm_affine4,ok,False,pso:?x1;int4pack_mm_x1,gemm_x1,2.0,2.0\n"
+            "qmm_affine4:2,qmm_affine4,ok,False,pso:?x1;|copyx1,|fillx1,2.0,2.0\n"
+        )
+        placeholders = report.pytorch_int4(tmp2)
+        self.assertEqual(placeholders["torch_eager"]["qmm_affine4"], n(3, 1, 2))
+        self.assertEqual(placeholders["torch_compile"]["qmm_affine4"], n(3, 0, 2))
         line = report.quantized_line(
             ["int4_gemm", "q6k_matmul", "qmm_affine4", "qmv_affine4"], int4
         )
@@ -1247,8 +1302,8 @@ class TestPlot1(unittest.TestCase):
             ),
             (
                 "qmv_affine4: torch eager runs PyTorch's int4 MPS kernel "
-                "(_weight_int4pack_mm) on 1 of 2 shapes, recorded no dispatches on 1 of "
-                "2 shapes; torch.compile dequantizes the whole weight on every call."
+                "(_weight_int4pack_mm) on 1 of 2 shapes, recorded no kernel names on 1 "
+                "of 2 shapes; torch.compile dequantizes the whole weight on every call."
             ),
         ):
             self.assertIn(sentence, line)

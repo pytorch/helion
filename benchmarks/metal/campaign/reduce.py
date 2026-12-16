@@ -480,16 +480,18 @@ def join_reruns(
     - a re-timed cell the main run lacks, or that is another workload (a
       manifest change moved or changed it): another label or parameters than
       the cell's latest accepted record that names them, or another dtype
-      than the cell's accepted records on the same arm (``arm_of``: a
-      ``VERSIONED_ARMS`` operator's change of arm may change its dtype, as
+      than the cell's accepted records (``dtype_arm``: on the same arm for an
+      operator of ``DTYPE_CHANGED``, whose change of arm changed its dtype, as
       q6k_matmul's float16 became float32 with llama.cpp b13311 at llm-5); a
       record from a worker that died before building its workload names
       none, and is not compared;
     - a re-timed cell that did not finish ok in place of one that did;
     - an operator with an ok suite cell re-timed, left with ok suite cells
-      on two MLX arms (``VERSIONED_ARMS``) or at two dtypes, some re-timed on
-      a later manifest and the rest not: its value would come from some of
-      its shapes, or merge two baselines or workloads."""
+      on two arms of a system (``VERSIONED_ARMS``) or at two dtypes, some
+      re-timed on a later manifest and the rest not: its value would come
+      from some of its shapes, or merge two baselines or workloads. The
+      operators whose arms llm-6 changed are checked so in any run, joined
+      or not."""
     joined = {r["cell"]: r for r in rows}
     # What each cell times: the latest accepted record that names its
     # workload (the main run's, or a re-run's that passed against it), and
@@ -497,7 +499,7 @@ def join_reruns(
     # before building its workload is neither, so every re-timing is
     # compared with a workload.
     named = {r["cell"]: r for r in rows if r["label"]}
-    dtypes = {(r["cell"], arm_of(r)): r.get("dtype") for r in rows if r["label"]}
+    dtypes = {(r["cell"], dtype_arm(r)): r.get("dtype") for r in rows if r["label"]}
     problems = []
     dirs: list[Path] = []
     gave: dict[str, int] = {}
@@ -522,7 +524,7 @@ def join_reruns(
                 problems.append(f"{r['cell']} in {d} is no cell of the main run")
                 continue
             ref = named.get(r["cell"])
-            arm = (r["cell"], arm_of(r))
+            arm = (r["cell"], dtype_arm(r))
             if (
                 r["label"]
                 and ref is not None
@@ -554,7 +556,10 @@ def join_reruns(
         for r in out
         if r.get("run_dir") and not r["supplementary"] and r["status"] == "ok"
     }
-    for kernel in sorted(retimed):
+    # The llm-6 operators are checked in a single run too: a retry pass with
+    # later code (the supervisor's --only-retry) re-times some of their cells.
+    llm6 = {k for k, arm in VERSIONED_ARMS.items() if arm is from_llm6}
+    for kernel in sorted(retimed | llm6):
         cells = [
             r
             for r in out
@@ -562,15 +567,25 @@ def join_reruns(
         ]
         pairs = {(arm_of(r), r.get("dtype")) for r in cells}
         if len(pairs) > 1:
-            what = "two MLX arms" if len({a for a, _ in pairs}) > 1 else "two dtypes"
+            what = (
+                f"two {ARM_SYSTEMS.get(kernel, 'MLX')} arms"
+                if len({a for a, _ in pairs}) > 1
+                else "two dtypes"
+            )
             later = [r["cell"] for r in cells if r.get("run_dir")]
             problems.append(
-                f"{kernel} would time {what}: {len(later)} of its {len(cells)} "
-                f"cells are re-timed ({', '.join(later)})"
+                f"{kernel} would time {what}: "
                 + (
-                    " on another manifest than the rest; re-time all of them"
-                    if len(later) < len(cells)
-                    else "; re-time them on one manifest"
+                    f"{len(later)} of its {len(cells)} cells are re-timed "
+                    f"({', '.join(later)})"
+                    + (
+                        " on another manifest than the rest; re-time all of them"
+                        if len(later) < len(cells)
+                        else "; re-time them on one manifest"
+                    )
+                    if later
+                    else f"its {len(cells)} cells come from two suite definitions; "
+                    "re-time all of them on one"
                 )
             )
     given = [
@@ -590,8 +605,21 @@ def join_reruns(
     return out, given, problems
 
 
+#: Operators a later manifest moved to another dtype together with an arm
+#: change (q6k_matmul's float16 became float32 with llama.cpp b13311 at
+#: llm-5): ``join_reruns`` compares their dtype within an arm, every other
+#: operator's across its arms.
+DTYPE_CHANGED = ("q6k_matmul",)
+
+
+def dtype_arm(r: dict[str, Any]) -> bool | None:
+    """The arm within which ``join_reruns`` compares a record's dtype: its
+    arm for an operator of ``DTYPE_CHANGED``, else one (None)."""
+    return arm_of(r) if r["kernel"] in DTYPE_CHANGED else None
+
+
 def arm_of(r: dict[str, Any]) -> bool | None:
-    """A record's MLX arm for ``join_reruns``' dtype check: for a
+    """A record's arm for ``join_reruns``' arm and dtype checks: for a
     ``VERSIONED_ARMS`` operator, whether it is on the later arm; for any
     other operator, one arm (None)."""
     arm = VERSIONED_ARMS.get(r["kernel"])
@@ -644,11 +672,27 @@ Q6K_PORT = "llama.cpp (ExecuTorch port)"
 Q6K_MIXED = "llama.cpp (b13311 and ExecuTorch port)"
 
 
+def llm_version(row: dict[str, Any]) -> int:
+    """The LLM operators' revision of the suite that timed a Track 1 row
+    (``+llm-N`` in its manifest version; 0 for records without one)."""
+    version = re.search(r"(?:^|\+)llm-(\d+)$", row.get("manifest_version") or "")
+    return 0 if version is None else int(version[1])
+
+
 def q6k_b13311(row: dict[str, Any]) -> bool:
     """Whether a Track 1 row comes from manifest llm-5 on, whose q6k_matmul
     MLX arm is llama.cpp b13311's Q6_K kernels."""
-    version = re.search(r"(?:^|\+)llm-(\d+)$", row.get("manifest_version") or "")
-    return version is not None and int(version[1]) >= 5
+    return llm_version(row) >= 5
+
+
+def from_llm6(row: dict[str, Any]) -> bool:
+    """Whether a Track 1 row comes from manifest llm-6 on, whose rms_norm
+    torch arms run ``F.rms_norm`` (eager; torch.compile compiles it), whose
+    qk_norm_rope MLX arm writes its output without a copy, and whose 4-bit
+    operators' torch arms run PyTorch's int4 matmul on its int4pack format at
+    few rows (``ops/_int4pack.takes_kernel``; before, they dequantized the
+    whole weight on every call at every row count)."""
+    return llm_version(row) >= 6
 
 
 def q6k_baseline(rows: list[dict[str, Any]]) -> str:
@@ -670,10 +714,25 @@ def fast_rope(row: dict[str, Any]) -> bool:
     return bool(row.get("manifest_version"))
 
 
-# The operators whose MLX arm a manifest version changed, and what tells the
-# arms apart in a row: q6k_matmul's llama.cpp kernels (b13311 from llm-5 on),
-# rope's mx.fast.rope (from llm-4 on).
-VERSIONED_ARMS = {"q6k_matmul": q6k_b13311, "rope": fast_rope}
+# The operators whose arm of some system a manifest version changed, and what
+# tells the arms apart in a row: q6k_matmul's llama.cpp kernels (b13311 from
+# llm-5 on), rope's mx.fast.rope (from llm-4 on), and from llm-6 on
+# (``from_llm6``) rms_norm's and the 4-bit operators' torch eager and
+# torch.compile, and qk_norm_rope's MLX.
+VERSIONED_ARMS = {
+    "q6k_matmul": q6k_b13311,
+    "rope": fast_rope,
+    "rms_norm": from_llm6,
+    "qk_norm_rope": from_llm6,
+    "int4_gemm": from_llm6,
+    "qmm_affine4": from_llm6,
+    "qmv_affine4": from_llm6,
+}
+# The system whose arm changed, for an operator of ``VERSIONED_ARMS`` whose
+# change is not MLX's.
+ARM_SYSTEMS = dict.fromkeys(
+    ("rms_norm", "int4_gemm", "qmm_affine4", "qmv_affine4"), "torch"
+)
 
 
 def operator_table(

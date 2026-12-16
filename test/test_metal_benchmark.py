@@ -344,6 +344,19 @@ class TestManifest(unittest.TestCase):
             self.assertNotEqual(manifest.manifest_hash(), before)
 
 
+def _int4pack_weight(
+    w_int4: torch.Tensor, scales_and_zeros: torch.Tensor, group: int
+) -> torch.Tensor:
+    """The [N, K] float64 weight that ``torch._weight_int4pack_mm`` reads from
+    its inputs: codes two per byte, code 2i high, dequantized per group as
+    (q - 8) * scale + zero."""
+    q = torch.stack([w_int4 >> 4, w_int4 & 0xF], dim=-1).reshape(w_int4.shape[0], -1)
+    scale, zero = (
+        scales_and_zeros[..., i].double().T.repeat_interleave(group, 1) for i in (0, 1)
+    )
+    return (q.double() - 8) * scale + zero
+
+
 class TestInputs(unittest.TestCase):
     def test_inputs_are_deterministic_and_keep_dtype_and_layout(self) -> None:
         from benchmarks.metal.ops import gemm
@@ -371,6 +384,9 @@ class TestInputs(unittest.TestCase):
         self.assertTrue(
             torch.equal(unpacked.float(), (nibbles.reshape(64, 128).T - 8).float())
         )
+        # torch's int4pack input: (q - 8) * 1 + 0 per group of 64.
+        weight = _int4pack_weight(host["w_int4"], host["scales_and_zeros"], 64)
+        self.assertTrue(torch.equal(weight, unpacked.double().T))
 
     def test_quantized_weights_decode_to_their_codes(self) -> None:
         from benchmarks.metal.ops import q6k_matmul
@@ -393,6 +409,14 @@ class TestInputs(unittest.TestCase):
         halves = host["w"].view(torch.int16).to(torch.int64) & 0xFFFF
         codes16 = (halves[..., None] >> (4 * torch.arange(4))) & 0xF
         self.assertTrue(torch.equal(codes16.reshape(3, 128), codes.reshape(3, 128)))
+        # torch's int4pack input holds the same weights: the same codes, the
+        # same scales, zero = bias + 8 * scale rounded once to fp16.
+        sz = host["scales_and_zeros"]
+        self.assertEqual((sz.shape, sz.dtype), ((2, 3, 2), torch.float16))
+        self.assertTrue(torch.equal(sz[..., 0].T, host["scales"]))
+        weight = _int4pack_weight(host["w_int4"], sz, 64)
+        zero_ulp = torch.finfo(torch.float16).eps * sz[..., 1].double().abs().max()
+        torch.testing.assert_close(weight, expected, rtol=0, atol=float(zero_ulp))
 
         case = Case("q6k_matmul", 0, "", "float32", {"M": 1, "N": 2, "K": 512})
         weight = q6k_matmul.inputs(case, generator(case))["weight"]
@@ -411,6 +435,20 @@ class TestInputs(unittest.TestCase):
 
 
 class TestReference(unittest.TestCase):
+    def test_rms_norm_check_sees_the_weight(self) -> None:
+        """rms_norm's weight is not ones: a provider that drops its multiply
+        fails the strict check."""
+        from benchmarks.metal.ops import rms_norm
+
+        kernel, case = manifest.case("rms_norm", 0)
+        case = dataclasses.replace(case, params={"M": 8, "H": 64})
+        x, weight = rms_norm.inputs(case, generator(case)).values()
+        rtol, atol = kernel.tolerance["float32"]
+        expected = rms_norm.reference(x, weight)
+        self.assertTrue(compare(rms_norm.eager(x, weight), expected, rtol, atol).passed)
+        dropped = rms_norm.eager(x, torch.ones_like(weight))
+        self.assertFalse(compare(dropped, expected, rtol, atol).passed)
+
     def test_hand_computed_values(self) -> None:
         from benchmarks.metal.ops import cross_entropy
         from benchmarks.metal.ops import jsd
@@ -943,7 +981,12 @@ _TINY_ROWS = {
     "rope": [{"hidden": 256, "T": 16}],
     "gemm": [{"M": 32, "N": 16, "K": 64}],
     "grouped_gemm": [{"G": 2, "N": 32}],
-    "int4_gemm": [{"B": 1, "L": 2, "K": 128, "N": 64}],
+    # torch's arms take PyTorch's int4 kernel up to 64 rows, a dequantizing
+    # matmul past them (_int4pack.MAX_ROWS): one row count on each side.
+    "int4_gemm": [
+        {"B": 1, "L": 2, "K": 128, "N": 64},
+        {"B": 1, "L": 96, "K": 128, "N": 64},
+    ],
     "flash_attention": [{"B": 1, "H": 2, "S": 32, "D": 64}],
     "gdn_fwd_h": [{"B": 1, "H": 2, "T": 128, "chunk": 64, "K": 64, "V": 64}],
     "mamba2_chunk_state": [
@@ -952,8 +995,13 @@ _TINY_ROWS = {
     "mamba2_chunk_scan": [
         {"B": 1, "H": 2, "G": 1, "L": 128, "chunk": 64, "P": 16, "N": 16}
     ],
-    # Both of affine_qmm_rounded's operand types: fp32 below 4 rows, fp16 from 4.
-    "qmm_affine4": [{"M": 2, "N": 64, "K": 128}, {"M": 8, "N": 64, "K": 128}],
+    # Both of affine_qmm_rounded's operand types (fp32 below 4 rows, fp16
+    # from 4) and both of torch's routes (int4pack up to 64 rows).
+    "qmm_affine4": [
+        {"M": 2, "N": 64, "K": 128},
+        {"M": 8, "N": 64, "K": 128},
+        {"M": 96, "N": 64, "K": 128},
+    ],
     # Both forms of the provider's kernel (qmm_affine4's): the mat-vec one at
     # 1 row, the product one from 4.
     "qmv_affine4": [{"M": 1, "N": 64, "K": 128}, {"M": 4, "N": 64, "K": 128}],
@@ -1186,7 +1234,9 @@ class TestHarness(unittest.TestCase):
         for m, rounded in ((3, False), (4, True)):
             case = Case("qmm_affine4", 0, "", "float16", {"M": m, "N": 64, "K": 1024})
             args = qmm_affine4.inputs(case, torch.Generator().manual_seed(0))
-            x, w, scales, biases = (args[key].to("mps") for key in args)
+            x, w, scales, biases = (
+                args[key].to("mps") for key in ("x", "w", "scales", "biases")
+            )
             weight = qmm_affine4.dequantize(w, scales, biases, torch.float32)
             products = [x.float() @ weight.T, x.float() @ weight.half().float().T]
             with patch.object(kernel.settings, "autotune_effort", "none"):

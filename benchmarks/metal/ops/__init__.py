@@ -18,6 +18,14 @@ positionally in the order ``inputs`` returns them:
 - ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
   provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
+A module whose torch providers read a weight in PyTorch's own format, which
+an MPS op builds from a host input, also defines ``to_mps(inputs,
+provider)``: given the host inputs on MPS, it returns them with that weight
+converted for torch eager or torch.compile when that provider reads it
+(``providers.mps_inputs`` calls it once per cell and provider, outside
+timing).  The 4-bit operators convert their codes to PyTorch's int4pack
+weight (``_int4pack.py``) for an arm that takes its kernel at the cell's rows.
+
 A module whose kernel in the manifest sets ``op_tolerance`` also defines
 ``tolerance(*inputs)``, the (rtol, atol) every provider is checked at for
 these inputs, and ``extra_gates(*inputs)``, further references named
@@ -34,7 +42,15 @@ returns the gradients directly.  ``HELION_KERNELS`` lists the Helion kernels
 Deliberate differences from the dashboard: forward inputs do not require
 grad (TritonBench's do, which adds autograd bookkeeping to eager calls);
 ``eager`` is the example's baseline rather than TritonBench's (e.g. softmax's
-is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written); the
+is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written),
+except where the example's is not what a PyTorch user runs: rms_norm's is
+``F.rms_norm``, PyTorch's fused RMSNorm, where the example's composes the
+Hugging Face formula of six kernels (and rms_norm's weight is random where
+the dashboard's is ones, so the check sees it), and int4_gemm's is, at few
+rows (``_int4pack.takes_kernel``), ``torch._weight_int4pack_mm``, PyTorch's
+int4 matmul, on the weights in its int4pack format, and past them an unpack
+that Inductor compiles correctly, where the example's unpacks with int8
+shifts on every call; the
 ``helion`` of gemm, layer_norm, rms_norm, rope and softmax calls the
 example's forward kernel itself (``matmul``, ``layer_norm_fwd``,
 ``rms_norm_fwd``, ``rope_fwd``, ``softmax_two_pass``) rather than its

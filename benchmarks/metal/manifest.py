@@ -29,7 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4+mlx-compile+llm-5"
+VERSION = "nightly-17-v4+mlx-compile+llm-6"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
 PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
@@ -338,10 +338,11 @@ LLM_KERNELS: tuple[Kernel, ...] = (
             for m in _DECODE_ROWS
         ),
         dtype="float16",
-        # Outputs reach |20| (fp16 ulp 0.016): fp16-rounded weights (eager)
-        # are off by up to 0.015 at K = 14336; Helion's fp32 operands (up to
-        # 3 rows), 0.008, and its weight rounded once to fp16 from 4 rows, as
-        # MLX's neural-accelerator kernels round it, 0.011.
+        # Outputs reach |20| (fp16 ulp 0.016): at K = 14336 torch's int4pack
+        # matmul (its zero rounded to fp16) is off by up to 0.008 and its
+        # fp16-rounded weights past the kernel's rows by up to 0.015; Helion's
+        # fp32 operands (up to 3 rows), 0.008, and its weight rounded once to
+        # fp16 from 4 rows, as MLX's neural-accelerator kernels round it, 0.011.
         tolerance={"float16": (1e-2, 2e-2)},
         notes="q/o projection, fused gate+up, down projection; M = decode, "
         "draft-verify and prefill rows.",

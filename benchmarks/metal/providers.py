@@ -101,6 +101,22 @@ def torch_call(
     return lambda: torch.autograd.grad(out, wrt, dy, retain_graph=True)
 
 
+def mps_inputs(
+    op: ModuleType, inputs: dict[str, torch.Tensor], provider: str
+) -> dict[str, torch.Tensor]:
+    """``provider``'s inputs (torch eager or torch.compile), from the host
+    inputs on MPS.
+
+    A module whose weight PyTorch holds in a format of its own, which an MPS
+    op builds (``torch._convert_weight_to_int4pack``), defines
+    ``to_mps(inputs, provider)``: it converts that weight once per cell and
+    provider, before timing, as ``to_mlx`` builds MLX's arrays, when the
+    provider reads it.  Helion takes the host inputs on MPS as they are.
+    """
+    to_mps = getattr(op, "to_mps", None)
+    return inputs if to_mps is None else to_mps(inputs, provider)
+
+
 def bind(
     provider: str, op: ModuleType, host: dict[str, torch.Tensor], device: dict
 ) -> Bound:
@@ -121,6 +137,10 @@ def bind(
     if "mps" not in device:
         device["mps"] = {name: t.to("mps") for name, t in host.items()}
     inputs = device["mps"]
+    if provider in ("torch_eager", "torch_compile"):
+        if provider not in device:
+            device[provider] = mps_inputs(op, inputs, provider)
+        inputs = device[provider]
     if provider == "torch_eager":
         return _torch_bound(torch_call(op, op.eager, inputs))
     if provider == "torch_compile":

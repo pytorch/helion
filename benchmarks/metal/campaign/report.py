@@ -457,12 +457,14 @@ OPERATOR_BASES = {
     "torch_eager": ("torch eager", ("helion", "torch_compile", "mlx")),
     "mlx": ("MLX", ("helion", "torch_compile", "torch_eager")),
 }
-# Quantized formats whose eager arm (ops/) dequantizes the whole weight on
-# every call, then multiplies.
+# The quantized formats. q6k_matmul's eager arm (ops/) dequantizes the whole
+# weight on every call, then multiplies: PyTorch has no MPS kernel for Q6_K.
 QUANTIZED = ("q6k_matmul", "qmv_affine4", "qmm_affine4", "int4_gemm")
 # The 4-bit ones. PyTorch has an int4 MPS kernel, _weight_int4pack_mm, with
-# its own packed layout, which these eager arms do not call; a cell that ran
-# it records a kernel named INT4PACK among its dispatches.
+# its own packed layout, which their eager and torch.compile arms call at few
+# rows from manifest llm-6 on (ops/_int4pack.takes_kernel), dequantizing the
+# whole weight past them and at every row count before; a cell that ran it
+# records a kernel named INT4PACK among its dispatches.
 INT4_OPS = ("int4_gemm", "qmm_affine4", "qmv_affine4")
 INT4PACK = "int4pack"
 # What a reader needs about some operators' arms: MLX's on decode_attention
@@ -962,8 +964,10 @@ def dequantizes(
     int4: dict[str, dict[str, dict[str, int]]], system: str, k: str
 ) -> bool:
     """Whether every shape of ``k`` the PyTorch system timed recorded
-    dispatches without PyTorch's int4 kernel (true without counts, as the
-    eager arms in ops/ do)."""
+    dispatches without PyTorch's int4 kernel (true without counts, as
+    q6k_matmul's eager arm in ops/ does, and the 4-bit ones do past
+    ``ops/_int4pack.takes_kernel``'s rows and did at every row count before
+    manifest llm-6)."""
     n = (int4.get(system) or {}).get(k)
     return n is None or (n["timed"] > 0 and n["int4pack"] == 0 and n["unrecorded"] == 0)
 
@@ -999,7 +1003,7 @@ def int4_shapes(int4: dict[str, dict[str, dict[str, int]]], system: str, k: str)
         )
     if n["unrecorded"]:
         parts.append(
-            f"recorded no dispatches on {n['unrecorded']} of {n['timed']} shapes"
+            f"recorded no kernel names on {n['unrecorded']} of {n['timed']} shapes"
         )
     return ", ".join(parts)
 
@@ -1008,7 +1012,8 @@ def pytorch_int4(rdir: Path) -> dict[str, dict[str, dict[str, int]]]:
     """Per PyTorch system (torch eager, torch.compile) and quantized operator,
     the suite shapes the system timed, and of them how many recorded
     PyTorch's int4 MPS kernel (an ``INT4PACK`` kernel) among their dispatches
-    and how many recorded no dispatches."""
+    and how many recorded no kernel names (no dispatches, or only the
+    tracer's placeholders: ``named``)."""
     cells = suite_cells(rdir)
     out: dict[str, dict[str, dict[str, int]]] = {}
     for system in ("torch_eager", "torch_compile"):
@@ -1025,9 +1030,18 @@ def pytorch_int4(rdir: Path) -> dict[str, dict[str, dict[str, int]]]:
             out[system][kernel] = {
                 "timed": len(names),
                 "int4pack": sum(INT4PACK in n for n in names),
-                "unrecorded": sum(not n for n in names),
+                "unrecorded": sum(INT4PACK not in n and not named(n) for n in names),
             }
     return out
+
+
+def named(kernels: str) -> bool:
+    """Whether a ``<system>_kernels`` field names a kernel: an entry that is
+    not the tracer's placeholder for a dispatch it could not name (``?``, or
+    ``pso:...`` for a pipeline it did not see created), nor a blit (``|copy``,
+    ``|fill``)."""
+    names = (entry.rpartition("x")[0] for entry in kernels.split(";") if entry)
+    return any(n != "?" and not n.startswith(("pso:", "|")) for n in names)
 
 
 def regime_figures(rdir: Path) -> dict[str, dict[str, Any]]:

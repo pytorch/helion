@@ -33,8 +33,8 @@ def affine_qmm_rounded(
     rows, ``affine_qmm_t_nax`` or its split-K variant past them), and below
     4 rows its mat-vec kernels keep it in float.  On a GPU without neural
     accelerators (an M4) MLX's 4-16-row kernel (``affine_qmv_mma``) keeps
-    float weights where this kernel rounds them.  Rounding once is still
-    more accurate than eager, which dequantizes in fp16 arithmetic.
+    float weights where this kernel rounds them.  PyTorch's int4 matmul,
+    the eager baseline, keeps float weights too (see qmm_affine4.py).
 
     Below 4 rows the kernel takes ``affine_qmv``'s form, as MLX takes its
     mat-vec kernels there (``affine_qmv_fast`` at 1 row, ``affine_qmv_wide``
