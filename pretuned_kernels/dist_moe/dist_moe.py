@@ -20,10 +20,11 @@ binding.
 
 ``main()`` runs every stored binding of the kernels that have a reference
 (``_dist_moe_ref_*.py``: inputs for a binding's layout and the eager PyTorch
-program of the kernel).  It checks the kernel against the program, then times
-both under CUDA graphs.  The baseline is eager PyTorch, not Dist-MoE's native
-kernels: those and the host code that launches the layer across two ranks are
-Dist-MoE's.
+program of the kernel). It checks each binding against eager PyTorch and
+times it with CUDA graphs. For a skipped recomputation, it checks the
+recorded input, then checks and times the matching active input when one
+is available. Dist-MoE benchmarks the complete layer
+against its native kernels across two ranks.
 """
 
 from __future__ import annotations
@@ -239,20 +240,29 @@ def main(verbose: bool = True) -> dict:
     for row in rows:
         try:
             check(row, device)
+            timed = REFERENCES[row.name].timing_binding(row)
+            if timed is None:
+                if verbose:
+                    print(
+                        f"dist_moe: {row.name} ({row.cell}) has no active timing input"
+                    )
+                continue
+            if timed is not row:
+                check(timed, device)
         except (helion.exc.BackendUnsupported, helion.exc.InvalidConfig) as error:
             print(
                 f"dist_moe: {row.name} ({row.cell}) is declined on this GPU: "
                 f"{type(error).__name__}"
             )
             continue
-        checked.append(row)
+        checked.append(timed)
     rows = checked
     if not referenced:
         return {"skipped": "no kernel of this GPU's bindings has a reference"}
     if not rows:
         return {
-            "skipped": "the backend declines the stored config of each of the "
-            f"{referenced} bindings that have a reference on this GPU"
+            "skipped": f"none of the {referenced} referenced bindings has a supported "
+            "config and active timing input on this GPU"
         }
 
     def make_calls(binding: Binding) -> tuple:

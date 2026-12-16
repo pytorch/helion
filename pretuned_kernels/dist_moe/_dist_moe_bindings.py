@@ -183,6 +183,10 @@ class Reference:
         """Typed fields of the memory named in ``viewed``, by name."""
         return {}
 
+    def timing_binding(self, binding: Binding) -> Binding | None:
+        """The captured workload to time, or None to check the original binding only."""
+        return binding
+
     def written(self, arguments: Arguments, result: object) -> object:
         """What of a call's result the kernel defines: the result itself, or
         the part a kernel writes of an output it allocates uninitialized (the
