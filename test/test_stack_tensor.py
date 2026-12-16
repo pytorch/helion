@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+import pytest
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
 
@@ -13,6 +14,7 @@ from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 import helion.language as hl
 
@@ -645,6 +647,31 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
             else:
                 correct[:8, 0] = words.argmax()
             torch.testing.assert_close(backing, correct)
+
+    @pytest.mark.cpu_only
+    def test_dev_ptrs_of_another_dtype_are_refused_by_name(self):
+        """The pointers of a stack tensor are uint64, and the error for
+        another dtype names that dtype and the one that it got."""
+
+        @helion.kernel(autotune_effort="none")
+        def load_rows(template: torch.Tensor, pointers: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(template)
+            for tile in hl.tile(template.size(0)):
+                out[tile] = hl.stacktensor_like(template, pointers[0])[tile]
+            return out
+
+        template = torch.empty(64)
+        with cpu_render_target():
+            for dtype in (torch.int64, torch.float64):
+                with (
+                    self.subTest(dtype=dtype),
+                    self.assertRaisesRegex(
+                        helion.exc.StackTensorDevPtrDtype,
+                        rf"dev_ptr tensor of dtype uint64\. Got: {dtype}",
+                    ),
+                ):
+                    load_rows.bind((template, torch.zeros(1, dtype=dtype)))
+            load_rows.bind((template, torch.zeros(1, dtype=torch.uint64)))
 
     def test_stack_load_across_explicit_barrier(self):
         @helion.kernel
