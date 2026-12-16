@@ -31,10 +31,16 @@ from helion._compiler.cute.dtypes import CUTLASS_DTYPE_NAME
 from helion._testing import DEVICE
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
+from helion._testing.bf16_kv_attention import at_physical_pitch
 from helion._testing.bf16_kv_attention import bf16_kv_attention_args
 from helion._testing.bf16_kv_attention import bf16_kv_prefill_attention
 from helion._testing.bf16_kv_attention import bf16_kv_prefill_attention_module_source
 from helion._testing.bf16_kv_attention import bf16_kv_prefill_attention_one_segment
+from helion._testing.bf16_kv_attention import bf16_kv_varlen_prefill_attention
+from helion._testing.bf16_kv_attention import (
+    bf16_kv_varlen_prefill_attention_one_segment,
+)
+from helion._testing.bf16_kv_attention import seq_info_columns
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_sm120 import not_sm89_sm100_or_sm120
 from helion._testing.cute_sm120 import sm100_as_sm120
@@ -706,18 +712,26 @@ def test_a_launcher_of_strides_of_m_runs_in_a_c_program(tmp_path: Path) -> None:
 
 
 def _tensor_only_attention(
-    directory: Path, fn: Callable[..., torch.Tensor], window: int, scale: float
+    directory: Path,
+    fn: Callable[..., torch.Tensor],
+    window: int,
+    scale: float,
+    ring: int = 0,
 ) -> Callable[..., torch.Tensor]:
-    """``fn`` (``bf16_kv_prefill_attention`` or its one-segment spelling) with
-    the window and the score scale written in as literals
-    (``bf16_kv_prefill_attention_module_source``): a kernel of tensor
+    """``fn`` (``bf16_kv_prefill_attention`` or another spelling) with
+    the window, the score scale and a varlen spelling's ring written in as
+    literals (``bf16_kv_prefill_attention_module_source``): a kernel of tensor
     arguments only, as a program export compiles it."""
-    path = directory / f"{fn.__name__}_w{window}.py"
-    path.write_text(bf16_kv_prefill_attention_module_source(window, scale, fn))
+    path = directory / f"{fn.__name__}_w{window}_r{ring}.py"
+    path.write_text(
+        bf16_kv_prefill_attention_module_source(window, scale, fn, ring=ring)
+    )
     return getattr(load_generated_module(path), fn.__name__)
 
 
-_ATTENTION_PROGRAM = textwrap.dedent(
+# The includes, CHECK_CUDA and the file and device helpers of the BF16-KV attention
+# programs.
+_ATTENTION_PROGRAM_HELPERS = textwrap.dedent(
     r"""
     #include <cstdio>
     #include <cstdlib>
@@ -770,7 +784,11 @@ _ATTENTION_PROGRAM = textwrap.dedent(
       }
       return device;
     }
+    """
+)
 
+_ATTENTION_PROGRAM = _ATTENTION_PROGRAM_HELPERS + textwrap.dedent(
+    r"""
     // argv: the data directory, the pool's rows times columns, the segments of
     // seq_info, V's offset in elements into one storage holding K and V
     // (pool.bin; -1: K and V in k.bin and v.bin, apart), the output's offset in
@@ -1100,6 +1118,261 @@ def test_an_attention_launch_that_fixes_t_at_the_example_is_refused(
         cute_export.export_cute_kernel_to_c(
             kernel, args, None, tmp_path / "export", "attn_fixed"
         )
+
+
+# --- The BF16-KV attention plan's varlen spelling ------------------------------
+
+
+_VARLEN_PROGRAM = _ATTENTION_PROGRAM_HELPERS + textwrap.dedent(
+    r"""
+    // argv: the data directory, the pool's declared rows (its flat view's),
+    // the sequences of seq_info, then each T. For each T it reads q_T.bin and
+    // seq_T.bin (an int32 [S, 5] table: q_start, q_len, col, kv_end and, in
+    // row 0, the row stride), launches PREFIX on the contiguous [32, T, 128]
+    // query as its [2, 16, T, 128] view, the K and V pools' flat views, the
+    // table's columns q_start, q_len, kv_end and col as the strided vectors
+    // q_start, q_len, kv_len and kv_base, and seq[0, 4:5] as the row stride,
+    // and a zeroed output, and writes out_T.bin.
+    int main(int argc, char** argv) {
+      if (argc < 5) {
+        return 2;
+      }
+      const std::string dir = argv[1];
+      const int64_t pool_rows = atoll(argv[2]), segments = atoll(argv[3]);
+      const int64_t hkv = 2, groups = 16, d = 128;
+      std::vector<char> k, v;
+      if (!read_all(dir + "/k.bin", &k) || !read_all(dir + "/v.bin", &v)) {
+        printf("cannot read the pool\n");
+        return 1;
+      }
+      void* d_k = to_device(k);
+      void* d_v = to_device(v);
+      if (d_k == nullptr || d_v == nullptr) {
+        printf("cannot copy the pool\n");
+        return 1;
+      }
+      const int64_t pool_sizes[] = {pool_rows, hkv, d}, pool_strides[] = {hkv * d, d, 1};
+      const int64_t column_sizes[] = {segments}, column_strides[] = {5};
+      const int64_t one[] = {1};
+      for (int i = 4; i < argc; ++i) {
+        const int64_t t = atoll(argv[i]);
+        const std::string name = std::to_string(t);
+        std::vector<char> q, seq;
+        if (!read_all(dir + "/q_" + name + ".bin", &q) ||
+            !read_all(dir + "/seq_" + name + ".bin", &seq)) {
+          printf("T=%lld: cannot read its inputs\n", static_cast<long long>(t));
+          return 1;
+        }
+        void* d_q = to_device(q);
+        char* d_seq = static_cast<char*>(to_device(seq));
+        void* d_out = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_out, q.size()));
+        CHECK_CUDA(cudaMemset(d_out, 0, q.size()));
+        if (d_q == nullptr || d_seq == nullptr) {
+          printf("T=%lld: cannot copy its inputs\n", static_cast<long long>(t));
+          return 1;
+        }
+        const int64_t sizes[] = {hkv, groups, t, d};
+        const int64_t strides[] = {groups * t * d, t * d, d, 1};
+        const int32_t bf16 = HELION_CUTE_BFLOAT16, i32 = HELION_CUTE_INT32;
+        // the columns of the [S, 5] table: q_start 0, q_len 1, kv_len 3, kv_base 2; the row stride at [0, 4]
+        helion_cute_tensor tensors[9] = {{d_q, bf16, 4, sizes, strides},
+                                         {d_k, bf16, 3, pool_sizes, pool_strides},
+                                         {d_v, bf16, 3, pool_sizes, pool_strides},
+                                         {d_seq + 0, i32, 1, column_sizes, column_strides},
+                                         {d_seq + 4, i32, 1, column_sizes, column_strides},
+                                         {d_seq + 12, i32, 1, column_sizes, column_strides},
+                                         {d_seq + 8, i32, 1, column_sizes, column_strides},
+                                         {d_seq + 16, i32, 1, one, one},
+                                         {d_out, bf16, 4, sizes, strides}};
+        char error[256] = "";
+        if (PREFIX_launch(tensors, 9, nullptr, error, sizeof(error)) != 0) {
+          printf("T=%lld: %s\n", static_cast<long long>(t), error);
+          return 1;
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<char> out(q.size());
+        CHECK_CUDA(cudaMemcpy(out.data(), d_out, out.size(), cudaMemcpyDeviceToHost));
+        if (!write_all(dir + "/out_" + name + ".bin", out)) {
+          printf("T=%lld: cannot write its output\n", static_cast<long long>(t));
+          return 1;
+        }
+        // a column of another stride is refused
+        const int64_t four[] = {4};
+        tensors[4].strides = four;
+        if (PREFIX_launch(tensors, 9, nullptr, error, sizeof(error)) !=
+            HELION_CUTE_BAD_ARGUMENT) {
+          printf("T=%lld: a column of stride 4 was not refused\n",
+                 static_cast<long long>(t));
+          return 1;
+        }
+        cudaFree(d_q);
+        cudaFree(d_seq);
+        cudaFree(d_out);
+      }
+      printf("C_LAUNCHER_OK\n");
+      return 0;
+    }
+    """
+)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfFn(not_sm89_sm100_or_sm120, reason="needs SM120, SM100 or SM89 hardware")
+@pytest.mark.parametrize(
+    ("form", "window", "rows", "pitch"),
+    [
+        ("segmented", 128, 511, 2),
+        ("one_segment", 0, 4096, 1),
+        ("segmented", 0, 2048, 16),
+    ],
+    ids=["segmented_sliding_p2", "one_segment_global_p1", "segmented_global_p16"],
+)
+def test_the_varlen_bf16_kv_attention_plan_exports_with_seq_info_columns(
+    tmp_path: Path, form: str, window: int, rows: int, pitch: int
+) -> None:
+    """The BF16-KV attention plan's varlen spelling exports by ranges of T
+    with a runtime's arguments as they are: the strided columns of its
+    [S, 5] seq_info as the position vectors (q_start, q_len, kv_len and
+    kv_base, 5 elements apart, 4-byte aligned) and seq_info[0, 4:5] as the
+    row stride, over K and V storage declared with 17 columns but laid out
+    at a physical pitch P (the rows past rows * P NaN).  Its launches give
+    the JIT's bits at every T, through Python and through the C++ launcher,
+    and those of the seq_info spelling over the same values declared at
+    exactly P columns."""
+    if _c_toolchain() is None:
+        pytest.skip("needs a host C++ compiler and a CUDA toolkit")
+    declared = 17
+    fn = (
+        bf16_kv_varlen_prefill_attention_one_segment
+        if form == "one_segment"
+        else bf16_kv_varlen_prefill_attention
+    )
+    table_fn = (
+        bf16_kv_prefill_attention_one_segment
+        if form == "one_segment"
+        else bf16_kv_prefill_attention
+    )
+    ring = rows if window else 0
+    kernel = helion.kernel(  # pyrefly: ignore[no-matching-overload]
+        _tensor_only_attention(tmp_path, fn, window, 0.125, ring),
+        backend="cute",
+        static_shapes=False,
+    )
+    table_kernel = helion.kernel(  # pyrefly: ignore[no-matching-overload]
+        _tensor_only_attention(tmp_path, table_fn, window, 0.125),
+        backend="cute",
+        static_shapes=False,
+    )
+    segments = 2
+    exact = cast(
+        "tuple[torch.Tensor, torch.Tensor]",
+        bf16_kv_attention_args(2, 66, window, rows, columns=pitch, device=DEVICE)[1:3],
+    )
+    pool = tuple(
+        at_physical_pitch(x, declared).view(rows * declared, 2, 128) for x in exact
+    )
+
+    def inputs(t: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # a query and an [S, 5] seq_info of their own at each T: one sequence
+        # in the last column, T positions after 64 earlier ones (past the
+        # ring's wrap on a sliding layer)
+        q = torch.randn(
+            32, t, 128, device=DEVICE, generator=torch.Generator(DEVICE).manual_seed(t)
+        )
+        seq_info = torch.zeros(segments, 5, dtype=torch.int32, device=DEVICE)
+        seq_info[0, :4] = torch.tensor(
+            [0, t, pitch - 1, t + 64 + (rows if window else 0)]
+        )
+        seq_info[:, 4] = pitch
+        return q.to(torch.bfloat16), seq_info
+
+    columns = seq_info_columns
+    lengths = (100, 511, 512, 1000)
+    with sm100_as_sm120():
+        q, seq_info = inputs(256)
+        example = (q, *pool, *columns(seq_info))
+        first = kernel.bind(example).config_spec.default_config()
+        second = helion.Config(
+            **{
+                **first.config,
+                "cute_bf16_kv_attn_warps": 8,
+                "cute_bf16_kv_attn_tail": 0,
+                "cute_bf16_kv_attn_ctas": 1,
+            }
+        )
+        args = cute_export.symbolic_arguments(
+            example, ({1: Dim("T", min=2, max=2048)}, *[None] * 7)
+        )
+        export = cute_export.export_cute_kernel_to_c(
+            kernel,
+            args,
+            [(2, 511, first), (512, None, second)],
+            tmp_path / "export",
+            f"varlen_{form}",
+            # the int32 columns are 4-byte aligned, as columns of a table are
+            input_alignment=(16, 16, 16, None, None, None, None, None),
+        )
+        assert [(t.shape, t.stride) for t in export.tensors] == [
+            ((2, 16, None, 128), (None, None, 128, 1)),
+            ((rows * declared, 2, 128), (256, 128, 1)),
+            ((rows * declared, 2, 128), (256, 128, 1)),
+            *(
+                [((segments,), (5,))] * 4
+                if form == "segmented"
+                else [((segments,), (5,))] * 3
+            ),
+            ((1,), (1,)),
+            ((2, 16, None, 128), (None, None, 128, 1)),
+        ]
+        expected: dict[int, torch.Tensor] = {}
+        for t in lengths:
+            q, seq_info = inputs(t)
+            config = first if t < 512 else second
+            call = (q, *pool, *columns(seq_info))
+            # the JIT on the runtime's own arguments (the columns of one table)
+            expected[t] = kernel.bind(call).compile_config(config)(*call)
+            # the seq_info spelling over the values declared at P columns
+            table = table_kernel.bind(
+                (q, *exact, seq_info[:, :4].contiguous())
+            ).compile_config(config)
+            assert torch.equal(
+                expected[t], table(q, *exact, seq_info[:, :4].contiguous())
+            ), t
+            out = torch.zeros_like(q)
+            launch_tensors = [
+                q.view(2, 16, t, 128),
+                *pool,
+                *columns(seq_info),
+                out.view(2, 16, t, 128),
+            ]
+            if form == "one_segment":
+                del launch_tensors[3]  # its launch takes no q_start
+            export.launch(*launch_tensors)
+            assert torch.equal(out.view(torch.int16), expected[t].view(torch.int16)), t
+    if form == "one_segment":
+        return  # the C program passes the segmented form's nine tensors
+    header = export.write_c_launcher()
+    data = tmp_path / "data"
+    data.mkdir()
+    for t in lengths:
+        q, seq_info = inputs(t)
+        (data / f"q_{t}.bin").write_bytes(q.view(torch.int16).cpu().numpy().tobytes())
+        (data / f"seq_{t}.bin").write_bytes(seq_info.cpu().numpy().tobytes())
+    for name, x in zip(("k", "v"), pool, strict=True):
+        (data / f"{name}.bin").write_bytes(x.view(torch.int16).cpu().numpy().tobytes())
+    output = _build_and_run(
+        tmp_path,
+        _VARLEN_PROGRAM.replace("PREFIX", f"varlen_{form}"),
+        header.parent,
+        [launch.object_path for launch in export.launches],
+        (str(data), str(rows * declared), str(segments), *map(str, lengths)),
+    )
+    assert "C_LAUNCHER_OK" in output, output
+    for t in lengths:
+        got = (data / f"out_{t}.bin").read_bytes()
+        assert got == expected[t].view(torch.int16).cpu().numpy().tobytes(), t
 
 
 # --- Tensors the kernel only reads may overlap ---------------------------------

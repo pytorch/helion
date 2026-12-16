@@ -27,11 +27,15 @@ from __future__ import annotations
 
 import inspect
 import math
+from typing import TYPE_CHECKING
 
 import torch
 
 from .bf16_kv_attention import bf16_kv_attention_reference
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Elements per E4M3 scale.
 BLOCK = 16
@@ -160,24 +164,126 @@ def nvfp4_pool_prefill_attention(
     return out
 
 
-def nvfp4_pool_prefill_attention_module_source(scale: float) -> str:
+def nvfp4_pool_varlen_prefill_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_start: torch.Tensor,
+    q_len: torch.Tensor,
+    kv_len: torch.Tensor,
+    kv_base: torch.Tensor,
+    kv_stride: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """``nvfp4_pool_prefill_attention`` in the layout-agnostic spelling of
+    ``bf16_kv_attention.bf16_kv_varlen_prefill_attention``: causal attention of ``q [Hq, Lq, D]`` bf16 over the NVFP4
+    rows ``k`` / ``v`` ``uint8 [slots, Hkv, D/2 + D/16]`` (the storage seen as flat rows), a global layer's flat
+    histories: key ``p`` of segment ``s`` is at row ``kv_base[s] + p * kv_stride[0]``; the segments come at run time
+    from the int32 vectors ``q_start``, ``q_len``, ``kv_len`` and ``kv_base`` ``[S]`` (any strides below 2^31).  Rows
+    no segment covers give zeros."""
+    hq, lq, d = q.size()
+    slots, hkv, width = hl.specialize(k.shape)
+    hl.specialize(k.stride())
+    hl.specialize(v.shape)
+    hl.specialize(v.stride())
+    (segments,) = hl.specialize(q_start.shape)
+    hl.specialize(q_start.stride())
+    hl.specialize(q_len.shape)
+    hl.specialize(q_len.stride())
+    hl.specialize(kv_len.shape)
+    hl.specialize(kv_len.stride())
+    hl.specialize(kv_base.shape)
+    hl.specialize(kv_base.stride())
+    hl.specialize(kv_stride.shape)
+    hl.specialize(kv_stride.stride())
+    hl.specialize(q.stride(2))
+    hq = hl.specialize(hq)
+    d = hl.specialize(d)
+    groups = hl.specialize(hq // hkv)
+    q4 = q.view(hkv, groups, lq, d)
+    # a row's codes, then its blocks' E4M3 scales
+    kc, ks = k[:, :, : d // 2], k[:, :, d // 2 :].view(torch.float8_e4m3fn)
+    vc, vs = v[:, :, : d // 2], v[:, :, d // 2 :].view(torch.float8_e4m3fn)
+    out = torch.zeros_like(q)  # the rows no segment covers
+    o4 = out.view(hkv, groups, lq, d)
+    block_n = hl.register_block_size(16, 128)
+    for tile_h, tile_s, tile_m in hl.tile([hkv, segments, lq], block_size=[1, 1, None]):
+        kvh = tile_h.begin
+        seg = tile_s.begin
+        bm = tile_m.block_size
+        first = q_start[seg]
+        rows_q = q_len[seg]
+        base = kv_base[seg]
+        stride = kv_stride[0]
+        kv_end = kv_len[seg]
+        q_offset = kv_end - rows_q
+        qpos = q_offset + tile_m.index
+        live = tile_m.index < rows_q  # the segment's rows
+        qrow = first + tile_m.index  # their rows of the packed step
+        qt = hl.load(
+            q4, [kvh, slice(None), qrow, slice(None)], extra_mask=live[None, :, None]
+        ).reshape(groups * bm, d)
+        m_i = hl.full([groups * bm], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([groups * bm], dtype=torch.float32)
+        acc = hl.zeros([groups * bm, d], dtype=torch.float32)
+        end = torch.minimum(q_offset + tile_m.begin + tile_m.block_size, kv_end)
+        start = torch.zeros_like(end)
+        for tile_n in hl.tile(start, end, block_size=block_n):  # pyrefly: ignore[no-matching-overload]
+            key = tile_n.index
+            row = base + key * stride
+            kt = nvfp4_tile(kc[row, kvh, :], ks[row, kvh, :], tile_n.block_size, d)
+            qk = hl.dot(qt, kt.T, out_dtype=torch.float32)
+            # exp2 form: log2(e) folded into the score scale
+            qk = qk * (scale * 1.4426950408889634)
+            visible = (
+                (key[None, :] <= qpos[:, None]) & (key[None, :] < end) & live[:, None]
+            )
+            vis3 = (
+                visible[None, :, :]
+                .expand(groups, bm, tile_n.block_size)
+                .reshape(groups * bm, tile_n.block_size)
+            )
+            qk = torch.where(vis3, qk, float("-inf"))
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            safe_m = torch.where(m_ij > float("-inf"), m_ij, 0.0)
+            p = torch.exp2(qk - safe_m[:, None])
+            alpha = torch.exp2(m_i - safe_m)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            vt = nvfp4_tile(vc[row, kvh, :], vs[row, kvh, :], tile_n.block_size, d)
+            acc = hl.dot(p.to(torch.bfloat16), vt, acc=acc * alpha[:, None])
+            m_i = m_ij
+        inv_l = torch.where(l_i > 0, 1.0 / l_i, 0.0)
+        hl.store(
+            o4,
+            [kvh, slice(None), qrow, slice(None)],
+            (acc * inv_l[:, None]).to(out.dtype).reshape(groups, bm, d),
+            extra_mask=live[None, :, None],
+        )
+    return out
+
+
+def nvfp4_pool_prefill_attention_module_source(
+    scale: float, fn: Callable[..., torch.Tensor] | None = None
+) -> str:
     """The source of a module whose ``nvfp4_pool_prefill_attention(q, k_cache, v_cache, seq_info)`` is
     ``nvfp4_pool_prefill_attention`` with the score scale written in as a literal, line for line otherwise (with
     ``nvfp4_tile`` and ``e2m1_value``): the tensor-only form of the kernel, for callers that pass tensors only (a
-    program export that compiles each call with its config, for one)."""
+    program export that compiles each call with its config, for one).  With ``fn``, the same of that spelling
+    (``nvfp4_pool_varlen_prefill_attention``), under its own name."""
     if not math.isfinite(scale):
         raise ValueError(f"the score scale must be finite, not {scale}")
-    source = inspect.getsource(nvfp4_pool_prefill_attention)
+    fn = nvfp4_pool_prefill_attention if fn is None else fn
+    source = inspect.getsource(fn)
     for spelling, literal in (
         (
-            "    seq_info: torch.Tensor,\n    scale: float,\n",
-            "    seq_info: torch.Tensor,\n",
+            "torch.Tensor,\n    scale: float,\n",
+            "torch.Tensor,\n",
         ),
         ("(scale * 1.4426950408889634)", f"({float(scale)!r} * 1.4426950408889634)"),
     ):
         if source.count(spelling) != 1:
             raise RuntimeError(
-                f"nvfp4_pool_prefill_attention's source has {source.count(spelling)} copies of {spelling!r}, which "
+                f"{fn.__name__}'s source has {source.count(spelling)} copies of {spelling!r}, which "
                 "the tensor-only form replaces once"
             )
         source = source.replace(spelling, literal)

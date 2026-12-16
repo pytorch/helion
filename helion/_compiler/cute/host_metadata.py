@@ -117,6 +117,12 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "attn_k_name",
     "attn_v_name",
     "attn_info_name",
+    # the BF16-KV attention plan's varlen spelling: its position vectors and row stride
+    "attn_q_start_name",
+    "attn_q_len_name",
+    "attn_kv_len_name",
+    "attn_kv_base_name",
+    "attn_kv_stride_name",
     "attn_scale_name",
     "lhs_name",
     "rhs_name",
