@@ -48,6 +48,39 @@ def test_reference_tunable_preserves_default_scalar_type(kind, selected):
         assert actual.hex() == selected.hex()
 
 
+@helion.kernel(ref_mode=helion.RefMode.EAGER)
+def reference_scalar_without_config(x):
+    return x * hl.register_tunable("factor", IntegerFragment(1, 8, 2))
+
+
+@onlyBackends(["triton", "cute"])
+def test_reference_tunable_without_config_takes_its_default():
+    """Ref mode does not autotune: a kernel without a config takes each
+    tunable's default, as a config that omits the tunable does."""
+    x = torch.arange(4, dtype=torch.float32)
+    with cpu_render_target():
+        result = reference_scalar_without_config(x)
+    torch.testing.assert_close(result, x * 2)
+
+
+@helion.kernel(
+    ref_mode=helion.RefMode.EAGER,
+    configs=[helion.Config(factor=4), helion.Config(factor=6)],
+)
+def reference_scalar_with_configs(x):
+    return x * hl.register_tunable("factor", IntegerFragment(1, 8, 2))
+
+
+@onlyBackends(["triton", "cute"])
+def test_reference_tunable_with_several_configs_takes_the_first():
+    """Ref mode does not autotune: a kernel given several configs runs its
+    tunables at the first config's values."""
+    x = torch.arange(4, dtype=torch.float32)
+    with cpu_render_target():
+        result = reference_scalar_with_configs(x)
+    torch.testing.assert_close(result, x * 4)
+
+
 @helion.kernel(ref_mode=helion.RefMode.EAGER, autotune_effort="none")
 def unsupported_reference_scalar(x):
     return hl.register_tunable("factor", EnumFragment(("not-a-scalar",)))
