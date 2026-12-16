@@ -43,6 +43,8 @@ from helion._compiler.host_function import SymbolOrigin
 from helion._compiler.source_location import UnknownLocation
 from helion._compiler.variable_origin import BlockSizeOrigin
 from helion._compiler.variable_origin import DeviceOrigin
+from helion._testing.cute_int8_kernels import nibble_linear
+from helion._testing.cute_int8_kernels import nibble_linear_folded
 from helion._testing.cute_mma_dag import CPU_DEVICE
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
 from helion._testing.cute_mma_dag import compiled_path_mark
@@ -6130,6 +6132,41 @@ def test_the_next_iterations_nested_prologue_overlaps_the_epilogue() -> None:
     assert body[:outer].count("cute.arch.cp_async_commit_group()") >= 3
 
 
+def _nibble_args() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty((256, 1024), dtype=torch.int8, device=CPU_DEVICE),
+        torch.empty((384, 512), dtype=torch.uint8, device=CPU_DEVICE),
+        torch.empty((384, 4), dtype=torch.float16, device=CPU_DEVICE),
+    )
+
+
+def test_a_nested_ring_ending_the_outer_iteration_still_spans_it() -> None:
+    # nibble_linear_folded folds each block inside its one-trip nested loop:
+    # nothing follows the nested loop in the group loop's body.  The next
+    # group's prologue still goes out at the end of this group's iteration,
+    # so the ring spans the group loop as nibble_linear's does (its fold
+    # follows the nested loop) instead of falling back to one tile of
+    # lookahead.
+    config = _config(64, 128, warps=4, stages=2)
+    plain = _plan_of(_bind_fn(nibble_linear, _nibble_args()), config)
+    folded = _plan_of(_bind_fn(nibble_linear_folded, _nibble_args()), config)
+    assert folded.early_prologues() == plain.early_prologues() == {0: 1}
+    body = _kernel_body(_source(_bind_fn(nibble_linear_folded, _nibble_args()), config))
+    outer = body.index("for md_i in cutlass.range(0, 4):")
+    inner = body.index("for md_i1 in", outer)
+    # The first group's tiles are peeled ahead of the group loop; no group
+    # issues its own between the two ``for``s.
+    assert "cp_async_commit_group" in body[:outer]
+    assert "cp_async_commit_group" not in body[outer:inner]
+    # Group i + 1's tiles go out after the nested loop, at the end of group
+    # i's iteration.
+    outer_body = _loop_body(body, "md_i")
+    inner_body = _loop_body(body, "md_i1")
+    after = outer_body[outer_body.index(inner_body) + len(inner_body) :]
+    assert after.count("if md_i + 1 < 4:") == 1
+    assert after.count("cute.arch.cp_async_commit_group()") == 1
+
+
 def _pack_probe(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -8798,8 +8835,8 @@ def test_a_ragged_axis_on_a_contiguous_dim_keeps_whole_tiles() -> None:
 
 def test_the_matmul_block_size_overshoot_is_a_backend_capability() -> None:
     # The frontend asks the backend whether its matmul lowering pads a
-    # small output dim instead of testing the backend's name: Triton pads
-    # (``tl.dot`` over a masked tile), TileIR never had the overshoot, and
+    # small output dim instead of testing the backend's name: Triton and
+    # TileIR pad (``tl.dot`` over a masked tile), and
     # cute does not pad wholesale -- its ordinary lowerings read and write
     # exactly the extent, and a backend-wide ceiling moved the seeds of
     # kernels the ragged warp path never covers (the gdn recurrence's
@@ -8812,7 +8849,7 @@ def test_the_matmul_block_size_overshoot_is_a_backend_capability() -> None:
 
     assert not CuteBackend().pads_small_matmul_dims
     assert TritonBackend().pads_small_matmul_dims
-    assert not TileIRBackend().pads_small_matmul_dims
+    assert TileIRBackend().pads_small_matmul_dims
     spec = _bind_fn(_head_sum_logits, _head_sum_inputs(m=8)).config_spec
     m_spec, n_spec = spec.block_sizes
     assert (m_spec.dim_max_size, m_spec.max_size) == (8, 16)

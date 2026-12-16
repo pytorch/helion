@@ -76,6 +76,13 @@ if TYPE_CHECKING:
 
 _A = TypeVar("_A", bound=ast.AST)
 
+# Physical thread axes owned by the logical blocks an atomic RMW varies along
+# (``atomic_ops._cute_unindexed_leader_axes``): subset of the launch axes
+# recorded in ``HELION_ATOMIC_THREAD_AXES_ATTR``, excluding leader-guarded,
+# ghost, and unrelated axes so ``owner_guards`` only exempts value-varying
+# sibling axes that the atomic logically covers.
+HELION_ATOMIC_INDEXED_AXES_ATTR = "_helion_atomic_indexed_axes"
+
 
 # --------------------------------------------------------------------------
 # Names

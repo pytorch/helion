@@ -20,8 +20,10 @@ from helion._compat import gluon_api_available
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfFn
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessTritonBarriers
+from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.triton_codegen import gluon_cpu_codegen
 import helion.language as hl
 from helion.runtime.kernel import _input_tensor_aliases
@@ -277,3 +279,66 @@ def test_eager_calls_keep_the_two_bindings_apart() -> None:
     assert kernel.bind(_call_args(scratch, other, True)) is not kernel.bind(
         _call_args(scratch, other, False)
     )
+
+
+def _update_then_copy(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(b)
+    for tile in hl.tile(a.size(0)):
+        a[tile] = a[tile] + 1
+    for tile in hl.tile(b.size(0)):
+        out[tile] = b[tile]
+    return out
+
+
+def _overlapping(t: torch.Tensor, offset: int) -> tuple[torch.Tensor, torch.Tensor]:
+    n = t.numel() // 2
+    return t[:n], t[offset : offset + n]
+
+
+@skipUnlessTritonBarriers
+def test_overlapping_arguments_order_the_roots_that_access_them() -> None:
+    # Arguments that overlap at run time are one allocation whose offsets the
+    # binding does not fix: the root that reads b waits for the root that
+    # updates a (a grid barrier; in a static pipeline a root barrier, not a
+    # continuation of the task at its own offset).  Distinct tensors get none.
+    kernel = helion.kernel(_update_then_copy, static_shapes=True)
+    t = torch.zeros(512)
+    static = helion.Config(
+        block_sizes=[16, 16],
+        pid_type="persistent_blocked",
+        cross_loop_pipeline="static",
+    )
+    with cuda_metadata_trace():
+        distinct = kernel.bind((t[:256], torch.zeros(256)))
+        code = distinct.to_triton_code(distinct.config_spec.default_config())
+        assert "grid_barrier(" not in code, code
+        for offset in (0, 128):
+            bound = kernel.bind(_overlapping(t, offset))
+            assert bound is not distinct
+            code = bound.to_triton_code(bound.config_spec.default_config())
+            assert "grid_barrier(" in code, code
+            code = bound.to_triton_code(static)
+            assert "tile_dependency_root_barrier_wait" in code, code
+            assert "tile_dependency_continuation_task" not in code, code
+
+
+@skipUnlessTritonBarriers
+@skipIfNotCUDA()
+@pytest.mark.cuda
+def test_overlapping_arguments_run_their_roots_in_order() -> None:
+    # Overlapping and distinct calls alternate (the fast key, then the
+    # prepared call).
+    kernel = helion.kernel(
+        _update_then_copy, static_shapes=True, autotune_effort="none"
+    )
+    n = 1 << 16
+    other = torch.randn(n, device=DEVICE)
+    for offset in (None, 0, n // 2, None, n // 2):
+        t = torch.randn(2 * n, device=DEVICE)
+        expected = t.clone()
+        expected[:n] += 1
+        if offset is None:
+            args, read = (t[:n], other), other
+        else:
+            args, read = _overlapping(t, offset), expected[offset : offset + n]
+        torch.testing.assert_close(kernel(*args), read)

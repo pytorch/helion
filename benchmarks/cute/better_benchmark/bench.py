@@ -16,6 +16,20 @@ Implementations (``--impls``):
   ``coordinate_descent_tuning``; ``common.inductor_options`` says why the
   mode's CUDA-graph wrapper is left out). The comparison is against the
   fastest Inductor compile of the record
+- ``inductor_noassert``: ``inductor_max`` with ``assert_indirect_indexing``
+  off, so without the bounds checks that Inductor otherwise compiles into
+  every kernel with indirect indexing (``common.inductor_options``). Not in
+  the default listing: a bench times it when ``--impls`` names it, right
+  behind ``inductor_max``, and it then counts among the Inductor compiles
+  like the others. Named, it is timed only on a point whose kernels hold
+  such a check (``--noassert checked``, the default: by the kernels of the
+  default Inductor compile). On any other point it would be
+  ``inductor_max``'s code compiled once more, so it is left out there, the
+  record has no entry for it and says so (``noassert``: the number of
+  checks, and ``left_out``), and the rounds are those of the listing
+  without it; ``--noassert always`` times it everywhere. Its kernels are
+  held to having no check (``common.assert_issue``): one that has is an
+  error of the compile, not a timing
 - ``oracle``: the repro's hand-written reference kernel (``oracle.py``)
 - ``helion_triton`` / ``helion_cute``: the Helion port with the kernels pinned
   to the decorators a cold full autotune reported (``autotune.py``); the
@@ -37,7 +51,7 @@ Implementations (``--impls``):
   record names the file, where its configs came from and whether its
   helion.inductor is this tree's (``source_hash``, ``source_hash_matches``).
   Skipped at a point without such a file: the files cover the study's 48
-  points and the three extras, not the next 99
+  points and the three extras, not the next 99 or the 100 after them
 - ``inductor_helion`` (only when named): ``torch.compile`` of the repro with
   helion.inductor's backend (``common.inductor_helion_options()``), each Helion
   kernel autotuned from scratch on its first call at HELION_AUTOTUNE_EFFORT
@@ -119,7 +133,9 @@ readings takes off.
 The entries of the Inductor compiles name the config that each of
 their Triton kernels ended on (``inductor_configs``,
 ``common.inductor_kernel_configs``): coordinate descent tunes again in every
-process and its pick moves a reading. The buffers a process times lie at a
+process and its pick moves a reading. They also count each kernel's bounds
+checks (``bounds_checks``) and say whether its binary was compiled with
+them (``artifact``'s ``debug``). The buffers a process times lie at a
 placement drawn for that process (``Placement``; ``placement`` in the
 record), because a small kernel's reading depends on it and the allocation
 order of a process would otherwise repeat one placement, another for each
@@ -149,9 +165,9 @@ outputs outside eager's loose tolerance (rtol = atol = 0.1) are only noted
 computes in bf16, so it can sit far from Inductor and every other fp32
 implementation (pointwise_238e96847398 evaluates its whole
 cancellation-dominated graph in bf16; sum_sum_sum_d2c97d17f3dc rounds
-intermediates to bf16 and its outputs reach 1e18). The coordinate-descent
-and max-autotune compiles, the oracle and the Helion ports also go through
-the anchored numerics gate (``common.AnchoredGate``, a loosened variant of
+intermediates to bf16 and its outputs reach 1e18). The other Inductor
+compiles, the oracle and the Helion ports also go through the anchored
+numerics gate (``common.AnchoredGate``, a loosened variant of
 better-benchmark's) with the default Inductor compile as the error
 baseline, which judges the outputs that depend on random numbers by
 ``rng_check``: against that compile's calls from the same generator states
@@ -1149,6 +1165,9 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
         # anchors no gate, so nothing is judged by it.
         anchor_checked = False
         refused_anchor: str | None = None
+        # The kernels the default Inductor compile launches, once a call
+        # has read them (default_kernels).
+        default_configs: list[dict[str, Any]] | None = None
 
         def inductor_default() -> Callable:
             nonlocal default_compile
@@ -1168,6 +1187,18 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
                 call(inputs())
             return common.inductor_kernel_configs(launched)
 
+        def default_kernels() -> list[dict[str, Any]]:
+            """What the default Inductor compile launches
+            (``launched_configs``), read once: where the listing has timed
+            ``inductor`` already, that entry's kernels."""
+            nonlocal default_configs
+            if default_configs is None:
+                compiled = inductor_default()
+                with torch.no_grad():
+                    compiled(*inputs())
+                default_configs = launched_configs(lambda inp: compiled(*inp))
+            return default_configs
+
         def check_anchor() -> None:
             """Hold the default compile's kernels against this build before
             the gate is anchored on it, where the listing has not done so:
@@ -1175,12 +1206,7 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
             before it."""
             nonlocal anchor_checked, refused_anchor
             if backend is not None:
-                compiled = inductor_default()
-                with torch.no_grad():
-                    compiled(*inputs())
-                refused_anchor = common.artifact_issue(
-                    backend, launched_configs(lambda inp: compiled(*inp))
-                )
+                refused_anchor = common.artifact_issue(backend, default_kernels())
             anchor_checked = True
 
         def numerics_gate() -> common.AnchoredGate:
@@ -1227,6 +1253,18 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
                     )
                     info["status"] = "ok"
                     continue
+                if impl == common.NOASSERT_IMPL and args.noassert == "checked":
+                    # Only where Inductor's kernels hold a bounds check: on
+                    # another point this compile is inductor_max's code
+                    # once more, one more reading for the minimum.
+                    checks = sum(k["bounds_checks"] for k in default_kernels())
+                    record["noassert"] = {
+                        "bounds_checks": checks,
+                        "left_out": not checks,
+                    }
+                    if not checks:
+                        del record["impls"][impl]
+                        continue
                 port = None
                 tuned: dict[str, Any] = {}
                 if impl == "inductor":
@@ -1244,7 +1282,8 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
                     path = common.inductor_pretuned_path(args.repro_id)
                     if not path.exists():
                         # The files cover the study's 48 points and the three
-                        # extras, not the next 99 (README.md, Layout).
+                        # extras, not the next 99 or the 100 after them
+                        # (README.md, Layout).
                         info["status"] = "skipped"
                         info["skipped"] = f"no pinned helion.inductor code at {path}"
                         continue
@@ -1293,8 +1332,15 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
                         # The gate's anchor, held here where it is listed
                         # before whatever the gate judges.
                         anchor_checked, refused_anchor = True, issue
+                        default_configs = info["inductor_configs"]
                     if issue is not None:
                         raise common.TritonSwitchError(issue)
+                    # inductor_noassert with a bounds check in a kernel
+                    # is not that compile (a kernel from a cache that does
+                    # not key on the option): an error as well.
+                    issue = common.assert_issue(impl, info["inductor_configs"])
+                    if issue is not None:
+                        raise RuntimeError(issue)
                 info["errors_vs_eager"] = common.output_errors(actual, expected)
                 # Every element of every output must be the replay's own: an
                 # implementation that left some unwritten is not timed.
@@ -1414,8 +1460,17 @@ def main() -> None:
     parser.add_argument(
         "--impls",
         default=",".join(common.ALL_IMPLS),
-        help="comma-separated, of common.ALL_IMPLS (the default) and "
-        "common.OPT_IN_IMPLS",
+        help="comma-separated, of common.ALL_IMPLS (the default), "
+        "inductor_noassert and common.OPT_IN_IMPLS",
+    )
+    parser.add_argument(
+        "--noassert",
+        choices=("checked", "always"),
+        default="checked",
+        help="where --impls names inductor_noassert: time it only on a point "
+        "whose default Inductor compile has a kernel with a bounds check "
+        "(checked; on any other point it is inductor_max's code once more "
+        "and is left out), or on every point (always)",
     )
     # Even round counts: as many rounds in each order (module docstring).
     parser.add_argument("--rounds", type=int, default=6)
@@ -1525,6 +1580,11 @@ def main() -> None:
         for impl, info in record["impls"].items()
     }
     print(f"{record['status']} {args.repro_id}[{record['shape']}] {summary}")
+    if record.get("noassert", {}).get("left_out"):
+        print(
+            f"{common.NOASSERT_IMPL} left out: no Inductor kernel of the point "
+            "holds a bounds check (--noassert always times it)"
+        )
     rotation = record.get("rotate_inputs")
     if rotation is not None and rotation["status"] != "ok":
         reason = rotation.get("skipped") or rotation.get("error", "").strip()[-300:]

@@ -8,6 +8,7 @@ up the CPU lane; the GPU check is marked ``cuda``.
 from __future__ import annotations
 
 import os
+import re
 from unittest.mock import patch
 
 import pytest
@@ -601,6 +602,273 @@ def test_selections_over_3d_values_of_dynamic_width(
         _assert_selections(x, actual, expected)
 
 
+def _sum_combine(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:  # noqa: FURB118
+    return a + b
+
+
+def _max_combine(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.maximum(a, b)
+
+
+def _or_combine(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:  # noqa: FURB118
+    return a | b
+
+
+def _sum_pairs(
+    left: tuple[torch.Tensor, torch.Tensor], right: tuple[torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return left[0] + right[0], left[1] + right[1]
+
+
+@skipIfRefEager("executes generated source through Triton's CPU interpreter")
+def test_hl_reduce_over_a_top_k_takes_its_other_past_k(
+    cpu_codegen, tmp_path, monkeypatch
+):
+    """``torch.topk(v, 3)`` holds its three results in four slots, the fourth
+    the next element in order.  ``hl.reduce`` over them takes its ``other``
+    in that slot, as it does in the lanes past a padded ``hl.arange``, and
+    not the fourth largest element."""
+
+    def reduced(x: torch.Tensor, src: torch.Tensor):
+        m = x.size(0)
+        three = torch.zeros([m], dtype=x.dtype, device=x.device)
+        order = torch.zeros([m], dtype=torch.int64, device=x.device)
+        five = torch.zeros([m], dtype=x.dtype, device=x.device)
+        lowest = torch.zeros([m], dtype=x.dtype, device=x.device)
+        least = torch.zeros([m], dtype=x.dtype, device=x.device)
+        four = torch.zeros([m], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(m):
+            v = src[hl.arange(8)]
+            top = torch.topk(v, 3)
+            zero = x[tile] * 0
+            three[tile] = hl.reduce(_sum_combine, top.values + 1.0, other=0.0) + zero
+            order[tile] = (
+                hl.reduce(_sum_combine, top.indices + 1, other=0) + tile.index * 0
+            )
+            five[tile] = (
+                hl.reduce(_sum_combine, torch.topk(v, 5).values, other=0.0) + zero
+            )
+            # The eighth slot's element, the smallest, 0, would win the max.
+            lowest[tile] = (
+                hl.reduce(_max_combine, -torch.topk(v, 6).values, other=float("-inf"))
+                + zero
+            )
+            low = torch.topk(v, 3, largest=False).values
+            least[tile] = hl.reduce(_sum_combine, low + 1.0, other=0.0) + zero
+            # A power of two has no slot to spare.
+            four[tile] = (
+                hl.reduce(_sum_combine, torch.topk(v, 4).values, other=0.0) + zero
+            )
+        return three, order, five, lowest, least, four
+
+    def reduced_pairs(x: torch.Tensor, src: torch.Tensor):
+        m = x.size(0)
+        plus_one = torch.zeros([m], dtype=x.dtype, device=x.device)
+        twice = torch.zeros([m], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(m):
+            top = torch.topk(src[hl.arange(8)], 3).values
+            a, b = hl.reduce(_sum_pairs, (top + 1.0, top * 2.0), other=(0.0, 0.0))
+            plus_one[tile] = a + x[tile] * 0
+            twice[tile] = b + x[tile] * 0
+        return plus_one, twice
+
+    def reduced_integers(x: torch.Tensor, src: torch.Tensor):
+        # A float ``other`` for integer values: the fill has their dtype, as
+        # a float literal would make the block float32.
+        m = x.size(0)
+        largest = torch.zeros([m], dtype=torch.int64, device=x.device)
+        bits = torch.zeros([m], dtype=torch.int64, device=x.device)
+        for tile in hl.tile(m):
+            top = torch.topk(src[hl.arange(8)], 3).values
+            largest[tile] = hl.reduce(_max_combine, top, other=0.0) + tile.index * 0
+            bits[tile] = hl.reduce(_or_combine, top, other=0.0) + tile.index * 0
+        return largest, bits
+
+    def run(kernel, name, src):
+        bound = helion.kernel(
+            kernel, backend="triton", static_shapes=True, autotune_effort="none"
+        )._bind_isolated((x, src))
+        code = bound.to_code(bound.config_spec.default_config())
+        return code, interpret_triton_selection(
+            code, (x, src), tmp_path / f"{name}.py", monkeypatch
+        )
+
+    x = torch.arange(6, dtype=torch.float32)
+    src = torch.tensor([2.0, 3.0, 1.0, 3.0, 2.0, 1.0, 5.0, 0.0])
+    code, (three, order, five, lowest, least, four) = run(reduced, "reduced", src)
+
+    def every_row(value: torch.Tensor) -> torch.Tensor:
+        return value.expand(x.size(0)).to(torch.float64)
+
+    top = torch.topk(src, 3)
+    assert torch.equal(three.double(), every_row((top.values + 1.0).sum()))
+    assert torch.equal(order.double(), every_row((top.indices + 1).sum()))
+    assert torch.equal(five.double(), every_row(torch.topk(src, 5).values.sum()))
+    assert torch.equal(lowest.double(), every_row((-torch.topk(src, 6).values).amax()))
+    low = torch.topk(src, 3, largest=False).values
+    assert torch.equal(least.double(), every_row((low + 1.0).sum()))
+    assert torch.equal(four.double(), every_row(torch.topk(src, 4).values.sum()))
+    assert "tl.arange(0, 4) < 4" not in code
+    _, (plus_one, twice) = run(reduced_pairs, "reduced_pairs", src)
+    assert torch.equal(plus_one.double(), every_row((top.values + 1.0).sum()))
+    assert torch.equal(twice.double(), every_row((top.values * 2.0).sum()))
+    # 2**24 + 1 is no float32.
+    whole = torch.tensor([16777217, 3, 2, 0, 0, 0, 0, 0])
+    code, (largest, bits) = run(reduced_integers, "reduced_integers", whole)
+    assert largest.tolist() == [16777217] * 6
+    assert bits.tolist() == [16777217 | 3 | 2] * 6
+    # An integer fill: Triton takes no ``tl.full`` of a float for an integer
+    # dtype but zero, which its CPU interpreter does not show.
+    fills = r"tl\.arange\(0, 4\) < 3, \w+, (tl\.full\(\[\], [^)]+\))\)"
+    assert re.findall(fills, code) == ["tl.full([], 0, tl.int64)"] * 2
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _rows_top_k_reduced(x: torch.Tensor):
+    m = x.size(0)
+    three = torch.zeros([m], dtype=x.dtype, device=x.device)
+    lowest = torch.zeros([m], dtype=x.dtype, device=x.device)
+    order = torch.zeros([m], dtype=torch.int64, device=x.device)
+    four = torch.zeros([m], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(m):
+        top = torch.topk(x[tile, :], 3, dim=-1)
+        three[tile] = hl.reduce(_sum_combine, top.values + 1.0, dim=-1, other=0.0)
+        order[tile] = hl.reduce(_sum_combine, top.indices + 1, dim=-1, other=0)
+        lowest[tile] = hl.reduce(
+            _max_combine,
+            -torch.topk(x[tile, :], 6, dim=-1).values,
+            dim=-1,
+            other=float("-inf"),
+        )
+        four[tile] = hl.reduce(
+            _sum_combine, torch.topk(x[tile, :], 4, dim=-1).values, dim=-1, other=0.0
+        )
+    return three, order, lowest, four
+
+
+@skipIfRefEager("inspects generated source")
+def test_the_tile_mask_of_a_top_k_covers_its_slots(cpu_codegen):
+    """The values of ``torch.topk(x[tile, :], 3)`` are typed ``[block, 3]``
+    and held in ``[block, 4]``: their tile's mask is broadcast to the shape
+    of the value it masks, as ``[block, 3]`` is no block shape."""
+    bound = _rows_top_k_reduced._bind_isolated((torch.zeros([6, 8]),))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert re.search(r"tl\.broadcast_to\(mask_\d+\[:, None\], \w+\.shape\)", code)
+    assert "[_BLOCK_SIZE_0, 3]" not in code
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@skipIfRefEager("eager's top-k has no slots past k")
+@skipIfTileIR(
+    "the kernels name the Triton backend, which gathers the selected values; "
+    "this job's TileIR toolchain does not legalize tt.gather"
+)
+def test_hl_reduce_along_a_top_k_of_rows_on_gpu():
+    # Rows with distinct elements, in no order, and a partial last tile.
+    x = (torch.arange(48, dtype=torch.float32).reshape(6, 8) * 7.0) % 11.0
+    x = (x + torch.arange(8, dtype=torch.float32) * 0.125).to(DEVICE)
+    three, order, lowest, four = _rows_top_k_reduced(x)
+    top = torch.topk(x, 3, dim=-1)
+    torch.testing.assert_close(three, (top.values + 1.0).sum(-1))
+    assert torch.equal(order, (top.indices + 1).sum(-1))
+    assert torch.equal(lowest, (-torch.topk(x, 6, dim=-1).values).amax(-1))
+    torch.testing.assert_close(four, torch.topk(x, 4, dim=-1).values.sum(-1))
+
+
+def _bool_or(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return (a | b) == True  # noqa: E712
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _integers_reduced_with_a_float_other(xi: torch.Tensor, isrc: torch.Tensor):
+    m, n = xi.shape
+    lanes = torch.empty([m], dtype=xi.dtype, device=xi.device)
+    slots = torch.zeros([m], dtype=torch.int64, device=xi.device)
+    rows = torch.zeros([n], dtype=xi.dtype, device=xi.device)
+    for i in hl.grid(m):
+        # 56 lanes past the range of 200 each count the 1.
+        row = hl.load(xi, [i, hl.arange(200)])
+        lanes[i] = hl.reduce(_sum_combine, row, dim=0, other=1.0)
+    for tile in hl.tile(m):
+        top = torch.topk(isrc[hl.arange(8)], 3).values
+        slots[tile] = hl.reduce(_sum_combine, top, other=1.0) + tile.index * 0
+    for tile in hl.tile(m, block_size=32):
+        # Sixteen rows in a tile of 32: the masked rows each count the 1.
+        rows[:] = rows[:] + hl.reduce(_sum_combine, xi[tile, :], dim=0, other=1.0)
+    return lanes, slots, rows
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _bools_of_a_top_k_reduced(xi: torch.Tensor, src: torch.Tensor):
+    out = torch.zeros([xi.size(0)], dtype=torch.bool, device=xi.device)
+    for tile in hl.tile(xi.size(0)):
+        positive = torch.topk(src[hl.arange(8)], 3).values > 0
+        out[tile] = hl.reduce(_bool_or, positive) | (tile.index < 0)
+    return out
+
+
+@skipIfRefEager("inspects generated source")
+def test_the_fills_of_integer_and_bool_inputs_have_their_dtype(cpu_codegen):
+    """``other=1.0`` for integers is ``1`` in the input's dtype in the lanes
+    past a range, in the slots past a top-k's k and in a tile's masked
+    lanes, and the default ``other`` of a bool is a bool."""
+    xi = torch.zeros([16, 200], dtype=torch.int32)
+    bound = _integers_reduced_with_a_float_other._bind_isolated(
+        (xi, torch.zeros([8], dtype=torch.int64))
+    )
+    code = bound.to_code(bound.config_spec.default_config())
+    # The range's lanes and the tile's rows, each through its tile mask.
+    assert code.count("tl.full([], 1, tl.int32)") == 2
+    assert "tl.full([], 1.0" not in code
+    slots = r"tl\.arange\(0, 4\) < 3, \w+, (tl\.full\(\[\], [^)]+\))\)"
+    assert re.findall(slots, code) == ["tl.full([], 1, tl.int64)"]
+    bound = _bools_of_a_top_k_reduced._bind_isolated((xi, torch.zeros([8])))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert re.findall(slots, code) == ["tl.full([], 0, tl.int1)"]
+
+    def a_range_no_slice_shares(xi: torch.Tensor):
+        # No dim of the kernel has 100 elements, so the lanes past the range
+        # are masked where they are reduced and not by a tile's mask.
+        counts = torch.empty([xi.size(0)], dtype=xi.dtype, device=xi.device)
+        for i in hl.grid(xi.size(0)):
+            row = hl.load(xi, [i, hl.arange(100)])
+            counts[i] = hl.reduce(_sum_combine, row, dim=0, other=1.0)
+        return counts
+
+    bound = helion.kernel(
+        a_range_no_slice_shares,
+        backend="triton",
+        static_shapes=True,
+        autotune_effort="none",
+    )._bind_isolated((xi,))
+    code = bound.to_code(bound.config_spec.default_config())
+    lanes = r"tl\.arange\(0, 128\) < 100, \w+, (tl\.full\(\[\], [^)]+\))\)"
+    assert re.findall(lanes, code) == ["tl.full([], 1, tl.int32)"]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@skipIfRefEager("eager has no masked lanes for other to fill")
+@skipIfTileIR(
+    "the kernels name the Triton backend, which gathers the selected values; "
+    "this job's TileIR toolchain does not legalize tt.gather"
+)
+def test_hl_reduce_fills_masked_lanes_in_the_inputs_kind_on_gpu():
+    """Triton itself rejects ``tl.full([], 1.0, tl.int32)`` and a bool
+    combine of a block that an integer literal made int32; its CPU
+    interpreter takes both."""
+    torch.manual_seed(0)
+    xi = torch.randint(-5, 5, (16, 200), dtype=torch.int32, device=DEVICE)
+    isrc = torch.tensor([16777217, 3, 2, 0, 0, 0, 0, 0], device=DEVICE)
+    lanes, slots, rows = _integers_reduced_with_a_float_other(xi, isrc)
+    assert torch.equal(lanes, xi.sum(-1, dtype=torch.int32) + 56)
+    assert slots.tolist() == [16777217 + 3 + 2 + 1] * 16
+    assert torch.equal(rows, xi.sum(0, dtype=torch.int32) + 16)
+    src = torch.arange(1.0, 9.0, device=DEVICE)
+    assert _bools_of_a_top_k_reduced(xi, src).all()
+
+
 @skipIfRefEager("executes generated sorts through the CPU interpreter")
 def test_sort_beside_a_flattened_tile(cpu_codegen, tmp_path, monkeypatch):
     # flatten_loops makes the two tile dims one dimension of the value. Rows
@@ -645,3 +913,288 @@ def test_sort_beside_a_flattened_tile(cpu_codegen, tmp_path, monkeypatch):
         bound, config = flattened(sort_tiles, x[0])
         with pytest.raises(helion.exc.InvalidConfig, match="dim 1 of a flattened"):
             bound.to_code(config)
+
+
+@skipIfRefEager("executes generated source through Triton's CPU interpreter")
+def test_sort_with_the_stable_flag(cpu_codegen, tmp_path, monkeypatch):
+    """``torch.sort(..., stable=True)`` (``aten.sort.stable``) is the sort the
+    default overload gets: equal elements keep their input order."""
+
+    def stable(x: torch.Tensor):
+        m, n = x.shape
+        values = torch.empty_like(x)
+        order = torch.empty((m, n), dtype=torch.int64, device=x.device)
+        down_order = torch.empty((m, n), dtype=torch.int64, device=x.device)
+        for row in hl.tile(m):
+            up, up_order = torch.sort(x[row, :], dim=-1, stable=True)
+            values[row, :] = up
+            order[row, :] = up_order
+            down = torch.sort(x[row, :], dim=-1, descending=True, stable=True)
+            down_order[row, :] = down.indices
+        return values, order, down_order
+
+    def stable_values(x: torch.Tensor):
+        values = torch.empty_like(x)
+        for row in hl.tile(x.size(0)):
+            values[row, :] = torch.sort(x[row, :], dim=-1, stable=True).values
+        return values
+
+    def interpret(kernel, x, name):
+        bound = helion.kernel(
+            kernel, backend="triton", static_shapes=True, autotune_effort="none"
+        )._bind_isolated((x,))
+        code = bound.to_code(bound.config_spec.default_config())
+        return code, interpret_triton_selection(
+            code, (x,), tmp_path / name, monkeypatch
+        )
+
+    x = _padded_rows(torch.float32)
+    expected = _stable_selections(x)
+    _, (values, order, down_order) = interpret(stable, x, "stable.py")
+    assert torch.equal(order, expected[1])
+    assert torch.equal(down_order, expected[3])
+    assert torch.equal(_bits(values), _bits(expected[0]))
+    # Without used indices too: the zeros and the NaNs stay in input order,
+    # where the default overload orders an image of the bits.
+    code, values = interpret(stable_values, x, "stable_values.py")
+    assert torch.equal(_bits(values), _bits(expected[0]))
+    assert "sort_keys" in code and "sort_image" not in code
+    # Equal integers are the same bits, so theirs stays the image sort.
+    x = _padded_rows(torch.int32)
+    code, values = interpret(stable_values, x, "stable_integers.py")
+    assert torch.equal(values, _stable_selections(x)[0])
+    assert "sort_image" in code and "sort_keys" not in code
+
+
+@skipIfRefEager("executes generated source through Triton's CPU interpreter")
+def test_stable_sort_of_lanes_that_may_be_padding_is_refused(
+    cpu_codegen, tmp_path, monkeypatch
+):
+    """``hl.arange(3)`` and ``hl.zeros([3])`` are four lanes, and a sort would
+    order the fourth among the three elements. Where the sort is lowered such
+    a dim is typed with its lane count, as a dim of four elements is, and a
+    length computed from a block size is padded too. So a sort given
+    ``stable`` is lowered only along a tile's or a slice's dim, of a value
+    that is computed from no value with another kind of dim, and equals
+    eager there."""
+
+    def of_the_range(src: torch.Tensor, x: torch.Tensor):
+        order = torch.zeros([3, x.size(0)], dtype=torch.int64, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            r = hl.arange(3)
+            order[r, tile] = torch.sort(src[r], stable=True).indices[:, None]
+        return order
+
+    def of_the_shape_of_the_range(src: torch.Tensor, x: torch.Tensor):
+        # None of the range's data: no node of the value leads to the range.
+        order = torch.zeros([3, x.size(0)], dtype=torch.int64, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            ones = torch.ones_like(src[hl.arange(3)])
+            order[hl.arange(3), tile] = torch.sort(ones, stable=True).indices[:, None]
+        return order
+
+    def of_a_tensor_of_three(src: torch.Tensor, x: torch.Tensor):
+        # No range in the kernel.
+        out = torch.zeros([x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            ones = hl.zeros([3], dtype=x.dtype) + 1.0
+            out[tile] = torch.sort(ones, stable=True).values.sum() + x[tile, 0] * 0
+        return out
+
+    def of_a_slice_beside_a_range_of_its_length(src: torch.Tensor, x: torch.Tensor):
+        # The load through the range of three gives the slice of three columns
+        # its four lanes too.
+        values = torch.zeros([x.size(0), 3], dtype=x.dtype, device=x.device)
+        firsts = torch.zeros([3, x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            r = hl.arange(3)
+            firsts[r, tile] = src[r][:, None] + x[tile, 0][None, :]
+            part = x[tile, 0:3] - 1.0
+            values[tile, :] = torch.sort(part, dim=-1, stable=True).values
+        return values, firsts
+
+    def of_a_power_of_two_range(src: torch.Tensor, x: torch.Tensor):
+        # A limit: four elements in four lanes have the shape of three in four.
+        order = torch.zeros([4, x.size(0)], dtype=torch.int64, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            r = hl.arange(4)
+            order[r, tile] = torch.sort(src[r], stable=True).indices[:, None]
+        return order
+
+    def of_a_length_computed_from_a_block_size(src: torch.Tensor, x: torch.Tensor):
+        # 3 * block size elements in the next power of two lanes: no block.
+        out = torch.zeros([x.size(0)], dtype=torch.int64, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            r = hl.arange(3 * tile.block_size, dtype=torch.int32)
+            out[tile] = torch.sort(r, stable=True).indices.sum() + tile.index * 0
+        return out
+
+    def of_a_length_that_is_a_grid_index(src: torch.Tensor, x: torch.Tensor):
+        # The index resolves to its loop's block and is no block's size.
+        out = torch.zeros([4], dtype=torch.int64, device=x.device)
+        for i in hl.grid(4):
+            ones = hl.zeros([i], dtype=x.dtype) + 1.0
+            out[i] = torch.sort(ones, stable=True).indices.sum()
+        return out
+
+    def of_a_single_element(src: torch.Tensor, x: torch.Tensor):
+        # The sort takes its extent and mask from the sorted dim's block.
+        values = torch.zeros([x.size(0), 1], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            one = x[tile, 0][:, None]
+            values[tile, :] = torch.sort(one, dim=-1, stable=True).values
+        return values
+
+    def of_rows_of_the_range(src: torch.Tensor, x: torch.Tensor):
+        # Along the tile's dim; the sum over the range's dim behind the sort
+        # would add the fourth row.
+        out = torch.zeros([x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            rows = src[hl.arange(3)][:, None] + x[tile, 0][None, :]
+            out[tile] = torch.sort(rows, dim=-1, stable=True).values.sum(0)
+        return out
+
+    def of_rows_of_a_length_computed_from_a_block_size(
+        src: torch.Tensor, x: torch.Tensor
+    ):
+        out = torch.zeros([x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            r = hl.arange(3 * tile.block_size)
+            rows = r[:, None] + x[tile, 0][None, :]
+            out[tile] = torch.sort(rows, dim=-1, stable=True).values.sum(0)
+        return out
+
+    def fed_by_the_range(src: torch.Tensor, x: torch.Tensor):
+        # A limit: only a sum over the range reaches the sorted rows.
+        values = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            total = src[hl.arange(3)].sum()
+            values[tile, :] = torch.sort(x[tile, :] + total, dim=-1, stable=True).values
+        return values
+
+    def fed_by_a_tensor_of_three(src: torch.Tensor, x: torch.Tensor):
+        # No range in the kernel: a sum over a factory's three elements,
+        # which are four lanes, reaches the sorted rows.
+        values = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            total = (hl.zeros([3], dtype=x.dtype) + 1.0).sum()
+            values[tile, :] = torch.sort(x[tile, :] + total, dim=-1, stable=True).values
+        return values
+
+    def read_in_an_inner_loop(src: torch.Tensor, x: torch.Tensor):
+        values = torch.zeros([*x.shape, src.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            rows = x[tile, :] + src[hl.arange(3)].sum()
+            for step in hl.tile(src.size(0)):
+                up = torch.sort(rows, dim=-1, stable=True).values
+                values[tile, :, step] = up[:, :, None] + src[step][None, None, :] * 0
+        return values
+
+    def carried_from_the_range(src: torch.Tensor, x: torch.Tensor):
+        values = torch.zeros([*x.shape, src.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            carry = x[tile, :] * 1.0
+            for step in hl.tile(src.size(0)):
+                # The carry's update, below the sort, brings the range in.
+                up = torch.sort(carry, dim=-1, stable=True).values
+                values[tile, :, step] = up[:, :, None] + src[step][None, None, :] * 0
+                carry = carry + src[hl.arange(3)].sum()
+        return values
+
+    def of_a_loop_result(src: torch.Tensor, x: torch.Tensor):
+        # A limit: the loop's body is not followed, and the kernel has a range.
+        values = torch.empty_like(x)
+        firsts = torch.zeros([3, x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            r = hl.arange(3)
+            firsts[r, tile] = src[r][:, None] + x[tile, 0][None, :]
+            rows = x[tile, :] * 1.0
+            for step in hl.tile(src.size(0)):
+                rows = rows + src[step].sum()
+            values[tile, :] = torch.sort(rows, dim=-1, stable=True).values
+        return values, firsts
+
+    def beside_the_range(src: torch.Tensor, x: torch.Tensor):
+        values = torch.empty_like(x)
+        order = torch.empty(x.shape, dtype=torch.int64, device=x.device)
+        carried = torch.zeros([*x.shape, src.size(0)], dtype=x.dtype, device=x.device)
+        firsts = torch.zeros([3, x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            r = hl.arange(3)
+            firsts[r, tile] = src[r][:, None] + x[tile, 0][None, :]
+            # A dim of one element among the values the rows are computed from.
+            rows = x[tile, :] + x[tile, 0][:, None] * 0.0
+            up, up_order = torch.sort(rows, dim=-1, stable=True)
+            values[tile, :] = up
+            order[tile, :] = up_order
+            rows = x[tile, :] * 1.0
+            for step in hl.tile(src.size(0)):
+                rows = rows * -2 + src[step].sum()
+                again = torch.sort(rows, dim=-1, stable=True).values
+                carried[tile, :, step] = (
+                    again[:, :, None] + src[step][None, None, :] * 0
+                )
+        return values, order, firsts, carried
+
+    def of_a_loop_result_with_tiles_and_slices_only(src: torch.Tensor, x: torch.Tensor):
+        values = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            rows = x[tile, :] * 1.0
+            for step in hl.tile(src.size(0)):
+                rows = rows + src[step].sum()
+            values[tile, :] = torch.sort(rows, dim=-1, stable=True).values
+        return values
+
+    def bind(kernel, args):
+        return helion.kernel(
+            kernel, backend="triton", static_shapes=True, autotune_effort="none"
+        )._bind_isolated(args)
+
+    src = torch.tensor([2.0, 3.0, 1.0, 0.5])
+    x = torch.tensor([[3.0, 1.0, 2.0, 1.0, 3.0], [0.5, 0.5, -1.0, 4.0, -1.0]])
+    for kernel in (
+        # The sorted dim is no tile's and no slice's.
+        of_the_range,
+        of_the_shape_of_the_range,
+        of_a_tensor_of_three,
+        of_a_slice_beside_a_range_of_its_length,
+        of_a_power_of_two_range,
+        of_a_length_computed_from_a_block_size,
+        of_a_length_that_is_a_grid_index,
+        of_a_single_element,
+        # Another dim of the sorted value is none.
+        of_rows_of_the_range,
+        of_rows_of_a_length_computed_from_a_block_size,
+        # A slice's dim of a value computed from one with such a dim.
+        fed_by_the_range,
+        fed_by_a_tensor_of_three,
+        read_in_an_inner_loop,
+        carried_from_the_range,
+        of_a_loop_result,
+    ):
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="may hold padding lanes"
+        ):
+            bind(kernel, (src, x))
+    bound = bind(beside_the_range, (src, x))
+    config = bound.config_spec.default_config()
+    # One tile of the inner loop: the carry is updated once.
+    config.config.update(block_sizes=[2, 4])
+    values, order, firsts, carried = interpret_triton_selection(
+        bound.to_code(config), (src, x), tmp_path / "beside_the_range.py", monkeypatch
+    )
+    expected = torch.sort(x, dim=-1, stable=True)
+    assert torch.equal(values, expected.values)
+    assert torch.equal(order, expected.indices)
+    assert torch.equal(firsts, src[:3, None] + x[None, :, 0])
+    again = torch.sort(x * -2 + src.sum(), dim=-1, stable=True).values
+    assert torch.equal(carried, again[:, :, None].expand(-1, -1, 4))
+    # With no dim but tiles' and slices' in the kernel, a loop's result is
+    # nothing to refuse.
+    bound = bind(of_a_loop_result_with_tiles_and_slices_only, (src, x))
+    config = bound.config_spec.default_config()
+    config.config.update(block_sizes=[2, 4])
+    values = interpret_triton_selection(
+        bound.to_code(config), (src, x), tmp_path / "of_a_loop_result.py", monkeypatch
+    )
+    assert torch.equal(values, torch.sort(x + src.sum(), dim=-1, stable=True).values)

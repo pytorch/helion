@@ -1,6 +1,7 @@
 """Tests for the subprocess benchmark path used to hang-protect autotune."""
 
 from __future__ import annotations
+import __future__
 
 import asyncio
 import dataclasses
@@ -29,7 +30,9 @@ from typing import Any
 from typing import cast
 import unittest
 from unittest.mock import Mock
+from unittest.mock import call
 from unittest.mock import patch
+import uuid
 
 import pytest
 import torch
@@ -54,6 +57,7 @@ from helion.autotuner.benchmark_job import BenchmarkJob
 from helion.autotuner.benchmark_job import CompiledFunctionLoadError
 from helion.autotuner.benchmark_job import _load_compiled_fn_for_worker
 from helion.autotuner.benchmark_prelude import PreludeFailed
+from helion.autotuner.benchmark_provider import CANDIDATE_WINDOW_MS
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
@@ -70,7 +74,9 @@ from helion.autotuner.benchmark_worker import PhasedJob
 from helion.autotuner.benchmark_worker import _PhaseReport
 from helion.autotuner.benchmark_worker import _set_job_phase
 from helion.autotuner.benchmark_worker import job_phase
+from helion.autotuner.benchmarking import SEARCH_REPLAY_BATCH_US
 from helion.autotuner.benchmarking import KernelTraceUnreadable
+from helion.autotuner.benchmarking import _bytes_taken_from_device
 from helion.autotuner.benchmarking import _estimate_runtime_and_warmup
 from helion.autotuner.benchmarking import do_bench
 from helion.autotuner.benchmarking import do_bench_generic
@@ -80,6 +86,7 @@ from helion.autotuner.logger import match_device_out_of_memory
 from helion.autotuner.logger import match_unrecoverable_runtime_error
 from helion.autotuner.logger import runtime_error_message
 from helion.autotuner.metrics import AutotuneMetrics
+from helion.autotuner.precompile_future import _INLINE_SOURCE_MODULES
 from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _load_compiled_fn
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
@@ -95,6 +102,7 @@ from helion.runtime.cute.launcher import _create_cute_wrapper
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     import contextlib
 
     from helion.runtime.kernel import CompiledConfig
@@ -102,6 +110,22 @@ if TYPE_CHECKING:
 
 # Job callables: must be at module level so multiprocessing.spawn can
 # re-import them in the child.
+
+
+class _LoadAndCallInlineJob:
+    """Module-level job for testing spawned BenchmarkWorker loading of
+    inline (linecache-backed) source modules."""
+
+    def __init__(self, fn_spec: SerializedCompiledFunction, x: int) -> None:
+        self.fn_spec = fn_spec
+        self.x = x
+
+    def __call__(self) -> int:
+        fn = _load_compiled_fn(self.fn_spec)
+        try:
+            return int(fn(self.x))
+        finally:
+            _unload_compiled_fn(fn)
 
 
 def _precompile_after_ready(
@@ -534,6 +558,43 @@ class _FakeTimingEvent:
 
     def elapsed_time(self, end_event: _FakeTimingEvent) -> float:
         return self.elapsed_times.pop(0)
+
+
+# Whether allocations on ``DEVICE`` come from PyTorch's caching allocator and
+# its blocks: a CUDA device that is there, the native allocator, caching on
+# (either spelling of the variable turns it off).
+_HAS_CACHING_ALLOCATOR = (
+    torch.cuda.is_available()
+    and DEVICE.type == "cuda"
+    and torch.cuda.get_allocator_backend() == "native"
+    and os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING") != "1"
+    and os.environ.get("PYTORCH_NO_HIP_MEMORY_CACHING") != "1"
+)
+
+
+def _scripted_event_timer(
+    elapsed_times: list[float],
+    flush_buffer: Callable[[], object] = object,
+) -> Any:
+    """``do_bench`` on a stand-in Triton driver, as a patch to enter: each
+    pair of events reads the next of ``elapsed_times``, a flush does nothing
+    and the flush buffer is what ``flush_buffer`` makes."""
+    active = SimpleNamespace()
+    active.get_device_interface = lambda: SimpleNamespace(
+        Event=lambda **kwargs: _FakeTimingEvent(elapsed_times),
+        synchronize=lambda: None,
+    )
+    active.get_empty_cache_for_benchmark = flush_buffer
+    active.clear_cache = lambda cache: None
+    triton_module = ModuleType("triton")
+    triton_module.runtime = SimpleNamespace(driver=SimpleNamespace(active=active))
+    testing_module = ModuleType("triton.testing")
+    testing_module._summarize_statistics = lambda times, quantiles, return_mode: (
+        statistics.median(times)
+    )
+    return patch.dict(
+        sys.modules, {"triton": triton_module, "triton.testing": testing_module}
+    )
 
 
 @pytest.mark.cpu_only
@@ -1120,6 +1181,508 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
 
         self.assertNotIn(origin_name, sys.modules)
 
+    def test_serialized_compiled_function_positional_compat(self) -> None:
+        """Adding ``inline_source_modules`` at the end preserves 7-arg
+        positional construction."""
+        fn_spec = SerializedCompiledFunction(
+            "call",
+            "def call():\n    return 1\n",
+            None,
+            None,
+            "abc",
+            [],
+            ("_helion_call",),
+        )
+        self.assertEqual(fn_spec.source_hash_globals, ("_helion_call",))
+        self.assertEqual(fn_spec.inline_source_modules, [])
+
+    def test_inline_source_module_serialize_and_load(self) -> None:
+        """Pure ``linecache``-backed synthetic origin modules are shipped in
+        ``inline_source_modules`` and re-registered by ``_load_compiled_fn``,
+        preserving unrelated ``sys.modules`` entries such as ``torch.ops``."""
+        origin_name = f"helion_test_inline_origin_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-inline-{origin_name}>"
+        origin_src = "import math\nSCALE = 7\ndef scale(v):\n    return v * SCALE\n"
+        compiled_name = f"helion_test_compiled_inline_{uuid.uuid4().hex[:10]}"
+        compiled_file = f"<helion-test-compiled-{compiled_name}>"
+        compiled_src = (
+            "import json\n"
+            f"import {origin_name} as _source_module\n"
+            "def call(x):\n"
+            "    return _source_module.scale(x)\n"
+        )
+        linecache.cache[origin_file] = (
+            len(origin_src),
+            None,
+            origin_src.splitlines(True),
+            origin_file,
+        )
+        linecache.cache[compiled_file] = (
+            len(compiled_src),
+            None,
+            compiled_src.splitlines(True),
+            compiled_file,
+        )
+        origin_mod = ModuleType(origin_name)
+        origin_mod.__file__ = origin_file
+        sys.modules[origin_name] = origin_mod
+        compiled_mod = ModuleType(compiled_name)
+        compiled_mod.__file__ = compiled_file
+        sys.modules[compiled_name] = compiled_mod
+        try:
+            exec(
+                compile(origin_src, origin_file, "exec", dont_inherit=True),
+                origin_mod.__dict__,
+            )
+            exec(compile(compiled_src, compiled_file, "exec"), compiled_mod.__dict__)
+            fn_spec = _serialize_compiled_fn(compiled_mod.call)
+            self.assertEqual(fn_spec.source_modules, [])
+            self.assertEqual(
+                fn_spec.inline_source_modules,
+                [(origin_name, origin_file, origin_src, 0)],
+            )
+
+            # Unused import of the same module ships an empty stub (zero re-exec).
+            unused_name = f"helion_test_compiled_unused_{uuid.uuid4().hex[:10]}"
+            unused_file = f"<helion-test-unused-{unused_name}>"
+            unused_src = (
+                f"import {origin_name} as _source_module\ndef call(x):\n    return x\n"
+            )
+            linecache.cache[unused_file] = (
+                len(unused_src),
+                None,
+                unused_src.splitlines(True),
+                unused_file,
+            )
+            unused_mod = ModuleType(unused_name)
+            unused_mod.__file__ = unused_file
+            sys.modules[unused_name] = unused_mod
+            try:
+                exec(compile(unused_src, unused_file, "exec"), unused_mod.__dict__)
+                unused_spec = _serialize_compiled_fn(unused_mod.call)
+                self.assertEqual(
+                    unused_spec.inline_source_modules,
+                    [(origin_name, origin_file, "", 0)],
+                )
+            finally:
+                sys.modules.pop(unused_name, None)
+                linecache.cache.pop(unused_file, None)
+
+            # Verify stub load followed by full load upgrades cleanly in the
+            # same process (long-lived worker reuse).
+            saved_origin = sys.modules.pop(origin_name)
+            saved_lc = linecache.cache.pop(origin_file)
+            try:
+                loaded_stub = _load_compiled_fn(unused_spec)
+                try:
+                    self.assertEqual(loaded_stub(5), 5)
+                finally:
+                    _unload_compiled_fn(loaded_stub)
+                # A later job referencing the module WITHOUT shipping it must
+                # NOT silently bind to the prior job's stub (must raise
+                # ModuleNotFoundError -> CompiledFunctionLoadError).
+                unshipped_spec = SerializedCompiledFunction(
+                    function_name="call",
+                    source_code=compiled_src,
+                    filename=None,
+                    module_name=None,
+                )
+                with self.assertRaisesRegex(
+                    CompiledFunctionLoadError,
+                    f"ModuleNotFoundError.*{origin_name}",
+                ):
+                    BenchmarkJob(unshipped_spec, "unused-args.pt")()
+
+                # Loading a stub then loading a full spec clears the stub first
+                # and leaves PyTorch's dynamic sys.modules entries intact.
+                loaded_stub2 = _load_compiled_fn(unused_spec)
+                try:
+                    self.assertEqual(loaded_stub2(5), 5)
+                finally:
+                    _unload_compiled_fn(loaded_stub2)
+                loaded = _load_compiled_fn(fn_spec)
+                try:
+                    self.assertEqual(loaded(6), 42)
+                    self.assertIn(origin_file, linecache.cache)
+                    self.assertIn("torch.ops", sys.modules)
+                    self.assertIn("torch.classes", sys.modules)
+                finally:
+                    _unload_compiled_fn(loaded)
+                sys.modules.pop(origin_name, None)
+                linecache.cache.pop(origin_file, None)
+            finally:
+                sys.modules[origin_name] = saved_origin
+                linecache.cache[origin_file] = saved_lc
+        finally:
+            sys.modules.pop(compiled_name, None)
+            sys.modules.pop(origin_name, None)
+            linecache.cache.pop(compiled_file, None)
+            linecache.cache.pop(origin_file, None)
+
+    def test_inline_source_module_preserves_inherited_future_annotations_flag(
+        self,
+    ) -> None:
+        """When an inline origin module inherits ``CO_FUTURE_ANNOTATIONS`` from
+        its caller without declaring it in source, the validated compiler flags
+        are shipped so the worker rebuilds functions with identical ``co_flags``."""
+        origin_name = f"helion_test_inh_origin_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-inh-{origin_name}>"
+        origin_src = "def probe():\n    return compile('v: Missing', '<p>', 'exec')\n"
+        compiled_name = f"helion_test_inh_comp_{uuid.uuid4().hex[:10]}"
+        compiled_file = f"<helion-test-inh-comp-{compiled_name}>"
+        compiled_src = (
+            f"import {origin_name} as _source_module\n"
+            "def call():\n"
+            "    return _source_module.probe()\n"
+        )
+        linecache.cache[origin_file] = (
+            len(origin_src),
+            None,
+            origin_src.splitlines(True),
+            origin_file,
+        )
+        linecache.cache[compiled_file] = (
+            len(compiled_src),
+            None,
+            compiled_src.splitlines(True),
+            compiled_file,
+        )
+        origin_mod = ModuleType(origin_name)
+        origin_mod.__file__ = origin_file
+        sys.modules[origin_name] = origin_mod
+        compiled_mod = ModuleType(compiled_name)
+        compiled_mod.__file__ = compiled_file
+        sys.modules[compiled_name] = compiled_mod
+        try:
+            # This test file has `from __future__ import annotations`, so
+            # compile(..., dont_inherit=False) inherits CO_FUTURE_ANNOTATIONS.
+            exec(compile(origin_src, origin_file, "exec"), origin_mod.__dict__)
+            exec(compile(compiled_src, compiled_file, "exec"), compiled_mod.__dict__)
+            parent_flags = origin_mod.probe.__code__.co_flags
+            self.assertTrue(parent_flags & __future__.annotations.compiler_flag)
+            fn_spec = _serialize_compiled_fn(compiled_mod.call)
+            self.assertEqual(
+                fn_spec.inline_source_modules,
+                [
+                    (
+                        origin_name,
+                        origin_file,
+                        origin_src,
+                        __future__.annotations.compiler_flag,
+                    )
+                ],
+            )
+            saved_origin = sys.modules.pop(origin_name)
+            saved_lc = linecache.cache.pop(origin_file)
+            try:
+                loaded = _load_compiled_fn(fn_spec)
+                try:
+                    rebuilt = sys.modules[origin_name]
+                    self.assertEqual(rebuilt.probe.__code__.co_flags, parent_flags)
+                    exec(loaded(), {})
+                finally:
+                    _unload_compiled_fn(loaded)
+                sys.modules.pop(origin_name, None)
+                linecache.cache.pop(origin_file, None)
+            finally:
+                sys.modules[origin_name] = saved_origin
+                linecache.cache[origin_file] = saved_lc
+        finally:
+            sys.modules.pop(compiled_name, None)
+            sys.modules.pop(origin_name, None)
+            linecache.cache.pop(compiled_file, None)
+            linecache.cache.pop(origin_file, None)
+
+    def test_inline_source_module_refuses_mutated_injected_side_effect_and_empty(
+        self,
+    ) -> None:
+        """Modules whose live state diverges from their ``linecache`` source,
+        that have top-level calls/side effects, that have empty ``linecache``
+        entries, or that are freshly importable on disk are NOT shipped as
+        inline source modules, preserving in-process fallback."""
+
+        def _rebind_f_to_g(mod: ModuleType) -> None:
+            mod.f = mod.g  # type: ignore[attr-defined]
+
+        def _mutate_defaults(mod: ModuleType) -> None:
+            mod.f.__defaults__ = (9,)  # type: ignore[attr-defined]
+
+        def _set_fn_attr(mod: ModuleType) -> None:
+            mod.f.extra = 1  # type: ignore[attr-defined]
+
+        def _replace_same_name(mod: ModuleType) -> None:
+            exec(
+                compile("def f(x):\n    return x * 9\n", mod.__file__ or "", "exec"),
+                mod.__dict__,
+            )
+
+        def _replace_different_filename(mod: ModuleType) -> None:
+            exec(
+                compile(
+                    "def f(x):\n    return x * 7\n",
+                    "<other-inline-filename>",
+                    "exec",
+                ),
+                mod.__dict__,
+            )
+
+        def _replace_foreign_globals(mod: ModuleType) -> None:
+            ns: dict[str, object] = {"__name__": mod.__name__}
+            exec(
+                compile("def f(x):\n    return x * 7\n", mod.__file__ or "", "exec"),
+                ns,
+            )
+            mod.__dict__["f"] = ns["f"]
+
+        cases: list[tuple[str, str, object]] = [
+            ("mutated", "SCALE = 7\ndef f(x):\n    return x * SCALE\n", {"SCALE": 9}),
+            ("injected", "SCALE = 7\ndef f(x):\n    return x * SCALE\n", {"EXTRA": 1}),
+            (
+                "injected_dunder",
+                "def f(x):\n    return x * __factor__\n",
+                {"__factor__": 3},
+            ),
+            ("top_call", "VAL = abs(-3)\ndef f(x):\n    return x + VAL\n", {}),
+            (
+                "class_body_exec",
+                "class C:\n    X = abs(-3)\ndef f(x):\n    return x + C.X\n",
+                {},
+            ),
+            (
+                "non_literal_default",
+                "def f(x, d=abs(-1)):\n    return x + d\n",
+                {},
+            ),
+            (
+                "eval_annotation",
+                "def f(x: abs(-1)):\n    return x\n",
+                {},
+            ),
+            (
+                "rebound_fn",
+                "def f(x):\n    return x * 7\ndef g(x):\n    return x * 9\n",
+                _rebind_f_to_g,
+            ),
+            (
+                "mutated_defaults",
+                "def f(x, k=7):\n    return x * k\n",
+                _mutate_defaults,
+            ),
+            (
+                "fn_attr",
+                "def f(x):\n    return x\n",
+                _set_fn_attr,
+            ),
+            (
+                "same_name_replacement",
+                "def f(x):\n    return x * 7\n",
+                _replace_same_name,
+            ),
+            (
+                "different_filename",
+                "def f(x):\n    return x * 7\n",
+                _replace_different_filename,
+            ),
+            (
+                "foreign_globals_fn",
+                "def f(x):\n    return x * 7\n",
+                _replace_foreign_globals,
+            ),
+            ("empty_lc", "SCALE = 7\ndef f(x):\n    return x * SCALE\n", None),
+        ]
+        for tag, origin_src, post_mutate in cases:
+            origin_name = f"helion_test_refuse_{tag}_{uuid.uuid4().hex[:8]}"
+            origin_file = f"<helion-test-refuse-{origin_name}>"
+            compiled_name = f"helion_test_comp_{tag}_{uuid.uuid4().hex[:8]}"
+            compiled_file = f"<helion-test-comp-{compiled_name}>"
+            compiled_src = (
+                f"import {origin_name} as _source_module\n"
+                "def call(x):\n"
+                "    return _source_module.f(x)\n"
+            )
+            if post_mutate is None:
+                # Empty linecache entry must be skipped.
+                linecache.cache[origin_file] = (0, None, [], origin_file)
+            else:
+                linecache.cache[origin_file] = (
+                    len(origin_src),
+                    None,
+                    origin_src.splitlines(True),
+                    origin_file,
+                )
+            linecache.cache[compiled_file] = (
+                len(compiled_src),
+                None,
+                compiled_src.splitlines(True),
+                compiled_file,
+            )
+            origin_mod = ModuleType(origin_name)
+            origin_mod.__file__ = origin_file
+            sys.modules[origin_name] = origin_mod
+            compiled_mod = ModuleType(compiled_name)
+            compiled_mod.__file__ = compiled_file
+            sys.modules[compiled_name] = compiled_mod
+            try:
+                exec(compile(origin_src, origin_file, "exec"), origin_mod.__dict__)
+                if isinstance(post_mutate, dict):
+                    origin_mod.__dict__.update(post_mutate)
+                elif callable(post_mutate):
+                    post_mutate(origin_mod)
+                exec(
+                    compile(compiled_src, compiled_file, "exec"), compiled_mod.__dict__
+                )
+                fn_spec = _serialize_compiled_fn(compiled_mod.call)
+                self.assertEqual(fn_spec.inline_source_modules, [], msg=tag)
+            finally:
+                sys.modules.pop(compiled_name, None)
+                sys.modules.pop(origin_name, None)
+                linecache.cache.pop(compiled_file, None)
+                linecache.cache.pop(origin_file, None)
+
+        # A real importable module (``json``) is never shipped even if present
+        # in the compiled module globals alongside a synthetic linecache entry.
+        comp2 = f"helion_test_comp_imp_{uuid.uuid4().hex[:8]}"
+        comp2_file = f"<helion-test-comp-{comp2}>"
+        comp2_src = "import json\ndef call(x):\n    return json.dumps(x)\n"
+        linecache.cache[comp2_file] = (
+            len(comp2_src),
+            None,
+            comp2_src.splitlines(True),
+            comp2_file,
+        )
+        comp2_mod = ModuleType(comp2)
+        comp2_mod.__file__ = comp2_file
+        sys.modules[comp2] = comp2_mod
+        try:
+            exec(compile(comp2_src, comp2_file, "exec"), comp2_mod.__dict__)
+            fn_spec = _serialize_compiled_fn(comp2_mod.call)
+            self.assertEqual(fn_spec.source_modules, [])
+            self.assertEqual(fn_spec.inline_source_modules, [])
+        finally:
+            sys.modules.pop(comp2, None)
+            linecache.cache.pop(comp2_file, None)
+
+    @pytest.mark.slow
+    def test_inline_source_module_loads_in_spawned_benchmark_worker(self) -> None:
+        """A real spawned ``BenchmarkWorker`` resolves ``import <origin>`` for
+        an in-memory ``linecache``-backed synthetic origin module."""
+        origin_name = f"helion_test_spawn_inline_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-spawn-inline-{origin_name}>"
+        origin_src = "FACTOR = 9\ndef mul(v):\n    return v * FACTOR\n"
+        fn_spec = SerializedCompiledFunction(
+            function_name="call",
+            source_code=(
+                f"import {origin_name} as _source_module\n"
+                "def call(x):\n"
+                "    return _source_module.mul(x)\n"
+            ),
+            filename=None,
+            module_name=None,
+            inline_source_modules=[(origin_name, origin_file, origin_src, 0)],
+        )
+        worker = BenchmarkWorker(device=None)
+        try:
+            result = worker.run(_LoadAndCallInlineJob(fn_spec, 7), timeout=30.0)
+            self.assertEqual(result, 63)
+        finally:
+            worker.shutdown()
+
+    def test_inline_source_module_exec_failure_is_classified_and_cleaned_up(
+        self,
+    ) -> None:
+        origin_name = f"helion_test_failing_inline_{uuid.uuid4().hex[:10]}"
+        origin_file = f"<helion-test-failing-inline-{origin_name}>"
+        sys.modules.pop(origin_name, None)
+        linecache.cache.pop(origin_file, None)
+        fn_spec = SerializedCompiledFunction(
+            function_name="call",
+            source_code=f"import {origin_name}\ndef call():\n    return None\n",
+            filename=None,
+            module_name=None,
+            inline_source_modules=[
+                (
+                    origin_name,
+                    origin_file,
+                    "PARTIAL = True\nraise RuntimeError('inline origin exec failed')\n",
+                    0,
+                )
+            ],
+        )
+
+        with self.assertRaisesRegex(
+            CompiledFunctionLoadError,
+            "RuntimeError.*inline origin exec failed",
+        ):
+            BenchmarkJob(fn_spec, "unused-args.pt")()
+
+        self.assertNotIn(origin_name, sys.modules)
+        self.assertNotIn(origin_file, linecache.cache)
+
+    def test_inline_source_module_reexecutes_when_source_or_flags_change(self) -> None:
+        origin_name = "_helion_test_inline_reregister_origin"
+        origin_file = f"<helion-test-inline-reregister-{origin_name}>"
+        sys.modules.pop(origin_name, None)
+        linecache.cache.pop(origin_file, None)
+        _INLINE_SOURCE_MODULES.pop(origin_name, None)
+
+        def _spec(scale_val: int | None, flags: int = 0) -> SerializedCompiledFunction:
+            inline = (
+                []
+                if scale_val is None
+                else [
+                    (
+                        origin_name,
+                        origin_file,
+                        f"SCALE = {scale_val}\ndef scale(v):\n    return v * SCALE\n",
+                        flags,
+                    )
+                ]
+            )
+            return SerializedCompiledFunction(
+                function_name="call",
+                source_code=(
+                    f"import {origin_name} as _source_module\n"
+                    "def call(x):\n"
+                    "    return _source_module.scale(x)\n"
+                ),
+                filename=None,
+                module_name=None,
+                inline_source_modules=inline,
+            )
+
+        try:
+            fn1 = _load_compiled_fn(_spec(7))
+            self.assertEqual(fn1(2), 14)
+            mod1 = sys.modules[origin_name]
+            _unload_compiled_fn(fn1)
+
+            fn2 = _load_compiled_fn(_spec(9))
+            self.assertEqual(fn2(2), 18)
+            mod2 = sys.modules[origin_name]
+            self.assertIsNot(mod2, mod1)
+            _unload_compiled_fn(fn2)
+
+            # Re-exec also triggers on changed compile flags (verifying both new
+            # module identity and updated function code flags).
+            ann_flag = __future__.annotations.compiler_flag
+            fn3 = _load_compiled_fn(_spec(9, flags=ann_flag))
+            self.assertEqual(fn3(2), 18)
+            mod3 = sys.modules[origin_name]
+            self.assertIsNot(mod3, mod2)
+            self.assertTrue(mod3.scale.__code__.co_flags & ann_flag)
+            _unload_compiled_fn(fn3)
+
+            # A later spec that stops shipping the inline module must drop the
+            # prior registration and fail to load instead of reusing stale globals.
+            with self.assertRaises(ModuleNotFoundError):
+                _load_compiled_fn(_spec(None))
+            self.assertNotIn(origin_name, sys.modules)
+            self.assertNotIn(origin_name, _INLINE_SOURCE_MODULES)
+        finally:
+            sys.modules.pop(origin_name, None)
+            linecache.cache.pop(origin_file, None)
+            _INLINE_SOURCE_MODULES.pop(origin_name, None)
+
     def test_benchmark_job_does_not_reclassify_post_load_failure(self) -> None:
         fn_spec = SerializedCompiledFunction(
             function_name="call",
@@ -1451,29 +2014,242 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             nonlocal invocation_count
             invocation_count += 1
 
-        active = SimpleNamespace()
-        active.get_device_interface = lambda: SimpleNamespace(
-            Event=lambda **kwargs: _FakeTimingEvent(elapsed_times),
-            synchronize=lambda: None,
-        )
-        active.get_empty_cache_for_benchmark = lambda: object()
-        active.clear_cache = lambda cache: None
-        runtime = SimpleNamespace(driver=SimpleNamespace(active=active))
-        triton_module = ModuleType("triton")
-        triton_module.runtime = runtime
-        testing_module = ModuleType("triton.testing")
-        testing_module._summarize_statistics = lambda times, quantiles, return_mode: (
-            statistics.median(times)
-        )
-
-        with patch.dict(
-            sys.modules,
-            {"triton": triton_module, "triton.testing": testing_module},
-        ):
+        with _scripted_event_timer(elapsed_times):
             result = do_bench(fn, warmup=1, rep=3, return_mode="median")
 
         self.assertEqual(invocation_count, 10)
         self.assertAlmostEqual(cast("float", result), 1.0)
+
+    def test_event_probe_is_taken_again_after_a_device_allocation(self) -> None:
+        """A benchmark worker's first candidates: the probe's call waits
+        97 ms on the host for the allocator to take its output's block from
+        the device. The probe is launched again and is no sample: the kernel
+        takes 1 ms and is timed over its window."""
+        invocation_count = 0
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+
+        # the probe, the probe again, the estimate's other four launches and
+        # the window's samples
+        elapsed_times = [98.0, 1.0, 4.0, *[1.0] * 50]
+        # read around the probe, during which the allocator took 1 GB, and
+        # around the four launches
+        taken = Mock(side_effect=[0, 1 << 30, 1 << 30, 1 << 30])
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch("helion.autotuner.benchmarking._bytes_taken_from_device", taken),
+        ):
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=50,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+            )
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        # two probes, four launches, one warm-up call and fifty samples
+        self.assertEqual(invocation_count, 2 + 4 + 1 + 50)
+
+    def test_event_probe_of_a_long_kernel_is_its_sample(self) -> None:
+        """A launch longer than the windows is its own sample: the first one
+        where the allocator held the call's blocks, the one after it where
+        the allocator took memory from the device during the first."""
+        for allocated, launches in ((0, 1), (1 << 30, 2)):
+            with self.subTest(allocated=allocated):
+                fn = Mock()
+                elapsed_times = [150.0, 98.0][-launches:]
+                with (
+                    _scripted_event_timer(elapsed_times),
+                    patch(
+                        "helion.autotuner.benchmarking._bytes_taken_from_device",
+                        Mock(side_effect=[0, allocated]),
+                    ),
+                ):
+                    result = do_bench(
+                        fn,
+                        warmup=1,
+                        rep=50,
+                        return_mode="median",
+                        probe_long_kernel=True,
+                        pre_warmed=True,
+                    )
+
+                self.assertAlmostEqual(cast("float", result), 98.0)
+                self.assertEqual(fn.call_count, launches)
+
+    def test_event_estimate_is_taken_again_after_a_device_allocation(self) -> None:
+        """Without the probe: five launches that waited 100 ms for the
+        allocator would read 21 ms a launch and leave the window one sample.
+        They are taken again and the window has its three."""
+        invocation_count = 0
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+
+        elapsed_times = [105.0, 5.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch(
+                "helion.autotuner.benchmarking._bytes_taken_from_device",
+                Mock(side_effect=[0, 1 << 30]),
+            ),
+        ):
+            result = do_bench(fn, warmup=1, rep=3, return_mode="median")
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        # the setup call, the five launches twice, one warm-up call and
+        # three samples
+        self.assertEqual(invocation_count, 1 + 5 + 5 + 1 + 3)
+
+    def test_ranks_take_the_probe_again_together(self) -> None:
+        """The ranks of a process group launch in lockstep: where a peer's
+        allocator took memory from the device during the probe, a rank whose
+        own allocator held its blocks launches again with it."""
+        fn = Mock()
+        elapsed_times = [98.0, 1.0, 4.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch(
+                "helion.autotuner.benchmarking._bytes_taken_from_device",
+                return_value=0,
+            ),
+            patch(
+                "helion.autotuner.benchmarking.all_ranks_agree",
+                side_effect=[False, True],
+            ) as settled,
+        ):
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=3,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+                process_group_name="workers",
+            )
+
+        self.assertEqual(settled.call_args_list, [call(True, "workers")] * 2)
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        # two probes, four launches, one warm-up call and three samples
+        self.assertEqual(fn.call_count, 2 + 4 + 1 + 3)
+
+    def test_bytes_taken_from_device_ask_the_native_allocator_only(self) -> None:
+        """CUDA before it is initialized has no count, and neither has
+        another allocator, which is not asked for its statistics: a
+        pluggable one raises."""
+        unsupported = RuntimeError(
+            "CUDAPluggableAllocator does not yet support getDeviceStats."
+        )
+        for initialized, backend in (
+            (False, "native"),
+            (True, "pluggable"),
+            (True, "cudaMallocAsync"),
+        ):
+            with (
+                self.subTest(initialized=initialized, backend=backend),
+                patch("torch.cuda.is_initialized", return_value=initialized),
+                patch(
+                    "torch.cuda.get_allocator_backend", return_value=backend
+                ) as asked,
+                patch("torch.cuda.memory_stats", side_effect=unsupported) as stats,
+            ):
+                self.assertEqual(_bytes_taken_from_device(), 0)
+                stats.assert_not_called()
+                # (a build without CUDA has no backend to ask)
+                self.assertEqual(asked.called, initialized)
+        with (
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="native"),
+            patch(
+                "torch.cuda.memory_stats",
+                return_value={"reserved_bytes.all.allocated": 1 << 30},
+            ),
+        ):
+            self.assertEqual(_bytes_taken_from_device(), 1 << 30)
+
+    def test_event_benchmark_under_another_allocator_launches_once(self) -> None:
+        """Under an allocator without the count the timer launches what it
+        always launched, and asks that allocator nothing."""
+        fn = Mock()
+        elapsed_times = [5.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="pluggable"),
+            patch("torch.cuda.memory_stats", side_effect=RuntimeError) as stats,
+        ):
+            result = do_bench(fn, warmup=1, rep=3, return_mode="median")
+
+        stats.assert_not_called()
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        # the setup call, five launches, one warm-up call and three samples
+        self.assertEqual(fn.call_count, 1 + 5 + 1 + 3)
+
+    @pytest.mark.cuda
+    @unittest.skipUnless(_HAS_CACHING_ALLOCATOR, "requires PyTorch's CUDA allocator")
+    def test_bytes_taken_from_device_rise_with_a_new_segment_only(self) -> None:
+        # In a pool of its own, whose blocks no other test left or takes.
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            before = _bytes_taken_from_device()
+            block = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+            taken = _bytes_taken_from_device()
+            self.assertGreaterEqual(taken - before, 32 << 20)
+            del block
+            # served by the block just given back
+            again = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+            self.assertEqual(_bytes_taken_from_device(), taken)
+            self.assertEqual(again.numel(), 32 << 20)
+
+    @pytest.mark.cuda
+    @unittest.skipUnless(_HAS_CACHING_ALLOCATOR, "requires PyTorch's CUDA allocator")
+    def test_event_probe_is_taken_again_when_its_call_allocates(self) -> None:
+        """A benchmark worker's candidate on the caching allocator: the flush
+        buffer, taken after the setup call, takes the block that call's
+        output gave back, so the probe's call takes a block from the device,
+        and the probe is launched again."""
+        invocation_count = 0
+
+        def block() -> torch.Tensor:
+            return torch.empty(64 << 20, dtype=torch.uint8, device=DEVICE)
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+            block()  # the kernel's output
+
+        # the probe (which waited for the device), the probe again, the
+        # estimate's other four launches and the window's samples
+        elapsed_times = [98.0, 1.0, 4.0, *[1.0] * 50]
+        # In a pool of its own, whose blocks no other test left or takes. The
+        # flush buffer is as large as the output, so that it takes the
+        # output's block whole whatever the allocator's rule for cutting one.
+        pool = torch.cuda.MemPool()
+        with (
+            torch.cuda.use_mem_pool(pool),
+            _scripted_event_timer(elapsed_times, block),
+        ):
+            fn()  # the worker's setup call
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=50,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+                l2_flush_mode="call",
+            )
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        self.assertEqual(invocation_count, 1 + 2 + 4 + 1 + 50)
 
     def test_long_kernel_branch_uses_synchronized_probe(self) -> None:
         run_batch = Mock(return_value=0.1)
@@ -1847,12 +2623,13 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertEqual(
             run_job.call_args_list,
             [
-                unittest.mock.call(fn, warmup=1, rep=50),
+                unittest.mock.call(fn, warmup=1, rep=50, candidate=True),
                 unittest.mock.call(
                     fn,
                     warmup=1,
                     rep=50,
                     fixed_repetitions=3,
+                    candidate=True,
                 ),
             ],
         )
@@ -2493,6 +3270,48 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                                 members, use_isolated=False, use_interleaved=True
                             )
                         provider._benchmark_worker.run.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_the_worker_is_asked_whether_it_reads_graph_replays(self) -> None:
+        """Before a search on ROCm settles on graph replays in the benchmark
+        worker, it asks the worker for one re-timing window of the best
+        config on them (``worker_graph_replay_window``). A window that no
+        batch reads (the launch or the batch cannot be captured) and a job
+        that fails give no reading; a sticky device error is reported as
+        one, for the search to fail the config; the provider's timer is
+        left as it was."""
+        provider = self._job_recording_provider()
+        provider.log = Mock()
+        fn = cast("CompiledConfig", object())
+        run = provider._benchmark_worker.run
+        with patch(
+            "helion.autotuner.benchmark_provider._serialize_compiled_fn",
+            return_value=cast("SerializedCompiledFunction", object()),
+        ):
+            self.assertEqual(provider.worker_graph_replay_window(fn), 1.25)
+            (job,) = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(job.replay_batch_us, SEARCH_REPLAY_BATCH_US)
+            self.assertTrue(job.replay_batch_only)
+            self.assertEqual(job.rep, CANDIDATE_WINDOW_MS)
+            self.assertFalse(provider.replay_search_candidates)
+            run.return_value = math.inf
+            self.assertIsNone(provider.worker_graph_replay_window(fn))
+            run.side_effect = BenchmarkWorkerDied("the worker died")
+            self.assertIsNone(provider.worker_graph_replay_window(fn))
+            self.assertFalse(provider.replay_search_candidates)
+            provider.log.warning.assert_called_once()
+            run.side_effect = RuntimeError("an illegal memory access was encountered")
+            self.assertEqual(
+                provider.worker_graph_replay_window(fn),
+                IsolatedBenchmarkFailure("error"),
+            )
+            self.assertFalse(provider.replay_search_candidates)
+            # (a search that settled already keeps its timer)
+            run.side_effect = None
+            run.return_value = 1.25
+            provider.replay_search_candidates = True
+            self.assertEqual(provider.worker_graph_replay_window(fn), 1.25)
+            self.assertTrue(provider.replay_search_candidates)
 
     def test_long_kernel_probe_uses_search_or_backend_policy(self) -> None:
         # The probe applies to flash searches on both timer paths: the
@@ -5294,6 +6113,8 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
         def maybe_crash(
             self: LocalBenchmarkProvider,
             fn: CompiledConfig,
+            *,
+            config: Config | None = None,
         ) -> AccuracyCheckResult | None:
             call_count[0] += 1
             # Crash exactly once, early: every induced crash costs a ~5s worker
@@ -5310,7 +6131,7 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
                     _RaiseRuntimeError("an illegal memory access was encountered"),
                     timeout=float(self.settings.autotune_benchmark_timeout),
                 )
-            return original(self, fn)
+            return original(self, fn, config=config)
 
         inplace_add = _inplace_add_kernel(32, 64, 128)
 
@@ -5357,7 +6178,10 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
             return result
 
         def spy_check(
-            self: LocalBenchmarkProvider, fn: CompiledConfig
+            self: LocalBenchmarkProvider,
+            fn: CompiledConfig,
+            *,
+            config: Config | None = None,
         ) -> AccuracyCheckResult | None:
             check_jobs.append(
                 (
@@ -5365,7 +6189,7 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
                     self._precompile_baseline_post_args_path,
                 )
             )
-            result = original_check(self, fn)
+            result = original_check(self, fn, config=config)
             assert result is not None, "the accuracy check fell back in-process"
             return result
 

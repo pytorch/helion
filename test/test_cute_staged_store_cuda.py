@@ -85,6 +85,32 @@ def _is_staged(kernel: helion.Kernel, args: tuple[object, ...]) -> bool:
         ((3, 40, 12), torch.bfloat16, 9, _WARP, True),
         # The packet loads with their direct scalar stores.
         ((3, 40, 16), torch.bfloat16, 9, _WARP | {"cute_staged_store": False}, False),
+        # Eight slots: rows of one packet, a thread's rows 128 bytes after
+        # its neighbour's, so the image carries a gap behind each thread's
+        # rows (``_bank_spread``); 1024 elements in full tiles, then 1920
+        # with a partial tile, which keeps its direct stores.
+        (
+            (2, 32, 16),
+            torch.bfloat16,
+            8,
+            register_tile_config(threads=32, window_block=8),
+            True,
+        ),
+        (
+            (3, 40, 16),
+            torch.bfloat16,
+            8,
+            register_tile_config(threads=32, window_block=8),
+            True,
+        ),
+        # fp32 rows of four slots (one packet), gaps of four elements.
+        (
+            (2, 32, 16),
+            torch.float32,
+            4,
+            register_tile_config(threads=32, window_block=4, vec=4),
+            True,
+        ),
     ],
     ids=[
         "partial_last_tile",
@@ -94,6 +120,9 @@ def _is_staged(kernel: helion.Kernel, args: tuple[object, ...]) -> bool:
         "slots_on_threads",
         "mask_inside_a_packet",
         "direct_stores",
+        "gapped_image",
+        "gapped_image_partial_last_tile",
+        "gapped_image_fp32",
     ],
 )
 def test_windows_match_eager(

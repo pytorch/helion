@@ -389,10 +389,13 @@ def test_a_stack_tensor_load_takes_no_indexing_slot() -> None:
 def test_a_config_whose_code_cannot_be_built_still_binds() -> None:
     # Guard discovery reads each candidate's descriptor slots.  A config
     # that rolls no reduction keeps the facts' slots, without building its
-    # codegen graphs: subtiling ``pooled``'s store breaks this kernel's graph
-    # order (bind failed with "used before it has been defined").  One that
-    # rolls fails to build them, as its compile will, which autotuning
-    # skips: bind still succeeds, and ``x``'s guard keys the first config.
+    # codegen graphs.  One that rolls has them built, and a build that
+    # fails, as that config's compile will, which autotuning skips, must not
+    # fail the bind: ``x``'s guard keys the first config.  The rolling
+    # config's build is made to fail here.  It used to fail by itself:
+    # subtiling ``pooled``'s store, whose chain starts at a mean, broke the
+    # graph's order ("used before it has been defined"); that store is no
+    # longer subtiled.
     # The configs list their slots: a scalar "tensor_descriptor" makes every
     # load and store a descriptor's without building any graphs.
     descriptors = ["tensor_descriptor"] * 6
@@ -411,19 +414,18 @@ def test_a_config_whose_code_cannot_be_built_still_binds() -> None:
     failed_builds: list[helion.Config] = []
     original = DeviceIR.build_codegen_graphs
 
-    def recording(
+    def failing_when_rolled(
         self: DeviceIR, config: helion.Config, **kwargs: bool
     ) -> list[GraphInfo]:
-        try:
-            return original(self, config, **kwargs)
-        except RuntimeError:
+        if config.reduction_loops == [32]:
             failed_builds.append(config)
-            raise
+            raise RuntimeError("the graphs of this config cannot be built")
+        return original(self, config, **kwargs)
 
     with (
         cpu_render_target(),
         patch("helion._compat._supports_tensor_descriptor", return_value=True),
-        patch.object(DeviceIR, "build_codegen_graphs", recording),
+        patch.object(DeviceIR, "build_codegen_graphs", failing_when_rolled),
     ):
         contiguous = kernel.bind((torch.empty(4, 96, 64, dtype=torch.bfloat16), shift))
         transposed = kernel.bind(

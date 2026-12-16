@@ -17,6 +17,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion.autotuner.config_generation import ConfigGeneration
+import helion.language as hl
 
 row_softmax = import_example("aot_example").row_softmax
 welford = import_example("welford").welford
@@ -265,3 +266,49 @@ def test_sequence_scalar_cache_policy_float64_reload() -> None:
     source = bound.to_code(config)
     assert "sequence_acc" in source
     assert "_cute_scalar_policy_load" in source
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _abs_two_pass_fp8_quant(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n = y.size()
+    q = torch.empty([m, n], dtype=torch.float8_e4m3fn, device=y.device)
+    s_out = torch.empty([m, 1], dtype=torch.float32, device=y.device)
+    for tile_m in hl.tile(m):
+        rmax = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            rmax = torch.maximum(
+                rmax, torch.amax(torch.abs(y[tile_m, tile_n].to(torch.float32)), 1)
+            )
+        s = torch.clamp_min(rmax, 1e-12) / 448.0
+        s_out[tile_m, 0] = s
+        for tile_n in hl.tile(n):
+            g = y[tile_m, tile_n].to(torch.float32)
+            q[tile_m, tile_n] = torch.clamp(g / s[:, None], -448.0, 448.0).to(
+                torch.float8_e4m3fn
+            )
+    return q, s_out
+
+
+def test_sequence_resident_allows_abs_two_pass_fp8_quant() -> None:
+    """Python built-in ``abs()`` emitted for ``torch.abs`` must be accepted by
+    ``resident_sequence`` so two-pass rowwise quantization kernels keep the
+    input tile resident in registers instead of reloading it from HBM."""
+    bound = cpu_bind(
+        _abs_two_pass_fp8_quant,
+        (torch.empty((128, 4096), dtype=torch.bfloat16),),
+    )
+    config = helion.Config.from_dict(
+        {
+            "block_sizes": [1, 4096, 4096],
+            "num_threads": [1, 256, 256],
+            "cute_vector_widths": [1, 8, 8],
+            "cute_lane_layouts": ["blocked", "strided", "strided"],
+            "cute_reduction_sequence": "resident",
+            "cute_cluster_n": 1,
+        }
+    )
+    source = bound.to_code(config)
+    assert "sequence_acc" in source
+    assert "_one_trip_packets_0" in source
+    assert source.count("cute.arch.load(") == 1
+    assert "abs(" in source

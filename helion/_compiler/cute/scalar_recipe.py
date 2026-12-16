@@ -149,6 +149,7 @@ PURE_DECODE_HELPERS = frozenset(
 # ``tile_strategy``'s relocation proofs.
 PURE_HELPERS = PURE_DECODE_HELPERS | {
     "_cute_copysign",
+    "_cute_hypot",
     "_cute_join_cast",
     "_cute_python_mod",
 }

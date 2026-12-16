@@ -165,6 +165,22 @@ def _resolve_l2_flush_mode(override: str | None) -> str:
     return override
 
 
+def times_replay_bursts() -> bool:
+    """Whether a search times its candidates as bursts of back-to-back calls
+    behind one L2 flush: the ``replay`` regime with the calls replayed from a
+    CUDA graph (``HELION_BENCHMARK_CUDAGRAPH=1``; without the graph the
+    regime flushes before every call, as ``call`` does). In a burst a call
+    is launched while the one before it still runs, so what a config does
+    about its launch shows in the reading (``_back_to_back_batch_calls``);
+    behind a flush it does not. This is what the environment asks for, not
+    what a timer did: where no graph can be captured, or a batch comes down
+    to one call (its memory guard, a capture that fails), the calls are
+    timed one at a time all the same."""
+    return _l2_flush_mode() == "replay" and _env_get_bool(
+        _BENCHMARK_CUDAGRAPH_ENV, default=False
+    )
+
+
 def final_selection_l2_flush_mode(backend_default: str | None = None) -> str:
     """The regime the final selection times its finalists in.
 
@@ -308,8 +324,15 @@ def _make_l2_cache_clearer() -> Callable[[], None]:
 
 
 def _cudagraph_unavailable_reason() -> str | None:
-    if getattr(torch.version, "hip", None) is not None:
-        return "CUDA graph benchmarking is only enabled for NVIDIA CUDA"
+    # HIP graphs time as CUDA graphs do (MI350, ROCm 7.0.2: batched replays
+    # of [flush, call] rank 15 vector_add configs as the benchmark harness's
+    # graph timer does, Spearman 0.98-0.99), and a queue of thousands of
+    # replays makes the host wait rather than crash, unlike tens of
+    # thousands of eager launches (``_HIP_MAX_QUEUED_CALLS``). The batches
+    # stay far below the graph sizes that overflow HIP's graph scheduler
+    # (``benchmarks/rocm_utils.py`` bounds its graphs to 256 pairs): at most
+    # ``_FINE_BATCH_MAX_CALLS`` flushed calls, ``_REPLAY_BATCH_MAX_CALLS``
+    # unflushed ones.
     if not torch.cuda.is_available():
         return "CUDA is unavailable"
     if torch.cuda.is_current_stream_capturing():
@@ -325,21 +348,51 @@ _GRAPH_WARMUP_NOTE = (
     "timed graph (helion.autotuner.benchmarking.steady_graph_dispatch)"
 )
 _GRAPH_WARMUP_OPTED_OUT = f"skipped: {_GRAPH_WARMUP_ENV}=0"
+# On ROCm a process that has launched kernels on a few distinct side streams
+# before its first cooperative launch runs every later cooperative launch (an
+# ``hl.barrier`` kernel's) far slower: on MI350 (ROCm 7.0.2) a barrier kernel
+# read 247-250 us between CUDA events after the warm-up's launches, 190-251
+# us after one launch on each of three or four side streams, and 49-56 us
+# after one or two such streams, after 64 launches on one, or without any,
+# in a fresh process, and as fast as ever when its first launch came first;
+# plain launches read alike. It follows HIP's hardware queues per device
+# (``GPU_MAX_HW_QUEUES``, 4 by default): with 8, four side streams kept the
+# kernel fast and eight did not. The benchmark worker runs the warm-up before
+# any job, so every cooperative candidate would read slow; graph captures
+# take one side stream per device there for the same reason
+# (``_capture_stream``). The steady state the warm-up drives a process into
+# was measured on CUDA.
+_GRAPH_WARMUP_HIP = (
+    "skipped: on ROCm, side-stream launches ahead of a process's first "
+    "cooperative launch slow every later one"
+)
 _graph_warmup_kept: list[object] = []
 # Device index -> the note of the warm-up that ran there.
 _graph_warmup_notes: dict[int, str] = {}
 
 
+def _warm_up_on_a_side_stream(
+    fn: Callable[[], T], device: torch.device | None = None
+) -> T:
+    """Run ``fn`` once on a fresh side stream of ``device`` (default: the
+    current one), ordered after the device's current stream (the caller may
+    still be writing ``fn``'s inputs there, and a side stream does not wait
+    for it implicitly) and before its next work, also when ``fn`` raises
+    behind work that it queued. Returns what ``fn`` returned."""
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    try:
+        with torch.cuda.stream(side):
+            return fn()
+    finally:
+        torch.cuda.current_stream(device).wait_stream(side)
+
+
 def _graph_warmup_launch(x: torch.Tensor) -> object:
     """One eager launch on a fresh side stream of ``x``'s device, ordered
-    after the device's current stream (``x`` is filled there, and side
-    streams do not synchronize with it implicitly) and before its next
-    work.  Returns what must stay alive."""
-    side = torch.cuda.Stream(device=x.device)
-    side.wait_stream(torch.cuda.current_stream(x.device))
-    with torch.cuda.stream(side):
-        y = x * 2
-    torch.cuda.current_stream(x.device).wait_stream(side)
+    after the device's current stream (``x`` is filled there) and before its
+    next work.  Returns what must stay alive."""
+    y = _warm_up_on_a_side_stream(lambda: x * 2, x.device)
     torch.cuda.synchronize(x.device)
     return y
 
@@ -393,7 +446,9 @@ def steady_graph_dispatch(device: torch.device | str | int | None = None) -> str
     returns a description of the state the caller's graphs will run in:
     the note, ``skipped: HELION_BENCHMARK_GRAPH_WARMUP=0`` (the opt-out, for
     measuring the fast state itself), ``skipped: <why CUDA graphs are
-    unavailable here>``, or ``failed: <error>`` when the launches raised
+    unavailable here>``, a skip on ROCm (``_GRAPH_WARMUP_HIP``: the
+    launches would slow the process's cooperative launches), or
+    ``failed: <error>`` when the launches raised
     (never fatal: the process stays in whatever state it is in and the next
     call tries again, the failure being cheap and immediate).  Every CUDA
     graph the benchmarking helpers capture (``do_bench``,
@@ -405,6 +460,8 @@ def steady_graph_dispatch(device: torch.device | str | int | None = None) -> str
     reason = _cudagraph_unavailable_reason()
     if reason is not None:
         return f"skipped: {reason}"
+    if torch.version.hip is not None:
+        return _GRAPH_WARMUP_HIP
     try:
         index = _graph_warmup_device_index(device)
         note = _graph_warmup_notes.get(index)
@@ -425,6 +482,11 @@ def _reset_graph_warmup_for_tests() -> None:
     _graph_warmup_notes.clear()
 
 
+# Device index -> the side stream of every graph capture on that device on
+# ROCm (``_capture_stream``).
+_hip_capture_streams: dict[int, torch.cuda.Stream] = {}
+
+
 def _capture_stream() -> torch.cuda.Stream:
     """A stream of the current device for the warm-up call of a graph capture
     and for the capture itself, behind what is queued on the current stream.
@@ -438,24 +500,73 @@ def _capture_stream() -> torch.cuda.Stream:
     launches, and its replays run nothing. The timers work on the current
     device throughout (their events, their synchronization, the warm-up of
     ``steady_graph_dispatch``).
+
+    On CUDA every capture takes a new stream from PyTorch's pool. On ROCm
+    every capture on a device takes the same one, kept for the process:
+    there a process that has launched kernels on three or more distinct
+    side streams before its first cooperative launch runs every later
+    cooperative (``hl.barrier``) launch about 4.5x slower (MI350,
+    ``_GRAPH_WARMUP_HIP``), and one capture stream per device stays below
+    that however many graphs the process captures (four short-kernel
+    searches in one process took four streams and slowed a barrier kernel
+    of the same process from 55 us to 236-250 us).
     """
-    stream = torch.cuda.Stream()
+    if torch.version.hip is None:
+        stream = torch.cuda.Stream()
+    else:
+        index = torch.cuda.current_device()
+        stream = _hip_capture_streams.get(index)
+        if stream is None:
+            stream = _hip_capture_streams[index] = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     return stream
 
 
-def _make_cudagraph_replay(fn: Callable[[], T]) -> Callable[[], T]:
+@contextlib.contextmanager
+def _graph_capture(stream: torch.cuda.Stream) -> Iterator[torch.cuda.CUDAGraph]:
+    """``cute_cuda_graph`` capturing on ``stream``, a ``_capture_stream``.
+
+    On ROCm a capture that raises and leaves ``stream`` still capturing
+    retires it as its device's capture stream, and the next capture there
+    takes a new one: HIP of ROCm 7.2 (fixed from ROCm 7.14, see
+    ``.github/workflows/benchmark_dispatch.yml``) never resets a stream
+    whose capture was invalidated, so after one candidate that cannot be
+    captured (one that synchronizes with the host) every later capture on
+    that stream would fail too. A stream that reset itself stays (ROCm
+    7.0.2 does: after a failed capture the stream reports none, and the
+    next capture on it works), as does one that a Python error left alone:
+    every new side stream counts towards the few that slow the process's
+    cooperative launches (``_capture_stream``).
+    """
     from ..runtime import cute_cuda_graph
 
+    try:
+        with cute_cuda_graph(stream=stream) as graph:
+            yield graph
+    except BaseException:
+        if any(kept is stream for kept in _hip_capture_streams.values()):
+            with torch.cuda.stream(stream):
+                stuck = torch.cuda.is_current_stream_capturing()
+            if stuck:
+                for index, kept in list(_hip_capture_streams.items()):
+                    if kept is stream:
+                        del _hip_capture_streams[index]
+        raise
+
+
+def _make_cudagraph_replay(fn: Callable[[], T]) -> Callable[[], T]:
     steady_graph_dispatch()
     stream = _capture_stream()
-    with torch.cuda.stream(stream):
-        fn()
-    torch.cuda.current_stream().wait_stream(stream)
+    try:
+        with torch.cuda.stream(stream):
+            fn()
+    finally:
+        # Also when the call raises behind work that it queued.
+        torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
 
     static_output: list[T] = []
-    with cute_cuda_graph(stream=stream) as graph:
+    with _graph_capture(stream) as graph:
         static_output.append(fn())
     torch.cuda.synchronize()
 
@@ -480,7 +591,7 @@ _BATCHED_FLUSH_EVERY = 4
 # replays (``PopulationBasedSearch._settle_candidate_timer``) ranks configs
 # of one short kernel that differ by a few percent. A sample is the
 # difference of two event readings, each in steps of the event clock
-# (``CUDA_EVENT_TICK_US``), so the batch of such a search holds at least this
+# (``event_tick_us``), so the batch of such a search holds at least this
 # much kernel time (``replay_batch_us`` of ``do_bench`` and
 # ``interleaved_bench``), up to ``_FINE_BATCH_MAX_CALLS`` calls: a sample
 # then reads in steps of under half a percent of a kernel of 16 us or more,
@@ -509,6 +620,17 @@ class ReplayTimerArgs(TypedDict, total=False):
 
 # The step of a CUDA event reading (B200, GB300).
 CUDA_EVENT_TICK_US = 1.953125
+# The step of a HIP event reading (MI350, ROCm 7.0.2: readings of a small
+# kernel take values 40 ns apart).
+HIP_EVENT_TICK_US = 0.04
+
+
+def event_tick_us() -> float:
+    """The step of an event reading on this build's devices, in
+    microseconds."""
+    return HIP_EVENT_TICK_US if torch.version.hip is not None else CUDA_EVENT_TICK_US
+
+
 # HIP keeps accepting launches while the device falls behind, and the process
 # segfaults in a launch once a few tens of thousands are queued (torch 2.13
 # rocm7.2 on MI300X: 20k back-to-back launches of a small kernel run, 40k
@@ -735,7 +857,19 @@ def replay_batch_tick(
     if not math.isfinite(perf_ms) or perf_ms <= 0.0:
         return 0.0
     perf_us = perf_ms * 1000.0
-    return 2.0 * CUDA_EVENT_TICK_US / (_fine_batch_calls(perf_us, batch_us) * perf_us)
+    return 2.0 * event_tick_us() / (_fine_batch_calls(perf_us, batch_us) * perf_us)
+
+
+class _GroupArgs(TypedDict, total=False):
+    process_group_name: str
+
+
+def _named_group(process_group_name: str | None) -> _GroupArgs:
+    """``process_group_name`` as a keyword argument, named only where a group
+    is given (a call without one is made as it was)."""
+    if process_group_name is None:
+        return {}
+    return {"process_group_name": process_group_name}
 
 
 def _back_to_back_batch_calls(
@@ -745,6 +879,7 @@ def _back_to_back_batch_calls(
     calls: int,
     *,
     mode: str,
+    process_group_name: str | None = None,
 ) -> int:
     """Re-size a back-to-back batch from a probe batch's per-call time.
 
@@ -761,13 +896,22 @@ def _back_to_back_batch_calls(
     way, then doubles it until one replay lasts ``_REPLAY_BATCH_MIN_REPLAY_US``
     (up to ``_REPLAY_BATCH_MAX_CALLS`` calls, within ``_batch_memory_calls``),
     the graph the harness's ``graph_long_ms`` times. The per-call flushed
-    regime keeps its sizing: its calls are separated by flushes.
+    regime keeps its sizing: its calls are separated by flushes. The ranks
+    of ``process_group_name`` agree on the probe's captures before any of
+    them replays it (``_batched_flushed_replays``): a probe that failed on
+    one rank keeps every rank's ``calls`` (a kernel holding a collective
+    hangs when ranks launch it different numbers of times).
     """
     if mode == "call" or (mode == "off" and calls >= _BATCHED_REPLAY_MAX_CALLS):
         return calls
     if mode == "off" and calls <= 1:
         return calls
-    probe = _batched_flushed_replays(list(fns), _no_cache_clear, max(calls, 1))
+    probe = _batched_flushed_replays(
+        list(fns),
+        _no_cache_clear,
+        max(calls, 1),
+        **_named_group(process_group_name),
+    )
     if probe is None:
         return calls
     probe_functions, _flush_replay = probe
@@ -870,6 +1014,7 @@ def _build_batched_replays(
     mode: str,
     process_group_name: str | None,
     replay_batch_us: float | None = None,
+    replay_batch_only: bool = False,
 ) -> tuple[int, list[Callable[[], object]], Callable[[], None] | None]:
     """Fold the graph-replayed ``fns`` into batches: ``(calls, replays,
     flush_replay)`` with ``calls == 1`` and the single replays when nothing
@@ -897,8 +1042,9 @@ def _build_batched_replays(
     captured whatever its count: a kernel longer than the batch gets a batch
     of one [flush, call] and the graph of that flush, which read it without
     the graph launch that a single replay holds, on the scale of the longer
-    batches. (Without a per-call flush nothing is subtracted, and the single
-    replay is the batch of one call.)
+    batches. Without a per-call flush, a long kernel's single replay is its
+    one-call batch. A strict resident timer rejects a short batch reduced to
+    one call by the output-memory limit.
     """
     if mode == "call" and _L2_FLUSH_SWEEP.get():
         # A batch of [flush, sweep, call] minus one of [flush, sweep] reads
@@ -914,24 +1060,44 @@ def _build_batched_replays(
     if replay_batch_us is not None:
         kernel_us = max(
             estimate_us - _replay_launch_floor_us(clear_cache, di),
-            CUDA_EVENT_TICK_US,
+            event_tick_us(),
         )
         calls = max(calls, _fine_batch_calls(kernel_us, replay_batch_us))
     calls = sync_object(calls, process_group_name=process_group_name)
     calls = sync_object(
-        _back_to_back_batch_calls(fns, clear_cache, di, calls, mode=mode),
+        _back_to_back_batch_calls(
+            fns,
+            clear_cache,
+            di,
+            calls,
+            mode=mode,
+            process_group_name=process_group_name,
+        ),
         process_group_name=process_group_name,
     )
     if keep_outputs and calls > 1:
-        calls = _batch_memory_calls(fns, calls, process_group_name)
+        capped = _batch_memory_calls(fns, calls, process_group_name)
+        if (
+            replay_batch_only
+            and replay_batch_us is not None
+            and mode == "off"
+            and capped == 1
+        ):
+            # A single short replay includes a full graph launch when the
+            # requested resident batch cannot keep a second set of outputs.
+            raise BatchedReplayUnavailable(calls)
+        calls = capped
     batch_of_one = replay_batch_us is not None and mode == "call"
     while calls > 1 or batch_of_one:
+        # (a capture that failed on one rank drops the batch on every rank)
         batched = _batched_flushed_replays(
-            fns, batch_clear_cache, calls, keep_outputs=keep_outputs
+            fns,
+            batch_clear_cache,
+            calls,
+            keep_outputs=keep_outputs,
+            **_named_group(process_group_name),
         )
-        # a capture that failed on one rank drops the batch on every rank
-        if all_ranks_agree(batched is not None, process_group_name):
-            assert batched is not None
+        if batched is not None:
             replays, flush_replay = batched
             return calls, list(replays), flush_replay
         if replay_batch_us is not None:
@@ -977,17 +1143,18 @@ def _make_batched_cudagraph_replay(
     regimes (rotating per-call clones of the mutated arguments would need
     the benchmark callable to expose them).
     """
-    from ..runtime import cute_cuda_graph
-
     steady_graph_dispatch()
     stream = _capture_stream()
     if fn is not None:
-        with torch.cuda.stream(stream):
-            fn()
-        torch.cuda.current_stream().wait_stream(stream)
+        try:
+            with torch.cuda.stream(stream):
+                fn()
+        finally:
+            # Also when the call raises behind work that it queued.
+            torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     outputs: list[object] = []
-    with cute_cuda_graph(stream=stream) as graph:
+    with _graph_capture(stream) as graph:
         for _ in range(calls):
             clear_cache()
             if fn is not None:
@@ -1010,33 +1177,52 @@ def _batched_flushed_replays(
     calls: int,
     *,
     keep_outputs: bool = False,
+    process_group_name: str | None = None,
 ) -> tuple[list[Callable[[], None]], Callable[[], None] | None] | None:
     """Batched graphs for ``fns`` plus the flush-only graph (None when the
     batch does not flush: there is nothing to subtract and an empty graph is
     not worth capturing), or None when a capture fails (the caller decides
-    what to fall back to)."""
-    try:
-        batched = [
-            _make_batched_cudagraph_replay(
-                fn, clear_cache, calls, keep_outputs=keep_outputs
-            )
-            for fn in fns
-        ]
-        flush_replay = (
-            None
-            if clear_cache is _no_cache_clear
-            else _make_batched_cudagraph_replay(None, clear_cache, calls)
-        )
-    except Exception as error:
-        _log.warning(
-            "Batched CUDA graph capture of %d calls failed: %s: %s",
+    what to fall back to).
+
+    The ranks of ``process_group_name`` agree after each capture, before the
+    next one warms its function up: a capture that failed on one rank fails
+    the batch on every rank there and then. A peer that went on would run
+    the next function's warm-up call, and a collective in it would wait for
+    the failed rank, which waits in the agreement."""
+    captures = [
+        functools.partial(
+            _make_batched_cudagraph_replay,
+            fn,
+            clear_cache,
             calls,
-            type(error).__name__,
-            error,
+            keep_outputs=keep_outputs,
         )
-        _log.debug("Batched CUDA graph capture failed", exc_info=True)
-        return None
-    return batched, flush_replay
+        for fn in fns
+    ]
+    if clear_cache is not _no_cache_clear:
+        captures.append(
+            functools.partial(_make_batched_cudagraph_replay, None, clear_cache, calls)
+        )
+    replays: list[Callable[[], None]] = []
+    for capture in captures:
+        replay: Callable[[], None] | None = None
+        try:
+            replay = capture()
+        except Exception as error:
+            _log.warning(
+                "Batched CUDA graph capture of %d calls failed: %s: %s",
+                calls,
+                type(error).__name__,
+                error,
+            )
+            _log.debug("Batched CUDA graph capture failed", exc_info=True)
+        if not all_ranks_agree(replay is not None, process_group_name):
+            return None
+        assert replay is not None
+        replays.append(replay)
+    if clear_cache is _no_cache_clear:
+        return replays, None
+    return replays[:-1], replays[-1]
 
 
 def _positive_median(samples: list[float]) -> float:
@@ -1149,11 +1335,19 @@ def _maybe_cudagraph_replay(
     *,
     default_enabled: bool = False,
     replay_launches: bool = False,
+    process_group_name: str | None = None,
 ) -> Callable[[], T]:
     """``fn`` as a replay of one CUDA graph capturing a call of it when
     ``HELION_BENCHMARK_CUDAGRAPH`` says so; unset, when ``default_enabled``
     does or, with ``replay_launches``, the call launches several kernels
-    (``_launches_several_kernels``), else ``fn`` itself."""
+    (``_launches_several_kernels``), else ``fn`` itself.
+
+    The ranks of ``process_group_name`` agree on the capture: a capture that
+    fails on one rank leaves every rank's ``fn`` itself. The timers size
+    their batches and repetitions from whether a call is a replay
+    (``_build_batched_replays`` agrees the sizes, only on ranks that all
+    replay), and a kernel that holds a collective hangs when ranks launch it
+    different numbers of times."""
     if not _env_get_bool(
         _BENCHMARK_CUDAGRAPH_ENV,
         default=default_enabled or (replay_launches and _launches_several_kernels(fn)),
@@ -1165,11 +1359,14 @@ def _maybe_cudagraph_replay(
         _log.debug("Skipping CUDA graph benchmarking: %s", reason)
         return fn
 
+    replay: Callable[[], T] = fn
     try:
-        return _make_cudagraph_replay(fn)
+        replay = _make_cudagraph_replay(fn)
     except Exception:
         _log.debug("CUDA graph benchmark capture failed; falling back", exc_info=True)
+    if not all_ranks_agree(replay is not fn, process_group_name):
         return fn
+    return replay
 
 
 def graph_replay_reads(fn: Callable[[], object]) -> bool:
@@ -1408,7 +1605,8 @@ def interleaved_bench(
             a flush per call (``_budgeted_batch_samples``; never below one)
         process_group_name: Distributed group whose ranks run this bench in
             lockstep; the sweeps that fit ``max_total_ms`` (each rank
-            measures its own sweep; rank 0's count is taken) and the graph
+            measures its own sweep; rank 0's count is taken), each
+            function's capture (``_maybe_cudagraph_replay``) and the graph
             batch size are agreed across it so every rank launches the same
             number of kernels
         l2_flush_mode: L2 regime of the timed calls (``call``, ``off`` or
@@ -1467,7 +1665,12 @@ def interleaved_bench(
         repeat = min(repeat, _budgeted_repeats(budget_sweeps))
     di.synchronize()
     benchmark_functions = [
-        _maybe_cudagraph_replay(fn, default_enabled=default_cudagraph) for fn in fns
+        _maybe_cudagraph_replay(
+            fn,
+            default_enabled=default_cudagraph,
+            process_group_name=process_group_name,
+        )
+        for fn in fns
     ]
     # The functions this pass reads (see ``replay_batch_us``), as indices of
     # the ones it was given.
@@ -1632,6 +1835,10 @@ def interleaved_bench_generic(
     desc: str | None = None,
     default_cudagraph: bool = False,  # accepted for API symmetry; wall-clock timing doesn't use CG
     max_total_ms: float | None = None,
+    # it captures and batches nothing: the ranks run each function
+    # ``repeat`` times, the caller's count or the cap of ``max_total_ms``,
+    # which they agree on
+    process_group_name: str | None = None,
 ) -> list[float]:
     """
     Benchmark multiple functions using wall-clock timing.
@@ -1648,7 +1855,13 @@ def interleaved_bench_generic(
 
     clear_l2 = _make_l2_cache_clearer()
     if max_total_ms is not None:
-        repeat = min(repeat, _interleaved_repeat_cap(fns, clear_l2, max_total_ms))
+        repeat = min(
+            repeat,
+            sync_object(
+                _interleaved_repeat_cap(fns, clear_l2, max_total_ms),
+                process_group_name=process_group_name,
+            ),
+        )
     all_times: list[list[float]] = [[] for _ in range(len(fns))]
     failed = [False] * len(fns)
 
@@ -1975,6 +2188,65 @@ def _estimate_runtime_and_warmup(
         process_group_name=process_group_name,
     )
     return estimate_ms, max(1, int(warmup / estimate_ms)), False
+
+
+def _bytes_taken_from_device() -> int:
+    """The bytes PyTorch's caching allocator has taken from the current CUDA
+    device since the process started, which the blocks it gave back do not
+    lower: the count rises when an allocation was served by the device (a
+    new segment), and not by a block the allocator held.
+
+    0 where there is no such count: before CUDA is initialized, on another
+    device (XPU), and under another allocator, which is not asked
+    (``cudaMallocAsync`` keeps no such count, and a pluggable allocator
+    raises when it is asked for its statistics). With
+    ``PYTORCH_NO_CUDA_MEMORY_CACHING=1`` (``PYTORCH_NO_HIP_MEMORY_CACHING``
+    on ROCm) PyTorch's allocator holds no blocks and counts nothing: the
+    count stays where it is."""
+    if (
+        not torch.cuda.is_initialized()
+        or torch.cuda.get_allocator_backend() != "native"
+    ):
+        return 0
+    return torch.cuda.memory_stats().get("reserved_bytes.all.allocated", 0)
+
+
+def _settled_estimate_batch(
+    run_batch: Callable[[int], float],
+    count: int,
+    *,
+    process_group_name: str | None,
+) -> float:
+    """``run_batch(count)``, the time of the ``count`` flushed launches that
+    size ``do_bench``'s windows, taken again when the caching allocator took
+    memory from the device while they ran.
+
+    Those launches are the first after ``do_bench`` took its L2 flush buffer,
+    and the buffer can come out of the block the call's output lives in: it
+    is cut from the block that the setup call's larger output just gave
+    back, or it is the whole block a smaller output was cut from. The next
+    call then finds no block for its output, and the allocator asks the
+    device for one while the launch waits on the host, between the two
+    events: a wait of up to hundreds of milliseconds that reads as the
+    kernel's time. A long-kernel probe took it for its sample, and the
+    five-launch estimate was a fifth of it too long per launch, which cut
+    the timed repetitions. A benchmark worker's first two candidates launch
+    into it (after the first, the accuracy check keeps a block of the
+    output's size for its baseline), and so do a later candidate whose call
+    takes a block of a size no call took before (a config with a workspace
+    of its own) and the first timing of any process whose call writes more
+    than the buffer holds. The batch taken again finds the blocks the first
+    one left, and is taken as it reads.
+
+    The ranks of a process group launch in lockstep, so they take the batch
+    again together, when the count of any of them rose. Where no rank's
+    allocator keeps a count (``_bytes_taken_from_device``) the batch is
+    taken once, as it always was."""
+    taken = _bytes_taken_from_device()
+    elapsed = run_batch(count)
+    if not all_ranks_agree(_bytes_taken_from_device() == taken, process_group_name):
+        elapsed = run_batch(count)
+    return elapsed
 
 
 class _TraceEvent(NamedTuple):
@@ -2826,7 +3098,11 @@ def do_bench(
         calls after the initial setup call.
     :param probe_long_kernel: Estimate from a single call first and reuse that
         probe as the timing sample when it already exceeds both timing windows;
-        CuTe flash enables it for multi-second attention candidates.
+        CuTe flash enables it for multi-second attention candidates. Between
+        events, a probe during which the caching allocator of any rank took
+        memory from the device is launched again first, and that launch is
+        the probe (``_settled_estimate_batch``); the ``kernel`` and trace
+        windows read their probe's kernels from the trace and keep it.
     :param pre_warmed: Skip the setup launch when the caller has already run
         and synchronized this exact benchmark callable.
     :param l2_flush_mode: L2 regime of the timed calls (``call``, ``off``,
@@ -2912,7 +3188,9 @@ def do_bench(
         (``probe_long_kernel``), which is the reading without this argument
         and only sizes the window with it: it holds its flush and its graph
         launch (on a GB300, whose flush takes about 0.04 ms, under a
-        thousandth of such a launch).
+        thousandth of such a launch). In the resident regime a captured
+        probe that exceeds the timing window and the batch target is its
+        own sample.
     """
     from triton import runtime
     from triton.testing import _summarize_statistics
@@ -2947,6 +3225,7 @@ def do_bench(
                 flush_mode == "kernel"
                 or (trace_kernel_durations and flush_mode == "call")
             ),
+            process_group_name=process_group_name,
         )
     )
     launch_replay = benchmark_function is not fn and _replays_for_launches(
@@ -3075,34 +3354,42 @@ def do_bench(
         # reads the lines that any member of the pass pinned.
         _release_l2_pins(flush_buffer)
 
+    def flushed_launches_ms(count: int) -> float:
+        batch_start = di.Event(enable_timing=True)
+        batch_end = di.Event(enable_timing=True)
+        batch_start.record()
+        for _ in range(count):
+            clear_cache()
+            benchmark_function()
+        batch_end.record()
+        di.synchronize()
+        return float(batch_start.elapsed_time(batch_end))
+
+    # The launches that size the windows, without the device allocation the
+    # first of them can wait for (``_settled_estimate_batch``).
+    run_estimate_batch = functools.partial(
+        _settled_estimate_batch,
+        flushed_launches_ms,
+        process_group_name=process_group_name,
+    )
     if fixed_repetitions is None and probe_long_kernel:
-
-        def run_estimate_batch(count: int) -> float:
-            batch_start = di.Event(enable_timing=True)
-            batch_end = di.Event(enable_timing=True)
-            batch_start.record()
-            for _ in range(count):
-                clear_cache()
-                benchmark_function()
-            batch_end.record()
-            di.synchronize()
-            return float(batch_start.elapsed_time(batch_end))
-
         estimate_ms, n_warmup, probe_is_sample = _estimate_runtime_and_warmup(
             run_estimate_batch,
             warmup=warmup,
             rep=rep,
             process_group_name=process_group_name,
         )
-        # (behind a prelude the probe holds the prelude's work too: it only
-        # sizes the window, to the one flushed call timed below; and a
-        # caller that takes a reading from a search's batch or not at all
-        # gets the batch of that one call, where the probe holds its flush
-        # and its graph launch)
+        # A probe behind a prelude includes its work and only sizes the
+        # window. A required per-call-flushed batch still needs its flush
+        # subtracted. A long resident probe is already one unflushed replay.
         if (
             probe_is_sample
             and prelude is None
-            and not (replay_batch_only and replay_batch_us is not None)
+            and (
+                not replay_batch_only
+                or replay_batch_us is None
+                or (flush_mode == "off" and estimate_ms * 1000 >= replay_batch_us)
+            )
         ):
             return cast(
                 "float | tuple[float, ...]",
@@ -3111,16 +3398,8 @@ def do_bench(
         n_repeat = max(1, int(rep / estimate_ms))
     elif fixed_repetitions is None:
         # Estimate the runtime of the function
-        start_event = di.Event(enable_timing=True)
-        end_event = di.Event(enable_timing=True)
-        start_event.record()
-        for _ in range(5):
-            clear_cache()
-            benchmark_function()
-        end_event.record()
-        di.synchronize()
         estimate_ms = sync_object(
-            start_event.elapsed_time(end_event) / 5,
+            run_estimate_batch(5) / 5,
             process_group_name=process_group_name,
         )
 
@@ -3159,7 +3438,12 @@ def do_bench(
                 mode=flush_mode,
                 process_group_name=process_group_name,
                 replay_batch_us=replay_batch_us,
+                replay_batch_only=replay_batch_only,
             )
+        except torch.OutOfMemoryError:
+            if replay_batch_only and replay_batch_us is not None:
+                return math.inf
+            raise
         except BatchedReplayUnavailable:
             if replay_batch_only:
                 return math.inf
@@ -3276,6 +3560,13 @@ def do_bench_cuda_graph(
     from ..runtime import cute_cuda_graph
 
     reason = _cudagraph_unavailable_reason()
+    if reason is None and torch.version.hip is not None:
+        # The flush of its ``replay`` regime does nothing on HIP
+        # (``_make_l2_cache_clearer``), and its event nodes inside the graph
+        # are external ones only from ROCm 7.0 on (PyTorch's
+        # ``cudaEventRecordExternal``): its callers (rotating input banks, the
+        # handoff evaluation) keep the refusal they always had there.
+        reason = "the GPU-only graph timer is NVIDIA-only"
     if reason is not None:
         raise RuntimeError(f"GPU-only CUDA graph timing is unavailable: {reason}")
     # The handoff evaluation times every candidate through this function in
@@ -3300,19 +3591,23 @@ def do_bench_cuda_graph(
     stream.wait_stream(torch.cuda.current_stream())
     start = torch.cuda.Event(enable_timing=True, external=True)
     end = torch.cuda.Event(enable_timing=True, external=True)
-    with torch.cuda.stream(stream):
-        if reset is not None:
-            reset()
-        if not pre_warmed:
-            if pre_timing is not None:
-                pre_timing()
-                if reset is not None:
-                    reset()
-            fn()
-        # Materialize event handles before capture.
-        start.record()
-        end.record()
-    stream.synchronize()
+    try:
+        with torch.cuda.stream(stream):
+            if reset is not None:
+                reset()
+            if not pre_warmed:
+                if pre_timing is not None:
+                    pre_timing()
+                    if reset is not None:
+                        reset()
+                fn()
+            # Materialize event handles before capture.
+            start.record()
+            end.record()
+    finally:
+        # Also when a callback raises behind work that it queued on the side
+        # stream: the caller's next work must not start before that ends.
+        stream.synchronize()
     if phase is not None:
         phase("capture")
     graph = None

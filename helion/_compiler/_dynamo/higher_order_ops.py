@@ -15,6 +15,8 @@ from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode
 from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
 from torch.fx.experimental.proxy_tensor import get_proxy_slot
 from torch.fx.experimental.proxy_tensor import track_tensor_tree
+from torch.fx.immutable_collections import immutable_dict
+from torch.fx.immutable_collections import immutable_list
 import torch.utils._pytree as pytree
 
 from helion._compiler._dynamo.variables import _DEVICE_HOST_ALIAS_MUTATION
@@ -132,6 +134,40 @@ def _clone_tensors(
     return cloned
 
 
+def _plain_constant(value: object) -> object:
+    """``value`` with the ``immutable_list`` and ``immutable_dict`` that an FX
+    node holds for a list or dict given back as a ``list`` and a ``dict``,
+    also inside plain tuples."""
+    if isinstance(value, immutable_list):
+        return [_plain_constant(item) for item in value]
+    if isinstance(value, immutable_dict):
+        return {key: _plain_constant(item) for key, item in value.items()}
+    if type(value) is tuple:
+        return tuple(_plain_constant(item) for item in value)
+    return value
+
+
+def plain_constant_args(constant_args: dict[str, object]) -> dict[str, object]:
+    """The kernel's constant arguments as it was called with them.
+
+    A graph node keeps a list or dict argument as an ``immutable_list`` or
+    ``immutable_dict``, so the HOP's ``constant_args`` hold those where the
+    graph runs its nodes (an ``autograd.Function``'s forward, Inductor's
+    lowering), and the kernel's binding, which looks argument types up exactly
+    (``Kernel._specialization_key``, type propagation), rejects them.
+
+    A call with a container argument (``__container_specs``) keeps them all:
+    the capture numbers a container's items where ``_rebuild_container_args``
+    unflattens its treespec's leaves, so a list among them would come back
+    nested in another, and it does not track the writes into a container's
+    tensors, which a call that binds could then lose (KNOWN_GAPS.md,
+    torch-compile-loses-the-leaves-of-container-arguments).
+    """
+    if "__container_specs" in constant_args:
+        return constant_args
+    return {name: _plain_constant(value) for name, value in constant_args.items()}
+
+
 def _rebuild_container_args(all_args: dict[str, object]) -> None:
     """Rebuild container params (tuple/list/dict) from flattened keys using pytree."""
     container_specs = all_args.pop("__container_specs", None)
@@ -152,7 +188,7 @@ def helion_kernel_wrapper_mutation_dense(
     output_spec: dict[str, object],
 ) -> tuple[torch.Tensor | object, ...]:
     kernel = get_helion_kernel(kernel_idx)
-    all_args = {**constant_args, **tensor_args}
+    all_args = {**plain_constant_args(constant_args), **tensor_args}
     _rebuild_container_args(all_args)
     args = [
         all_args.get(n, p.default)

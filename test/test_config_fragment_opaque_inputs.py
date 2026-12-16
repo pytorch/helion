@@ -401,7 +401,7 @@ def test_fragment_free_function_uses_existing_dispatch_key(explicit):
         _assert_offset(bound, 5.0)
         assert not _has_callable_guard(bound)
         # Backend alignment guards may still contribute nonempty extras.
-        extras = kernel._stable_specialization_extra_results(
+        extras, _facts = kernel._stable_schema_results(
             (x, _plain_offset), kernel._base_specialization_key((x, _plain_offset))
         )
         assert extras is not None and () not in extras

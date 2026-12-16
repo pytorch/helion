@@ -1,11 +1,11 @@
 """Dist-MoE's Helion kernels for the GB300 (sm103) -- Helion CuTe backend.
 
-The kernels are those of ``benchmarks/cute/dist_moe/kernels``: the routing and
+The kernels are those of ``helion.dist_moe.kernels``: the routing and
 peer movers, the BF16 grouped projections and SwiGLU / SiTU-GLU gates, and the
 MXFP8 and NVFP4 block-scaled projections, quantizers and gates of Dist-MoE's
 expert-parallel MoE layer.  This entry does not define them again.  It compiles
 each binding with its captured settings and current stored config
-(``_dist_moe_bindings.py``, ``bindings/``). An example call is
+(``helion.dist_moe._bindings``). An example call is
 
     pretuned("helion_grouped._project_mma")(a, weight, offsets, out)
 
@@ -36,21 +36,18 @@ from typing import TYPE_CHECKING
 import torch
 
 import helion
-from helion._hardware import get_hardware_info
 from helion._testing import import_path
+from helion.dist_moe._bindings import find_pretuned_kernel
+from helion.dist_moe._bindings import heuristic as _heuristic
+from helion.dist_moe._bindings import kernel_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from types import ModuleType
 
-    from pretuned_kernels.dist_moe._dist_moe_bindings import Binding
+    from helion.dist_moe._bindings import Binding
 
 _HERE = Path(__file__).resolve().parent
-_REPO = _HERE.parents[1]
-if str(_REPO) not in sys.path:
-    # The kernels import as ``benchmarks.cute.dist_moe.kernels``.
-    sys.path.insert(0, str(_REPO))
-
 _bindings = import_path(_HERE / "_dist_moe_bindings.py")
 for _path in sorted(_HERE.glob("_dist_moe_ref_*.py")):
     import_path(_path)
@@ -65,37 +62,23 @@ def heuristic(device: torch.device) -> ModuleType | None:
     this one that is named for that GPU's compute capability.  No file of
     another capability stands in: a config that compiles for one kind of GPU
     need not compile for another.  A device that is no CUDA GPU has none."""
-    if device.type != "cuda":
-        return None
-    hardware = get_hardware_info(device)
-    path = _HERE / (
-        f"_helion_aot_dist_moe_{hardware.device_kind}_{hardware.compute_capability}.py"
-    )
-    return import_path(path) if path.exists() else None
-
-
-def _device(args: tuple[object, ...]) -> torch.device:
-    for value in args:
-        if isinstance(value, torch.Tensor):
-            return value.device
-    raise LookupError("a call without a tensor argument names no GPU")
+    return _heuristic(device, _HERE)
 
 
 def pretuned(kernel: str) -> Callable[..., object]:
     """The pretuned kernel ``kernel`` (``<module>.<kernel>`` of
-    ``benchmarks/cute/dist_moe/kernels``): a call with the complete positional
+    ``helion.dist_moe.kernels``): a call with the complete positional
     arguments of a stored binding runs the kernel with that binding's settings
     and config."""
 
     def call(*args: object) -> object:
-        module = heuristic(_device(args))
-        binding = None if module is None else module.binding_dist_moe(kernel, *args)
-        if binding is None:
+        selected = find_pretuned_kernel(kernel, args, _HERE)
+        if selected is None:
             raise LookupError(
                 f"{kernel}: no stored binding for the arguments of this call on "
                 "this GPU"
             )
-        return _bindings.kernel_of(binding)(*args)
+        return selected(*args)
 
     return call
 
@@ -184,7 +167,12 @@ def check(binding: Binding, device: torch.device | str = "cuda") -> None:
         for name, value in zip(ran.names, ran.values, strict=True)
         if isinstance(value, torch.Tensor) and ran.holds_pointers(name)
     }
-    result = _bindings.kernel_of(binding)(*ran.values)
+    chosen = find_pretuned_kernel(binding.name, ran.values, _HERE)
+    if chosen is not kernel_of(binding):
+        raise AssertionError(
+            f"{binding.name}: live arguments did not select the benchmark preset"
+        )
+    result = chosen(*ran.values)
     wanted = program()
     tolerance = reference.tolerances(ran)
     for name, got, want in zip(ran.names, ran.values, expected.values, strict=True):
@@ -272,7 +260,7 @@ def main(verbose: bool = True) -> dict:
         ran, baseline = (_bindings.Arguments(binding, device) for _ in range(2))
         reference.fill(ran, SEED)
         reference.fill(baseline, SEED)
-        kernel = _bindings.kernel_of(binding)
+        kernel = kernel_of(binding)
         label = f"{binding.name.removeprefix('helion_')} {binding.cell}"
         return (
             lambda: kernel(*ran.values),

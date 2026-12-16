@@ -16,6 +16,7 @@ from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.cute import affine_vector_io
 from helion._compiler.cute import factor_affine_reductions
 from helion._compiler.cute import hoist_lane_invariant_reductions
+from helion._compiler.cute import hoist_loop_invariant_recip
 from helion._compiler.cute import pipeline_state_loads
 from helion._compiler.cute._ast_pass_utils import _is_proven_relocatable_call
 from helion._compiler.cute.scalar_recipe import PURE_HELPERS
@@ -545,3 +546,6 @@ def test_pure_helpers_are_pure_in_every_effect_proof(helper: str) -> None:
         rmem_names=set(),
     )
     assert hoist_lane_invariant_reductions._is_allowed_pure_call(call)
+    (loop,) = ast.parse(f"for lane in range(4):\n    c = {helper}(a, b)\n").body
+    assert isinstance(loop, ast.For)
+    assert hoist_loop_invariant_recip._redo_calls_allowed(loop, set())

@@ -43,8 +43,11 @@ from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import dead_lane_loop_elimination
 from .backend_registry import all_reserved_launch_param_names
 from .compile_environment import CompileEnvironment
+from .compile_environment import _to_sympy
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
+from .host_function import float_rounding
+from .host_function import named_symbol
 from .lane_loop_context import LaneLoopContext
 from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
@@ -71,7 +74,9 @@ if TYPE_CHECKING:
     from .generate_ast import GenerateAST
     from .indexing_strategy import IndexingStrategy
     from .program_id import ProgramIDs
+    from .tile_dependency import Range
     from .tile_dependency import TileDependencyGraph
+    from .tile_dependency import _Evaluator
     from .tile_dispatch import TileStrategyDispatch
     from .triton.distributed_ops import InbandPoll
     from .triton.gluon_ring import RingLowering
@@ -100,6 +105,39 @@ class _ModuleHelperName(str):
     """Identifier on compiler-owned AST fields until raw inline code has been emitted."""
 
     __slots__ = ()
+
+
+#: The libdevice functions the Triton backend imports by name for
+#: ``fast_math`` (``TritonBackend.library_imports``, ``libdevice_import``).
+_LIBDEVICE_IMPORTS = frozenset({"fast_expf", "fast_dividef"})
+
+
+def compiler_libdevice_function(name: str) -> str | None:
+    """The libdevice function (``fast_expf``, ``fast_dividef``) that a call
+    of ``name`` in the device code is the compiler's own call of, the
+    fast_math exp's wrapper counting as ``fast_expf``; None for any other
+    call.
+
+    The compiler calls them by those names, except where ``libdevice_import``
+    and the exp's wrapper reserve other names, recording the function each
+    calls (``reserve_module_helper_name``): in a kernel with raw
+    ``hl.inline_triton`` code these are markers (``_ModuleHelperName``); in
+    one without, plain names, which only the compiler calls there.  A plain
+    call of a name in a kernel with raw code may be that code's own: its
+    local ``fast_expf`` can be ``tl.atomic_add``, and so can a local spelled
+    like a reserved name.
+    """
+    # Each of those names is the function's name or a reserved name that
+    # ends in it and underscores; other calls need no device function.
+    if not name.rstrip("_").endswith(tuple(_LIBDEVICE_IMPORTS)):
+        return None
+    owner = DeviceFunction.current().codegen.device_function
+    if isinstance(name, _ModuleHelperName) or not owner._has_raw_inline:
+        if function := owner._libdevice_helpers.get(name):
+            return function
+    if name not in _LIBDEVICE_IMPORTS or name in owner._raw_inline_names:
+        return None
+    return name
 
 
 class RingFallback(exc.Base):
@@ -448,7 +486,12 @@ class DeviceFunction:
         self.name = name
         self.config = config
         self.codegen = codegen
-        self.has_barrier = CompileEnvironment.current().has_barrier
+        # A megakernel lowers its hl.barrier() calls to root barriers (its
+        # 'barrier' pipeline sets this again for its grid barriers).
+        graph = HostFunction.current().device_ir.tile_dependency_graph
+        self.has_barrier = CompileEnvironment.current().has_barrier and not (
+            graph is not None and graph.barrier_starts
+        )
         self.uses_async_proxy_global = _selects_tma_access(config)
         # Set when the kernel's packed MXFP8 dot loads every operand and scale
         # word through a descriptor (``triton/packed_mxfp8.py``), with the
@@ -457,17 +500,27 @@ class DeviceFunction:
         self.packed_mxfp8_stage_bytes = 0
         self._async_store_drained = False
         self._tma_store_warp_specialized = False
+        # ``index_range``'s evaluator and the config's values of its symbols.
+        self._index_evaluator: _Evaluator | None = None
+        self._index_values: dict[sympy.Basic, sympy.Expr] = {}
         self.arguments: list[Argument] = []
         self.preamble: list[ast.AST] = []
         self.body: list[ast.AST] = []
+        # The pre-wait loops' entry loop (``ForEachProgramID.codegen_pre_wait``):
+        # it runs before the grid wait, ahead of the preamble.
+        self.pre_wait: list[ast.stmt] = []
+        # Its statements as emitted (with the preamble ones it reads), which
+        # a ring lifts out of its partitions (``gluon_ring``).
+        self.pre_wait_block: list[ast.stmt] = []
         self._grid_length_checks: set[str] = set()
         self._host_grid_operands: dict[sympy.Expr, str] = {}
         self.signed_host_grid_bounds: set[sympy.Expr] = set()
         self.host_grid_size_exprs: set[sympy.Expr] = set()
         self._device_grid_products: dict[sympy.Expr, str] = {}
         self._tensor_args: dict[torch.Tensor, TensorArg] = {}
+        # By (tensor, box, swizzle, host-built, rows of a gather's buffer).
         self._tensor_descriptor_args: dict[
-            tuple[torch.Tensor, str, bool | None, bool], TensorDescriptorArg
+            tuple[torch.Tensor, str, bool | None, bool, int], TensorDescriptorArg
         ] = {}
         self.prefetch_map_args: dict[tuple[torch.Tensor, tuple[int, ...]], str] = {}
         self._expr_args: dict[sympy.Expr, NumericArgument] = {}
@@ -489,6 +542,9 @@ class DeviceFunction:
         self._has_raw_inline = False
         self._raw_inline_names: set[str] = set()
         self._module_helper_markers: dict[str, _ModuleHelperName] = {}
+        # The libdevice function each reserved helper name calls
+        # (``compiler_libdevice_function``).
+        self._libdevice_helpers: dict[str, str] = {}
         self.namespace._used_names.update(reserved_names())
         self.namespace._used_names.update(
             CompileEnvironment.current().backend.reserved_device_names()
@@ -587,6 +643,9 @@ class DeviceFunction:
         # awaiting their first use, the inband accesses emitted so far, and the
         # done-word asm of each root with inband scatter stores.
         self.peer_state: PeerState | None = None
+        # The peer edges, done roots and keyed peer counters' relations of the
+        # schedule (TileDependencyGraph.rank_digest).
+        self.peer_counter_facts: tuple[object, ...] = ()
         self.inband_polls: list[InbandPoll] = []
         self.inband_access_ids: set[int] = set()
         self.inband_scatter_done: dict[int, str] = {}
@@ -597,11 +656,23 @@ class DeviceFunction:
         # The roots before which the megakernel codegen ran hl.prefetch_code()
         # (``CompileEnvironment.prefetch_code_sites``); the others run at entry.
         self.prefetch_code_placed: set[int] = set()
+        # The transposes whose loads emit the tile transposed themselves, so
+        # they pass it through (Triton's ``transposed_dot_loads``:
+        # ``memory_ops._dot_operand_load_order``).
+        self.load_folded_permutes: set[torch.fx.Node] = set()
         # How the megakernel schedule dispatches its tasks (None: barrier phases
         # or no megakernel schedule): static and claimed dispatch run each
         # resident root's tasks as a block of their own on a resident persistent
         # grid; dynamic packet dispatch launches a program per task.
         self.cross_loop_dispatch: CrossLoopDispatchMode | None = None
+        # The root graphs (``device_ir.root_ids``) of whose tasks a worker of the
+        # megakernel schedule runs at most one a launch: resident roots of one
+        # wave under static or claimed dispatch (a worker's first task is its
+        # only one), in no claim group (a group's worker may run any of its
+        # roots' tasks) and no cluster transport (replicated producers step by
+        # the cluster size; other cluster roles are conservatively left out).
+        # The ring sizes its accumulator rings by them (``gluon_ring._acc_depth``).
+        self.single_task_roots: frozenset[int] = frozenset()
         # Cross-grid polling is safe in isolation only when the required worker
         # cohort can reside together. The launcher validates exact compiled
         # occupancy, but does not reserve capacity against concurrent streams.
@@ -1124,34 +1195,66 @@ class DeviceFunction:
             )
             prefix = self.grid_factor_product(prefix, size)
 
+    def _resolve_for_config(
+        self, expr: sympy.Expr
+    ) -> tuple[sympy.Expr, sympy.Expr | int | float | bool]:
+        """``expr`` simplified and specialized, and what this config makes of
+        it: a number when the config's tunables settle it, else the
+        expression with the config's constants in place."""
+        env = CompileEnvironment.current()
+        with contextlib.suppress(Exception):
+            expr = env.shape_env.simplify(expr)
+        expr = env.specialize_expr(expr)
+        resolved = HostFunction.current().resolve_tunable_expr(expr, self.config)
+        if isinstance(resolved, (int, float, bool)):
+            return expr, resolved
+        return expr, env.config_constants(resolved, self.config)
+
+    def _symbol_source(
+        self, sym: sympy.Symbol
+    ) -> int | float | bool | str | sympy.Symbol | None:
+        """What stands for ``sym`` in generated code: the number that the
+        config selects for it, the name of its device variable, the symbol
+        itself when the host function has an origin for it (to be lifted),
+        or None when nothing names it."""
+        host = HostFunction.current()
+        expr_to_origin = host.expr_to_origin
+        selected = (
+            host.resolve_tunable_expr(sym, self.config)
+            if sym not in expr_to_origin
+            else sym
+        )
+        if isinstance(selected, (int, float, bool)):
+            return selected
+        if sym in self.expr_to_var_info:
+            return self.expr_to_var_info[sym].name
+        if sym in expr_to_origin:
+            return sym
+        return None
+
     def sympy_expr(self, expr: sympy.Expr) -> str:
         if expr in self._device_grid_products:
             return self._device_grid_products[expr]
         if expr in self._host_grid_operands:
             return self._host_grid_operands[expr]
         env = CompileEnvironment.current()
-        with contextlib.suppress(Exception):
-            expr = env.shape_env.simplify(expr)
-        expr = env.specialize_expr(expr)
-        host = HostFunction.current()
-        resolved = host.resolve_tunable_expr(expr, self.config)
-        if isinstance(resolved, (int, float, bool)):
-            return env.backend.scalar_literal_expr(resolved)
-        constants = env.config_constants(resolved, self.config)
+        expr, constants = self._resolve_for_config(expr)
+        if isinstance(constants, (int, float, bool)):
+            return env.backend.scalar_literal_expr(constants)
         if not constants.free_symbols:
             return env.backend.sympy_printer_expr(constants)
-        expr_to_origin = host.expr_to_origin
+        host = HostFunction.current()
         # A name for the whole expression passes its value in where the
         # config's values leave a symbol nothing names alone
         # (``HostFunction.sympy_expr``).
         if expr is not constants and expr in self.expr_to_var_info:
             return self.expr_to_var_info[expr].name
-        if expr is not constants and expr in expr_to_origin:
+        if expr is not constants and host.reads_by_host_name(expr):
             return self._lift_sympy_arg(expr)
         expr = constants
         if expr in self.expr_to_var_info:
             return self.expr_to_var_info[expr].name
-        if expr in expr_to_origin:
+        if host.reads_by_host_name(expr):
             return self._lift_sympy_arg(expr)
         if env.backend.lowers_integer_powers:
             from .integer_power import prepare_integer_powers
@@ -1163,29 +1266,46 @@ class DeviceFunction:
         replacements = {}
         for sym in sorted(expr.free_symbols, key=lambda x: x.name):
             assert isinstance(sym, sympy.Symbol)
-            selected = (
-                host.resolve_tunable_expr(sym, self.config)
-                if sym not in expr_to_origin
-                else sym
-            )
-            if isinstance(selected, (int, float, bool)):
+            source = self._symbol_source(sym)
+            if isinstance(source, (int, float, bool)):
                 # A selected constant cannot depend on an inner-loop alias:
                 # lift_symnode may hoist this expression outside that loop.
-                replacements[sym] = sympy.Symbol(
-                    f"({env.backend.scalar_literal_expr(selected)})"
+                replacements[sym] = named_symbol(
+                    sym, f"({env.backend.scalar_literal_expr(source)})"
                 )
-            elif sym in self.expr_to_var_info:
-                replacements[sym] = sympy.Symbol(
-                    self.expr_to_var_info[sym].name, integer=True
-                )
-            elif sym in expr_to_origin:
-                replacements[sym] = sympy.Symbol(
-                    self._lift_sympy_arg(sym), integer=True
-                )
+            elif isinstance(source, str):
+                replacements[sym] = named_symbol(sym, source)
+            elif source is not None:
+                replacements[sym] = named_symbol(sym, self._lift_sympy_arg(sym))
             else:
+                host.refuse_unnamed_root_loop_number(constants, sym, self.config)
                 raise AssertionError(f"no origin found for {sym.name}")
         # pyrefly: ignore [bad-argument-type]
         return env.backend.sympy_printer_expr(expr.xreplace(replacements))
+
+    def unnamed_symbols(self, expr: sympy.Expr) -> list[sympy.Symbol]:
+        """The symbols of ``expr`` that ``sympy_expr`` would find no origin
+        for, by its own two questions (``_resolve_for_config``,
+        ``_symbol_source``).  Unlike ``sympy_expr`` this lifts no argument
+        and names no variable."""
+        if expr in self._device_grid_products or expr in self._host_grid_operands:
+            # ``sympy_expr`` prints these by the name it recorded for them.
+            return []
+        expr, constants = self._resolve_for_config(expr)
+        if isinstance(constants, (int, float, bool)):
+            return []
+        expr_to_origin = HostFunction.current().expr_to_origin
+        if any(
+            whole in self.expr_to_var_info or whole in expr_to_origin
+            for whole in (expr, constants)
+        ):
+            return []
+        unnamed: list[sympy.Symbol] = []
+        for sym in sorted(constants.free_symbols, key=lambda x: x.name):
+            assert isinstance(sym, sympy.Symbol)
+            if self._symbol_source(sym) is None:
+                unnamed.append(sym)
+        return unnamed
 
     def _lift_sympy_arg(self, expr: sympy.Expr) -> str:
         env = CompileEnvironment.current()
@@ -1297,6 +1417,24 @@ class DeviceFunction:
             expr = expr.xreplace(replacements)
         return self.sympy_expr(expr)
 
+    def float_rounding_expr(self, value: object) -> str | None:
+        """Device text for ``value`` as a float where it is one rounding of
+        float scalars to an integer (``host_function.float_rounding``) and
+        the backend rounds a float as a float
+        (``Backend.rounds_floats_as_floats``); otherwise None.  For a consumer
+        that is a float: it then needs no integer in between.  The float of
+        a rounding that the host computed is the host's number."""
+        rounded = float_rounding(value)
+        backend = CompileEnvironment.current().backend
+        if rounded is None or not backend.rounds_floats_as_floats:
+            return None
+        rounding, operand = rounded
+        if rounding is None:
+            # The float of a rounding that a host statement computed: the
+            # host's number, which the consumer converts.
+            return self.sympy_expr(operand)
+        return backend.float_rounding_expr(rounding, self.user_sympy_expr(operand))
+
     def literal_expr(self, expr: object) -> str:
         if isinstance(expr, (torch.SymInt, torch.SymFloat, torch.SymBool)):
             # SymBool's `_sympy_()` is a boolean, not an Expr that sympy_expr wants.
@@ -1353,6 +1491,10 @@ class DeviceFunction:
         ``placeholder_to_outer_arg`` returns nodes of the originals)."""
         return [*self.codegen.codegen_graphs, *HostFunction.current().device_ir.graphs]
 
+    def graph_info(self, graph: torch.fx.Graph) -> GraphInfo:
+        """The ``graph_infos`` entry of ``graph``."""
+        return next(info for info in self.graph_infos() if info.graph is graph)
+
     def async_store_drain(self) -> list[ast.stmt]:
         """Complete this thread's TMA global writes before a cross-thread sync."""
         if not self.uses_async_proxy_global:
@@ -1390,6 +1532,51 @@ class DeviceFunction:
         among them needs ``async_store_drain`` first."""
         return [statement_from_string("tl.debug_barrier()"), *self.async_load_fence()]
 
+    def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
+        """Drop ``fence.proxy.async.global`` from each drain or wait whose
+        covers (``SyncRole.covers``) miss every allocation the async proxy
+        orders: those this kernel both writes (``_launch_writes``) and reaches
+        through a TMA descriptor.  Every other access is generic, or never
+        conflicts with a write, so such a sync orders no cross-proxy pair.
+        Unknown keeps every fence: a write that may reach any allocation, or a
+        TMA-accessed tensor behind an ambiguous SSA join.  (Tensor arguments
+        that overlap at run time are one allocation, ``_allocation``.)
+        Descriptors exist only once every root is emitted, hence this late
+        pass."""
+        if not self.uses_async_proxy_global:
+            return
+        from .cross_loop_codegen import _allocation
+        from .cross_loop_codegen import _launch_writes
+
+        written_ids = _launch_writes()
+        if written_ids is None:
+            return  # a write may name any allocation
+        state = HostFunction.current().compiler_state
+        described = self.described_tensors()
+        if any(state.ssa_source(t) is None for t in described):
+            return  # an ambiguous SSA join: unknown allocation
+        described_ids = {_allocation(t) for t in described}
+        proxied = described_ids & written_ids
+        scoped: set[str] = set()
+        kept: set[str] = set()
+        for name, role in self.sync_roles.items():
+            free = role.covers is not None and role.covers.isdisjoint(proxied)
+            (scoped if free else kept).update(self.variable_aliases(name))
+        scoped -= kept  # a final rename may merge names
+        fence = "fence.proxy.async.global; "
+        roots = [
+            definition,
+            *(s for _, _, body, _ in self.triton_outlined_helpers for s in body),
+            *(r.scalar for r in self.sync_roles.values() if r.scalar is not None),
+        ]
+        for node in (n for root in roots for n in ast.walk(root)):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in scoped for t in node.targets
+            ):
+                for const in ast.walk(node.value):
+                    if isinstance(const, ast.Constant) and isinstance(const.value, str):
+                        const.value = const.value.replace(fence, "")
+
     def note_tma_store(self, *, warp_specialized: bool) -> None:
         """Record a TMA global store or reduction for async_store_drain."""
         self._tma_store_warp_specialized |= warp_specialized
@@ -1405,18 +1592,27 @@ class DeviceFunction:
             )
 
     def tensor_arg(
-        self, fake_value: torch.Tensor, prefer_name: str | None = None
+        self,
+        fake_value: torch.Tensor,
+        prefer_name: str | None = None,
+        host_str: str | None = None,
     ) -> TensorArg:
+        """The device argument of ``fake_value``, passed from the host expression that supplies it, or, ``host_str``,
+        from a host variable the caller defines in the host statements before the launch."""
         if fake_value not in self._tensor_args:
             origin = HostFunction.current().tensor_argument_origin(fake_value)
             arg = TensorArg(
                 self.new_var(prefer_name or origin.suggest_var_name()),
                 fake_value,
-                origin.host_str(),
+                origin.host_str() if host_str is None else host_str,
             )
             self.arguments.append(arg)
             self._tensor_args[fake_value] = arg
-        return self._tensor_args[fake_value]
+        arg = self._tensor_args[fake_value]
+        assert host_str is None or arg.host_str() == host_str, (
+            "a device argument already passed from another host expression"
+        )
+        return arg
 
     def module_helper_name(self, name: str, alternate: str) -> str:
         """An imported helper must survive both the generated host and device
@@ -1446,8 +1642,12 @@ class DeviceFunction:
         key: object,
         *,
         source_names: frozenset[str] = frozenset(),
+        libdevice: str | None = None,
     ) -> str:
-        """Reserve a generated module helper against host and inline device names."""
+        """Reserve a generated module helper against host and inline device
+        names.  ``libdevice`` names the libdevice function the helper calls
+        (``compiler_libdevice_function``); the first request of a reservation
+        (``key``, ``preferred``) records it."""
         # A temporary callback DeviceFunction emits into the kernel's module.
         owner = self.codegen.device_function
         reservation = (key, preferred)
@@ -1467,6 +1667,8 @@ class DeviceFunction:
         ):
             candidate += "_"
         name = owner.namespace.create_name(candidate, reservation)
+        if libdevice is not None:
+            owner._libdevice_helpers[name] = libdevice
         if owner._has_raw_inline:
             marker = _ModuleHelperName(name)
             owner._module_helper_markers[name] = marker
@@ -1474,7 +1676,8 @@ class DeviceFunction:
         return name
 
     def mark_generated_module_statement(self, statement: ast.stmt) -> ast.stmt:
-        """Keep generated callee and definition names through AST cloning."""
+        """Keep generated callee, definition and import alias names through AST
+        cloning."""
         markers = self.codegen.device_function._module_helper_markers
         if markers:
             for node in ast.walk(statement):
@@ -1483,6 +1686,8 @@ class DeviceFunction:
                 elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                     if node.func.id in markers:
                         node.func.id = markers[node.func.id]
+                elif isinstance(node, ast.alias) and node.asname in markers:
+                    node.asname = markers[node.asname]
         return statement
 
     def finish_module_helper_names(self, module: ast.Module) -> None:
@@ -1515,6 +1720,16 @@ class DeviceFunction:
                 node.name = final[node.name]
             elif isinstance(node, ast.Name) and isinstance(node.id, _ModuleHelperName):
                 node.id = final[node.id]
+            elif isinstance(node, ast.alias) and isinstance(
+                node.asname, _ModuleHelperName
+            ):
+                node.asname = final[node.asname]
+
+    def described_tensors(self) -> list[torch.Tensor]:
+        """The tensors a tensor descriptor reaches: host descriptor arguments'
+        and those the preamble makes (``tl.make_tensor_descriptor``, no kernel
+        argument)."""
+        return [key[0] for key in self._tensor_descriptor_args]
 
     def tensor_descriptor_arg(
         self,
@@ -1523,9 +1738,12 @@ class DeviceFunction:
         *,
         ring_swizzle: bool | None = None,
         force_host: bool = False,
+        gather_rows: int = 0,
     ) -> TensorDescriptorArg:
         """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
-        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales."""
+        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales;
+        ``gather_rows``: a TMA gather's, its one-row box laid out for that many
+        rows (``indexing_strategy._row_gather``)."""
         host_function = HostFunction.current()
         block_size_expr = ", ".join(map(self.literal_expr, block_size))
         # A gluon plain descriptor is the ring's swizzled one: one per box (an
@@ -1536,12 +1754,13 @@ class DeviceFunction:
             force_host
             or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
         )
-        key = (fake_value, block_size_expr, swizzle, use_host)
+        key = (fake_value, block_size_expr, swizzle, use_host, gather_rows)
         if key not in self._tensor_descriptor_args:
             origin = host_function.tensor_argument_origin(fake_value)
             desc_name = self.new_var(
                 origin.suggest_var_name()
                 + ("_desc" if ring_swizzle is None else "_ring_desc")
+                + ("_gather" if gather_rows else "")
             )
             env = CompileEnvironment.current()
 
@@ -1600,6 +1819,8 @@ class DeviceFunction:
                 else:
                     descriptor = "_helion_ring.ring_descriptor("
                 ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
+                if gather_rows:
+                    ring_layout += f", gather_rows={gather_rows}"
                 arg = TensorDescriptorArg(
                     desc_name,
                     fake_value,
@@ -1735,6 +1956,62 @@ class DeviceFunction:
                 statement_from_string(f"{name} = {host_expr}")
             )
         return name
+
+    def host_scalar_check(
+        self,
+        scalar: sympy.Expr,
+        failure: str,
+        message: str,
+        reached: tuple[sympy.Expr, ...] = (),
+    ) -> None:
+        """Raise a RuntimeError of ``message`` from the host function, before
+        the launch, when ``failure`` holds: a Python condition on ``{scalar}``,
+        the host scalar ``scalar`` as the host function names it.  It is a
+        check that eager makes when an op is called and device code cannot.
+        Eager reaches the op when the loops around it have an iteration: the
+        check is made when every size of ``reached`` is positive, and not at
+        all when one of them is known not to be.  Each check is made once."""
+        from .device_ir import _host_text
+
+        host = HostFunction.current()
+        # The scalar as the trace has it, before the shape environment
+        # replaced a symbol of it by its value at the first call, so that the
+        # check reads each call's value: by the host variable that holds it,
+        # else by its symbols' host names; a tunable without a host name
+        # takes the config's value.
+        origin = host.expr_to_origin.get(scalar)
+        if origin is not None and origin.origin.is_host():
+            text = origin.origin.host_str()
+        else:
+            text = _host_text(scalar) or host.sympy_expr(scalar, self.config)
+        condition = failure.format(scalar=text)
+        sizes = []
+        for size in reached:
+            if not size.is_number:
+                size_text = _host_text(size) or host.sympy_expr(size, self.config)
+                sizes.append(f"{size_text} > 0")
+            elif int(size) <= 0:
+                return
+        if sizes:
+            condition = " and ".join([*sizes, f"({condition})"])
+        # The builtin is named through the generated module's import of
+        # ``builtins`` (``import_from_module``, under an alias that no variable
+        # of the kernel has), as the root grid's checks name ``ValueError`` and
+        # ``OverflowError``: no name is reserved, so an argument or a local of
+        # the kernel may be called ``RuntimeError``, ``_RuntimeError`` or
+        # ``_global_source0``.  The import needs nothing of Helion, so
+        # Helion-free output raises too.
+        error = host.import_from_module(vars(builtins), "RuntimeError").host_str()
+        check = statement_from_string(
+            f"if {condition}:\n    raise {error}({message!r})"
+        )
+        statements = self.codegen.host_statements
+        if all(
+            ast.unparse(made) != ast.unparse(check)
+            for made in statements
+            if isinstance(made, ast.If)
+        ):
+            statements.append(check)
 
     def _format_constexpr_value(self, value: object) -> str:
         if isinstance(value, str):
@@ -1907,27 +2184,39 @@ class DeviceFunction:
                 else "the launch runs no root's tasks as a block of its own (a "
                 "static or claimed persistent schedule does)",
             )
+        entry_ops = [
+            statement_from_string(backend.pdl_instruction(op)) for op in env.pdl_entry
+        ]
+        # The pre-wait loops run between the entry ops before the wait and the
+        # wait (source order), ahead of the preamble.
+        pre_wait = self._pre_wait_statements()
+        self.pre_wait_block = pre_wait
+        at = env.pdl_pre_wait_at if pre_wait else len(entry_ops)
         entry = [
             *(
                 [self.prefetch_code_statement()]
                 if None in env.prefetch_code_sites or unplaced
                 else []
             ),
-            *[
-                statement_from_string(backend.pdl_instruction(op))
-                for op in env.pdl_entry
-            ],
+            *entry_ops[:at],
         ]
+        entry_after = entry_ops[at:]
         exit_ops = list(env.pdl_exit)
         if self.pdl_trigger_placed:
             exit_ops.remove("launch_dependents")
         exit_ = [statement_from_string(backend.pdl_instruction(op)) for op in exit_ops]
         # A backend that places the markers itself takes them in the body.
         in_body = backend.places_pdl_markers
+        # Outside the body, the entry ops after the pre-wait loops go where
+        # this marker is.
+        marker = create(ast.Pass) if pre_wait and not in_body else None
         kernel_body: list[ast.stmt] = cast(
             "list[ast.stmt]",
             [
                 *(entry if in_body else []),
+                *pre_wait,
+                *(entry_after if in_body else []),
+                *([marker] if marker is not None else []),
                 *scalar_preamble,
                 *self.preamble,
                 *self.body,
@@ -1942,7 +2231,9 @@ class DeviceFunction:
             constexpr_to_inline=constexpr_to_inline,
             wrapper_only_params=wrapper_only_params,
             bounded_cache_request=bounded_cache_request,
-            body_start=(len(entry) if in_body else 0)
+            body_start=(len(entry) + len(entry_after) if in_body else 0)
+            + len(pre_wait)
+            + (marker is not None)
             + len(scalar_preamble)
             + len(self.preamble),
         )
@@ -1961,13 +2252,19 @@ class DeviceFunction:
             ),
             self.variable_renames(),
         )
+        self.scope_proxy_fences(definition)
         trailing = backend.finalize_kernel_def(definition, prefix, body_context)
         definition.body = backend.pipeline_loops(definition.body, self)
         if not in_body:
             # Explicit entry/exit markers surround the final body: backend
             # schedule rewrites must neither move the wait past memory nor
             # release earlier than an explicit exit trigger.
-            definition.body = [*entry, *definition.body, *exit_]
+            body = definition.body
+            at = 0
+            if marker is not None:
+                at = next(i for i, statement in enumerate(body) if statement is marker)
+                body = [*body[:at], *body[at + 1 :]]
+            definition.body = [*entry, *body[:at], *entry_after, *body[at:], *exit_]
         return [*prefix, definition, *trailing]
 
     def proven_disjoint_tensor_pairs(self) -> set[frozenset[str]]:
@@ -2084,6 +2381,66 @@ class DeviceFunction:
                 result[tensor_arg.name, dim] = (property_arg.name, value)
         return result
 
+    def index_range(self, value: object) -> Range | None:
+        """The values the integer ``value`` (a node of the codegen graphs, or
+        a constant) takes in one iteration of the kernel's loops under this
+        config: the kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        with each tunable block size and config value at the config's; None
+        for a value the rules do not model (a loaded one, say)."""
+        from .tile_dependency import Unsupported
+
+        try:
+            item = self._config_evaluator().value(value)
+        except Unsupported:
+            return None
+        if item.kind == "data" or item.wraps:
+            return None
+        return item.xreplace(self._index_values)
+
+    def memory_op_ranges(self, node: torch.fx.Node) -> tuple[Range | None, ...]:
+        """Per dimension of the tensor of the memory op ``node`` (of the
+        codegen graphs), the indices one task takes along it under this
+        config (``tile_dependency.memory_op_ranges``); None where the
+        evaluator has none, or a broadcast index tensor moves the dimension
+        with another."""
+        from .tile_dependency import _coupled
+        from .tile_dependency import memory_op_ranges
+
+        # pyrefly: ignore [missing-attribute]
+        fake = node.args[0].meta["val"]
+        assert isinstance(fake, torch.Tensor)
+        index, ranges = memory_op_ranges(
+            self._config_evaluator(), node, [_to_sympy(size) for size in fake.size()]
+        )
+        coupled = _coupled(index, ranges)
+        return tuple(
+            None
+            if item is None or dim in coupled
+            else item.xreplace(self._index_values)
+            for dim, item in enumerate(ranges)
+        )
+
+    def _config_evaluator(self) -> _Evaluator:
+        """The kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        over the codegen graphs with each tunable block size at the config's,
+        and the config's values of its config value symbols."""
+        from .tile_dependency import kernel_evaluator
+
+        env = CompileEnvironment.current()
+        if self._index_evaluator is None:
+            sizes = {
+                info.block_id: size
+                for info in env.block_sizes
+                if type(size := info.from_config(self.config)) is int
+            }
+            self._index_evaluator = kernel_evaluator(
+                self.codegen.codegen_graphs, sizes=sizes
+            )
+            for symbol in env.config_value_expressions:
+                if (size := env.config_value(symbol, self.config)) is not None:
+                    self._index_values[symbol] = sympy.Integer(size)
+        return self._index_evaluator
+
     def _check_marshaled_grid_bounds(self) -> None:
         """Check the grid values the native ABI actually receives, after DCE."""
         candidates = {
@@ -2186,13 +2543,43 @@ class DeviceFunction:
         call_statement._is_kernel_call = True
         return call_statement
 
+    def set_pre_wait(self, statements: list[ast.stmt]) -> None:
+        self.pre_wait = statements
+
+    def _pre_wait_statements(self) -> list[ast.stmt]:
+        """The entry loop with the preamble statements it reads (copies, in
+        order), all of which run before the grid wait: none may load."""
+        if not self.pre_wait:
+            return []
+        rw = ReadWrites.from_list(self.pre_wait)
+        needed = set(rw.reads) - set(rw.writes)
+        taken: list[ast.stmt] = []
+        for statement in reversed(cast("list[ast.stmt]", self.preamble)):
+            statement_rw = ReadWrites.from_list([statement])
+            if needed.isdisjoint(statement_rw.writes):
+                continue
+            for node in ast.walk(statement):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and (
+                        "load" in node.func.attr
+                        or "store" in node.func.attr
+                        or node.func.attr.startswith("atomic")
+                    )
+                ):
+                    raise exc.PdlPreWaitLoop("its indices read a loaded value")
+            taken.append(cast("ast.stmt", clone_ast(statement)))
+            needed |= set(statement_rw.reads)
+        return [*reversed(taken), *self.pre_wait]
+
     def dead_code_elimination(self) -> None:
         """
         Remove variables that are not used in the function body.
         """
 
         rename_groups = self.variable_renames()
-        rw = ReadWrites.from_list([*self.preamble, *self.body])
+        rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
         while True:
             # An unchanged body reads and writes exactly what ``rw`` recorded,
             # so the fixed point is reached without recounting it.
@@ -2200,9 +2587,13 @@ class DeviceFunction:
             changed |= dead_assignment_elimination(self.preamble, self.dce_vars, 1, rw)
             changed |= dead_lane_loop_elimination(self.body, rename_groups)
             changed |= dead_lane_loop_elimination(self.preamble, rename_groups)
+            if self.pre_wait:
+                changed |= dead_assignment_elimination(
+                    cast("list[ast.AST]", self.pre_wait), self.dce_vars, 1, rw
+                )
             if not changed:
                 break
-            rw = ReadWrites.from_list([*self.preamble, *self.body])
+            rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
 
         # Drop unused args, but keep placeholder_args (fusion-injected tensor
         # pointers referenced only by placeholder strings, not the AST body).

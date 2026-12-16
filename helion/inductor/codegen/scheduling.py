@@ -50,6 +50,7 @@ from .kernel import masked_parts
 from .kernel import partials_sum_source
 from .overrides import HelionOverrides
 from .sequence import module_key
+from .sequence import note_definition
 from .sequence import predecessor
 from .tiling import UNROLLED_RDIM_MAX
 from .tiling import natural_tiling
@@ -334,7 +335,12 @@ class HelionScheduling(SIMDScheduling):
 
     @staticmethod
     def format_kernel_definition(
-        name: str, source: str, after: str | None = None, after_key: str = ""
+        name: str,
+        source: str,
+        after: str | None = None,
+        after_key: str = "",
+        *,
+        followed: bool = False,
     ) -> str:
         escaped = source.replace("\\", "\\\\").replace('"""', '\\"""')
         # A kernel tuned behind another loads its module under that kernel's
@@ -351,9 +357,10 @@ class HelionScheduling(SIMDScheduling):
             # The kernel's first call is tuned behind the first call of
             # kernel ``after``, the Helion kernel call just before it, or
             # alone (helion.inductor.codegen.sequence).
+            followed_arg = ", followed=True" if followed else ""
             definition += (
                 f'\n{name} = helion_in_sequence({name}, globals(), "{name}", '
-                f"after={after!r})"
+                f"after={after!r}{followed_arg})"
             )
         return definition
 
@@ -1042,4 +1049,13 @@ class HelionScheduling(SIMDScheduling):
             gpu=False,
             standalone=True,
         )
+        if helion_config.tune_in_sequence and wrapper.lines:
+            note_definition(
+                wrapper,
+                name,
+                wrapper.lines[-1],
+                self.format_kernel_definition(
+                    name, src_code, after, after_key or "", followed=True
+                ),
+            )
         return name

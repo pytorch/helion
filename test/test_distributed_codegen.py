@@ -27,6 +27,7 @@ from helion._testing import TestCase
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.distributed_kernels import fake_group as fake_group
@@ -95,6 +96,93 @@ def inband_view_kernel(
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
+def inband_broadcast_run_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """An inband exchange whose store's index is a run of 64 broadcast to the
+    tile's block (``broadcast``) or the tile's own indices: codegen masks the
+    last tile's lanes past the 100 elements either way."""
+    peers = remote_views(symm, group_name)
+    out = torch.zeros_like(symm)
+    for tile in hl.tile(symm.size(0), block_size=64):
+        if form == "broadcast":
+            run = hl.zeros([tile.block_size], dtype=torch.int32) + tile.begin
+            symm[run + hl.arange(64)] = x[tile]
+        else:
+            symm[tile] = x[tile]
+    for tile in hl.tile(symm.size(0), block_size=64):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for r in hl.static_range(len(peers)):
+            acc = acc + peers[r][tile]
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def inband_lanes_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """An inband exchange of 16 x 16 tiles whose store or peer loads take their
+    tile's elements lane by lane in another order: columns rotated by one, or
+    a tile transposed (its value's last axis runs down the rows)."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(symm)
+    for tm, tn in hl.tile([symm.size(0), symm.size(1)], block_size=[16, 16]):
+        if form == "rotated":
+            cols = tn.begin + (hl.arange(16) + 1) % 16
+            symm[tm, cols] = x[tm, cols]
+        elif form == "transposed":
+            rows, columns = tn.index[None, :], tm.index[:, None]
+            symm[rows, columns] = x[rows, columns]
+        else:
+            symm[tm, tn] = x[tm, tn]
+    for tm, tn in hl.tile([symm.size(0), symm.size(1)], block_size=[16, 16]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for r in hl.static_range(len(peers)):
+            if form == "rotated_load":
+                cols = tn.begin + (hl.arange(16) + 1) % 16
+                acc = acc + peers[r][tm, cols].to(torch.float32)
+            else:
+                acc = acc + peers[r][tm, tn].to(torch.float32)
+        out[tm, tn] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def scatter_beside_point_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    rows: torch.Tensor,
+    count: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    """A row scatter whose other index is one element at a block size's
+    expression, the same in every task."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty(symm.size(), dtype=torch.float32, device=symm.device)
+    bs = hl.register_block_size(1, 2)
+    for tile_t in hl.tile(x.size(0), block_size=1):
+        if tile_t.begin < count[0]:
+            row = rows[tile_t.begin, :]
+            live = (row >= 0)[:, None]
+            hl.store(
+                symm, [row, bs - 1, slice(None)], x[tile_t.begin, :, :], extra_mask=live
+            )
+    for tile_m, tile_k in hl.tile([symm.size(0), symm.size(1)], block_size=[8, 1]):
+        acc = hl.zeros([tile_m, tile_k, symm.size(2)], dtype=torch.float32)
+        for peer in peers:
+            acc = acc + peer[tile_m, tile_k, :].to(torch.float32)
+        out[tile_m, tile_k, :] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
 def inband_partial_polls_kernel(
     symm: torch.Tensor,
     b: torch.Tensor,
@@ -116,6 +204,23 @@ def inband_partial_polls_kernel(
         acc = b_peers[0][tile]
         for r, peer in enumerate(peers):
             acc = acc + peer[tile] + c_peers[r][rows[tile]]
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def inband_unit_tiles_kernel(
+    symm: torch.Tensor, x: torch.Tensor, group_name: hl.ProcessGroupName
+) -> torch.Tensor:
+    """The ranks' x summed, pushed one element a tile."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(symm)
+    for tile in hl.tile(symm.size(0), block_size=1):
+        symm[tile] = x[tile]
+    for tile in hl.tile(symm.size(0)):
+        acc = hl.zeros([tile], dtype=symm.dtype)
+        for peer in peers:
+            acc = acc + peer[tile]
         out[tile] = acc
     return out
 
@@ -156,6 +261,28 @@ def keyed_then_inband_kernel(
                 out[tile, :] += peer[rows[tile], :]
             else:
                 out[tile, :] += peer[tile, :]
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def rank_slot_gather_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    rank: hl.constexpr,
+) -> torch.Tensor:
+    """Each rank stores ``x`` into its own slot of ``symm`` (a view at the
+    rank's offset), then sums every rank's whole ``symm``."""
+    peers = remote_views(symm, group_name)
+    slot = symm[rank * x.size(0) : (rank + 1) * x.size(0)]
+    out = torch.empty_like(symm)
+    for tile in hl.tile(x.size(0)):
+        slot[tile] = x[tile]
+    for tile in hl.tile(symm.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for peer in peers:
+            acc = acc + peer[tile]
+        out[tile] = acc
     return out
 
 
@@ -245,6 +372,59 @@ def tagged_credit_in_push_kernel(
     return out, total
 
 
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def scatter_mask_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    rows: torch.Tensor,
+    count: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    variant: hl.constexpr,
+) -> torch.Tensor:
+    """A row scatter (``test_distributed.scatter_exchange_kernel``'s) whose mask
+    takes its rows ("") or also its columns ("col-mask")."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty(symm.size(), dtype=torch.float32, device=symm.device)
+    half = symm.size(1) // 2
+    for tile_h, tile_t in hl.tile([2, x.size(0)], block_size=[1, 1]):
+        if tile_t.begin < count[0]:
+            row = rows[tile_t.begin, :]
+            cols = tile_h.begin * half + hl.arange(half)
+            live = (row >= 0)[:, None]
+            if variant == "col-mask":
+                live_cols = live & (cols < count[0] + 40)[None, :]
+                hl.store(
+                    symm, [row, cols], x[tile_t.begin, :, cols], extra_mask=live_cols
+                )
+            else:
+                hl.store(symm, [row, cols], x[tile_t.begin, :, cols], extra_mask=live)
+    for tile_m, tile_c in hl.tile(symm.size(), block_size=[8, 32]):
+        acc = hl.zeros([tile_m, tile_c], dtype=torch.float32)
+        for peer in peers:
+            acc = acc + peer[tile_m, tile_c].to(torch.float32)
+        out[tile_m, tile_c] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True, wait_deadline_s=2)
+def bounded_scalar_poll_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    """Peer loads at one element a tile: per-thread spins, no CTA vote."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        symm[tile] = x[tile]
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for peer in peers:
+            acc = acc + peer[tile.begin]
+        out[tile] = acc
+    return out
+
+
 @skipIfTileIR("TileIR does not support barrier operations")
 @pytest.mark.usefixtures("fake_group")
 @instantiate_parametrized_tests
@@ -286,6 +466,88 @@ class TestInbandCodegen(TestCase):
                     self.assertEqual(code.count("@p st.relaxed.sys.global."), world)
                     self.assertEqual(pushes, 2 * world)
 
+    def test_inband_scatter_keys_rows_alone(self) -> None:
+        """A row scatter travels inband when its mask takes only its rows; one
+        whose mask also takes its columns keeps peer counters (R10) instead of
+        failing in codegen."""
+        group = fake_world(4)
+        for variant, expected in (("", "use inband"), ("col-mask", "R10:")):
+            args = (
+                torch.zeros(32, 64, dtype=torch.bfloat16),
+                torch.zeros(4, 8, 64, dtype=torch.bfloat16),
+                torch.zeros(4, 8, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+                group,
+                variant,
+            )
+            with (
+                self.subTest(variant=variant),
+                cuda_metadata_trace(),
+                self.assertLogs(tile_dependency.log, "INFO") as logs,
+            ):
+                code = cpu_bind(scatter_mask_kernel, args).to_triton_code()
+            (line,) = (line for line in logs.output if "peers/symm " in line)
+            self.assertIn(expected, line)
+            self.assertEqual("_scatter_cover(" in code, variant == "")
+
+    def test_bounded_wait(self) -> None:
+        """``wait_deadline_s`` bounds each poll's CTA vote loop: a clock read on
+        its stale trips, a second CTA vote on the deadline and the record
+        writer (which traps); the per-thread spins stay as they were, and the
+        state grows by the record's address and claim, which the launcher
+        binds.  0 emits nothing; a poll outside a CTA vote is refused."""
+        world, n = 4, 4096
+        group = fake_world(world)
+        symm, x = torch.zeros(2, n)
+        codes = {}
+        for deadline in (0, 2):
+            kernel = helion.kernel(
+                pipelined_allreduce_kernel.fn,
+                autotune_effort="none",
+                static_shapes=True,
+                wait_deadline_s=deadline,
+            )
+            with cuda_metadata_trace():
+                bound = cpu_bind(kernel, (symm, x, group, "inband", world))
+                codes[deadline] = bound.to_triton_code()
+        plain, bounded = codes[0], codes[2]
+        self.assertNotIn("%globaltimer", plain)
+        self.assertNotIn("_wait_record=", plain)
+        # The clock, and the writer's 100 ms wait for the record (two reads).
+        self.assertEqual(bounded.count("%globaltimer"), 3)
+        self.assertEqual(bounded.count("trap;"), 1)
+        self.assertEqual(
+            bounded.count("bar.red.or.pred"), plain.count("bar.red.or.pred") + 1
+        )
+        self.assertEqual(bounded.count("SPIN${:uid}:"), plain.count("SPIN${:uid}:"))
+        self.assertIn("> 1908).to(tl.int32)", bounded)  # 2 s in 2**20 ns ticks
+        words = re.search(r"\(x, (\d+), torch\.uint64, True\)", plain)
+        assert words is not None
+        self.assertIn(f"(x, {int(words[1]) + 2}, torch.uint64, True)", bounded)
+        self.assertIn(f"_wait_record=(0, {words[1]})", bounded)
+        site = re.search(
+            r"@w mov\.u32 x, (\d+); @w st\.relaxed\.sys\.global\.b32 \[rec\+8\]",
+            bounded,
+        )
+        assert site is not None
+        # The writer's result goes out last: it may share t0's register, which
+        # the elapsed time reads.
+        writer = re.search(r"asm='(\{ \.reg \.pred p, w;[^']*)'", bounded)
+        assert writer is not None
+        self.assertEqual(writer[1].count("$0"), 1)
+        self.assertTrue(writer[1].endswith("DONE${:uid}: mov.u32 $0, $2; }"))
+        # The magic goes out by a release store, with no fence: one anywhere in
+        # a kernel makes ptxas keep its unused-result atomics (the tile
+        # dependency releases) as returning ATOMGs instead of REDGs.
+        self.assertNotIn("fence", writer[1])
+        self.assertIn("@w st.release.sys.global.b32 [rec], x;", writer[1])
+        self.assertRegex(
+            helion.runtime.wait_sites[int(site[1])], r"^distributed_kernels\.py:\d+$"
+        )
+        symm, x = torch.zeros(2, 256)
+        with cuda_metadata_trace(), self.assertRaises(helion.exc.BackendUnsupported):
+            cpu_bind(bounded_scalar_poll_kernel, (symm, x, group)).to_triton_code()
+
     def test_inband_gates_differ_by_their_whole_path(self) -> None:
         """Gates are keyed by their host path: a store gated on ``gates[0]``
         whose peer loads take ``gates[1]`` keeps peer counters (R9)."""
@@ -319,6 +581,88 @@ class TestInbandCodegen(TestCase):
             assert digest is not None
             digests.append(digest[1])
         self.assertEqual(*digests)
+
+    @skipUnlessCudaBuilt()
+    def test_rank_digest_covers_peer_counter_relations(self) -> None:
+        """A rank derives its keyed peer counters from its own build: here its
+        slot's offset decides which keys a consumer task waits on, while every
+        rank's producers arrive on the same keys.  Ranks whose relations differ
+        must not agree on the launch state."""
+        group = fake_world(2)
+        waits, digests = [], []
+        for rank in (0, 1):
+            symm, x = torch.zeros(512), torch.zeros(256)
+            with cuda_metadata_trace():
+                code = cpu_bind(
+                    rank_slot_gather_kernel, (symm, x, group, rank)
+                ).to_triton_code()
+            wait = re.search(
+                r"tile_dependency_peer_keys \+ 0 \+ tl\.where\(([^,]*)", code
+            )
+            digest = re.search(r"_persistent_state_rank_digest='([0-9a-f]{16})'", code)
+            assert wait is not None and digest is not None
+            waits.append(wait[1])
+            digests.append(digest[1])
+        self.assertNotEqual(*waits)
+        self.assertNotEqual(*digests)
+
+    @parametrize("form", ("broadcast", "tile"))
+    def test_a_masked_run_fills_no_tile(self, form: str) -> None:
+        """A store whose run of lanes codegen masks past the loop's end
+        (a run broadcast to the tile's block) writes no whole tile (R1);
+        the tile's own indices clip there."""
+        group = fake_world(2, inband_broadcast_run_kernel)
+        args = (torch.zeros(100), torch.zeros(100), group, form)
+        with (
+            cuda_metadata_trace(),
+            self.assertLogs(tile_dependency.log, "INFO") as logs,
+        ):
+            cpu_bind(inband_broadcast_run_kernel, args)
+        (line,) = [line for line in logs.output if "peers/symm" in line]
+        if form == "broadcast":
+            self.assertIn("use peer_counter (R1:", line)
+        else:
+            self.assertIn("use inband", line)
+
+    @parametrize("form", ("plain", "rotated", "transposed", "rotated_load"))
+    def test_words_pack_only_lanes_in_order(self, form: str) -> None:
+        """A word packs lanes that take consecutive elements of the last
+        dimension; a store whose lanes take its tile in another order pushes a
+        word an element, and such a peer load polls each lane's word."""
+        group = fake_world(2, inband_lanes_kernel)
+        symm, x = torch.zeros(2, 64, 64, dtype=torch.bfloat16)
+        with cuda_metadata_trace():
+            with self.assertLogs(tile_dependency.log, "INFO") as logs:
+                bound = cpu_bind(inband_lanes_kernel, (symm, x, group, form))
+            code = bound.to_triton_code()
+        self.assertIn("on peers/symm use inband", logs.output[0])
+        pairs = code.count("st.relaxed.sys.global.v2.u64")
+        words = code.count("st.relaxed.sys.global.u64")
+        if form in ("rotated", "transposed"):
+            self.assertEqual((pairs, words), (0, 2))
+        else:
+            self.assertEqual((pairs, words), (2, 0))
+        if form == "rotated_load":
+            # Each lane's element of its word: no poll of whole words.
+            self.assertIn("% 2, tl.uint64) * 16", code)
+
+    def test_a_scatter_beside_a_point_of_a_block_size(self) -> None:
+        """A row scatter whose other index is one element at ``bs - 1`` keys
+        one element of that dimension a task."""
+        group = fake_world(4, scatter_beside_point_kernel)
+        args = (
+            torch.zeros(32, 2, 64, dtype=torch.bfloat16),
+            torch.zeros(4, 8, 64, dtype=torch.bfloat16),
+            torch.zeros(4, 8, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+            group,
+        )
+        with cuda_metadata_trace():
+            with self.assertLogs(tile_dependency.log, "INFO") as logs:
+                bound = cpu_bind(scatter_beside_point_kernel, args)
+            code = bound.to_triton_code()
+        self.assertIn("use inband", logs.output[0])
+        self.assertIn("_scatter_cover(", code)
 
     def test_inband_store_through_another_view(self) -> None:
         """Pushes and polls address words by storage offset, so the store's
@@ -480,6 +824,53 @@ class TestInbandCodegen(TestCase):
         words = 3 * world * n // 2 + 2 * (2 * world * n) + 1
         self.assertIn(f"(x, {words}, torch.uint64, True)", code)
         self.assertIn("tile_dependency_peer_epoch << 32", code)
+        self.assertIn("tile_dependency_peer_epoch % 3", code)
+
+    def test_inband_lamport_rows_fill_words(self) -> None:
+        """A Lamport word holds 8 bytes of a tile row: rows of one fp32
+        element under every config make no candidate (the search proposes
+        none, and a request refuses the config), and a config whose tuned rows
+        fill no word refuses."""
+        world = 4
+        group = fake_world(world)
+        symm, x = torch.zeros(2, 64)
+        with cuda_metadata_trace():
+            with self.assertLogs(tile_dependency.log, "INFO") as logs:
+                bound = cpu_bind(inband_unit_tiles_kernel, (symm, x, group))
+            config = bound.config_spec.default_config().config
+            self.assertEqual(bound.config_spec.cross_loop_inband_protocol.length, 0)
+            self.assertNotIn("cross_loop_inband_protocol", config)
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "this kernel has no Lamport candidate"
+            ):
+                bound.to_triton_code(
+                    helion.Config(
+                        **{**config, "cross_loop_inband_protocol": ["lamport"]}
+                    )
+                )
+            symm, x = torch.zeros(2, 4096)
+            bound = cpu_bind(
+                pipelined_allreduce_kernel, (symm, x, group, "inband", world)
+            )
+            config = bound.config_spec.default_config().config
+            lamport = {**config, "cross_loop_inband_protocol": ["lamport"]}
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig,
+                r"cross_loop_inband_protocol\[0\]='lamport': symm's tiles' rows "
+                "of 1 elements do not fill 8-byte words",
+            ):
+                bound.to_triton_code(
+                    helion.Config(**{**lamport, "block_sizes": [1, 1024]})
+                )
+            code = bound.to_triton_code(
+                helion.Config(**{**lamport, "block_sizes": [2, 1024]})
+            )
+        (line,) = [line for line in logs.output if "on peers/symm" in line]
+        self.assertIn(
+            "use inband (epoch words: its tiles' rows fill no 8-byte word under "
+            "any config)",
+            line,
+        )
         self.assertIn("tile_dependency_peer_epoch % 3", code)
 
     def test_unit_tile_on_a_size_one_dim_polls_like_a_scalar_index(self) -> None:

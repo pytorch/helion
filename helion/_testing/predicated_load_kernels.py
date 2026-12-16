@@ -112,6 +112,25 @@ def gathered_or_fill(
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def gathered_or_fill_ahead_of_a_new_axis(
+    x: torch.Tensor, index: torch.Tensor, fill: hl.constexpr
+) -> torch.Tensor:
+    """``gathered_or_fill`` with a new axis behind the gathered index, in
+    the load, its mask and the store: the last entry of the load's subscript
+    indexes no dim of ``x``."""
+    rows, columns = x.shape
+    out = torch.empty([rows, index.size(0)], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([rows, index.size(0)]):
+        col = index[tile_c]
+        inside = (col >= 0) & (col < columns)
+        value = hl.load(x, [tile_r, col, None], extra_mask=inside[None, :, None])
+        out[tile_r, tile_c, None] = torch.where(  # pyrefly: ignore[no-matching-overload]
+            inside[None, :, None], value, fill
+        )
+    return out
+
+
 def gathered_or_fill_reference(
     x: torch.Tensor, index: torch.Tensor, fill: float
 ) -> torch.Tensor:

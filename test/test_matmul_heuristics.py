@@ -497,6 +497,9 @@ def test_tmem_is_counted_in_columns_and_sums_over_live_accumulators() -> None:
     # A byte model divides by the lanes a narrow accumulator does not use; the column model
     # does not, which is the whole point.
     assert _FML._tmem_columns([(64, 256)]) == 256
+    # ...but two of them share those columns, one in each half of the lanes (as
+    # Triton's allocator places them; gluon_ring's ledger uses the same model).
+    assert _FML._tmem_columns([(64, 256)] * 2) == 256
     # bm past a lane group needs a second one.
     assert _FML._tmem_columns([(256, 256)]) == 512
     # Live accumulators ADD -- this is the measured failure

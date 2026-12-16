@@ -89,6 +89,21 @@ def require_cuda_build() -> None:
         raise unittest.SkipTest("fake CUDA tensors need a CUDA build of PyTorch")
 
 
+@contextlib.contextmanager
+def stock_inductor_fusion() -> Iterator[None]:
+    """Inductor's fusion configs as PyTorch's open-source builds default
+    them, which the kernel counts and sources the helion.inductor tests
+    expect: loop_ordering_after_fusion and triton.mix_order_reduction, which
+    fbcode's builds turn off (torch._inductor.config, is_fbcode()). A test
+    that patches either config itself still wins inside this."""
+    from torch._inductor import config as inductor_config
+
+    with inductor_config.patch(
+        {"loop_ordering_after_fusion": True, "triton.mix_order_reduction": True}
+    ):
+        yield
+
+
 def inductor_names_z0() -> bool:
     """Whether the installed Inductor names its z axis z0_, as HelionKernel's
     axes do (TILE_NAMES); the torch nightlies before that rename call it z,

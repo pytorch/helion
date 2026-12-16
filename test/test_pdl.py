@@ -168,6 +168,58 @@ def pdl_trigger_after_host_only_loop(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def pdl_prefetch_before_wait(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(w.size(0), block_size=64):
+        hl.prefetch(w, [tile, slice(None)])
+    hl.pdl_wait()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def pdl_prefetch_before_two_roots(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    y = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(w.size(0), block_size=64):
+        hl.prefetch(w, [tile, slice(None)])
+    hl.pdl_wait()
+    for tile in hl.tile(x.size(0)):
+        y[tile] = x[tile] + 1
+    for tile in hl.tile(x.size(0)):
+        out[tile] = y[tile] * 2 + y[0]
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def pdl_gather_prefetch_before_wait(
+    x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(ids.size(0)):
+        # Rows a load picks, before the wait.
+        hl.prefetch(w, [ids[tile], slice(None)])
+    hl.pdl_wait()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def pdl_tensor_bound_before_wait(
+    x: torch.Tensor, w: torch.Tensor, end: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(end):
+        hl.prefetch(w, [tile, slice(None)])
+    hl.pdl_wait()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1
+    return out
+
+
 def _kernel_statements(code: str, kernel: str) -> list[str]:
     body = code[code.index("def _helion_") : code.index(f"\ndef {kernel}(")]
     return [
@@ -178,6 +230,7 @@ def _kernel_statements(code: str, kernel: str) -> list[str]:
 
 
 _X = torch.arange(256, dtype=torch.float32)
+_W = torch.zeros(256, 64, dtype=torch.bfloat16)
 
 
 @pytest.mark.cpu_only
@@ -190,6 +243,26 @@ def test_trigger_after_a_host_only_loop_runs_at_entry(cpu_codegen: None) -> None
     bound = pdl_trigger_after_host_only_loop.bind((_X,))
     assert bound.env.pdl_entry == ["launch_dependents"]
     assert bound.env.pdl_exit == []
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR emits no PDL ops")
+@skipIfRefEager("PDL placement is checked at compile time")
+def test_prefetch_loops_before_the_wait_run_first(cpu_codegen: None) -> None:
+    """A prefetch-only loop ahead of hl.pdl_wait() runs at entry, before the
+    wait, strided over the launch's programs, which start past its tasks."""
+    bound = pdl_prefetch_before_wait.bind((_X, _W))
+    assert (bound.env.pdl_pre_wait_roots, bound.env.pdl_entry) == (1, ["wait"])
+    code = bound.to_triton_code(helion.Config(block_sizes=[64]))
+    statements = _kernel_statements(code, "pdl_prefetch_before_wait")
+    assert statements[0] == (
+        "for pre_wait_pid in range(tl.program_id(0), 4, tl.num_programs(0)):"
+    )
+    wait = statements.index("tl.extra.cuda.gdc_wait()")
+    assert "pid_shared = tl.program_id(0) + 4" in statements[wait:]
+    # The launch's grid holds only the loop after the wait.
+    assert "_launcher(_helion_pdl_prefetch_before_wait, (4,)" in code
 
 
 @onlyBackends(["triton"])
@@ -313,6 +386,38 @@ class TestPdl(RefEagerTestBase, TestCase):
         self.assertEqual(statements[-1], "tl.extra.cuda.gdc_launch_dependents()")
         self.assertEqual(code.count("gdc_launch_dependents()"), 1)
 
+    @skipIfNotCUDA()
+    @skipIfRefEager("PDL codegen is unavailable in ref mode")
+    @skipIfCudaCapabilityLessThan((9, 0), reason="PDL needs sm90")
+    @skipIfTileIR("checks PTX that TileIR does not emit")
+    def test_prefetch_loops_before_the_wait_take_no_task(self) -> None:
+        """Every launch form runs the pre-wait loop once, before the wait, and
+        schedules no task of it."""
+        x = torch.arange(256, device=DEVICE, dtype=torch.float32)
+        w = torch.zeros(256, 64, device=DEVICE, dtype=torch.bfloat16)
+        for config in (
+            {},
+            {"pid_type": "persistent_blocked", "cross_loop_pipeline": "barrier"},
+            {"pid_type": "persistent_blocked", "cross_loop_pipeline": "static"},
+            {"pid_type": "persistent_blocked", "cross_loop_pipeline": "dynamic"},
+        ):
+            with self.subTest(**config):
+                code, out = code_and_output(
+                    pdl_prefetch_before_two_roots,
+                    (x, w),
+                    block_sizes=[64, 64],
+                    **config,
+                )
+                torch.testing.assert_close(out, (x + 1) * 2 + 1)
+                statements = _kernel_statements(code, "pdl_prefetch_before_two_roots")
+                loop = statements.index(
+                    "for pre_wait_pid in range(tl.program_id(0), 4, "
+                    "tl.num_programs(0)):"
+                )
+                self.assertLess(loop, statements.index("tl.extra.cuda.gdc_wait()"))
+                self.assertEqual(code.count("for pre_wait_pid in"), 1)
+                self.assertNotIn("tile_dependency_root_0", code)
+
     @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("PDL codegen is unavailable in ref mode")
     def test_ops_do_nothing_before_sm90(self) -> None:
@@ -338,14 +443,20 @@ class TestPdl(RefEagerTestBase, TestCase):
     @skipIfRefEager("PDL placement is checked at compile time")
     def test_misplaced_ops_raise(self) -> None:
         x = torch.arange(256, device=DEVICE, dtype=torch.float32)
+        w = torch.zeros(256, 64, device=DEVICE, dtype=torch.bfloat16)
+        ids = torch.zeros(64, device=DEVICE, dtype=torch.int64)
+        end = torch.tensor(128, device=DEVICE, dtype=torch.int64)
         for kernel, args in (
             (pdl_wait_after_loop, (x,)),
             (pdl_wait_on_device, (x,)),
             (pdl_wait_under_if, (x, True)),
             (pdl_wait_in_host_loop, (x,)),
             (pdl_two_triggers_between_loops, (x,)),
-            # Between two loops (a megakernel's) a wait raises too.
+            # A loop before the wait that stores or loads raises, as does one
+            # whose bound is a tensor.
             (pdl_wait_between_loops, (x,)),
+            (pdl_gather_prefetch_before_wait, (x, w, ids)),
+            (pdl_tensor_bound_before_wait, (x, w, end)),
         ):
             with (
                 self.subTest(kernel=kernel.name),

@@ -571,11 +571,16 @@ def _launch_guards(
     pointer holds bytes enough that MLX binds it in ``device`` memory
     (``export.MLX_MAX_CONSTANT_ARRAY_SIZE`` elements) as an array of any
     element type of the same bytes, so one with fewer at capture is
-    refused; and an integer the source declares ``int`` fits one.  Sympy
-    would decide the first two from its positive symbols, so they are built
-    unevaluated."""
-    # Imported here: export imports this module.
+    refused; an input a straight-line run reads a vector of at element 0
+    (``MSLKernel.vector_reads``) holds that many elements; an integer the
+    source declares ``int`` fits one; and an integer the vector passes read
+    (``MSLKernel.baked_reads``) keeps the value, or the residue, they read
+    at capture.  Sympy would decide the size guards from its positive
+    symbols, so they are built unevaluated."""
+    # Imported here: export imports this module, and lane_vectors' imports
+    # reach the modules that import export.
     from .export import MLX_MAX_CONSTANT_ARRAY_SIZE
+    from .lane_vectors import VECTOR_LANES
 
     nonempty: list[sympy.Basic] = []
     guards: list[sympy.Basic] = []
@@ -587,6 +592,8 @@ def _launch_guards(
             numel = sympy.Mul(*shapes[arg.name])
             if numel.free_symbols:
                 nonempty.append(sympy.Le(1, numel, evaluate=False))
+            if arg.name in launch.msl.vector_reads and numel.free_symbols:
+                guards.append(sympy.Le(VECTOR_LANES, numel, evaluate=False))
             if arg.name in launch.msl.device_views:
                 least = MLX_MAX_CONSTANT_ARRAY_SIZE * _WIDEST_MLX_ITEMSIZE
                 itemsize = arg.value.element_size()
@@ -600,6 +607,18 @@ def _launch_guards(
         elif arg.name in integers and arg.binding == "baked":
             value = integers[arg.name]
             guards += [sympy.Le(-(2**31), value), sympy.Le(value, 2**31 - 1)]
+    captured = {arg.name: arg.value for arg in launch.arguments}
+    for name, modulus in launch.msl.baked_reads:
+        if name in integers:
+            value = captured[name]
+            assert isinstance(value, int), (name, value)
+            if modulus:
+                read = sympy.Eq(
+                    Mod(integers[name], modulus), value % modulus, evaluate=False
+                )
+            else:
+                read = sympy.Eq(integers[name], value, evaluate=False)
+            guards.append(read)
     return [*nonempty, *guards]
 
 

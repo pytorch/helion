@@ -220,6 +220,16 @@ lds_v4_f32 = ptx_op(
     doc="``ld.shared.v4.f32``: one 16-byte packet of four fp32 values.",
 )
 
+lds_v2_b32 = ptx_op(
+    "lds_v2_b32",
+    "ld.shared.v2.b32 {$0, $1}, [$2];",
+    (cutlass.Int32,),
+    (cutlass.Uint32, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc="``ld.shared.v2.b32``: two 4-byte words (8-byte aligned).",
+)
+
 lds_v4_b32 = ptx_op(
     "lds_v4_b32",
     "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
@@ -663,6 +673,98 @@ ldg_v2_f32_pred = ptx_op(
     doc="``ld.global.v2.f32`` under ``pred`` (two zeros when it is 0).",
 )
 
+
+mask_range_u4_b16 = ptx_op(
+    "mask_range_u4_b16",
+    "{ .reg .pred p0, p1, q0, q1; .reg .b32 m0, m1; "
+    "setp.le.s32 p0, $8, 0; setp.gt.s32 q0, $9, 0; and.pred p0, p0, q0; "
+    "setp.le.s32 p1, $8, 1; setp.gt.s32 q1, $9, 1; and.pred p1, p1, q1; "
+    "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+    "or.b32 m0, m0, m1; and.b32 $0, $4, m0; "
+    "setp.le.s32 p0, $8, 2; setp.gt.s32 q0, $9, 2; and.pred p0, p0, q0; "
+    "setp.le.s32 p1, $8, 3; setp.gt.s32 q1, $9, 3; and.pred p1, p1, q1; "
+    "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+    "or.b32 m0, m0, m1; and.b32 $1, $5, m0; "
+    "setp.le.s32 p0, $8, 4; setp.gt.s32 q0, $9, 4; and.pred p0, p0, q0; "
+    "setp.le.s32 p1, $8, 5; setp.gt.s32 q1, $9, 5; and.pred p1, p1, q1; "
+    "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+    "or.b32 m0, m0, m1; and.b32 $2, $6, m0; "
+    "setp.le.s32 p0, $8, 6; setp.gt.s32 q0, $9, 6; and.pred p0, p0, q0; "
+    "setp.le.s32 p1, $8, 7; setp.gt.s32 q1, $9, 7; and.pred p1, p1, q1; "
+    "selp.b32 m0, 0x0000ffff, 0, p0; selp.b32 m1, 0xffff0000, 0, p1; "
+    "or.b32 m0, m0, m1; and.b32 $3, $7, m0; }",
+    (
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Int32,
+        cutlass.Int32,
+    ),
+    (cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Bitwise keep 16-bit lanes ``lo <= lane < hi`` and zero all others to "
+        "exact IEEE ``+0.0`` (``0x0000``), eliminating ``0 * inf = NaN`` on "
+        "shifted TMA boundary K-tiles."
+    ),
+)
+
+mask_bool_zero_true_u4_b16 = ptx_op(
+    "mask_bool_zero_true_u4_b16",
+    "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+    "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+    "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+    "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+    "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+    "lop3.b32 $0, $4, k0, 0, 0x30; lop3.b32 $1, $5, k1, 0, 0x30; "
+    "lop3.b32 $2, $6, k2, 0, 0x30; lop3.b32 $3, $7, k3, 0, 0x30; }",
+    (
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+    ),
+    (cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Bit-exact ``where(mask_u8 != 0, 0.0, x_b16)`` over 8 packed 16-bit "
+        "floats and 8 bool bytes using SWAR non-zero detection, sign-extending "
+        "``prmt.b32`` and ``lop3.b32`` (``x & ~mask``)."
+    ),
+)
+
+mask_bool_zero_false_u4_b16 = ptx_op(
+    "mask_bool_zero_false_u4_b16",
+    "{ .reg .b32 h0, h1, k0, k1, k2, k3; "
+    "and.b32 h0, $8, 0x7f7f7f7f; add.u32 h0, h0, 0x7f7f7f7f; or.b32 h0, h0, $8; "
+    "and.b32 h1, $9, 0x7f7f7f7f; add.u32 h1, h1, 0x7f7f7f7f; or.b32 h1, h1, $9; "
+    "prmt.b32 k0, h0, 0, 0x9988; prmt.b32 k1, h0, 0, 0xbbaa; "
+    "prmt.b32 k2, h1, 0, 0x9988; prmt.b32 k3, h1, 0, 0xbbaa; "
+    "and.b32 $0, $4, k0; and.b32 $1, $5, k1; "
+    "and.b32 $2, $6, k2; and.b32 $3, $7, k3; }",
+    (
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+    ),
+    (cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Bit-exact ``where(mask_u8 != 0, x_b16, 0.0)`` over 8 packed 16-bit "
+        "floats and 8 bool bytes using SWAR non-zero detection, sign-extending "
+        "``prmt.b32`` and ``and.b32``."
+    ),
+)
+
 ldg_f16_as_f32_pred = ptx_op(
     "ldg_f16_as_f32_pred",
     "{ .reg .pred p; .reg .b16 h; setp.ne.s32 p, $2, 0; mov.b16 h, 0; "
@@ -757,6 +859,19 @@ cp_async_16_zfill = ptx_op(
         "``cp.async.cg.shared.global`` of one 16-byte packet reading "
         "``src_bytes`` (16 or 0) bytes from global memory and zero-filling "
         "the rest: a masked row costs no global read."
+    ),
+)
+
+cp_async_8_zfill = ptx_op(
+    "cp_async_8_zfill",
+    "cp.async.ca.shared.global [$0], [$1], 8, $2;",
+    (cutlass.Int32, cutlass.Int64, cutlass.Int32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``cp.async.ca.shared.global`` of one 8-byte packet (both addresses 8-byte aligned) reading ``src_bytes`` "
+        "(8 or 0) bytes from global memory and zero-filling the rest: a masked row costs no global read. (``.cg`` "
+        "copies 16-byte packets only.)"
     ),
 )
 
@@ -1435,6 +1550,55 @@ ld_relaxed_gpu_u32 = ptx_op(
     ),
 )
 
+st_release_gpu_u32 = ptx_op(
+    "st_release_gpu_u32",
+    "st.release.gpu.global.u32 [$0], $1;",
+    (cutlass.Int64, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.release.gpu`` of a u32 to the address (publishes this CTA's "
+        "earlier global writes to peers that acquire this flag)."
+    ),
+)
+
+st_relaxed_gpu_u32 = ptx_op(
+    "st_relaxed_gpu_u32",
+    "st.relaxed.gpu.global.u32 [$0], $1;",
+    (cutlass.Int64, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.relaxed.gpu`` of a u32 to the address (resets a self-resetting "
+        "synchronization word after every peer has arrived)."
+    ),
+)
+
+ld_relaxed_gpu_f32 = ptx_op(
+    "ld_relaxed_gpu_f32",
+    "ld.relaxed.gpu.global.f32 $0, [$1];",
+    (cutlass.Int64,),
+    (cutlass.Float32,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.relaxed.gpu`` of one fp32 at the address (bypasses stale L1 "
+        "after an acquire edge on a peer's published workspace)."
+    ),
+)
+
+st_relaxed_gpu_f32 = ptx_op(
+    "st_relaxed_gpu_f32",
+    "st.relaxed.gpu.global.f32 [$0], $1;",
+    (cutlass.Int64, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.relaxed.gpu`` of one fp32 to the address (writes a workspace "
+        "value published by a subsequent ``st.release.gpu``)."
+    ),
+)
+
 stg_u32_l2 = ptx_op(
     "stg_u32_l2",
     "st.global.L2::cache_hint.u32 [$0], $1, $2;",
@@ -1520,4 +1684,81 @@ cp_bulk_global_to_shared = ptx_op(
         "16-byte aligned and the size a multiple of 16; the bytes complete "
         "on the mbarrier, which the issuer told to expect them."
     ),
+)
+
+round_f32x2_to_bf16_f32x2 = ptx_op(
+    "round_f32x2_to_bf16_f32x2",
+    (
+        "{\n"
+        ".reg .b32 p;\n"
+        "cvt.rn.bf16x2.f32 p, $3, $2;\n"
+        "shl.b32 $0, p, 16;\n"
+        "and.b32 $1, p, 0xffff0000;\n"
+        "}"
+    ),
+    (cutlass.Float32, cutlass.Float32),
+    (cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Round two fp32 values to bf16 (round-to-nearest-even) via "
+        "``cvt.rn.bf16x2.f32`` and widen both back to fp32."
+    ),
+)
+
+round_f32x2_to_fp16_f32x2 = ptx_op(
+    "round_f32x2_to_fp16_f32x2",
+    (
+        "{\n"
+        ".reg .b32 p;\n"
+        ".reg .b16 h0, h1;\n"
+        "cvt.rn.f16x2.f32 p, $3, $2;\n"
+        "mov.b32 {h0, h1}, p;\n"
+        "cvt.f32.f16 $0, h0;\n"
+        "cvt.f32.f16 $1, h1;\n"
+        "}"
+    ),
+    (cutlass.Float32, cutlass.Float32),
+    (cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Round two fp32 values to fp16 (round-to-nearest-even) via "
+        "``cvt.rn.f16x2.f32`` and widen both back to fp32."
+    ),
+)
+
+bf16x4_to_f32x4 = ptx_op(
+    "bf16x4_to_f32x4",
+    (
+        "shl.b32 $0, $4, 16;\n"
+        "and.b32 $1, $4, 0xffff0000;\n"
+        "shl.b32 $2, $5, 16;\n"
+        "and.b32 $3, $5, 0xffff0000;"
+    ),
+    (cutlass.Uint32, cutlass.Uint32),
+    (cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc="Unpack two little-endian bf16x2 words into four fp32 values.",
+)
+
+fp16x4_to_f32x4 = ptx_op(
+    "fp16x4_to_f32x4",
+    (
+        "{\n"
+        ".reg .b16 h0, h1, h2, h3;\n"
+        "mov.b32 {h0, h1}, $4;\n"
+        "mov.b32 {h2, h3}, $5;\n"
+        "cvt.f32.f16 $0, h0;\n"
+        "cvt.f32.f16 $1, h1;\n"
+        "cvt.f32.f16 $2, h2;\n"
+        "cvt.f32.f16 $3, h3;\n"
+        "}"
+    ),
+    (cutlass.Uint32, cutlass.Uint32),
+    (cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc="Unpack two little-endian fp16x2 words into four fp32 values.",
 )

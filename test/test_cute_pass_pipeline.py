@@ -118,6 +118,7 @@ KERNEL_DEF_PASS_NAMES = [
     "select_native_warp_reductions",
     "stage_cta_loads",
     "stage_cta_stores",
+    "hoist_transposed_vector_loads",
     "guard_lanes",
     # After ``guard_lanes`` and ahead of the element-load policy passes: hoist
     # straddling broadcast scalar loads out of flattened vector loops.

@@ -3,7 +3,8 @@
 A lane loop runs its body once per lane, and the lane split
 (``lane_loops/split.py``) re-runs in a persistent reduction's accumulate
 sweep every statement the reduced value depends on, lane-invariant ones
-included.  A dropout row whose seed is read from a tensor (``seeds[54]``, a
+included (a sweep that also issues stores has them ahead of it already).
+A dropout row whose seed is read from a tensor (``seeds[54]``, a
 scalar load at a literal offset) therefore loads the seed once per lane::
 
     for synthetic_lane_1 in range(32):

@@ -11,7 +11,6 @@ import pytest
 import torch
 
 import helion
-from helion._testing import _has_fbtriton
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
@@ -21,6 +20,9 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.row_iota_kernels import half_row_fill
 from helion._testing.row_iota_kernels import onehot_row_update
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion._testing.triton_codegen import (
+    skip_unless_interpreter_stores_through_descriptors,
+)
 from helion._utils import triton_is_available
 import helion.language as hl
 
@@ -36,12 +38,6 @@ pytestmark = [
         not triton_is_available(), reason="Triton is required for source generation"
     ),
 ]
-
-# fbtriton's frontend passes store_reduce to create_descriptor_store, which
-# its interpreter's InterpreterBuilder does not take (a TypeError).
-_FBTRITON_INTERPRETED_DESCRIPTOR_STORE = (
-    "fbtriton's interpreter cannot store through a descriptor"
-)
 
 
 @pytest.fixture
@@ -192,8 +188,7 @@ def test_scalar_and_vector_indices_share_a_broadcast_axis(
     code = cpu_bind(gather, args).to_code(
         helion.Config(block_sizes=[], indexing="tensor_descriptor")
     )
-    if _has_fbtriton():
-        pytest.skip(_FBTRITON_INTERPRETED_DESCRIPTOR_STORE)
+    skip_unless_interpreter_stores_through_descriptors()
     path = tmp_path / "gather.py"
     path.write_text(code)
     load_generated_module(path).gather(*args, _launcher=interpret_triton_kernel)
@@ -226,8 +221,7 @@ def test_correlated_shifted_indices_do_not_form_a_descriptor(
         )
     assert "tl.load(x +" in source
     assert "_helion_tensor_descriptor(out," in source
-    if _has_fbtriton():
-        pytest.skip(_FBTRITON_INTERPRETED_DESCRIPTOR_STORE)
+    skip_unless_interpreter_stores_through_descriptors()
     path = tmp_path / "diagonal.py"
     path.write_text(source)
     load_generated_module(path).diagonal(*args, _launcher=interpret_triton_kernel)
@@ -262,6 +256,46 @@ def test_batched_descriptor_loop_keeps_matched_axes_unconditional(
     )
     assert not any(isinstance(n, (ast.If, ast.IfExp)) for n in ast.walk(kernel))
     assert src.count("_desc.load(") == 2 and src.count("_desc.store(") == 1
+
+
+def test_routed_row_descriptor_load_is_branch_free() -> None:
+    """A plain load of a routed row (a loaded expert id) inside a K loop takes
+    the whole-box rule: one descriptor load whose origin a ``tl.where`` moves
+    past the tensor for a dead box, with no native/live branches around it."""
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def routed(w, ids, out):
+        for t in hl.grid(ids.size(0)):
+            e = ids[t]
+            acc = hl.zeros([w.size(2)], dtype=torch.float32)
+            for k in hl.tile(w.size(1), block_size=16):
+                acc = acc + w[e, k, :].to(torch.float32).sum(0)
+            out[t, :] = acc
+
+    args = (
+        torch.empty(8, 64, 32, dtype=torch.bfloat16),
+        torch.zeros(4, dtype=torch.int32),
+        torch.empty(4, 32),
+    )
+    with (
+        cuda_metadata_trace(),
+        patch("helion._compat._supports_host_tensor_descriptor", return_value=True),
+    ):
+        src = cpu_bind(routed, args, capability=(9, 0)).to_code(
+            helion.Config(
+                indexing="tensor_descriptor",
+                block_sizes=[],
+                host_tensor_descriptors=True,
+            )
+        )
+    kernel = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("_helion_")
+    )
+    assert not any(isinstance(n, (ast.If, ast.IfExp)) for n in ast.walk(kernel))
+    assert src.count("w_desc.load(") == 1
+    assert re.search(r"w_desc\.load\(\[tl\.cast\(tl\.where\(", src)
 
 
 @pytest.mark.parametrize(

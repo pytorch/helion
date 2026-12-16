@@ -22,12 +22,17 @@ from helion._compiler.cute.guarded_lanes import guard_lanes
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.guarded_lane_kernels import channel_center
 from helion._testing.guarded_lane_kernels import flags_reread_after_a_store
 from helion._testing.guarded_lane_kernels import neighbor_max_into
 from helion._testing.guarded_lane_kernels import packet_tile_seeds
 from helion._testing.guarded_lane_kernels import padded_and_transposed
+from helion._testing.guarded_lane_kernels import padded_row_sums
 from helion._testing.guarded_lane_kernels import padded_sum
+from helion._testing.guarded_lane_kernels import plain_copy
 from helion._testing.guarded_lane_kernels import pooled_max
+from helion._testing.guarded_lane_kernels import relu_concat
+from helion._testing.guarded_lane_kernels import row_sums_and_next_rows
 from helion._testing.guarded_lane_kernels import sorted_kept_rows
 from helion._testing.guarded_lane_kernels import window_max
 from helion._testing.guarded_lane_kernels import window_max_into
@@ -805,6 +810,37 @@ def test_fp16_packets_keep_the_anchored_form() -> None:
     assert " else " not in body
 
 
+def test_the_lanes_stay_unpaired_under_the_guard() -> None:
+    """``cute_pair_lane_math`` is on where a kernel offers it, but does not
+    run under the guard, whose pass leaves a packed pair's statement where
+    it is: the loads move under the stores' guard whatever the config says
+    of the pairing, also as a search transfers the config."""
+    with mock_cuda_unavailable():
+        bound = cpu_bind(padded_sum, (torch.zeros([9, 7, 32], dtype=torch.float16),))
+        spec = bound.config_spec
+        key = "cute_pair_lane_math"
+        assert key in {name for name, _, _ in spec.flat_key_layout()}
+        guarded = {**_PARTIAL_LANE_TILE, "cute_guarded_lanes": True}
+        transferred = spec.create_config_generation().transfer_seed(
+            helion.Config.from_dict(guarded)
+        )
+        assert transferred is not None
+        assert transferred[1].config[key] is True
+        codes = [
+            bound.to_code(config)
+            for config in (
+                helion.Config.from_dict(guarded),
+                helion.Config.from_dict({**guarded, key: True}),
+                transferred[1],
+            )
+        ]
+        for code in codes:
+            (guard,) = _guards_with_loads(code)
+            assert "_f32x2" not in code
+        # without the guard, the same tile pairs its lanes
+        assert "_f32x2" in bound.to_code(helion.Config.from_dict(_PARTIAL_LANE_TILE))
+
+
 def test_sorted_packets_keep_the_anchored_form() -> None:
     """A sort (or a top-k) lowers the masked value its load records for it,
     which a predicated packet would replace: the load keeps the anchored
@@ -863,11 +899,13 @@ def test_sixteen_byte_packets_of_bytes_load_predicated_words() -> None:
     """Sixteen int8 lanes are the bytes of four 32-bit words, which a
     predicated load returns: the padded packets load predicated with the
     knob and without it, and their lanes take no select.  The packet whose
-    fill no store observes stays anchored.  A sort takes its load's masked
-    value as the lowering records it, so its packet has no predicated form,
-    and anchored it would read the tensor's first element where the
-    ``extra_mask`` fails: its bytes load one at a time behind the mask, as
-    they did before the word packet."""
+    fill no store observes stays anchored without ``cute_guarded_lanes``, and
+    drops its anchor under the knob once the int8 output flushes as a packet
+    store (the whole lane body then sits inside ``if mask_0 and mask_1:``).
+    A sort takes its load's masked value as the lowering records it, so its
+    packet has no predicated form, and anchored it would read the tensor's
+    first element where the ``extra_mask`` fails: its bytes load one at a time
+    behind the mask, as they did before the word packet."""
     for guarded in (False, True):
         code = _code(
             padded_sum,
@@ -879,7 +917,7 @@ def test_sixteen_byte_packets_of_bytes_load_predicated_words() -> None:
         )
         assert _calls(code, "_cute_load_v16b_if") == 2
         assert _calls(code, "cute.arch.load") == 1
-        assert code.count(" else x.iterator") == 1
+        assert code.count(" else x.iterator") == (0 if guarded else 1)
         assert code.count("ir.VectorType.get([4], cutlass.Uint32.mlir_type)") == 3
         assert " else cutlass.Int8(0)" not in code
     code = _code(
@@ -1202,25 +1240,31 @@ def test_coordinate_bound_is_kept_against_a_symbolic_size() -> None:
 
 def test_knob_is_offered_on_gathered_and_padded_loads_only() -> None:
     @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-    def plain(x: torch.Tensor) -> torch.Tensor:
-        out = torch.empty_like(x)
-        for tile_r, tile_c in hl.tile(x.shape):
-            out[tile_r, tile_c] = x[tile_r, tile_c] * 2.0
-        return out
-
-    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-    def padded_row_sums(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-        # A padded load, but in a kernel with a reduction.
-        out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
-        for tile_r in hl.tile(x.size(0)):
-            kept = hl.load(x, [tile_r, slice(None)], extra_mask=keep[tile_r][:, None])
-            out[tile_r] = kept.sum(-1)
+    def gathered_matmul(
+        x: torch.Tensor, y: torch.Tensor, rows: torch.Tensor
+    ) -> torch.Tensor:
+        # Gathered rows, but as the operand of a matmul.
+        m = rows.size(0)
+        k, n = y.size()
+        out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+        for tile_m, tile_n in hl.tile([m, n]):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, x[rows[tile_m], tile_k], y[tile_k, tile_n])
+            out[tile_m, tile_n] = acc
         return out
 
     with mock_cuda_unavailable():
         for kernel, args in (
-            (plain, (torch.zeros([9, 16]),)),
-            (padded_row_sums, (torch.zeros([9, 16]), torch.zeros([9]).bool())),
+            (plain_copy, (torch.zeros([9, 16]),)),
+            (
+                gathered_matmul,
+                (
+                    torch.zeros([16, 32]),
+                    torch.zeros([32, 8]),
+                    torch.zeros([8], dtype=torch.int64),
+                ),
+            ),
         ):
             spec = cpu_bind(kernel, args).config_spec
             assert "cute_guarded_lanes" not in spec._flat_fields()
@@ -1233,7 +1277,10 @@ def test_knob_is_offered_on_gathered_and_padded_loads_only() -> None:
             config = spec.default_config().config | {"cute_guarded_lanes": False}
             spec.normalize(config)
             assert "cute_guarded_lanes" not in config
-        for kernel in (window_max, padded_sum):
+        # The site decides, not what else the kernel does: a pointwise
+        # window, a padded pointwise load, a channel pass that sums and
+        # stores through gathered coordinates.
+        for kernel in (window_max, padded_sum, channel_center):
             fingerprints = set()
             for shape in ([18, 14, 16], [20, 16, 16], [34, 6, 64]):
                 spec = cpu_bind(
@@ -1243,6 +1290,167 @@ def test_knob_is_offered_on_gathered_and_padded_loads_only() -> None:
                 fingerprints.add(spec.structural_fingerprint())
             # One search space at every shape.
             assert len(fingerprints) == 1
+        spec = cpu_bind(
+            padded_row_sums, (torch.zeros([9, 16]), torch.zeros([9]).bool())
+        ).config_spec
+        assert "cute_guarded_lanes" in spec._flat_fields()
+
+
+def _select_of(code: str, name: str) -> str:
+    """The test of the select that assigns ``name`` (``name = load if t else
+    zero``)."""
+    tests = [
+        ast.unparse(node.value.test)
+        for node in ast.walk(_kernel_body(code))
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == name
+        and isinstance(node.value, ast.IfExp)
+    ]
+    (test,) = tests
+    return test
+
+
+def test_the_knob_moves_a_reductions_store_loads_under_their_guard() -> None:
+    """A kernel with a reduction, which the knob is offered to beside its
+    padded load: 9 rows in tiles of 4, so the stores are guarded by the tile
+    mask.  The next row's load feeds the store of ``out`` alone: with the
+    knob it runs with the arithmetic it feeds under that store's guard, and
+    its select drops the tile mask the guard implies; without, it runs on
+    every thread ahead of the guard.  The row's own load feeds the sum too,
+    and the sum's cross-thread reduce, and both stay where they are."""
+    x = torch.zeros([9, 128], dtype=torch.bfloat16)
+    off = _code(row_sums_and_next_rows, x, guarded=False, block_sizes=[4])
+    on = _code(row_sums_and_next_rows, x, guarded=True, block_sizes=[4])
+    assert not _guards_with_loads(off), off
+    (guard,) = _guards_with_loads(on)
+    assert ast.unparse(guard.test) == "mask_0", on
+    held = ast.unparse(ast.Module(body=guard.body, type_ignores=[]))
+    assert "below = (x.iterator" in held, held
+    assert "(out.iterator" in held and ".store(" in held, held
+    assert "_cute_grouped_reduce_" not in held, held
+    assert "mask_0" in _select_of(off, "below"), off
+    assert "mask_0" not in _select_of(on, "below"), on
+    assert "mask_0" in _select_of(on, "load"), on
+
+
+def test_guarded_lane_kernels_search_the_lane_unroll() -> None:
+    """A pointwise kernel with a guarded-lane site searches
+    ``cute_lane_unroll``: a load under an ``extra_mask`` or through a
+    computed coordinate stays an element load wherever its mask or
+    coordinate varies along the lane, and the unroll issues every lane's
+    loads ahead of the first lane's store.  The kernel's structure opens the
+    field, so the search space is the same at every shape.  A kernel of
+    plain tile loads keeps the field unsearched, and so do the kernels that
+    ``cute_guarded_lanes`` is offered to beside a reduction, a row sum over
+    a padded load and a channel pass that sums a channel and rewrites it:
+    the unroll was measured on pointwise kernels, and no opener of a
+    reduction's lane loops applies to these two."""
+    bf16 = torch.bfloat16
+    with mock_cuda_unavailable():
+        for kernel, args in (
+            (plain_copy, (torch.zeros([9, 16]),)),
+            (padded_row_sums, (torch.zeros([9, 16]), torch.zeros([9]).bool())),
+            (channel_center, (torch.zeros([18, 14, 16], dtype=bf16),)),
+        ):
+            field = cpu_bind(kernel, args).config_spec._flat_fields()[
+                "cute_lane_unroll"
+            ]
+            assert field.search_choices == (1,)
+        for kernel, shapes in (
+            (window_max, ([[18, 14, 16]], [[20, 16, 16]], [[34, 6, 64]])),
+            (padded_sum, ([[18, 14, 16]], [[20, 16, 16]], [[34, 6, 64]])),
+            # Rows of 77 and of 64 elements, three and five channels and
+            # eight of each.
+            (relu_concat, ([[2, 3, 77], [2, 5, 77]], [[4, 8, 64], [4, 8, 64]])),
+        ):
+            fingerprints = set()
+            for shape in shapes:
+                spec = cpu_bind(
+                    kernel, tuple(torch.zeros(s, dtype=bf16) for s in shape)
+                ).config_spec
+                field = spec._flat_fields()["cute_lane_unroll"]
+                assert field.search_choices == field.choices == (1, 2, 4, 8, 16)
+                fingerprints.add(spec.structural_fingerprint())
+            assert len(fingerprints) == 1
+
+
+def test_the_lane_unroll_issues_a_masked_concats_loads_first() -> None:
+    """``relu_concat`` with four lanes of the row to a thread (rows of 77
+    elements take no packets): every lane loads its element of ``x0`` and of
+    ``x1`` under the channel masks and stores one element.  Without the
+    unroll a lane's loads follow the store of the lane before; with it the
+    loads of the unrolled lanes are issued first, two lanes at a time or all
+    four, and the stores follow.  Under ``cute_guarded_lanes`` the loads
+    issued ahead of the stores' guard keep its conditions in their own
+    predicate."""
+    bf16 = torch.bfloat16
+    args = (torch.zeros([2, 3, 77], dtype=bf16), torch.zeros([2, 5, 77], dtype=bf16))
+    config = {
+        "block_sizes": [1, 4, 16],
+        "num_threads": [1, 4, 4],
+        "loop_orders": [[2, 1, 0]],
+    }
+
+    def lane_loops(
+        unroll: int,
+        *,
+        guarded: bool = False,
+        tensors: tuple[torch.Tensor, ...] = args,
+    ) -> list[ast.For]:
+        code = _code(
+            relu_concat, tensors, guarded=guarded, cute_lane_unroll=unroll, **config
+        )
+        return [
+            node
+            for node in ast.walk(_kernel_body(code))
+            if isinstance(node, ast.For)
+            and not any(
+                isinstance(inner, ast.For)
+                for inner in ast.walk(node)
+                if inner is not node
+            )
+        ]
+
+    def accesses(loop: ast.For) -> tuple[int, int]:
+        text = ast.unparse(loop)
+        return text.count(".load()"), text.count(".store(")
+
+    # One lane loop: load, load, store per lane.
+    (rolled,) = lane_loops(1)
+    assert ast.unparse(rolled.iter) == "range(4)"
+    assert accesses(rolled) == (2, 1)
+    for unroll, trips in (
+        (2, "cutlass.range_constexpr(2)"),
+        (4, "cutlass.range_constexpr(4)"),
+    ):
+        # A load phase and a store phase, each a trace-time loop over the
+        # unrolled lanes.
+        load_phase, store_phase = lane_loops(unroll)
+        assert ast.unparse(load_phase.iter) == ast.unparse(store_phase.iter) == trips
+        assert accesses(load_phase) == (2, 0)
+        assert accesses(store_phase) == (0, 1)
+        assert ast.unparse(load_phase).count("_lane_unroll_loads_") == 2
+    # With the lanes under their store's guard, on a partial channel tile
+    # (three channels beside six in blocks of four) as well as a partial
+    # row tile: the guard holds the lane's compute and store in the store
+    # phase, and each load issued ahead of it reads the guard's conditions
+    # itself, so a thread past the last channel or the row's end loads
+    # nothing.
+    partial = (args[0], torch.zeros([2, 6, 77], dtype=bf16))
+    load_phase, store_phase = lane_loops(4, guarded=True, tensors=partial)
+    (guard,) = (node for node in ast.walk(store_phase) if isinstance(node, ast.If))
+    conditions = {n.id for n in ast.walk(guard.test) if isinstance(n, ast.Name)}
+    assert len(conditions) == 2
+    hoisted = [node for node in ast.walk(load_phase) if isinstance(node, ast.IfExp)]
+    assert len(hoisted) == 2
+    for load in hoisted:
+        assert ast.unparse(load.body).endswith(".load()")
+        assert conditions <= {
+            n.id for n in ast.walk(load.test) if isinstance(n, ast.Name)
+        }
+    assert accesses(load_phase) == (2, 0)
+    assert accesses(store_phase) == (0, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -2062,3 +2270,46 @@ def test_generated_configs_keep_an_order_the_move_could_not_launch() -> None:
         assert "block=(2, 128, 4)" in code
         # W, H, C: C first leaves W on thread y, so the packet block moves.
         assert normalized([1, 0, 2])["loop_orders"] == [[2, 1, 0]]
+
+
+def test_guarded_lanes_witnesses_pair_uniform_lane_compares_on_vector_partial_tiles() -> (
+    None
+):
+    """On a vectorized partial tile whose extent is a multiple of the vector
+    width (e.g. 768 cols tiled by 1024 at vw=8), ``cute_guarded_lanes`` can
+    only guard the lane body once ``cute_uniform_lane_compares`` folds the
+    vector mask to one scalar boolean; register its coverage witnesses with
+    ``cute_uniform_lane_compares=True`` as a declared dependency."""
+
+    @helion.kernel(backend="cute", static_shapes=True, fast_math=True)
+    def _row_pointwise_768(
+        x: torch.Tensor, b: torch.Tensor, idx: torch.Tensor
+    ) -> torch.Tensor:
+        rows, cols = x.shape
+        out = torch.empty([rows, cols], dtype=x.dtype, device=x.device)
+        for r, c in hl.tile([rows, cols]):
+            v = x[r, c].to(torch.float32) + b[idx[r], c].to(torch.float32)
+            out[r, c] = (v * torch.sigmoid(v)).to(out.dtype)
+        return out
+
+    with mock_cuda_unavailable():
+        spec = cpu_bind(
+            _row_pointwise_768,
+            (
+                torch.zeros([1024, 768], dtype=torch.bfloat16),
+                torch.zeros([16, 768], dtype=torch.bfloat16),
+                torch.zeros([1024], dtype=torch.int32),
+            ),
+        ).config_spec
+        (group,) = (
+            g for g in spec.compiler_coverage_groups if g.key == "cute_guarded_lanes"
+        )
+        assert group.witnesses
+        assert any(
+            dep.key == "cute_uniform_lane_compares" and dep.value is True
+            for dep in group.dependencies
+        )
+        assert all(
+            w.carrier.config.get("cute_uniform_lane_compares") is True
+            for w in group.witnesses
+        )

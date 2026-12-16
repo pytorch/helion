@@ -19,6 +19,7 @@ from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
+from ..tile_dependency import disjoint_2d_row_major_column_slices
 from ..type_info import BarrierResultType
 from ..type_info import BlockSizeType
 from ..type_info import CallableType
@@ -41,6 +42,7 @@ from .promote_output_axis import _read_only_host_dsl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ...runtime.config import Config
     from ..device_ir import DeviceIR
@@ -350,14 +352,7 @@ def _capturable_host_view(
     if not (
         isinstance(owner, ExtendedAST)
         and isinstance(owner._type_info, TensorType)
-        and (
-            (isinstance(owner, ast.Name) and owner.id in tensor_names)
-            # a broadcast of a captured view (``b.unsqueeze(1).expand(...)``)
-            or (
-                method in _BROADCAST_VIEW_METHODS
-                and _capturable_host_view(owner, tensor_names)
-            )
-        )
+        and _capturable_host_view(owner, tensor_names, dtype_views=dtype_views)
     ):
         return False
 
@@ -384,15 +379,19 @@ def _capturable_host_view(
     if method in _BROADCAST_VIEW_METHODS:
         # Adding a size-1 or a stride-0 dimension never copies either: the
         # same storage at the same offset, passed unchanged to every stage.
-        return env.known_equal(base.storage_offset(), view.storage_offset())
+        return base.dtype == view.dtype and env.known_equal(
+            base.storage_offset(), view.storage_offset()
+        )
     if method in _PERMUTED_VIEW_METHODS:
         # A permutation of the dimensions never copies: the view is the same
         # storage with its strides permuted (a transposed operand read
         # MN-major by a stage), passed unchanged to every stage like any
         # other captured view.
-        return env.known_equal(
-            base.storage_offset(), view.storage_offset()
-        ) and env.known_equal(base.numel(), view.numel())
+        return (
+            base.dtype == view.dtype
+            and env.known_equal(base.storage_offset(), view.storage_offset())
+            and env.known_equal(base.numel(), view.numel())
+        )
     # ``view(dtype)`` names the same bytes as elements of another size: the
     # span is compared in bytes, and both sides must be dense below.
     if not (
@@ -475,10 +474,11 @@ def _ordered_phase_bundle(
 
 
 def independent_roots(ir: DeviceIR) -> bool:
-    """Several top-level grid loops in one phase with no tile dependency
-    between them (no ``hl.barrier()``, no implicit dependency stage, and no
-    root reading or writing the storage another root writes): like barrier
-    phases, they may run as ordered launches of single roots.
+    """Several top-level grid loops with no tile dependency between them
+    (no ``hl.barrier()``, and every cross-root memory access pair involving a
+    write is either on distinct storage or on provably disjoint static slices
+    of one storage): like barrier phases, they may run as ordered launches of
+    single roots (or merge into one persistent launch).
 
     The storage check stands on its own: the search surface asks before the
     tile dependency graph installs the implicit stages, and a producer and
@@ -491,14 +491,16 @@ def independent_roots(ir: DeviceIR) -> bool:
         return False
     accesses = [_root_storage_accesses(ir, root) for root in ir.root_ids]
     for index, (_reads, writes) in enumerate(accesses):
+        if not writes:
+            continue
         for other, (other_reads, other_writes) in enumerate(accesses):
-            if other == index or not writes:
+            if other == index:
                 continue
-            touched = other_reads | other_writes
-            if _UNKNOWN_STORAGE in writes and touched:
-                return False
-            if _UNKNOWN_STORAGE in touched or writes & touched:
-                return False
+            touched = other_reads + other_writes
+            for w in writes:
+                for t in touched:
+                    if not _root_accesses_provably_disjoint(w, t):
+                        return False
     return True
 
 
@@ -507,19 +509,102 @@ def independent_roots(ir: DeviceIR) -> bool:
 _UNKNOWN_STORAGE = object()
 
 
+@dataclasses.dataclass(frozen=True)
+class _RootStorageAccess:
+    storage: object
+    tensor: torch.Tensor | None
+    in_bounds: bool
+
+
+def _access_is_in_bounds_tile(
+    env: CompileEnvironment, node: torch.fx.Node, tensor: torch.Tensor
+) -> bool:
+    """True when every runtime index of ``node`` stays within ``[0, tensor.size(d))``."""
+    from ..indexing_strategy import exact_tile_block_ids
+
+    subscript = node.args[1] if len(node.args) > 1 else None
+    if not isinstance(subscript, (list, tuple)) or len(subscript) != tensor.ndim:
+        return False
+    block_ids = exact_tile_block_ids(env, subscript)
+    if block_ids is None:
+        return False
+    for dim, block_id in enumerate(block_ids):
+        size = env.block_sizes[block_id].size
+        if not isinstance(size, int | torch.SymInt) or not env.known_equal(
+            size, tensor.size(dim)
+        ):
+            return False
+    return True
+
+
+def _root_accesses_provably_disjoint(
+    left: _RootStorageAccess, right: _RootStorageAccess
+) -> bool:
+    """Prove two root accesses touch no common byte of storage."""
+    if left.storage is _UNKNOWN_STORAGE or right.storage is _UNKNOWN_STORAGE:
+        return False
+    if left.storage != right.storage:
+        return True
+    if (
+        not left.in_bounds
+        or not right.in_bounds
+        or left.tensor is None
+        or right.tensor is None
+    ):
+        return False
+    a, b = left.tensor, right.tensor
+    a_off, b_off = a.storage_offset(), b.storage_offset()
+    if type(a_off) is not int or type(b_off) is not int or a_off < 0 or b_off < 0:
+        return False
+    a_shape, b_shape = a.shape, b.shape
+    a_stride, b_stride = a.stride(), b.stride()
+    if any(
+        type(v) is not int or v < 0 for v in (*a_shape, *b_shape, *a_stride, *b_stride)
+    ):
+        return False
+    if any(s == 0 for s in a_shape) or any(s == 0 for s in b_shape):
+        return True
+    a_es, b_es = a.element_size(), b.element_size()
+    a_min = a_off * a_es
+    a_max = (
+        a_off + sum((sz - 1) * st for sz, st in zip(a_shape, a_stride, strict=True))
+    ) * a_es + a_es
+    b_min = b_off * b_es
+    b_max = (
+        b_off + sum((sz - 1) * st for sz, st in zip(b_shape, b_stride, strict=True))
+    ) * b_es + b_es
+    if a_max <= b_min or b_max <= a_min:
+        return True
+    # Disjoint 2-D row-major column slices sharing an outer row byte stride
+    # (e.g. ``out[:, :n0]`` vs ``out[:, n0:n0 + n1]``).
+    if a.ndim == 2 and b.ndim == 2 and a_stride[1] == 1 and b_stride[1] == 1:
+        if disjoint_2d_row_major_column_slices(
+            left_row_stride_bytes=a_stride[0] * a_es,
+            left_offset_bytes=a_min,
+            left_col_begin_bytes=0,
+            left_col_end_bytes=a_shape[1] * a_es,
+            right_row_stride_bytes=b_stride[0] * b_es,
+            right_offset_bytes=b_min,
+            right_col_begin_bytes=0,
+            right_col_end_bytes=b_shape[1] * b_es,
+        ):
+            return True
+    return False
+
+
 def _root_storage_accesses(
     ir: DeviceIR, root_id: int
-) -> tuple[set[object], set[object]]:
-    """The storages one root's loads read and its stores and atomics write:
-    those of the buffers they address (``_accessed_tensor_fake``: a view and
-    its base share one)."""
+) -> tuple[list[_RootStorageAccess], list[_RootStorageAccess]]:
+    """The distinct storage accesses one root's loads read and its stores and
+    atomics write."""
     from ...language import atomic_ops
     from ...language import memory_ops
     from ..device_ir_analysis import _accessed_tensor_fake
     from .materialized_fission_codegen import _region_graph_ids
 
-    reads: set[object] = set()
-    writes: set[object] = set()
+    env = CompileEnvironment.current()
+    reads: dict[tuple[object, int, bool], _RootStorageAccess] = {}
+    writes: dict[tuple[object, int, bool], _RootStorageAccess] = {}
     for graph_id in _region_graph_ids(ir.graphs, root_id, allow_conditionals=True):
         for node in ir.graphs[graph_id].graph.nodes:
             if node.op != "call_function":
@@ -528,16 +613,19 @@ def _root_storage_accesses(
             if not (atomic or node.target in (memory_ops.load, memory_ops.store)):
                 continue
             value = _accessed_tensor_fake(node)
-            storage = (
-                value.untyped_storage()._cdata
-                if value is not None
-                else _UNKNOWN_STORAGE
-            )
+            if value is None:
+                access = _RootStorageAccess(_UNKNOWN_STORAGE, None, False)
+                key = (_UNKNOWN_STORAGE, 0, False)
+            else:
+                in_bounds = not atomic and _access_is_in_bounds_tile(env, node, value)
+                storage = value.untyped_storage()._cdata
+                access = _RootStorageAccess(storage, value, in_bounds)
+                key = (storage, id(value), in_bounds)
             if node.target is memory_ops.load or atomic:
-                reads.add(storage)
+                reads.setdefault(key, access)
             if node.target is memory_ops.store or atomic:
-                writes.add(storage)
-    return reads, writes
+                writes.setdefault(key, access)
+    return list(reads.values()), list(writes.values())
 
 
 def _independent_roots_bundle(
@@ -717,6 +805,7 @@ def generate_ordered_phases(
     store_transform: Callable[..., ast.AST] | None = None,
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
+    merged_phase_sync_plans: Sequence[object] | None = None,
 ) -> ast.Module:
     """Bundle one complete root per explicit barrier phase, or per root of a
     kernel whose roots are independent (``independent_roots``).
@@ -737,4 +826,5 @@ def generate_ordered_phases(
         store_transform=store_transform,
         load_transform=load_transform,
         extra_params=extra_params,
+        merged_phase_sync_plans=merged_phase_sync_plans,
     )

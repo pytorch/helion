@@ -17,6 +17,8 @@ Lives in ``helion/_compiler/cute/hoist_warp_reduce.py``.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 import torch
 
@@ -28,7 +30,21 @@ from helion._testing import HALF_DTYPE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing.kept_row_kernels import KEPT_ROW_CHUNKS
+from helion._testing.kept_row_kernels import KEPT_ROW_PACKETS
+from helion._testing.kept_row_kernels import SUMMED_ROW_LOOPED
+from helion._testing.kept_row_kernels import kept_row_maxima
+from helion._testing.kept_row_kernels import kept_row_means
+from helion._testing.kept_row_kernels import kept_row_sums
+from helion._testing.kept_row_kernels import kept_row_sums_less_maxima
+from helion._testing.kept_row_kernels import kept_row_sums_summed
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+
+    from helion.runtime.kernel import Kernel
 
 cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
@@ -101,6 +117,63 @@ class TestCuteHoistWarpReduce(TestCase):
         )
         self.assertNotIn("_helion_vfold_acc_", code)
         torch.testing.assert_close(out, xt.sum(0))
+
+    def _check_kept_row(
+        self,
+        kernel: Kernel[Any],
+        reference: Callable[[torch.Tensor], torch.Tensor],
+        layouts: dict[str, dict[str, object]],
+    ) -> None:
+        """``kernel`` stores ``reference(y)`` in every element of its output
+        at each layout, without a V-fold."""
+        y = torch.randn(3, 32, 4, device=DEVICE)
+        for name, layout in layouts.items():
+            with self.subTest(layout=name):
+                out = torch.full((3, 32), float("nan"), device=DEVICE)
+                code, result = code_and_output(kernel, (y, out), **layout)
+                self.assertNotIn("_helion_vfold_acc_", code)
+                torch.testing.assert_close(result, reference(y))
+
+    def test_kept_row_vector_lanes_over_another_dims_sum_stay_separate(self) -> None:
+        """The row that ``out[tile, :] = y[tile, :, :].sum(-1)`` keeps, on
+        fewer threads than it has elements and in vector lanes: a thread's
+        lanes are elements of the row, so each is reduced on its own and
+        gives one element of the packet the thread stores (one packet per
+        thread or several, the persistent strategy's lane loop and the looped
+        strategy's)."""
+        self._check_kept_row(
+            kept_row_sums, lambda y: y.sum(-1), {**KEPT_ROW_PACKETS, **KEPT_ROW_CHUNKS}
+        )
+
+    def test_kept_row_vector_lanes_over_another_dims_maximum_stay_separate(
+        self,
+    ) -> None:
+        self._check_kept_row(kept_row_maxima, lambda y: y.amax(-1), KEPT_ROW_PACKETS)
+
+    def test_kept_row_vector_lanes_over_another_dims_mean_stay_separate(self) -> None:
+        self._check_kept_row(kept_row_means, lambda y: y.mean(-1), KEPT_ROW_PACKETS)
+
+    def test_kept_row_vector_lanes_over_two_reductions_stay_separate(self) -> None:
+        self._check_kept_row(
+            kept_row_sums_less_maxima,
+            lambda y: y.sum(-1) - y.amax(-1),
+            {
+                "two_lanes": KEPT_ROW_PACKETS["two_lanes"],
+                "looped": KEPT_ROW_CHUNKS["looped"],
+            },
+        )
+
+    def test_a_kept_row_that_is_reduced_next_keeps_its_sum(self) -> None:
+        """``y[tile, :, :].sum(-1).sum(-1)`` with the row in the looped
+        strategy's vector lanes: each lane is reduced over the last dim,
+        then the row is."""
+        y = torch.randn(3, 32, 4, device=DEVICE)
+        out = torch.full((3,), float("nan"), device=DEVICE)
+        code, result = code_and_output(
+            kept_row_sums_summed, (y, out), **SUMMED_ROW_LOOPED
+        )
+        self.assertNotIn("_helion_vfold_acc_", code)
+        torch.testing.assert_close(result, y.sum((-1, -2)))
 
     def test_warp_reduce_hoisted_out_of_v_loop(self) -> None:
         """The pass must remove the ``cute.arch.warp_reduction_max`` and

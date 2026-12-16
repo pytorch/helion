@@ -816,12 +816,21 @@ def _worklist_with_a_tuple_loop(
     return out, flags
 
 
-def _nested_grid_with_a_tuple_of_ends(x: torch.Tensor) -> torch.Tensor:
-    """A loop over two dimensions inside a device loop, its ends written as
-    a tuple."""
+# A loop over two dimensions inside a device loop, its end written as an
+# explicit None, and the same loop with its second argument left out.  No
+# docstrings: the generated host function copies them.
+def _nested_grid_with_a_none_end(x: torch.Tensor) -> torch.Tensor:
     out = torch.zeros_like(x)
     for t in hl.grid(x.size(0)):
-        for i, j in hl.grid((x.size(1), x.size(2))):
+        for i, j in hl.grid([x.size(1), x.size(2)], None):
+            out[t, i, j] = x[t, i, j] + 1
+    return out
+
+
+def _nested_grid_without_an_end(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for t in hl.grid(x.size(0)):
+        for i, j in hl.grid([x.size(1), x.size(2)]):
             out[t, i, j] = x[t, i, j] + 1
     return out
 
@@ -2049,8 +2058,15 @@ class TestWorklistScaffolding(TestCase):
     worklist is refused as before."""
 
     def _plans_no_worklist(
-        self, function: object, scaffolding: str, *more: object
+        self, function: object, scaffolding: str | None, *more: object
     ) -> None:
+        # ``None``: the named worklist is refused for its K loop's place.
+        refusal = (
+            "has the K loop inside another loop or a branch"
+            if scaffolding is None
+            else rf"the worklist scaffolding \({scaffolding}\) the schedule replaces "
+            "feeds statements beside the matmul"
+        )
         with _bound_host_worklist(function, *more) as bound:
             spec = bound.config_spec
             default = spec.default_config()
@@ -2059,11 +2075,7 @@ class TestWorklistScaffolding(TestCase):
             self.assertNotIn(
                 "tcgen05", bound.to_code(default, output_origin_lines=False)
             )
-            with self.assertRaisesRegex(
-                exc.BackendUnsupported,
-                rf"the worklist scaffolding \({scaffolding}\) the schedule replaces "
-                "feeds statements beside the matmul",
-            ):
+            with self.assertRaisesRegex(exc.BackendUnsupported, refusal):
                 bound.to_code(_config(**_NAMED_WORKLIST), output_origin_lines=False)
 
     @skipUnlessTcgen05RuntimeNPtx
@@ -2076,12 +2088,9 @@ class TestWorklistScaffolding(TestCase):
 
     @skipUnlessTcgen05RuntimeNPtx
     def test_a_tile_body_under_a_branch_plans_no_worklist(self) -> None:
-        # The record is read inside the branch: its fields are results of
-        # the branch's body.
-        self._plans_no_worklist(
-            _worklist_body_under_a_record_test,
-            "g, load_rows, row_index, start, store_rows",
-        )
+        # The record is read inside the branch, which the device decides and
+        # the K loop stands under.
+        self._plans_no_worklist(_worklist_body_under_a_record_test, None)
 
     @skipUnlessTcgen05RuntimeNPtx
     def test_a_second_store_of_the_row_index_plans_no_worklist(self) -> None:
@@ -2160,11 +2169,7 @@ class TestWorklistScaffolding(TestCase):
         self.assertIn("tcgen05_grouped_static_persistent", code)
 
     # The three tests of a loop whose ends are a tuple hold what the bind
-    # plans and no text of a default: the default of none of the three
-    # kernels compiles, on `main` as here, because the shared code
-    # generation of a loop over several dimensions inside the tile loop
-    # asserts that its ends are a list (KNOWN_GAPS.md,
-    # nested-loop-tuple-bounds-do-not-compile, and its pin below).
+    # plans and no text of a default.
 
     @skipUnlessTcgen05RuntimeNPtx
     def test_a_field_among_a_loops_tuple_of_ends_plans_no_worklist(self) -> None:
@@ -3284,25 +3289,20 @@ class TestWorklistTableWrites(TestCase):
                         self.assertNotEqual(later_key, key)
 
 
-class TestNestedLoopWithATupleOfEnds(TestCase):
-    def test_a_nested_loop_with_a_tuple_of_ends_does_not_compile_pin(self) -> None:
-        # KNOWN_GAPS.md, nested-loop-tuple-bounds-do-not-compile: a loop over
-        # several dimensions inside a device loop hands its ends to the
-        # shared code generation as the tuple they were written as, and
-        # `codegen_device_loop` asserts a list. The kernel binds, and its
-        # default config ends in the lowering error over that assertion.
-        kernel = helion.kernel(
-            _nested_grid_with_a_tuple_of_ends,
-            backend="cute",
-            static_shapes=True,
-            index_dtype=torch.int32,
-        )
-        with cpu_render_target():
-            bound = cpu_bind(kernel, (torch.empty((4, 6, 5), dtype=torch.float32),))
-            with self.assertRaisesRegex(
-                exc.InductorLoweringError, r"Error in codegen for node _for_loop \("
-            ) as raised:
-                bound.to_code(
+class TestNestedLoopWithANoneEnd(TestCase):
+    def test_a_nested_loop_with_a_none_end_compiles_as_its_twin(self) -> None:
+        # An end written as None is an end left out, as reference mode reads
+        # it: a loop over several dimensions inside a device loop compiles to
+        # the code of the same loop without its second argument.
+        codes = []
+        for fn in (_nested_grid_with_a_none_end, _nested_grid_without_an_end):
+            kernel = helion.kernel(
+                fn, backend="cute", static_shapes=True, index_dtype=torch.int32
+            )
+            with cpu_render_target():
+                bound = cpu_bind(kernel, (torch.empty((4, 6, 5), dtype=torch.float32),))
+                code = bound.to_code(
                     bound.config_spec.default_config(), output_origin_lines=False
                 )
-        self.assertIsInstance(raised.exception.__cause__, AssertionError)
+            codes.append(code.replace(fn.__name__, "kernel"))
+        self.assertEqual(codes[0], codes[1])

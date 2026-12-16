@@ -112,6 +112,7 @@ from .host_wrappers import wrapped_grouped_descriptors
 from .host_wrappers.grouped_static import grouped_static_active_clusters
 from .host_wrappers.mma_dag import mma_dag_alias_guard as _mma_dag_alias_guard
 from .host_wrappers.mma_dag import tensor_byte_span
+from .host_wrappers.ragged_k_sm100 import validate_ragged_k_sm100_launch_args
 from .host_wrappers.recurrences import build_chunk_prepare_tensor_maps
 from .host_wrappers.recurrences import build_chunk_recurrence_tensor_maps
 from .host_wrappers.recurrences import chunk_recurrence_tensor_map_specs
@@ -169,6 +170,7 @@ from .strided_reads import read_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Hashable
     from collections.abc import Sequence
 
@@ -1042,10 +1044,16 @@ def _tcgen05_grouped_static_plans(cute_kernel: object) -> list[dict[str, object]
 def _cute_stream_workspace_plan_present(cute_kernel: object) -> bool:
     """Whether the launch arguments hold the pointer of an exchange workspace
     that is kept per (stream, capture): the split-K workspace
-    (``_tcgen05_split_k_workspace``) or the MMA DAG fix-up workspace
-    (``_mma_dag_fixup_workspace``)."""
+    (``_tcgen05_split_k_workspace``), the read-only side-K stats cache
+    workspace (``_tcgen05_side_k_stats_workspace``), or the MMA DAG fix-up
+    workspace (``_mma_dag_fixup_workspace``)."""
     descriptor = cute_launch_descriptor(cute_kernel)
-    return descriptor.split_k_plan is not None or descriptor.fixup_plan is not None
+    return (
+        descriptor.split_k_plan is not None
+        or descriptor.merged_sync_plan is not None
+        or descriptor.side_k_stats_plan is not None
+        or descriptor.fixup_plan is not None
+    )
 
 
 def _tcgen05_grouped_device_split_sizes(plan: dict[str, object]) -> bool:
@@ -1148,6 +1156,74 @@ def _tcgen05_split_k_workspace(
     )
 
 
+def _tcgen05_merged_sync_workspace(
+    cute_kernel: object,
+    *,
+    device: torch.device,
+    num_slots: int,
+) -> torch.Tensor:
+    """Self-resetting int32 completion/reset counter workspace of a merged
+    barrier-phase tcgen05 launch: zeroed once per ``(device, num_slots, stream,
+    capture)`` and reset back to zero by the last consumer tile of every launch
+    so captured CUDA graphs reuse the pointer with no per-launch memset."""
+    nbytes = max(256, -(-num_slots * 4 // 256) * 256)
+    stream_handle, capture_id = _cuda_stream_capture_context(device)
+    return _cached_exchange_workspace(
+        cute_kernel,
+        "_helion_tcgen05_merged_sync_workspace_cache",
+        (device.type, device.index, num_slots, stream_handle, capture_id),
+        device=device,
+        nbytes=nbytes,
+        zero_from=0,
+        capture_id=capture_id,
+        limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
+    )
+
+
+def _tcgen05_side_k_stats_workspace(
+    cute_kernel: object,
+    *,
+    device: torch.device,
+    slots: int,
+    rows_per_slot: int,
+    n_posts: int,
+    flags_byte_off: int | None = None,
+) -> torch.Tensor:
+    """Workspace for caching read-only side-K reduction post-stats across N
+    tiles of each CTA M-row slot: ``slots * n_posts * rows_per_slot`` fp32
+    stats (256-byte aligned at ``flags_byte_off``), followed by two u32 words
+    per slot (``ready``, ``done_count``) zeroed once at allocation and
+    self-reset by the last N-tile of each slot so CUDA graph replays require
+    no memset."""
+    min_stats_bytes = -(-(slots * rows_per_slot * n_posts * 4) // 256) * 256
+    stats_bytes = min_stats_bytes if flags_byte_off is None else flags_byte_off
+    if stats_bytes < min_stats_bytes or stats_bytes % 256 != 0:
+        raise exc.BackendUnsupported(
+            "cute", "invalid tcgen05 side-K stats flags_byte_off"
+        )
+    flag_bytes = -(-(slots * 2 * 4) // 256) * 256
+    stream_handle, capture_id = _cuda_stream_capture_context(device)
+    return _cached_exchange_workspace(
+        cute_kernel,
+        "_helion_tcgen05_side_k_stats_workspace_cache",
+        (
+            device.type,
+            device.index,
+            slots,
+            rows_per_slot,
+            n_posts,
+            stats_bytes,
+            stream_handle,
+            capture_id,
+        ),
+        device=device,
+        nbytes=stats_bytes + flag_bytes,
+        zero_from=stats_bytes,
+        capture_id=capture_id,
+        limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
+    )
+
+
 def _mma_dag_fixup_workspace(
     cute_kernel: object,
     *,
@@ -1195,6 +1271,7 @@ def _tcgen05_grouped_dynamic_tensormap_workspace(
     device: torch.device,
     tensormap_count: int,
     num_sm_multiplier: int = 1,
+    min_workspace_rows: int | None = None,
 ) -> torch.Tensor:
     num_sm = get_num_sm(device)
     workspace_rows = grouped_static_active_clusters(
@@ -1203,6 +1280,8 @@ def _tcgen05_grouped_dynamic_tensormap_workspace(
         reserved_sms=0,
         num_sm_multiplier=num_sm_multiplier,
     )
+    if min_workspace_rows is not None and min_workspace_rows > workspace_rows:
+        workspace_rows = min_workspace_rows
     stream_handle, capture_id = _cuda_stream_capture_context(device)
     cache_key = (
         device.type,
@@ -1292,14 +1371,45 @@ def _tcgen05_grouped_device_source_m_tile_supported(plan: dict[str, object]) -> 
     """Admit compact ONE profiles and retain the proved source64 contract."""
     source_m_tile = plan.get("source_m_tile")
     if plan.get("orientation", "mn") == "mn":
+        dual_b = plan.get("rhs2_idx") is not None
         return (
             plan.get("kind") == "tcgen05_grouped_static_persistent"
             and plan.get("scheduler_mode") == "device_group_search"
-            and source_m_tile in (128, 256)
+            and source_m_tile in (64, 128, 256)
             and plan.get("bm") == source_m_tile
-            and plan.get("bn") in (128, 192, 224, 256)
-            and plan.get("cluster_m") == 2
-            and plan.get("cluster_n") in (1, 2)
+            and (
+                (
+                    plan.get("bn") in (64, 128)
+                    and (
+                        (
+                            plan.get("cluster_m") == 2
+                            and source_m_tile == 256
+                            and plan.get("cluster_n") in (1, 2)
+                        )
+                        or (
+                            plan.get("cluster_m") == 1
+                            and source_m_tile in (64, 128)
+                            and plan.get("cluster_n") == 1
+                        )
+                    )
+                )
+                if dual_b
+                else (
+                    (
+                        plan.get("bn") in (128, 192, 224, 256, 512)
+                        and (plan.get("bn") != 512 or source_m_tile == 256)
+                        and plan.get("cluster_m") == 2
+                        and source_m_tile in (128, 256)
+                        and plan.get("cluster_n") in (1, 2)
+                    )
+                    or (
+                        plan.get("bn") in (128, 256)
+                        and plan.get("cluster_m") == 1
+                        and source_m_tile in (64, 128)
+                        and plan.get("cluster_n") == 1
+                    )
+                )
+            )
             and plan.get("device_split_sizes") is True
             and plan.get("device_layout_kind") in ("offsets", "split_sizes")
         )
@@ -1406,9 +1516,16 @@ def _validate_tcgen05_grouped_device_split_sizes(
 ) -> None:
     group_count = _plan_int_value(plan, "group_count")
     layout_kind = _tcgen05_grouped_device_layout_kind(plan)
-    expected_values = group_count + (layout_kind == "offsets")
+    offsets_implicit_zero = bool(plan.get("offsets_implicit_zero"))
+    expected_values = group_count + (
+        layout_kind == "offsets" and not offsets_implicit_zero
+    )
     if int(split_sizes.numel()) != expected_values:
-        expected_shape = "[G + 1]" if layout_kind == "offsets" else "[G]"
+        expected_shape = (
+            "[G + 1]"
+            if layout_kind == "offsets" and not offsets_implicit_zero
+            else "[G]"
+        )
         raise exc.BackendUnsupported(
             "cute",
             f"tcgen05 grouped device {layout_kind} must have shape {expected_shape}",
@@ -1448,7 +1565,8 @@ def _validate_tcgen05_grouped_device_split_sizes(
             "divisible by the CTA K tile",
         )
     if (
-        source_m_tile == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+        _tcgen05_plan_orientation(plan) == "nm"
+        and source_m_tile == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
         and split_sizes.dtype != torch.int32
     ):
         raise exc.BackendUnsupported(
@@ -1567,16 +1685,20 @@ def _validate_tcgen05_grouped_device_split_sizes(
 def _tcgen05_grouped_device_split_total_clusters(
     plan: dict[str, object],
 ) -> int:
-    """Return a value-independent bound for device split-size metadata.
+    """Return the cluster grid extent for device split-size metadata.
 
-    The kernel clips every raw group interval to the packed ``[0, M)`` extent,
-    and a worklist that places its rows, which keeps the rows of a group
-    behind that extent, takes the M rows of the source's row loop at most.
-    So any one group can expose at most ``ceil(M / source_m_tile)`` row tiles,
-    regardless of split signs, sums, or overlaps.  Multiply that bound by G
-    and by the output-column cluster count.  The wrapper caps the physical grid
-    at the active-cluster limit, so this conservative logical bound does not
-    increase resident clusters and requires no host read of split values.
+    For static-persistent schedules, the kernel clips every raw group interval
+    to ``[0, M)``, so each group exposes at most ``ceil(M / source_m_tile)``
+    row tiles regardless of split signs or overlaps; multiplying by ``G`` and
+    by the output-column cluster count gives a value-independent logical bound
+    while the wrapper caps the physical grid at the active-cluster limit.
+
+    For ``grouped_mailbox_clc``, the grid launches one cluster per ``z`` entry,
+    so we size ``z`` to the tight pigeonhole bound for monotonic offsets
+    ``floor((M + G * (source_m_tile - 1)) / source_m_tile) * n_clusters``.
+    The device CLC scheduler strides each ``bidz`` by ``grid_dim.z``, so even
+    non-monotonic or overlapping offsets whose total tiles exceed that grid
+    still visit every real tile exactly once without a host sync.
     """
     group_count = _plan_int_value(plan, "group_count")
     m_size = _plan_int_value(plan, "m_size")
@@ -1601,8 +1723,16 @@ def _tcgen05_grouped_device_split_total_clusters(
         else physical_mma_m
     )
     n_clusters = (n_size + physical_columns - 1) // physical_columns
-    packed_m_clusters = (m_size + source_m_tile - 1) // source_m_tile
-    total_clusters = n_clusters * group_count * packed_m_clusters
+    if plan.get("grouped_mailbox_clc"):
+        # Tight pigeonhole bound for monotonic device offsets:
+        # sum_e ceil(m_e / B) <= floor((M + E * (B - 1)) / B).
+        # The device CLC scheduler strides each bidz by grid_dim.z so even
+        # non-monotonic/overlapping offsets visit every real tile exactly once.
+        packed_m_tiles = (m_size + group_count * (source_m_tile - 1)) // source_m_tile
+        total_clusters = n_clusters * packed_m_tiles
+    else:
+        packed_m_clusters = (m_size + source_m_tile - 1) // source_m_tile
+        total_clusters = n_clusters * group_count * packed_m_clusters
     if total_clusters > torch.iinfo(torch.int32).max:
         raise exc.BackendUnsupported(
             "cute",
@@ -1664,11 +1794,12 @@ def _cute_grouped_launch_contexts(
         if context not in contexts:
             contexts.append(context)
     if _cute_stream_workspace_plan_present(cute_kernel):
-        # The split-K and the MMA DAG fix-up workspace are cached per
-        # (stream, capture) (``_tcgen05_split_k_workspace``,
-        # ``_mma_dag_fixup_workspace``): the same pointers relaunched on
-        # another stream or under capture must miss the last-launch cache
-        # too, or they would reuse the earlier launch's workspace pointer.
+        # The split-K, side-K stats cache, and MMA DAG fix-up workspaces are
+        # cached per (stream, capture) (``_tcgen05_split_k_workspace``,
+        # ``_tcgen05_side_k_stats_workspace``, ``_mma_dag_fixup_workspace``):
+        # the same pointers relaunched on another stream or under capture must
+        # miss the last-launch cache too, or they would reuse the earlier
+        # launch's workspace pointer.
         device = next(
             (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
         )
@@ -2253,6 +2384,8 @@ def _validate_tcgen05_grouped_dynamic_ab_base_offsets(
     a_kept, weights_kept = (
         (second_kept, first_kept) if weights_first else (first_kept, second_kept)
     )
+    if plan.get("gathered_lhs_rows") is not None:
+        a_kept = True
     if (
         not a_kept
         and not _tcgen05_grouped_row_span_fits_index_type(
@@ -3087,7 +3220,10 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         m = _plan_int_value(plan, "m_size")
         n = _plan_int_value(plan, "n_size")
         k = _plan_int_value(plan, "k_total_size")
-        length = groups + (_tcgen05_grouped_device_layout_kind(plan) == "offsets")
+        length = groups + (
+            _tcgen05_grouped_device_layout_kind(plan) == "offsets"
+            and not bool(plan.get("offsets_implicit_zero"))
+        )
         tensors = (lhs, rhs, layout)
         bound = plan.get("borrowed_read_layouts")
         actual = tuple((str(t.dtype), t.stride()) for t in tensors)
@@ -3140,7 +3276,18 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         _validate_tcgen05_grouped_placed_rows(
             plan, args, lhs, plan.get("row_placement_dtype")
         )
-    if lhs.ndim != 2:
+    a_slice_count = (
+        _plan_int_value(plan, "a_prologue_slice_count")
+        if plan.get("a_prologue_slice_count") is not None
+        else 1
+    )
+    if a_slice_count > 1:
+        if lhs.ndim != 3 or lhs.shape[2] != a_slice_count:
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05 grouped pointwise A prologue slice count mismatch",
+            )
+    elif lhs.ndim != 2:
         raise exc.BackendUnsupported(
             "cute",
             "tcgen05 grouped dynamic A/B TensorMaps require rank-2 A",
@@ -3195,8 +3342,18 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         )
     if _tcgen05_grouped_device_split_sizes(plan):
         k = _plan_int_value(plan, "k_total_size")
+        expected_lhs_rows = (
+            _plan_int_value(plan, "gathered_lhs_rows")
+            if plan.get("gathered_lhs_rows") is not None
+            else _plan_int_value(plan, "m_size")
+        )
+        expected_lhs_shape = (
+            (expected_lhs_rows, k, a_slice_count)
+            if a_slice_count > 1
+            else (expected_lhs_rows, k)
+        )
         if (lhs.shape, rhs.shape) != (
-            (_plan_int_value(plan, "m_size"), k),
+            expected_lhs_shape,
             (
                 _plan_int_value(plan, "group_count"),
                 _plan_int_value(plan, "n_size"),
@@ -3208,7 +3365,13 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
                 "a device worklist launches on A and weights of the shapes it "
                 "was compiled for",
             )
-    if lhs.stride(1) != 1:
+    if a_slice_count > 1:
+        if lhs.stride(2) != 1 or lhs.stride(1) != a_slice_count:
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05 grouped pointwise A prologue requires packed inner slice layout",
+            )
+    elif lhs.stride(1) != 1:
         raise exc.BackendUnsupported(
             "cute",
             "tcgen05 grouped dynamic A/B TensorMaps require K-contiguous A",
@@ -3294,7 +3457,7 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             f"along {'K' if staged_along_k else 'N'}, the axis its binding stages",
         )
     if rank == 2:
-        if lhs.stride(0) != lhs.size(1):
+        if lhs.stride(0) != lhs.size(1) * a_slice_count:
             raise exc.BackendUnsupported(
                 "cute",
                 "tcgen05 grouped rank-2 dynamic A/B TensorMaps require "
@@ -3331,6 +3494,56 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             "tcgen05 grouped dynamic A/B TensorMaps require 16-byte-aligned "
             "A/B bases and outer strides",
         )
+    rhs2_idx = plan.get("rhs2_idx")
+    if rhs2_idx is not None:
+        if (
+            not isinstance(rhs2_idx, int)
+            or not (0 <= rhs2_idx < len(args))
+            or not isinstance(args[rhs2_idx], torch.Tensor)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "invalid grouped dual-B second weights tensor metadata",
+            )
+        rhs2 = args[rhs2_idx]
+        assert isinstance(rhs2, torch.Tensor)
+        if (
+            rhs2.device != rhs.device
+            or rhs2.dtype != rhs.dtype
+            or rhs2.shape != rhs.shape
+            or rhs2.stride() != rhs.stride()
+            or int(rhs2.data_ptr()) % alignment != 0
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "grouped dual-B second weights tensor must match primary weights "
+                "device, dtype, shape, strides, and 16-byte base alignment",
+            )
+    aux_idxs = plan.get("a_prologue_aux_idxs")
+    aux_aligns = plan.get("a_prologue_aux_aligns")
+    if isinstance(aux_idxs, list) and isinstance(aux_aligns, list):
+        for aux_idx, req_align in zip(aux_idxs, aux_aligns, strict=True):
+            if (
+                not isinstance(aux_idx, int)
+                or not isinstance(req_align, int)
+                or not (0 <= aux_idx < len(args))
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "invalid grouped pointwise A prologue alignment metadata",
+                )
+            aux_t = args[aux_idx]
+            if (
+                not isinstance(aux_t, torch.Tensor)
+                or aux_t.ndim < 2
+                or int(aux_t.data_ptr()) % req_align != 0
+                or (int(aux_t.stride(0)) * aux_t.element_size()) % req_align != 0
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"grouped pointwise A prologue tensor argument {aux_idx} "
+                    f"requires {req_align}-byte aligned base and outer stride",
+                )
 
 
 def _validate_tcgen05_grouped_fixed_tensormaps(
@@ -4351,6 +4564,7 @@ def _cute_arg_signature(
         args,
         _cute_kernel_param_is_constexpr(cute_kernel),
         _validate_cute_launcher_tensor if validate else _accept_launcher_tensor,
+        cute_kernel,
     )
 
 
@@ -4372,10 +4586,11 @@ def _cute_launch_arg_cache_key(
     if _cute_stream_workspace_plan_present(cute_kernel):
         # The workspace pointer in the launch arguments is cached per
         # (stream, capture) (``_tcgen05_split_k_workspace``,
-        # ``_mma_dag_fixup_workspace``): a launch on another stream must not
-        # reuse the arguments that hold this stream's workspace, where its
-        # partials and counters would mix with this stream's, nor a captured
-        # graph the arguments of an eager launch.
+        # ``_tcgen05_side_k_stats_workspace``, ``_mma_dag_fixup_workspace``):
+        # a launch on another stream must not reuse the arguments that hold
+        # this stream's workspace, where its partials and counters would mix
+        # with this stream's, nor a captured graph the arguments of an eager
+        # launch.
         device = next(
             (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
         )
@@ -4515,7 +4730,12 @@ def _build_cute_schema_and_args(
     bake_tensor_shapes: bool = True,
     *,
     signature: ArgSignature | None = None,
+    runtime_layouts: Collection[int] = (),
 ) -> _CuteLaunchArgCacheEntry:
+    # ``runtime_layouts``: the positions of tensor arguments whose layouts the
+    # schema keeps runtime values whatever the kernel bakes, for a launch
+    # compiled once for many sizes of them (the ahead-of-time C export of a
+    # kernel with a runtime size, ``_c_export_dynamic``).
     # NOTE: the returned launch args deliberately EXCLUDE the CUDA stream. The
     # stream is the only launch arg that is not a pure function of
     # (grid, tensor metadata, scalars), so it must not be baked into the cached
@@ -4567,7 +4787,7 @@ def _build_cute_schema_and_args(
         # reduction in ``smsp__inst_executed`` for reduction kernels where
         # the inner loop is dominated by stride multiplies.  Zero-sized
         # tensors keep the runtime-shape path (``TensorArgFact.bakes``).
-        bake = bake_tensor_shapes and fact.bakes()
+        bake = bake_tensor_shapes and fact.bakes() and fact.index not in runtime_layouts
         schema.append(fact.schema_entry(bake))
         if not bake:
             _ndim, sizes_t, strides_t = fact.layout()
@@ -4667,18 +4887,30 @@ def _build_cute_schema_and_args(
                 plan, args, descriptor.plans
             )
             workspace_name = _plan_str_value(plan, "ab_tensormaps_arg")
-            tensormap_count = 3 if bool(plan.get("dynamic_d_tensormap")) else 2
+            tensormap_count = (
+                (4 if bool(plan.get("dynamic_d_tensormap")) else 3)
+                if bool(plan.get("grouped_dual_b_1cta"))
+                else (3 if bool(plan.get("dynamic_d_tensormap")) else 2)
+            )
         elif bool(plan.get("dynamic_d_tensormap")):
             workspace_name = _plan_str_value(plan, "d_tensormaps_arg")
             tensormap_count = 1
         _validate_tcgen05_grouped_dynamic_d_tensormap(cute_kernel, plan, args, schedule)
         _validate_tcgen05_grouped_descriptor_output(plan, descriptor_output)
         if workspace_name is not None:
+            min_rows: int | None = None
+            if plan.get("grouped_mailbox_clc"):
+                min_rows = (
+                    _plan_int_value(plan, "cluster_m")
+                    * _plan_int_value(plan, "cluster_n")
+                    * _tcgen05_grouped_device_split_total_clusters(plan)
+                )
             workspace = _tcgen05_grouped_dynamic_tensormap_workspace(
                 cute_kernel,
                 device=layout.device,
                 tensormap_count=tensormap_count,
                 num_sm_multiplier=cast("int", plan.get("num_sm_multiplier", 1)),
+                min_workspace_rows=min_rows,
             )
             append_wrapper_tensor(workspace_name, workspace, owned=True)
 
@@ -4812,6 +5044,47 @@ def _build_cute_schema_and_args(
         launch_args.append(int(workspace.data_ptr()))
         owned_tensors.append(workspace)
 
+    if descriptor.merged_sync_plan is not None:
+        plan = descriptor.merged_sync_plan
+        param = _plan_str_value(plan, "param")
+        num_slots = int(cast("int", plan["num_slots"]))
+        tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        if not tensor_args or num_slots <= 0:
+            raise exc.BackendUnsupported("cute", "invalid tcgen05 merged-sync launch")
+        workspace = _tcgen05_merged_sync_workspace(
+            cute_kernel,
+            device=tensor_args[0].device,
+            num_slots=num_slots,
+        )
+        schema.append(("wrapper_host_scalar", param, "int"))
+        launch_args.append(int(workspace.data_ptr()))
+        owned_tensors.append(workspace)
+
+    if descriptor.side_k_stats_plan is not None:
+        plan = descriptor.side_k_stats_plan
+        slots = int(cast("int", plan["slots"]))
+        rows_per_slot = int(cast("int", plan["rows_per_slot"]))
+        n_posts = int(cast("int", plan["n_posts"]))
+        raw_flags_off = plan.get("flags_byte_off")
+        flags_byte_off = (
+            int(cast("int", raw_flags_off)) if raw_flags_off is not None else None
+        )
+        param = _plan_str_value(plan, "param")
+        tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        if not tensor_args or slots <= 0 or rows_per_slot <= 0 or n_posts <= 0:
+            raise exc.BackendUnsupported("cute", "invalid tcgen05 side-K stats launch")
+        workspace = _tcgen05_side_k_stats_workspace(
+            cute_kernel,
+            device=tensor_args[0].device,
+            slots=slots,
+            rows_per_slot=rows_per_slot,
+            n_posts=n_posts,
+            flags_byte_off=flags_byte_off,
+        )
+        schema.append(("wrapper_host_scalar", param, "int"))
+        launch_args.append(int(workspace.data_ptr()))
+        owned_tensors.append(workspace)
+
     if descriptor.fixup_plan is not None:
         plan = descriptor.fixup_plan
         tiles, rounds, slabs, rows = (
@@ -4887,6 +5160,11 @@ def _build_cute_schema_and_args(
         # The nested CuTe host builds its TMA descriptors from the baked tensor
         # views, so the runtime tensors must match the compiled geometry.
         validate_gdn_recurrence_launch_args(descriptor.gdn_recurrence_plan, args)
+
+    if descriptor.ragged_k_sm100_plan is not None:
+        # The wrapped 4-D TMA descriptors require operands spanning the 128 KiB
+        # large-allocation fetch window on every launch, not only at bind time.
+        validate_ragged_k_sm100_launch_args(descriptor.ragged_k_sm100_plan, args)
 
     alias_guard = _mma_dag_alias_guard(cute_kernel, args)
     if alias_guard is not None:

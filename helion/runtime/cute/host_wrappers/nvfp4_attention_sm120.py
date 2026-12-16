@@ -85,6 +85,8 @@ EMITTERS = (
         source_dependencies=(
             "exc.py",
             "_compiler/cute/nvfp4_attention_sm120.py",
+            # its E2M1 matcher (``e2m1_code``)
+            "_compiler/cute/nvfp4_pool_proof.py",
             "_compiler/cute/nvfp4_attention_config.py",
             "_compiler/cute/kv_attention_proof.py",
             "_compiler/cute/sm120_nvfp4_attention_runtime.py",

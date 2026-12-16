@@ -20,6 +20,7 @@ from torch.fx.node import Node
 from ... import exc
 from ..._utils import next_power_of_2
 from ...language import _tracing_ops
+from ...language import creation_ops
 from ...language import memory_ops
 from ...language import view_ops
 from ...language.atomic_ops import ATOMIC_OPS
@@ -527,6 +528,70 @@ _LANE_PASSTHROUGH_TARGETS = frozenset(
     }
 )
 
+_FILL_TARGETS = frozenset({creation_ops.full, torch.ops.aten.full.default})
+
+
+def _is_fill_off_every_tile(node: Node, dim: int) -> bool:
+    """Whether ``node`` is a fill (``hl.zeros``, ``hl.full``) whose dim
+    ``dim`` runs along no tile: its size there holds no tile's block size.
+    A fill sized by a tile (``hl.zeros([tile])``) stands on that tile's
+    thread axis as any value of the tile does.
+    """
+    if node.target not in _FILL_TARGETS:
+        return False
+    size = node.meta["val"].shape[dim]
+    if not isinstance(size, torch.SymInt):
+        return True
+    expr = _symint_expr(size)
+    env = CompileEnvironment.current()
+    return expr is not None and not any(
+        env.get_block_id(symbol) is not None for symbol in expr.free_symbols
+    )
+
+
+def _is_elementwise(target: object) -> bool:
+    """The ops PyTorch tags as pointwise, but for the seeded random ones and
+    those that write into an operand: each element of the result is computed
+    from the operands' elements at that place."""
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and torch.Tag.pointwise in target.tags
+        and torch.Tag.nondeterministic_seeded not in target.tags
+        and not target._schema.is_mutable
+    )
+
+
+def _is_made_of_fills_off_every_tile(operand: Node, dim: int) -> bool:
+    """Whether ``operand`` is made of fills off every tile along its dim
+    ``dim`` (counted from the right): such a fill itself, or a pointwise op
+    whose tensor operands with elements of their own along the dim are all
+    made of them (``hl.zeros([3]) + hl.full([3], 2.0)``).
+
+    Such a value holds one element along the dim on every thread and brings
+    no coordinate of its own, so an arange dim that meets it in a pointwise
+    op keeps its lane.  A variable is not followed to the value it was made
+    of: a loop may have assigned it another.  The walk looks at each node
+    once.
+    """
+    env = CompileEnvironment.current()
+    pending = [operand]
+    seen: set[Node] = set()
+    while pending:
+        node = pending.pop()
+        if node in seen or _is_fill_off_every_tile(node, dim):
+            continue
+        seen.add(node)
+        if not _is_elementwise(node.target):
+            return False
+        pending.extend(
+            arg
+            for arg in node.all_input_nodes
+            if isinstance(arg.meta.get("val"), torch.Tensor)
+            and arg.meta["val"].ndim >= -dim
+            and not env.known_equal(arg.meta["val"].shape[dim], 1)
+        )
+    return True
+
 
 class FreeArangeLanes:
     """Positional lane classes of the ``hl.arange`` dims of a kernel's values.
@@ -540,9 +605,13 @@ class FreeArangeLanes:
     take the same axis whatever its start and step, and two dims of one value
     distinct axes.  This unions the dims that meet through the ops it models
     (pointwise ops, ``[:, None]``-style subscripts, permute, unsqueeze, expand,
-    loads and stores with one-dimensional arange indexes).  An arange-derived
-    value reaching any other op leaves the kernel unmodeled: ``root`` is then
-    ``None`` and callers keep their size-based keys.
+    loads and stores with one-dimensional arange indexes).  A fill that an
+    arange dim meets in a pointwise op (``hl.zeros([3]) + src[hl.arange(3)]``),
+    or a value computed from fills, is no dim of its own unless a tile sizes
+    it.  An arange-derived value
+    reaching any other op, or meeting any other value's dim, leaves the kernel
+    unmodeled: ``root`` is then ``None`` and callers keep their size-based
+    keys.
     """
 
     def __init__(self, graphs: Iterable[GraphInfo]) -> None:
@@ -695,11 +764,15 @@ class FreeArangeLanes:
             if isinstance(arg.meta.get("val"), torch.Tensor)
         ]
         for i in range(1, value.ndim + 1):
+            # The operands with elements of their own along the dim: not one
+            # of size one, and not one made of fills off every tile, which a
+            # lane meets as it meets a number.
             slots = [
                 (operand, -i)
                 for operand in operands
                 if operand.meta["val"].ndim >= i
                 and not env.known_equal(operand.meta["val"].shape[-i], 1)
+                and not _is_made_of_fills_off_every_tile(operand, -i)
             ]
             lanes = [slot for slot in slots if self._is_lane(slot)]
             if not lanes:

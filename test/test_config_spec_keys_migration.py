@@ -124,7 +124,7 @@ _BASE_VALID_KEYS = """
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
-    cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
+    cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
     cute_mma_dag_partition cute_mma_dag_partition_skew
@@ -149,7 +149,9 @@ _BASE_VALID_KEYS = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
-    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_gemm cute_ragged_k_sm100_mode cute_ragged_k_sm100_raster_m
+    cute_ragged_k_sm100_scheduler cute_ragged_k_sm100_swizzle
+    cute_ragged_k_sm100_tile cute_ragged_k_stages cute_ragged_k_store_rows
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
@@ -165,13 +167,14 @@ _BASE_VALID_KEYS = """
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
+    cute_scaled_l2_group_m
     cute_scaled_mixed_rows cute_scaled_mma cute_scaled_persistent
     cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_retain_rhs cute_scaled_reuse_row_scale
     cute_scaled_rows_first
     cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
+    cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
@@ -191,11 +194,14 @@ _BASE_VALID_KEYS = """
     cute_warp_aggregated_atomics
     cute_warp_fp32_redux cute_fragment_compact_rows cute_warp_row_dot cute_warp_row_reductions cute_unroll_warp_row_sweeps cute_cooperative_selection_merge cute_spare_warp_row_prefetch cute_single_row_publication cute_parallel_row_sum cute_packed_row_publication cute_cooperative_row_norm cute_early_indexed_input cute_wide_packet_hints cute_warp_mma_warps epilogue_subtile flatten_loops
     host_tensor_descriptors indexing l2_groupings load_cache_modifiers
-    load_eviction_policies loop_orders matrix_instr_nonkdim maxnreg metal_barrier
-    metal_flat_threadgroup metal_fragment_hoist metal_fragment_row_split
+    load_eviction_policies loop_orders matrix_instr_nonkdim maxnreg
+    metal_atomic_combine metal_barrier
+    metal_blocked_slices metal_flat_threadgroup metal_fragment_hoist
+    metal_fragment_row_split
     metal_fragment_share metal_fragment_stage
     metal_lane_walk metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles
-    metal_tabulate_max_entries num_ctas num_sm_multiplier num_stages num_threads num_warps occupancy
+    metal_tabulate_max_entries metal_tile_stash num_ctas num_sm_multiplier num_stages
+    num_threads num_warps occupancy
     pallas_emit_pipeline_group_size pallas_fold_dot_lhs_cast
     pallas_indirect_access_mode pallas_internal_scratch pallas_load_buffer_count
     pallas_loop_type pallas_pre_broadcast pallas_use_low_level_scheduler
@@ -203,7 +209,9 @@ _BASE_VALID_KEYS = """
     pallas_worklist_grouping pid_type prefetch_indexing range_flattens
     range_multi_buffers range_num_stages range_unroll_factors
     range_warp_specializes reduction_fusion
-    reduction_loops static_ranges store_cache_modifiers tcgen05_ab_stages
+    reduction_loops static_ranges store_cache_modifiers tcgen05_a_side_k_stats_cache
+    tcgen05_a_source
+    tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
     tcgen05_aux_prefetch_subtiles tcgen05_aux_stages tcgen05_batch_raster
@@ -213,6 +221,7 @@ _BASE_VALID_KEYS = """
     tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
+    tcgen05_grouped_a_producer tcgen05_grouped_a_warps
     tcgen05_grouped_ab_tile_k tcgen05_grouped_balanced_workers
     tcgen05_grouped_ctas_per_sm tcgen05_grouped_d_shift
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
@@ -232,19 +241,20 @@ _BASE_VALID_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_factor tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
-    tcgen05_worklist_program_subtiles waves_per_eu
-    xcd_remap
+    tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
+    xcd_remap flatten_dot_stores
+    reduction_splits
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
@@ -341,7 +351,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
-    cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
+    cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
     cute_mma_dag_partition cute_mma_dag_partition_skew
@@ -366,7 +376,9 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
-    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_gemm cute_ragged_k_sm100_mode cute_ragged_k_sm100_raster_m
+    cute_ragged_k_sm100_scheduler cute_ragged_k_sm100_swizzle
+    cute_ragged_k_sm100_tile cute_ragged_k_stages cute_ragged_k_store_rows
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
@@ -382,13 +394,14 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
+    cute_scaled_l2_group_m
     cute_scaled_mixed_rows cute_scaled_mma cute_scaled_persistent
     cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_retain_rhs cute_scaled_reuse_row_scale
     cute_scaled_rows_first
     cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
+    cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
@@ -407,16 +420,20 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_w4a8_decode
     cute_warp_aggregated_atomics
     cute_warp_fp32_redux cute_fragment_compact_rows cute_warp_row_dot cute_warp_row_reductions cute_unroll_warp_row_sweeps cute_cooperative_selection_merge cute_spare_warp_row_prefetch cute_single_row_publication cute_parallel_row_sum cute_packed_row_publication cute_cooperative_row_norm cute_early_indexed_input cute_wide_packet_hints cute_warp_mma_warps host_tensor_descriptors
-    load_cache_modifiers matrix_instr_nonkdim metal_barrier metal_flat_threadgroup
-    metal_fragment_hoist metal_fragment_row_split metal_fragment_share
+    load_cache_modifiers matrix_instr_nonkdim metal_atomic_combine metal_barrier
+    metal_blocked_slices
+    metal_flat_threadgroup metal_fragment_hoist metal_fragment_row_split
+    metal_fragment_share
     metal_fragment_stage metal_lane_walk
-    metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles metal_tabulate_max_entries num_ctas num_threads occupancy
+    metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles metal_tabulate_max_entries
+    metal_tile_stash num_ctas num_threads occupancy
     pallas_emit_pipeline_group_size pallas_fold_dot_lhs_cast
     pallas_indirect_access_mode pallas_load_buffer_count pallas_loop_type
     pallas_pre_broadcast pallas_use_low_level_scheduler
     pallas_worklist_bucket_rows
     pallas_worklist_buffer_count pallas_worklist_grouping
-    prefetch_indexing store_cache_modifiers tcgen05_ab_stages
+    prefetch_indexing store_cache_modifiers tcgen05_a_side_k_stats_cache
+    tcgen05_a_source tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist
     tcgen05_aux_load_mode tcgen05_aux_load_placement tcgen05_aux_prefetch_subtiles
@@ -426,6 +443,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
+    tcgen05_grouped_a_producer tcgen05_grouped_a_warps
     tcgen05_grouped_ab_tile_k tcgen05_grouped_balanced_workers
     tcgen05_grouped_ctas_per_sm tcgen05_grouped_d_shift
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
@@ -445,19 +463,20 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_factor tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
-    tcgen05_worklist_program_subtiles waves_per_eu
-    xcd_remap
+    tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
+    xcd_remap flatten_dot_stores
+    reduction_splits
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
@@ -510,7 +529,9 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
-    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_gemm cute_ragged_k_sm100_mode cute_ragged_k_sm100_raster_m
+    cute_ragged_k_sm100_scheduler cute_ragged_k_sm100_swizzle
+    cute_ragged_k_sm100_tile cute_ragged_k_stages cute_ragged_k_store_rows
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_row_schedule
@@ -523,13 +544,14 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
+    cute_scaled_l2_group_m
     cute_scaled_mixed_rows cute_scaled_mma cute_scaled_persistent
     cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_retain_rhs cute_scaled_reuse_row_scale
     cute_scaled_rows_first
     cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
+    cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
@@ -634,7 +656,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
-    cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
+    cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
     cute_mma_dag_partition cute_mma_dag_partition_skew
@@ -659,7 +681,9 @@ _BASE_CUTE_ACCEPTED = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
-    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_gemm cute_ragged_k_sm100_mode cute_ragged_k_sm100_raster_m
+    cute_ragged_k_sm100_scheduler cute_ragged_k_sm100_swizzle
+    cute_ragged_k_sm100_tile cute_ragged_k_stages cute_ragged_k_store_rows
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
@@ -675,13 +699,14 @@ _BASE_CUTE_ACCEPTED = """
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
+    cute_scaled_l2_group_m
     cute_scaled_mixed_rows cute_scaled_mma cute_scaled_persistent
     cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_retain_rhs cute_scaled_reuse_row_scale
     cute_scaled_rows_first
     cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
+    cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
@@ -703,7 +728,9 @@ _BASE_CUTE_ACCEPTED = """
     l2_groupings load_eviction_policies loop_orders maxnreg num_sm_multiplier
     num_stages num_threads num_warps pallas_internal_scratch pid_type range_flattens
     range_multi_buffers range_num_stages range_unroll_factors range_warp_specializes
-    reduction_fusion reduction_loops static_ranges tcgen05_ab_stages
+    reduction_fusion reduction_loops static_ranges tcgen05_a_side_k_stats_cache
+    tcgen05_a_source
+    tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
     tcgen05_aux_prefetch_subtiles tcgen05_aux_stages tcgen05_batch_raster
@@ -713,6 +740,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
+    tcgen05_grouped_a_producer tcgen05_grouped_a_warps
     tcgen05_grouped_ab_tile_k tcgen05_grouped_balanced_workers
     tcgen05_grouped_ctas_per_sm tcgen05_grouped_d_shift
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
@@ -732,12 +760,12 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_factor tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
@@ -763,8 +791,8 @@ _BASE_TRITON_ACCEPTED = """
 # The same census for ``GluonBackend``: Triton's keys but the ones Gluon
 # ignores (``maxnreg``, ``range_flattens``, ``range_multi_buffers``), and its
 # own: ``cross_loop_claim_groups``, ``cross_loop_dsmem``,
-# ``cross_loop_tmem_prefetch`` and ``worker_registers`` (all but
-# ``cross_loop_dsmem`` hand overrides the search never proposes).
+# ``cross_loop_tmem_prefetch`` and ``worker_registers`` (all hand overrides
+# the search never proposes).
 _BASE_GLUON_ACCEPTED = """
     advanced_controls_file atomic_indexing block_sizes cross_loop_claim_groups
     cross_loop_dsmem
@@ -801,8 +829,9 @@ _BASE_PALLAS_ACCEPTED = """
 # row runs on: ``host_tensor_descriptors`` needs a CUDA device of capability
 # >= 9.0, ``cross_loop_pipeline``,
 # ``cross_loop_inband_protocol`` and ``prefetch_indexing`` are off on ROCm,
-# ``waves_per_eu`` / ``matrix_instr_nonkdim`` / ``xcd_remap`` are AMD tunables
-# accepted only there, and the MTIA tunables only on MTIA.
+# ``waves_per_eu`` / ``matrix_instr_nonkdim`` / ``xcd_remap`` /
+# ``transposed_dot_loads`` / ``flatten_dot_stores`` / ``reduction_splits`` are
+# AMD tunables accepted only there, and the MTIA tunables only on MTIA.
 _DEVICE_DECIDED_KEYS = frozenset(
     {
         "host_tensor_descriptors",
@@ -812,6 +841,9 @@ _DEVICE_DECIDED_KEYS = frozenset(
         "matrix_instr_nonkdim",
         "waves_per_eu",
         "xcd_remap",
+        "transposed_dot_loads",
+        "flatten_dot_stores",
+        "reduction_splits",
         *get_mtia_tunable_fragments(),
     }
 )

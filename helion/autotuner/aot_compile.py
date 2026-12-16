@@ -180,8 +180,9 @@ def _is_supported_helion_import(import_line: str) -> bool:
     return import_line in {
         "import helion",
         "from helion.runtime import default_launcher as _default_launcher",
-        # The tensor maps of box-form prefetches, inlined as ``to_code``'s
-        # Helion-free output does (``TritonBackend.embedded_helper_source``).
+        # The tensor maps of box-form prefetches and the device helpers,
+        # inlined as ``to_code``'s Helion-free output does
+        # (``TritonBackend.embedded_helper_source``).
         TritonBackend().library_imports["helion_tensor_maps"],
         TritonBackend().library_imports["helion_triton_helpers"],
     }

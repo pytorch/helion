@@ -432,6 +432,66 @@ def _row_index_gate_kernel(
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _batch_scalar_scores(
+    max_seq_len: int,
+    alpha: float,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    seq_offsets: torch.Tensor,
+    scalar: hl.constexpr,
+) -> torch.Tensor:
+    """The HSTU example's dataflow with the scores scaled by a value taken
+    in the root and read in the KV loop: a scalar of the batch tile (its
+    begin, its end, its count), an expression on one, or a scalar of the q
+    tile."""
+    scale = 1.0 / max_seq_len
+    num_heads = hl.specialize(q.size(1))
+    num_batches = hl.specialize(seq_offsets.size(0) - 1)
+    dim_v = hl.specialize(v.size(2))
+    out = torch.zeros_like(v)
+    for tile_b, tile_h, tile_q in hl.tile(
+        [num_batches, num_heads, max_seq_len], block_size=[1, 1, None]
+    ):
+        starts = seq_offsets[tile_b.begin]
+        ends = seq_offsets[tile_b.begin + 1]
+        seq_len = ends - starts
+        if scalar == "end":
+            factor = tile_b.end
+        elif scalar == "count":
+            factor = tile_b.count
+        elif scalar == "end plus one":
+            factor = tile_b.end + 1
+        elif scalar == "q begin":
+            factor = tile_q.begin
+        else:
+            factor = tile_b.begin
+        if tile_q.begin < seq_len:
+            mask_q = tile_q.index < seq_len
+            q_blk = q[tile_q.index + starts, tile_h.begin, :]
+            acc = hl.zeros([tile_q, dim_v], dtype=torch.float32)
+            for tile_kv in hl.tile(0, tile_q.end, block_size=None):
+                mask_kv = tile_kv.index < seq_len
+                k_blk = k[tile_kv.index + starts, tile_h.begin, :]
+                v_blk = v[tile_kv.index + starts, tile_h.begin, :]
+                scores = (
+                    torch.nn.functional.silu(torch.matmul(q_blk, k_blk.T) * alpha)
+                    * scale
+                    * factor
+                )
+                scores = torch.where(
+                    (tile_q.index.unsqueeze(1) > tile_kv.index.unsqueeze(0))
+                    & mask_q[:, None]
+                    & mask_kv[None, :],
+                    scores,
+                    0.0,
+                )
+                acc += torch.matmul(scores.to(v.dtype), v_blk)
+            out[tile_q.index + starts, tile_h.begin, :] = acc.to(out.dtype)
+    return out
+
+
 def _root_args() -> tuple[object, ...]:
     """Arguments of the root-form kernels: 512 query rows, eight 64-wide
     heads."""
@@ -927,3 +987,130 @@ def test_only_an_unmasked_store_writes_rows_past_the_last_sequence(
                     rf"^ *{rows_end[1]}_raw = {last_offset}", re.MULTILINE
                 )
                 assert load.search(code), store
+
+
+@pytest.mark.parametrize(
+    ("scalar", "factor"),
+    [
+        ("begin", "flash_axis0"),
+        ("end", "flash_axis0 + cutlass.Int32(1)"),
+        ("count", None),
+        ("end plus one", None),
+        ("q begin", None),
+    ],
+)
+def test_a_captured_scalar_of_a_leading_tile_is_read_by_its_kind(
+    scalar: str, factor: str | None
+) -> None:
+    """A scalar of a leading tile that the KV loop captures from the root is
+    the axis coordinate for the tile's begin and one more for its end (the
+    leading axes run at block size 1).  The tile's count is neither: the
+    kernel stays on the general path, which reads the number of tiles.
+    Taken for the coordinate by its block alone, end and count both rendered
+    ``flash_axis0``.  An expression on such a scalar and a scalar of the q
+    tile stay on the general path as well: the gated kernel printed them
+    with names it never defines (``tile_offset_0``, ``tile_offset_2``)."""
+    config = helion.Config(block_sizes=[128, 128], cute_flash_kv_stage=2)
+    with cpu_target():
+        _batch_scalar_scores.reset()
+        bound = _batch_scalar_scores.bind((*_root_args(), scalar))
+        matched = gated_attention_match(bound) is not None
+        code = bound.to_code(config)
+    assert matched == (factor is not None)
+    assert ("'kind': 'helion_flash_gated'" in code) == (factor is not None)
+    if factor is not None:
+        assert f"cutlass.Float32({factor})" in code
+    elif scalar == "count":
+        # The number of the leading axis's tiles: eight batches at block
+        # size 1, which the root's count gives as a number.
+        count = re.search(r"(symnode_\d+) = 8\n", code)
+        assert count is not None, code
+        assert f"cutlass.Float32({count.group(1)})" in code, code
+
+
+@helion.kernel()
+def _literal_entries(
+    max_seq_len: int,
+    alpha: float,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    seq_offsets: torch.Tensor,
+    scales: torch.Tensor,
+    lane: hl.constexpr,
+    index: hl.constexpr,
+) -> torch.Tensor:
+    """The HSTU example's dataflow without its head tile: the head is the
+    literal ``lane``, and the gate is scaled by element ``index`` of a table
+    of scales, a rank-1 scalar load."""
+    scale = 1.0 / max_seq_len
+    hl.specialize(q.size(1))
+    num_batches = hl.specialize(seq_offsets.size(0) - 1)
+    dim_v = hl.specialize(v.size(2))
+    out = torch.zeros_like(v)
+    for tile_b, tile_q in hl.tile([num_batches, max_seq_len], block_size=[1, None]):
+        starts = seq_offsets[tile_b.begin]
+        ends = seq_offsets[tile_b.end]
+        seq_len = ends - starts
+        if tile_q.begin < seq_len:
+            mask_q = tile_q.index < seq_len
+            q_blk = q[tile_q.index + starts, int(lane), :]
+            acc = hl.zeros([tile_q, dim_v], dtype=torch.float32)
+            for tile_kv in hl.tile(0, tile_q.end, block_size=None):
+                mask_kv = tile_kv.index < seq_len
+                k_blk = k[tile_kv.index + starts, int(lane), :]
+                v_blk = v[tile_kv.index + starts, int(lane), :]
+                scores = (
+                    torch.nn.functional.silu(torch.matmul(q_blk, k_blk.T) * alpha)
+                    * scale
+                    * scales[int(index)]
+                )
+                scores = torch.where(
+                    (tile_q.index.unsqueeze(1) > tile_kv.index.unsqueeze(0))
+                    & mask_q[:, None]
+                    & mask_kv[None, :],
+                    scores,
+                    0.0,
+                )
+                acc += torch.matmul(scores.to(v.dtype), v_blk)
+            out[tile_q.index + starts, int(lane), :] = acc.to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("lane", "index", "fused"), [(1, 3, True), (-1, 3, False), (1, -1, False)]
+)
+def test_a_literal_entry_below_zero_stays_off_the_fused_bodies(
+    lane: int, index: int, fused: bool
+) -> None:
+    """The fused bodies use a literal lane and a scalar load's literal index
+    as written: lane 1 of two heads is ``flash_lane = cutlass.Int32(1)``.  A
+    literal below zero counts from the dim's end, and the kernel stays on
+    the general path, which addresses the last head and the last scale; the
+    fused body addressed the lane and the element ahead of the tensor."""
+    q = torch.empty((3044, 2, 64), dtype=torch.bfloat16)
+    args = (
+        512,
+        1.0 / 64**2,
+        q,
+        torch.empty_like(q),
+        torch.empty_like(q),
+        torch.zeros((9,), dtype=torch.int64),
+        torch.empty((4,), dtype=torch.float32),
+        lane,
+        index,
+    )
+    with _cpu_codegen_patches():
+        _literal_entries.reset()
+        bound = _literal_entries.bind(args)
+        matched = gated_attention_match(bound) is not None
+        code = bound.to_code(bound.config_spec.default_config())
+    assert matched == fused
+    assert _gated_markers(code) == fused
+    if fused:
+        assert "flash_lane = cutlass.Int32(1)" in code
+        assert "scales.iterator + cutlass.Int64(cutlass.Int32(3))" in code
+    else:
+        assert "cutlass.Int32(1) * cutlass.Int32(q.layout.stride[1])" in code
+        assert "cutlass.Int32(1) * cutlass.Int32(out.layout.stride[1])" in code
+        assert "cutlass.Int32(3) * cutlass.Int32(scales.layout.stride[0])" in code

@@ -129,6 +129,7 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
     _lane_extent = 1
     _lane_span = 0
     _serialized_extent = 0
+    _blocked = False
     _folds = False
     folds_beside_slices = False
     _position_lanes: dict[int, str] | None = None
@@ -140,13 +141,16 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
         """Whether each thread walks several positions in a lane loop."""
         return self._lane_var is not None
 
-    def serialize_lanes(self, extent: int) -> None:
+    def serialize_lanes(self, extent: int, blocked: bool = False) -> None:
         """Cover *extent* positions with the threads available, in a lane loop.
 
         Thread ``t`` covers positions ``t, t + span, t + 2 * span, ...``, so
-        neighbouring threads still touch neighbouring elements.  With a single
-        thread the strategy claims no thread axis at all and that thread walks
-        the whole dimension, leaving the axis to a dimension that needs it.
+        neighbouring threads still touch neighbouring elements.  *blocked*
+        (``metal_blocked_slices``) deals each thread a block of its ``E``
+        lanes instead, positions ``t * E`` to ``t * E + E - 1``, so a thread's
+        own elements are consecutive.  With a single thread the strategy
+        claims no thread axis at all and that thread walks the whole
+        dimension, leaving the axis to a dimension that needs it.
         """
         span = self._thread_count
         self._lane_var = self.fn.new_var(f"slice_lane_{self.block_index}", dce=False)
@@ -156,8 +160,21 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
         if extent % span != 0 and self._mask_var is None:
             # A non-dividing extent masks the tail, per lane.
             self._mask_var = self.fn.new_var(f"mask_{self.block_index}", dce=True)
+        self._blocked = blocked and span > 1
         if span == 1:
             self._thread_count = 0
+
+    @property
+    def blocks_lanes(self) -> bool:
+        """Whether each thread holds a block of consecutive positions
+        (``serialize_lanes``'s *blocked*) rather than every span-th one."""
+        return self._blocked
+
+    @property
+    def lane_extent(self) -> int:
+        """The lanes each thread walks (``serialize_lanes``), 1 without a
+        lane loop."""
+        return self._lane_extent
 
     def lane_loop(self) -> tuple[str, int] | None:
         """The lane loop each thread walks its positions in and its trip
@@ -167,8 +184,10 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
     def thread_lanes(self) -> tuple[int | None, int, str | None]:
         """``(axis, threads, lane)``: position ``e`` of the dimension is on
         thread ``e % threads`` of ``axis`` and on lane ``e // threads`` of the
-        lane loop ``lane`` (None without one).  One thread walking every
-        position has ``threads`` 0 and no axis (``serialize_lanes``)."""
+        lane loop ``lane`` (None without one), or, where the lanes are blocked
+        (:attr:`blocks_lanes`), on thread ``e // E`` and lane ``e % E`` of the
+        ``E`` lanes (:attr:`lane_extent`).  One thread walking every position
+        has ``threads`` 0 and no axis (``serialize_lanes``)."""
         threads = self._reduction_thread_count()
         axis = self._get_thread_axis() if threads else None
         return axis, threads, self._lane_var
@@ -325,7 +344,11 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
             index_expr = lane_var
         else:
             base = self._index_init_expr(block_size_var, env.index_type(), block_idx)
-            index_expr = f"({base}) + {lane_var} * {self._thread_count}"
+            index_expr = (
+                f"({base}) * {self._lane_extent} + {lane_var}"
+                if self._blocked
+                else f"({base}) + {lane_var} * {self._thread_count}"
+            )
             axis = self._get_thread_axis()
             current_grid.thread_axis_sizes[axis] = max(
                 current_grid.thread_axis_sizes.get(axis, 1), self._thread_count

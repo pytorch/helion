@@ -9,6 +9,9 @@ import torch
 import helion
 from helion._compiler.cute import cute_flash
 from helion._testing import DEVICE
+from helion._testing.cute_flash_kernels import flash_causal_unscaled_exp2
+from helion._testing.cute_flash_kernels import flash_runtime_scale_exp2
+from helion._testing.cute_flash_kernels import flash_unscaled_exp2
 import helion.language as hl
 
 pytest.importorskip("cutlass")
@@ -1152,3 +1155,97 @@ def test_single_tile_body_issue_knobs_run(
     assert resolved.ws_mask_phases == mask_phases
     assert ("flash_kv = flash_m_tile + flash_active_kv" in code) == mask_phases
     assert torch.equal(outputs[0], outputs[1])
+
+
+def test_custom_and_runtime_scale_dense_standard_schedules_sm100() -> None:
+    """Verify unscaled ``exp2`` and dense ``runtime_scale`` kernels retain and
+    execute the ``standard_dense_output`` ``fa4_2cta`` ``deg2_16x6`` +
+    ``epi_tma`` schedule accurately on SM100, and that non-positive runtime
+    scales fail the host guard."""
+    torch.manual_seed(0)
+    b, s, d = 4, 2048, 128
+    q = (torch.randn((b, s, d), device=DEVICE, dtype=torch.float32) / d**0.25).to(
+        torch.bfloat16
+    )
+    k = (torch.randn((b, s, d), device=DEVICE, dtype=torch.float32) / d**0.25).to(
+        torch.bfloat16
+    )
+    v = torch.randn((b, s, d), device=DEVICE, dtype=torch.bfloat16)
+
+    def _ref(scale: float) -> torch.Tensor:
+        scores = torch.bmm(q.float(), k.float().transpose(1, 2)) * scale
+        return torch.bmm(torch.softmax(scores, dim=-1), v.float()).to(torch.bfloat16)
+
+    requested = {
+        cute_flash.FLASH_PIPELINE_FAMILY_KEY: "fa4_2cta",
+        cute_flash.FLASH_EXP2_PACKET_KEY: "deg2_16x6",
+        cute_flash.FLASH_E2E_SCHEDULE_KEY: "16/6",
+        cute_flash.FLASH_SOFTMAX_DISC_KEY: True,
+        cute_flash.FLASH_EPI_TMA_KEY: True,
+    }
+
+    # 1. Unscaled exp2(qk - m) on fa4_2cta deg2_16x6 + epi_tma
+    bk_unscaled = flash_unscaled_exp2.bind((q, k, v))
+    assert bk_unscaled.config_spec._cute_flash_standard_dense_output
+    cfg_u = bk_unscaled.config_spec.default_config()
+    cfg_u.config.update(requested)
+    bk_unscaled.config_spec.normalize(cfg_u, _fix_invalid=True)
+    for key, val in requested.items():
+        assert cfg_u.config[key] == val
+    code_u = bk_unscaled.to_code(cfg_u)
+    assert "degree2=True" in code_u
+    assert "'use_2cta_instrs': True" in code_u
+    assert "'epi_tma': True" in code_u
+    bk_unscaled.set_config(cfg_u)
+    out_u = bk_unscaled(q, k, v)
+    torch.testing.assert_close(out_u, _ref(math.log(2.0)), rtol=2e-2, atol=2e-2)
+
+    # 2. Runtime scale on fa4_2cta deg2_16x6 + epi_tma across two distinct scales
+    bk_rt = flash_runtime_scale_exp2.bind((q, k, v, 1.0))
+    assert bk_rt.config_spec._cute_flash_standard_dense_output
+    cfg_rt = bk_rt.config_spec.default_config()
+    cfg_rt.config.update(requested)
+    bk_rt.config_spec.normalize(cfg_rt, _fix_invalid=True)
+    for key, val in requested.items():
+        assert cfg_rt.config[key] == val
+    code_rt = bk_rt.to_code(cfg_rt)
+    assert "degree2=True" in code_rt
+    assert "'use_2cta_instrs': True" in code_rt
+    assert "'scale_idx':" in code_rt
+    assert "'epi_tma': True" in code_rt
+    bk_rt.set_config(cfg_rt)
+    for sm_scale in (1.0, 0.25):
+        out_rt = bk_rt(q, k, v, sm_scale)
+        torch.testing.assert_close(out_rt, _ref(sm_scale), rtol=2e-2, atol=2e-2)
+    with pytest.raises(AssertionError):
+        bk_rt(q, k, v, 0.0)
+
+
+def test_custom_scale_causal_standard_schedule_sm100() -> None:
+    """Verify unscaled causal ``exp2`` executes accurately under
+    ``standard_causal_output`` on SM100."""
+    torch.manual_seed(1)
+    b, s, d = 4, 2048, 128
+    q = (torch.randn((b, s, d), device=DEVICE, dtype=torch.float32) / d**0.25).to(
+        torch.bfloat16
+    )
+    k = (torch.randn((b, s, d), device=DEVICE, dtype=torch.float32) / d**0.25).to(
+        torch.bfloat16
+    )
+    v = torch.randn((b, s, d), device=DEVICE, dtype=torch.bfloat16)
+
+    scores = torch.bmm(q.float(), k.float().transpose(1, 2)) * math.log(2.0)
+    causal_mask = torch.triu(
+        torch.ones((s, s), device=DEVICE, dtype=torch.bool), diagonal=1
+    )
+    scores = scores.masked_fill(causal_mask[None, :, :], float("-inf"))
+    ref = torch.bmm(torch.softmax(scores, dim=-1), v.float()).to(torch.bfloat16)
+
+    bk = flash_causal_unscaled_exp2.bind((q, k, v))
+    assert bk.config_spec._cute_flash_standard_causal_output
+    cfg = bk.config_spec.default_config()
+    code = bk.to_code(cfg)
+    assert "_flash_scale_log2" in code
+    bk.set_config(cfg)
+    out = bk(q, k, v)
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)

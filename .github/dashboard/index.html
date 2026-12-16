@@ -1132,6 +1132,34 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 let PRETUNED_DATA = null;
 let PRETUNED_LOADED = false;
 let pretunedPlatform = 'all';
+function pretunedReportMissing(run, platform, history) {
+  if ((run.pending_reports || []).includes(platform)) return true;
+  if (!(run.failed_platforms || []).includes(platform)) return false;
+  if (!history.has(run.run_id) && !(run.reported_platforms || []).includes(platform)) return true;
+  const reported = run.report_attempts?.[platform], job = run.platform_attempts?.[platform];
+  return Number.isInteger(reported) && Number.isInteger(job) && reported < job;
+}
+function pretunedRunForPlatform(run, platform, history) {
+  return history.has(run.run_id) || (run.reported_platforms || []).includes(platform) || pretunedReportMissing(run, platform, history);
+}
+function pretunedRunUrl(run, platform, linkJob = false) {
+  const url = runUrl(run.run_id);
+  if (platform === 'all') return url;
+  const jobAttempt = run.platform_attempts?.[platform] ?? (run.run_attempt === 1 ? 1 : null);
+  const attempt = !linkJob && Object.hasOwn(run.report_attempts || {}, platform)
+    ? run.report_attempts[platform] : jobAttempt;
+  return Number.isInteger(attempt) && attempt > 0 ? `${url}/attempts/${attempt}` : url;
+}
+function pretunedValuesByRun(entries) {
+  const byRun = new Map();
+  for (const entry of entries) {
+    for (const sample of entry.history || []) {
+      if (!byRun.has(sample.run_id)) byRun.set(sample.run_id, []);
+      if (sample.geomean > 0) byRun.get(sample.run_id).push(sample.geomean);
+    }
+  }
+  return byRun;
+}
 function renderPretuned() {
   const root = document.getElementById('tab-pretuned');
   if (!PRETUNED_LOADED) {
@@ -1146,23 +1174,35 @@ function renderPretuned() {
     return;
   }
   const D = PRETUNED_DATA;
-  if (!D || !D.summary || D.summary.length === 0) {
+  if (!D || !Array.isArray(D.summary) || (!D.summary.length && !(D.platform_shorts || []).length)) {
     root.innerHTML = '<div style="padding:60px;text-align:center"><h2 style="color:var(--text-dim)">No pretuned kernel data yet</h2></div>';
     return;
   }
   const shorts = D.platform_shorts || [];
-  const entries = D.summary.filter(s =>
+  const summary = D.summary.filter(s =>
     s.has_nightly_data && (pretunedPlatform === 'all' || s.platform_short === pretunedPlatform)
   );
+  let lr = D.latest_run || {};
+  const nightlyRuns = [...(D.runs || [])].reverse().filter(r => r.is_nightly && (r.branch || 'main') === 'main');
+  const missingReports = [];
+  const skippedPlatforms = new Set();
+  for (const ps of (pretunedPlatform === 'all' ? shorts : [pretunedPlatform])) {
+    const history = pretunedValuesByRun(summary.filter(e => e.platform_short === ps));
+    const latest = nightlyRuns.find(r => pretunedRunForPlatform(r, ps, history));
+    if (pretunedPlatform !== 'all') lr = latest || {};
+    if (latest && pretunedReportMissing(latest, ps, history)) missingReports.push([ps, latest]);
+    else if (latest && !history.has(latest.run_id)) skippedPlatforms.add(ps);
+  }
+  const entries = summary.filter(e => !skippedPlatforms.has(e.platform_short));
   entries.sort((a, b) => a.platform_short.localeCompare(b.platform_short) || a.kernel.localeCompare(b.kernel));
   const successfulEntries = entries.filter(e => !e.failed);
-  const failedEntries = entries.filter(e => e.failed);
   const gmVals = successfulEntries.map(e => e.geomean).filter(v => v > 0);
   const overallGM = geomean(gmVals, null);
   const wins = successfulEntries.filter(e => e.geomean > 1.0).length;
   const sub = `${successfulEntries.length} successful kernel/platform combos`;
-  const lr = D.latest_run || {};
-  const ciPass = failedEntries.length === 0;
+  const failedEntries = entries.filter(e => e.failed && !missingReports.some(([ps]) => ps === e.platform_short));
+  const ciPass = failedEntries.length === 0 && missingReports.length === 0;
+  const allSkipped = skippedPlatforms.size > 0 && !entries.length && ciPass;
   let html = '';
   html += '<h2 style="margin-bottom:4px">Pretuned Kernels vs Best Baseline</h2>';
   html += '<p style="font-size:13px;color:var(--text-dim);margin-bottom:16px">Nightly run of every kernel under <code>pretuned_kernels/</code> with its checked-in heuristic and reference baselines. Speedup is geomean over each kernel\'s shape sweep; higher = faster than the fastest available baseline.</p>';
@@ -1173,11 +1213,13 @@ function renderPretuned() {
   html += statusCard('Latest Commit',
     lr.sha ? `<a href="${commitUrl(lr.full_sha)}" target="_blank">${escHtml(lr.sha)}</a>` : '--',
     lr.date ? formatDate(lr.date) : 'No nightly run',
-    { extraHtml: lr.run_id ? `<div class="sub">Run <a href="${runUrl(lr.run_id)}" target="_blank">#${lr.run_id}</a></div>` : '' });
+    { extraHtml: lr.run_id ? `<div class="sub">Run <a href="${pretunedRunUrl(lr, pretunedPlatform)}" target="_blank">#${lr.run_id}</a></div>` : '' });
   html += statusCard('CI Status',
-    ciPass ? 'PASS' : failedEntries.length + ' FAIL',
-    ciPass ? 'All kernels ran successfully' : 'Click for details',
-    { id: 'pt-ci-status-card', clickable: !ciPass, valueColor: ciPass ? 'var(--green)' : 'var(--red)' });
+    missingReports.length ? 'NO REPORT' : (allSkipped ? 'N/A' : ciPass ? 'PASS' : failedEntries.length + ' FAIL'),
+    allSkipped ? 'No applicable measurements' : failedEntries.length ? 'Click for details' : (ciPass ? 'All kernels ran successfully' : 'Missing benchmark results'),
+    { id: 'pt-ci-status-card', clickable: failedEntries.length > 0, valueColor: allSkipped ? 'var(--text-dim)' : ciPass ? 'var(--green)' : 'var(--red)',
+      extraHtml: missingReports.map(([ps, r]) => `<div class="sub">No ${escHtml(platName(ps))} results · <a href="${pretunedRunUrl(r, ps, true)}" target="_blank">Run #${escHtml(String(r.run_id))}</a></div>`).join('')
+        + (!allSkipped && skippedPlatforms.size ? `<div class="sub">No applicable measurements on ${[...skippedPlatforms].map(ps => escHtml(platName(ps))).join(', ')}</div>` : '') });
   html += '</div>';
   html += '<div class="summary-row">';
   html += summaryCard('Geomean Speedup', formatSpeedup(overallGM), sub, { valueColor: 'var(--green)' });
@@ -1223,7 +1265,7 @@ function renderPretuned() {
     pretunedPlatform = ev.target.value;
     renderPretuned();
   });
-  if (!ciPass) {
+  if (failedEntries.length) {
     document.getElementById('pt-ci-status-card').addEventListener('click', () => {
       showPretunedFailures(failedEntries);
     });
@@ -1270,16 +1312,12 @@ function renderPretunedTrendChart() {
   const runs = D.runs;
   const traces = shorts.map(ps => {
     const entries = D.summary.filter(s => s.platform_short === ps);
-    const y = runs.map(r => {
-      const vals = [];
-      entries.forEach(e => {
-        const h = (e.history || []).find(x => x.run_id === r.run_id);
-        if (h && h.geomean > 0) vals.push(h.geomean);
-      });
-      return geomean(vals, null);
-    });
+    const byRun = pretunedValuesByRun(entries);
+    const points = runs.filter(r => pretunedRunForPlatform(r, ps, byRun));
     return {
-      x: runs.map(r => r.sha + '\n' + formatDate(r.date)), y,
+      x: points.map(r => r.date), y: points.map(r => geomean(byRun.get(r.run_id) || [], null)),
+      customdata: points.map(r => r.sha),
+      hovertemplate: '%{customdata}<br>%{x}<br>%{y:.2f}x<extra>%{fullData.name}</extra>',
       name: platName(ps), mode: 'lines+markers',
       line: { color: platColor(ps), width: 2 }, marker: { size: 6 }, connectgaps: false,
     };
@@ -1289,13 +1327,12 @@ function renderPretunedTrendChart() {
   const rawMax = allVals.length ? Math.max(...allVals) : 2;
   const pad = (rawMax - rawMin) * 0.15 || 0.1;
   const minY = Math.max(0, rawMin - pad), maxY = rawMax + pad;
-  const xLabels = runs.map(r => r.sha + '\n' + formatDate(r.date));
   const shapes = (minY < 1 && maxY > 1) ? [{
-    type: 'line', x0: xLabels[0], x1: xLabels[xLabels.length - 1],
+    type: 'line', xref: 'paper', x0: 0, x1: 1,
     y0: 1, y1: 1, line: { color: '#f85149', width: 1, dash: 'dash' }
   }] : [];
   const layout = Object.assign({}, plotlyDark, {
-    xaxis: Object.assign({}, plotlyDark.xaxis, { tickangle: -40 }),
+    xaxis: Object.assign({}, plotlyDark.xaxis, { type: 'date', tickangle: -40 }),
     yaxis: Object.assign({}, plotlyDark.yaxis, { title: 'Geomean Speedup', range: [minY, maxY] }),
     shapes, legend: { font: { color: '#e6edf3', size: 11 }, bgcolor: 'rgba(0,0,0,0)' },
     height: TREND_CHART_HEIGHT

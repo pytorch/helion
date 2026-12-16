@@ -1,7 +1,8 @@
 """GPU tests: ``cute_grid_lane_jam`` leaves every result bitwise unchanged.
 
 The jam (``cute/jam_grid_lanes.py``) only reorders the work of independent
-lanes, loads the lanes' consecutive elements as one vector and reduces the
+lanes, loads the lanes' consecutive elements as one vector, stores such
+elements as packets of the values the scalar stores wrote, and reduces the
 lanes' values in one fragment reduce of the scalar reduces' combine order, so
 each kernel matches its knob-off twin bit for bit at the same config.  Adds
 into a privatized atomic target, whose order is unspecified, are summed per
@@ -17,6 +18,7 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import code_and_output
+from helion._testing.cute_grid_lane_jam_kernels import CENTERED_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import HEAD_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import ROW_NORM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCALAR_ROWS_CONFIG
@@ -24,6 +26,8 @@ from helion._testing.cute_grid_lane_jam_kernels import SCATTER_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import TRANSPOSED_SUM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import bias_softmax
 from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter
+from helion._testing.cute_grid_lane_jam_kernels import centered_rows
+from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
 from helion._testing.cute_grid_lane_jam_kernels import doubled_rows_plus_one
 from helion._testing.cute_grid_lane_jam_kernels import head_bias
 from helion._testing.cute_grid_lane_jam_kernels import head_bias_softmax_bwd
@@ -169,6 +173,75 @@ def test_jammed_rows_are_bitwise_the_rolled_row_loop(kept: bool) -> None:
     v = x.float() * keep.float() if kept else x.float()
     reference = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + 1e-6)
     torch.testing.assert_close(results[1].float(), reference, rtol=2e-2, atol=2e-2)
+
+
+def test_jammed_rows_of_a_flattened_tile_are_bitwise_the_rolled_row_loop() -> None:
+    # A one-axis row tile around a looped reduction (no device loop): the
+    # tile lays out flattened.
+    torch.manual_seed(0)
+    x = torch.randn(64, 512, device=DEVICE, dtype=torch.bfloat16)
+    results = []
+    for jam in (False, True):
+        kernel = helion.kernel(
+            centered_rows,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(**CENTERED_ROWS_CONFIG, cute_grid_lane_jam=jam),
+        )
+        out = torch.empty_like(x)
+        code = kernel.bind((x, out)).to_code()
+        assert ("for lane_0 in range(8)" in code) != jam
+        results.append(kernel(x, out))
+    assert torch.equal(results[1].view(torch.int16), results[0].view(torch.int16))
+    reference = x.float() - x.float().mean(-1, keepdim=True)
+    torch.testing.assert_close(results[1].float(), reference, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "columns", "knobs"),
+    [
+        (torch.bfloat16, 512, {}),
+        # A masked last chunk of 244 columns.
+        (torch.bfloat16, 500, {}),
+        # Two 16-byte packets of four fp32 rows.
+        (torch.float32, 512, {}),
+        # Two packets of eight rows; four columns a thread and trip.
+        (torch.bfloat16, 512, {"block_sizes": [16], "cute_vector_widths": [4, 1]}),
+        # Eight-byte elements keep their scalar stores.
+        (torch.float64, 512, {}),
+    ],
+    ids=["bf16", "bf16_masked_chunk", "fp32", "bf16x16_column_packets", "fp64"],
+)
+def test_transposed_packets_are_bitwise_the_rolled_row_loop(
+    dtype: torch.dtype, columns: int, knobs: dict[str, object]
+) -> None:
+    # The jammed rows store their elements of a column of ``out_t`` as
+    # packets: the same elements, with the same values.
+    torch.manual_seed(0)
+    x = torch.randn(64, columns, device=DEVICE, dtype=dtype)
+    results = []
+    for jam in (False, True):
+        kernel = helion.kernel(
+            centered_rows_transposed,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                **{**CENTERED_ROWS_CONFIG, **knobs, "cute_grid_lane_jam": jam}
+            ),
+        )
+        # Sentinels: the kernel stores every element of both outputs.
+        out_t = torch.full((columns, 64), -7.0, device=DEVICE, dtype=dtype)
+        out = torch.full((64, columns), -7.0, device=DEVICE, dtype=dtype)
+        code = kernel.bind((x, out_t, out)).to_code()
+        assert ("_vec(out_t.iterator" in code) == (jam and dtype != torch.float64)
+        kernel(x, out_t, out)
+        results.append((out_t, out))
+    (rolled_t, rolled), (jammed_t, jammed) = results
+    assert torch.equal(jammed, rolled)
+    assert torch.equal(jammed_t, rolled_t)
+    assert torch.equal(jammed_t, jammed.t())
+    reference = x.double() - x.double().mean(-1, keepdim=True)
+    torch.testing.assert_close(jammed.double(), reference, rtol=2e-2, atol=2e-2)
 
 
 def test_rows_updated_in_place_are_bitwise_the_rolled_head_loop() -> None:

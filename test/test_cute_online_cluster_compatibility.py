@@ -537,7 +537,12 @@ def test_default_settings_pair_with_exact_exponentials() -> None:
     assert "_pair_frame_0 = cutlass.Float32(0) if _pair_negative_inf_0 else mi" in code
     assert "v_5 = v_4 - _pair_frame_0" in code
     assert "v_12 = v_11 - mi\n" in code
-    assert "v_13 = cute.math.exp(cutlass.Float32(v_12))\n" in code
+    # ``cute_pair_lane_math`` is on where a config leaves it out: the exact
+    # exponential of two lanes a call.
+    assert (
+        "= _cute_exp_f32x2_parts(cutlass.Float32(v_12), cutlass.Float32(v_12_b))\n"
+        in code
+    )
     assert code.index("mi = _pair_gmax_0") < code.index("v_12 = v_11 - mi")
     for absent in (
         "_helion_scaled_",

@@ -27,6 +27,7 @@ from helion._testing import skipIfTileIR
 from helion.autotuner.aot_cache import _config_uses_tensor_descriptor
 from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+from helion.runtime.triton import launcher as triton_launcher
 
 
 def _synthetic_code(kernel_name: str = "add") -> str:
@@ -428,10 +429,44 @@ def _aot_prefetch_copy(w: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(
+    static_shapes=True,
+    config=helion.Config(block_sizes=[64], num_warps=4, num_stages=1),
+)
+def _aot_add_integer_fill(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + torch.full([tile], 3, dtype=torch.int32)
+    return out
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfCute(_TRITON_RUNTIME_EMBEDDING)
 @onlyOn(["cuda", "xpu"])
 class TestAOTStandaloneRuntime(RefEagerTestDisabled, TestCase):
+    def test_device_helpers_are_inlined(self) -> None:
+        """A kernel that calls a device helper of Helion (an integer fill)
+        compiles to a file without a Helion import: the helpers are inlined
+        as ``to_code``'s Helion-free output inlines them.  A helper other
+        than ``device_error`` was refused as unsupported."""
+        x = torch.randn(64, device=DEVICE)
+        code = _aot_add_integer_fill.bind((x,)).to_triton_code()
+        self.assertIn("helion_triton_helpers.integer_full(", code)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file(
+                "_aot_add_integer_fill", [code], "", Path(tmp)
+            )
+            source = path.read_text()
+            self.assertNotIn("import helion", source)
+            self.assertNotIn("from helion", source)
+            self.assertEqual(source.count("def _define_helion_triton_helpers("), 1)
+            name = "_helion_aot_device_helpers_test"
+            spec = importlib.util.spec_from_file_location(name, path)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            torch.testing.assert_close(module._aot_add_integer_fill(x), x + 3)
+
     def test_multiple_configs_share_and_execute_canonical_runtime(self) -> None:
         heuristic = "def key_add(*args):\n    return 0\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -506,15 +541,30 @@ class TestAOTStandaloneRuntime(RefEagerTestDisabled, TestCase):
             sys.modules[name] = module
             try:
                 spec.loader.exec_module(module)
-                first = module._aot_add_one(x)
-                torch.testing.assert_close(first, x + 1)
-                jit_fn = module._helion__aot_add_one_c0
+                from triton import knobs
 
-                other = torch.randn_like(x)
-                with patch.object(jit_fn, "run", wraps=jit_fn.run) as jit_run:
-                    second = module._aot_add_one(other)
+                # Triton's default launch hooks for both calls (a hook
+                # installed by another test of the process would send the
+                # launches through run).
+                chain = getattr(knobs, "HookChain", None)
+                with knobs.runtime.scope():
+                    knobs.runtime.launch_enter_hook = None if chain is None else chain()
+                    knobs.runtime.launch_exit_hook = (
+                        None if chain is None else chain(True)
+                    )
+                    first = module._aot_add_one(x)
+                    torch.testing.assert_close(first, x + 1)
+                    jit_fn = module._helion__aot_add_one_c0
+
+                    other = torch.randn_like(x)
+                    with patch.object(jit_fn, "run", wraps=jit_fn.run) as jit_run:
+                        second = module._aot_add_one(other)
                 torch.testing.assert_close(second, other + 1)
-                jit_run.assert_called_once()
+                # The inlined launcher launches the kernel that the first call
+                # compiled without JITFunction.run, where it reproduces this
+                # Triton's run (``_launch_runtime``), else through run.
+                cached = triton_launcher._launch_runtime() is not None
+                self.assertEqual(jit_run.call_count, 0 if cached else 1)
             finally:
                 sys.modules.pop(name, None)
 

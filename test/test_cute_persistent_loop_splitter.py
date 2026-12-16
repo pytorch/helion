@@ -818,6 +818,7 @@ mailbox[cutlass.Int32(3), producer_state.index] = first
                     grouped.runtime_tile_records = (
                         "tile_records" if runtime_table else None
                     )
+                    grouped.mailbox_clc = False
                     grouped.runtime_total_clusters = (
                         "total_clusters" if runtime_table else None
                     )

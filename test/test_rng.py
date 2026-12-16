@@ -20,7 +20,6 @@ from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import xfailIfPallas
@@ -46,6 +45,9 @@ except ModuleNotFoundError:
 
 def _assert_uses_philox(testcase: TestCase, code: str) -> None:
     if in_ref_eager_mode():
+        return
+    if "tl.randint4x(" in code:
+        # Triton's own Philox4x32-10 (``TritonBackend.lowers_philox_words``).
         return
     testcase.assertTrue(
         ("3528531795" in code and "3449720151" in code)
@@ -657,9 +659,6 @@ class TestRNG(RefEagerTestBase, TestCase):
     # The TileIR B200 job loses its xdist worker in this test with no
     # traceback (several times since 2026-10-11, on main as well), like the
     # rand tests in test_random.py; the same test takes ~6s on Triton.
-    @skipIfTileIR(
-        "TileIR job loses its xdist worker on specialized-dimension rand_like"
-    )
     def test_rand_like_with_specialized_dimension(self):
         """Test torch.rand_like with specialized (constant) dimensions."""
 

@@ -18,6 +18,7 @@ from typing import Sequence
 import torch
 
 from ..tcgen05.knobs import cluster_m_knob
+from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ..tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
@@ -118,6 +119,19 @@ def _specialized_mma_root_mn_block_ids(
         return None
     operands = candidate.operands
     root_block_ids = tuple(device_ir.grid_block_ids[0])
+    fixed_n = operands.rhs.rhs_fixed_n
+    if fixed_n is not None:
+        if fixed_n.tiled_n_block_id is not None:
+            if tuple(root_block_ids) != (operands.m_block_id, fixed_n.tiled_n_block_id):
+                return None
+            return operands.m_block_id, fixed_n.tiled_n_block_id
+        if fixed_n.head_block_id is not None:
+            if set(root_block_ids) != {operands.m_block_id, fixed_n.head_block_id}:
+                return None
+            return operands.m_block_id, fixed_n.head_block_id
+        if root_block_ids != (operands.m_block_id,):
+            return None
+        return operands.m_block_id, -1
     if root_block_ids != operands.grid_block_ids:
         from ..mma_support import cute_fp32_dot_uses_tf32
         from ..simt_gemm import simt_mma_requested
@@ -135,7 +149,7 @@ def _specialized_mma_root_mn_block_ids(
             != operands.output_block_ids
         ):
             return None
-    if (leading_id := operands.leading_passthrough_block_id) is not None:
+    for leading_id in operands.leading_passthrough_block_ids:
         block_size = (
             CompileEnvironment.current().block_sizes[leading_id].from_config(config)
         )
@@ -148,6 +162,7 @@ class _SpecializedMmaPlan(NamedTuple):
     impl: str
     m_block_id: int
     n_block_id: int
+    fixed_n_width: int | None = None
 
 
 def _grouped_rank3_specialized_mma_plan(
@@ -270,34 +285,69 @@ def _analyzed_specialized_mma_plan(
     from ..cute_mma import _tcgen05_cp_async_a_mma_bm
     from ..cute_mma import _tcgen05_dual_b_planned
     from ..cute_mma import _tcgen05_fp32_lowering_blocked
+    from ..cute_mma import _tcgen05_grouped_dual_b_planned
+    from ..cute_mma import _tcgen05_k_parts_planned
     from ..cute_mma import _tcgen05_member_group_planned
+    from ..cute_mma import _tcgen05_operand_prologue_planned
+    from ..cute_mma import _tcgen05_padded_operand_planned
+    from ..cute_mma import _tcgen05_side_k_reduction_planned
     from ..cute_mma import analyze_cute_mma_node
     from ..cute_mma import ensure_tcgen05_fragment_epilogue_plan
 
     candidate = analyze_cute_mma_node(
         node, graphs=fn.codegen.codegen_graphs, config=config
     )
-    if (
-        candidate is None
-        or candidate.requires_accumulator_seed
-        or candidate.operands.k_block_id != k_block_id
-    ):
+    if candidate is None or candidate.operands.k_block_id != k_block_id:
         return None
     root_mn_block_ids = _specialized_mma_root_mn_block_ids(candidate, config)
     if root_mn_block_ids is None:
         return None
     bm = env.block_sizes[root_mn_block_ids[0]].from_config(config)
-    bn = env.block_sizes[root_mn_block_ids[1]].from_config(config)
+    fixed_n = candidate.operands.rhs.rhs_fixed_n
+    if fixed_n is not None and fixed_n.tiled_n_block_id is not None:
+        n_raw = env.block_sizes[fixed_n.tiled_n_block_id].from_config(config)
+        bn: object = 2 * n_raw if isinstance(n_raw, int) else n_raw
+    elif fixed_n is not None:
+        bn = fixed_n.width
+    else:
+        bn = env.block_sizes[root_mn_block_ids[1]].from_config(config)
     if not isinstance(bm, int) or not isinstance(bn, int):
         return None
+    k_parts_planned = False
+    if candidate.k_parts is not None:
+        primary_bk = env.block_sizes[candidate.k_parts.primary_k_block_id].from_config(
+            config
+        )
+        if isinstance(primary_bk, int) and _tcgen05_k_parts_planned(
+            fn, candidate, bm=bm, bn=bn, bk=primary_bk
+        ):
+            if node in candidate.k_parts.absorbed_dots:
+                return None
+            if candidate.k_parts.is_anchor_for_k_loop(node, k_block_id):
+                k_parts_planned = True
+                bk = primary_bk
+    if candidate.requires_accumulator_seed and not k_parts_planned:
+        return None
+    from ..tcgen05.operand_prologue import prologue_effective_bk
+
+    bk = prologue_effective_bk(candidate.operands.prologue, bk)
     if (
         candidate.operands.has_leading_passthrough
         and not _mma_tiles_are_static_full(candidate.operands, bm=bm, bn=bn, bk=bk)
-        # (the persistent pairs over ragged matrices: ``cute_mma``'s
-        # ``_ragged_batched_tcgen05_config``; the flat one-CTA pipeline keeps
-        # its generic thread layout)
+        # (the persistent pairs or one-CTA role-local producer over ragged
+        # matrices, plus flat ``batched_unit_n`` tiles narrower than
+        # ``RAGGED_BATCHED_MIN_BLOCK_N`` whose generic root thread layout would
+        # exceed the 16-column tile: ``cute_mma``'s
+        # ``_ragged_batched_tcgen05_config``; wider flat one-CTA pipelines keep
+        # their generic thread layout)
         and not (
-            _is_persistent_pid_config(config)
+            (
+                _is_persistent_pid_config(config)
+                or (
+                    env.config_spec._cute_tcgen05_config.batched_unit_n
+                    and bn < RAGGED_BATCHED_MIN_BLOCK_N
+                )
+            )
             and _ragged_batched_tcgen05_config(
                 config, candidate.operands, bm=bm, bn=bn, bk=bk
             )
@@ -306,16 +356,29 @@ def _analyzed_specialized_mma_plan(
         return None
     lhs_val = candidate.operands.lhs.source_fake
     mma_impl = _choose_mma_impl(
-        lhs_val.dtype,
+        candidate.operands.lhs.mma_dtype,
         # the cp.async-A kernel's 256-row tile runs 128-row subtiles
         bm=_tcgen05_cp_async_a_mma_bm(
             env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
         ),
-        bn=2 * bn if candidate.dual_b is not None else bn,
+        bn=2 * bn
+        if (candidate.dual_b is not None and not candidate.operands.swapped)
+        else bn,
         bk=bk,
         config=config,
         input_device=lhs_val.device,
     )
+    if (
+        candidate.k_parts is not None
+        and not k_parts_planned
+        and candidate.operands.swapped
+    ):
+        return None
+    if mma_impl == "tcgen05" and (
+        (candidate.k_parts is not None and not k_parts_planned)
+        or candidate.has_later_seeded_mma_loop
+    ):
+        return None
     if mma_impl == "universal":
         return None
     if candidate.member_chains and not _tcgen05_member_group_planned(
@@ -328,9 +391,36 @@ def _analyzed_specialized_mma_plan(
         fn, candidate, bm=bm, bn=bn, bk=bk
     ):
         return None
+    if candidate.grouped_dual_b_chains and not _tcgen05_grouped_dual_b_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
+        return None
+    if candidate.operands.requires_pure_tma_tcgen05 and (
+        not _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+        or (
+            lhs_val.dtype == torch.float32
+            and _tcgen05_fp32_lowering_blocked(
+                fn.codegen,
+                node,
+                lhs_operand=candidate.operands.lhs,
+                rhs_operand=candidate.operands.rhs,
+                config=config,
+            )
+        )
+    ):
+        return None
+    if (
+        candidate.operands.prologue is not None
+        and not _tcgen05_operand_prologue_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+    ):
+        return None
+    if candidate.side_k_reduction is not None and not _tcgen05_side_k_reduction_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
+        return None
     if (
         mma_impl == "tcgen05"
-        and lhs_val.dtype == torch.float32
+        and candidate.operands.lhs.mma_dtype == torch.float32
         and candidate.operands.has_leading_passthrough
         and _tcgen05_fp32_lowering_blocked(
             fn.codegen,
@@ -344,17 +434,25 @@ def _analyzed_specialized_mma_plan(
         # dot to the universal lowering, which declines a batched GEMM, so the
         # scalar fallback runs on the generic root thread layout.
         return None
-    if mma_impl == "tcgen05" and not ensure_tcgen05_fragment_epilogue_plan(
-        fn,
-        node,
-        candidate,
-        bm=bm,
-        bn=bn,
-        bk=bk,
-        config=config,
+    if (
+        candidate.staged_epilogue is None
+        and mma_impl == "tcgen05"
+        and not ensure_tcgen05_fragment_epilogue_plan(
+            fn,
+            node,
+            candidate,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            config=config,
+        )
     ):
         return None
-    return _SpecializedMmaPlan(mma_impl, *root_mn_block_ids)
+    return _SpecializedMmaPlan(
+        mma_impl,
+        *root_mn_block_ids,
+        fixed_n_width=bn if fixed_n is not None else None,
+    )
 
 
 def _kernel_specialized_mma_plan(

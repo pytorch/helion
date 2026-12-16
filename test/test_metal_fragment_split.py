@@ -200,14 +200,14 @@ class TestFragmentSplit(TestCase):
                 nvfp4_rows,
                 nvfp4_cpu_args(),
                 fragment_config(
-                    [8, 16, 16],
+                    [16, 16, 16],
                     num_threads=[1, 2, 16],
                     pid_type="persistent_blocked",
                     metal_tabulate_max_entries=16,
                     range_num_stages=[2],
                 ),
             ),
-            (seeded_rhs, _seeded_args(), fragment_config([8, 16, 16])),
+            (seeded_rhs, _seeded_args(), fragment_config([16, 16, 16])),
             (views_epilogue, _views_args(), fragment_config([16, 16, 16])),
         ):
             with self.subTest(kernel=kernel.name):

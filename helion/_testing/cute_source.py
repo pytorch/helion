@@ -48,12 +48,17 @@ def transform_kernel(
     name: str,
     filename: str,
     namespace: dict[str, Any] | None = None,
+    static_shapes: bool = True,
+    fast_math: bool | None = None,
 ) -> Kernel[_ReturnT]:
     """Rebuild a source-visible CuTe fixture from a shared kernel's AST.
 
     The caller retains its transform-specific rewrite-count assertions.
     An explicit namespace is used directly, so a real module's globals can
     retain importable helper origins. The default copies the source globals.
+    ``static_shapes`` and ``fast_math`` are the rebuilt kernel's settings;
+    ``fast_math`` is left to its default unless given (a plan that only
+    takes a kernel under that policy needs it).
     """
     function = ast.parse(inspect.getsource(kernel.fn)).body[0]
     assert isinstance(function, ast.FunctionDef)
@@ -61,13 +66,14 @@ def transform_kernel(
     function.name = name
     transformed = transform.visit(function)
     assert isinstance(transformed, ast.FunctionDef)
+    rebuilt = function_from_ast(
+        transformed,
+        kernel.fn.__globals__ if namespace is None else namespace,
+        filename,
+        copy_namespace=namespace is None,
+    )
+    if fast_math is None:
+        return helion.kernel(rebuilt, backend="cute", static_shapes=static_shapes)
     return helion.kernel(
-        function_from_ast(
-            transformed,
-            kernel.fn.__globals__ if namespace is None else namespace,
-            filename,
-            copy_namespace=namespace is None,
-        ),
-        backend="cute",
-        static_shapes=True,
+        rebuilt, backend="cute", static_shapes=static_shapes, fast_math=fast_math
     )

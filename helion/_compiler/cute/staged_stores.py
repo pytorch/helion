@@ -24,9 +24,11 @@ when it proves, for the generated body:
 * Effects.  Every write of the kernel is a scalar ``(T.iterator +
   ...).store(value)`` statement into the one tensor argument ``T``, bare or
   alone under an ``if``, and every other call is one the relocation proofs
-  call pure or a load (``_is_proven_relocatable_call``), appends to a
-  trace-time list or is a dependent-launch marker: no atomic, barrier,
-  shared memory, packet store or early ``return``.  ``T`` is named nowhere
+  call pure or a load (``_is_proven_relocatable_call``), a packed call of
+  paired lanes where its name is the generated module's and it reads no
+  memory (``effect_free_call``), appends to a trace-time list or is a
+  dependent-launch marker: no atomic, barrier, shared memory, packet store
+  or early ``return``.  ``T`` is named nowhere
   but in those store addresses, and every other tensor argument the body
   names is proven not to overlap ``T``'s storage: no load can observe that
   the stores now land at the end of the CTA.
@@ -59,6 +61,13 @@ when it proves, for the generated body:
   left; otherwise each store keeps its direct form in the ``else`` of the
   CTA-uniform test (a partial last tile).
 
+The premises on the tensors' layout (the span of a CTA's stores, its start
+at every CTA, the range of the indexes) are one function, ``span_layout``,
+and the grid's is ``grid_admitted``.  The proof calls them with what it
+read off the body; a seed that plants the knob calls them with what the
+strides give for the block it plans (``CuteTransposedStoreSeedsHeuristic``),
+so that a seed's layout does not pass where the proof declines.
+
 Anything else declines: dynamic shapes (no static grid or strides), an
 empty tensor (a grid without a CTA), an output view at an unaligned offset,
 an output that may alias an input, a rolled loop the proof cannot count,
@@ -71,6 +80,26 @@ only the instruction that writes them changes.  The flush's packets are
 plain ``cute.arch.store`` calls emitted after ``lower_packet_store_policy``
 has run, so ``cute_store_policy`` does not reach them: they keep the default
 cache policy.
+
+Banks.  Shared memory serves a warp instruction one 4-byte word per bank
+(32 banks) and cycle, and the image is laid out as the output is: threads
+whose elements lie a multiple of 128 bytes apart store into one bank.  A
+layout change whose rows are 112 bytes long puts every eighth row there, so
+the packet threads that sit side by side to read whole cache lines (their
+packets 8 or 16 rows apart) each wait for all the others, with every
+store.  ``_bank_spread`` then lays the image out with a gap: ``pad``
+elements, a whole number of packets, after every ``period`` elements, the
+distance of the stores that collide, also a whole number of packets.  A
+packet of the span is still one aligned packet of the image, at ``p + (pad
+// width) * (p // (period // width))`` for packet ``p``, which is what the
+flush loads; and a store adds ``pad * ((offset - lo) // period)`` to its
+image index, spelled without a division as an integer combination of the
+thread index and the counted loops' variables that the proof fits per store
+statement and checks for every thread and every execution of the
+statement.  It fails closed: the image keeps the output's layout when no
+gap of one, two or four packets lowers the conflicts, when one of those
+terms has no such spelling, when the padded image passes the shared-memory
+budget or when the stores are too many to simulate.
 """
 
 from __future__ import annotations
@@ -89,10 +118,14 @@ from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import statement_lists
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
+from .half_extremum_folds import HELPER as HALF_FOLD_HELPER
+from .half_extremum_folds import loaded_packets
 from .literal_offset_loads import _stride_reference
 from .packet_access import is_store_call
 from .packet_access import match_packet_access
 from .packet_access import vector_type_source
+from .pair_lane_math import PACKED_LANE_CALLS
+from .pair_lane_math import _kernel_forms
 from .scalar_integer import _INTEGER_CASTS
 
 if TYPE_CHECKING:
@@ -136,6 +169,18 @@ assert _SIGNED_CASTS < _INTEGER_CASTS
 # ``INDEX_LIMIT`` elements can be staged or gathered from).
 INDEX_LIMIT = 1 << 31
 _INDEX_RANGE = (-INDEX_LIMIT, INDEX_LIMIT)
+
+# Shared memory: 32 banks of 4-byte words, a warp of 32 threads.
+_SMEM_BANKS = 32
+_SMEM_WORD_BYTES = 4
+_WARP_THREADS = 32
+# The gaps ``_bank_spread`` tries, in packets (4, 8 and 16 banks: room for
+# 8, 4 and 2 groups of stores that many words wide), the candidate periods
+# it keeps (the shortest distances of colliding stores) and the store
+# executions x threads it simulates before it gives up.
+_SPREAD_PAD_PACKETS = (1, 2, 4)
+_SPREAD_PERIODS = 4
+_MAX_SPREAD_CELLS = 1 << 22
 
 _Number = np.ndarray | int
 
@@ -200,11 +245,14 @@ class _Symbol:
 @dataclasses.dataclass(frozen=True)
 class _Instance:
     """One execution of a store statement by every thread: the element offset
-    from the tensor's base and the mask it ran under."""
+    from the tensor's base, the mask it ran under, and the variables of the
+    counted loops around it that still hold their trip's value, with that
+    value."""
 
     site: ast.Expr
     offset: _Affine
     mask: _Mask
+    loops: tuple[tuple[str, int], ...] = ()
 
 
 def _index_axis(node: ast.AST, call: str) -> int | None:
@@ -335,6 +383,8 @@ class _Interpreter:
         self.steps = 0
         self.depth = 0
         self.position = 0
+        # The counted loops being run, outermost first: variable and trip.
+        self.loops: list[tuple[str, int]] = []
 
     # ---------------------------------------------------------------- values
 
@@ -501,6 +551,13 @@ class _Interpreter:
         converted = _cast_argument(node)
         if converted is not None:
             return self.uniform(converted)
+        if (
+            isinstance(node, ast.Call)
+            and call_path_str(node.func) == "_cute_python_mod"
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            return self.uniform(node.args[0]) and self.uniform(node.args[1])
         return _index_axis(node, "cute.arch.block_idx") is not None
 
     # ------------------------------------------------------------ statements
@@ -604,10 +661,13 @@ class _Interpreter:
             return
         assert isinstance(loop.target, ast.Name)
         self.depth += 1
+        self.loops.append((loop.target.id, 0))
         for value in trips:
             self.bind(loop.target.id, _Affine(value))
+            self.loops[-1] = (loop.target.id, value)
             for statement in loop.body:
                 self.execute(statement)
+        self.loops.pop()
         self.depth -= 1
 
     def branch(self, branch: ast.If) -> None:
@@ -655,7 +715,21 @@ class _Interpreter:
             if not isinstance(value, _Affine):
                 raise _Decline
             offset = offset.plus(value)
-        self.instances.append(_Instance(site, offset, mask))
+        # A loop variable the body assigned again (to another integer, a
+        # symbol or a value per thread), or an inner loop of the same name,
+        # no longer holds the trip the list says.
+        holding: dict[str, int] = {}
+        for name, value in self.loops:
+            holding.pop(name, None)
+            held = self.env.get(name)
+            if (
+                isinstance(held, _Affine)
+                and not held.symbols
+                and isinstance(held.const, int)
+                and held.const == value
+            ):
+                holding[name] = value
+        self.instances.append(_Instance(site, offset, mask, tuple(holding.items())))
 
 
 class _Grid:
@@ -715,6 +789,17 @@ class _Grid:
         converted = _cast_argument(node)
         if converted is not None:
             return self.eval(converted, symbol)
+        if (
+            isinstance(node, ast.Call)
+            and call_path_str(node.func) == "_cute_python_mod"
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            left = self.eval(node.args[0], symbol)
+            right = self.eval(node.args[1], symbol)
+            if left is None or right is None:
+                return None
+            return _floor_divide(left, right, ast.Mod())
         assert isinstance(node, ast.BinOp)
         left = self.eval(node.left, symbol)
         right = self.eval(node.right, symbol)
@@ -730,13 +815,25 @@ class _Grid:
 
 
 @dataclasses.dataclass(frozen=True)
+class _Spread:
+    """A gap of ``pad`` elements after every ``period`` elements of the image
+    (``_bank_spread``), and per staged store statement (by ``id``) the source
+    of ``(offset - lo) // period`` at that statement."""
+
+    period: int
+    pad: int
+    groups: Mapping[int, str]
+
+
+@dataclasses.dataclass(frozen=True)
 class _Plan:
     """What the proof found: the store statements to stage, the span they
     fill (``lo``: its first element less the CTA-uniform part ``symbols`` of
     every offset; ``length`` elements), the position in the body of the
-    first statement that holds a staged store (``first_site``), and the
+    first statement that holds a staged store (``first_site``), the
     CTA-uniform test of a CTA that stages (``guard``; none when every CTA
-    does)."""
+    does), and the image's gaps (``spread``; none when it keeps the span's
+    layout)."""
 
     staged: tuple[ast.Expr, ...]
     skipped: tuple[ast.Expr, ...]
@@ -745,10 +842,81 @@ class _Plan:
     lo: int
     length: int
     guard: tuple[tuple[tuple[tuple[str, int], ...], int | None, int | None], ...]
+    spread: _Spread | None
+
+
+def lane_pair_packets(
+    body: Sequence[ast.stmt], parameters: Collection[str]
+) -> frozenset[str] | None:
+    """What ``effect_free_call`` needs of the kernel ``body`` before it takes
+    a packed call of paired lanes, which it knows by name alone: None where
+    such a name need not be the generated module's, otherwise the names of
+    the body's loaded packets.
+
+    The names are the module's in a body the pairing takes
+    (``pair_lane_math._kernel_forms``): one that binds names by plain
+    assignments, loops and lambdas only, and in which neither a statement
+    nor one of the kernel's ``parameters`` binds a name that pass reads or
+    writes as the module's (``binds_module_name``: ``cute``, the pairs'
+    helpers, the packet loads).  The pairing makes that check ahead of its
+    own rewrite.  The two staging passes run apart from it, on the body the
+    passes between left, and the half fold makes no such check, so they
+    make it themselves: where ``_cute_exp_f32x2_parts`` is a local name for
+    ``cute.arch.lane_idx``, a call of it is no register arithmetic.  (The
+    pipeline's other condition on the pairing, a host function that has no
+    such name, needs no check here: for a kernel that fails it the pipeline
+    runs neither of the two passes, so no body holds a call of their
+    helpers.)  The packets are those of
+    ``half_extremum_folds.loaded_packets``, and none where one of them is a
+    parameter: a parameter holds the caller's value until the body binds
+    it, and so does every name bound from it meanwhile.  A lambda's
+    parameter is no packet either: it is whatever the lambda is called
+    with."""
+    statements = list(body)
+    known = frozenset(parameters)
+    if not _kernel_forms(statements, known):
+        return None
+    loaded = loaded_packets(statements)
+    if loaded & known:
+        return frozenset()
+    return loaded - {
+        node.arg
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.arg)
+    }
+
+
+def effect_free_call(call: ast.Call, packets: frozenset[str] | None) -> bool:
+    """Whether the effects proofs of this pass and of ``stage_cta_loads``
+    take ``call`` for a load or a value of its operands: a call the
+    relocation proofs call pure or a load, or a packed call that the lane
+    pairs of ``cute_pair_lane_math`` put in place of such code
+    (``pair_lane_math.PACKED_LANE_CALLS``).  The pairs run ahead of the two
+    passes and are on unless a config says otherwise, so a kernel whose
+    scalar lanes stage has to stage with paired ones.
+
+    ``packets`` is ``lane_pair_packets`` of the body that holds ``call``,
+    and no packed call is taken where it is None.  The half fold's helper is
+    taken only for a first argument among ``packets``, which is what the
+    fold gives it: the helper reads that argument lane by lane, and for a
+    tensor that is a load the proofs do not count among the kernel's reads
+    (they count the load that binds a packet)."""
+    name = call_path_str(call.func)
+    if packets is not None and name in PACKED_LANE_CALLS:
+        if name != HALF_FOLD_HELPER:
+            return True
+        if (
+            call.args
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id in packets
+        ):
+            return True
+    return _is_proven_relocatable_call(call, allow_load=True)
 
 
 def _store_sites(
-    body: Sequence[ast.stmt], tensors: Collection[str]
+    body: Sequence[ast.stmt], tensors: Collection[str], parameters: Collection[str]
 ) -> tuple[str, list[ast.Expr]]:
     """The tensor the kernel writes and its store statements (the effects
     proof of the module docstring), else ``_Decline``."""
@@ -798,6 +966,7 @@ def _store_sites(
         and not node.value.elts
     } - set(tensors)
     exempt = stores | loop_calls
+    packets = lane_pair_packets(body, parameters)
     for statement in body:
         for node in ast.walk(statement):
             if isinstance(node, ast.Call) and id(node) not in exempt:
@@ -812,9 +981,7 @@ def _store_sites(
                     continue
                 if call_path_str(node.func) in _PDL_CALLS:
                     continue
-                if is_store_call(node) or not _is_proven_relocatable_call(
-                    node, allow_load=True
-                ):
+                if is_store_call(node) or not effect_free_call(node, packets):
                     raise _Decline
             elif isinstance(node, ast.Name) and node.id == target:
                 if id(node) not in pointers:
@@ -826,6 +993,67 @@ def _store_sites(
                 if isinstance(node.value, ast.Name) and node.value.id in tensors:
                     raise _Decline
     return target, sites
+
+
+def grid_admitted(blocks: int) -> bool:
+    """Whether the staged store takes a launch grid of ``blocks`` CTAs: it
+    has a first CTA, whose stores are the image, and no more CTAs than the
+    proof evaluates the symbols for."""
+    return 0 < blocks <= _MAX_BLOCKS
+
+
+def span_layout(
+    elements: np.ndarray,
+    origins: Sequence[np.ndarray],
+    indexes: Sequence[int],
+    *,
+    itemsize: int,
+    smem_budget: int,
+) -> tuple[int, int] | None:
+    """The staged store's premises on the layout of the stored tensor and on
+    the range of the kernel's indexes: the span ``(lo, length)`` that the
+    stores of one CTA fill, or None where a premise fails.
+
+    One function for the two that ask.  The proof (``_prove``) reads the
+    arguments off a generated body; a seed that plants ``cute_staged_store``
+    (``CuteTransposedStoreSeedsHeuristic``) forms them from the tensors'
+    strides and the block it plans, before any body exists.  A layout the
+    proof declines is then one the seed declines: neither keeps a copy of
+    the other's conditions.
+
+    - ``elements``, the element offsets that the stores of one CTA write:
+      every element of one span exactly once, a whole number of 16-byte
+      packets, within ``smem_budget``;
+    - ``origins``, what a CTA adds to those offsets, as arrays of which a
+      CTA takes one entry each (the proof passes one array over its staging
+      CTAs, a seed one array per tile): every CTA's span starts on a
+      16-byte boundary of the tensor, whose base the caller proves aligned;
+    - ``indexes``, extremes of the integers the kernel forms: they and the
+      bounds of the first and the last span stay within signed 32 bits.
+    """
+    lo = int(elements.min())
+    length = int(elements.size)
+    if (
+        int(elements.max()) - lo + 1 != length
+        or np.unique(elements).size != length
+        or (length * itemsize) % PACKET_BYTES
+        or length * itemsize > smem_budget
+    ):
+        return None
+    start = lo * itemsize
+    first = last = lo
+    for origin in origins:
+        residues = np.unique((origin * itemsize) % PACKET_BYTES)
+        if residues.size != 1:
+            return None
+        start += int(residues[0])
+        first += int(origin.min())
+        last += int(origin.max())
+    if start % PACKET_BYTES:
+        return None
+    if not _in_range(np.asarray([*indexes, first, last + length]), _INDEX_RANGE):
+        return None
+    return lo, length
 
 
 def _prove(
@@ -855,13 +1083,11 @@ def _prove(
     if any(instance.offset.symbols != symbols for instance in instances):
         raise _Decline
     grid = _Grid(interpreter.symbols, constexpr_values, block_grid_dims)
+    # The extremes of the integers of the run, over the grid's CTAs.
+    indexes: list[int] = []
     for combination, (low, high) in interpreter.spans.items():
         values = grid.combination(combination)
-        if not _in_range(
-            np.asarray([int(values.min()) + low, int(values.max()) + high]),
-            _INDEX_RANGE,
-        ):
-            raise _Decline
+        indexes += [int(values.min()) + low, int(values.max()) + high]
     shape = interpreter.shape
 
     def at_first_cta(bound: _Bound) -> np.ndarray:
@@ -870,6 +1096,7 @@ def _prove(
 
     # The stores of the launch's first CTA: the image every staging CTA fills.
     offsets: list[np.ndarray] = []
+    executions: list[tuple[_Instance, np.ndarray]] = []
     staged: dict[int, ast.Expr] = {}
     # Per combination of symbols ``s``, the range ``low <= s < high`` in which
     # every mask has its truth of the first CTA.
@@ -906,19 +1133,10 @@ def _prove(
             offsets.append(
                 np.broadcast_to(np.asarray(instance.offset.const), shape)[stores]
             )
+            executions.append((instance, stores))
     if not offsets:
         raise _Decline
-    elements = np.concatenate(offsets)
-    lo = int(elements.min())
-    length = int(elements.size)
-    if (
-        int(elements.max()) - lo + 1 != length
-        or np.unique(elements).size != length
-        or (length * itemsize) % PACKET_BYTES
-        or length * itemsize > smem_budget
-    ):
-        raise _Decline
-    # The CTAs that stage, and their spans' alignment.
+    # The CTAs that stage.
     stages = np.ones(grid.shape, dtype=bool)
     for combination, (low, high) in ranges.items():
         value = grid.combination(combination)
@@ -928,9 +1146,18 @@ def _prove(
             stages = stages & (value < high)
     if not stages.flat[0]:
         raise _Decline
-    starts = (lo + grid.combination(symbols)) * itemsize
-    if np.any(starts[stages] % PACKET_BYTES):
+    # The layout: one span per CTA, on a packet at every staging CTA, and
+    # every index within range.
+    span = span_layout(
+        np.concatenate(offsets),
+        [grid.combination(symbols)[stages]],
+        indexes,
+        itemsize=itemsize,
+        smem_budget=smem_budget,
+    )
+    if span is None:
         raise _Decline
+    lo, length = span
     # The staged code computes the span's base and the staging test from the
     # symbols in the kernel's index type, product by product and sum by sum:
     # none may wrap at any CTA, nor may a threshold or an address of the
@@ -971,7 +1198,11 @@ def _prove(
         for name in used
     ):
         raise _Decline
+    spread = _bank_spread(executions, shape, lo, length, itemsize, smem_budget)
+    if spread is not None:
+        generated(length + spread.pad * ((length - 1) // spread.period))
     return _Plan(
+        spread=spread,
         staged=tuple(staged.values()),
         skipped=tuple(site for site in sites if id(site) not in staged),
         first_site=first_site,
@@ -988,6 +1219,162 @@ def _prove(
     )
 
 
+def _warp_words(positions: np.ndarray, live: np.ndarray, itemsize: int) -> np.ndarray:
+    """The shared-memory words the stores of each warp instruction go to,
+    sorted, as rows of ``_WARP_THREADS`` with -1 for a thread that does not
+    store: ``positions`` and ``live`` are ``[executions, threads]``, the
+    threads in linear order, and a row is one execution's one warp."""
+    executions, threads = positions.shape
+    warps = -(-threads // _WARP_THREADS)
+    words = np.full((executions, warps * _WARP_THREADS), -1, dtype=np.int64)
+    words[:, :threads] = np.where(live, positions * itemsize // _SMEM_WORD_BYTES, -1)
+    return np.sort(words.reshape(executions * warps, _WARP_THREADS), axis=1)
+
+
+def _bank_conflicts(words: np.ndarray) -> int:
+    """Over the rows of ``_warp_words``, the sum of the most distinct words
+    one bank is sent: the cycles shared memory takes to serve them."""
+    distinct = words >= 0
+    distinct[:, 1:] &= words[:, 1:] != words[:, :-1]
+    rows = np.broadcast_to(np.arange(words.shape[0])[:, None], words.shape)
+    counts = np.zeros((words.shape[0], _SMEM_BANKS), dtype=np.int64)
+    np.add.at(counts, (rows[distinct], words[distinct] % _SMEM_BANKS), 1)
+    return int(counts.max(axis=1).sum())
+
+
+def _colliding_distances(words: np.ndarray, itemsize: int) -> list[int]:
+    """The distances, in elements and ascending, between two different words
+    that a row of ``_warp_words`` sends to one bank next to each other:
+    multiples of the 128 bytes of the banks, whole packets."""
+    banks = np.where(words >= 0, words % _SMEM_BANKS, -1)
+    order = np.lexsort((words, banks), axis=1)
+    by_bank = np.take_along_axis(banks, order, axis=1)
+    sorted_words = np.take_along_axis(words, order, axis=1)
+    steps = sorted_words[:, 1:] - sorted_words[:, :-1]
+    same = (by_bank[:, 1:] == by_bank[:, :-1]) & (by_bank[:, 1:] >= 0) & (steps > 0)
+    return [int(step) * _SMEM_WORD_BYTES // itemsize for step in np.unique(steps[same])]
+
+
+def _group_source(
+    executions: Sequence[tuple[_Instance, np.ndarray, np.ndarray]],
+    shape: tuple[int, ...],
+) -> str | None:
+    """``group`` at one store statement as source: an integer combination
+    of the thread index, the loop variables in scope and one, equal to it
+    for every thread that stores in every execution (each ``(instance,
+    group, live)`` with arrays over the threads), or None when there is none
+    of that form."""
+    # The loop variables every execution still holds.
+    names = [
+        name
+        for name, _ in executions[0][0].loops
+        if all(name in dict(instance.loops) for instance, _, _ in executions)
+    ]
+    axes = [
+        np.broadcast_to(index, shape).reshape(-1)
+        for index in _axis_indices(cast("tuple[int, int, int]", shape[::-1]))
+    ]
+    columns: list[np.ndarray] = []
+    wanted: list[np.ndarray] = []
+    for instance, group, live in executions:
+        count = int(live.sum())
+        columns.append(
+            np.stack(
+                [
+                    np.ones(count, dtype=np.int64),
+                    *(axis[live] for axis in axes),
+                    *(
+                        np.full(count, dict(instance.loops)[name], dtype=np.int64)
+                        for name in names
+                    ),
+                ],
+                axis=1,
+            )
+        )
+        wanted.append(group[live])
+    matrix = np.concatenate(columns)
+    target = np.concatenate(wanted)
+    # Least squares, of minimum norm where the columns leave a choice (an
+    # axis of one thread is a column of zeros and gets none of it).
+    solution, *_ = np.linalg.lstsq(
+        matrix.astype(np.float64), target.astype(np.float64), rcond=None
+    )
+    coefficients = np.rint(solution).astype(np.int64)
+    # The fit only proposes: the integers must give the group exactly.
+    if not np.array_equal(matrix @ coefficients, target):
+        return None
+    labels = [
+        "",
+        *(f"cutlass.Int32(cute.arch.thread_idx()[{axis}])" for axis in range(3)),
+        *(f"cutlass.Int32({name})" for name in names),
+    ]
+    terms = [
+        f"{int(value)} * {label}" if label else str(int(value))
+        for label, value in zip(labels, coefficients, strict=True)
+        if value
+    ]
+    return " + ".join(terms) or "0"
+
+
+def _bank_spread(
+    executions: Sequence[tuple[_Instance, np.ndarray]],
+    shape: tuple[int, ...],
+    lo: int,
+    length: int,
+    itemsize: int,
+    smem_budget: int,
+) -> _Spread | None:
+    """The gaps that lower the bank conflicts of the staged stores (the
+    module docstring's Banks), or None: ``executions`` are the store
+    executions of the proof's CTA with the threads that store in each
+    (arrays of ``shape``), ``lo`` and ``length`` the span."""
+    threads = int(np.prod(shape))
+    if len(executions) * threads > _MAX_SPREAD_CELLS:
+        return None
+    width = PACKET_BYTES // itemsize
+    live = np.stack([stores.reshape(-1) for _, stores in executions])
+    positions = np.stack(
+        [
+            np.broadcast_to(np.asarray(instance.offset.const), shape).reshape(-1) - lo
+            for instance, _ in executions
+        ]
+    )
+    # A thread that does not store may hold any offset.
+    positions = np.where(live, positions, 0)
+    words = _warp_words(positions, live, itemsize)
+    conflicts = _bank_conflicts(words)
+    if conflicts == int((words >= 0).any(axis=1).sum()):
+        # One word per bank and warp instruction already.
+        return None
+    best: tuple[int, int, int, int] | None = None
+    for period in _colliding_distances(words, itemsize)[:_SPREAD_PERIODS]:
+        for packets in _SPREAD_PAD_PACKETS:
+            pad = packets * width
+            growth = pad * ((length - 1) // period)
+            if (length + growth) * itemsize > smem_budget:
+                continue
+            padded = positions + pad * (positions // period)
+            cost = _bank_conflicts(_warp_words(padded, live, itemsize))
+            candidate = (cost, growth, period, pad)
+            if cost < conflicts and (best is None or candidate < best):
+                best = candidate
+    if best is None:
+        return None
+    _, _, period, pad = best
+    by_site: dict[int, list[tuple[_Instance, np.ndarray, np.ndarray]]] = {}
+    for index, (instance, _) in enumerate(executions):
+        by_site.setdefault(id(instance.site), []).append(
+            (instance, positions[index] // period, live[index])
+        )
+    groups: dict[int, str] = {}
+    for site, entries in by_site.items():
+        source = _group_source(entries, shape)
+        if source is None:
+            return None
+        groups[site] = source
+    return _Spread(period, pad, groups)
+
+
 def _combination_source(
     symbols: Sequence[tuple[str, int]], index_type: str, constant: int = 0
 ) -> str:
@@ -1001,6 +1388,7 @@ def stage_cta_stores(
     body: list[ast.stmt],
     *,
     tensors: Mapping[str, torch.Tensor],
+    parameters: Collection[str],
     base_aligned: Callable[[torch.Tensor], bool],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
@@ -1016,7 +1404,8 @@ def stage_cta_stores(
     the module docstring hold; False, with ``body`` as it was, when one does
     not.
 
-    ``tensors`` are the kernel's tensor arguments by name, ``base_aligned``
+    ``tensors`` are the kernel's tensor arguments by name, ``parameters``
+    the names of all its parameters (``lane_pair_packets``), ``base_aligned``
     whether one's base pointer is proven a multiple of ``PACKET_BYTES``,
     ``thread_block_dims`` the proven launch shape and ``block_grid_dims`` the
     proven static block grid (each None when unproven), ``index_type`` and
@@ -1027,10 +1416,10 @@ def stage_cta_stores(
         return False
     # A grid without a CTA (an empty tensor) has no first CTA to take the
     # image from, and nothing to stage.
-    if not 0 < int(np.prod(block_grid_dims)) <= _MAX_BLOCKS:
+    if not grid_admitted(int(np.prod(block_grid_dims))):
         return False
     try:
-        tensor, sites = _store_sites(body, tensors)
+        tensor, sites = _store_sites(body, tensors, parameters)
         dtype = tensors[tensor].dtype
         if dtype not in _CUTE_VECTOR_UNROLL_CARRIER or not base_aligned(
             tensors[tensor]
@@ -1078,8 +1467,13 @@ def stage_cta_stores(
             ast.unparse(_with_static_strides(term, proven_tensor_stride_values))
             for term in terms
         )
+        gap = (
+            ""
+            if plan.spread is None
+            else f" + {index_type}({plan.spread.groups[id(site)]}) * {plan.spread.pad}"
+        )
         staged = statement_from_string(
-            f"({stage} + (({offset or 0}) - {base})).store({{value}})",
+            f"({stage} + (({offset or 0}) - {base}){gap}).store({{value}})",
             value=deep_clone(call.args[0]),
         )
         replacements[id(site)] = (
@@ -1091,9 +1485,10 @@ def stage_cta_stores(
     for statements in statement_lists(body):
         statements[:] = [replacements.get(id(stmt), stmt) for stmt in statements]
 
-    allocation = (
-        f"cute.arch.alloc_smem({element}, {plan.length}, alignment={PACKET_BYTES})"
-    )
+    image = plan.length
+    if plan.spread is not None:
+        image += plan.spread.pad * ((plan.length - 1) // plan.spread.period)
+    allocation = f"cute.arch.alloc_smem({element}, {image}, alignment={PACKET_BYTES})"
     setup = [
         f"{stage} = {allocation}",
         f"{base} = {_combination_source(plan.symbols, index_type, plan.lo)}",
@@ -1129,10 +1524,18 @@ def stage_cta_stores(
     vector = vector_type_source(width, carrier)
     for first in range(0, packets, threads):
         packet = new_var("_cta_stage_packet")
+        source = f"({tid} + {first})"
+        if plan.spread is not None:
+            # Packet ``p`` of the span sits behind the gaps of the periods
+            # before it; its index is at most the span's packets.
+            source = (
+                f"({tid} + {first} + cutlass.Int32(cutlass.Uint32({tid} + {first})"
+                f" // cutlass.Uint32({plan.spread.period // width}))"
+                f" * {plan.spread.pad // width})"
+            )
         moves = [
             statement_from_string(
-                f"{packet} = cute.arch.load("
-                f"{stage} + ({tid} + {first}) * {width}, {vector})"
+                f"{packet} = cute.arch.load({stage} + {source} * {width}, {vector})"
             ),
             statement_from_string(
                 f"cute.arch.store({tensor}.iterator + ({base} + "

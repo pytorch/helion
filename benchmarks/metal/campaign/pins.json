@@ -1,0 +1,28 @@
+{
+  "campaign": "Helion on Metal blog benchmarks: the operator suite, the mlx-lm model patterns and the TorchInductor graphs, timed with benchmarks/metal/campaign (dual GPU-clock regimes; latency, GPU time and synchronized wall time per call)",
+  "pinned_versions": {
+    "pytorch": "torch 2.16.0, release-candidate wheel from https://download.pytorch.org/whl/test/cpu: torch-2.16.0-cp314-cp314-macosx_14_0_arm64.whl, sha256 d2187bb66749b9d65c567b829badbd1188ebff1bbecdca4311c783394e765fc6",
+    "mlx": "mlx 0.32.5 + mlx-metal 0.32.5 (PyPI, released 2026-11-25)",
+    "mlx_lm": "git 2d4df8d94a80c0f9f8794e54fafee08728b04fc6 (github.com/ml-explore/mlx-lm, 2026-11-19, 'New models layout'), the code the Track 2 patterns copy and import",
+    "llama_cpp_q6k": "llama.cpp's kernel_mul_mv_q6_K_f32_impl / kernel_mul_mm as ported in ExecuTorch 8c3f75df, embedded in benchmarks/metal/ops/_llama_q6k.py (pinned by the Helion commit)",
+    "python": "3.14.10 (uv: cpython-3.14.10-macos-aarch64)",
+    "better_benchmark": "f65c998a8bcee982ccbf67b52fd9788bbae7b1bb (github.com/eellison/better-benchmark), Track 3's graphs"
+  },
+  "install": {
+    "versions": {"python": "3.14.10", "torch": "2.16.0", "mlx": "0.32.5"},
+    "python": "3.14.10",
+    "torch_wheel": "https://download.pytorch.org/whl/test/cpu/torch-2.16.0-cp314-cp314-macosx_14_0_arm64.whl",
+    "torch_wheel_sha256": "d2187bb66749b9d65c567b829badbd1188ebff1bbecdca4311c783394e765fc6",
+    "packages": [
+      "mlx==0.32.5",
+      "mlx-metal==0.32.5",
+      "mlx-lm @ git+https://github.com/ml-explore/mlx-lm@2d4df8d94a80c0f9f8794e54fafee08728b04fc6",
+      "matplotlib",
+      "pytest"
+    ]
+  },
+  "autotuning": {
+    "tracks_1_2": "HELION_AUTOTUNE_EFFORT=quick, HELION_AUTOTUNE_RANDOM_SEED=1, configs cached in HELION_CACHE_DIR by the tune phase and replayed by the time phase (a re-tune fails the cell)",
+    "track3": "6 s per kernel, 2 generations, seed 73, accuracy check on; untuned default on graphs of 3 GiB and more"
+  }
+}

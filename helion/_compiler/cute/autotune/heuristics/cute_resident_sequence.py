@@ -131,6 +131,8 @@ class CuteResidentSequenceHeuristic(AutotunerHeuristic):
         seeds = []
         for rows, threads in (
             (4, 32),
+            (1, 32),
+            (1, 64),
             (1, 128),
             (1, 256),
             (4, 64),

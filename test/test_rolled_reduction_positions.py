@@ -360,7 +360,16 @@ class TestRolledReductionPositions(TestCase):
         )
         cols = torch.arange(200, device=DEVICE)[None, :]
         torch.testing.assert_close(out, torch.where(cols == pos[:, None], -1.0, x))
-        torch.testing.assert_close(y_sums, y.sum(-1), rtol=1e-4, atol=1e-2)
+        # Each of the chunked sum's 64 lanes adds 32,768 float32 values. Its
+        # rounding error does not shrink with the sum: against the float64 sum
+        # it has a standard deviation of about 0.005 (at most 0.017 in 1,200
+        # random rows on a B200), where y.sum(-1)'s own is 0.0002. A tolerance
+        # relative to a sum near zero failed on such data; an absolute 0.05
+        # does not, while a chunk of 64 values lost or added twice changes the
+        # sum by a draw of standard deviation 8.
+        torch.testing.assert_close(
+            y_sums.double(), y.double().sum(-1), rtol=0, atol=0.05
+        )
         torch.testing.assert_close(z_sums, z.sum(-1), rtol=1e-4, atol=1e-4)
 
     def test_grid_load_beside_the_range_subscript(self) -> None:

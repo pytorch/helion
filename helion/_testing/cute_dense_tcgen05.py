@@ -891,3 +891,26 @@ def bind_split_k_gemm(
 
 def sample_search_configs(gen: ConfigGeneration, count: int) -> list[dict[str, object]]:
     return [dict(gen.unflatten(gen.random_flat()).config) for _ in range(count)]
+
+
+def require_blackwell_tcgen05_runtime() -> None:
+    """Skip unless the current CUDA device is an SM100/SM103 Blackwell GPU with
+    CUDA >= 13 and tcgen05 F16/BF16 MMA support."""
+    import pytest
+
+    from helion._compiler.cute.mma_support import get_cute_mma_support
+    from helion._testing import DEVICE
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA GPU")
+    cuda_ver = torch.version.cuda
+    if cuda_ver is None or int(cuda_ver.split(".")[0]) < 13:
+        pytest.skip("tcgen05 grouped runtime needs CUDA >= 13")
+    with torch.cuda.device(DEVICE):
+        major, minor = torch.cuda.get_device_capability(DEVICE)
+    if (major, minor) not in ((10, 0), (10, 3)):
+        pytest.skip(
+            f"tcgen05 grouped worklist requires sm_100/sm_103, got {(major, minor)}"
+        )
+    if not get_cute_mma_support().tcgen05_f16bf16:
+        pytest.skip("tcgen05 F16/BF16 MMA is not supported on this machine")

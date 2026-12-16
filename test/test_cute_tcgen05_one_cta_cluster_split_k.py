@@ -612,3 +612,37 @@ def test_thread_owned_cluster_split_relu_fp32_and_dtype_guard() -> None:
         (TypeError, ValueError, RuntimeError), match="bfloat16|BFloat16|dtype"
     ):
         compiled(a3, b3, torch.empty_like(out3, dtype=torch.float16))
+
+
+@helion.kernel(static_shapes=True)
+def _decode_fp32_cast_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n, _ = w.size()
+    out = torch.empty([m, n], dtype=w.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk].to(w.dtype), w[tn, tk].T)
+        out[tm, tn] = acc.to(w.dtype)
+    return out
+
+
+@pytest.mark.cuda
+def test_one_cta_cluster_split_k_swapped_decode_prologue_gpu() -> None:
+    """Swapped M=1 decode fp32->bf16 cast prologue runs single-launch 1-CTA
+    cluster split-K with predicated narrow-N store."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("requires Blackwell (sm_100+) GPU")
+    torch.manual_seed(0)
+    x = torch.randn((1, 1024), device=DEVICE, dtype=torch.float32) * 0.25
+    w = torch.randn((512, 1024), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    ref = x.to(torch.bfloat16) @ w.T
+    bound = _decode_fp32_cast_mm.bind((x, w))
+    skc = next(
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get("tcgen05_split_k_cluster") is True
+    )
+    torch.testing.assert_close(
+        bound.compile_config(skc)(x, w), ref, atol=5e-2, rtol=2e-2
+    )

@@ -113,7 +113,18 @@ PidTypeLiteral = Literal[
     "persistent_interleaved",
 ]
 CrossLoopPipelineLiteral = Literal["barrier", "static", "dynamic", "companion"]
-EvictionPolicyLiteral = Literal["", "first", "last"]
+_CommonEvictionPolicy = Literal["", "first", "last"]
+EvictionPolicyLiteral = Literal[
+    _CommonEvictionPolicy,
+    "streaming",
+    "l2_last",
+    "l1_l2_first",
+    "l1_l2_last",
+    "nc_l2_first",
+]
+# Keep direct list literals contextually typed even with the larger scalar union.
+_ScalarEvictionPolicy = TypeVar("_ScalarEvictionPolicy", bound=EvictionPolicyLiteral)
+_EvictionPolicyList = list[EvictionPolicyLiteral] | list[_CommonEvictionPolicy]
 LoadCacheModifierLiteral = Literal["", ".cg"]
 StoreCacheModifierLiteral = Literal["", ".cs", ".wt"]
 CuteAsyncLoadCacheLiteral = Literal["cg", "ca"]
@@ -157,7 +168,7 @@ class Config(Mapping[str, object]):
         pallas_worklist_buffer_count: list[int] | None = None,
         pallas_worklist_bucket_rows: int | None = None,
         load_eviction_policies: (
-            EvictionPolicyLiteral | list[EvictionPolicyLiteral] | None
+            _ScalarEvictionPolicy | _EvictionPolicyList | None
         ) = None,
         load_cache_modifiers: list[LoadCacheModifierLiteral] | None = None,
         store_cache_modifiers: list[StoreCacheModifierLiteral] | None = None,
@@ -227,7 +238,10 @@ class Config(Mapping[str, object]):
         advanced_controls_file: str | None = None,
         epilogue_subtile: int | None = None,
         xcd_remap: bool | None = None,
+        flatten_dot_stores: bool | None = None,
         reduction_fusion: bool | None = None,
+        transposed_dot_loads: bool | None = None,
+        reduction_splits: list[int] | None = None,
         # For user-defined properties
         **kwargs: object,
     ) -> None:
@@ -262,8 +276,11 @@ class Config(Mapping[str, object]):
                 0 (the default) runs the whole block.
             load_eviction_policies: Eviction policies for load operations. A single
                 value applies to every load; a list specifies one value per load.
-                Valid values are "", "first", and "last". CuTe also supports
-                "nc_l2_first" for proven read-only 16-byte or 32-byte packets.
+                Common values are "", "first", and "last". CuTe also supports
+                "streaming" and "l1_l2_first" (evict first at both levels),
+                "l2_last" (retain in L2), "l1_l2_last" (retain at both levels),
+                and "nc_l2_first" for eligible read-only loads. The selected
+                memory operation determines which hints it can carry.
             load_cache_modifiers: Cache modifiers for load operations ("", ".cg").
             store_cache_modifiers: Cache modifiers for store operations ("", ".cs", ".wt").
             cute_store_policy: Cache policy for proven full aligned 16-byte CuTe
@@ -370,10 +387,15 @@ class Config(Mapping[str, object]):
                 (sm_100): fewer instructions per element, at the cost of
                 the registers the second lane holds early. The results are
                 bitwise unchanged. It also folds the maxima and minima of
-                bf16 and f16 vector lanes as packed half2 words. Disabled by
-                default; offered to the autotuner for kernels with fp32 exps,
-                sigmoids, divisions or arithmetic, or bf16/f16 max or min
-                reductions, without ``fast_math`` or a matmul.
+                bf16 and f16 vector lanes as packed half2 words. It applies
+                to kernels with fp32 exps, sigmoids, divisions or
+                arithmetic, or bf16/f16 max or min reductions, without
+                ``fast_math`` or a matmul, and is on by default where it is
+                part of the kernel's autotune search space; a kernel whose
+                search space is another one (the register top-k
+                selection's) has it off unless the config sets it. It does
+                not apply under ``cute_guarded_lanes``, whose pass leaves
+                packed pairs where they are.
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them
@@ -500,10 +522,10 @@ class Config(Mapping[str, object]):
                 sign and payload bits) a NaN result is: without the selects
                 an fp32 chain over widened half-precision lanes can run in
                 half-precision instructions.  Off by default;
-                offered to the autotuner on pointwise kernels (no reduction,
-                matmul or atomic) with a load through a computed or gathered
-                coordinate or with an ``extra_mask``, and elsewhere rejected
-                (an explicit False is dropped).
+                offered to the autotuner on kernels without a matmul that
+                have a load through a computed or gathered coordinate or
+                with an ``extra_mask``, and elsewhere rejected (an explicit
+                False is dropped).
             cute_fmnmx_extrema: Lower an fp32 ``torch.maximum`` /
                 ``torch.minimum`` (and the ``relu`` and ``clamp`` beside it)
                 to the single NaN-propagating instruction the extremum
@@ -675,12 +697,19 @@ class Config(Mapping[str, object]):
                 shapes; a block with a partial tile keeps its direct stores,
                 and where the proof fails the code is the knob-off code.
                 One barrier and ``tile elements x element size`` bytes of
-                shared memory per block (at most 48 KiB).  Off by default;
+                shared memory per block, plus gaps of one to four packets
+                where the output's own layout would send a warp's stores to
+                one shared-memory bank (rows a multiple of 128 bytes apart):
+                at most 48 KiB, gaps included.  Off by default;
                 offered to the autotuner on kernels with static shapes that
                 gather a flattened tensor along one tile and store along
-                another (bf16, fp16, fp32, int16 or int32 tensors), without
-                a matmul, and elsewhere rejected (an explicit False is
-                dropped).
+                another, and on pointwise kernels that store one tensor of
+                rank 3 or more, every dim a tile's, beside a load over the
+                same tiles (the structure of a layout change such as NCHW
+                to channels-last, which the knob is for; there the
+                autotuner searches ``cute_vloop_sink`` too), for bf16, fp16,
+                fp32, int16 or int32 tensors, without a matmul, and
+                elsewhere rejected (an explicit False is dropped).
             cute_staged_load: Stage transposed loads and uncoalesced scalar
                 stores of a pointwise kernel through shared-memory images of
                 each block's footprint: for staged inputs, the block copies
@@ -1164,11 +1193,46 @@ class Config(Mapping[str, object]):
                 improve L2 locality on multi-XCD GPUs (MI300/MI350). Supported for pid_type
                 "flat", "persistent_blocked", and "persistent_interleaved"; composes with
                 ``l2_groupings``.
+            flatten_dot_stores: AMD CDNA only (Triton backend). Store a tile
+                that holds a matmul result (a dot accumulator, possibly through
+                pointwise ops) as a flat 1-D tensor, for stores with "pointer"
+                indexing; other stores keep their form. Triton's AMD backend
+                then rearranges the tile through shared memory, so that each
+                lane usually writes 16 contiguous bytes of a contiguous output,
+                instead of storing it straight from the MFMA register layout.
+                Pairs well with the ".cs" store cache modifier. Results are
+                unchanged. Defaults to False.
             reduction_fusion: When multiple independent reductions in a looped
                 (rolled) reduction read the same operand, fold them into one loop
                 with a single shared load instead of re-reading the operand per
-                reduction. Trades global-memory bandwidth for register pressure,
-                so it is autotuned. Defaults to False.
+                reduction. On Metal, and on Triton in a kernel that sets
+                ``fast_math`` (the online softmax's rescales can round a sum less
+                accurately than two loops), it also folds a max and the sum of
+                ``exp(x - max)`` over the same row (softmax, log_softmax, cross
+                entropy) into one loop with an online softmax. Trades
+                global-memory bandwidth for register pressure and arithmetic, so
+                it is autotuned. Defaults to False.
+            transposed_dot_loads: ROCm Triton only. Load a 2-D tile whose one
+                use is its transpose into ``hl.dot`` (``hl.dot(k[t, :].T, v)``)
+                in the transposed order, inside device loops, instead of
+                transposing the loaded tile, so it can be pipelined through
+                shared memory. Faster for some kernels and schedules, slower for
+                others, so it is autotuned. Defaults to False.
+            reduction_splits: ROCm Triton only. For a kernel whose one root
+                loop over one ``hl.tile`` stores a row reduction (a sum, amax
+                or amin of rows of loaded tiles, of a static length) straight
+                into a 1-D output, ``out[tile] = x[tile, :].sum(-1)``, the
+                number of programs per tile that split the reduced dim, a
+                power of two (no more than the row's elements): each reduces
+                one chunk of the row into a workspace in the reduction's
+                accumulator dtype, and the generated host code combines the
+                partials after the launch (one more launch, and one more
+                for each cast to the output's dtype). That host step adds
+                about 5.5 us of host time per call on an MI350 host, which
+                graphs hide but eager calls pay, so a split is faster for
+                few long rows. Other kernels ignore it. Defaults to 1 (no
+                split); autotuned for rows the kernel's loads read at least
+                2 MiB of, fewer than eight per compute unit.
             **kwargs: Additional user-defined configuration parameters.
         """
         self.config = {}
@@ -1257,7 +1321,10 @@ class Config(Mapping[str, object]):
             "advanced_controls_file": advanced_controls_file,
             "epilogue_subtile": epilogue_subtile,
             "xcd_remap": xcd_remap,
+            "flatten_dot_stores": flatten_dot_stores,
             "reduction_fusion": reduction_fusion,
+            "transposed_dot_loads": transposed_dot_loads,
+            "reduction_splits": reduction_splits,
         }
         for key, value in core_props.items():
             if value is not None:
@@ -1451,6 +1518,10 @@ class Config(Mapping[str, object]):
         return cast("bool", self.config.get("xcd_remap", False))
 
     @property
+    def flatten_dot_stores(self) -> bool:
+        return cast("bool", self.config.get("flatten_dot_stores", False))
+
+    @property
     def num_sm_multiplier(self) -> int:
         from ..autotuner.config_spec import DEFAULT_NUM_SM_MULTIPLIER
 
@@ -1471,6 +1542,14 @@ class Config(Mapping[str, object]):
     @property
     def reduction_fusion(self) -> bool:
         return cast("bool", self.config.get("reduction_fusion", False))
+
+    @property
+    def transposed_dot_loads(self) -> bool:
+        return cast("bool", self.config.get("transposed_dot_loads", False))
+
+    @property
+    def reduction_splits(self) -> list[int]:
+        return cast("list[int]", self.config.get("reduction_splits", []))
 
     @property
     def range_unroll_factors(self) -> list[int]:
@@ -1515,9 +1594,9 @@ class Config(Mapping[str, object]):
     @property
     def load_eviction_policies(
         self,
-    ) -> EvictionPolicyLiteral | list[EvictionPolicyLiteral]:
+    ) -> _EvictionPolicyList | EvictionPolicyLiteral:
         return cast(
-            "EvictionPolicyLiteral | list[EvictionPolicyLiteral]",
+            "_EvictionPolicyList | EvictionPolicyLiteral",
             self.config.get("load_eviction_policies", []),
         )
 

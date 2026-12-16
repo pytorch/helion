@@ -317,7 +317,9 @@ def match_cute_shifted_tile_index(
     lane coordinate is the block's own index shifted by the sum of the
     returned terms (added scalars, negated subtracted scalars; empty for a
     bare ``tile.index``).  ``None`` for anything else, including ``alpha != 1``
-    scaled adds and shifts by tensors.
+    scaled adds and shifts by tensors.  The index may be read through whole
+    re-reads (``tile.index[None, :]``, the lane coordinate of a subscript
+    whose other coordinates are index tensors; ``cute_whole_reread_source``).
     """
     terms: list[int | torch.SymInt] = []
 
@@ -328,6 +330,7 @@ def match_cute_shifted_tile_index(
 
     current = node
     while True:
+        current = cute_whole_reread_source(current)
         if not isinstance(current, Node) or current.op != "call_function":
             return None
         if current.target is tile_index:
@@ -357,6 +360,29 @@ def match_cute_shifted_tile_index(
 _CUTE_REMAINDER_TARGETS: frozenset[object] = frozenset(
     {torch.ops.aten.remainder.Scalar, operator.mod}
 )
+
+
+def cute_whole_reread_source(node: object) -> object:
+    """The index tensor that ``node`` re-reads whole, else ``node`` itself.
+
+    ``tile.index[None, :]`` reaches indexing as an unmasked ``load`` of the
+    index tensor through ``None`` and full-slice entries: every element at
+    its own position, behind added unit axes.  The source is returned behind
+    its own singleton axes and widening casts
+    (``unwrap_cute_broadcast_index``).
+    """
+    if (
+        isinstance(node, Node)
+        and node.op == "call_function"
+        and node.target is load
+        and len(node.args) >= 2
+        and (len(node.args) < 3 or node.args[2] is None)
+        and isinstance(node.args[1], (list, tuple))
+        and all(index is None or index == slice(None) for index in node.args[1])
+    ):
+        source = unwrap_cute_broadcast_index(node.args[0])
+        return source if source is not None else node
+    return node
 
 
 def cute_lane_remainder_terms(
@@ -390,21 +416,12 @@ def cute_lane_remainder_terms(
         if unwrapped is None or unwrapped.op != "call_function":
             terms.append((term, sign))
             return
-        term = unwrapped
-        if (
-            term.target is load
-            and len(term.args) >= 2
-            and (len(term.args) < 3 or term.args[2] is None)
-            and isinstance(term.args[1], (list, tuple))
-            and all(index is None or index == slice(None) for index in term.args[1])
-        ):
-            # ``tile.index[:, None]`` re-reads the index tensor whole.  Only
-            # the remainder's terms look through it: in
-            # ``unwrap_cute_broadcast_index`` it would also turn the direct
-            # iota and shifted-index sites that read such a re-read into
-            # packets, which nothing here covers.
-            source = unwrap_cute_broadcast_index(term.args[0])
-            term = source if source is not None else term
+        # ``tile.index[:, None]`` re-reads the index tensor whole.  The
+        # remainder's terms look through it here, and a lane coordinate that
+        # is such a re-read does in ``match_cute_shifted_tile_index``: in
+        # ``unwrap_cute_broadcast_index`` it would also turn the direct iota
+        # sites that read such a re-read into packets, which nothing covers.
+        term = cast("Node", cute_whole_reread_source(unwrapped))
         if term.kwargs.get("alpha", 1) != 1 or len(term.args) != 2:
             terms.append((term, sign))
             return

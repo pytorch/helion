@@ -66,15 +66,10 @@ def store_policy_reaches_a_packet(
 
     The answer is True, leaving the policy to the pass, wherever this does
     not describe the stores: a kernel with a matmul (its epilogues store
-    packets of their own), a kernel with a store under a new axis
-    (``cute_new_axis_stores``: behind the ``None`` of ``out[None, tile_m,
-    tile_n]`` the positions of the store's fact are a dim off) and a config
-    spec without store facts (no kernel filled it in).  A stride-1 dim
-    indexed by an integer has no lanes.
+    packets of their own) and a config spec without store facts (no kernel
+    filled it in).  A stride-1 dim indexed by an integer has no lanes.
     """
     if config_spec.matmul_facts:
-        return True
-    if config_spec.cute_new_axis_stores:
         return True
     stores = [fact for fact in config_spec.memory_op_facts if fact.kind == "store"]
     if not stores:

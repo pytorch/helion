@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+import pytest
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
 
@@ -13,6 +14,7 @@ from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 import helion.language as hl
 
@@ -645,6 +647,31 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
             else:
                 correct[:8, 0] = words.argmax()
             torch.testing.assert_close(backing, correct)
+
+    @pytest.mark.cpu_only
+    def test_dev_ptrs_of_another_dtype_are_refused_by_name(self):
+        """The pointers of a stack tensor are uint64, and the error for
+        another dtype names that dtype and the one that it got."""
+
+        @helion.kernel(autotune_effort="none")
+        def load_rows(template: torch.Tensor, pointers: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(template)
+            for tile in hl.tile(template.size(0)):
+                out[tile] = hl.stacktensor_like(template, pointers[0])[tile]
+            return out
+
+        template = torch.empty(64)
+        with cpu_render_target():
+            for dtype in (torch.int64, torch.float64):
+                with (
+                    self.subTest(dtype=dtype),
+                    self.assertRaisesRegex(
+                        helion.exc.StackTensorDevPtrDtype,
+                        rf"dev_ptr tensor of dtype uint64\. Got: {dtype}",
+                    ),
+                ):
+                    load_rows.bind((template, torch.zeros(1, dtype=dtype)))
+            load_rows.bind((template, torch.zeros(1, dtype=torch.uint64)))
 
     def test_stack_load_across_explicit_barrier(self):
         @helion.kernel
@@ -1490,6 +1517,92 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(
             torch.stack(tensor_list), torch.where(keep > 0, x, -1.0)
         )
+
+    @onlyBackends(["cute"])
+    def test_stack_store_function(self):
+        """``hl.store`` to a stack tensor is the assignment of the test
+        above, where the backend takes the call
+        (``Backend.takes_stack_tensor_store_calls``)."""
+
+        @helion.kernel
+        def stack_store_kernel(
+            x: torch.Tensor,
+            dev_ptrs: torch.Tensor,
+            example_tensor: torch.Tensor,
+        ) -> None:
+            N = x.size(0)
+            hl.specialize(dev_ptrs.size(0))
+
+            for tile in hl.tile(N, block_size=4):
+                ptr_tile = dev_ptrs[:]
+                tensors = hl.stacktensor_like(example_tensor, ptr_tile)
+                x_tile = x[tile]
+                hl.store(tensors, [tile], x_tile[None, :])
+
+        tensor_list = [
+            torch.empty(15, device=DEVICE, dtype=torch.bfloat16) for _ in range(3)
+        ]
+        tensor_ptrs = torch.as_tensor(
+            [p.data_ptr() for p in tensor_list], device=DEVICE, dtype=torch.uint64
+        )
+
+        x = torch.randn(15, device=DEVICE, dtype=torch.bfloat16)
+        code, result = code_and_output(
+            stack_store_kernel, (x, tensor_ptrs, tensor_list[0])
+        )
+
+        for tensor in tensor_list:
+            torch.testing.assert_close(tensor, x)
+
+    def test_stack_store_augmented(self):
+        """``tensors[tile] += v`` stores what its plain assignment stores,
+        and neither writes outside its tensors: each tensor is a window of
+        a larger buffer."""
+
+        @helion.kernel
+        def augmented(
+            x: torch.Tensor,
+            dev_ptrs: torch.Tensor,
+            example_tensor: torch.Tensor,
+        ) -> None:
+            N = x.size(0)
+            hl.specialize(dev_ptrs.size(0))
+
+            for tile in hl.tile(N, block_size=4):
+                tensors = hl.stacktensor_like(example_tensor, dev_ptrs[:])
+                tensors[tile] += x[tile][None, :]
+
+        @helion.kernel
+        def plain(
+            x: torch.Tensor,
+            dev_ptrs: torch.Tensor,
+            example_tensor: torch.Tensor,
+        ) -> None:
+            N = x.size(0)
+            hl.specialize(dev_ptrs.size(0))
+
+            for tile in hl.tile(N, block_size=4):
+                tensors = hl.stacktensor_like(example_tensor, dev_ptrs[:])
+                tensors[tile] = tensors[tile] + x[tile][None, :]
+
+        x = torch.randn(15, device=DEVICE)
+        start = torch.arange(15.0, device=DEVICE)
+        stored = []
+        for kernel in (plain, augmented):
+            buffers = [torch.full((31,), -7.0, device=DEVICE) for _ in range(3)]
+            windows = [buffer[8:23] for buffer in buffers]
+            for i, window in enumerate(windows):
+                window.copy_(start + i)
+            pointers = torch.as_tensor(
+                [w.data_ptr() for w in windows], device=DEVICE, dtype=torch.uint64
+            )
+            code_and_output(kernel, (x, pointers, windows[0]))
+            for i, (buffer, window) in enumerate(zip(buffers, windows, strict=True)):
+                torch.testing.assert_close(window, start + i + x)
+                self.assertTrue(bool((buffer[:8] == -7.0).all()))
+                self.assertTrue(bool((buffer[23:] == -7.0).all()))
+            stored.append(torch.stack(windows))
+        torch.testing.assert_close(stored[0], stored[1], rtol=0, atol=0)
 
     def test_stack_store_scatter(self):
         @helion.kernel

@@ -32,7 +32,7 @@ ROOT_ORDER = (
     "radix_selection",
     "requested_computed_fragment",
     "nvfp4_attention_sm120",
-    "bf16_kv_attention_sm120",
+    "bf16_kv_attention",
     "block_scaled",
     "topk",
     "register_region",
@@ -44,6 +44,7 @@ ROOT_ORDER = (
     "split_single_token_rank1",
     "fixed_token_rank1",
     "warp_mma_gemm",
+    "simt_gemv",
     "attention_flash",
     "computed_fragment",
 )
@@ -56,6 +57,7 @@ GENERATOR_ORDER = (
     "flat_grouped_native",
     "bounded_cache",
     "split_k_cluster",
+    "ragged_k_sm100",
     "ragged_k_gemm",
     "companion_pipeline",
     "split_k_workspace",
@@ -82,7 +84,7 @@ class TestRootEmitterRegistry(unittest.TestCase):
             for value in vars(emitters).values()
             if isinstance(value, PlannedRootEmitter)
         ]
-        self.assertEqual(len(planned), 15)
+        self.assertEqual(len(planned), 16)
         for emitter in planned:
             self.assertIsNone(getattr(state.root_plans, emitter.slot), emitter.name)
             self.assertTrue(callable(emitters._entry(emitter.module, emitter.entry)))
@@ -236,8 +238,14 @@ class TestRootEmitterRegistry(unittest.TestCase):
             )
         )
 
-    def test_other_backends_register_nothing(self) -> None:
+    def test_triton_registers_only_its_own_generator(self) -> None:
         backend = TritonBackend()
         self.assertEqual(backend.root_emitters(), ())
-        self.assertEqual(backend.kernel_generators(), ())
+        # Triton's one generator declines a ``reduction_splits`` split under
+        # Inductor's transforms (``triton/reduction_split.py``); none of
+        # CuTe's generators reaches its registry.
+        self.assertEqual(
+            [generator.name for generator in backend.kernel_generators()],
+            ["unsplit_reduction_under_transforms"],
+        )
         self.assertEqual(backend.retry_policy().signals, ())

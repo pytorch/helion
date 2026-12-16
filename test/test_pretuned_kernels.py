@@ -45,12 +45,14 @@ from helion._testing import PRETUNED_KERNELS_DIR
 from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import is_cuda
+from helion._testing import is_rocm
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfCute
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
+from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessGluon
 from helion._testing import slowIfBackends
 import helion.language as hl
@@ -2728,8 +2730,11 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.timeout(600)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_qwen3_30b_a3b_moe(self):
-        if not is_cuda() or torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("qwen3_30b_a3b_moe is pretuned for NVIDIA SM100.")
+        cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+        if not ((is_cuda() and cap == (10, 0)) or (is_rocm() and cap == (9, 5))):
+            self.skipTest(
+                "qwen3_30b_a3b_moe is pretuned for NVIDIA SM100 and AMD gfx950."
+            )
         # The FP32 reference needs no vLLM; only main()'s baseline does.
         _import_pretuned_kernel_module("qwen3_30b_a3b_moe").correctness_check()
 
@@ -2905,6 +2910,14 @@ class TestPretunedKernelsCorrectness(TestCase):
         module = _import_pretuned_kernel_module("mxfp8_gemm")
         module.correctness_check()
 
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute("mxfp4_gemm is pinned to backend='triton'")
+    def test_mxfp4_gemm(self):
+        if not is_rocm() or torch.cuda.get_device_capability() != (9, 5):
+            self.skipTest("mxfp4_gemm is pretuned for AMD gfx950.")
+        _import_pretuned_kernel_module("mxfp4_gemm").correctness_check()
+
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_deepseek_v3_moe_nvfp4(self):
@@ -2918,6 +2931,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_llama32_1b_verify_layer_bf16(self):
         # The FP32 PyTorch reference needs no vLLM.
@@ -2928,6 +2942,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_qwen3_verify_layer_bf16(self):
         module = _import_pretuned_kernel_module("qwen3_verify_layer_bf16")
@@ -2937,6 +2952,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_deepseek_v3_moe_nvfp4_verify(self):
         module = _import_pretuned_kernel_module("deepseek_v3_moe_nvfp4_verify")
@@ -2969,6 +2985,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_decode_layer(self):
         self._run_gpt_oss_check("gpt_oss_decode_layer")
@@ -2976,6 +2993,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_verify_layer(self):
         self._run_gpt_oss_check("gpt_oss_verify_layer")
@@ -2983,6 +3001,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_kda_mtp_verify(self):
         # T=8 only; the FP32 PyTorch reference needs no SGLang.

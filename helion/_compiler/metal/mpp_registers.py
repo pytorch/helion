@@ -653,15 +653,10 @@ def _nibble_group(group: MppGroup) -> bool:
     )
 
 
-def _register_op(
-    group: MppGroup, plan: MppPlan, block_m: int, block_n: int, k: int
-) -> tuple[Atom, tuple[str, str]] | None:
-    """The op and each side's kind (:class:`RegisterRun`) of the group's
-    register run over a ``block_m`` x ``block_n`` tile and a K tile of ``k``
-    on one SIMD group, or None (:func:`register_run_spec`)."""
-    if plan.registers is None:
-        return None
-    if (
+def _register_group(group: MppGroup) -> bool:
+    """Whether the group's op may take a register run at some tile: one the
+    tile doesn't decide for :func:`_register_op`."""
+    return not (
         group.fold is not None
         or group.product is not None
         or group.batch_block is not None
@@ -673,7 +668,32 @@ def _register_op(
         # the cooperative op: register runs over them are untested.
         or group.lhs.dtype != group.rhs.dtype
         or _nibble_group(group)
-    ):
+    )
+
+
+def takes_register_runs(group: MppGroup, plan: MppPlan, graphs: Graphs) -> bool:
+    """Whether the group's op takes a register run at a tile whose views
+    fit their offsets and whose op fits an atom (:func:`_register_op`): an
+    op that may, with every operand a view or one a lane recomputes
+    (:func:`register_operand_sides`), at least one the latter.  The few-row
+    fragment seeds' MPP twins read it over every group
+    (``MetalKernelFacts.register_runs``)."""
+    if not _register_group(group):
+        return False
+    sides = register_operand_sides(group, plan, graphs)
+    return bool(sides) and all(
+        operand.view is not None or side in sides
+        for side, operand in enumerate((group.lhs, group.rhs))
+    )
+
+
+def _register_op(
+    group: MppGroup, plan: MppPlan, block_m: int, block_n: int, k: int
+) -> tuple[Atom, tuple[str, str]] | None:
+    """The op and each side's kind (:class:`RegisterRun`) of the group's
+    register run over a ``block_m`` x ``block_n`` tile and a K tile of ``k``
+    on one SIMD group, or None (:func:`register_run_spec`)."""
+    if plan.registers is None or not _register_group(group):
         return None
     kinds: list[str] = []
     for operand, tile in ((group.lhs, (block_m, k)), (group.rhs, (k, block_n))):
@@ -849,18 +869,22 @@ def _dest_slots(atom: Atom, on_gpu: bool) -> int:
     return len(layout(atom, on_gpu).dest[0])
 
 
-def check_register_operands(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
-    """Mark the group's computed operands a lane can recompute at any
-    element, over its M or N block and K (``OperandRecomputable``), from
-    no load of a tensor the kernel writes (which a lane would re-run at the
-    op, after a write the Scalar load preceded): staged at the op from the
-    Scalar layout, not from another group's elements nor hoisted.  An
-    operand widened from a view of a tensor the kernel writes isn't marked,
-    so it stays staged: the op would read the view at the op."""
+def register_operand_sides(group: MppGroup, plan: MppPlan, graphs: Graphs) -> list[int]:
+    """The sides (0 the lhs, 1 the rhs) of the group's computed operands a
+    lane can recompute at any element, over its M or N block and K
+    (``OperandRecomputable``), from no load of a tensor the kernel writes
+    (which a lane would re-run at the op, after a write the Scalar load
+    preceded): staged at the op from the Scalar layout, not from another
+    group's elements nor hoisted.  An operand widened from a view of a
+    tensor the kernel writes isn't one, so it stays staged: the op would
+    read the view at the op."""
     _, lhs, rhs = matmul_operands(group.matmul)
-    for operand, node, block in (
-        (group.lhs, lhs, group.m_block),
-        (group.rhs, rhs, group.n_block),
+    sides: list[int] = []
+    for side, (operand, node, block) in enumerate(
+        (
+            (group.lhs, lhs, group.m_block),
+            (group.rhs, rhs, group.n_block),
+        )
     ):
         if (
             not operand.staged
@@ -875,7 +899,15 @@ def check_register_operands(group: MppGroup, plan: MppPlan, graphs: Graphs) -> N
         loads = [ld for ld in recomputable.nodes(node) if ld.target is load]
         if any(storage_key(ld) in plan.written for ld in loads):
             continue
-        operand.registers = True
+        sides.append(side)
+    return sides
+
+
+def check_register_operands(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
+    """Mark the group's computed operands a lane can recompute at any
+    element (:func:`register_operand_sides`)."""
+    for side in register_operand_sides(group, plan, graphs):
+        (group.lhs, group.rhs)[side].registers = True
 
 
 def register_operand_key(

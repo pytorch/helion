@@ -196,6 +196,9 @@ class MmaDagSeed:
     loads: str = MMA_DAG_LOADS_TMA
     slot_release: str = MMA_DAG_SLOT_RELEASE_BARRIER
     unroll: int = 1
+    # The root grid's fixed dims run first in the flat program id
+    # (``fixed_first_orders``).
+    fixed_first: bool = False
 
     @property
     def tile(self) -> Tile:
@@ -210,6 +213,30 @@ class MmaDagSeed:
             and self.exchange == other.exchange
             and self.pass_warps == other.pass_warps
         )
+
+
+def fixed_first_orders(
+    facts: CuteMmaDagFacts, spec: ConfigSpec
+) -> list[list[int]] | None:
+    """``loop_orders`` with every root grid's dims of fixed extent ahead of
+    its dims of runtime extent (the first dim of an order is the one a flat
+    program id runs through first), for a program whose launch keeps the
+    configured order (``CuteMmaDagFacts.owner_only``: one tile per CTA).
+    None where that is the default order."""
+    if not facts.owner_only:
+        return None
+    root = facts.root_grid_blocks()
+    dynamic = {axis.block_id for axis in facts.axes if axis.dynamic}
+    orders = []
+    changed = False
+    for item in spec.loop_orders:
+        default = item._fill_missing()
+        order = default
+        if set(item.block_ids) <= root:
+            order = sorted(default, key=lambda at: item.block_ids[at] in dynamic)
+        changed = changed or order != default
+        orders.append(order)
+    return orders if changed else None
 
 
 def wide_epilogue_rows(facts: CuteMmaDagFacts, sizes: Mapping[int, object]) -> bool:
@@ -280,6 +307,7 @@ class MmaDagSeedPlanner:
         self.hinted_twin(ranked)
         self.occupancy_twin(ranked)
         self.lane_twins(ranked)
+        self.order_twins(ranked)
         return ranked
 
     def tile_seeds(self) -> tuple[list[MmaDagSeed], list[MmaDagSeed]]:
@@ -328,8 +356,16 @@ class MmaDagSeedPlanner:
             MmaDagSeed(MMA_DAG_WARP, sizes, warps, stages, exchange)
             for sizes, warps, stages, exchange in mma_dag_seed_variants(facts, ladder)
         ]
+        # ... and the programs with a loop the lookahead runs ahead
+        # (``region_ahead_loops``: an online softmax, whose scores and
+        # weights are two dots an iteration): paged attention at 4 x 2048
+        # 0.343 ms against the warp mode's 0.594, the dense loop under a
+        # key limit 0.136 against 0.284.
         tensor_memory_first = facts.tcgen05 is not None and (
-            not facts.tcgen05.regions or facts.tcgen05.tf32 or streaming_regions(facts)
+            not facts.tcgen05.regions
+            or facts.tcgen05.tf32
+            or streaming_regions(facts)
+            or bool(facts.tcgen05.ahead_loops)
         )
         if (
             tensor_memory_first
@@ -593,6 +629,24 @@ class MmaDagSeedPlanner:
             )
             at += 1
 
+    def order_twins(self, ranked: list[MmaDagSeed]) -> None:
+        """The other order of the root grid's dims in the flat program id
+        (``loop_orders``), where the launch keeps it: the first seed of
+        each mode again with the fixed dims first, right behind it.  The
+        order is the order CTAs start in: with the KV heads first, the
+        heads of a paged-attention query tile start together, and a long
+        decode's chains at the launch's start (the example's mixed batch at
+        [32, 4, 4], B200: 0.143 -> 0.116 ms; 64 decodes beside two
+        prefills 0.362 -> 0.332); a batch of equal prefills reads 1-3 %
+        better with the sequences first (4 x 2048: 0.278 against 0.285)."""
+        if fixed_first_orders(self.facts, self.spec) is None:
+            return
+        firsts: dict[str, int] = {}
+        for at, seed in enumerate(ranked):
+            firsts.setdefault(seed.mode, at)
+        for at in sorted(firsts.values(), reverse=True):
+            ranked.insert(at + 1, dataclasses.replace(ranked[at], fixed_first=True))
+
     def lookahead_twins(self, ranked: list[MmaDagSeed], top: MmaDagSeed) -> None:
         """The lookahead schedule (``cute_mma_dag_lookahead='on'``: the
         loop's dot one iteration ahead of its epilogue, on a doubled slot):
@@ -601,7 +655,41 @@ class MmaDagSeedPlanner:
         epilogue) and three where the tile runs one CTA per SM
         (``tcgen05_lookahead_stages``: nothing else overlaps the refill)."""
         facts = self.facts
-        if facts.tcgen05 is None or facts.tcgen05.lookahead_loop < 0:
+        if facts.tcgen05 is None:
+            return
+        if facts.tcgen05.lookahead_loop < 0:
+            # The other schedule of the knob (``region_ahead_loops``: the
+            # leading dot issued with the previous iteration's last batch,
+            # one commit an iteration instead of two) leads its tiles: every
+            # tensor-memory seed runs it where the tile admits it (paged
+            # attention 2-6 % ahead of program order on every workload),
+            # program order right behind.
+            if not facts.tcgen05.ahead_loops:
+                return
+            for at in reversed(range(len(ranked))):
+                seed = ranked[at]
+                if seed.mode != MMA_DAG_TCGEN05 or seed.lookahead is not None:
+                    continue
+                stages = max(seed.stages, 2)
+                if (
+                    mma_dag_config_reason(
+                        facts,
+                        seed.sizes,
+                        seed.warps,
+                        stages,
+                        MMA_DAG_TCGEN05,
+                        epilogue=seed.epilogue or MMA_DAG_EPILOGUE_ROW,
+                        lookahead=MMA_DAG_LOOKAHEAD_ON,
+                    )
+                    is not None
+                ):
+                    continue
+                ranked.insert(
+                    at,
+                    dataclasses.replace(
+                        seed, stages=stages, lookahead=MMA_DAG_LOOKAHEAD_ON
+                    ),
+                )
             return
         subjects = {
             self.index(ranked, top),
@@ -958,6 +1046,10 @@ class MmaDagSeedPlanner:
                 MMA_DAG_LOADS_KEY: seed.loads,
                 MMA_DAG_DERIVED_KEY: seed.derived,
             }
+            if seed.fixed_first:
+                orders = fixed_first_orders(facts, spec)
+                assert orders is not None
+                config["loop_orders"] = orders
             if seed.slot_release != MMA_DAG_SLOT_RELEASE_BARRIER:
                 config[MMA_DAG_SLOT_RELEASE_KEY] = seed.slot_release
             if seed.unroll != 1:
@@ -1004,6 +1096,35 @@ class MmaDagSeedPlanner:
                         )
                     continue
             seeds.append(Config.from_dict(config))
+        if (
+            spec.cute_mma_dag_chain_groups is not None
+            and facts.tcgen05 is not None
+            and facts.tcgen05.vertical_chain is not None
+        ):
+            from .cute_mma_dag import MMA_DAG_CHAIN_GROUPS_KEY
+            from .cute_mma_dag import MMA_DAG_EPILOGUE_CHAIN
+            from .cute_mma_dag_tcgen05_vertical import vertical_chain_seed_tuples
+
+            for vc_sizes, vc_stages, vc_groups in vertical_chain_seed_tuples(facts):
+                vc_block_sizes = list(default_sizes)
+                for block_id in block_ids:
+                    if block_id in vc_sizes:
+                        vc_block_sizes[spec.block_sizes.block_id_to_index(block_id)] = (
+                            vc_sizes[block_id]
+                        )
+                vc_cfg: dict[str, object] = {
+                    "block_sizes": vc_block_sizes,
+                    MMA_DAG_KEY: MMA_DAG_TCGEN05,
+                    MMA_DAG_WARPS_KEY: 4,
+                    MMA_DAG_STAGES_KEY: vc_stages,
+                    MMA_DAG_STORE_KEY: MMA_DAG_STORE_STAGED,
+                    MMA_DAG_EPILOGUE_KEY: MMA_DAG_EPILOGUE_CHAIN,
+                    MMA_DAG_CHAIN_GROUPS_KEY: vc_groups,
+                    "pid_type": "flat",
+                }
+                if spec.supports_config_key("cute_pdl"):
+                    vc_cfg["cute_pdl"] = True
+                seeds.append(Config.from_dict(vc_cfg))
         attention = facts.attention
         if attention is not None and spec.supports_config_key(self.occupancy_key):
             from .paged_attention_config import paged_attention_config_reason

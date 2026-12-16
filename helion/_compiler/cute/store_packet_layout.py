@@ -24,6 +24,7 @@ from ...language._tracing_ops import _for_loop
 from ...language.memory_ops import store
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
+from ..utils import fact_subscripts
 from .flat_gather_lane import base_aligned_for_seed
 from .memory_ops import tensor_proven_base_alignment
 from .packet_store_policy import POLICY_PACKET_BYTES
@@ -191,27 +192,9 @@ def sliced_store_dims(device_ir: DeviceIR) -> frozenset[tuple[str, int]]:
     sliced: dict[tuple[str, int], bool] = {}
     for name, tensor, index in _named_stores(device_ir):
         # The subscripts a fact counts (``memory_op_facts``).
-        subscripts = [
-            subscript
-            for position, subscript in enumerate(index)
-            if not isinstance(subscript, int) and position < tensor.ndim
-        ]
-        for position, subscript in enumerate(subscripts):
+        for position, (_dim, subscript) in enumerate(
+            fact_subscripts(tensor.ndim, index)
+        ):
             key = (name, position)
             sliced[key] = sliced.get(key, True) and isinstance(subscript, slice)
     return frozenset(key for key, is_slice in sliced.items() if is_slice)
-
-
-def new_axis_stores(device_ir: DeviceIR) -> bool:
-    """Whether a store of the kernel has a ``None`` subscript (``out[None,
-    tile_m, tile_n] = ...``), which takes a position of the index and no dim
-    of the tensor.  ``memory_op_facts`` counts a store's subscripts along
-    its index, so behind a ``None`` the positions of the fact
-    (``subscript_block_ids``, ``subscript_strides``) are a dim off, and the
-    row tile reads as the tile of the stride-1 dim: the facts of such a
-    kernel do not say whose lanes a flush holds."""
-    return any(
-        subscript is None
-        for _tensor, index in _stores(device_ir)
-        for subscript in index
-    )

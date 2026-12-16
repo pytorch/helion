@@ -58,4 +58,5 @@ def with_binding_state(env: _Env) -> _Env:
         for name in _READERS:
             vars(env)[name] = getattr(CompileEnvironment, name).__get__(env)
     stub._binds_outer_trace_inputs = False
+    stub._binds_inductor_lowering = False
     return env

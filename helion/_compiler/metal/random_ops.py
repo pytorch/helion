@@ -38,10 +38,12 @@ inline float {PHILOX_UNIFORM}(long seed, long counter) {{
     uint c = 0u, d = 0u;
     constexpr uint A = 0x{PHILOX_ROUND_A:08x}u, B = 0x{PHILOX_ROUND_B:08x}u;
     for (uint round = 0; round < {PHILOX_ROUNDS}u; ++round) {{
-        const uint next_a = metal::mulhi(c, B) ^ b ^ k0;
-        const uint next_c = metal::mulhi(a, A) ^ d ^ k1;
-        b = c * B;
-        d = a * A;
+        const ulong product_c = static_cast<ulong>(c) * B;
+        const ulong product_a = static_cast<ulong>(a) * A;
+        const uint next_a = static_cast<uint>(product_c >> 32) ^ b ^ k0;
+        const uint next_c = static_cast<uint>(product_a >> 32) ^ d ^ k1;
+        b = static_cast<uint>(product_c);
+        d = static_cast<uint>(product_a);
         a = next_a;
         c = next_c;
         k0 += 0x{PHILOX_KEY_A:08x}u;
@@ -105,7 +107,8 @@ def rewrite_explicit_rand(graph: torch.fx.Graph) -> None:
         seed = _value(node.args[1])
         if not (
             (type(seed) is int and -(1 << 63) <= seed < (1 << 63))
-            # A kernel's int argument, which binds as a ``long``.
+            # A SymInt (a kernel's int argument, a size under dynamic
+            # shapes), which binds as a ``long``.
             or isinstance(seed, torch.SymInt)
             or (
                 isinstance(seed, torch.Tensor)

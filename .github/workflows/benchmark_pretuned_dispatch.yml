@@ -5,7 +5,7 @@ name: Benchmark Pretuned Dispatch
 # for the pretuned-kernel suite: it fans out via benchmark_pretuned.yml and
 # triggers the docs deploy, which rebuilds the dashboard's Pretuned tab from
 # uploaded artifacts. The nightly cron lives in benchmark_pretuned_nightly.yml,
-# which dispatches this workflow with run_h100/run_b200 set.
+# which selects the NVIDIA benchmark runners below.
 
 on:
   workflow_dispatch:
@@ -20,6 +20,11 @@ on:
         required: false
         type: boolean
         default: true
+      run_gb300:
+        description: 'Run pretuned benchmarks on GB300'
+        required: false
+        type: boolean
+        default: false
       kernels:
         description: 'Comma-separated list of kernels to run (empty = all)'
         required: false
@@ -31,6 +36,7 @@ on:
         type: string
         default: ""
 
+# The dashboard identifies failed platform jobs by their run-<alias> id.
 jobs:
   run-h100:
     if: ${{ github.event.inputs.run_h100 == 'true' }}
@@ -64,9 +70,25 @@ jobs:
       kernels: ${{ github.event.inputs.kernels || '' }}
       env-vars: ${{ github.event.inputs.env_vars || '' }}
 
+  run-gb300:
+    if: ${{ github.event.inputs.run_gb300 == 'true' }}
+    uses: ./.github/workflows/benchmark_pretuned.yml
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      runner: nv-l-arm64grace-16-200-gb300
+      python-version: "3.12"
+      image: nvidia/cuda:13.1.0-devel-ubuntu24.04
+      runtime-version: cu130
+      container-options: --gpus all
+      alias: gb300
+      kernels: ${{ github.event.inputs.kernels || '' }}
+      env-vars: ${{ github.event.inputs.env_vars || '' }}
+
   trigger-docs-deploy:
     if: always()
-    needs: [run-h100, run-b200]
+    needs: [run-h100, run-b200, run-gb300]
     runs-on: ubuntu-latest
     permissions:
       actions: write

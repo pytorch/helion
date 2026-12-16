@@ -24,6 +24,7 @@ import ast
 PACKET_FLUSH_L2_EVICT_LAST = {
     "_cute_store_u16_vec": "_cute_store_u16x8_l2_evict_last",
     "_cute_store_u32_vec": "_cute_store_u32x4_l2_evict_last",
+    "_cute_store_u64_vec": "_cute_store_u64_vec_l2_evict_last",
     "_cute_store_fp8e4m3fn_vec": "_cute_store_fp8e4m3fn_vec_l2_evict_last",
     "_cute_store_fp8e5m2_vec": "_cute_store_fp8e5m2_vec_l2_evict_last",
     "_cute_store_u8_vec": "_cute_store_u8_vec_l2_evict_last",
@@ -32,6 +33,7 @@ PACKET_FLUSH_L2_EVICT_LAST = {
 PACKET_FLUSH_STREAMING = {
     "_cute_store_u16_vec": "_cute_store_u16x8_streaming",
     "_cute_store_u32_vec": "_cute_store_u32x4_streaming",
+    "_cute_store_u64_vec": "_cute_store_u64_vec_streaming",
     "_cute_store_fp8e4m3fn_vec": "_cute_store_fp8e4m3fn_vec_streaming",
     "_cute_store_fp8e5m2_vec": "_cute_store_fp8e5m2_vec_streaming",
     "_cute_store_u8_vec": "_cute_store_u8_vec_streaming",

@@ -31,6 +31,7 @@ from .lane_loops.split import _validate_owned_lane_carry_schedule
 from .lane_loops.split import _validate_renamed_lane_carries
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
 _PROTECTED_GLOBALS = {
@@ -68,6 +69,7 @@ def resolve_pruned_lane_owners(
     *,
     physical_fallbacks: dict[str, tuple[int, int, str]] | None = None,
     uniform_names: set[str] | None = None,
+    rename_groups: Mapping[str, str] | None = None,
 ) -> None:
     """Use a concrete reshape lane only after its synthetic loop was pruned.
 
@@ -123,7 +125,11 @@ def resolve_pruned_lane_owners(
         visit(statement, ())
     if physical_fallbacks:
         _resolve_physical_reductions(
-            body, physical_fallbacks, live_names, uniform_names or set()
+            body,
+            physical_fallbacks,
+            live_names,
+            uniform_names or set(),
+            rename_groups or {},
         )
 
 
@@ -132,12 +138,16 @@ def _resolve_physical_reductions(
     proofs: dict[str, tuple[int, int, str]],
     live_names: set[str],
     uniform_names: set[str],
+    rename_groups: Mapping[str, str],
 ) -> None:
     """Finish a hardware-only reduction at its original, uniformly reached site.
 
     Nothing is hoisted from a branch or moved across a loop. Unknown control
     flow, nonuniform predicates/bounds, and live synthetic coordinates retain
     the marker for the existing strict owner validator to reject.
+
+    A name is one spelling of its variable (``rename_groups``): a statement
+    that leaves a name unproven leaves every spelling of it unproven.
     """
     if any(
         isinstance(node, (ast.Return, ast.Break, ast.Continue, ast.Try, ast.While))
@@ -191,8 +201,12 @@ def _resolve_physical_reductions(
                             marker.finalize_expr(reduced), mode="eval"
                         ).body
             writes = set(ReadWrites.from_ast(stmt).writes)
+            written = {rename_groups.get(name, name) for name in writes}
+            unwritten = {
+                name for name in names if rename_groups.get(name, name) not in written
+            }
             if isinstance(stmt, ast.For):
-                child_names = names - writes
+                child_names = set(unwritten)
                 loop_uniform = (
                     uniform(stmt.iter, names)
                     and isinstance(stmt.target, ast.Name)
@@ -202,11 +216,11 @@ def _resolve_physical_reductions(
                     assert isinstance(stmt.target, ast.Name)
                     child_names.add(stmt.target.id)
                 visit(stmt.body, child_names, complete and loop_uniform)
-                visit(stmt.orelse, names - writes, False)
+                visit(stmt.orelse, set(unwritten), False)
             elif isinstance(stmt, ast.If):
                 branch_uniform = uniform(stmt.test, names)
-                visit(stmt.body, names - writes, complete and branch_uniform)
-                visit(stmt.orelse, names - writes, complete and branch_uniform)
+                visit(stmt.body, set(unwritten), complete and branch_uniform)
+                visit(stmt.orelse, set(unwritten), complete and branch_uniform)
             elif (
                 isinstance(stmt, ast.Assign)
                 and all(isinstance(target, ast.Name) for target in stmt.targets)
@@ -214,7 +228,7 @@ def _resolve_physical_reductions(
             ):
                 names.update(writes)
                 continue
-            names.difference_update(writes)
+            names.intersection_update(unwritten)
 
     visit(body, set(uniform_names), True)
 
@@ -296,7 +310,7 @@ def normalize_nested_lane_reductions(
                 )
             else:
                 result.append(statement)
-            _update_proven_uniform_names(statement, uniform)
+            _update_proven_uniform_names(statement, uniform, rename_groups)
             _update_thread_axis_names(statement, thread_axes)
             _update_scalar_definitions(statement, definitions)
         return result

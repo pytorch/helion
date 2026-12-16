@@ -6,6 +6,7 @@ import unittest
 import pytest
 import sympy
 import torch
+from torch._inductor import config
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.common import IndentedBuffer
@@ -435,6 +436,121 @@ class TestSpanSubscript(TestCase):
             unknown,
         )
 
+    @z0_axis
+    def test_non_innermost_unit_stride_span_and_declines(self):
+        # Sliding-window gather over [4096, 192, 7] tiles where tile_y (192
+        # bf16 = 384B, a multiple of 16B) has unit stride and tile_z + tile_x
+        # selects the span: reads the [4096, 192] view as [span, tile_y] and
+        # load() permutes back to [tile_z, tile_y, tile_x].
+        sizes = {"z0_": 4096, "y": 192, "x": 7}
+        index = lambda z0_, y, x: (-576) + y + 192 * x + 192 * z0_  # noqa: E731
+        found, stores = self.span(sizes, index, 4096 * 192)
+        assert found is not None
+        self.assertEqual(found[:3], ([4096, 192], [192, 1], 0))
+        self.assertEqual(
+            found[3],
+            ["(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1])", "tile_y"],
+        )
+        self.assertEqual(found[4], ("tile_z", "tile_x", "tile_y"))
+        # Stores keep the flat index rather than emitting a permuted view.
+        self.assertEqual(len(stores[0]), 1)
+        self.assertEqual(stores[0], stores[1])
+
+        # load() permutes the loaded tile back to kernel axis order and aligns
+        # an extra_mask over (tile_z, tile_x) to (tile_z, tile_x, 1).
+        layout = FixedLayout(
+            torch.device("cuda"), torch.bfloat16, [4096, 192], [192, 1]
+        )
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        graph.name_to_buffer["buf0"] = InputBuffer(name="buf0", layout=layout)
+        mask_zx = CSEVariable(
+            "m_zx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_x")
+        )
+        mask_zyx = CSEVariable(
+            "m_zyx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_y", "tile_x")
+        )
+        interpreter = SimpleNamespace(current_node=None)
+        with (
+            V.set_graph_handler(graph),
+            V.set_interpreter_handler(interpreter),
+            graph.set_current_device(layout.device),
+        ):
+            features = SIMDKernelFeatures(
+                [], sympy.Integer(4096 * 192 * 7), sympy.Integer(1)
+            )
+            kernel = HelionKernel(sizes, features=features)
+            z, y, x = (kernel.symbols[axis] for axis in ("z0_", "y", "x"))
+            expr = (-576) + y + 192 * x + 192 * z
+            with V.set_kernel_handler(kernel):
+                kernel.load_masks.append(mask_zx)
+                res_ok = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+                # A mask that mixes tile_y and tile_x declines the permuted view.
+                kernel.load_masks.append(mask_zyx)
+                res_flat = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+        self.assertEqual(res_ok.shape, ("tile_z", "tile_y", "tile_x"))
+        self.assertEqual(res_flat.shape, ("tile_z", "tile_y", "tile_x"))
+        lines = kernel.compute.getvalue().splitlines()
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y],"
+            " extra_mask=m_zx.reshape([tile_z, tile_x, 1])).permute(0, 2, 1)",
+            lines[0],
+        )
+        self.assertNotIn(".permute(", lines[1])
+
+        # Reduction axes in `axes` decline non-innermost span views.
+        found_r, _ = self.span(
+            {"y": 192, "r0_": 7},
+            lambda y, r0_: y + 192 * r0_,
+            192 * 7,
+            persistent=True,
+        )
+        self.assertIsNone(found_r)
+
+    @z0_axis
+    def test_sliding_window_unfold_non_innermost_span_end_to_end(self):
+        def fn(x):
+            b, seq, chan, win = 16, 256, 192, 7
+            pad = (win - 1) // 2
+            unsq = x.view(b, seq, chan).permute(0, 2, 1).contiguous().unsqueeze(-1)
+            padded = torch.ops.aten.constant_pad_nd.default(unsq, [0, 0, pad, pad], 0.0)
+            i_l = torch.ops.prims.iota.default(
+                seq,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(0)
+            i_k = torch.ops.prims.iota.default(
+                win,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(-1)
+            idx = (i_l + i_k).unsqueeze(-1).unsqueeze(-1)
+            zero = torch.ops.aten.full.default(
+                [1, 1], 0, dtype=torch.int64, layout=torch.strided, device=x.device
+            )
+            gathered = torch.ops.aten.index.Tensor(padded, [None, None, idx, zero])
+            return (
+                gathered.permute(0, 1, 2, 4, 3, 5)
+                .view(b, chan * win, seq)
+                .permute(0, 2, 1)
+                .view(b, seq, chan, win)
+                .contiguous()
+            )
+
+        (source,) = helion_sources(fn, cuda_tensor(4096, 192), backend="triton")
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y]",
+            source,
+        )
+        self.assertIn(".permute(0, 2, 1)", source)
+
 
 @z0_axis
 class TestAxisSplit(TestCase):
@@ -444,11 +560,21 @@ class TestAxisSplit(TestCase):
     which those indices are affine; where one divided axis cannot be split,
     none is."""
 
-    def split(self, sizes, *indices, loads=(), cuts=(), then=None, itemsize=4):
+    def split(
+        self,
+        sizes,
+        *indices,
+        loads=(),
+        cuts=(),
+        then=None,
+        itemsize=4,
+        load_bounds=None,
+    ):
         """The splits axis_splits() takes after the kernel over `sizes` saw
         the stores' `indices` and the `loads`' (note_unit_strides(),
         note_axis_divisors()), of tensors of `itemsize` bytes, with `cuts`
-        axes that segments cut; and `then` over the tile indices once
+        axes that segments cut and optional `load_bounds` passed as masked
+        extents to load divisor checks; and `then` over the tile indices once
         split_axes() took them."""
         graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
         with V.set_graph_handler(graph):
@@ -461,13 +587,23 @@ class TestAxisSplit(TestCase):
             )
             for axis in cuts:
                 kernel.axis_cuts[axis] = OrderedSet([1])
+            bounds = (
+                {axis: sympy.Integer(bound) for axis, bound in load_bounds.items()}
+                if load_bounds is not None
+                else None
+            )
             with V.set_kernel_handler(kernel):
                 for index, output in [
                     *((index, True) for index in indices),
                     *((index, False) for index in loads),
                 ]:
                     kernel.note_unit_strides(index(**kernel.symbols), itemsize)
-                    kernel.note_axis_divisors(index(**kernel.symbols), output)
+                    kernel.note_axis_divisors(
+                        index(**kernel.symbols),
+                        output,
+                        itemsize,
+                        None if output else bounds,
+                    )
                 found = kernel.axis_splits()
                 if not found or then is None:
                     return found, None
@@ -628,18 +764,18 @@ class TestAxisSplit(TestCase):
         )
         self.assertEqual(self.split({"z0_": 64, **sizes}, many)[0], [])
 
-    def test_loads_alone_do_not_split(self):
+    def test_unpaired_or_non_contiguous_loads_do_not_split(self):
         # A broadcast copy of [2048, 12, 257] to [8, 256, 12, 257] (G02's
-        # sum_7ba9dcb96142_39dafa96): the load reads in0[x + 257*(z % 256)],
-        # the store is a tile store. Split, only the load would turn into a
-        # tile, and the graph's other kernels drew slower configs (x0.944 of
-        # its helion time); a store's index must divide the axis.
+        # sum_7ba9dcb96142_39dafa96): the load reads in0[x + 257*(z % 256)]
+        # (no z // 256 and stride 257), while the store is a tile store.
+        # Unpaired or non-contiguous load-only divisions stay unsplit.
         sizes = {"z0_": 2048, "y": 12, "x": 257}
         load = lambda z0_, y, x: x + 257 * ModularIndexing(z0_, 1, 256)  # noqa: E731
         store = lambda z0_, y, x: x + 257 * y + 3084 * z0_  # noqa: E731
         self.assertEqual(self.split(sizes, store, loads=[load])[0], [])
-        # Two loads dividing y of 768 by 256 (a Longformer band copy), with
-        # tile stores: no split either.
+        # A Longformer band copy whose load divides y of 768 by 256 with
+        # non-contiguous remainder stride 2052 (neither 1 nor extent(x)=513):
+        # no split either.
 
         def band(y, x):
             return x + 513 * FloorDiv(y, 256) + 2052 * ModularIndexing(y, 1, 256)
@@ -650,6 +786,184 @@ class TestAxisSplit(TestCase):
         )
         # The same division in a store splits.
         self.assertEqual(self.split(sizes, load, loads=[store])[0], [("z0_", [256])])
+
+    def test_paired_contiguous_load_splits(self):
+        # A reshaped permute-copy or masked slice-scatter load whose remainder
+        # is contiguous (stride `step == 1`, or `step` equal to a unit-stride
+        # innermost axis's extent or masked bound) with contiguous byte span
+        # `K * step * itemsize` filling whole 16-byte packets splits its axis
+        # even when the store is a tile store:
+        # 1) load in0[(z % 16) + 16*x + 1024*(z // 16) + 16384*y] (bf16).
+        sizes = {"z0_": 256, "y": 512, "x": 64}
+        store = lambda z0_, y, x: x + 64 * y + 32768 * z0_  # noqa: E731
+        load = lambda z0_, y, x: (  # noqa: E731
+            ModularIndexing(z0_, 1, 16) + 16 * x + 1024 * FloorDiv(z0_, 16) + 16384 * y
+        )
+        found, split = self.split(sizes, store, loads=[load], then=load, itemsize=2)
+        self.assertEqual(found, [("z0_", [16])])
+        self.assertEqual(
+            split,
+            (
+                "1024*w + 16*x + 16384*y + z",
+                ("w_", "z0_", "y", "x"),
+                [16, 16, 512, 64],
+            ),
+        )
+        # 2) load in0[x + 128*(z % 128) + 16384*y + 262144*(z // 128)] (bf16):
+        # remainder stride equals extent(x) == 128 while x has unit stride.
+        sizes2 = {"z0_": 4096, "y": 16, "x": 128}
+        store2 = lambda z0_, y, x: x + 128 * y + 2048 * z0_  # noqa: E731
+        load2 = lambda z0_, y, x: (  # noqa: E731
+            x
+            + 128 * ModularIndexing(z0_, 1, 128)
+            + 16384 * y
+            + 262144 * FloorDiv(z0_, 128)
+        )
+        found2, split2 = self.split(
+            sizes2, store2, loads=[load2], then=load2, itemsize=2
+        )
+        self.assertEqual(found2, [("z0_", [128])])
+        self.assertEqual(
+            split2,
+            (
+                "262144*w + x + 16384*y + 128*z",
+                ("w_", "z0_", "y", "x"),
+                [32, 128, 16, 128],
+            ),
+        )
+        # 3) A paired load whose remainder is smaller than a 16-byte packet
+        # (2 bf16 = 4 bytes at unit stride) does not split.
+        load_small = lambda z0_, y, x: (  # noqa: E731
+            ModularIndexing(z0_, 1, 2) + 2 * x + 128 * FloorDiv(z0_, 2) + 16384 * y
+        )
+        self.assertEqual(
+            self.split(sizes, store, loads=[load_small], itemsize=2)[0], []
+        )
+        # 4) An outer paired load above a unit-stride innermost axis whose own
+        # remainder K*itemsize is not a multiple of 16 bytes (K=12 bf16 = 24B)
+        # still splits when its contiguous byte span K*step*itemsize fills
+        # whole 16-byte packets (12*64*2 = 1536B).
+        sizes3 = {"z0_": 384, "y": 512, "x": 64}
+        store3 = lambda z0_, y, x: x + 64 * y + 32768 * z0_  # noqa: E731
+        load3 = lambda z0_, y, x: (  # noqa: E731
+            x + 64 * ModularIndexing(z0_, 1, 12) + 768 * y + 393216 * FloorDiv(z0_, 12)
+        )
+        found3, split3 = self.split(
+            sizes3, store3, loads=[load3], then=load3, itemsize=2
+        )
+        self.assertEqual(found3, [("z0_", [12])])
+        self.assertEqual(
+            split3,
+            (
+                "393216*w + x + 768*y + 64*z",
+                ("w_", "z0_", "y", "x"),
+                [32, 12, 512, 64],
+            ),
+        )
+        # 5) A masked slice-scatter load whose remainder stride equals the
+        # masked innermost bound (36 < extent 40) splits when `load_bounds`
+        # supplies that bound (4*36*2 = 288B % 16 == 0), and stays unsplit
+        # without the bound (stride 36 != extent 40).
+        sizes4 = {"z0_": 2048, "y": 256, "x": 40}
+        store4 = lambda z0_, y, x: x + 40 * y + 10240 * z0_  # noqa: E731
+        load4 = lambda z0_, y, x: (  # noqa: E731
+            x + 36 * ModularIndexing(z0_, 1, 4) + 144 * y + 36864 * FloorDiv(z0_, 4)
+        )
+        self.assertEqual(self.split(sizes4, store4, loads=[load4], itemsize=2)[0], [])
+        found4, split4 = self.split(
+            sizes4,
+            store4,
+            loads=[load4],
+            then=load4,
+            itemsize=2,
+            load_bounds={"x": 36},
+        )
+        self.assertEqual(found4, [("z0_", [4])])
+        self.assertEqual(
+            split4,
+            (
+                "36864*w + x + 144*y + 36*z",
+                ("w_", "z0_", "y", "x"),
+                [512, 4, 256, 40],
+            ),
+        )
+        # 6) An outer paired load whose combined byte span K*step*itemsize is
+        # still not a multiple of 16 bytes (3*3*2 = 18B) does not split.
+        sizes5 = {"z0_": 12, "y": 16, "x": 3}
+        store5 = lambda z0_, y, x: x + 3 * y + 48 * z0_  # noqa: E731
+        load5 = lambda z0_, y, x: (  # noqa: E731
+            x + 3 * ModularIndexing(z0_, 1, 3) + 9 * y + 144 * FloorDiv(z0_, 3)
+        )
+        self.assertEqual(self.split(sizes5, store5, loads=[load5], itemsize=2)[0], [])
+
+    def test_permute_copy_load_splits_axis_end_to_end(self):
+        # End-to-end Inductor codegen check: a 4D permute-copy whose load
+        # divides tile_z into paired quotient/contiguous-remainder terms splits
+        # into a 4-axis view loop with no // or % in the emitted Helion source.
+        def permute_copy(x):
+            return x.permute(1, 3, 0, 2).clone(memory_format=torch.contiguous_format)
+
+        sources = helion_sources(
+            permute_copy, cuda_tensor(32, 16, 64, 16, dtype=torch.bfloat16)
+        )
+        self.assertTrue(
+            any(
+                "for tile_w, tile_z, tile_y, tile_x in hl.tile([16, 16, 32, 64]):"
+                in source
+                and "in0[tile_w, tile_z, tile_y, tile_x]" in source
+                and "//" not in source
+                and "%" not in source
+                for source in sources
+            )
+        )
+
+        # Outer head-permute [B, S, H, D] -> [B, H, S, D] with H=12, D=64
+        # (H*itemsize = 24B not a multiple of 16B, H*D*itemsize = 1536B is):
+        # splits tile_z into [32, 12] so in0 becomes a direct 4D view.
+        def head_permute(x):
+            return (
+                x.view(32, 512, 12, 64)
+                .permute(0, 2, 1, 3)
+                .clone(memory_format=torch.contiguous_format)
+            )
+
+        head_sources = helion_sources(
+            head_permute, cuda_tensor(16384, 768, dtype=torch.bfloat16)
+        )
+        self.assertTrue(
+            any(
+                "for tile_w, tile_z, tile_y, tile_x in hl.tile([32, 12, 512, 64]):"
+                in source
+                and "in0[tile_w, tile_z, tile_y, tile_x]" in source
+                and "//" not in source
+                and "%" not in source
+                for source in head_sources
+            )
+        )
+
+        # Masked slice_scatter of a 4D head-permute [B, S, 4, 36] into
+        # [B, 4, S, 40]: remainder stride 36 equals the masked tile_x bound,
+        # splitting tile_z into [512, 4] for a masked 4D strided load.
+        def permute_slice_scatter(x, dst):
+            p = x.view(512, 256, 4, 36).permute(0, 2, 1, 3)
+            return torch.ops.aten.slice_scatter.default(dst, p, -1, 0, 36)
+
+        scatter_sources = helion_sources(
+            permute_slice_scatter,
+            cuda_tensor(131072, 144, dtype=torch.bfloat16),
+            cuda_tensor(512, 4, 256, 40, dtype=torch.bfloat16),
+        )
+        self.assertTrue(
+            any(
+                "for tile_w, tile_z, tile_y, tile_x in hl.tile([512, 4, 256, 40]):"
+                in source
+                and "hl.load(in0, [tile_w, tile_z, tile_y, tile_x], extra_mask="
+                in source
+                and "//" not in source
+                and "%" not in source
+                for source in scatter_sources
+            )
+        )
 
 
 class TestSegmentLoopView(TestCase):
@@ -1104,6 +1418,119 @@ class TestUnrollRuns(TestCase):
         self.assertIn("tmp14 = tmp9.reshape([tile_y, 1])", source)
         self.assertIn("2352*(hl.arange(rdim) // 49)", source)
         self.assertNotIn("tile_q", source)
+
+
+class TestGatherSubscript(TestCase):
+    def test_gather_subscript_for_atomic_add(self):
+        # An embedding-backward atomic_add into [V, E] at tile_x + E * tmp
+        # uses gather_subscript() to keep the trailing tile axis structured so
+        # backends can vectorize along E:
+        #     hl.atomic_add(out0, [tmp..., tile_x], ...)
+        # Without gather_subscript(), store() linearized the address to
+        # tile_x.index + E * tmp.reshape([tile_y, 1]), forcing scalar atomics.
+        def scatter_2d(idx, grad):
+            out = torch.zeros(64, 128, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources = helion_sources(
+                scatter_2d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256, 128),
+            )
+        (atomic_src,) = [s for s in sources if "hl.atomic_add" in s]
+        self.assertRegex(atomic_src, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
+        self.assertNotIn("128*tmp", atomic_src)
+
+        # A 1-D indirect atomic_add has no trailing tile axis and stays flat.
+        def scatter_1d(idx, grad):
+            out = torch.zeros(64, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources_1d = helion_sources(
+                scatter_1d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256),
+            )
+        (atomic_1d,) = [s for s in sources_1d if "hl.atomic_add" in s]
+        self.assertRegex(atomic_1d, r"hl\.atomic_add\(out0, \[tmp\d+\],")
+
+
+@z0_axis
+class TestNaturalTilingGrouping(TestCase):
+    def test_rotary_with_transposed_output_keeps_both_stores_affine(self):
+        # Partial rotary over [128, 16, 256] with a broadcast [128, 1, 32]
+        # table, pair-swap on [:64], and a transposed [16, 256, 128] output.
+        # Distinct-byte weighting and exact grouping with the 16-byte inner
+        # tie-break choose [128, 16, 256] so both outputs stay affine tiles:
+        #     for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):
+        #         out0[tile_z, tile_y, tile_x] = ...
+        #         out1[tile_z, tile_y, tile_x] = ...
+        # Without this, greedy pairwise joining with full-space weights on
+        # broadcast loads and repeated index expressions joined (128, 16) first
+        # into [2048, 128, 2], scattering out1 and capping tile_x at 2.
+        def rotary_transpose(q, k, cos, sin):
+            q4 = q.view(128, 16, 256)
+            k4 = k.view(128, 16, 256)
+            cos2 = (
+                cos.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            sin2 = (
+                sin.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            q_rot, q_pass = q4[:, :, :64], q4[:, :, 64:]
+            k_rot, k_pass = k4[:, :, :64], k4[:, :, 64:]
+            q_pair = torch.stack((-q_rot[..., 1::2], q_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            k_pair = torch.stack((-k_rot[..., 1::2], k_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            q_out = torch.cat((q_rot * cos2 + q_pair * sin2, q_pass), dim=-1)
+            k_out = torch.cat((k_rot * cos2 + k_pair * sin2, k_pass), dim=-1)
+            return q_out, k_out.permute(1, 2, 0).contiguous()
+
+        sources = helion_sources(
+            rotary_transpose,
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+        )
+        (rope_src,) = [s for s in sources if "out1[" in s]
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):", rope_src
+        )
+        self.assertIn("out0[tile_z, tile_y, tile_x] =", rope_src)
+        self.assertIn("out1[tile_z, tile_y, tile_x] =", rope_src)
+
+    def test_innermost_unit_stride_broadcast_stays_affine(self):
+        # Channels-last [128, 14, 14, 672] reading a padded [128, 17, 17, 672]
+        # slice alongside 1-D per-channel [672] weights: joining the inner
+        # (14, 672) pair into 9408 would break the unit-stride [672] loads
+        # into scalar `in[tile_x.index % 672]` gathers across every element.
+        # Paying full-space cost when joining into the innermost pointwise dim
+        # breaks a unit-stride access keeps [1792, 14, 672] so the [672] loads
+        # stay affine `in[tile_x]` while the padded input still loads
+        # contiguously along `tile_x`.
+        def padded_channels_last_affine(padded, w0, w1, w2):
+            cropped = padded[:, 1:15, 1:15, :]
+            return (cropped * w0 + w1) * w2
+
+        sources = helion_sources(
+            padded_channels_last_affine,
+            cuda_tensor(128, 17, 17, 672, dtype=torch.bfloat16),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([1792, 14, 672]):", sources[0]
+        )
+        self.assertIn("in1[tile_x]", sources[0])
+        self.assertNotIn("% 672", sources[0])
 
 
 if __name__ == "__main__":

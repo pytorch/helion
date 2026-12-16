@@ -1,4 +1,4 @@
-"""Seed policy on declared CPU metadata; no binding or generated-code fixture."""
+"""Seed policy on declared CPU metadata plus real-DeviceIR chain-admission checks."""
 
 from __future__ import annotations
 
@@ -14,12 +14,16 @@ import pytest
 import sympy
 import torch
 
+import helion
 from helion._compiler.cute.autotune.heuristics.cute_register_chain import (
     CuteRegisterChainHeuristic,
 )
 from helion._compiler.cute.autotune.search_surface import enable_cute_proven_bounds
 from helion._compiler.cute.backend import CuteBackend
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_mma_dag_stored import rope_pair_qk
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
@@ -34,11 +38,11 @@ from helion.autotuner.config_spec import MatmulFact
 from helion.autotuner.config_spec import NumThreadsSpec
 from helion.autotuner.config_spec import ResolvedMatmulFact
 from helion.autotuner.config_spec import RootGridFact
+import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
-    import helion
     from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.device_ir import DeviceIR
 
@@ -169,6 +173,12 @@ class TestCuteRegisterChainSeeds(unittest.TestCase):
         self.seed_hint = stack.enter_context(
             patch(
                 "helion._compiler.cute.collective_matmul.has_collective_native_seed_candidate",
+                return_value=True,
+            )
+        )
+        self.chain_hint = stack.enter_context(
+            patch(
+                "helion._compiler.cute.collective_matmul.has_register_chain_seed_candidate",
                 return_value=True,
             )
         )
@@ -389,6 +399,64 @@ class TestCuteRegisterChainSeeds(unittest.TestCase):
         )
         self.assertEqual(spec.default_config(), default)
         self.assertEqual([seed.config for seed in seeds], original)
+
+
+def _sequential_chain_kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty((m, n), dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        acc = acc * 0.5
+        for tile_k2 in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k2], b[tile_k2, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+class TestCuteRegisterChainRealDeviceIR(unittest.TestCase):
+    def test_real_device_ir_sequential_chain_admitted_and_shared_k_loop_rejected(
+        self,
+    ) -> None:
+        bf = torch.bfloat16
+        with cpu_target():
+            a = torch.empty((32, 32), dtype=bf)
+            b = torch.empty((32, 32), dtype=bf)
+            seq_kernel = helion.kernel(
+                _sequential_chain_kernel, backend="cute", static_shapes=False
+            )
+            bound_seq = cpu_bind(seq_kernel, (a, b))
+            self.assertIn(
+                "input_tensor_metadata",
+                CuteRegisterChainHeuristic.register_facts(
+                    bound_seq.env, bound_seq.host_function.device_ir
+                ),
+            )
+            self.assertTrue(
+                any(
+                    seed.config.get("cute_register_chain") == _MODE
+                    for seed in bound_seq.config_spec.compiler_seed_configs
+                )
+            )
+
+            # Two contractions inside one K-loop fail _mma_loop_is_exclusive:
+            # emit zero register-chain seeds.
+            q = torch.empty((1, 128, 2, 64), dtype=bf)
+            cos = torch.empty((128, 32), dtype=bf)
+            sin = torch.empty((128, 32), dtype=bf)
+            kt = torch.empty((2, 64, 128), dtype=bf)
+            rope_kernel = helion.kernel(
+                rope_pair_qk, backend="cute", static_shapes=True
+            )
+            bound_rope = cpu_bind(rope_kernel, (q, cos, sin, kt))
+            self.assertFalse(
+                any(
+                    seed.config.get("cute_register_chain") == _MODE
+                    for seed in bound_rope.config_spec.compiler_seed_configs
+                )
+            )
 
 
 if __name__ == "__main__":

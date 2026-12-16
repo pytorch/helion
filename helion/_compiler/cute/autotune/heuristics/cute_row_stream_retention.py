@@ -182,7 +182,8 @@ def row_stream_retention_seed_configs(
     it) is no carrier, and neither is a row held in registers in a kernel
     whose memory accesses may need an order across threads (a workspace row
     written before the reduction and read after it), which the code
-    generator refuses (``ConfigSpec.cute_register_lane_rows``): the twins
+    generator refuses in most forms (``ConfigSpec.cute_register_lane_rows``
+    fails closed and names them all): the twins
     then go to the rolled rows behind it.  The twins name ``cute_wide_packet_hints``, so a
     retained 32-byte packet renders its hint wherever the twin is rendered;
     the search sets the knob on every config it decodes.  Whether a carrier

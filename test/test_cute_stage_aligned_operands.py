@@ -10,7 +10,9 @@ rendered host prologue; no GPU is used.
 from __future__ import annotations
 
 import ast
+import inspect
 import os
+import sys
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -23,6 +25,9 @@ from test.test_cute_tcgen05_ordinary_exploration import _ordinary_gemm
 
 import helion
 from helion._compiler.cute.mma_support import get_cute_mma_support
+from helion._compiler.cute.stage_aligned_operands import _collect_tensor_leaves
+from helion._compiler.cute.stage_aligned_operands import _has_non_benign_global_tensor
+from helion._compiler.cute.stage_aligned_operands import _has_unchecked_host_call
 from helion._compiler.cute.stage_aligned_operands import _needs_staging
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
@@ -407,6 +412,519 @@ def test_setting_disables_the_pass() -> None:
     assert "cute_stage_unaligned_operands=False" in bound.format_kernel_decorator(
         bound.config_spec.default_config(), bound.settings
     )
+
+
+def test_misaligned_bound_base_is_staged_and_cache_separated() -> None:
+    # A 16-byte-stride slice starting 2 bytes off a 16-byte boundary
+    # (storage[:, 1:1025]) has aligned static strides (1032, 1) and a zero
+    # fake storage offset, so only the concrete bound pointer reveals the
+    # misalignment. Staging must activate for the misaligned view, stay off
+    # for the aligned view of the identical shape/strides, and separate both
+    # bindings in the kernel cache in either call order.
+    storage = torch.empty((256, 1032), dtype=torch.bfloat16, device=CPU_DEVICE)
+    a_aligned = storage[:, :1024]
+    a_misaligned = storage[:, 1:1025]
+    b = torch.empty((1024, 256), dtype=torch.bfloat16, device=CPU_DEVICE)
+    assert a_aligned.data_ptr() % 16 == 0
+    assert a_misaligned.data_ptr() % 16 == 2
+    assert a_aligned.shape == a_misaligned.shape
+    assert a_aligned.stride() == a_misaligned.stride()
+
+    # Misaligned-base K-major A beside N-major B is handled directly in
+    # hardware by the boundary-masked ``tma_shifted`` prologue (no DRAM copy)
+    # while remaining cache-separated from the aligned view in either order.
+    bound_mis_a = _bind(_ordinary_gemm, a_misaligned, b)
+    assert _staging_statements(bound_mis_a) == []
+    assert bound_mis_a.config_spec.tcgen05.prologue_raw_mode == "tma_shifted"
+    ka1 = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+    ba1_al = ka1.bind((a_aligned, b))
+    ba1_mis = ka1.bind((a_misaligned, b))
+    assert ba1_al is not ba1_mis
+    assert ba1_al.config_spec.tcgen05.prologue_active is False
+    assert ba1_mis.config_spec.tcgen05.prologue_raw_mode == "tma_shifted"
+
+    # Misaligned-base B has no shifted-TMA path: staging activates for the
+    # misaligned view, stays off for the aligned view of identical shape/strides,
+    # and separates both bindings in the kernel cache in either call order.
+    a_al = torch.empty((256, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b_storage = torch.empty((1024, 264), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b_aligned = b_storage[:, :256]
+    b_misaligned = b_storage[:, 1:257]
+    assert b_aligned.data_ptr() % 16 == 0
+    assert b_misaligned.data_ptr() % 16 == 2
+    assert b_aligned.shape == b_misaligned.shape
+    assert b_aligned.stride() == b_misaligned.stride()
+
+    bound_mis = _bind(_ordinary_gemm, a_al, b_misaligned)
+    assert _staging_statements(bound_mis) == [
+        "b = torch.constant_pad_nd(b, [0, 64])[:, :256]"
+    ]
+    code_mis = bound_mis.to_code(bound_mis.config_spec.default_config())
+    assert "_helion_stage_copy_0_" in code_mis
+    assert "constant_pad_nd" not in code_mis
+    assert "if sc_col + sc_j <" not in code_mis
+
+    # Both binding orders on the same kernel must produce distinct bindings.
+    k1 = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+    b1_al = k1.bind((a_al, b_aligned))
+    b1_mis = k1.bind((a_al, b_misaligned))
+    assert b1_al is not b1_mis
+    assert _staging_statements(b1_al) == []
+    assert _staging_statements(b1_mis) == [
+        "b = torch.constant_pad_nd(b, [0, 64])[:, :256]"
+    ]
+
+    k2 = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+    b2_mis = k2.bind((a_al, b_misaligned))
+    b2_al = k2.bind((a_al, b_aligned))
+    assert b2_mis is not b2_al
+    assert _staging_statements(b2_mis) == [
+        "b = torch.constant_pad_nd(b, [0, 64])[:, :256]"
+    ]
+    assert _staging_statements(b2_al) == []
+
+
+def test_small_inner_stride_copy_kernel_admitted_and_large_stride_rejected() -> None:
+    # Inner strides up to 16 bytes (1..8 for bf16) emit the generated copy
+    # kernel with ``sc_col * S`` / ``sc_j * S`` addressing; larger inner
+    # strides (e.g. stride 9 = 18 bytes) fall back to ``constant_pad_nd``.
+    b = torch.empty((1024, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+    for inner_stride in (2, 3, 4, 8):
+        storage = torch.empty(
+            (512, 1024 * inner_stride), dtype=torch.bfloat16, device=CPU_DEVICE
+        )
+        a = storage[:, ::inner_stride]
+        bound = _bind(_ordinary_gemm, a, b)
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "_helion_stage_copy_0_" in code
+        assert "constant_pad_nd" not in code
+        assert f"sc_col * {inner_stride}" in code
+        assert f"sc_j * {inner_stride}" in code
+
+    storage_big = torch.empty((512, 1024 * 9), dtype=torch.bfloat16, device=CPU_DEVICE)
+    a_big = storage_big[:, ::9]
+    bound_big = _bind(_ordinary_gemm, a_big, b)
+    code_big = bound_big.to_code(bound_big.config_spec.default_config())
+    assert "_helion_stage_copy_0_" not in code_big
+    assert "constant_pad_nd" in code_big
+
+
+def _gemm_with_mutable_arg(
+    a: torch.Tensor, b: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    other.fill_(1)
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_mutable_container_arg(
+    a: torch.Tensor, b: torch.Tensor, others: list[torch.Tensor]
+) -> torch.Tensor:
+    others[0].fill_(1)
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+_GLOBAL_WRITE_TARGET: torch.Tensor | None = None
+_GLOBAL_WRITE_LIST: list[torch.Tensor] = []
+_GLOBAL_WRITE_STATE = sys.modules[__name__]
+
+
+def _gemm_with_global_write(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    assert _GLOBAL_WRITE_TARGET is not None
+    _GLOBAL_WRITE_TARGET.fill_(1)
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_global_list_write(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    _GLOBAL_WRITE_LIST[0].fill_(1)
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_module_attr_write(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    _GLOBAL_WRITE_STATE._GLOBAL_WRITE_TARGET.fill_(1)
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def test_overlapping_mutable_argument_disables_staging() -> None:
+    # A host-body write through another argument (direct or inside a container)
+    # sharing ``a``'s storage must not be hidden behind a staging copy inserted
+    # at ``host.body[:0]``; when ``other`` is disjoint, staging activates and
+    # registers the alias guard so a later overlapping call with identical
+    # shape, strides, and 32-byte pointer residue misses the cache and stays
+    # unstaged (and vice versa).
+    storage = torch.empty((512, 1032), dtype=torch.bfloat16, device=CPU_DEVICE)
+    a = storage[:, 1:1025]
+    b = torch.empty((1024, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+    alias = a.view_as(a)
+    disjoint_storage = torch.empty((512, 1048), dtype=torch.bfloat16, device=CPU_DEVICE)
+    # Match alias's exact 32-byte pointer residue and (1032, 1) stride so only
+    # the alias guard separates the two bindings.
+    residue_delta = ((alias.data_ptr() - disjoint_storage.data_ptr()) % 32) // 2
+    disjoint = disjoint_storage.as_strided((512, 1024), (1032, 1), residue_delta)
+    assert disjoint.shape == alias.shape
+    assert disjoint.stride() == alias.stride()
+    assert disjoint.data_ptr() % 32 == alias.data_ptr() % 32
+
+    k1 = helion.kernel(_gemm_with_mutable_arg, backend="cute", static_shapes=True)
+    b_disjoint = k1.bind((a, b, disjoint))
+    assert _staging_statements(b_disjoint) == [
+        "a = torch.constant_pad_nd(a, [0, 64])[:, :1024]"
+    ]
+    b_alias = k1.bind((a, b, alias))
+    assert b_alias is not b_disjoint
+    assert _staging_statements(b_alias) == []
+
+    k2 = helion.kernel(_gemm_with_mutable_arg, backend="cute", static_shapes=True)
+    b2_alias = k2.bind((a, b, alias))
+    assert _staging_statements(b2_alias) == []
+    b2_disjoint = k2.bind((a, b, disjoint))
+    assert b2_disjoint is not b2_alias
+    assert _staging_statements(b2_disjoint) == [
+        "a = torch.constant_pad_nd(a, [0, 64])[:, :1024]"
+    ]
+
+    kc = helion.kernel(
+        _gemm_with_mutable_container_arg, backend="cute", static_shapes=True
+    )
+    bc_disjoint = kc.bind((a, b, [disjoint]))
+    assert _staging_statements(bc_disjoint) == [
+        "a = torch.constant_pad_nd(a, [0, 64])[:, :1024]"
+    ]
+    bc_alias = kc.bind((a, b, [alias]))
+    assert bc_alias is not bc_disjoint
+    assert _staging_statements(bc_alias) == []
+
+    # Same tensor object passed directly as ``a`` and inside a mutable container
+    # (``others=[a]``) on the stride-staging path must also refuse staging.
+    odd_a = torch.empty((512, 513), dtype=torch.bfloat16, device=CPU_DEVICE)
+    odd_b = torch.empty((513, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bc_same = kc.bind((odd_a, odd_b, [odd_a]))
+    assert _staging_statements(bc_same) == []
+
+    # A host-body write through a bare global, global container, or
+    # module-attribute tensor referencing a staged operand's storage must also
+    # disable staging (globals sit outside env.input_sources).
+    global _GLOBAL_WRITE_TARGET
+    _GLOBAL_WRITE_TARGET = a
+    _GLOBAL_WRITE_LIST[:] = [a]
+    try:
+        kc_global = helion.kernel(
+            _gemm_with_global_write, backend="cute", static_shapes=True
+        )
+        assert _staging_statements(kc_global.bind((a, b))) == []
+        kc_list = helion.kernel(
+            _gemm_with_global_list_write, backend="cute", static_shapes=True
+        )
+        assert _staging_statements(kc_list.bind((a, b))) == []
+    finally:
+        _GLOBAL_WRITE_TARGET = None
+        _GLOBAL_WRITE_LIST.clear()
+
+
+def _reset_global_buffer() -> None:
+    assert _GLOBAL_WRITE_TARGET is not None
+    _GLOBAL_WRITE_TARGET.fill_(1)
+
+
+def _touch_host_helper(t: torch.Tensor) -> None:
+    t.fill_(1)
+
+
+def _gemm_with_callable_arg(
+    x: torch.Tensor, y: torch.Tensor, mutate: object
+) -> torch.Tensor:
+    mutate()  # type: ignore[operator]
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_global_helper(
+    x: torch.Tensor, y: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    _touch_host_helper(other)
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_global_reset(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    _reset_global_buffer()
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_aliased_callable_arg(
+    x: torch.Tensor, y: torch.Tensor, mutate: object
+) -> torch.Tensor:
+    cb = mutate
+    cb.__call__()  # type: ignore[operator]
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+_GLOBAL_SHAPE_LIST = [512, 512]
+_GLOBAL_SHAPE_DICT = {"m": 512, "n": 512}
+
+
+def _gemm_reading_global_list_and_dict(
+    x: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    m = _GLOBAL_SHAPE_DICT["m"]
+    k = x.size(1)
+    n = _GLOBAL_SHAPE_LIST[1]
+    out = torch.empty(_GLOBAL_SHAPE_LIST, dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_container_slot_callable(
+    x: torch.Tensor, y: torch.Tensor, mutate: object
+) -> torch.Tensor:
+    cb: list[object] = [None]
+    cb[0] = mutate
+    cb[0].__call__()  # type: ignore[operator]
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_rebound_tensor_param_callable(
+    x: torch.Tensor, y: torch.Tensor, other: object, mutate: object
+) -> torch.Tensor:
+    other = mutate
+    other.__call__()  # type: ignore[operator]
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_builtin_key_callable(
+    x: torch.Tensor, y: torch.Tensor, mutate: object
+) -> torch.Tensor:
+    _ = sorted([1, 2], key=mutate)  # type: ignore[arg-type]
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_with_scalar_and_dtype_params(
+    x: torch.Tensor, y: torch.Tensor, group: int, out_dtype: torch.dtype
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    assert k >= group
+    out = torch.empty((m, n), dtype=out_dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+_NONE_MODULE_CALLEE: object = None
+
+
+def _gemm_with_none_module_callee(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    _ = _NONE_MODULE_CALLEE()  # type: ignore[operator]
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def test_global_attr_cycle_and_unchecked_host_calls_disable_staging() -> None:
+    storage = torch.empty((512, 1032), dtype=torch.bfloat16, device=CPU_DEVICE)
+    a = storage[:, 1:1025]
+    b = torch.empty((1024, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+    disjoint = torch.empty((512, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+
+    # A callable argument closing over ``a`` mutates ``a`` before the GEMM
+    # (directly or via a local alias ``cb = mutate; cb.__call__()``).
+    def _mutate() -> None:
+        a.fill_(1)
+
+    def _mutate_key(v: int) -> int:
+        a.fill_(1)
+        return v
+
+    k_cb = helion.kernel(_gemm_with_callable_arg, backend="cute", static_shapes=True)
+    assert _staging_statements(k_cb.bind((a, b, _mutate))) == []
+    k_cb_alias = helion.kernel(
+        _gemm_with_aliased_callable_arg, backend="cute", static_shapes=True
+    )
+    assert _staging_statements(k_cb_alias.bind((a, b, _mutate))) == []
+    k_cb_slot = helion.kernel(
+        _gemm_with_container_slot_callable, backend="cute", static_shapes=True
+    )
+    assert _staging_statements(k_cb_slot.bind((a, b, _mutate))) == []
+    k_cb_rebind = helion.kernel(
+        _gemm_with_rebound_tensor_param_callable, backend="cute", static_shapes=True
+    )
+    assert _staging_statements(k_cb_rebind.bind((a, b, disjoint, _mutate))) == []
+    k_cb_key = helion.kernel(
+        _gemm_with_builtin_key_callable, backend="cute", static_shapes=True
+    )
+    assert _staging_statements(k_cb_key.bind((a, b, _mutate_key))) == []
+
+    # Reading unhashable pure-data global containers (list / dict) in host
+    # code must bind and stage cleanly without TypeError: unhashable type.
+    # Use a misaligned-base B (no shifted-TMA path) so host staging runs.
+    a_al_gd = torch.empty((256, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b_mis_gd = torch.empty((1024, 264), dtype=torch.bfloat16, device=CPU_DEVICE)[
+        :, 1:257
+    ]
+    k_gdata = helion.kernel(
+        _gemm_reading_global_list_and_dict, backend="cute", static_shapes=True
+    )
+    assert _staging_statements(k_gdata.bind((a_al_gd, b_mis_gd))) == [
+        "y = torch.constant_pad_nd(y, [0, 64])[:, :256]"
+    ]
+
+    # Scalar (SymInt/int) and torch.dtype parameters read in host code must
+    # keep staging enabled on stride-staged operands.
+    odd_a = torch.empty((512, 513), dtype=torch.bfloat16, device=CPU_DEVICE)
+    odd_b = torch.empty((513, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+    k_meta = helion.kernel(
+        _gemm_with_scalar_and_dtype_params, backend="cute", static_shapes=True
+    )
+    assert _staging_statements(k_meta.bind((odd_a, odd_b, 1, torch.bfloat16))) == [
+        "x = torch.constant_pad_nd(x, [0, 63])[:, :513]"
+    ]
+
+    # A global Python helper called on the host must also disable staging
+    # (even when passed a disjoint tensor or zero args).
+    k_helper = helion.kernel(
+        _gemm_with_global_helper, backend="cute", static_shapes=True
+    )
+    assert _staging_statements(k_helper.bind((a, b, disjoint))) == []
+
+    global _GLOBAL_WRITE_TARGET, _NONE_MODULE_CALLEE
+    _GLOBAL_WRITE_TARGET = a
+    # Bound tensor method ``a.numel`` has ``__module__ is None``: the guard
+    # must decline cleanly without crashing on ``None.split``.
+    _NONE_MODULE_CALLEE = a.numel
+    try:
+        for fn, guard in (
+            (_gemm_with_module_attr_write, _has_non_benign_global_tensor),
+            (_gemm_with_global_reset, _has_unchecked_host_call),
+            (_gemm_with_none_module_callee, _has_unchecked_host_call),
+        ):
+            mod_ast = ast.parse(inspect.getsource(fn))
+            fn_def = mod_ast.body[0]
+            assert isinstance(fn_def, ast.FunctionDef)
+            fake_host = type(
+                "_FakeHost",
+                (),
+                {
+                    "body": fn_def.body,
+                    "fn": fn,
+                    "params": type("_P", (), {"arguments": {}})(),
+                },
+            )()
+            assert guard(fake_host, {"x", "y"})  # type: ignore[arg-type]
+        # Cyclic global containers must not cause RecursionError.
+        cyc: list[object] = []
+        cyc.append(cyc)
+        cyc_leaves: list[torch.Tensor] = []
+        _collect_tensor_leaves(cyc, cyc_leaves)
+        assert cyc_leaves == []
+    finally:
+        _GLOBAL_WRITE_TARGET = None
+        _NONE_MODULE_CALLEE = None
 
 
 def _x_transposed_args(m: int, n: int) -> tuple[torch.Tensor, ...]:
@@ -1077,6 +1595,109 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
                 torch.testing.assert_close(
                     out.float(), torch.bmm(a.float(), b.float()), rtol=2e-2, atol=5e-2
                 )
+
+    def test_misaligned_base_and_small_stride_copy_through_copy_kernel(self) -> None:
+        torch.manual_seed(0)
+        bf = torch.bfloat16
+        storage = torch.randn(512, 1032, device=DEVICE, dtype=bf)
+        a_al = torch.randn(512, 1024, device=DEVICE, dtype=bf)
+        b_storage = torch.randn(1024, 520, device=DEVICE, dtype=bf)
+        wide3 = torch.randn(512, 3072, device=DEVICE, dtype=bf)
+        wide4 = torch.randn(512, 4096, device=DEVICE, dtype=bf)
+        b = torch.randn(1024, 512, device=DEVICE, dtype=bf)
+        k = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+        # Misaligned-base A beside N-major B uses the zero-copy tma_shifted
+        # prologue directly on SM100 without host staging.
+        for a_mis, rhs_al in (
+            (storage[:, 1:1025], b),
+            (
+                torch.randn(512, 1032, device=DEVICE, dtype=torch.float16)[:, 1:1025],
+                torch.randn(1024, 512, device=DEVICE, dtype=torch.float16),
+            ),
+        ):
+            bound_ts = k.bind((a_mis, rhs_al))
+            cfg_ts = bound_ts.config_spec.default_config()
+            code_ts = bound_ts.to_code(cfg_ts)
+            if torch.cuda.get_device_capability()[0] == 10:
+                self.assertEqual(
+                    bound_ts.config_spec.tcgen05.prologue_raw_mode, "tma_shifted"
+                )
+                self.assertNotIn("_helion_stage_copy_0_", code_ts)
+            bound_ts.set_config(cfg_ts)
+            out_ts = bound_ts(a_mis, rhs_al)
+            torch.testing.assert_close(
+                out_ts.float(), a_mis.float() @ rhs_al.float(), rtol=2e-2, atol=5e-2
+            )
+        # Misaligned-base B and small-stride A views stage through the copy
+        # kernel (no constant_pad_nd).
+        for a, rhs in (
+            (a_al, b_storage[:, 1:513]),
+            (wide3[:, ::3], b),
+            (wide4[:, ::4], b),
+            (
+                torch.randn(512, 1024, device=DEVICE, dtype=torch.float16),
+                torch.randn(1024, 520, device=DEVICE, dtype=torch.float16)[:, 1:513],
+            ),
+        ):
+            bound = k.bind((a, rhs))
+            cfg = bound.config_spec.default_config()
+            code = bound.to_code(cfg)
+            self.assertIn("_helion_stage_copy_0_", code)
+            self.assertNotIn("constant_pad_nd", code)
+            bound.set_config(cfg)
+            out = bound(a, rhs)
+            torch.testing.assert_close(
+                out.float(), a.float() @ rhs.float(), rtol=2e-2, atol=5e-2
+            )
+
+    def test_torch_compile_misaligned_and_odd_k_gemm(self) -> None:
+        torch.manual_seed(0)
+        torch._dynamo.reset()
+        bf = torch.bfloat16
+        gemm = helion.kernel(
+            _ordinary_gemm, backend="cute", static_shapes=True, autotune_effort="none"
+        )
+        x = torch.randn((512, 1032), device=DEVICE, dtype=bf)
+        b = torch.randn((1024, 512), device=DEVICE, dtype=bf)
+        compiled_slice = torch.compile(lambda inp, w: gemm(inp[:, 1:1025], w))
+        out_slice = compiled_slice(x, b)
+        torch.testing.assert_close(
+            out_slice.float(), x[:, 1:1025].float() @ b.float(), rtol=2e-2, atol=1.0
+        )
+
+        # Unaligned graph input whose slice restores 16-byte alignment: Dynamo
+        # capture and Inductor lowering must still agree on staging (never
+        # baking a shifted-TMA base_shift from a synthetic graph input), and a
+        # subsequent eager call on a misaligned B slice still stages cleanly.
+        unaligned_inp = x[:, 1:]
+        compiled_realigned = torch.compile(
+            lambda inp, w: gemm(inp[:, 7:1031], w), fullgraph=True
+        )
+        out_realigned = compiled_realigned(unaligned_inp, b)
+        torch.testing.assert_close(
+            out_realigned.float(),
+            unaligned_inp[:, 7:1031].float() @ b.float(),
+            rtol=2e-2,
+            atol=1.0,
+        )
+        b_mis = torch.randn((1024, 520), device=DEVICE, dtype=bf)[:, 1:513]
+        eager_bound = gemm.bind((x[:, :1024], b_mis))
+        self.assertIn(
+            "_helion_stage_copy_0_",
+            eager_bound.to_code(eager_bound.config_spec.default_config()),
+        )
+
+        gemm_out = helion.kernel(
+            _gemm_into.fn, backend="cute", static_shapes=True, autotune_effort="none"
+        )
+        oa = torch.randn((512, 513), device=DEVICE, dtype=bf)
+        ob = torch.randn((513, 512), device=DEVICE, dtype=bf)
+        oout = torch.empty((512, 512), device=DEVICE, dtype=bf)
+        compiled_into = torch.compile(lambda a, w, o: gemm_out(a, w, o))
+        compiled_into(oa, ob, oout)
+        torch.testing.assert_close(
+            oout.float(), oa.float() @ ob.float(), rtol=2e-2, atol=0.5
+        )
 
 
 @pytest.mark.cuda

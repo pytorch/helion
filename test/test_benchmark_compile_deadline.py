@@ -587,8 +587,10 @@ class TestDefaultConfigTimeoutRetry(TestCase):
         self.assertEqual(
             run_job.call_args_list,
             [
-                unittest.mock.call(fn, warmup=1, rep=50),
-                unittest.mock.call(fn, warmup=1, rep=50, fixed_repetitions=3),
+                unittest.mock.call(fn, warmup=1, rep=50, candidate=True),
+                unittest.mock.call(
+                    fn, warmup=1, rep=50, fixed_repetitions=3, candidate=True
+                ),
             ],
         )
         self.assertEqual(provider._autotune_metrics.num_worker_failures, 0)

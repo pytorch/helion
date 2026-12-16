@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -27,6 +28,8 @@ from ...compile_environment import FixedBlockSizeSource
 from ...compile_environment import _is_supported_tensor_input_source
 from ...compile_environment import _symint_free_symbols
 from ..cp_async_operand import tcgen05_cp_async_a_strided_layout
+from ..cute_simt_gemv import SimtGemvPrologueBCastFacts
+from ..cute_simt_gemv import simt_gemv_admission_reason
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
 from ..cute_warp_mma_gemm import warp_mma_admission_reason
@@ -41,6 +44,7 @@ from ..tcgen05_config import surface
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
 from ..tcgen05_constants import TCGEN05_EPILOGUE_BOUND_MIN_WAVES
+from ..tcgen05_constants import TCGEN05_FIXED_N_TWO_CTA_TILES
 from ..tcgen05_constants import TCGEN05_K_TAIL_PERSISTENT_MIN_N
 from ..tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
 from ..tcgen05_constants import TCGEN05_N_MAJOR_B_ONE_WAVE_MAX_K_BLOCKS
@@ -49,8 +53,10 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
+from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
+from ..tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
 from ..tcgen05_constants import TCGEN05_TMA_ROW_ALIGN_BYTES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_BATCH_MIN_WAVES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
@@ -75,6 +81,7 @@ from ..tcgen05_constants import tcgen05_two_cta_max_k_tiles
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     import sympy
 
@@ -177,6 +184,22 @@ def _n_block_admits(env: CompileEnvironment, n: int | torch.SymInt, width: int) 
     return bounds is None or bounds[0] <= width <= bounds[1]
 
 
+def _m_has_narrow_registered_bounds(
+    env: CompileEnvironment, m: int | torch.SymInt
+) -> bool:
+    """Whether ``m``'s block size was explicitly registered with an upper bound
+    below the 256-row 2-CTA carrier (e.g. ``hl.register_block_size(128)``)."""
+    block_id = env.get_block_id(m)
+    if block_id is None:
+        return False
+    try:
+        spec = env.config_spec.block_sizes.block_id_lookup(block_id)
+    except KeyError:
+        return False
+    bounds = spec.registered_bounds
+    return bounds is not None and bounds[1] < 256
+
+
 def _tensor_tma_aligned(tensor: torch.Tensor | None) -> bool:
     """Whether ``tensor``'s static strides and storage offset are 16-byte
     aligned (the stride/offset half of TensorMap alignment; base-pointer
@@ -228,6 +251,7 @@ def tcgen05_shape_rejected(
     static_n: bool = True,
     batch: int | None = None,
     small_n_supported: bool = False,
+    allow_small_m_sibling: bool = False,
 ) -> bool:
     """Whether the planner leaves an ``m x n x k`` dot of ``dtype`` operands
     off the tcgen05 search for its shape alone (``m`` / ``n`` / ``k`` are the
@@ -253,6 +277,7 @@ def tcgen05_shape_rejected(
             or (
                 m < 64
                 and (n < 128 or k < 128)
+                and not (allow_small_m_sibling and m >= 8 and k >= 128)
                 # A batch of such matrices runs one zero-filled tile each
                 # and fills the machine (window attention's 32768 x
                 # 56x56x32: 14.0 ms on the SIMT lowering, 0.23 ms on the
@@ -1684,6 +1709,7 @@ class CuteTcgen05SearchPlan:
     # searched only on static, latency-bound problems with the operand
     # layouts its ldmatrix paths move (see ``warp_mma_admission_reason``).
     warp_mma_admitted: bool = False
+    simt_gemv_admitted: bool = False
     # False when an operand is a cast the tcgen05 pipeline cannot feed to the
     # tensor core (a bare ``load.to(bf16)`` of an int16 tile): only the
     # register-MMA family runs the kernel and the search offers that family
@@ -1702,6 +1728,9 @@ class CuteTcgen05SearchPlan:
     # ``batched_pair128_matrix``: the search reaches the 128-row pairs over
     # each matrix's M edge, N edge or K tail.
     batched_pair128_matrix: bool = False
+    # Ragged 16-bit batched GEMM (whole N >= 64, M edge and/or K tail > 64)
+    # admitted to the 1-CTA role-local persistent pipeline (bm=128).
+    batched_one_cta_ragged_persistent: bool = False
     # ``contraction_under_device_if`` from planning: persistent-only
     # admissions skip kernels whose contraction sits inside a device ``if``
     # (KNOWN_GAPS.md ``cute-persistent-tcgen05-contraction-under-an-if``).
@@ -1709,10 +1738,14 @@ class CuteTcgen05SearchPlan:
     # A batched GEMM's N of one runs as one zero-filled
     # ``RAGGED_BATCHED_MIN_BLOCK_N``-column tile (``batched_unit_n``).
     batched_unit_n: bool = False
+    # A swapped decode prologue GEMM with 1 <= N < 32 (original 1 <= M < 32)
+    # runs as one zero-filled narrow tile (bn in {8, 16, 32}) on 1-CTA.
+    swapped_prologue_narrow_n: bool = False
     # Skinny-M (1 <= M < 64) 16-bit or K-major FP8 e4m3 rank-2 dense GEMM over
     # whole 64-wide N and 64-wide (16-bit) / 128-wide (FP8) K tiles: eligible
     # for one-CTA ``tcgen05_swap_ab``.
     dense_swap_ab_eligible: bool = False
+    rhs_is_grouped: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1734,6 +1767,7 @@ def _plan_cute_tcgen05_search_candidate(
     rhs: torch.Tensor,
     *,
     has_leading_passthrough: bool,
+    leading_passthrough_block_ids: tuple[int, ...] = (),
     supports_small_n_role_local_tma: bool = False,
     supports_small_n_scalar_fallback: bool = False,
     allow_dynamic_hints: bool = False,
@@ -1747,6 +1781,13 @@ def _plan_cute_tcgen05_search_candidate(
     batched_ab_tma: bool = False,
     contraction_under_device_if: bool = False,
     dual_b_count: int = 1,
+    override_static_n: int | None = None,
+    allow_small_m_sibling: bool = False,
+    override_static_k: int | None = None,
+    prologue_static_k: int | None = None,
+    swapped_prologue: bool = False,
+    has_prologue: bool = False,
+    simt_gemv_b_cast: SimtGemvPrologueBCastFacts | None = None,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1767,11 +1808,19 @@ def _plan_cute_tcgen05_search_candidate(
     m, n, k = _dot_dimensions(lhs, rhs)
     env = CompileEnvironment.current()
 
-    problem_extents = tuple(_problem_extent(env, size) for size in (m, n, k))
+    problem_extents = (
+        _problem_extent(env, m),
+        _problem_extent(env, n),
+        prologue_static_k if prologue_static_k is not None else _problem_extent(env, k),
+    )
     static_m, static_n, static_k = (
         None if problem_extent is None else _static_dim_value(env, problem_extent)
         for problem_extent in problem_extents
     )
+    if override_static_n is not None:
+        static_n = override_static_n
+    if override_static_k is not None:
+        static_k = override_static_k
     required_specialized_vars: set[sympy.Symbol] = set()
     guards_complete = True
     if allow_dynamic_hints:
@@ -1834,17 +1883,68 @@ def _plan_cute_tcgen05_search_candidate(
     # its edge TMA fills a.T's rows past the column with zeros and its store
     # skips the output columns past it, as a short M runs one zero-filled
     # 64-row tile.
-    batched_unit_n = (
+    is_rank4_nested = (
+        has_leading_passthrough and len(leading_passthrough_block_ids) == 2
+    )
+    batched_unit_n_bn: int | None = None
+    if (
         static_n == 1
+        and not swapped_prologue
         and has_leading_passthrough
-        and (lhs.ndim == 3 or rhs.ndim == 3)
+        and (lhs.ndim == 3 or rhs.ndim == 3 or is_rank4_nested)
         and env.settings.cute_flat_edge_tma
         and lhs.dtype in (torch.float16, torch.bfloat16)
         and _single_column_tma_source(rhs_source)
-        and _n_block_admits(env, n, RAGGED_BATCHED_MIN_BLOCK_N)
+    ):
+        for cand_bn in (RAGGED_BATCHED_MIN_BLOCK_N, 16):
+            if _n_block_admits(env, n, cand_bn):
+                batched_unit_n_bn = cand_bn
+                break
+    batched_unit_n = batched_unit_n_bn is not None
+    swapped_prologue_narrow_n = (
+        swapped_prologue
+        and static_n is not None
+        and 0 < static_n < TCGEN05_PROLOGUE_SWAP_AB_MAX_M
+        and lhs.dtype in (torch.float16, torch.bfloat16)
+        and _n_block_admits(
+            env, n, max(min_tcgen05_n, 1 << (static_n - 1).bit_length())
+        )
     )
     is_small_n = (
-        static_n is not None and static_n < min_tcgen05_n and not batched_unit_n
+        static_n is not None
+        and static_n < min_tcgen05_n
+        and not batched_unit_n
+        and not swapped_prologue_narrow_n
+    )
+
+    def _static_extent_product(sizes: Sequence[object]) -> int | None:
+        extents: list[int] = []
+        for size in sizes:
+            ext = (
+                _static_problem_extent(env, size)
+                if isinstance(size, (int, torch.SymInt))
+                else None
+            )
+            if ext is None:
+                return None
+            extents.append(ext)
+        return math.prod(extents) if extents else None
+
+    rank4_batch_extent = (
+        _static_extent_product(
+            [env.block_sizes[bid].size for bid in leading_passthrough_block_ids]
+        )
+        if is_rank4_nested
+        else None
+    )
+    shape_batch_extent = (
+        rank4_batch_extent
+        if is_rank4_nested
+        else (
+            _static_problem_extent(env, (lhs if lhs.ndim == 3 else rhs).shape[0])
+            if has_leading_passthrough and (lhs.ndim == 3 or rhs.ndim == 3)
+            else None
+        )
     )
     if (
         env.backend_name != "cute"
@@ -1861,18 +1961,17 @@ def _plan_cute_tcgen05_search_candidate(
             tf32=is_tf32,
             static_m=static_m is not None,
             static_n=static_n is not None,
-            # the batch is a rank-3 operand's leading dimension (a leading
-            # passthrough over two rank-2 operands has none)
-            batch=(
-                _static_problem_extent(env, (lhs if lhs.ndim == 3 else rhs).shape[0])
-                if has_leading_passthrough and (lhs.ndim == 3 or rhs.ndim == 3)
-                else None
-            ),
+            # the batch is a rank-3 operand's leading dimension, or the product
+            # of the two leading passthrough axes for a rank-4 nested [1, 1]
+            # operand (a leading passthrough over two rank-2 operands has none)
+            batch=shape_batch_extent,
             small_n_supported=(
                 supports_small_n_role_local_tma
                 or supports_small_n_scalar_fallback
                 or batched_unit_n
+                or swapped_prologue_narrow_n
             ),
+            allow_small_m_sibling=allow_small_m_sibling,
         )
     ):
         return reject()
@@ -1897,7 +1996,11 @@ def _plan_cute_tcgen05_search_candidate(
         else min(256, pow2_floor_at_least(static_n, min_tcgen05_n))
     )
     if batched_unit_n:
-        max_tcgen05_n = RAGGED_BATCHED_MIN_BLOCK_N
+        assert batched_unit_n_bn is not None
+        max_tcgen05_n = batched_unit_n_bn
+    elif swapped_prologue_narrow_n:
+        assert static_n is not None
+        max_tcgen05_n = max(16, 1 << (static_n - 1).bit_length())
     if (
         static_n is not None
         and lhs.dtype in (torch.bfloat16, torch.float16)
@@ -2009,6 +2112,7 @@ def _plan_cute_tcgen05_search_candidate(
     has_3d_operand = (
         lhs.ndim == 3
         or rhs.ndim == 3
+        or is_rank4_nested
         or (
             not rhs_is_grouped
             and (
@@ -2057,9 +2161,13 @@ def _plan_cute_tcgen05_search_candidate(
             static_k=static_k,
             ab_tma=batched_ab_tma,
             batch=(
-                _static_problem_extent(env, leading_operand.shape[0])
-                if has_3d_operand
-                else None
+                rank4_batch_extent
+                if is_rank4_nested
+                else (
+                    _static_problem_extent(env, leading_operand.shape[0])
+                    if has_3d_operand
+                    else None
+                )
             ),
         )
     )
@@ -2075,7 +2183,8 @@ def _plan_cute_tcgen05_search_candidate(
     ):
         min_search_n = 1 << (static_n - 1).bit_length()
     elif batched_unit_n:
-        min_search_n = RAGGED_BATCHED_MIN_BLOCK_N
+        assert batched_unit_n_bn is not None
+        min_search_n = batched_unit_n_bn
     else:
         min_search_n = min_tcgen05_n
     # A 16-bit N of 1 to 4 columns, whose scalar-fallback block above is
@@ -2127,7 +2236,9 @@ def _plan_cute_tcgen05_search_candidate(
         and _k_block_reaches(env, k, TCGEN05_SMALL_N_MIN_K_BYTES // lhs.dtype.itemsize)
         and _n_block_admits(env, n, min_tcgen05_n)
     )
-    if static_n == 1 and not (small_n_zero_fills or batched_unit_n):
+    if static_n == 1 and not (
+        small_n_zero_fills or batched_unit_n or swapped_prologue_narrow_n
+    ):
         # A single column has a tcgen05 tile only where its block overshoots
         # the extent of one (``BlockSizeSpec.pads_unit_extent``): the
         # zero-filled tile of a 16-bit small N or a batched single column.
@@ -2154,27 +2265,49 @@ def _plan_cute_tcgen05_search_candidate(
         lead_tensor = (
             rhs_source if (not has_3d_operand and rank4_dual_b_rhs) else leading_operand
         )
-        static_leading = (
-            _static_problem_extent(env, lead_tensor.shape[0])
-            if lead_tensor is not None
-            else None
-        )
-        if static_leading is not None:
-            leading_work_multiplier = max(static_leading, 1)
+        if rank4_batch_extent is not None:
+            leading_work_multiplier = max(rank4_batch_extent, 1)
+        elif not is_rank4_nested and lead_tensor is not None:
+            static_leading = _static_problem_extent(env, lead_tensor.shape[0])
+            if static_leading is not None:
+                leading_work_multiplier = max(static_leading, 1)
         if static_m is not None and static_n is not None and static_k is not None:
             if static_m % min_search_m != 0:
                 min_search_m = 64
             if (
                 (not has_3d_operand and not rank4_dual_b_rhs)
-                or max_search_n * dual_b_count < RAGGED_BATCHED_MIN_BLOCK_N
+                or (
+                    not batched_unit_n
+                    and not swapped_prologue_narrow_n
+                    and max_search_n * dual_b_count < RAGGED_BATCHED_MIN_BLOCK_N
+                )
                 or not env.settings.cute_flat_edge_tma
             ):
                 # The passthrough axis is the kernel's, not an operand's (a
                 # grouped GEMM whose group tile selects rows through offsets;
                 # its families register whole native tiles), or N admits no
                 # tile the ragged batched pipeline lowers: the search keeps
-                # the power-of-two divisors of the extents.
-                max_search_m = min(max_search_m, static_m & -static_m)
+                # the power-of-two divisors of the extents. For device-offset
+                # grouped worklists (``allow_dynamic_hints``), ``static_m`` is
+                # the total packed rows across all groups rather than a single
+                # group's row count, so ragged totals divisible by 32 (e.g.
+                # 4000 or 32) still admit a carrier tile.
+                m_div = static_m & -static_m
+                if (
+                    allow_dynamic_hints
+                    and lhs.ndim < 3
+                    and rhs.ndim < 3
+                    and static_m >= 32
+                    and 32 <= m_div < min_search_m
+                    and _m_has_narrow_registered_bounds(env, m)
+                ):
+                    if static_m >= 128:
+                        max_search_m = min(max_search_m, 128)
+                    else:
+                        min_search_m = min(min_search_m, m_div)
+                        max_search_m = min(max_search_m, m_div)
+                else:
+                    max_search_m = min(max_search_m, m_div)
                 max_search_n = min(max_search_n, static_n & -static_n)
                 max_search_k = min(max_search_k, static_k & -static_k)
                 if (
@@ -2280,6 +2413,56 @@ def _plan_cute_tcgen05_search_candidate(
         )
         is None
     )
+    if has_prologue and simt_gemv_b_cast is None:
+        simt_gemv_admitted = False
+    else:
+        if simt_gemv_b_cast is not None:
+            sg_m, sg_n, sg_k = (
+                simt_gemv_b_cast.orig_m,
+                simt_gemv_b_cast.orig_n,
+                simt_gemv_b_cast.orig_k,
+            )
+            sg_lhs_dt, sg_rhs_dt = (
+                simt_gemv_b_cast.lhs_dtype,
+                simt_gemv_b_cast.rhs_dtype,
+            )
+            sg_lhs_maj = _tcgen05_tma_matrix_major(simt_gemv_b_cast.lhs_fake)
+            sg_rhs_maj = _tcgen05_tma_matrix_major(simt_gemv_b_cast.rhs_fake)
+            sg_lhs_st = static_strides(simt_gemv_b_cast.lhs_fake)
+            sg_rhs_st = static_strides(simt_gemv_b_cast.rhs_fake)
+            sg_permuted, sg_casts = False, False
+            sg_rhs_raw_dt = simt_gemv_b_cast.rhs_raw_dtype
+            sg_rhs_n_dim = simt_gemv_b_cast.rhs_n_stride_dim
+        else:
+            sg_m, sg_n, sg_k = static_m, static_n, static_k
+            sg_lhs_dt, sg_rhs_dt = lhs.dtype, rhs.dtype
+            sg_lhs_maj, sg_rhs_maj = lhs_source_major, rhs_source_major
+            sg_lhs_st = static_strides(lhs_source)
+            sg_rhs_st = static_strides(rhs_source)
+            sg_permuted, sg_casts = operands_permuted, operand_casts
+            sg_rhs_raw_dt, sg_rhs_n_dim = None, 1
+        simt_gemv_admitted = (
+            not contraction_under_device_if
+            and not rhs_is_grouped
+            and not is_tf32
+            and simt_gemv_admission_reason(
+                static_m=sg_m,
+                static_n=sg_n,
+                static_k=sg_k,
+                leading=leading_work_multiplier,
+                lhs_dtype=sg_lhs_dt,
+                rhs_dtype=sg_rhs_dt,
+                lhs_major=sg_lhs_maj,
+                rhs_major=sg_rhs_maj,
+                lhs_strides=sg_lhs_st,
+                rhs_strides=sg_rhs_st,
+                operands_permuted=sg_permuted,
+                operand_casts=sg_casts,
+                rhs_raw_dtype=sg_rhs_raw_dt,
+                rhs_n_stride_dim=sg_rhs_n_dim,
+            )
+            is None
+        )
     if operand_casts and not warp_mma_admitted:
         return reject()
 
@@ -2307,13 +2490,43 @@ def _plan_cute_tcgen05_search_candidate(
         and lhs_logical_major == "row"
         and (not is_fp8 or rhs_logical_major == "col")
         and static_m is not None
-        and 1 <= static_m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and (
+            1 <= static_m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+            or (
+                static_m == TCGEN05_ONE_CTA_MIN_BLOCK_M
+                and not is_fp8
+                and static_n is not None
+                and static_n >= TCGEN05_SWAP_AB_M64_MIN_N
+            )
+        )
         and static_n is not None
         and static_n >= swap_n_granularity
         and static_n % swap_n_granularity == 0
         and static_k is not None
         and static_k >= swap_k_granularity
         and static_k % swap_k_granularity == 0
+    )
+    batched_one_cta_ragged_persistent = (
+        has_leading_passthrough
+        and not rhs_is_grouped
+        and override_static_k is None
+        and env.settings.cute_flat_edge_tma
+        and batched_ab_tma
+        and lhs.dtype in (torch.float16, torch.bfloat16)
+        and not pair_matrix
+        and not pair128_matrix
+        and static_m is not None
+        and static_n is not None
+        and static_k is not None
+        and static_m >= TCGEN05_ONE_CTA_MAX_BLOCK_M
+        and static_n >= 64
+        and static_n % max_search_n == 0
+        and (
+            static_m % TCGEN05_ONE_CTA_MAX_BLOCK_M != 0 or static_k % max_search_k != 0
+        )
+        and (static_k % 64 == 0 or static_k > 64)
+        and max_search_m >= TCGEN05_ONE_CTA_MAX_BLOCK_M
+        and max_search_k >= 64
     )
     return _CuteTcgen05SearchPlanningResult(
         plan=CuteTcgen05SearchPlan(
@@ -2337,14 +2550,18 @@ def _plan_cute_tcgen05_search_candidate(
             min_search_m=min_search_m,
             min_search_n=min_search_n,
             warp_mma_admitted=warp_mma_admitted,
+            simt_gemv_admitted=simt_gemv_admitted,
             tcgen05_family_admitted=not operand_casts,
             small_n_zero_fills=small_n_zero_fills,
             batched_pair_matrix=pair_matrix,
             one_row_tile_narrow_n=one_row_tile_narrow_n,
             batched_pair128_matrix=pair128_matrix,
+            batched_one_cta_ragged_persistent=batched_one_cta_ragged_persistent,
             contraction_under_device_if=contraction_under_device_if,
             batched_unit_n=batched_unit_n,
+            swapped_prologue_narrow_n=swapped_prologue_narrow_n,
             dense_swap_ab_eligible=dense_swap_ab_eligible,
+            rhs_is_grouped=rhs_is_grouped,
         ),
         required_specialized_vars=frozen_required_specialized_vars,
         guards_complete=True,
@@ -2384,6 +2601,7 @@ def enable_cute_tcgen05_search(
     leading_block_id: int | None = None,
     warp_mma_plain_kernel: bool = True,
     dense_swap_ab_plain_kernel: bool = False,
+    simt_gemv_plain_kernel: bool = False,
     output_dtype_bytes: int | None = None,
     output_stores: int = 1,
     plain_epilogue: bool = False,
@@ -2397,6 +2615,33 @@ def enable_cute_tcgen05_search(
     dual_b_has_preact: bool = False,
     dual_b_preact_dtype_bytes: int = 0,
     dual_b_interleaved_only: bool = False,
+    has_col_reduction_sink: bool = False,
+    fixed_n_width: int | None = None,
+    prologue_side: str | None = None,
+    prologue_fixed_k: bool = False,
+    prologue_fixed_bk: int = 64,
+    prologue_paired_k: bool = False,
+    prologue_paired_half_k: int = 0,
+    prologue_raw_mode: str = "inplace",
+    prologue_raw_itemsize: int = 2,
+    prologue_is_packed_int4: bool = False,
+    prologue_is_mn_major: bool = False,
+    prologue_is_batched: bool = False,
+    prologue_can_coop_n2: bool = False,
+    prologue_min_bn: int = 8,
+    prologue_side_2d_modes: tuple[str, ...] = (),
+    prologue_side_2d_itemsizes: tuple[int, ...] = (),
+    prologue_side_2d_sides: tuple[str, ...] = (),
+    prologue_has_group_vecs: bool = False,
+    prologue_has_side_store: bool = False,
+    prologue_primary_tma_aligned: bool = True,
+    prologue_tma_store_available: bool = True,
+    prologue_has_k_vecs: bool = False,
+    a_prologue_k_vec_count: int = 0,
+    a_side_k_reduction: bool = False,
+    a_side_k_reduction_with_prologue: bool = False,
+    a_side_k_reduction_term_count: int = 0,
+    a_side_k_reduction_post_count: int = 0,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2440,11 +2685,20 @@ def enable_cute_tcgen05_search(
             (
                 _fixed_matmul_block_size(m_block_id),
                 _fixed_matmul_block_size(n_block_id),
-                _fixed_matmul_block_size(k_block_id),
+                prologue_fixed_bk
+                if prologue_fixed_k
+                else _fixed_matmul_block_size(k_block_id),
             )
-            if has_leading_passthrough
+            if (
+                has_leading_passthrough
+                or has_col_reduction_sink
+                or spec.tcgen05.staged_epilogue
+                or spec.tcgen05.tile_factor is not None
+                or prologue_fixed_k
+            )
             else (None, None, None)
         ),
+        fixed_n_width=fixed_n_width,
     )
     static_m = plan.static_m
     static_n = plan.static_n
@@ -2457,6 +2711,16 @@ def enable_cute_tcgen05_search(
     # edge store (``cute_mma``'s ``tcgen05_use_output_edge_tma_store_for_full_tiles``),
     # and a head merge's hierarchical store renders from one-CTA tiles only.
     batched_pair128 = plan.batched_pair128_matrix and plain_epilogue and not radix_store
+    batched_one_cta_ragged = (
+        plan.batched_one_cta_ragged_persistent
+        and plain_epilogue
+        and not radix_store
+        and not plan.contraction_under_device_if
+        and not batched_pair128
+        and not plan.batched_pair_matrix
+        and _n_block_admits(env, plan.m, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        and _n_block_admits(env, plan.k, 64)
+    )
     pair128_widths = TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
     if batched_pair128 and static_n is not None and static_n < max(pair128_widths):
         # The power-of-two floor of a ragged N under 128 columns (64 for 80)
@@ -2488,6 +2752,50 @@ def enable_cute_tcgen05_search(
     spec.tcgen05.dual_b_has_preact = dual_b_has_preact
     spec.tcgen05.dual_b_preact_dtype_bytes = dual_b_preact_dtype_bytes
     spec.tcgen05.dual_b_interleaved_only = dual_b_interleaved_only
+    if prologue_side is not None:
+        spec.tcgen05.prologue_active = True
+        spec.tcgen05.prologue_side = prologue_side
+        spec.tcgen05.prologue_raw_mode = prologue_raw_mode
+        spec.tcgen05.prologue_raw_itemsize = prologue_raw_itemsize
+        spec.tcgen05.prologue_is_packed_int4 = prologue_is_packed_int4
+        spec.tcgen05.prologue_is_mn_major = prologue_is_mn_major
+        spec.tcgen05.prologue_is_batched = prologue_is_batched
+        spec.tcgen05.prologue_can_coop_n2 = prologue_can_coop_n2
+        spec.tcgen05.prologue_fixed_k = prologue_fixed_k
+        spec.tcgen05.prologue_paired_k = prologue_paired_k
+        spec.tcgen05.prologue_paired_half_k = prologue_paired_half_k
+        spec.tcgen05.prologue_min_bn = prologue_min_bn
+        spec.tcgen05.prologue_side_2d_modes = prologue_side_2d_modes
+        spec.tcgen05.prologue_side_2d_itemsizes = prologue_side_2d_itemsizes
+        spec.tcgen05.prologue_side_2d_sides = prologue_side_2d_sides
+        spec.tcgen05.prologue_has_group_vecs = prologue_has_group_vecs
+        spec.tcgen05.prologue_has_side_store = prologue_has_side_store
+        spec.tcgen05.prologue_primary_tma_aligned = prologue_primary_tma_aligned
+        spec.tcgen05.prologue_tma_store_available = prologue_tma_store_available
+        spec.tcgen05.prologue_has_k_vecs = prologue_has_k_vecs
+        spec.tcgen05.a_prologue_k_vec_count = a_prologue_k_vec_count
+    if a_side_k_reduction:
+        spec.tcgen05.prologue_active = True
+        spec.tcgen05.prologue_side = "A"
+        spec.tcgen05.prologue_can_coop_n2 = False
+        spec.tcgen05.a_side_k_reduction = True
+        spec.tcgen05.a_side_k_reduction_with_prologue = a_side_k_reduction_with_prologue
+        spec.tcgen05.a_side_k_reduction_term_count = a_side_k_reduction_term_count
+        spec.tcgen05.a_side_k_reduction_post_count = a_side_k_reduction_post_count
+        if static_m is not None and static_m < 256 and static_m != 128:
+            max_search_m = max(max_search_m, 256)
+            with contextlib.suppress(KeyError):
+                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+                m_block_spec.allow_overshoot(256)
+                m_block_spec.pads_unit_extent = True
+    if prologue_side is not None or a_side_k_reduction:
+        # Unified operand prologues lower at bm in (64, 128, 256) and
+        # effective bk in (64, 128); M-paired bm=512 and bk=256 tiles are
+        # plain-GEMM only and otherwise fall back to slow scalar SIMT loops
+        # during autotune search.
+        max_search_m = min(max_search_m, TCGEN05_TWO_CTA_BLOCK_M)
+        if not prologue_fixed_k and not prologue_paired_k:
+            max_search_k = min(max_search_k, 128)
     if dual_b_count > 1:
         max_search_n = min(max_search_n, TCGEN05_TWO_CTA_BLOCK_N // dual_b_count)
         if (
@@ -2515,12 +2823,20 @@ def enable_cute_tcgen05_search(
             m_block_spec.allow_overshoot(plan.min_search_m)
             # A single row takes the same tile, past its extent of one.
             m_block_spec.pads_unit_extent = True
-    if plan.batched_unit_n:
+    if plan.batched_unit_n or plan.swapped_prologue_narrow_n:
         with contextlib.suppress(KeyError):
             n_block_spec = spec.block_sizes.block_id_lookup(n_block_id)
-            n_block_spec.allow_overshoot(plan.min_search_n)
+            n_block_spec.allow_overshoot(
+                plan.max_search_n
+                if plan.swapped_prologue_narrow_n
+                else plan.min_search_n
+            )
             n_block_spec.pads_unit_extent = True
     spec._cute_tcgen05_config.batched_unit_n = plan.batched_unit_n
+    spec._cute_tcgen05_config.matmul_rhs_is_grouped = plan.rhs_is_grouped
+    spec._cute_tcgen05_config.contraction_under_device_if = (
+        plan.contraction_under_device_if
+    )
     edge_k_tail_shape = False
     # 16-bit output edges (M or N not a multiple of the widest tile, K whole)
     # that the persistent schedules run: TMA zero-fills the A/B rows past the
@@ -2680,6 +2996,13 @@ def enable_cute_tcgen05_search(
             max_search_k = whole_k_tile
     cluster_m2_max_k_tiles = tcgen05_two_cta_max_k_tiles(input_dtype.itemsize)
     max_cluster_m2_search_k = cluster_m2_max_k_tiles * max_search_k
+    fixed_n_tile = spec.tcgen05.matmul_fixed_block_sizes[1]
+    fixed_n_two_cta_tile = (
+        fixed_n_tile
+        if (spec.tcgen05.staged_epilogue or has_col_reduction_sink)
+        and fixed_n_tile in TCGEN05_FIXED_N_TWO_CTA_TILES
+        else None
+    )
     if static_m is None or static_n is None or static_k is None:
         allow_whole_k_persistent_pid_types = False
         allow_small_n_persistent_pid_types = False
@@ -2797,6 +3120,10 @@ def enable_cute_tcgen05_search(
                 # a GEMM one narrow N tile wide runs the 256 x N pair, unless
                 # a registered block size leaves its 256 x 128 tile out
                 or facts.narrow_n_pair_gemm(spec.tcgen05)
+                or (
+                    fixed_n_two_cta_tile is not None
+                    and static_n % fixed_n_two_cta_tile == 0
+                )
             )
             and static_k <= max_cluster_m2_search_k
         )
@@ -2864,8 +3191,19 @@ def enable_cute_tcgen05_search(
     # root holds nothing else); kernels with several matmuls keep the tcgen05
     # surface alone.
     warp_mma_admitted = plan.warp_mma_admitted and warp_mma_plain_kernel
+    # Final simt_gemv admission (including epilogue/aux/prologue checks) and
+    # its M/N floor widening run in runtime_hooks once host facts are recorded.
     assert plan.tcgen05_family_admitted or warp_mma_admitted
     spec._cute_tcgen05_config.warp_mma_admitted = warp_mma_admitted
+    spec._cute_tcgen05_config.simt_gemv_admitted = (
+        plan.simt_gemv_admitted
+        and simt_gemv_plain_kernel
+        and not radix_store
+        and member_count == 1
+        and output_stores == 1
+        and not spec._cute_tcgen05_config.staged_epilogue
+        and spec._cute_tcgen05_config.tile_factor is None
+    )
     spec._cute_tcgen05_config.tcgen05_family_admitted = plan.tcgen05_family_admitted
     spec._cute_tcgen05_config.tcgen05_min_search_m = plan.min_search_m
     dense_swap_ab_admitted = (
@@ -2878,6 +3216,7 @@ def enable_cute_tcgen05_search(
     )
     spec._cute_tcgen05_config.dense_swap_ab_eligible = dense_swap_ab_admitted
     spec._cute_tcgen05_config.batched_pair128_matrix = batched_pair128
+    spec._cute_tcgen05_config.batched_one_cta_ragged_persistent = batched_one_cta_ragged
     spec._cute_tcgen05_config.unbatched_pair128_m_edge = unbatched_pair128_m_edge
     if unbatched_pair128_m_edge:
         # Record the effective pre-cap K ceiling (respecting any user-registered
@@ -2904,7 +3243,11 @@ def enable_cute_tcgen05_search(
                 cluster_n = TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
             else:
                 cluster_m = TCGEN05_TWO_CTA_BLOCK_M
-                cluster_n = TCGEN05_TWO_CTA_BLOCK_N // dual_b_count
+                cluster_n = (
+                    fixed_n_two_cta_tile
+                    if fixed_n_two_cta_tile is not None
+                    else TCGEN05_TWO_CTA_BLOCK_N // dual_b_count
+                )
             # Partial last tiles run too (the persistent pair schedules clip
             # them): a 1000x2560 GEMM is 40 256x256 pairs, not 30.
             work_clusters = (
@@ -3066,7 +3409,9 @@ def enable_cute_tcgen05_search(
             or allow_single_k_tile_two_cta_search
             # (the 128-row pairs' own schedules: ``batched_pair128_matrix``)
             or batched_pair128
+            or batched_one_cta_ragged
             or dense_swap_ab_admitted
+            or plan.swapped_prologue_narrow_n
         ),
         enable_cluster_m2_search=allow_cluster_m2_search,
         cluster_m2_static_k=static_k if allow_cluster_m2_search else None,
@@ -3169,3 +3514,19 @@ def enable_cute_tcgen05_search(
                     # of one.
                     block_spec.pads_unit_extent = True
                 block_spec.autotuner_min = max(block_spec.autotuner_min, search_floor)
+    if prologue_side is not None:
+        surface.widen_prologue_n_pair_search(spec.tcgen05)
+    if (
+        prologue_side is not None
+        and not prologue_fixed_k
+        and not prologue_paired_k
+        and static_k is not None
+        and static_k >= 64
+        and (prologue_raw_mode == "tma_shifted" or static_k % 64 == 0)
+    ):
+        k_block_idx = env.get_block_id(plan.k)
+        if k_block_idx is not None:
+            with contextlib.suppress(KeyError):
+                k_block_spec = spec.block_sizes.block_id_lookup(k_block_idx)
+                if k_block_spec.max_size >= 64:
+                    k_block_spec.autotuner_min = max(k_block_spec.autotuner_min, 64)

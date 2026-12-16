@@ -7,7 +7,12 @@ its 6-bit code.  Q4_K_M GGUF files keep some of an LLM's linears (the FFN
 down projections, the output head) in this format.
 
 - helion: ``q6k_qmm``, a Python kernel that decodes the bytes inside the
-  matmul; the autotuner picks the lowering per shape.
+  matmul; the autotuner picks the lowering per shape.  Its precision is
+  that of the mlx provider's llama.cpp kernels: at one row their
+  mat-vec's exact products, with the scales applied to float32 partial
+  sums (each 16-weight group's sum scaled once; llama.cpp places its
+  multiplications and additions differently, which changes only float32
+  rounding); from two rows their mat-mat's weights rounded to fp16.
 - mlx: MLX has no Q6_K format, so this provider runs llama.cpp's
   hand-written Q6_K Metal kernels (mat-vec at one row, mat-mat above, as
   ExecuTorch's MLX backend runs them) through ``mx.fast.metal_kernel``

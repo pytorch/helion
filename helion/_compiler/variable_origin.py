@@ -449,10 +449,11 @@ class TileCountOrigin(GridOrigin):
 class TileIdOrigin(GridOrigin):
     def host_str(self) -> str:
         from .device_function import DeviceFunction
+        from .indexing_strategy import tile_id_expr
 
         device_fn = DeviceFunction.current()
         offset = device_fn.codegen.tile_begin_var(self.block_id)
         block_size = device_fn.block_size_var(self.block_id)
         if block_size is None:
             return offset
-        return f"{offset} // {block_size}"
+        return tile_id_expr(offset, block_size, self.block_id)

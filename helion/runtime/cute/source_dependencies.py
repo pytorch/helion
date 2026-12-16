@@ -28,7 +28,7 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 _COMMON_DEPENDENCIES = (
     "runtime/cute/launcher.py",
     "runtime/cute/host_wrappers/__init__.py",
-    "runtime/cute/host_wrappers/bf16_kv_attention_sm120.py",
+    "runtime/cute/host_wrappers/bf16_kv_attention.py",
     "runtime/cute/host_wrappers/block_scaled.py",
     "runtime/cute/host_wrappers/block_scaled_sm120.py",
     "runtime/cute/host_wrappers/context.py",
@@ -37,6 +37,7 @@ _COMMON_DEPENDENCIES = (
     "runtime/cute/host_wrappers/grouped_static.py",
     "runtime/cute/host_wrappers/mma_dag.py",
     "runtime/cute/host_wrappers/nvfp4_attention_sm120.py",
+    "runtime/cute/host_wrappers/ragged_k_sm100.py",
     "runtime/cute/host_wrappers/recurrences.py",
     "runtime/cute/host_wrappers/tcgen05.py",
     "runtime/cute/flash_flex.py",

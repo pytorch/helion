@@ -27,6 +27,8 @@ from ...indexing_strategy import TileWithOffsetInfo
 from ...indexing_strategy import _get_tile_with_offset_info
 from ...indexing_strategy import _scalar_tensor_index_ast
 from ...indexing_strategy import is_block_size_index
+from ...indexing_strategy import scalar_index_from_the_end
+from ...indexing_strategy import scalar_index_may_be_negative
 from ...utils import compute_slice_size
 from ...variable_origin import BlockSizeOrigin
 from ...variable_origin import GridOrigin
@@ -38,6 +40,7 @@ from ..access_regions import access_address
 from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
 from ..cache_policy_loads import CachePolicy
+from ..dtypes import cute_unsigned_read
 from ..iota_utils import cute_arange_index_source
 from ..state import cute_codegen_state
 from ..tile_ops import cute_masked_block_end
@@ -910,9 +913,21 @@ def _cute_resolve_subscript(
             tensor_dim += 1
             continue
         if isinstance(idx, torch.SymInt):
-            resolved(
-                "symint", env.get_block_id(idx), symint_index_expr(idx, used_block_ids)
-            )
+            index_expr = symint_index_expr(idx, used_block_ids)
+            if tensor is not None:
+                # A scalar that can be negative counts from its dim's end, as
+                # a literal does below (``_cute_wrap_negative_index``).  Its
+                # select takes operands of one type: a loop's coordinate is
+                # an ``Int32`` beside the ``Int64`` of a size that is not
+                # static.
+                index_expr = scalar_index_from_the_end(
+                    state,
+                    idx,
+                    index_expr,
+                    tensor.shape[tensor_dim],
+                    operand_type=env.backend.dtype_str(env.index_dtype),
+                )
+            resolved("symint", env.get_block_id(idx), index_expr)
             tensor_dim += 1
         elif isinstance(idx, int):
             if idx >= 0:
@@ -1324,15 +1339,7 @@ def _cute_scalar_load_expr(
             f"{dtype_str}{kwargs})"
         )
     loaded = f"{_cute_scalar_pointer_expr(tensor_name, index_exprs)}.load()"
-    if dtype in (torch.uint8, torch.uint32):
-        # CuTe pointer offsets reconstruct signless MLIR integers as signed
-        # Numeric types. Restore the logical unsigned dtype before a masked
-        # zero joins the load or a later conversion extends its high bit.
-        from ...compile_environment import CompileEnvironment
-
-        dtype_str = CompileEnvironment.current().backend.dtype_str(dtype)
-        return f"{dtype_str}({loaded})"
-    return loaded
+    return cute_unsigned_read(loaded, dtype)
 
 
 def _cute_is_tile_scalar(
@@ -1574,9 +1581,14 @@ def _cute_combined_mask(
                 if tensor is not None and tensor_dim < tensor.ndim:
                     size = _cute_tensor_dim_size_expr(state, tensor, tensor_dim)
                     tile_size = state.device_function.block_size_var(remapped) or "1"
+                    # The id of a loop that may start below 0 can be
+                    # negative, and the address counts it from the dim's
+                    # end (``scalar_index_from_the_end``): the destination
+                    # is inside its dim from ``-size``.
+                    lowest = f"-({size})" if scalar_index_may_be_negative(idx) else "0"
                     terms.extend(
                         (
-                            f"(({begin}) // ({tile_size})) >= 0",
+                            f"(({begin}) // ({tile_size})) >= {lowest}",
                             f"(({begin}) // ({tile_size})) < ({size})",
                         )
                     )

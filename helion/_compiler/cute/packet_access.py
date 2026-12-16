@@ -103,6 +103,7 @@ _NO_MEMORY_WRITE = frozenset(
         "cute.arch.shuffle_sync_down",
         "cute.arch.shuffle_sync_up",
         "cute.arch.sync_threads",
+        "cute.crd2idx",
         "cute.make_layout",
         "cute.make_rmem_tensor",
         "cute.make_tensor",

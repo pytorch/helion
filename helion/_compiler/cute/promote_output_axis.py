@@ -3,10 +3,11 @@
 The remaining device-loop axes retain their original order. In particular, a
 gathered row axis stays serial: this transformation does not assume that its
 indices are unique. Every write, and every load from a written allocation, must
-use either the promoted tile as one exact subscript position of a contiguous
-tensor view (with every later position provably in range, see
-``_is_exact_partition``), or a proved disjoint column residue in flattened
-storage. The implementation only writes fresh host allocations, so input
+use either the promoted tile, or its first element, as one exact subscript
+position of a contiguous tensor view (with every later position provably in
+range, see ``_partition_position``), or a proved disjoint column residue in
+flattened storage; and all of them have it at the same position of an
+allocation. The implementation only writes fresh host allocations, so input
 aliasing cannot invalidate that partition proof on a later bound-kernel call.
 """
 
@@ -31,6 +32,7 @@ from ...language import matmul_ops
 from ...language import memory_ops
 from ...language import tile_ops
 from ...language import view_ops
+from ...language.barrier import barrier
 from ...language.constexpr import ConstExpr
 from ...language.constexpr import specialize
 from ...language.tunable_ops import register_block_size
@@ -41,6 +43,8 @@ from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..device_ir import control_flow_parent_entries
+from ..indexing_strategy import block_scalar_origin
+from ..indexing_strategy import is_tile_subscript
 from ..indexing_strategy import subscript_tile_info
 from ..inductor_lowering import codegen_call_with_graph
 from ..tile_dependency import TaskAxis
@@ -54,6 +58,7 @@ from ..type_info import SymIntType
 from ..type_info import TensorAttributeType
 from ..type_info import TensorType
 from ..type_info import TileIndexType
+from ..variable_origin import TileBeginOrigin
 from .flat_index_partition import is_flat_column_partition
 
 if TYPE_CHECKING:
@@ -315,7 +320,10 @@ def _pure_scalar_call(call: ast.Call, callee: CallableType) -> bool:
 
 
 def _fresh_tensors(
-    host: HostFunction, *, integer_metadata_calls: bool = False
+    host: HostFunction,
+    *,
+    integer_metadata_calls: bool = False,
+    allow_barrier: bool = False,
 ) -> set[torch.Tensor]:
     """Prove that factory storage survives all host-side operations.
 
@@ -374,6 +382,10 @@ def _fresh_tensors(
                     or _pure_scalar_call(call, callee)
                     or integer_metadata_calls
                     and _integer_metadata_call(call, callee)
+                    or allow_barrier
+                    and callee.value is barrier
+                    and not call.args
+                    and not call.keywords
                 )
                 or isinstance(callee, TensorAttributeType)
                 and callee.attr() in _READ_ONLY_TENSOR_METHODS
@@ -428,22 +440,34 @@ def _access_tensor(node: torch.fx.Node) -> torch.Tensor | None:
     return None
 
 
-def _is_exact_partition(
+def _partition_position(
     node: torch.fx.Node,
     tensor: torch.Tensor,
     block_id: int,
     env: CompileEnvironment,
-) -> bool:
+) -> int | None:
+    """The subscript position at which the access partitions ``tensor`` by
+    the promoted tile, or ``None`` when no position is proved to.
+
+    The proof below is one access's: the tile that an address belongs to is
+    read off the address by the position.  Two accesses of one allocation
+    with the tile at two positions read two tiles off one address
+    (``out[b, row, column]`` and ``out[b, column, row]`` of a square
+    ``out``), so ``_partitioned_memory`` asks every access of an allocation
+    for one position.  The column residue of flattened 1-D storage is
+    position 0: where a 1-D tensor is as long as the tile's extent, the
+    residue of an address is the address.
+    """
     indices = node.args[1]
     if not isinstance(indices, (list, tuple)) or len(indices) != tensor.ndim:
-        return False
+        return None
     if tensor.ndim == 1 and env.known_equal(tensor.stride(0), 1):
         if is_flat_column_partition(indices[0], block_id, env):
-            return True
-    # Exactly one subscript position is the promoted tile itself, covering
-    # that dimension's whole extent.  It need not be the final position:
-    # ``out[b, h, tile_m, :]`` partitions rows just as ``out[b, tile_n]``
-    # partitions columns.
+            return 0
+    # Exactly one subscript position has the promoted block, and it stays
+    # inside the CTA's own tile of a dimension the loop covers whole.  It
+    # need not be the final position: ``out[b, h, tile_m, :]`` partitions
+    # rows just as ``out[b, tile_n]`` partitions columns.
     positions = [
         position
         for position, index in enumerate(indices)
@@ -451,17 +475,21 @@ def _is_exact_partition(
         and info.block_id == block_id
     ]
     if len(positions) != 1:
-        return False
+        return None
     position = positions[0]
     info = subscript_tile_info(env, indices[position])
     assert info is not None
-    if not env.known_equal(info.offset, 0) or info.block_size is not None:
-        return False
+    if (
+        not env.known_equal(info.offset, 0)
+        or info.block_size is not None
+        or not _stays_in_own_tile(indices[position])
+    ):
+        return None
     extent = env.block_sizes[block_id].size
     if not isinstance(extent, (int, torch.SymInt)) or not env.known_equal(
         tensor.shape[position], extent
     ):
-        return False
+        return None
     # Row-major contiguous layout: the flat address is ``outer * R + t * r +
     # inner`` with ``r`` the product of the sizes after ``position``, ``R``
     # that product times this dimension's size and ``0 <= inner < r`` whenever
@@ -477,7 +505,7 @@ def _is_exact_partition(
     # ``Max(1, u)`` (a size-0 dim keeps a stride of one); both spellings are
     # the same layout.
     if not all(_in_range_index(env, index) for index in indices[position + 1 :]):
-        return False
+        return None
     stride: int | torch.SymInt = 1
     clamped_stride: int | torch.SymInt = 1
     for size, actual_stride in reversed(
@@ -487,10 +515,26 @@ def _is_exact_partition(
             env.known_equal(actual_stride, stride)
             or env.known_equal(actual_stride, clamped_stride)
         ):
-            return False
+            return None
         stride = stride * size
         clamped_stride = clamped_stride * torch.sym_max(1, size)
-    return True
+    return position
+
+
+def _stays_in_own_tile(index: object) -> bool:
+    """Whether a subscript entry that has the promoted tile's block indexes
+    only elements of the tile a CTA owns: the tile itself (the block's size
+    symbol, or ``tile.index`` plus an offset, which the caller requires to
+    be zero) or its first element, ``tile.begin``.  The other scalars of a
+    tile (``block_scalar_origin``: ``tile.end``, ``tile.id``, ``tile.count``,
+    its extent) have the block too and name an element of another tile, or
+    of none: tile ``t`` reads column ``t`` through ``out[.., tile.id]``,
+    which the CTA of tile ``t // block_size`` stores."""
+    assert isinstance(index, torch.fx.Node)
+    return (
+        is_tile_subscript(index)
+        or type(block_scalar_origin(index.meta.get("val"))) is TileBeginOrigin
+    )
 
 
 def _in_range_index(env: CompileEnvironment, index: object) -> bool:
@@ -516,7 +560,8 @@ def _partitioned_memory(
     env: CompileEnvironment,
 ) -> bool:
     accesses: list[tuple[torch.fx.Node, torch.Tensor]] = []
-    written: dict[int, torch.Tensor] = {}
+    # The view and the tile's position of a store, by the allocation.
+    written: dict[int, tuple[torch.Tensor, int]] = {}
     for graph in device_ir.graphs:
         for node in graph.graph.nodes:
             if not _ordinary_operation(node):
@@ -528,18 +573,22 @@ def _partitioned_memory(
                 return False
             accesses.append((node, tensor))
             if node.target is memory_ops.store:
-                if tensor not in fresh or not _is_exact_partition(
-                    node, tensor, block_id, env
-                ):
+                if tensor not in fresh:
                     return False
-                written[tensor.untyped_storage()._cdata] = tensor
+                position = _partition_position(node, tensor, block_id, env)
+                if position is None:
+                    return False
+                written[tensor.untyped_storage()._cdata] = (tensor, position)
     if not written:
         return False
+    # Every store and every load of a stored allocation goes through that
+    # one view with the tile at that one position: the CTA of a tile then
+    # touches the elements of its own tile along one dim and no others.
     for node, tensor in accesses:
-        stored_view = written.get(tensor.untyped_storage()._cdata)
-        if stored_view is not None and (
-            tensor is not stored_view
-            or not _is_exact_partition(node, tensor, block_id, env)
+        stored = written.get(tensor.untyped_storage()._cdata)
+        if stored is not None and (
+            tensor is not stored[0]
+            or _partition_position(node, tensor, block_id, env) != stored[1]
         ):
             return False
     return True

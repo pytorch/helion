@@ -10,8 +10,8 @@ from helion._testing import skipIfRefEager
 import helion.language as hl
 
 
-# Covers HelionTritonOverrides, the Triton backend's floordiv/mod printer;
-# CuTe prints index arithmetic through its own op overrides.
+# Covers HelionTritonOverrides (floordiv/mod simplification and pow lowering);
+# CuTe prints arithmetic through its own op overrides.
 @onlyBackends(["triton"])
 class TestTritonDivisionSimplification(TestCase):
     @skipIfRefEager("to_triton_code() requires compilation")
@@ -189,3 +189,55 @@ class TestTritonDivisionSimplification(TestCase):
         sum_rows(x, out)
         values = torch.arange(120, 136, dtype=torch.int8, device=DEVICE)
         torch.testing.assert_close(out, (x + (values % 3).int()).sum(1).int())
+
+
+@onlyBackends(["triton"])
+class TestTritonPow(TestCase):
+    def test_pow_lowering(self) -> None:
+        @helion.kernel(
+            config=helion.Config(block_sizes=[32], num_warps=4),
+            static_shapes=True,
+        )
+        def pow_kernel(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.pow(x[tile], y[tile])
+
+        @helion.kernel(
+            config=helion.Config(block_sizes=[32], num_warps=4),
+            static_shapes=True,
+        )
+        def pow_scalar_kernel(x: torch.Tensor, out: torch.Tensor) -> None:
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (10000.0 ** x[tile]) + ((x[tile] + 0.5) ** 1.5)
+
+        a = torch.tensor(
+            [2.0, 0.0, -2.0, -2.0, -2.0, 1.0, 0.5, float("nan")],
+            device=DEVICE,
+            dtype=torch.float32,
+        )
+        b = torch.tensor(
+            [3.0, 0.0, 2.0, 3.0, 0.5, float("nan"), -2.0, 0.0],
+            device=DEVICE,
+            dtype=torch.float32,
+        )
+        for u, v, rtol, atol in (
+            (a, b, 1e-5, 1e-5),
+            (a.double(), b.double(), 1e-12, 1e-12),
+            (
+                torch.rand(32, device=DEVICE, dtype=torch.bfloat16) + 0.1,
+                torch.rand(32, device=DEVICE, dtype=torch.bfloat16) * 2.0,
+                1e-2,
+                1e-2,
+            ),
+        ):
+            out = torch.empty_like(u)
+            pow_kernel(u, v, out)
+            torch.testing.assert_close(
+                out, torch.pow(u, v), equal_nan=True, rtol=rtol, atol=atol
+            )
+
+        exponents = torch.arange(32, device=DEVICE, dtype=torch.float32) / 32.0
+        out_s = torch.empty_like(exponents)
+        pow_scalar_kernel(exponents, out_s)
+        expected_s = (10000.0**exponents) + ((exponents + 0.5) ** 1.5)
+        torch.testing.assert_close(out_s, expected_s, rtol=1e-4, atol=1e-4)

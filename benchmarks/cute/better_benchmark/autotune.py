@@ -24,6 +24,16 @@ that quote the port's source (``code_nosrc_sha256``), which is the one the
 kernel is pinned by, so a comment in the port or a line added above a kernel
 leaves the record standing.
 
+On the CuTe backend in the port regime the autotune ends with the polish of
+the port's cache hints (``polish.py``; ``--no-polish`` skips it): the
+searches read one kernel's time each, and a cache hint also decides what the
+port's other kernels find in L2. The record gets a ``polish`` entry, and the
+kernels a move was accepted for hold the polished decorator and digests in
+``kernels`` (the searches' entries stay under ``polish.searched_kernels``).
+A polish that accepts nothing, that fails, or that another process's work on
+the GPU reached (it is discarded; the record still counts as the job's
+samples say) leaves the searches' picks.
+
 Run it through ``campaign.py``, which gives every job a fresh process, a
 random seed (a fresh one, or with ``--seeds-from`` the one another run's
 autotune of the port had: the record's ``seed_from`` names that run), private
@@ -65,6 +75,7 @@ if __name__ == "__main__":
             os.environ[name] = value
 
 from benchmarks.cute.better_benchmark import common
+from benchmarks.cute.better_benchmark import polish
 import torch
 
 from helion.autotuner.metrics import register_post_autotune_hook
@@ -76,24 +87,23 @@ def check(
     """Structure and exact outputs must match eager; float drift beyond the
     loose tolerance is recorded (bench.py runs the anchored gate). An integer
     or boolean output that the default Inductor compile's does not reproduce
-    either must equal Inductor's instead (``common.check_outputs``), which
+    either must equal Inductor's instead (``common.pick_check_notes``), which
     the record says (``exact_vs_inductor``): the only case in which this job
     compiles the repro with Inductor."""
-    vs_inductor: list[dict[str, Any]] = []
-    try:
-        common.check_outputs(
-            actual,
-            expected,
-            rtol=args.rtol,
-            atol=args.atol,
-            stochastic=args.stochastic,
-            inductor=args.inductor,
-            vs_inductor=vs_inductor,
+    notes = common.pick_check_notes(
+        actual,
+        expected,
+        rtol=args.rtol,
+        atol=args.atol,
+        stochastic=args.stochastic,
+        inductor=args.inductor,
+    )
+    if "eager_allclose_warning" in notes:
+        record.setdefault("eager_allclose_warnings", []).append(
+            notes["eager_allclose_warning"]
         )
-    except common.FloatMismatch as error:
-        record.setdefault("eager_allclose_warnings", []).append(str(error)[:1000])
-    if vs_inductor:
-        record["exact_vs_inductor"] = vs_inductor
+    if "exact_vs_inductor" in notes:
+        record["exact_vs_inductor"] = notes["exact_vs_inductor"]
 
 
 def new_record(
@@ -212,26 +222,33 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "port regime needs every kernel call (PORTING.md)"
             )
         # Round trip: rebuild from the recorded decorators, as bench.py will.
-        pinned = common.load_port(
+        record["pin_roundtrip"] = common.pinned_round_trip(
             args.repro_id,
+            shape,
             args.backend,
-            pinned={name: k["decorator"] for name, k in kernels.items()},
+            kernels,
+            lambda again: check(again, expected, args, record),
         )
-
-        again = common.forward_on_poisoned_memory(pinned, args.repro_id, shape)
-        common.check_written(
-            again,
-            lambda byte: common.forward_on_poisoned_memory(
-                pinned, args.repro_id, shape, byte
-            ),
-        )
-        check(again, expected, args, record)
-        record["pin_roundtrip"] = common.pin_roundtrip(pinned, kernels)
         if not all(record["pin_roundtrip"].values()):
             raise RuntimeError(
                 f"pinned decorators generate different code: {record['pin_roundtrip']}"
             )
         record["status"] = "ok"
+        if common.polishes(args.backend, regime, args.no_polish):
+            # The record stays ok whatever becomes of the polish: it keeps
+            # the searches' picks unless a move was accepted and checked,
+            # and nothing else computed on the GPU meanwhile. (The polish
+            # samples its own stretch of this job for foreign work, inside
+            # the job's sampling, and discards itself when those samples
+            # speak against it: polish.sampled_for_foreign_work.)
+            record = polish.polished(
+                record,
+                expected=expected,
+                rtol=args.rtol,
+                atol=args.atol,
+                stochastic=args.stochastic,
+                inductor=args.inductor,
+            )
     except Exception:
         record["error"] = traceback.format_exc()
     finally:
@@ -261,6 +278,13 @@ def main() -> None:
         "after an L2 flush, as autotunes did before the regime existed "
         "(default: port for --backend cute, alone for triton, whose "
         "event-timed searches were not measured in the port regime)",
+    )
+    parser.add_argument(
+        "--no-polish",
+        action="store_true",
+        help="end with the searches: no polish of the cache hints on the "
+        "port's own time (polish.py; it runs for --backend cute in the port "
+        "regime)",
     )
     args = parser.parse_args()
     activity: dict[str, Any] = {}

@@ -124,7 +124,7 @@ def test_broadcast_reduction_keeps_its_default_lane_loop(copies: int) -> None:
 def test_broadcast_reduction_keeps_its_physical_thread_extent(
     copies: int, threads: int, width: int
 ) -> None:
-    with cpu_render_target():
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
         bound = cpu_bind(broadcast_count, (torch.ones(8), copies))
         config = bound.config_spec.default_config()
         config.config.update(num_threads=[2, threads], cute_vector_widths=[1, width])
@@ -140,7 +140,11 @@ def test_broadcast_reduction_keeps_its_physical_thread_extent(
     block = next(
         keyword.value for keyword in launches[0].keywords if keyword.arg == "block"
     )
-    assert ast.literal_eval(block) == (threads, 2, 1)
+    # Vectorizing the int64 output store at width=4 enables the register-tile
+    # reduction path, which maps the tile axis to thread_idx.x and keeps the
+    # reduction axis's physical thread extent on thread_idx.y.
+    expected = (2, threads, 1) if width == 4 else (threads, 2, 1)
+    assert ast.literal_eval(block) == expected
 
 
 @pytest.mark.parametrize("replicated", [True, False])

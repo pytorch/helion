@@ -1616,7 +1616,7 @@ def test_sampled_orientation_crossings_project_onto_a_physical_mn_worklist(
         )
         # (start, the sampled coordinates, the projected coordinates)
         cases: list[tuple[helion.Config, dict[str, object], dict[str, object]]] = [
-            # Only the N,M worklist issues a row tile from one CTA.
+            # Width 224 requires a 2-CTA M,N cluster (1-CTA M,N admits 128/256).
             (mn, {"tcgen05_cluster_m": 1}, {"tcgen05_cluster_m": 2, WIDTH: 224}),
             # ``None`` is the N,M orientation's inactive width.
             (mn, {WIDTH: None}, {WIDTH: 256, "tcgen05_cluster_n": 1}),
@@ -1639,8 +1639,8 @@ def test_sampled_orientation_crossings_project_onto_a_physical_mn_worklist(
             ),
             (
                 nm_one_cta,
-                {ORIENTATION: "mn"},
-                {ROW_TILE: 128, "tcgen05_cluster_m": 2, WIDTH: 256},
+                {ORIENTATION: "mn", WIDTH: 224},
+                {ROW_TILE: 128, "tcgen05_cluster_m": 2, WIDTH: 224},
             ),
         ]
         for start, sampled, projected in cases:
@@ -1653,6 +1653,25 @@ def test_sampled_orientation_crossings_project_onto_a_physical_mn_worklist(
             assert {key: repaired.get(key) for key in projected} == projected, sampled
             assert gen.unflatten(gen.flatten(repaired)) == repaired, sampled
             assert NATIVE_WORKLIST in bound.to_code(repaired), sampled
+        # 1-CTA source_m=128 (and 64) with width in (128, 256) is now a valid
+        # 1-CTA M,N worklist and names device_layout_dtype.
+        one_cta_mn = helion.Config.from_dict(nm_one_cta.config | {ORIENTATION: "mn"})
+        one_cta_src = bound.to_code(one_cta_mn)
+        assert NATIVE_WORKLIST in one_cta_src
+        assert "'device_layout_dtype': 'torch.int32'" in one_cta_src
+        one_cta_repaired = gen.unflatten(gen.flatten(one_cta_mn))
+        assert one_cta_repaired[ORIENTATION] == "mn"
+        assert one_cta_repaired["tcgen05_cluster_m"] == 1
+        assert one_cta_repaired[ROW_TILE] == 128
+        assert one_cta_repaired[WIDTH] == 256
+        assert gen.unflatten(gen.flatten(one_cta_repaired)) == one_cta_repaired
+        assert NATIVE_WORKLIST in bound.to_code(one_cta_repaired)
+        one_cta_64 = helion.Config.from_dict(
+            one_cta_repaired.config | {ROW_TILE: 64, WIDTH: 128}
+        )
+        one_cta_64_src = bound.to_code(one_cta_64)
+        assert NATIVE_WORKLIST in one_cta_64_src
+        assert "'device_layout_dtype': 'torch.int32'" in one_cta_64_src
         with pytest.raises(exc.InvalidConfig, match="requires an N,M worklist"):
             spec.normalized_config(helion.Config.from_dict(mn.config | {FUSED_K: 128}))
 
@@ -1906,3 +1925,36 @@ def test_a_best_available_seed_legal_under_mn_alone_is_timed_as_changed() -> Non
     assert len(untimed) == 2
     assert untimed[0] is seed
     assert untimed[1] is changed
+
+
+def test_high_group_count_mn_worklist_emits_epi32_ab6_clc4_and_immut_full_d() -> None:
+    """High-E M,N device-offset worklists (e.g. E=128) where default (128, 64)
+    C-ring pushes 4-stage CLC below ab_stages=6 recover an explicit (128, 32)
+    ab_stages=6 CLC seed and emit the full-tile immutable-D TMA store fast path."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        a, w, offs = _args(131072, 128, 2048, 768)
+        out = torch.empty((131072, 2048), dtype=torch.bfloat16)
+        bound = cpu_bind(
+            with_index_type(_grouped_offsets_into_callers_output),
+            (a, w, offs, out),
+        )
+        seeds = [
+            cfg
+            for _, cfg in bound.config_spec.create_config_generation().seed_flat_config_pairs()
+        ]
+        ab6_clc = [
+            s
+            for s in seeds
+            if s.config.get(ORIENTATION) == "mn"
+            and s.config.get("tcgen05_cluster_m") == 2
+            and s.config.get(ROW_TILE) == 256
+            and s.config.get(WIDTH) == 256
+            and s.config.get("tcgen05_ab_stages") == 6
+            and s.config.get("tcgen05_persistence_model") == "clc_persistent"
+            and s.config.get("tcgen05_sched_stage_count") == 4
+            and s.config.get("tcgen05_layout_overrides_epi_tile_n") == 32
+        ]
+        assert ab6_clc
+        code = bound.to_code(ab6_clc[0])
+        assert "tcgen05_grouped_immut_full_d" in code
+        assert "cute.domain_offset(" in code

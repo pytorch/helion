@@ -77,7 +77,9 @@ def relu_bn_bwd_partial_sums(
             grad = torch.where(mask, grad, 0.0)
             x = hl.load(bn_input, [row, tile_c], extra_mask=mask).to(torch.float32)
             centered = x - mean_c[None, None, :]
-            dot = dot + torch.sum(grad * centered, dim=1)
+            # A row past the end of a block holds x = 0, so its centered
+            # value is -mean: the product is masked as well (0 * inf).
+            dot = dot + torch.sum(torch.where(mask, grad * centered, 0.0), dim=1)
             total = total + torch.sum(grad, dim=1)
         dot_partial[tile_s, tile_c] = dot
         grad_partial[tile_s, tile_c] = total

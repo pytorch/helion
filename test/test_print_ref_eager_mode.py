@@ -43,6 +43,32 @@ class TestPrintOutputCode(TestCase):
             y = torch.randn([512, 512], device=DEVICE, dtype=HALF_DTYPE)
             torch.testing.assert_close(add(x, y), torch.add(x, y))
 
+    def test_ref_eager_mode_has_no_code_to_return(self):
+        """Asking a kernel in reference mode for its generated code says why there is none"""
+
+        @helion.kernel(autotune_effort="none", ref_mode=helion.RefMode.EAGER)
+        def double(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] * 2
+            return out
+
+        x = torch.randn([64], device=DEVICE)
+        bound = double.bind((x,))
+        config = bound.config_spec.default_config()
+        # Every way to the generated code goes through ``to_code``.
+        for ask in (
+            bound.to_code,
+            lambda: bound.to_code(config),
+            lambda: bound.to_triton_code(config),
+            lambda: bound.compile_config(config),
+            lambda: bound.set_config(config),
+            lambda: bound.autotune((x,)),
+        ):
+            with pytest.raises(exc.RefEagerModeCodePrintError):
+                ask()
+        torch.testing.assert_close(double(x), x * 2)
+
     def test_normal_mode_code_print(self):
         """Test that output code is in stderr when using @helion.kernel with normal mode"""
 

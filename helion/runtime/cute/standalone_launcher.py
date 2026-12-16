@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import shlex
 import struct as _standalone_struct
 import types
@@ -103,16 +104,17 @@ def _standalone_validate(arg: object, entry: tuple[Any, ...]) -> None:
             raise ValueError("Argument does not match the exported CuTe tensor layout")
     elif kind in ("constant", "scalar_constexpr"):
         expected = entry[-1]
-        # Bools and floats match exactly, type included, like the launcher's
-        # keys: floats by ``hex``, to the sign of zero, and a NaN, of which
-        # ``hex`` has neither the sign nor the payload, by its bits.  (A
-        # pinned NaN is ``float("nan")``: the export refuses any other.)
+        # Ints, bools and floats match exactly, type included, like the
+        # launcher's keys (an int constant takes neither 2.0 nor True):
+        # floats by ``hex``, to the sign of zero, and a NaN, of which ``hex``
+        # has neither the sign nor the payload, by its bits.  (A pinned NaN
+        # is ``float("nan")``: the export refuses any other.)
         if type(expected) is float:
             mismatch = type(arg) is not float or _standalone_float_key(
                 arg
             ) != _standalone_float_key(expected)
-        elif type(expected) is bool:
-            mismatch = type(arg) is not bool or arg != expected
+        elif type(expected) in (bool, int):
+            mismatch = type(arg) is not type(expected) or arg != expected
         else:
             mismatch = arg != expected
         if mismatch:
@@ -251,7 +253,11 @@ def _standalone_ensure_cuda_context() -> None:
 
 
 def _standalone_compile(
-    wrapper: object, launch_args: Sequence[object], options: str | None
+    wrapper: object,
+    launch_args: Sequence[object],
+    options: str | None,
+    *,
+    tvm_ffi: bool = True,
 ) -> Callable[..., object]:
     """Compile under the options Helion's launcher compiles with: the FFI
     bridge, and fp32 ``/`` as ``div.full.f32`` unless the kernel chose the
@@ -267,9 +273,18 @@ def _standalone_compile(
     first, so ``nvvm-options=-prec-div=0 nvvm-options=-fma=0`` would compile
     an fp32 ``/`` as the IEEE ``div.rn.f32``. The division and the
     contraction option (``-fma=0``) join in one value,
-    ``nvvm-options='-prec-div=0 -fma=0'``."""
+    ``nvvm-options='-prec-div=0 -fma=0'``.
+
+    ``tvm_ffi=False`` compiles without the FFI bridge, whether ``options``
+    name it or not, and with every other option as above: the C entry point
+    that ``export_to_c`` writes takes the launch's plain arguments (Helion's
+    ahead-of-time C export, ``helion.experimental.cute_export``).  The DSL's
+    ``CUTE_DSL_ENABLE_TVM_FFI`` environment variable still turns the bridge
+    on, over any option."""
     tokens = shlex.split(options or "")
-    if "--enable-tvm-ffi" not in tokens:
+    if not tvm_ffi:
+        tokens = [token for token in tokens if token != "--enable-tvm-ffi"]
+    elif "--enable-tvm-ffi" not in tokens:
         tokens.append("--enable-tvm-ffi")
     if not any(token in _STANDALONE_DIVISION_OPTIONS for token in tokens):
         tokens.append(_STANDALONE_DIVISION_OPTION)
@@ -324,7 +339,7 @@ def _default_cute_launcher(
         return
     launch_args: list[object] = []
     devices = set()
-    for entry, arg in zip(schema, args, strict=True):
+    for index, (entry, arg) in enumerate(zip(schema, args, strict=True)):
         _standalone_validate(arg, entry)
         kind = entry[0]
         if kind == "tensor":
@@ -349,6 +364,20 @@ def _default_cute_launcher(
                 )
             )
         elif kind != "scalar_constexpr":
+            if type(arg) is int and not -(2**63) <= arg < 2**63:
+                # The wrapper takes a runtime int as ``cutlass.Int64``, as
+                # Helion's launcher refuses one that does not fit
+                # (``helion.runtime.cute.arg_signature.check_runtime_int``).
+                # An int of the module's own arguments that only host code
+                # reads is not a launch's argument and is not checked.  The
+                # kernel's parameters are the schema's entries, in order.
+                parameter = tuple(inspect.signature(cast("Any", kernel)).parameters)[
+                    index
+                ]
+                raise OverflowError(
+                    f"The int argument `{parameter}` of the CuTe kernel "
+                    f"{kernel_name} is {arg}, which does not fit in int64"
+                )
             launch_args.append(arg)
     if alias is not None:
         _standalone_validate_mma_dag_aliases(args, *alias)

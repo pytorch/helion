@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import functools
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import sympy
@@ -13,10 +15,16 @@ from torch.utils._ordered_set import OrderedSet
 
 import helion
 from helion import _compat
+from helion import exc
+from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = pytest.mark.cpu_only
 
@@ -536,3 +544,129 @@ def test_a_matching_flexible_source_is_frozen():
         assert _ensure_stand_in(producer("buf_bias", "buf_r"), _LAYOUT_FIELDS)
     assert isinstance(buffers["buf_r"].get_layout(), ir.FixedLayout)
     assert isinstance(buffers["buf_bias"].get_layout(), ir.FlexibleLayout)
+
+
+@helion.kernel(backend="triton", autotune_effort="none")
+def _a_row_at_an_int_argument_in_two_reductions(
+    x: torch.Tensor, low: torch.Tensor, high: torch.Tensor, i: int
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(1)):
+        row = x[i, tile, :]
+        low[tile] = row.sum(-1)
+        high[tile] = row.amax(-1)
+    return low
+
+
+@helion.kernel(backend="triton", autotune_effort="none")
+def _rows_at_two_int_arguments(
+    x: torch.Tensor, low: torch.Tensor, high: torch.Tensor, i: int, j: int
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(1)):
+        low[tile] = x[i, tile]
+        high[tile] = x[j, tile] + 1.0
+    return low
+
+
+def _code_with_a_prologue_fused_into_x(
+    kernel: helion.Kernel, args: tuple[object, ...], config: helion.Config
+) -> str:
+    """``kernel``'s code as Inductor renders it with a prologue fused into
+    ``x``: its loads of ``x`` go through
+    ``HelionTemplateBuffer._codegen_prologue_fusion``.  The template buffer is
+    a stand-in that holds the fusion metadata alone, which is all that the
+    method reads of it."""
+    from helion._compiler._inductor import template_buffer
+
+    metadata = template_buffer._FusionMetadata(
+        epilogue_idx_by_param={},
+        epilogue_keep_store=set(),
+        prologue_vars={"x": {"result": "x_res", "xindex": "x_idx", "xmask": "x_msk"}},
+        prologue_fused_params={"x"},
+        prologue_has_source={"x"},
+    )
+    load_transform = functools.partial(
+        template_buffer.HelionTemplateBuffer._codegen_prologue_fusion,
+        SimpleNamespace(_fusion_metadata=metadata),
+    )
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, args)
+        root = template_buffer.render_inductor_ast(
+            bound, config, symbolic_input_layouts=False, load_transform=load_transform
+        )
+    return template_buffer.unparse(root, output_origin_lines=False)
+
+
+def _a_row_in_two_reductions_args(
+    row: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """The arguments of ``_a_row_at_an_int_argument_in_two_reductions``: ``x``
+    is three rows inside a buffer of five, so that a row counted from the wrong
+    end reads the buffer and not memory outside it."""
+    buffer = torch.arange(5 * 8 * 4, dtype=torch.float32).reshape(5, 8, 4)
+    buffer = buffer * 0.25 - 3.0
+    return buffer[1:4], torch.zeros(8), torch.zeros(8), row
+
+
+def _a_row_in_two_reductions_code() -> str:
+    """The code of ``_a_row_at_an_int_argument_in_two_reductions`` with a
+    prologue fused into ``x`` and both reductions rolled, rendered once for the
+    module: the row is an int argument, and its cases run that one code."""
+    if not _A_ROW_IN_TWO_REDUCTIONS_CODE:
+        _A_ROW_IN_TWO_REDUCTIONS_CODE.append(
+            _code_with_a_prologue_fused_into_x(
+                _a_row_at_an_int_argument_in_two_reductions,
+                _a_row_in_two_reductions_args(1),
+                helion.Config(block_sizes=[8], reduction_loops=[2]),
+            )
+        )
+    return _A_ROW_IN_TWO_REDUCTIONS_CODE[0]
+
+
+_A_ROW_IN_TWO_REDUCTIONS_CODE: list[str] = []
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("renders compiled code, which ref mode does not build")
+@pytest.mark.parametrize("row", [1, -1])
+def test_a_fused_input_loaded_at_two_sites_through_an_int_argument(
+    row: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The load sites of a fused prologue have one subscript, which
+    ``_codegen_prologue_fusion`` checks by the text of their indexes.  An int
+    argument may be negative, so its index is counted from the end by a
+    select.  Written as a statement, the select has a new name at each site,
+    and one load that two rolled reductions each emit would fail the check
+    with indexes that are equal.  For this check the select is part of the
+    index expression: the two sites compare equal, and the kernel computes
+    eager's values at a row counted from either end."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+    code = _a_row_in_two_reductions_code()
+    # One placeholder in each reduction's loop: neither is in the other's block.
+    assert code.count("<LOAD_INPUT_x>") == 2, code
+    # Inductor's hook writes the fused prologue in the placeholder's place.
+    # Here the prologue doubles ``x``.
+    code = code.replace(
+        "<LOAD_INPUT_x>",
+        "x_res = tl.load(x + x_idx, None if x_msk is True else x_msk) * 2.0",
+    )
+    x, low, high, _ = args = _a_row_in_two_reductions_args(row)
+    interpret_triton_selection(code, args, tmp_path / "fused.py", monkeypatch)
+    assert torch.equal(low, (2.0 * x[row]).sum(-1))
+    assert torch.equal(high, (2.0 * x[row]).amax(-1))
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("renders compiled code, which ref mode does not build")
+def test_fused_loads_at_two_int_arguments_keep_failing_the_check() -> None:
+    """The select as an expression does not blind the check of a fused
+    prologue's load sites: loads at two different int arguments have two
+    index texts."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+    with pytest.raises(exc.InductorLoweringError, match="different subscripts"):
+        _code_with_a_prologue_fused_into_x(
+            _rows_at_two_int_arguments,
+            (torch.zeros(3, 8), torch.zeros(8), torch.zeros(8), 1, 0),
+            helion.Config(block_sizes=[8]),
+        )

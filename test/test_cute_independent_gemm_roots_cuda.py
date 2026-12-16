@@ -1,7 +1,8 @@
 """Real CUDA coverage for independent GEMM roots of a kernel.
 
-Independent roots (no ``hl.barrier()``, no root touching the storage another
-root writes) launch once per root and match the fp32 torch reference.  A
+Independent roots (no ``hl.barrier()``, every cross-root access pair
+involving a write either on distinct storage or on provably disjoint static
+slices of one storage) launch once per root and match the fp32 torch reference.  A
 GEMM that reads another's output without ``hl.barrier()`` is no independent
 root: it keeps the persistent schedules its implicit dependency stage needs.
 
@@ -26,10 +27,18 @@ aliases of the arguments.  Roots of different K on the CLC region schedule
 (``persistent_clc``), merged and per root, match the static sweep bitwise.
 Roots reading a per-row bias through a stride-0 host view
 (``b.unsqueeze(1).expand(n, m)``) launch per root only (no merge is offered
-for that epilogue) and match the reference.
+for that epilogue) and match the reference.  Roots writing provably disjoint
+row or column slices of one freshly allocated output (with optional chained
+``permute().reshape()`` input views), and sequential K-parts reading host-sliced
+weights, also match the reference.
 """
 
 from __future__ import annotations
+
+import math
+import os
+import re
+from unittest import mock
 
 import pytest
 import torch
@@ -43,6 +52,7 @@ from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import stage_sources
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 
@@ -866,3 +876,936 @@ def test_merged_m_pair_512x256_matches_reference() -> None:
         torch.cuda.synchronize()
         for actual, ref in zip(out, refs, strict=True):
             torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _b2b_gemm_barrier(
+    x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    hdim = w1.size(0)
+    n = w2.size(0)
+    h = torch.empty([m, hdim], dtype=x.dtype, device=x.device)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, th in hl.tile([m, hdim]):
+        a1 = hl.zeros([tm, th], dtype=torch.float32)
+        for tk in hl.tile(k):
+            a1 = torch.addmm(a1, x[tm, tk], w1[th, tk].T)
+        h[tm, th] = torch.nn.functional.silu(a1).to(x.dtype)
+    hl.barrier()
+    for tm2, tn in hl.tile([m, n]):
+        a2 = hl.zeros([tm2, tn], dtype=torch.float32)
+        for th2 in hl.tile(hdim):
+            a2 = torch.addmm(a2, h[tm2, th2], w2[tn, th2].T)
+        y[tm2, tn] = a2.to(x.dtype)
+    return y
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_barrier_b2b_dep_zero_cuda() -> None:
+    # Back-to-back hl.barrier() GEMM (dep_part=0, 2-CTA TMA store): vary inputs
+    # across 4 consecutive launches and verify every output against its own
+    # reference so a missing counter reset cannot hide behind stale data.
+    generator = torch.Generator().manual_seed(2035)
+    batches = [
+        (
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((256, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+        )
+        for _ in range(4)
+    ]
+    refs = [
+        torch.nn.functional.silu(x.float() @ w1.float().T).to(torch.bfloat16).float()
+        @ w2.float().T
+        for x, w1, w2 in batches
+    ]
+    bound = _b2b_gemm_barrier.bind(batches[0])
+    state = bound.config_spec._cute_tcgen05_config
+    assert state.region_phase_deps == ((0, 1, 0),)
+    seed = next(
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    fn = bound.compile_config(seed)
+    for (x, w1, w2), ref in zip(batches, refs, strict=True):
+        out = fn(x, w1, w2)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _three_phase_gemm_barrier(
+    x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    h1_dim = w1.size(0)
+    h2_dim = w2.size(0)
+    n = w3.size(0)
+    h1 = torch.empty([m, h1_dim], dtype=x.dtype, device=x.device)
+    h2 = torch.empty([m, h2_dim], dtype=x.dtype, device=x.device)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, t1 in hl.tile([m, h1_dim]):
+        a1 = hl.zeros([tm, t1], dtype=torch.float32)
+        for tk in hl.tile(k):
+            a1 = torch.addmm(a1, x[tm, tk], w1[t1, tk].T)
+        h1[tm, t1] = a1.to(x.dtype)
+    hl.barrier()
+    for tm2, t2 in hl.tile([m, h2_dim]):
+        a2 = hl.zeros([tm2, t2], dtype=torch.float32)
+        for th1 in hl.tile(h1_dim):
+            a2 = torch.addmm(a2, h1[tm2, th1], w2[t2, th1].T)
+        h2[tm2, t2] = a2.to(x.dtype)
+    hl.barrier()
+    for tm3, tn in hl.tile([m, n]):
+        a3 = hl.zeros([tm3, tn], dtype=torch.float32)
+        for th2 in hl.tile(h2_dim):
+            a3 = torch.addmm(a3, h2[tm3, th2], w3[tn, th2].T)
+        y[tm3, tn] = a3.to(x.dtype)
+    return y
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_barrier_multiwave_concurrent_streams_and_3phase_cuda() -> None:
+    # 1. Multi-wave (> resident clusters) b2b barrier GEMM + concurrent 2-stream
+    #    launches: exercises CTAs running both producer and consumer tiles,
+    #    cached ready flags, multi-tile counter reset, and cooperative full-grid
+    #    residency under concurrent streams (no deadlock).
+    generator = torch.Generator().manual_seed(2036)
+
+    def _b2b_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            (torch.randn((2048, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((1024, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((1024, 1024), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+        )
+
+    batch_a, batch_b = _b2b_batch(), _b2b_batch()
+    ref_a = (
+        torch.nn.functional.silu(batch_a[0].float() @ batch_a[1].float().T)
+        .to(torch.bfloat16)
+        .float()
+        @ batch_a[2].float().T
+    )
+    ref_b = (
+        torch.nn.functional.silu(batch_b[0].float() @ batch_b[1].float().T)
+        .to(torch.bfloat16)
+        .float()
+        @ batch_b[2].float().T
+    )
+    bound_mw = _b2b_gemm_barrier.bind(batch_a)
+    seed_mw = next(
+        s
+        for s in bound_mw.config_spec.compiler_seed_configs
+        if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    # Pin a 128x128 tile so both producer (2048x1024 -> 128 tiles) and consumer
+    # (2048x1024 -> 128 tiles) exceed the device's resident 2-CTA cluster count,
+    # guaranteeing multi-wave execution (every CTA runs both producer & consumer
+    # tiles, hits the cached ready flag, and exercises multi-tile counter reset
+    # plus full-GPU cooperative residency under concurrent 2-stream launches).
+    cfg_mw_dict = dict(seed_mw.config)
+    cfg_mw_dict["block_sizes"] = [128, 128, 64, 128, 128, 64]
+    bound_mw.config_spec.normalize(cfg_mw_dict, _fix_invalid=True)
+    cfg_mw = helion.Config.from_dict(cfg_mw_dict)
+    code_mw = bound_mw.to_code(cfg_mw)
+    cluster_m = int(cfg_mw.config.get("tcgen05_cluster_m", 1))
+    num_sm = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+    grid_clusters = max(1, num_sm // cluster_m)
+    prod_match = re.search(r"_TCGEN05_SYNC_TARGET_0 = (\d+)", code_mw)
+    cons_match = re.search(r"_TCGEN05_SYNC_RESET_0 = (\d+)", code_mw)
+    assert prod_match is not None and cons_match is not None
+    prod_target = int(prod_match.group(1))
+    cons_reset = int(cons_match.group(1))
+    assert prod_target // cluster_m > grid_clusters
+    assert cons_reset // cluster_m > grid_clusters
+    fn_mw = bound_mw.compile_config(cfg_mw)
+    # Warm up first, then launch concurrently on two non-default streams.
+    torch.testing.assert_close(fn_mw(*batch_a).float(), ref_a, atol=2e-2, rtol=2e-2)
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    for _ in range(4):
+        with torch.cuda.stream(s1):
+            out_a = fn_mw(*batch_a)
+        with torch.cuda.stream(s2):
+            out_b = fn_mw(*batch_b)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_a.float(), ref_a, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_b.float(), ref_b, atol=2e-2, rtol=2e-2)
+
+    # 2. Three-phase barrier chain (0 -> 1 -> 2) across 2 consecutive launches.
+    b3_inputs = [
+        (
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((256, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((512, 256), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+            (torch.randn((512, 512), generator=generator) / 16.0).to(
+                DEVICE, torch.bfloat16
+            ),
+        )
+        for _ in range(2)
+    ]
+    bound_3 = _three_phase_gemm_barrier.bind(b3_inputs[0])
+    assert bound_3.config_spec._cute_tcgen05_config.region_phase_deps == (
+        (0, 1, 0),
+        (1, 2, 0),
+    )
+    seed_3 = next(
+        s
+        for s in bound_3.config_spec.compiler_seed_configs
+        if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    fn_3 = bound_3.compile_config(seed_3)
+    for x, w1, w2, w3 in b3_inputs:
+        h1_ref = (x.float() @ w1.float().T).to(torch.bfloat16).float()
+        h2_ref = (h1_ref @ w2.float().T).to(torch.bfloat16).float()
+        y_ref = h2_ref @ w3.float().T
+        out_3 = fn_3(x, w1, w2, w3)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_3.float(), y_ref, atol=3e-2, rtol=3e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _lora_one_launch_barrier(
+    x: torch.Tensor, w: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float
+) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(0)
+    r = a.size(0)
+    t = torch.empty([m, r], dtype=x.dtype, device=x.device)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tr in hl.tile([m, r]):
+        acc = hl.zeros([tm, tr], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], a[tr, tk].T)
+        t[tm, tr] = (acc.to(x.dtype).to(torch.float32) * scale).to(x.dtype)
+    hl.barrier()
+    for tm2, tn in hl.tile([m, n]):
+        acc2 = hl.zeros([tm2, tn], dtype=torch.float32)
+        for tk2 in hl.tile(k):
+            acc2 = torch.addmm(acc2, x[tm2, tk2], w[tn, tk2].T)
+        for tq in hl.tile(r):
+            acc2 = torch.addmm(acc2, t[tm2, tq], b[tn, tq].T)
+        y[tm2, tn] = acc2.to(x.dtype)
+    return y
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_barrier_lora_dep_part_and_swap_ab_cuda() -> None:
+    # LoRA 1-launch (dep_part=1): 2-CTA TMA store (M=512, r=64), 1-CTA SIMT
+    # store (M=64, r=16), and skinny-M swap_ab 1-CTA (M=16, r=16) + CUDA graph
+    # replay across distinct inputs to verify self-resetting sync counters.
+    generator = torch.Generator().manual_seed(2036)
+    scale = 2.0
+    for m, k, n, r, want_cm, test_graph in (
+        (512, 512, 512, 64, 2, False),
+        (64, 512, 512, 16, 1, False),
+        (16, 512, 512, 16, 1, True),
+    ):
+        batches = [
+            (
+                (torch.randn((m, k), generator=generator) / k**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+                (torch.randn((n, k), generator=generator) / k**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+                (torch.randn((r, k), generator=generator) / k**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+                (torch.randn((n, r), generator=generator) / r**0.5).to(
+                    DEVICE, torch.bfloat16
+                ),
+            )
+            for _ in range(3)
+        ]
+        refs = [
+            xl.float() @ wl.float().T
+            + ((xl.float() @ al.float().T).to(torch.bfloat16).float() * scale)
+            .to(torch.bfloat16)
+            .float()
+            @ bl.float().T
+            for xl, wl, al, bl in batches
+        ]
+        bound = _lora_one_launch_barrier._bind_isolated((*batches[0], scale))
+        assert bound.config_spec._cute_tcgen05_config.region_phase_deps == ((0, 1, 1),)
+        with bound.env:
+            seeds = CuteMaterializedMmaHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        chosen = next(
+            seed
+            for seed in seeds
+            if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+            and seed.config.get("tcgen05_cluster_m") == want_cm
+        )
+        fn = bound.compile_config(chosen, allow_print=False)
+        outs = [fn(*args, scale) for args in batches]
+        torch.cuda.synchronize()
+        for actual, ref in zip(outs, refs, strict=True):
+            torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)
+        if test_graph:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                g_outs = [fn(*args, scale) for args in batches]
+            for _ in range(4):
+                graph.replay()
+            torch.cuda.synchronize()
+            for actual, ref in zip(g_outs, refs, strict=True):
+                torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_disjoint_sliced_outputs_and_sliced_k_parts_cuda() -> None:
+    """Blackwell end-to-end correctness for (a) merged disjoint column-slice
+    outputs (``cat_n_mm``), (b) merged disjoint row-slice outputs with chained
+    permute+reshape views (``qkv_grad_cat_mm``), and (c) sequential K-parts
+    with host-sliced weights (``cat_k_mm``)."""
+    torch.manual_seed(0)
+
+    @helion.kernel(static_shapes=True)
+    def _cat_n_3(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        n0, n1, n2 = w0.size(0), w1.size(0), w2.size(0)
+        out = torch.empty([m, n0 + n1 + n2], dtype=x.dtype, device=x.device)
+        o0 = out[:, :n0]
+        o1 = out[:, n0 : n0 + n1]
+        o2 = out[:, n0 + n1 :]
+        for tm, tn in hl.tile([m, n0]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w0[tn, tk].T)
+            o0[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([m, n1]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w1[tn, tk].T)
+            o1[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([m, n2]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w2[tn, tk].T)
+            o2[tm, tn] = acc.to(out.dtype)
+        return out
+
+    x = torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    w0 = torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    w1 = torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    w2 = torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    ref_n = torch.cat([x @ w0.T, x @ w1.T, x @ w2.T], dim=1)
+    bound_n = _cat_n_3.bind((x, w0, w1, w2))
+    seeds_n = [
+        cfg for _, cfg in ConfigGeneration(bound_n.config_spec).seed_flat_config_pairs()
+    ]
+    merged_n = next(
+        s for s in seeds_n if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    got_n = bound_n.compile_config(merged_n, allow_print=False)(x, w0, w1, w2)
+    torch.testing.assert_close(got_n.float(), ref_n.float(), atol=2e-2, rtol=2e-2)
+
+    @helion.kernel(static_shapes=True)
+    def _qkv_grad_2(
+        dq: torch.Tensor, dk: torch.Tensor, x_in: torch.Tensor
+    ) -> torch.Tensor:
+        _b, h, _s, d = dq.size()
+        t, c = x_in.size()
+        w = h * d
+        aq = dq.permute(0, 2, 1, 3).reshape(t, w)
+        ak = dk.permute(0, 2, 1, 3).reshape(t, w)
+        out = torch.empty([2 * w, c], dtype=x_in.dtype, device=x_in.device)
+        oq = out[:w]
+        ok = out[w:]
+        for tm, tn in hl.tile([w, c]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(t):
+                acc = torch.addmm(acc, aq[tk, tm].T, x_in[tk, tn])
+            oq[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([w, c]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(t):
+                acc = torch.addmm(acc, ak[tk, tm].T, x_in[tk, tn])
+            ok[tm, tn] = acc.to(out.dtype)
+        return out
+
+    dq = (
+        torch.randn((4, 64, 4, 64), dtype=torch.bfloat16, device=DEVICE).permute(
+            0, 2, 1, 3
+        )
+        * 0.2
+    )
+    dk = (
+        torch.randn((4, 64, 4, 64), dtype=torch.bfloat16, device=DEVICE).permute(
+            0, 2, 1, 3
+        )
+        * 0.2
+    )
+    x_in = torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    ref_q = torch.cat(
+        [
+            dq.permute(0, 2, 1, 3).reshape(256, 256).T @ x_in,
+            dk.permute(0, 2, 1, 3).reshape(256, 256).T @ x_in,
+        ],
+        dim=0,
+    )
+    bound_q = _qkv_grad_2.bind((dq, dk, x_in))
+    seeds_q = [
+        cfg for _, cfg in ConfigGeneration(bound_q.config_spec).seed_flat_config_pairs()
+    ]
+    merged_q = next(
+        s for s in seeds_q if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    )
+    got_q = bound_q.compile_config(merged_q, allow_print=False)(dq, dk, x_in)
+    torch.testing.assert_close(got_q.float(), ref_q.float(), atol=2e-2, rtol=2e-2)
+
+    @helion.kernel(static_shapes=True)
+    def _cat_k_3(
+        x0: torch.Tensor, x1: torch.Tensor, x2: torch.Tensor, w: torch.Tensor
+    ) -> torch.Tensor:
+        m, k0 = x0.size()
+        k1, k2 = x1.size(1), x2.size(1)
+        n = w.size(1)
+        w0 = w[:k0]
+        w1 = w[k0 : k0 + k1]
+        w2 = w[k0 + k1 :]
+        out = torch.empty([m, n], dtype=x0.dtype, device=x0.device)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k0):
+                acc = torch.addmm(acc, x0[tm, tk], w0[tk, tn])
+            for tk in hl.tile(k1):
+                acc = torch.addmm(acc, x1[tm, tk], w1[tk, tn])
+            for tk in hl.tile(k2):
+                acc = torch.addmm(acc, x2[tm, tk], w2[tk, tn])
+            out[tm, tn] = acc.to(out.dtype)
+        return out
+
+    x0 = torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    x1 = torch.randn((512, 128), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    x2 = torch.randn((512, 128), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    w_all = torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    ref_k = torch.cat([x0, x1, x2], dim=1) @ w_all
+    bound_k = _cat_k_3.bind((x0, x1, x2, w_all))
+    assert bound_k.config_spec._cute_tcgen05_config.matmul_operands_tma_provable
+    got_k = bound_k.compile_config(
+        bound_k.config_spec.default_config(), allow_print=False
+    )(x0, x1, x2, w_all)
+    torch.testing.assert_close(got_k.float(), ref_k.float(), atol=2e-2, rtol=2e-2)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_pad_n_mm_bounds_padded_tma_cuda() -> None:
+    """Verify bounds-padded MMA operands lowered via TMA OOB zero-fill on
+    Blackwell across prefill and swapped flat decode."""
+
+    @helion.kernel(static_shapes=True)
+    def _pad_n(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        m, k = x.size()
+        v = w.size(0)
+        vp = (v + 7) // 8 * 8
+        out = torch.empty([m, vp], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, vp]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                wt = hl.load(w, [tn, tk], extra_mask=(tn.index < v)[:, None])
+                acc = torch.addmm(acc, x[tm, tk], wt.T)
+            out[tm, tn] = acc.to(out.dtype)
+        return out
+
+    # 1. Prefill two-CTA TMA bounds-padded matmul.
+    x0 = torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    w0 = torch.randn((505, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    ref0 = torch.nn.functional.pad(x0 @ w0.T, (0, 7))
+    b0 = _pad_n.bind((x0, w0))
+    assert b0.config_spec._cute_tcgen05_config.matmul_operands_tma_provable
+    got0 = b0.compile_config(
+        b0.config_spec.compiler_seed_configs[0], allow_print=False
+    )(x0, w0)
+    torch.testing.assert_close(got0.float(), ref0.float(), atol=2e-2, rtol=2e-2)
+    assert got0[:, 505:].abs().max().item() == 0.0
+
+    # 2. Swapped decode M=16 over partial Vp=296 (not multiple of 64 -> flat
+    #    1-CTA swapped seed).
+    x1 = torch.randn((16, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    w1 = torch.randn((289, 256), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    ref1 = torch.nn.functional.pad(x1 @ w1.T, (0, 7))
+    b1 = _pad_n.bind((x1, w1))
+    assert b1.config_spec._cute_tcgen05_config.swap_ab
+    assert "flat" in b1.config_spec.allowed_pid_types
+    assert "persistent_interleaved" not in b1.config_spec.allowed_pid_types
+    assert any(
+        s.config.get("pid_type") == "flat" for s in b1.config_spec.compiler_seed_configs
+    )
+    got1 = b1.compile_config(
+        b1.config_spec.compiler_seed_configs[0], allow_print=False
+    )(x1, w1)
+    torch.testing.assert_close(got1.float(), ref1.float(), atol=2e-2, rtol=2e-2)
+    assert got1[:, 289:].abs().max().item() == 0.0
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_pad_n_mm_non_tma_fallbacks_cuda() -> None:
+    """Verify non-TMA fallbacks on bounds-padded operands preserve exact masked
+    semantics (unaligned K, seeded accumulator, warp tiles, no flat-edge TMA)."""
+
+    @helion.kernel(static_shapes=True)
+    def _pad_n(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        m, k = x.size()
+        v = w.size(0)
+        vp = (v + 7) // 8 * 8
+        out = torch.empty([m, vp], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, vp]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                wt = hl.load(w, [tn, tk], extra_mask=(tn.index < v)[:, None])
+                acc = torch.addmm(acc, x[tm, tk], wt.T)
+            out[tm, tn] = acc.to(out.dtype)
+        return out
+
+    # 1. Unaligned K=130 on a tcgen05-sized shape declines TMA bounds-padding
+    #    at operand analysis and falls back cleanly without losing zeros.
+    x2 = torch.randn((256, 130), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    w2 = torch.randn((249, 130), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    ref2 = torch.nn.functional.pad(x2 @ w2.T, (0, 7))
+    b2 = _pad_n.bind((x2, w2))
+    assert not b2.config_spec._cute_tcgen05_config.search_enabled
+    got2 = b2.compile_config(b2.config_spec.default_config(), allow_print=False)(x2, w2)
+    torch.testing.assert_close(got2.float(), ref2.float(), atol=2e-2, rtol=2e-2)
+    assert got2[:, 249:].abs().max().item() == 0.0
+
+    # 2. Non-zero accumulator seed declines TMA bounds-padding and preserves
+    #    exact 1.0 in the padded tail columns (no scalar-copy OOB read).
+    @helion.kernel(static_shapes=True)
+    def _pad_n_seeded(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        m, k = x.size()
+        v = w.size(0)
+        vp = (v + 7) // 8 * 8
+        out = torch.empty([m, vp], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, vp]):
+            acc = hl.full([tm, tn], 1.0, dtype=torch.float32)
+            for tk in hl.tile(k):
+                wt = hl.load(w, [tn, tk], extra_mask=(tn.index < v)[:, None])
+                acc = torch.addmm(acc, x[tm, tk], wt.T)
+            out[tm, tn] = acc.to(out.dtype)
+        return out
+
+    xs = torch.randn((256, 128), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    ws = torch.randn((249, 128), dtype=torch.bfloat16, device=DEVICE) * 0.2
+    refs = torch.nn.functional.pad(xs @ ws.T, (0, 7)) + 1.0
+    bs = _pad_n_seeded.bind((xs, ws))
+    gots = bs.compile_config(bs.config_spec.default_config(), allow_print=False)(xs, ws)
+    torch.testing.assert_close(gots.float(), refs.float(), atol=2e-2, rtol=2e-2)
+    assert gots[:, 249:].sub(1.0).abs().max().item() == 0.0
+
+    # 3. Non-tcgen05 small warp tiles (16, 8, 16) under HELION_CUTE_MMA_IMPL=warp
+    #    keep full K lanes (sum = 128.0 on valid cols, 0.0 on padded tail).
+    @helion.kernel(static_shapes=True)
+    def _pad_n_small_warp(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        m, k = x.size()
+        v = w.size(0)
+        vp = (v + 7) // 8 * 8
+        out = torch.empty([m, vp], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, vp], block_size=[16, 8]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k, block_size=16):
+                wt = hl.load(w, [tn, tk], extra_mask=(tn.index < v)[:, None])
+                acc = torch.addmm(acc, x[tm, tk], wt.T)
+            out[tm, tn] = acc.to(out.dtype)
+        return out
+
+    x_ones = torch.ones((256, 128), dtype=torch.bfloat16, device=DEVICE)
+    w_ones = torch.ones((249, 128), dtype=torch.bfloat16, device=DEVICE)
+    with mock.patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "warp"}):
+        b_ones = _pad_n_small_warp.bind((x_ones, w_ones))
+        got_ones = b_ones.compile_config(
+            b_ones.config_spec.default_config(), allow_print=False
+        )(x_ones, w_ones)
+    assert got_ones[:, :249].sub(128.0).abs().max().item() == 0.0
+    assert got_ones[:, 249:].abs().max().item() == 0.0
+
+    # 4. cute_flat_edge_tma=False declines mixed TMA+scalar copy and preserves
+    #    exact zeros on padded tail columns.
+    @helion.kernel(static_shapes=True, cute_flat_edge_tma=False)
+    def _pad_n_no_edge_tma(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        m, k = x.size()
+        v = w.size(0)
+        vp = (v + 7) // 8 * 8
+        out = torch.empty([m, vp], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, vp]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                wt = hl.load(w, [tn, tk], extra_mask=(tn.index < v)[:, None])
+                acc = torch.addmm(acc, x[tm, tk], wt.T)
+            out[tm, tn] = acc.to(out.dtype)
+        return out
+
+    b_ne = _pad_n_no_edge_tma.bind((xs, ws))
+    got_ne = b_ne.compile_config(b_ne.config_spec.default_config(), allow_print=False)(
+        xs, ws
+    )
+    ref_ne = torch.nn.functional.pad(xs @ ws.T, (0, 7))
+    torch.testing.assert_close(got_ne.float(), ref_ne.float(), atol=2e-2, rtol=2e-2)
+    assert got_ne[:, 249:].abs().max().item() == 0.0
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_hier_k_head_merge_fwd_and_wgrad_cuda() -> None:
+    """Hierarchical-K tcgen05 execution across nk/kn, ragged M, D=96, and mid-batch wgrad."""
+
+    @helion.kernel(static_shapes=True)
+    def _hm_nk(o: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        b, h, s, d = o.size()
+        n = w.size(0)
+        h = hl.specialize(h)
+        w3 = w.view(n, h, d)
+        out = torch.empty([b, s, n], dtype=o.dtype, device=o.device)
+        for tb, ts, tn in hl.tile([b, s, n], block_size=[1, None, None]):
+            acc = hl.zeros([ts, tn], dtype=torch.float32)
+            for hh in hl.grid(h):
+                for td in hl.tile(d):
+                    acc = torch.addmm(acc, o[tb.begin, hh, ts, td], w3[tn, hh, td].T)
+            out[tb.begin, ts, tn] = acc.to(out.dtype)
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _hm_kn(o: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        b, h, s, d = o.size()
+        n = w.size(1)
+        h = hl.specialize(h)
+        w3 = w.view(h, d, n)
+        out = torch.empty([b, s, n], dtype=o.dtype, device=o.device)
+        for tb, ts, tn in hl.tile([b, s, n], block_size=[1, None, None]):
+            acc = hl.zeros([ts, tn], dtype=torch.float32)
+            for hh in hl.grid(h):
+                for td in hl.tile(d):
+                    acc = torch.addmm(acc, o[tb.begin, hh, ts, td], w3[hh, td, tn])
+            out[tb.begin, ts, tn] = acc.to(out.dtype)
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _hm_wgrad(o: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
+        b, h, s, d = o.size()
+        n = dy.size(-1)
+        b = hl.specialize(b)
+        dy3 = dy.view(b, s, n)
+        dw = torch.empty([n, h, d], dtype=o.dtype, device=o.device)
+        for tn, th, td in hl.tile([n, h, d], block_size=[None, 1, None]):
+            acc = hl.zeros([tn, td], dtype=torch.float32)
+            for bi in hl.grid(b):
+                for ts in hl.tile(s):
+                    acc = torch.addmm(acc, dy3[bi, ts, tn].T, o[bi, th.begin, ts, td])
+            dw[tn, th.begin, td] = acc.to(dw.dtype)
+        return dw.view(n, h * d)
+
+    gen = torch.Generator(device=DEVICE).manual_seed(2026)
+
+    # 1. nk, kn, ragged S=197 (2-CTA persistent pair), and D=96 (bk=32).
+    for kfn, (b, h, s, d, _n), w_shape, layout in (
+        (_hm_nk, (2, 4, 256, 64, 256), (256, 256), "nk"),
+        (_hm_kn, (2, 4, 256, 64, 256), (256, 256), "kn"),
+        (_hm_nk, (32, 4, 197, 64, 512), (512, 256), "nk"),
+        (_hm_nk, (2, 4, 256, 96, 256), (256, 384), "nk"),
+    ):
+        o = torch.randn(
+            (b, h, s, d), dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ) / math.sqrt(h * d)
+        w = torch.randn(w_shape, dtype=torch.bfloat16, device=DEVICE, generator=gen)
+        bk = kfn.bind((o, w))
+        seeds = [
+            c for _, c in ConfigGeneration(bk.config_spec).seed_flat_config_pairs()
+        ]
+        cfg = seeds[0] if seeds else bk.config_spec.default_config()
+        if s == 197:
+            assert any(
+                s_.config.get("block_sizes") == [256, 256, 64]
+                and s_.config.get("tcgen05_cluster_m") == 2
+                for s_ in seeds
+            )
+        if d == 96:
+            assert cfg.config["block_sizes"][-1] == 32
+        assert "'lhs_hier_k_view':" in bk.to_triton_code(cfg)
+        got = bk.compile_config(cfg, allow_print=False)(o, w)
+        o_flat = o.transpose(1, 2).reshape(b, s, h * d)
+        ref = o_flat @ (w.T if layout == "nk" else w)
+        torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+    # 1b. Padded inner-K D=80 forward (exact_bk=16 < 32): execute both bk=64
+    #     (k_in_tiles=2, k % 2 / k // 2 split) and bk=128 (k_in_tiles=1, box
+    #     wider than k_in) with hardware TMA OOB zero-fill past D=80.
+    o80 = torch.randn(
+        (2, 4, 128, 80), dtype=torch.bfloat16, device=DEVICE, generator=gen
+    ) / math.sqrt(4 * 80)
+    w80 = torch.randn((256, 320), dtype=torch.bfloat16, device=DEVICE, generator=gen)
+    bk80 = _hm_nk.bind((o80, w80))
+    ref80 = o80.transpose(1, 2).reshape(2, 128, 320) @ w80.T
+    for bk_k, expect_tok in ((64, "% cutlass.Int32(2)"), (128, "tma_gA[None, 0,")):
+        cfg80 = helion.Config(
+            block_sizes=[128, 128, bk_k],
+            pid_type="persistent_blocked",
+            tcgen05_cluster_m=2,
+            tcgen05_cta_group="two",
+            tcgen05_ab_stages=4,
+            tcgen05_c_stages=2,
+        )
+        code80 = bk80.to_triton_code(cfg80)
+        assert "'padded': True" in code80
+        assert expect_tok in code80
+        got80 = bk80.compile_config(cfg80, allow_print=False)(o80, w80)
+        torch.testing.assert_close(got80.float(), ref80.float(), atol=2e-2, rtol=2e-2)
+
+    # 2. wgrad with mid-batch output dw[tile_n, tile_h.begin, tile_d]: whole TMA
+    #    store (D=64), partial SIMT edge store (D=80), and H=128 >= bm with
+    #    ragged N=304 (16B-aligned, N % 128 != 0) under mixed SIMT non-TMA store.
+    for b, h, s, d, n, force_direct in (
+        (2, 4, 256, 64, 256, False),
+        (2, 4, 128, 80, 256, False),
+        (2, 128, 128, 64, 304, True),
+    ):
+        o = torch.randn(
+            (b, h, s, d), dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ) / math.sqrt(b * s)
+        dy = torch.randn((b, s, n), dtype=torch.bfloat16, device=DEVICE, generator=gen)
+        bk = _hm_wgrad.bind((o, dy))
+        if force_direct:
+            cfg = helion.Config(
+                block_sizes=[128, 64, 64],
+                pid_type="flat",
+                tcgen05_cluster_m=1,
+                tcgen05_ab_stages=2,
+                tcgen05_c_store_mode="direct",
+            )
+        else:
+            seeds = [
+                c for _, c in ConfigGeneration(bk.config_spec).seed_flat_config_pairs()
+            ]
+            cfg = seeds[0] if seeds else bk.config_spec.default_config()
+        assert "'lhs_hier_k_view':" in bk.to_triton_code(cfg)
+        got = bk.compile_config(cfg, allow_print=False)(o, dy)
+        ref = dy.reshape(b * s, n).T @ o.transpose(1, 2).reshape(b * s, h * d)
+        torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_unit_m_shared_weight_batch_collapse_cuda() -> None:
+    """Shared-weight unit-M batch-M collapse executes accurately on tcgen05 for
+    both hierarchical-K decode and ordinary batched shared-weight GEMMs
+    (including swapped B=32 < 64)."""
+
+    @helion.kernel(static_shapes=True)
+    def _hm_decode(o: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        b, h, s, d = o.size()
+        n = w.size(0)
+        h = hl.specialize(h)
+        w3 = w.view(n, h, d)
+        out = torch.empty([b, s, n], dtype=o.dtype, device=o.device)
+        for tb, ts, tn in hl.tile([b, s, n], block_size=[1, None, None]):
+            acc = hl.zeros([ts, tn], dtype=torch.float32)
+            for hh in hl.grid(h):
+                for td in hl.tile(d):
+                    acc = torch.addmm(acc, o[tb.begin, hh, ts, td], w3[tn, hh, td].T)
+            out[tb.begin, ts, tn] = acc.to(out.dtype)
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _bmm_shared_w(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        b, s, k = x.size()
+        n = w.size(0)
+        out = torch.empty([b, s, n], dtype=x.dtype, device=x.device)
+        for tb, ts, tn in hl.tile([b, s, n], block_size=[1, None, None]):
+            acc = hl.zeros([ts, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tb.begin, ts, tk], w[tn, tk].T)
+            out[tb.begin, ts, tn] = acc.to(out.dtype)
+        return out
+
+    gen = torch.Generator(device=DEVICE).manual_seed(2028)
+    for b_sz in (64, 32):
+        expect_swap = b_sz < 64
+        # 1. Hierarchical-K decode (B=64 native + B=32 tcgen05_swap_ab=True).
+        o = torch.randn(
+            (b_sz, 8, 1, 128), dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ) / math.sqrt(8 * 128)
+        w = torch.randn((512, 1024), dtype=torch.bfloat16, device=DEVICE, generator=gen)
+        bk = _hm_decode.bind((o, w))
+        assert len(bk.host_function.device_ir.grid_block_ids[0]) == 2
+        seeds = [
+            c for _, c in ConfigGeneration(bk.config_spec).seed_flat_config_pairs()
+        ]
+        cfg = (
+            next(s for s in seeds if s.config.get("tcgen05_swap_ab") is True)
+            if expect_swap
+            else seeds[0]
+        )
+        code = bk.to_triton_code(cfg)
+        assert "'lhs_hier_k_view':" in code and "'rhs_hier_k_view':" in code
+        if expect_swap:
+            assert cfg.config.get("tcgen05_swap_ab") is True
+            assert "mode=[2, 0]" in code
+        got = bk.compile_config(cfg, allow_print=False)(o, w)
+        ref = o.transpose(1, 2).reshape(b_sz, 1, 1024) @ w.T
+        torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+        # 2. Ordinary batched shared-weight decode (B=64 native + B=32 swap_ab).
+        x = torch.randn(
+            (b_sz, 1, 1024), dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ) / math.sqrt(1024)
+        bk_p = _bmm_shared_w.bind((x, w))
+        assert len(bk_p.host_function.device_ir.grid_block_ids[0]) == 2
+        seeds_p = [
+            c for _, c in ConfigGeneration(bk_p.config_spec).seed_flat_config_pairs()
+        ]
+        cfg_p = (
+            next(s for s in seeds_p if s.config.get("tcgen05_swap_ab") is True)
+            if expect_swap
+            else seeds_p[0]
+        )
+        code_p = bk_p.to_triton_code(cfg_p)
+        if expect_swap:
+            assert cfg_p.config.get("tcgen05_swap_ab") is True
+            assert "'rhs_flat_view':" in code_p and "mode=[2, 0]" in code_p
+        else:
+            assert "'lhs_flat_view':" in code_p
+        got_p = bk_p.compile_config(cfg_p, allow_print=False)(x, w)
+        ref_p = x @ w.T
+        torch.testing.assert_close(got_p.float(), ref_p.float(), atol=2e-2, rtol=2e-2)
+
+    # 3. Column-major singleton-0 output and oversized destination clipping.
+    @helion.kernel(static_shapes=True)
+    def _bmm_col_major(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        b, s, k = x.size()
+        n = w.size(0)
+        out = torch.empty([s, n, b], dtype=x.dtype, device=x.device).permute(0, 2, 1)
+        for tb, ts, tn in hl.tile([b, s, n], block_size=[1, None, None]):
+            acc = hl.zeros([ts, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tb.begin, ts, tk], w[tn, tk].T)
+            out[ts, tb.begin, tn] = acc.to(out.dtype)
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _bmm_oversized(
+        x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        b, s, k = x.size()
+        n = w.size(0)
+        for tb, ts, tn in hl.tile([b, s, n], block_size=[1, None, None]):
+            acc = hl.zeros([ts, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tb.begin, ts, tk], w[tn, tk].T)
+            out[tb.begin, ts, tn] = acc.to(out.dtype)
+        return out
+
+    x64 = torch.randn(
+        (64, 1, 512), dtype=torch.bfloat16, device=DEVICE, generator=gen
+    ) / math.sqrt(512)
+    w512 = torch.randn((512, 512), dtype=torch.bfloat16, device=DEVICE, generator=gen)
+    bk_col = _bmm_col_major.bind((x64, w512))
+    cfg_col = helion.Config(
+        block_sizes=[64, 64, 64],
+        pid_type="flat",
+        tcgen05_cluster_m=1,
+        tcgen05_ab_stages=2,
+    )
+    code_col = bk_col.to_triton_code(cfg_col)
+    assert "tcgen05_d_tma" not in code_col and "rank3_mnl_tensor" not in code_col
+    got_col = bk_col.compile_config(cfg_col, allow_print=False)(x64, w512)
+    ref_col = (x64 @ w512.T).permute(1, 0, 2)
+    torch.testing.assert_close(got_col.float(), ref_col.float(), atol=2e-2, rtol=2e-2)
+
+    w520 = torch.randn((520, 512), dtype=torch.bfloat16, device=DEVICE, generator=gen)
+    out_big = torch.full((64, 1, 584), 7.5, dtype=torch.bfloat16, device=DEVICE)
+    bk_big = _bmm_oversized.bind((x64, w520, out_big))
+    cfg_big = helion.Config(
+        block_sizes=[64, 64, 64],
+        pid_type="flat",
+        tcgen05_cluster_m=1,
+        tcgen05_ab_stages=2,
+    )
+    got_big = bk_big.compile_config(cfg_big, allow_print=False)(x64, w520, out_big)
+    torch.testing.assert_close(
+        got_big[:, :, :520].float(), (x64 @ w520.T).float(), atol=2e-2, rtol=2e-2
+    )
+    assert torch.equal(
+        got_big[:, :, 520:],
+        torch.full((64, 1, 64), 7.5, dtype=torch.bfloat16, device=DEVICE),
+    )
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_roots_2x1_n_fastest_loop_orders_cuda() -> None:
+    """Merged (2, 1) persistent roots execute accurately with N-fastest
+    ``loop_orders=[[1, 0], [1, 0]]``."""
+
+    @helion.kernel(static_shapes=True)
+    def _cat_m_two_cuda(
+        a0: torch.Tensor, a1: torch.Tensor, b: torch.Tensor
+    ) -> torch.Tensor:
+        m0, k = a0.size()
+        m1 = a1.size(0)
+        n = b.size(1)
+        out = torch.empty([m0 + m1, n], dtype=b.dtype, device=b.device)
+        o0 = out[:m0]
+        o1 = out[m0:]
+        for tm, tn in hl.tile([m0, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a0[tm, tk], b[tk, tn])
+            o0[tm, tn] = acc.to(out.dtype)
+        for tm, tn in hl.tile([m1, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a1[tm, tk], b[tk, tn])
+            o1[tm, tn] = acc.to(out.dtype)
+        return out
+
+    gen = torch.Generator(device=DEVICE).manual_seed(2027)
+    a0 = (
+        torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE, generator=gen) / 16
+    )
+    a1 = (
+        torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE, generator=gen) / 16
+    )
+    b = torch.randn((256, 512), dtype=torch.bfloat16, device=DEVICE, generator=gen) / 16
+    bk = _cat_m_two_cuda.bind((a0, a1, b))
+    merged = next(
+        s
+        for s in bk.config_spec.compiler_seed_configs
+        if s.config.get("tcgen05_merge_roots") is True
+    )
+    cfg_dict = dict(merged.config)
+    cfg_dict["loop_orders"] = [[1, 0], [1, 0]]
+    bk.config_spec.normalize(cfg_dict, _fix_invalid=False)
+    assert cfg_dict["tcgen05_cluster_m"] == 2
+    assert cfg_dict["tcgen05_cta_group"] == "two"
+    cfg = helion.Config(**cfg_dict)
+    got = bk.compile_config(cfg, allow_print=False)(a0, a1, b)
+    ref = torch.cat([a0 @ b, a1 @ b], dim=0)
+    torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)

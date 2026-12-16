@@ -48,6 +48,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
@@ -138,6 +139,7 @@ def merge_splits(lse_ws, att_ws, attn, token, cols) -> None:
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
@@ -478,7 +480,7 @@ def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
 
 def compile_kernel(args: tuple):
     """``glmf_mla_out_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_mla_out_tp4, mk_config, args)
+    return compiled(glmf_mla_out_tp4, mk_config, args)
 
 
 def _args(w, c, partial, mhc, out, group_name, raw=False) -> tuple:

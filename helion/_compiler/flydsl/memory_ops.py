@@ -19,6 +19,7 @@ from ...language.memory_ops import load
 from ...language.memory_ops import store
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..utils import indexed_dims
 
 if TYPE_CHECKING:
     import ast
@@ -26,6 +27,17 @@ if TYPE_CHECKING:
     from ..compile_environment import CompileEnvironment
     from ..inductor_lowering import CodegenState
     from .backend import FlyDSLBackend
+
+
+def _flydsl_loop_is_rolled(state: CodegenState, block_id: int) -> bool:
+    """Whether the config rolls the reduction dim of ``block_id`` into a
+    runtime loop (a ``LoopedReductionStrategy``), which gives a column on it
+    an offset, a vec width and a tail guard (``_flydsl_buffer_setup``).  A
+    dim that is not rolled gives a column its lane alone."""
+    from ..reduction_strategy import LoopedReductionStrategy
+
+    strategy = state.device_function.tile_strategy.block_id_to_strategy.get((block_id,))
+    return isinstance(strategy, LoopedReductionStrategy)
 
 
 def _flydsl_rolled_col_block(
@@ -50,13 +62,51 @@ def _flydsl_rolled_col_block(
     if not loop_blocks:
         return None
 
-    for ax, idx in enumerate(subscript):
-        if isinstance(idx, slice) and idx == slice(None):
-            ax_hint = env.size_hint(tensor.size(ax))
+    # Each whole ``:`` with its position in the subscript and the dim it runs
+    # over. A new axis (None) takes a position and no dim, so behind one the
+    # two differ.
+    whole = [
+        (position, dim)
+        for position, (idx, dim) in enumerate(
+            zip(subscript, indexed_dims(tensor.ndim, subscript), strict=True)
+        )
+        if dim is not None and isinstance(idx, slice) and idx == slice(None)
+    ]
+
+    def rolled(dims: list[int]) -> int | None:
+        for dim in dims:
+            ax_hint = env.size_hint(tensor.size(dim))
             for bid in loop_blocks:
                 if env.block_sizes[bid].size_hint() == ax_hint:
                     return bid
-    return None
+        return None
+
+    block = rolled([dim for _, dim in whole])
+    # The size used to be read at the position: behind a new axis the next
+    # dim's, or none past the rank. Such an access compiled with another
+    # loop's offset and tail guard, or with none, or stopped in an internal
+    # error. An access is taken where the positions find the loop that the
+    # dims find, and where they find another one and the config rolls
+    # neither (``_flydsl_loop_is_rolled``): a column on a dim that is not
+    # rolled is indexed by its lane alone, one expression for both dims, so
+    # such an access compiled to the code it has without the new axis but
+    # for the lane's name. The other forms have never run on this backend.
+    positions = [position for position, _ in whole]
+    in_rank = [position for position in positions if position < tensor.ndim]
+    by_position = rolled(in_rank)
+    same_code = by_position == block or (
+        block is not None
+        and by_position is not None
+        and not _flydsl_loop_is_rolled(state, block)
+        and not _flydsl_loop_is_rolled(state, by_position)
+    )
+    if not same_code or (block is None and in_rank != positions):
+        raise exc.BackendUnsupported(
+            "flydsl",
+            "a whole ':' slice behind a new axis (None) in a tensor access is "
+            "unsupported for these sizes; put the None behind the ':'",
+        )
+    return block
 
 
 _FLYDSL_COPY_CLS = {

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ast
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 import helion
 from helion._testing import cpu_render_target
+from helion._testing import matchesBackends
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEagerMark
 from helion._testing.tunable_fragments import load_host_function
@@ -43,15 +45,21 @@ def test_device_branch_can_merge_host_float_expressions():
             for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "_helion_float_branch"
         )
+        # Triton's arms hold the one assignment of the joined value.  CuTe
+        # declares that value ahead of the branch, which its DSL needs, and
+        # each arm copies its float and assigns the declared value from it.
+        statements = 2 if matchesBackends(["cute"]) else 1
         branch = next(
             node
             for node in ast.walk(device)
             if isinstance(node, ast.If)
-            and len(node.body) == len(node.orelse) == 1
-            and isinstance(node.body[0], ast.Assign)
-            and isinstance(node.orelse[0], ast.Assign)
+            and len(node.body) == len(node.orelse) == statements
+            and all(
+                isinstance(statement, ast.Assign)
+                for statement in (*node.body, *node.orelse)
+            )
         )
-        left, right = branch.body[0], branch.orelse[0]
+        left, right = branch.body[-1], branch.orelse[-1]
         assert isinstance(left, ast.Assign) and isinstance(right, ast.Assign)
         assert ast.dump(left.targets[0]) == ast.dump(right.targets[0])
         assert isinstance(left.targets[0], ast.Name)
@@ -81,7 +89,14 @@ def test_device_branch_can_merge_host_float_expressions():
                 zip((arg.arg for arg in device.args.args), launches[0], strict=True)
             )
             for predicate, expected in ((True, runtime + 1.0), (False, runtime + 2.0)):
-                values = {**arguments, branch.test.id: predicate}
+                values = {
+                    **arguments,
+                    branch.test.id: predicate,
+                    # CuTe's arms convert to the declared type, with the
+                    # join's exact cast.
+                    "cutlass": SimpleNamespace(Float32=float),
+                    "_cute_join_cast": lambda value, like, exact: type(like)(value),
+                }
                 exec(branch_code, values)
                 assert type(values[joined]) is float and values[joined] == expected
 

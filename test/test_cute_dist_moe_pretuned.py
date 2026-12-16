@@ -1,16 +1,19 @@
 """pretuned_kernels/dist_moe: a call finds its stored binding, and every stored
 binding binds on the CPU with its settings and config.
 
-The tables hold 362 bindings of the 59 kernels (``_dist_moe_bindings.py``).  A
-bind is rendered for the device its heuristic file is for: the GB300 for the
-sm103 file, the entry's only one.
+The tests load every binding from ``helion.dist_moe._bindings`` and render it
+for the device named by its heuristic file.
 """
 
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
+import threading
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -18,9 +21,25 @@ import torch
 
 import helion
 from helion._compiler.cute import target_facts
+from helion._hardware import HardwareInfo
+from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_path
+from helion._testing import skipIfRefEager
+from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.llm.configs import parse_response_configs
+from helion.dist_moe import _bindings as presets
+from helion.dist_moe import _grouped_default
+from helion.dist_moe import grouped_bf16_gemm
+from helion.dist_moe.kernels import helion_grouped
+from helion.dist_moe.kernels import helion_routing_bf16
+from helion.dist_moe.kernels import helion_routing_chunks
+from helion.dist_moe.kernels import run_kernel
+from helion.dist_moe.weighted_return import _weighted_return_pair
+from helion.dist_moe.weighted_return import weighted_return_pair
+from helion.language.constexpr import ConstExpr
+from helion.runtime.ref_mode import RefMode
 
 pytestmark = pytest.mark.cpu_only
 
@@ -28,7 +47,7 @@ ROOT = Path(__file__).parents[1]
 ENTRY = ROOT / "pretuned_kernels" / "dist_moe"
 bindings = import_path(ENTRY / "_dist_moe_bindings.py")
 entry = import_path(ENTRY / "dist_moe.py")
-ROWS = tuple(bindings.bindings())
+ROWS = tuple(presets.bindings())
 # The device model of each heuristic file's bindings.
 FILES = {"sm103": "GB300"}
 TABLES = {
@@ -75,6 +94,47 @@ def test_the_tables_hold_the_benchmark_kernels() -> None:
     assert TABLES["sm103"].rows == ROWS
 
 
+def test_nonfinite_mxfp8_windows_use_reserved_scale() -> None:
+    reference = import_path(ENTRY / "_dist_moe_ref_mxfp8.py")
+    values = torch.ones((3, 32), dtype=torch.float32)
+    values[0, 3] = float("nan")
+    values[1, 9] = -float("inf")
+    payload, scales = reference._encode(values)
+    assert scales[:2].tolist() == [[255], [255]]
+    assert payload[:2].float().isnan().all()
+    assert scales[2].item() < 255 and payload[2].float().isfinite().all()
+
+
+def test_direct_mxfp8_clamp_uses_the_bound_for_a_nan_panel() -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_gated_rows"
+    row = next(row for row in ROWS if row.name == name and "swiglu_clamped" in row.cell)
+    arguments = bindings.Arguments(row, "cpu")
+    x = torch.tensor([1.0, float("nan")], dtype=torch.bfloat16)
+    y = torch.tensor([float("nan"), 1.0], dtype=torch.bfloat16)
+    limit, alpha = arguments["limit"], arguments["alpha"]
+    gate = torch.tensor([1.0, limit])
+    expected = (gate * (1.0 / (1.0 + torch.exp(-alpha * gate)))) * torch.tensor(
+        [1.0 - limit, 2.0]
+    )
+    got = entry.REFERENCES[name]._activate(x, y, arguments)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+def test_mxfp8_gate_factor_leaves_inactive_experts_untouched() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the recorded GB300 binding")
+    name = "helion_mxfp8_batched._mxfp8_batched_gate_table_rows"
+    row = next(row for row in ROWS if row.name == name and "/smoke/" in row.cell)
+    tensors = list(row.tensors)
+    index = row.args[6]["id"]
+    edges = tensors[index]
+    assert edges is not None and edges["values"] == [0, 128, 256, 384, 512]
+    tensors[index] = {**edges, "values": [0, 128, 256, 256, 256]}
+    # check() compares the complete allocations, including sentinel q and sf bytes.
+    entry.check(replace(row, tensors=tuple(tensors)))
+
+
 def test_a_call_finds_its_binding_by_layout() -> None:
     table = TABLES["sm103"]
     for row in ROWS:
@@ -82,6 +142,123 @@ def test_a_call_finds_its_binding_by_layout() -> None:
         assert table.find(row.name, *arguments.values) is row, row.binding
         if table.find(row.name, *arguments.values[:-1]) is not None:
             raise AssertionError(f"{row.binding}: found without its last argument")
+
+
+def test_nvfp4_w13_clamp_coefficients_select_the_measured_preset() -> None:
+    table = TABLES["sm103"]
+    ordinary = next(row for row in ROWS if row.binding == "20cda3dbdf37f7e8d819f299")
+    arguments = bindings.Arguments(ordinary, "cpu").values
+    assert tuple(arguments[-2:]) == (None, None)
+    assert table.find(ordinary.name, *arguments) is ordinary
+    clamped = table.find(ordinary.name, *arguments[:-2], 1.702, 7.0)
+    assert clamped is not None and clamped.binding == "1ca57756834cdb9b272663f8"
+    assert table.find(ordinary.name, *arguments[:-2], 1.702, 5.0) is None
+
+
+def test_clamped_bf16_training_uses_its_preset_with_compact_gather_pointers() -> None:
+    original = next(row for row in ROWS if row.binding == "ed3d04dd256779b0ef5762c4")
+    arguments = bindings.Arguments(original, "cpu")
+    values = list(arguments.values)
+    # The public router allocates one int64 pointer per received row.
+    compact = arguments["ptrs"][: arguments["capacity"]]
+    values[2] = torch.from_numpy(compact.numpy())
+
+    selected = TABLES["sm103"].find(original.name, *values)
+    assert selected is not None
+    assert selected.binding == "1236754cde810a20144334cd"
+    assert selected.config == original.config
+    assert selected.settings == original.settings
+
+
+@pytest.mark.parametrize("tcgen05", [True, False])
+def test_grouped_tma_operand_policies_survive_search_repair(tcgen05: bool) -> None:
+    row = next(row for row in ROWS if row.binding == "9f58bf5c828071ed182b4f47")
+    arguments = bindings.Arguments(row, "cpu")
+    target = target_facts.GB300
+    with (
+        cpu_render_target(
+            target,
+            mma_support=default_cute_mma_support(
+                supported_impls=("universal", "warp", "tcgen05")
+                if tcgen05
+                else ("universal", "warp"),
+                tcgen05_f16bf16=tcgen05,
+                tcgen05_f8=tcgen05,
+            ),
+            fake_device_sm_count=target.num_sm,
+            matmul_num_sm=target.num_sm,
+            reduction_smem_budget_bytes=target.smem_capacity_bytes,
+        ),
+        patch(
+            "helion.autotuner.config_spec.num_compute_units", return_value=target.num_sm
+        ),
+        patch("helion._compat._supports_tensor_descriptor", return_value=True),
+    ):
+        bound = presets.kernel_of(row)._bind_isolated(arguments.values)
+        gen = ConfigGeneration(bound.config_spec)
+        key = "load_eviction_policies"
+        if not tcgen05:
+            # The SIMT surface still searches every load, including the two
+            # offset reads, despite this kernel's grouped semantic proof.
+            policies = ["first", "last", "last", "first"]
+            plain = helion.Config(
+                block_sizes=[64, 128, 32], load_eviction_policies=policies
+            )
+            selected = gen.unflatten(gen.flatten(plain))
+            assert selected[key] == policies
+            assert gen.unflatten(gen.flatten(selected))[key] == policies
+            return
+        field = next(
+            dim for dim in bound.config_spec.iter_search_dimensions() if dim.name == key
+        )
+        assert field.values is not None and len(field.values) == 9
+        # This kernel loads two offsets first, followed by its input and weight.
+        assert all(
+            isinstance(choice, list) and not any(choice[:-2]) for choice in field.values
+        )
+        assert ["", "", "", "streaming"] in field.values
+        plain = helion.Config(**{k: v for k, v in row.config.items() if k != key})
+        default = gen.unflatten(gen.flatten(plain))
+        assert not default.get(key)
+        choice = ["", "", "l2_last", "streaming"]
+        # An LLM may choose the default or an advertised policy vector.
+        replies = parse_response_configs(
+            json.dumps(
+                {
+                    "configs": [
+                        {key: choice},
+                        {key: []},
+                        {key: 7},
+                        {key: ["not a policy"]},
+                    ]
+                }
+            ),
+            config_spec=bound.config_spec,
+            default_config_dict=plain.config,
+            log=Mock(),
+        )
+        admitted = [
+            bound.config_spec.search_proposal(proposal)[0] for proposal in replies
+        ]
+        assert [proposal.get(key) for proposal in admitted] == [
+            choice,
+            default.get(key),
+        ]
+        assert gen.flatten(admitted[1]) == gen.flatten(default)
+        selected = gen.unflatten(
+            gen.flatten(helion.Config(**(plain.config | {key: choice})))
+        )
+        assert selected[key] == choice
+        assert selected == gen.unflatten(gen.flatten(selected))
+        # User overrides may still name equivalent supported policies on all
+        # sites, including slots that the search itself leaves untouched.
+        aliases = ["", "", "l1_l2_last", "nc_l2_first"]
+        for pinned in (aliases, [""] * len(aliases)):
+            override = ConfigGeneration(bound.config_spec, overrides={key: pinned})
+            assert override.unflatten(override.flatten(plain))[key] == pinned
+        source = bound.to_code(selected)
+        assert "_cute_tma_l2_evict_first()" in source
+        assert "_cute_tma_l2_evict_last()" in source
 
 
 def test_a_layout_the_tables_do_not_hold_finds_nothing() -> None:
@@ -103,10 +280,58 @@ def test_a_layout_the_tables_do_not_hold_finds_nothing() -> None:
     assert table.find("helion_grouped._project_mma_decode", *arguments.values) is None
 
 
+def test_separate_storage_wrappers_do_not_hide_overlapping_bytes() -> None:
+    row = next(row for row in ROWS if row.binding == "071fbfec265e07f574b183ca")
+    a, weight, offsets, out = bindings.Arguments(row, "cpu").values
+    backing = torch.empty(a.nbytes + out.nbytes + 512, dtype=torch.uint8)
+    start = -backing.data_ptr() % 256
+
+    def window(offset: int, like: torch.Tensor, extra_bytes: int = 0) -> torch.Tensor:
+        data = backing[offset : offset + like.nbytes + extra_bytes].numpy()
+        return torch.from_numpy(data).view(like.dtype)[: like.numel()].view_as(like)
+
+    lhs = window(start, a)
+    separate = window(start + a.nbytes, out)
+    table = TABLES["sm103"]
+    assert table.find(row.name, lhs, weight, offsets, separate) is row
+    overlap = window(start + 256, out)
+    assert table.find(row.name, lhs, weight, offsets, overlap) is None
+    # The elements are disjoint, but the first backing allocation extends
+    # into the output storage. CuTe cannot use the disjoint-storage preset.
+    assert (
+        table.find(row.name, window(start, a, 256), weight, offsets, separate) is None
+    )
+
+
+def test_unsupported_preset_arguments_are_misses() -> None:
+    row = next(row for row in ROWS if row.name == "helion_grouped._project_mma")
+    a, weight, offsets, out = bindings.Arguments(row, "cpu").values
+    table = TABLES["sm103"]
+    assert table.find(row.name, a, ConstExpr(weight), offsets, out) is None
+    assert table.find(row.name, a, weight, offsets.to("meta"), out) is None
+    assert table.find(row.name, torch._neg_view(a), weight, offsets, out) is None
+    assert table.find("unknown.kernel", a, ()) is None
+    cow = a.clone()._lazy_clone()
+    assert torch._C._is_cow_tensor(cow)
+    assert table.find(row.name, cow, weight, offsets, out) is None
+    assert torch._C._is_cow_tensor(cow)
+
+    def check_wrapped(counts: torch.Tensor) -> torch.Tensor:
+        assert table.find("helion_transport.expert_offsets", counts, None) is None
+        return counts
+
+    counts = torch.arange(8, dtype=torch.int32).view(2, 4)
+    torch.testing.assert_close(torch.vmap(check_wrapped)(counts), counts)
+
+
 def test_a_call_on_a_cpu_has_no_stored_binding() -> None:
     row = next(row for row in ROWS if row.name == "helion_grouped._project_mma")
     arguments = bindings.Arguments(row, "cpu")
     assert entry.heuristic(torch.device("cpu")) is None
+    assert (
+        presets.find_pretuned_kernel(row.name, arguments.values, presets.TABLES.parent)
+        is None
+    )
     with pytest.raises(LookupError, match="no stored binding"):
         entry.pretuned(row.name)(*arguments.values)
 
@@ -133,13 +358,12 @@ def test_the_check_compares_bits_and_the_bytes_outside_the_fields() -> None:
     assert not entry._inside(memory, torch.zeros(2, dtype=torch.bfloat16))
 
 
-# One case per stored binding and file (362 under the GB300 model): each
-# binding is its own program and config, so none stands in for another.  55
-# run on a pull request; see ``_cases``.
+# Each stored binding has its own program and config. _cases selects one
+# fast binding per kernel for the pull-request tier.
 @pytest.mark.parametrize(("compute", "row"), _cases())
 def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> None:
     arguments = bindings.Arguments(row, "cpu")
-    kernel = bindings.kernel_of(row)
+    kernel = presets.kernel_of(row)
     config = helion.Config(**row.config)
     facts = getattr(target_facts, FILES[compute])
     with (
@@ -161,11 +385,233 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
     assert "@cute.kernel" in source
 
 
+def test_run_kernel_uses_the_matching_function_and_falls_back() -> None:
+    """Keyword arguments are normalized, and only the same function can replace the caller's kernel."""
+    # This test exercises compiled selection even in an interpreter test lane.
+    kernel = helion.kernel(
+        helion_grouped._project_mma.fn,
+        backend="cute",
+        static_shapes=True,
+        config=helion_grouped._project_mma.configs[0],
+        ref_mode=RefMode.OFF,
+    )
+    configured = presets.kernel_of(_smallest("helion_grouped._project_mma"))
+    other = helion_grouped._project_gated_mma
+    operands = (object(), object(), object(), object())
+    result = object()
+    for found, expected in ((configured, configured), (None, kernel), (other, kernel)):
+        with (
+            patch.object(presets, "find_pretuned_kernel", return_value=found) as find,
+            patch.object(
+                type(kernel), "__call__", autospec=True, return_value=result
+            ) as launch,
+        ):
+            assert run_kernel(kernel, *operands[:3], out=operands[3]) is result
+        find.assert_called_once_with(
+            "helion_grouped._project_mma", operands, presets.TABLES.parent
+        )
+        launch.assert_called_once_with(expected, *operands)
+
+
+def test_grouped_schedule_is_probed_once_per_live_binding() -> None:
+    """Revisiting a live shape keeps its decision, including after other shapes or a simultaneous first call."""
+    kernel = Mock()
+    kernel.settings.ref_mode = RefMode.OFF
+    bound = Mock(kernel=kernel, _first_compile_lock=threading.Lock())
+    probe_started = threading.Event()
+    second_started = threading.Event()
+
+    def render(config: object) -> str:
+        if bound._first_compile_lock.acquire(blocking=False):
+            bound._first_compile_lock.release()
+            pytest.fail("render did not hold the first-compile lock")
+        probe_started.set()
+        assert second_started.wait(timeout=10)
+        return ""
+
+    def concurrent_call() -> object:
+        assert probe_started.wait(timeout=10)
+        second_started.set()
+        return _grouped_default(bound)
+
+    bound.to_code.side_effect = render
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_grouped_default, bound)
+        second = pool.submit(concurrent_call)
+        assert first.result(timeout=20) is second.result(timeout=20)
+    # Keep 65 distinct bindings alive, past the old cache's 64-decision limit.
+    others = [
+        Mock(kernel=kernel, _first_compile_lock=threading.Lock()) for _ in range(65)
+    ]
+    for other in others:
+        _grouped_default(other)
+    _grouped_default(bound)
+    bound.to_code.assert_called_once()
+    kernel.settings.ref_mode = RefMode.EAGER
+    eager_bound = Mock(kernel=kernel)
+    assert _grouped_default(eager_bound) is kernel
+    eager_bound.to_code.assert_not_called()
+
+
+def test_grouped_bf16_gemm_checks_worklist_codegen_at_int64_index_width() -> None:
+    """An int32 offset array can refuse the worklist only once its int64-index body is lowered."""
+    kernel = helion.kernel(
+        helion_grouped._project_mma.fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int64,
+        ref_mode=RefMode.OFF,
+        config=helion.Config(block_sizes=[16, 16, 16]),
+    )
+    operands = (
+        torch.empty((256, 128), dtype=torch.bfloat16),
+        torch.empty((4, 128, 128), dtype=torch.bfloat16),
+        torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32),
+        torch.empty((256, 128), dtype=torch.bfloat16),
+    )
+    facts = target_facts.GB300
+    with cpu_render_target(
+        facts,
+        mma_support=default_cute_mma_support(tcgen05_tf32=True),
+        fake_device_sm_count=facts.num_sm,
+    ):
+        bound = kernel.bind(operands)
+        assert _grouped_default(bound) is kernel
+        assert bound.to_code(kernel.configs[0])
+
+
+@pytest.mark.parametrize("target", ["B200", "GB300"])
+def test_weighted_return_renders_for_blackwell(target: str) -> None:
+    """Both Blackwell targets render the masked packed reduction with singleton strides."""
+    columns = 1026
+    rows = torch.empty((2, columns), dtype=torch.bfloat16).as_strided(
+        (1, 2, columns), (1, columns, 1)
+    )
+    out = torch.empty((columns, 1), dtype=torch.bfloat16).T
+    args = (rows, torch.ones((1, 2)), torch.ones((1, 2), dtype=torch.int64), out)
+    kernel = helion.kernel(
+        _weighted_return_pair.fn,
+        backend="cute",
+        static_shapes=True,
+        fast_math=False,
+        ref_mode=RefMode.OFF,
+        config=_weighted_return_pair.configs[0],
+    )
+    facts = getattr(target_facts, target)
+    with cpu_render_target(facts, fake_device_sm_count=facts.num_sm):
+        code = kernel._bind_isolated(args).to_code(kernel.configs[0])
+    assert "mul.rn.f32x2" in code
+    assert "fma.rn.f32x2" in code
+
+
+def test_weighted_return_rejects_incompatible_output_and_scores() -> None:
+    """Reject inconsistent tensor contracts before selecting a device program."""
+    rows = torch.empty((1, 2, 128), dtype=torch.bfloat16)
+    scores = torch.empty((1, 2))
+    ids = torch.empty((1, 2), dtype=torch.int64)
+    with pytest.raises(ValueError, match="output must match"):
+        weighted_return_pair(
+            rows, scores, ids, torch.empty((1, 126), dtype=torch.bfloat16)
+        )
+    out = torch.empty((1, 128), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="scores and expert IDs"):
+        weighted_return_pair(rows, scores[:, :1], ids, out)
+    with pytest.raises(TypeError, match="bfloat16"):
+        weighted_return_pair(rows.half(), scores, ids, out)
+
+
+@pytest.mark.cuda
+@skipIfRefEager("inline_asm_elementwise has no ref-mode implementation")
+def test_weighted_return_preserves_paired_rounding_masks_and_output_guards() -> None:
+    """Cancellation distinguishes which FP32 product is fused in each BF16 column."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("the packed FP32 instructions require a Blackwell data-center GPU")
+    device = torch.device("cuda")
+    values = torch.tensor([1.375, -1.375, 1.15625, -1.15625], dtype=torch.bfloat16)
+    columns = 1026
+    pattern = values.repeat((columns + 3) // 4)[:columns].clone()
+    pattern[-2:] = torch.tensor([11.125, -4.375], dtype=torch.bfloat16)
+    left = pattern.repeat(4, 1)
+    rows = torch.stack((left, -left), dim=1)
+    ids = torch.tensor([[0, 1], [-1, 1], [0, -1], [-1, -1]], dtype=torch.int64)
+    scores = torch.tensor([[0.1, 0.1], [0.0, 0.25], [0.75, 0.0], [0.0, 0.0]])
+    rows.masked_fill_((ids < 0).unsqueeze(-1), float("nan"))
+    scores.masked_fill_(ids < 0, float("nan"))
+
+    # Widening these small operands to FP64 gives their exact products.
+    # Round one product to FP32 and add the opposite exact product before BF16.
+    valid = ids >= 0
+    products = (
+        torch.where(valid[..., None], rows.double(), 0.0)
+        * torch.where(valid, scores.double(), 0.0)[..., None]
+    )
+    first, second = products.unbind(dim=1)
+    even = (first.float().double() + second).float().bfloat16()
+    odd = (first + second.float().double()).float().bfloat16()
+    assert torch.any(even[0] != odd[0])
+    reference = torch.where(torch.arange(left.size(1)) % 2 == 0, even, odd)
+    backing = torch.full(
+        (reference.numel() + 256,), 37, device=device, dtype=torch.bfloat16
+    )
+    out = backing[128:-128].view_as(reference)
+    weighted_return_pair(
+        rows.to(device),
+        scores.to(device),
+        ids.to(device),
+        out,
+    )
+    torch.testing.assert_close(
+        out.cpu().view(torch.int16), reference.view(torch.int16), rtol=0, atol=0
+    )
+    assert torch.all(backing[:128] == 37)
+    assert torch.all(backing[-128:] == 37)
+
+    # A unit token dimension may have stride one even when its buffer is contiguous.
+    single = rows[:1].to(device).as_strided((1, 2, columns), (1, columns, 1))
+    single_out = torch.empty((columns, 1), device=device, dtype=torch.bfloat16).T
+    weighted_return_pair(
+        single,
+        scores[:1].to(device),
+        ids[:1].to(device),
+        single_out,
+    )
+    torch.testing.assert_close(
+        single_out.cpu().view(torch.int16),
+        reference[:1].view(torch.int16),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.cuda
+def test_grouped_bf16_gemm_writes_only_live_rows() -> None:
+    """Both forward and transposed weights respect expert boundaries and output ownership."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the grouped CuTe kernel requires a Blackwell data-center GPU")
+    device = torch.device("cuda")
+    rows = ((torch.arange(16 * 256, device=device).view(16, 256) % 7) - 3).to(
+        torch.bfloat16
+    )
+    permutation = torch.eye(256, dtype=rows.dtype, device=device).roll(1, dims=0)
+    weights = torch.stack((permutation, permutation * 2, permutation * 3))
+    offsets = torch.tensor([0, 4, 4, 12], dtype=torch.int32, device=device)
+    for operand in (weights, weights.transpose(1, 2)):
+        expected = torch.full_like(rows, -55)
+        expected[:4] = rows[:4] @ operand[0].T
+        expected[4:12] = rows[4:12] @ operand[2].T
+        out = torch.full_like(rows, -55)
+        assert grouped_bf16_gemm(rows, operand, offsets, out=out) is out
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 def _smallest(name: str) -> object:
     return min((row for row in ROWS if row.name == name), key=lambda row: row.nbytes)
 
 
-# One case per kernel that has a reference (8): each reference is its own
+# One case per kernel that has a reference: each reference is its own
 # program.  The kernels themselves need a GPU; this runs what does not.
 @pytest.mark.parametrize("name", sorted(entry.REFERENCES))
 def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
@@ -206,7 +652,42 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
     assert written, name
     for tensor in written:
         assert tensor.float().isfinite().all(), name
-    assert any(bool(tensor.count_nonzero()) for tensor in written), name
+    assert any(bool(tensor.float().count_nonzero()) for tensor in written), name
+
+
+def test_mxfp8_gate_reference_writes_only_live_payload_and_scales() -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_gated_rows"
+    arguments = bindings.Arguments(_smallest(name), "cpu")
+    reference = entry.REFERENCES[name]
+    reference.fill(arguments, entry.SEED)
+    # One live row for the first expert and none for the other experts.
+    arguments["edges"][0] = 0
+    arguments["edges"][1:] = 1
+    q = arguments["q"].view(torch.uint8)
+    sf = arguments["sf"]
+    before_q, before_sf = q.clone(), sf.clone()
+    reference.eager(arguments)()
+
+    changed = q != before_q
+    assert changed[0, 0].any()
+    changed[0, 0] = False
+    assert not changed.any()
+    # Row zero occupies the first four bytes of each 512-byte scale tile.
+    groups = torch.arange(q.size(-1) // 32)
+    indices = (groups // 4) * 512 + groups % 4
+    changed = sf != before_sf
+    assert changed[0, indices].any()
+    changed[0, indices] = False
+    assert not changed.any()
+
+
+def test_mxfp8_reference_rounds_small_scale_ratios_upward() -> None:
+    reference = import_path(ENTRY / "_dist_moe_ref_mxfp8.py")
+    tiny = torch.finfo(torch.float32).tiny
+    peaks = torch.tensor([0.0, 224.0, 384.0, 448.0], dtype=torch.float32) * tiny
+    payload, scales = reference._encode(peaks[:, None].expand(-1, 32))
+    assert scales.flatten().tolist() == [0, 0, 1, 1]
+    assert payload[:, 0].float().tolist() == [0.0, 448.0, 384.0, 448.0]
 
 
 def test_the_pointer_slots_of_built_arguments_are_zero() -> None:
@@ -217,7 +698,113 @@ def test_the_pointer_slots_of_built_arguments_are_zero() -> None:
     assert not arguments[name].count_nonzero()
 
 
+def test_checkout_heuristics_are_discovered_by_architecture(tmp_path: Path) -> None:
+    path = tmp_path / "_helion_aot_dist_moe_cuda_sm100.py"
+    path.write_text("MARKER = 123\n")
+    hardware = HardwareInfo("cuda", "NVIDIA B200", "13.0", "sm100")
+    with patch.object(presets, "get_hardware_info", return_value=hardware):
+        module = presets.heuristic(torch.device("cuda:0"), tmp_path)
+        assert module is not None and module.MARKER == 123
+
+
 def test_run_py_reads_the_entry_and_its_hardware() -> None:
     runner = import_path(ROOT / "pretuned_kernels" / "run.py")
     assert "dist_moe" in runner.KERNELS
     assert runner._supported_hardware("dist_moe") == {"gb300"}
+
+
+@pytest.mark.cuda
+@skipIfRefEager("inline_asm_elementwise has no ref-mode implementation")
+def test_partial_last_word_in_bf16_and_padded_expert_routes() -> None:
+    """Counts and pointers include the final expert in the second counter word."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    tokens, topk, experts, rank = 64, 2, 9, 1
+    slots = tokens * topk
+    ids = torch.arange(2 * slots).view(2, slots) % (2 * experts)
+    ids[:, ::11] = -1
+    # Leave one local expert empty and give its rows to the last expert.
+    ids[ids == 2 * experts - 3] = 2 * experts - 1
+    dispatch = torch.arange(2 * tokens, dtype=torch.int64, device=DEVICE).view(
+        2, tokens
+    )
+    combine = torch.empty((2, slots), dtype=torch.int64, device=DEVICE)
+    routing = torch.empty((2, 16 + 2 * slots), dtype=torch.uint8, device=DEVICE)
+    routing[:, :4].view(torch.int32).fill_(tokens)
+    routing[:, 16:].view(torch.int16).copy_(ids)
+
+    def pointers(storage: torch.Tensor) -> torch.Tensor:
+        return torch.tensor([row.data_ptr() for row in storage], device=storage.device)
+
+    counts = torch.stack(
+        [torch.bincount(source[source >= 0], minlength=2 * experts) for source in ids]
+    ).to(device=DEVICE, dtype=torch.int32)
+    totals = counts.sum(0).view(2, experts)
+
+    def empty(n: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(n, dtype=dtype, device=DEVICE)
+
+    for padded in (False, True):
+        sizes = ((totals + 127) // 128) * 128 if padded else totals
+        limit = 128 * experts if padded else ids.numel()
+        forward = torch.full((limit,), -7, dtype=torch.int64, device=DEVICE)
+        scatter = torch.full_like(forward, -7)
+        if padded:
+            observed, offsets, recv, ok = (
+                helion_routing_chunks.place_chunks_with_layout(
+                    ids.to(device=DEVICE, dtype=torch.int16),
+                    counts,
+                    torch.ones(2, dtype=torch.bool, device=DEVICE),
+                    pointers(dispatch),
+                    pointers(combine),
+                    forward,
+                    scatter,
+                    rank,
+                    topk,
+                    8,
+                    8,
+                    limit,
+                    128,
+                )
+            )
+        else:
+            observed = empty(experts, torch.int32)
+            offsets = empty(experts + 1, torch.int64)
+            recv, ok = empty(2, torch.int32), empty(1, torch.bool)
+            helion_routing_bf16.bf16_peer_offsets_checked(
+                pointers(routing),
+                pointers(dispatch),
+                pointers(combine),
+                observed,
+                recv,
+                forward,
+                scatter,
+                offsets,
+                ok,
+                rank,
+                tokens,
+                topk,
+                8,
+                16,
+                limit,
+                ids.numel(),
+            )
+        assert ok.item()
+        assert observed.tolist() == sizes[rank].tolist()
+        assert offsets.tolist() == [0, *sizes[rank].cumsum(0).tolist()]
+        assert recv.tolist() == sizes.sum(1).tolist()
+        expected_fwd, expected_scatter = [], []
+        for expert, extent in enumerate(sizes[rank].tolist()):
+            owned = (ids == rank * experts + expert).nonzero().tolist()
+            expected_fwd.extend(
+                dispatch[src].data_ptr() + slot // topk * 8 for src, slot in owned
+            )
+            expected_scatter.extend(
+                combine[src].data_ptr() + slot * 8 for src, slot in owned
+            )
+            expected_fwd.extend([0] * (extent - len(owned)))
+            expected_scatter.extend([0] * (extent - len(owned)))
+        assert forward.tolist() == expected_fwd + [-7] * (limit - len(expected_fwd))
+        assert scatter.tolist() == expected_scatter + [-7] * (
+            limit - len(expected_scatter)
+        )

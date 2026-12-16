@@ -298,21 +298,24 @@ class CuteTileVecStoreSite:
     it replaced (a grid keeps it in the root body until the wrap) and the one
     to restore when the flush cannot legally run after a later access of the
     tensor (see ``demote_reordered_tile_vec_stores`` in
-    ``_compiler/cute/memory_ops.py``); a rolled reduction's site, which is
-    never restored, records none.  A vector ``atomic_add`` flushed as one
-    ``red.global.add`` after the V-loop registers the same record
-    (``_compiler/cute/atomic_ops.py``).
+    ``_compiler/cute/memory_ops.py``).  ``tail_stmt`` is the statement behind
+    ``body_stmt`` in which a rolled reduction stores, one by one, the elements
+    of the chunk that straddles its extent and that its flush leaves out; the
+    scalar store covers that chunk too, so restoring it drops ``tail_stmt``.
+    A vector ``atomic_add`` flushed as one ``red.global.add`` after the V-loop
+    registers the same record (``_compiler/cute/atomic_ops.py``).
     """
 
     list_var: str
     tensor_name: str
     body_stmt: ast.stmt
-    scalar_stmt: ast.stmt | None
+    scalar_stmt: ast.stmt
     init_stmt: ast.stmt | None
     flush_stmt: ast.stmt
     # A component packet's sibling stores (``CuteComponentGroup``); None for
     # a store of one element per lane.
     group: CuteComponentGroup | None = None
+    tail_stmt: ast.stmt | None = None
 
     def site_statements(self) -> list[ast.stmt]:
         """The statements standing in for this site's stores in the V-loop
@@ -324,7 +327,7 @@ class CuteTileVecStoreSite:
     def scalar_statements(self) -> list[ast.stmt]:
         """The scalar stores the site statements replaced, in the same order."""
         if self.group is None:
-            return [] if self.scalar_stmt is None else [self.scalar_stmt]
+            return [self.scalar_stmt]
         return [member.scalar_stmt for member in self.group.members]
 
 
@@ -459,16 +462,15 @@ class LanePacketEmitter:
     ) -> str:
         """The packet's pointer: the per-thread lane base at the lane axis.
 
-        A flattened multi-dim tile addresses the chunk by its flat lane base
-        (the ctx gate guarantees the tensor is contiguous and covers the
-        whole iteration space, so the V-wide chunk is memory-contiguous even
-        when it straddles a row boundary), or, on a tensor the admission
-        gave ``flat_rows`` (a permuted view), at the element the lane base
-        decodes to (``FlatRowPacket``).  Otherwise the lane-axis index
-        (the stride-1 dim) is swapped for the per-lane base -- or for
-        ``lane_base_expr`` (``lane_base - n1`` for ``tile.index - n1``) -- so
-        the vector access points at the start of the V-wide chunk this thread
-        owns.
+        A flattened multi-dim tile addresses a contiguous covering tensor by
+        its flat lane base (``t.iterator + lane_base``), a permuted view
+        admitted with ``flat_rows`` by ``flat_rows.index_exprs(base_index_var)``,
+        and a masked or gathered inner-row load passing ``lane_base_expr``
+        (``lane_base % inner_extent``) by the per-dimension pointer form below.
+        Otherwise the lane-axis index (the stride-1 dim) is swapped for the
+        per-lane base -- or for ``lane_base_expr`` (``lane_base - n1`` for
+        ``tile.index - n1``) -- so the vector access points at the start of
+        the V-wide chunk this thread owns.
         """
         base_index_var = self.context.base_index_var
         assert base_index_var is not None
@@ -477,8 +479,9 @@ class LanePacketEmitter:
                 return _cute_scalar_pointer_expr(
                     tensor_name, flat_rows.index_exprs(base_index_var)
                 )
-            index_dtype = CompileEnvironment.current().index_type()
-            return f"({tensor_name}.iterator + {index_dtype}({base_index_var}))"
+            if lane_base_expr is None:
+                index_dtype = CompileEnvironment.current().index_type()
+                return f"({tensor_name}.iterator + {index_dtype}({base_index_var}))"
         assert flat_rows is None
         base_exprs = list(index_exprs)
         base_exprs[lane_pos] = (
@@ -567,16 +570,19 @@ class LanePacketEmitter:
         mask_expr: str | None,
         dtype: torch.dtype,
         var_prefix: str,
-        scalar_stmt: ast.stmt | None,
+        scalar_stmt: ast.stmt,
         packed_values: PackedStoreValue | None = None,
     ) -> ast.stmt:
         """Collect a per-lane store and flush it as one vector after the V-loop.
 
         Replaces the per-lane scalar ``(ptr).store(value)`` inside the
         constexpr V-loop with an append onto a compile-time Python list, and
-        splices ONE ``_cute_store_u16_vec(base_ptr, vals)`` (bf16/fp16;
-        ``_cute_store_u32_vec`` for fp32) flush AFTER the V-loop, emitting an
-        ST.64/ST.128 instead of V scalar stores.  ``mask_expr`` predicates the
+        splices ONE packet flush AFTER the V-loop (``_cute_store_u8_vec`` for
+        bool/int8/uint8, ``_cute_store_u16_vec`` for bf16/fp16/int16/uint16,
+        ``_cute_store_u32_vec`` for fp32/int32/uint32, ``_cute_store_u64_vec``
+        for int64/uint64/float64, and ``_cute_store_fp8e4m3fn_vec`` /
+        ``_cute_store_fp8e5m2_vec`` for FP8), emitting a single aligned vector
+        store instead of V scalar stores.  ``mask_expr`` predicates the
         whole flush, so the caller passes only terms uniform across the V
         lanes.  With ``packed_values`` the flush converts a whole signed byte
         packet at once, so the site appends nothing: it binds the packet under
@@ -593,10 +599,39 @@ class LanePacketEmitter:
         if packed_values is None:
             init_stmt = statement_from_string(f"{list_var} = []")
             lane_body.insert(context.vloop_position(), init_stmt)
-        carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
-        flush_helper = (
-            "_cute_store_u32_vec" if dtype.itemsize == 4 else "_cute_store_u16_vec"
-        )
+        if dtype is torch.float8_e4m3fn:
+            append_expr = value_expr
+            flush_helper = "_cute_store_fp8e4m3fn_vec"
+        elif dtype is torch.float8_e5m2:
+            append_expr = value_expr
+            flush_helper = "_cute_store_fp8e5m2_vec"
+        elif dtype is torch.bool:
+            append_expr = f"cutlass.Uint8({value_expr})"
+            flush_helper = "_cute_store_u8_vec"
+        elif dtype is torch.uint8:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u8_vec"
+        elif dtype is torch.int8:
+            append_expr = f"({value_expr}).bitcast(cutlass.Uint8)"
+            flush_helper = "_cute_store_u8_vec"
+        elif dtype is torch.uint16:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u16_vec"
+        elif dtype is torch.uint32:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u32_vec"
+        elif dtype is torch.uint64:
+            append_expr = value_expr
+            flush_helper = "_cute_store_u64_vec"
+        elif dtype in (torch.int64, torch.float64):
+            append_expr = f"({value_expr}).bitcast(cutlass.Uint64)"
+            flush_helper = "_cute_store_u64_vec"
+        else:
+            carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
+            append_expr = f"({value_expr}).bitcast({carrier})"
+            flush_helper = (
+                "_cute_store_u32_vec" if dtype.itemsize == 4 else "_cute_store_u16_vec"
+            )
         flush_values = (
             list_var if packed_values is None else packed_values.flush_operand(list_var)
         )
@@ -611,9 +646,7 @@ class LanePacketEmitter:
         if packed_values is not None:
             body_stmt = statement_from_string(f"{list_var} = {packed_values.carrier}")
         else:
-            body_stmt = statement_from_string(
-                f"{list_var}.append(({value_expr}).bitcast({carrier}))"
-            )
+            body_stmt = statement_from_string(f"{list_var}.append({append_expr})")
         context.add_vec_store(
             CuteTileVecStoreSite(
                 list_var,
@@ -910,41 +943,63 @@ def _cute_register_reduction_unroll_vec_store(
     value_expr: str,
     mask_expr: str | None,
     dtype: torch.dtype = torch.float16,
+    *,
+    lane_axis_pos: int | None = None,
+    scalar_stmt: ast.stmt,
+    tail_stmt: ast.stmt | None = None,
 ) -> ast.stmt | None:
     """Reduction-lane variant of ``_cute_register_tile_unroll_vec_store``.
 
-    Consume sweeps of rolled reductions (layernorm / rmsnorm epilogues)
-    store one fp16/bf16 element per constexpr V-loop iter; this collects
-    the V per-lane values into a compile-time list and flushes them with a
-    single ``_cute_store_u16_vec`` after the V-loop (ST.64/ST.128 instead
-    of V scalar 2-byte stores).
+    Consume sweeps of rolled reductions store one fp16/bf16/fp32/fp8 element
+    per constexpr V-loop iter; this collects the V per-lane values into a
+    compile-time list and flushes them with one packet helper after the V-loop
+    instead of V scalar stores.
+
+    ``index_exprs[lane_axis_pos]`` is the reduction's coordinate, which the
+    flush takes at the lane base (``CuteVectorAccess.lane_axis_pos``): the
+    last entry for a row-major tensor, an earlier one where the tensor's
+    stride-1 dim is not its last (``dst[:, tile]`` of a column-major view,
+    ``out[tile, :, 0]`` ahead of a unit dim).
 
     ``mask_expr`` predicates the whole flush, so the caller passes only terms
     that are uniform across the V lanes: an outer row mask, the chunk-level
     bounds mask of a roll whose extent is a multiple of V, or the whole-chunk
     predicate of a roll whose straddling tail chunk is stored per element.
+
+    ``scalar_stmt`` is the per-lane scalar store this site replaces and
+    ``tail_stmt`` the per-element store of that tail chunk, which the caller
+    adds behind the returned statement.  The site records both, so the roll
+    restores the scalar store once its body is complete when a later
+    statement of the body accesses the tensor
+    (``CuteLoopedReductionEmitter.finish_lane_loop_body``).
+
+    Returns the per-lane site statement, or None to keep the scalar store:
+    when the lane context isn't available, and for a store that is not a
+    statement of the V-loop body itself (one under a device ``if`` or in a
+    loop nested in the roll).  Its append would run inside that statement
+    and its flush after the V-loop, outside it and whatever the branch took.
     """
     if (
         context.base_index_var is None
         or context.lane_body is None
         or context.vloop is None
+        or state.codegen.statements_stack[-1] is not context.vloop.body
     ):
         return None
     emitter = LanePacketEmitter(context)
-    # The inner reduction-axis index_expr is the last entry (same layout as
-    # ``_cute_register_unroll_vec_hoist``).
-    return emitter.flush_store(
+    lane_pos = len(index_exprs) - 1 if lane_axis_pos is None else lane_axis_pos
+    body_stmt = emitter.flush_store(
         state,
         tensor_name=tensor_name,
-        base_ptr_expr=emitter.base_pointer(
-            tensor_name, index_exprs, len(index_exprs) - 1
-        ),
+        base_ptr_expr=emitter.base_pointer(tensor_name, index_exprs, lane_pos),
         value_expr=value_expr,
         mask_expr=mask_expr,
         dtype=dtype,
         var_prefix="_reduction_store_vals_",
-        scalar_stmt=None,
+        scalar_stmt=scalar_stmt,
     )
+    context.vec_stores[-1].tail_stmt = tail_stmt
+    return body_stmt
 
 
 def _cute_register_tile_unroll_vec_hoist(
@@ -998,16 +1053,12 @@ def _cute_register_tile_unroll_vec_hoist(
     vec_lane_var = context.vec_lane_var
     assert vec_lane_var is not None
     emitter = LanePacketEmitter(context)
-    if context.flat_multi:
-        lane_pos = -1
-    else:
-        # The position is the last entry for a row-major lhs, or the recorded
-        # position for a K-major rhs.
-        lane_pos = (
-            lane_axis_pos
-            if lane_axis_pos is not None
-            else context.lane_axis(index_exprs)
-        )
+    # The position is the last entry for a row-major lhs, or the recorded
+    # position for a K-major rhs.
+    axis_pos = (
+        lane_axis_pos if lane_axis_pos is not None else context.lane_axis(index_exprs)
+    )
+    lane_pos = -1 if context.flat_multi else axis_pos
     base_ptr_expr = emitter.base_pointer(
         tensor_name, index_exprs, lane_pos, lane_base_expr, flat_rows
     )
@@ -1051,6 +1102,7 @@ def _cute_register_tile_unroll_vec_hoist(
             hoist_stmt,
             mask_expr,
             signed_byte_site,
+            lane_pos=axis_pos,
         )
     zero_filled = (
         hoist_var in state.device_function.cute_state.lanes.zero_filled_packets

@@ -82,7 +82,7 @@ def test_replay_overlap_relation_is_in_warm_shader_key():
             metal_jit, "lane_arg_relations", side_effect=[(), ((0, 1, False),), ()]
         ),
         patch.object(
-            kernel, "_plan", return_value=(lambda *a, **kw: None, (0, 1))
+            kernel, "_plan", return_value=(lambda *a, **kw: None, (0, 1), "")
         ) as plan,
     ):
         for _ in range(3):
@@ -111,6 +111,18 @@ def test_visible_max_replay_from_actual_codegen(ragged: bool) -> None:
     assert body.count("helion_red::group_max(") == 2
     assert body.count("for (int offset_") == 2
     assert "metal::isnan(acc)" in body
+
+
+def test_replay_loads_an_input_that_may_overlap_under_its_mask() -> None:
+    # A visible-max replay keys its plan on lane_arg_relations, so a masked
+    # load of an input that may overlap the written output loads under its
+    # mask rather than at element 0, which the output's writes may cover.
+    backing = torch.empty(2, 256, device=torch.device("cpu"))
+    args = (backing[:, :249], torch.empty(2, device=torch.device("cpu")))
+    config = helion.Config(block_sizes=[1, 32], num_threads=[1, 32], num_warps=1)
+    assert "_helion_masked(x[" in render_msl(explicit_row_max, args, config)
+    with patch.object(metal_jit, "lane_arg_relations", return_value=((0, 1, False),)):
+        assert "_helion_masked(x[" not in render_msl(explicit_row_max, args, config)
 
 
 def test_replays_original_order_for_both_zero_signs_or_nan_before_store():

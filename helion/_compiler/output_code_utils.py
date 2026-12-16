@@ -22,7 +22,9 @@ launch wrappers can instead implement ``Backend.build_standalone_code``.
 from __future__ import annotations
 
 import ast
+import builtins
 import inspect
+import symtable
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -200,11 +202,12 @@ def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt
     return [
         *private_module_statements(
             read_launcher_source(info.launcher_module)
-            + "\nfrom builtins import OverflowError, ValueError, any, max, range\n"
+            + "\n"
             + inspect.getsource(_grid_range_length),
             "_make_helion_runtime",
             dependency_free_runtime_names(info),
             doc=_SHIM_DOC,
+            bind_builtins=True,
         ),
         *host_functions,
         *module.body,
@@ -212,7 +215,12 @@ def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt
 
 
 def private_module_statements(
-    source: str, factory: str, exports: Sequence[str], doc: str | None = None
+    source: str,
+    factory: str,
+    exports: Sequence[str],
+    doc: str | None = None,
+    *,
+    bind_builtins: bool = False,
 ) -> list[ast.stmt]:
     """Module ``source`` inlined into a private function ``factory`` that
     returns its ``exports`` on a ``types.SimpleNamespace``, as AST statements:
@@ -224,6 +232,18 @@ def private_module_statements(
     function, the module's own imports becoming function-local imports, and
     its ``global`` declarations become ``nonlocal`` (its module-level state is
     a local of ``factory`` once inlined).
+
+    ``bind_builtins``: ``factory`` starts by importing every builtin that
+    ``source`` reads (``builtins_read``), so its functions find them in its
+    scope rather than in the module's globals, where the generated kernel,
+    defined after the call of ``factory`` under its own name, hides the
+    builtin of that name (a kernel named ``type`` or ``enumerate``).  Only
+    for host code: Triton looks a name of a ``triton.jit`` function up in
+    its globals and closure before its own builtins, and would take a
+    builtin found there for its device function of that name (``min``,
+    ``max``, ``print``).  The host code of a module inlined at module level
+    (the launcher slice of Pallas's pure-JAX module) does not go through a
+    factory, and is not bound.
     """
     source_ast = ast.parse(source)
     statements = [
@@ -233,6 +253,15 @@ def private_module_statements(
     ]
     global_to_nonlocal = _GlobalToNonlocal(set(_module_level_names(source_ast)))
     statements = [global_to_nonlocal.visit(stmt) for stmt in statements]
+    if bind_builtins and (names := builtins_read(source)):
+        statements.insert(
+            0,
+            ast.ImportFrom(
+                module="builtins",
+                names=[ast.alias(name=name) for name in names],
+                level=0,
+            ),
+        )
     module = ast.parse(f"def {factory}():\n    return types.SimpleNamespace()\n")
     make_fn = module.body[0]
     assert isinstance(make_fn, ast.FunctionDef)
@@ -251,6 +280,97 @@ def private_module_statements(
     ]
     ast.fix_missing_locations(module)
     return module.body
+
+
+def inlined_module_statements(source: str, name: str) -> list[ast.stmt]:
+    """Module ``source`` inlined as a module object ``name`` of its own, as
+    AST statements, for generated code that needs the module itself and not
+    some of its names on a namespace: the device helpers that a Triton
+    kernel calls.
+
+    The module's statements become the body of a function ``_define_<name>``
+    that declares every name they bind ``global``: the names that Python's
+    symbol table has as assigned or imported in the module's own scope
+    (definitions, assignments, imports, loop and ``with`` targets, also under
+    an ``if``).  The function is never called: its code runs once with the
+    new module's namespace for its globals, and the function is deleted.  So
+    the names land in that module and not in the generated one, where they
+    could clash with the kernel, and every function of the source has the
+    module's namespace for its globals, as in the imported module: a helper
+    finds the module's imports and its other functions there.  (In the
+    factory of :func:`private_module_statements` it would find them in a
+    closure, which Triton's compiler follows and its CPU interpreter does
+    not.)
+    """
+    statements = [
+        _UnannotatedModuleScope().visit(stmt)
+        for stmt in ast.parse(source).body
+        if not _is_future_import(stmt) and not _is_docstring_expr(stmt)
+    ]
+    scope = symtable.symtable(
+        ast.unparse(ast.Module(body=statements, type_ignores=[])), name, "exec"
+    )
+    names = sorted(
+        symbol.get_name()
+        for symbol in scope.get_symbols()
+        if symbol.is_assigned() or symbol.is_imported()
+    )
+    module = ast.parse(
+        f"def _define_{name}():\n"
+        "    pass\n"
+        f"{name} = types.ModuleType({name!r})\n"
+        f"types.FunctionType(_define_{name}.__code__, vars({name}))()\n"
+        f"del _define_{name}\n"
+    )
+    define = module.body[0]
+    assert isinstance(define, ast.FunctionDef)
+    if statements:
+        define.body = [*([ast.Global(names=names)] if names else []), *statements]
+    ast.fix_missing_locations(module)
+    return module.body
+
+
+class _UnannotatedModuleScope(ast.NodeTransformer):
+    """A module-scope ``name: T = value`` as ``name = value`` (a bare
+    ``name: T`` as ``pass``): a name that is declared ``global`` cannot be
+    annotated.  A function's and a class's body are other scopes."""
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        if node.value is None:
+            return ast.copy_location(ast.Pass(), node)
+        return ast.copy_location(
+            ast.Assign(targets=[node.target], value=node.value), node
+        )
+
+
+def builtins_read(source: str) -> list[str]:
+    """The public builtins that some scope of module ``source`` reads as a
+    global (a name that no scope around the read binds) and that the module
+    does not bind at its top level, sorted."""
+    module = symtable.symtable(source, "<inlined>", "exec")
+    bound = {symbol.get_name() for symbol in module.get_symbols() if symbol.is_local()}
+    read: set[str] = set()
+    tables = [module]
+    while tables:
+        table = tables.pop()
+        tables.extend(table.get_children())
+        read.update(
+            symbol.get_name() for symbol in table.get_symbols() if symbol.is_global()
+        )
+    return sorted(
+        name
+        for name in read - bound
+        if not name.startswith("_") and name in vars(builtins)
+    )
 
 
 def dependency_free_runtime_source(info: LauncherInfo, body: ast.AST) -> str:

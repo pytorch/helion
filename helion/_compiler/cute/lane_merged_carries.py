@@ -36,6 +36,13 @@ does an update ``mask_loop_carries`` leaves unmasked
 (``CARRIES_LEFT_UNMASKED_META``: a branch of a runtime ``if`` that reads none
 of the tile's lanes, then another change of the carry after the ``if``),
 whose padded lanes keep their loads' fill values.
+
+The check records each sum it admits with the blocks its carry folds and
+the thread-block-cluster width its loop divides each by
+(``CuteLaneState.lane_merged_carry_sums``).  What the loop left in a thread
+is the sum of the lanes it ran, which under a cluster split of the loop
+(``cute_cluster_n``) are those of its own CTA's slice, so such a sum has to
+add across the cluster (``CuteReductionEmitter._lane_reduce_cluster_n``).
 """
 
 from __future__ import annotations
@@ -62,35 +69,44 @@ from ..node_masking import _dim_blocks
 from ..node_masking import loop_carries
 from ..node_masking import skip_copies
 from ..reduction_strategy import reduction_acc_dtype
+from .lane_cluster_split import loop_cluster_n
 
 if TYPE_CHECKING:
     from ..device_ir import ForLoopGraphInfo
     from ..inductor_lowering import CodegenState
     from ..node_masking import LoopCarry
+    from ..tile_strategy import DeviceLoopState
 
 _ADDITIVE_TARGETS = (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
 _SUM_TARGETS = (torch.ops.aten.sum.dim_IntList,)
 
 
-def check_lane_merged_carries(state: CodegenState, info: ForLoopGraphInfo) -> None:
-    """Refuse a carry of ``info``'s loop that folds the lanes of the loop's
-    own block, unless it is a zero-initialized additive update consumed only
-    by sums over that block's dim in the carry's dtype (see the module
-    docstring)."""
+def check_lane_merged_carries(
+    state: CodegenState, info: ForLoopGraphInfo, device_loop: DeviceLoopState
+) -> None:
+    """Refuse a carry of ``info``'s loop, emitted as ``device_loop``, that
+    folds the lanes of the loop's own block, unless it is a zero-initialized
+    additive update consumed only by sums over that block's dim in the
+    carry's dtype (see the module docstring), and record those sums."""
     loop = state.fx_node
     if loop is None:
         return
     env = CompileEnvironment.current()
     device_function = state.device_function
     tile_strategy = device_function.tile_strategy
-    lane_looped: set[int] = set()
+    # Each lane-looped block of the loop, with the cluster width the loop
+    # divides it by.
+    lane_looped: dict[int, int] = {}
     for block_id in info.block_ids:
         size = device_function.resolved_block_size(block_id)
         extent = tile_strategy.thread_extent_for_block_id(block_id)
         if isinstance(size, int) and size > 1 and (extent is None or extent < size):
-            lane_looped.add(env.canonical_block_id(block_id))
+            lane_looped[env.canonical_block_id(block_id)] = (
+                loop_cluster_n(device_loop, block_id) or 1
+            )
     if not lane_looped:
         return
+    carry_sums = device_function.cute_state.lanes.lane_merged_carry_sums
     for carry in loop_carries(loop, info.graph):
         value = carry.placeholder.meta.get("val")
         dim_blocks = _dim_blocks(value, lane_looped)
@@ -98,7 +114,9 @@ def check_lane_merged_carries(state: CodegenState, info: ForLoopGraphInfo) -> No
             continue
         assert isinstance(value, torch.Tensor)
         dims = list(dim_blocks)
-        reason = _unfolded_use(state, loop, carry, dims, set(dim_blocks.values()))
+        folded = set(dim_blocks.values())
+        sums: list[Node] = []
+        reason = _unfolded_use(state, loop, carry, dims, folded, sums)
         if reason is not None:
             raise exc.BackendUnsupported(
                 "cute",
@@ -108,6 +126,10 @@ def check_lane_merged_carries(state: CodegenState, info: ForLoopGraphInfo) -> No
                 "a zero-initialized sum (acc = acc + x, then acc.sum over "
                 f"that dim in the carry's dtype) survives that, but {reason}",
             )
+        for node in sums:
+            carry_sums.setdefault(node, {}).update(
+                (block, lane_looped[block]) for block in folded
+            )
 
 
 def _unfolded_use(
@@ -116,10 +138,11 @@ def _unfolded_use(
     carry: LoopCarry,
     dims: list[int],
     folded: set[int],
+    sums: list[Node],
 ) -> str | None:
     """Why the folded lanes of ``carry``, a carry of ``loop`` whose dims
     ``dims`` are on the lane-looped blocks ``folded``, would be observed, or
-    None."""
+    None.  The sums after the loop that read it are added to ``sums``."""
     placeholder, update = carry.placeholder, carry.update
     if not _is_zero(skip_copies(carry.init)):
         return "its initial value is not zero"
@@ -146,6 +169,8 @@ def _unfolded_use(
                 return change
             elif not _sums_dims(user, dims):
                 return f"{user.name} reads it after the loop"
+            else:
+                sums.append(user)
     if masked and carry.index in loop.meta.get(CARRIES_LEFT_UNMASKED_META, ()):
         return (
             "the sum after the loop reads it through a mask, and its update "

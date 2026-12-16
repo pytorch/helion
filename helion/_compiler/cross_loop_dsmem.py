@@ -41,13 +41,15 @@ Candidates (``TileDependencyGraph.dsmem_candidates``: a load and its
 allocation's stores, every write of it in one earlier root) do not depend on
 the config.  Every size a rule reads takes this config's value
 (``CompileEnvironment.config_value``: block sizes, tunables and host helpers
-over them), never a size hint.  ``ConfigSpec.normalize`` turns off the entries
+over them), never a size hint.  ``ConfigSpec.normalize`` refuses the entries
 whose slab facts (``dsmem_slab_facts``) break a rule of the config alone (the
-cluster size, the slabs' bytes, one cluster size for every entry), and
-codegen checks the rest; an enabled entry that fails regenerates the kernel
-with it off (``DsmemFallback``, logged), and a reason of the whole config
-(the pipeline, packet dispatch, continuations, the cluster occupancy query)
-turns off every entry at once:
+cluster size, the slabs' bytes, one cluster size for every entry) as invalid,
+and codegen checks the rest: an enabled entry that breaks a rule makes the
+config invalid (``exc.InvalidConfig``; ``DsmemRefusal`` names the entry and
+the rule), so the autotuner drops the config and a pinned config fails
+loudly, never compiling with the entry quietly off; a reason of the whole
+config (the pipeline, packet dispatch, continuations, the cluster occupancy
+query) names every enabled entry:
 
 - C1 (the slab, ``dsmem_transports``): the stores and the load run once a
   task (in their root's own graph, outside any loop or branch) and at most 8
@@ -136,8 +138,9 @@ from .compile_environment import LoopSpecBlockSizeSource
 from .host_function import HostFunction
 from .loop_dependency_checker import accesses_apart
 from .tile_dependency import TileDependencyKind
-from .tile_dependency import _access_interval_expression
+from .tile_dependency import _access_node
 from .tile_dependency import coordinate_axis_symbol
+from .tile_dependency import task_interval
 
 if TYPE_CHECKING:
     import ast
@@ -164,17 +167,16 @@ CLUSTER_FLAG = "helion_cluster_flag"
 _MAX_CHECKED_ELEMENTS = 1 << 22
 
 
-class DsmemFallback(exc.Base):
-    """Enabled dsmem transports failed a rule only codegen checks: regenerate
-    the kernel with their ``cross_loop_dsmem`` entries off (every enabled one
-    for a reason of the whole config)."""
+class DsmemRefusal(exc.InvalidConfig):
+    """Enabled dsmem transports break a rule only codegen checks: the config
+    is invalid (the autotuner drops it; a pinned config fails), naming the
+    entries (every enabled one for a reason of the whole config) and the
+    rule."""
 
     def __init__(self, indices: Iterable[int], reason: str) -> None:
-        super().__init__(reason)
         self.indices = tuple(sorted(indices))
-
-    def report(self) -> str:
-        return f"cross_loop_dsmem fallback: {self}"
+        entries = ", ".join(f"cross_loop_dsmem[{i}]" for i in self.indices)
+        super().__init__(f"{entries}: {reason}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -241,16 +243,14 @@ class DsmemTransport:
         the slab keeps 16 or 8 bytes aligned, else 1."""
         return self.slab.vec
 
-    def fallback(self, rule: str) -> DsmemFallback:
-        return DsmemFallback((self.index,), f"{self.name}: {rule}")
+    def refusal(self, rule: str) -> DsmemRefusal:
+        return DsmemRefusal((self.index,), f"{self.name}: {rule}")
 
 
-def config_fallback(
-    transports: Mapping[int, DsmemTransport], rule: str
-) -> DsmemFallback:
-    """Every entry of ``transports`` goes off at once (every enabled one for a
+def config_refusal(transports: Mapping[int, DsmemTransport], rule: str) -> DsmemRefusal:
+    """The refusal of every entry of ``transports`` (every enabled one, for a
     reason of the whole config)."""
-    return DsmemFallback((t.index for t in transports.values()), rule)
+    return DsmemRefusal((t.index for t in transports.values()), rule)
 
 
 def dsmem_transports(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
@@ -275,10 +275,10 @@ def dsmem_worker_count(device_function: DeviceFunction, num_sm: int) -> int:
     env = CompileEnvironment.current()
     size = cluster_size(transports)
     if env.device.type != "cuda":
-        raise config_fallback(transports, "C2: clusters need an NVIDIA CUDA device")
+        raise config_refusal(transports, "C2: clusters need an NVIDIA CUDA device")
     if size == 1:
         # A launch without clusters faults on its slabs' sends.
-        raise config_fallback(
+        raise config_refusal(
             transports, "C2: local or replicated slabs without a cluster transport"
         )
     try:
@@ -286,12 +286,12 @@ def dsmem_worker_count(device_function: DeviceFunction, num_sm: int) -> int:
         capacity = get_cluster_capacity(env.device, size)
     except RuntimeError as error:
         # E.g. a cluster size the device (a MIG slice) cannot launch.
-        raise config_fallback(transports, f"C2: {error}") from None
+        raise config_refusal(transports, f"C2: {error}") from None
     workers = cluster_workers(
         num_sm, capacity, size, env.settings.persistent_reserved_sms
     )
     if workers < size:
-        raise config_fallback(
+        raise config_refusal(
             transports, f"C2: clusters of {size} keep {capacity} SMs resident"
         )
     return workers
@@ -305,10 +305,13 @@ def cluster_size(transports: Mapping[int, DsmemTransport]) -> int:
 
 
 def replicated_load(load: TileAccess) -> bool:
-    """Whether a load reads the whole allocation (every subscript a full
-    slice): its slab is every consumer task's, a replicated one's when the
-    consumer root runs on more CTAs than a cluster."""
-    return all(load.subscript_is_full_slice)
+    """Whether a load reads the whole allocation (every dimension whole): its
+    slab is every consumer task's, a replicated one's when the consumer root
+    runs on more CTAs than a cluster."""
+    return all(
+        span is not None and span.whole(size)
+        for span, size in zip(load.spans, load.tensor_shape, strict=True)
+    )
 
 
 def cluster_smem_bytes(transports: Mapping[int, DsmemTransport]) -> int:
@@ -364,10 +367,10 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
     device_ir = HostFunction.current().device_ir
     enabled = [
         index for index, flag in enumerate(flags) if flag
-    ]  # the entries a reason of the whole config turns off
+    ]  # the entries a reason of the whole config refuses
     if config.cross_loop_pipeline == "barrier":
         # Phase loops: no task lanes to put a key's tasks on one cluster.
-        raise DsmemFallback(enabled, "C2: cross_loop_pipeline='barrier'")
+        raise DsmemRefusal(enabled, "C2: cross_loop_pipeline='barrier'")
     transports: dict[int, DsmemTransport] = {}
     layout = DsmemLayout()
     for index, ((stores, load), flag) in enumerate(
@@ -378,7 +381,7 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
         name = load.tensor_name or f"allocation {load.allocation_id}"
         refusal = _static_refusal(stores, load, device_ir.root_ids)
         if refusal is not None:
-            raise DsmemFallback((index,), f"{name}: C1: {refusal}")
+            raise DsmemRefusal((index,), f"{name}: C1: {refusal}")
         slab = _slab(
             stores,
             load,
@@ -386,7 +389,7 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
             lambda value: config_int(value, config),
         )
         if isinstance(slab, str):
-            raise DsmemFallback((index,), f"{name}: C1: {slab}")
+            raise DsmemRefusal((index,), f"{name}: C1: {slab}")
         family = graph.task_families[load.root]
         unread = _unread_axes(
             load,
@@ -398,13 +401,13 @@ def _select(device_function: DeviceFunction) -> dict[int, DsmemTransport]:
             slab.size, [_axis_tasks(family, axis, config) for axis in unread]
         )
         if not replicated and len(unread) > (slab.size > 1):
-            raise DsmemFallback(
+            raise DsmemRefusal(
                 (index,), f"{name}: C1: consumer root axes the load does not index"
             )
         cluster = 1 if replicated else slab.size
         refusal = layout.refusal(cluster, slab.nbytes)
         if refusal is not None:
-            raise DsmemFallback((index,), f"{name}: C1: {refusal}")
+            raise DsmemRefusal((index,), f"{name}: C1: {refusal}")
         buffer, barrier = layout.take(cluster, slab.nbytes)
         transports[load.access_id] = DsmemTransport(
             index=index,
@@ -448,10 +451,8 @@ def _unread_axes(
 
 
 def _unread(load: TileAccess, family: TaskFamily) -> list[TaskAxis]:
-    """The consumer root's axes the load's subscripts do not index."""
-    read = {
-        block_id for block_id in load.subscript_affine_block_ids if block_id is not None
-    } | {span[0] for span in load.subscript_dense_spans if span is not None}
+    """The consumer root's axes the load's spans do not move."""
+    read = {span.axis for span in load.spans if span is not None}
     return [axis for axis in family.axes if axis.block_id not in read]
 
 
@@ -473,14 +474,6 @@ def _static(
             return None
         out.append(resolved)
     return tuple(out)
-
-
-def _single(access: TileAccess, position: int) -> bool:
-    """Whether a subscript position names one element."""
-    return access.subscript_is_scalar[position] or (
-        position < len(access.subscript_static_extents)
-        and access.subscript_static_extents[position] == 1
-    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -506,24 +499,22 @@ class _Slab:
 def _spans(
     access: TileAccess, shape: tuple[int, ...], block_size: Callable[[int], int | None]
 ) -> list[int | None] | str:
-    """Per subscript position, the elements a task's index spans: a whole
-    dimension or a tile of a root axis (None: one element)."""
+    """Per dimension, the elements a task's index spans: a whole dimension or
+    a tile of a root axis (None: one element)."""
     spans: list[int | None] = []
-    for position, dim in enumerate(access.subscript_dims):
-        if access.subscript_is_full_slice[position]:
-            size = shape[dim]
-        elif _single(access, position):
-            size = 1
-        else:
-            axis = access.subscript_affine_block_ids[position]
-            size = (
-                None
-                if axis is None or access.subscript_index_scales[position] != 1
-                else block_size(axis)
-            )
-            if size is None:
+    for dim, (span, size) in enumerate(zip(access.spans, shape, strict=True)):
+        if span is not None and span.whole(size):
+            elements = size
+        elif dim in access.point_dims or (span is not None and span.size == 1):
+            elements = 1
+        elif span is not None and span.scale() == 1:
+            # pyrefly: ignore [bad-argument-type]
+            elements = block_size(span.axis)
+            if elements is None:
                 return "an index that is no whole dimension, tile or element"
-        spans.append(None if size == 1 else size)
+        else:
+            return "an index that is no whole dimension, tile or element"
+        spans.append(None if elements == 1 else elements)
     return spans
 
 
@@ -542,6 +533,15 @@ def _static_refusal(
         return "not 32-bit elements"
     if any(access.has_explicit_mask for access in accesses):
         return "a masked access"
+    if not all(access.layout_is_symbolically_exact for access in accesses):
+        # Such as an argument another overlaps at run time: the call places it.
+        return "a tensor whose place in its allocation is unknown"
+    if any(access.new_axes for access in accesses):
+        # The slab's strides are per dim of the tensor, and the send and
+        # the receive pair them with the entries of the subscript
+        # (``triton.dsmem._slab_offsets``), which has one entry more per
+        # new axis.
+        return "a subscript with a new axis"
     return None
 
 
@@ -560,14 +560,11 @@ def _slab(
     spans: list[list[int | None]] = []
     for access, shape, stride in zip((*stores, load), shapes, strides, strict=True):
         assert shape is not None and stride is not None
-        if sorted(access.subscript_dims) != list(range(len(shape))):
-            return "a subscript that does not index every dimension once"
         access_spans = _spans(access, shape, block_size)
         if isinstance(access_spans, str):
             return access_spans
         if any(
-            stride[d] == 0 and span is not None
-            for d, span in zip(access.subscript_dims, access_spans, strict=True)
+            stride[d] == 0 and span is not None for d, span in enumerate(access_spans)
         ):
             return "a range over a broadcast (stride 0) dimension"
         spans.append(access_spans)
@@ -577,7 +574,7 @@ def _slab(
     region = sorted(
         (
             (load_stride[dim], span)
-            for dim, span in zip(load.subscript_dims, load_spans, strict=True)
+            for dim, span in enumerate(load_spans)
             if span is not None and span > 1
         ),
         reverse=True,
@@ -607,24 +604,25 @@ def _slab(
 
     load_strides = tuple(
         0 if span is None else cast("int", slab_stride(load_stride[dim], span))
-        for dim, span in zip(load.subscript_dims, load_spans, strict=True)
+        for dim, span in enumerate(load_spans)
     )
     # A store's index of a dimension the load reads whole is its place in the
     # slab; of one the load reads a tile of, its place in that tile.
     whole = {
         dim
-        for position, dim in enumerate(load.subscript_dims)
-        if load.subscript_is_full_slice[position]
+        # pyrefly: ignore [bad-argument-type]
+        for dim, (span, size) in enumerate(zip(load.spans, shapes[-1], strict=True))
+        if span is not None and span.whole(size)
     }
     store_strides = []
     # The elements a producer task stores: its stores' tiles together.
     tile = 0
-    for store, store_spans, shape, stride in zip(
-        stores, spans[:-1], shapes[:-1], strides[:-1], strict=True
+    for store_spans, shape, stride in zip(
+        spans[:-1], shapes[:-1], strides[:-1], strict=True
     ):
         assert shape is not None and stride is not None
         each, store_tile = [], 1
-        for dim, span in zip(store.subscript_dims, store_spans, strict=True):
+        for dim, span in enumerate(store_spans):
             if span is None:
                 # A single element outside the load's region is the key.
                 each.append(slab_stride(stride[dim], shape[dim]) or 0)
@@ -639,17 +637,24 @@ def _slab(
     if numel % tile:
         return f"a slab of {numel} elements from tiles of {tile}"
 
-    def vector(strides: Sequence[int], spans: Sequence[int | None]) -> int:
-        """4 or else 2 (16 or 8 bytes) when the access's last range (the
-        value's last dimension) is contiguous in the slab, a multiple of it
-        long, and every other stride keeps that alignment; else 1."""
+    def vector(
+        access: TileAccess, strides: Sequence[int], spans: Sequence[int | None]
+    ) -> int:
+        """4 or else 2 (16 or 8 bytes) when the access's last range is the
+        value's last axis lane after lane, contiguous in the slab, a multiple
+        of it long, and every other stride keeps that alignment; else 1."""
         ranges = [
-            (stride, span)
-            for stride, span in zip(strides, spans, strict=True)
+            (dim, stride, span)
+            for dim, (stride, span) in enumerate(zip(strides, spans, strict=True))
             if span is not None and span > 1
         ]
-        if not ranges or ranges[-1][0] != 1:
+        if (
+            not ranges
+            or ranges[-1][1] != 1
+            or access.lane_axes[ranges[-1][0] : ranges[-1][0] + 1] != (-1,)
+        ):
             return 1
+        ranges = [(stride, span) for _, stride, span in ranges]
         return next(
             (
                 vec
@@ -666,16 +671,16 @@ def _slab(
         store_ranges=tuple(
             tuple(
                 span is not None and dim not in whole
-                for dim, span in zip(store.subscript_dims, store_spans, strict=True)
+                for dim, span in enumerate(store_spans)
             )
-            for store, store_spans in zip(stores, spans[:-1], strict=True)
+            for store_spans in spans[:-1]
         ),
         load_ranges=tuple(span is not None for span in load_spans),
         numel=numel,
         size=numel // tile,
         vec=min(
-            vector(load_strides, load_spans),
-            *starmap(vector, zip(store_strides, spans[:-1], strict=True)),
+            vector(load, load_strides, load_spans),
+            *starmap(vector, zip(stores, store_strides, spans[:-1], strict=True)),
         ),
     )
 
@@ -726,15 +731,17 @@ def dsmem_slab_facts(
 
     def factors(access: TileAccess) -> tuple[object, ...] | None:
         out: list[object] = []
-        for position, dim in enumerate(access.subscript_dims):
-            if access.subscript_is_full_slice[position]:
-                value = factor(access.tensor_shape[dim])
-            elif _single(access, position):
+        for dim, (span, size) in enumerate(
+            zip(access.spans, access.tensor_shape, strict=True)
+        ):
+            if span is not None and span.whole(size):
+                value = factor(size)
+            elif dim in access.point_dims or (span is not None and span.size == 1):
                 continue
-            elif access.subscript_index_scales[position] != 1:
+            elif span is None or span.scale() != 1:
                 return None
             else:
-                value = block(access.subscript_affine_block_ids[position])
+                value = block(span.axis)
             if value is None:
                 return None
             out.append(value)
@@ -742,9 +749,9 @@ def dsmem_slab_facts(
 
     facts: list[DsmemSlabFacts | None] = []
     for stores, load in graph.dsmem_candidates:
+        name = load.tensor_name or f"allocation {load.allocation_id}"
         if (refusal := _static_refusal(stores, load, root_ids)) is not None:
-            name = load.tensor_name or f"allocation {load.allocation_id}"
-            facts.append(DsmemSlabFacts((), (), refusal=f"{name}: C1: {refusal}"))
+            facts.append(DsmemSlabFacts((), (), refusal=f"C1: {refusal}", name=name))
             continue
         numel, tiles = factors(load), tuple(map(factors, stores))
         # A load of the whole allocation is replicated or not by its consumer
@@ -765,6 +772,7 @@ def dsmem_slab_facts(
                 numel=cast("tuple[object, ...]", numel),
                 tiles=cast("tuple[tuple[object, ...], ...]", tiles),
                 axes=axes,
+                name=name,
             )
         )
     return tuple(facts)
@@ -856,7 +864,7 @@ def check_dispatch(
                 *(() if transport.replicated else ((consumer, (True, producer)),)),
             ):
                 if roles.setdefault(root, role) != role:
-                    raise transport.fallback("C2: a root in two cluster roles")
+                    raise transport.refusal("C2: a root in two cluster roles")
             # ``dsmem_worker_count`` keeps every worker resident in whole
             # clusters.
             assert workers % size == 0, (workers, size)
@@ -865,7 +873,7 @@ def check_dispatch(
                 for t in transports.values()
                 if t.producer_root == producer
             ):
-                raise transport.fallback(
+                raise transport.refusal(
                     "C2: a producer root of replicated and other slabs"
                 )
             if transport.replicated:
@@ -878,7 +886,7 @@ def check_dispatch(
                 )
                 every = torch.arange(transport.numel, device="cpu")
                 if not _key_matches(stored, *loaded, every):
-                    raise transport.fallback(
+                    raise transport.refusal(
                         "C2: the producer tasks write other than the slab once"
                     )
                 continue
@@ -887,11 +895,11 @@ def check_dispatch(
             producers = _task_count(transport, producer, geometries)
             consumers = _task_count(transport, consumer, geometries)
             if producers > workers:
-                raise transport.fallback("C2: a producer root of more than one wave")
+                raise transport.refusal("C2: a producer root of more than one wave")
             if producers != (
                 consumers if transport.per_rank or transport.local else size * consumers
             ):
-                raise transport.fallback(
+                raise transport.refusal(
                     f"C2: {producers} producer tasks for {consumers} consumer tasks"
                 )
             stored = _task_elements(transport, "store", config, domains, geometries)
@@ -904,7 +912,7 @@ def check_dispatch(
                         transport, transports, accepted, consumer_multipliers, producers
                     )
                 ):
-                    raise transport.fallback(
+                    raise transport.refusal(
                         "C2: a consumer task reads other than what the producer"
                         " task of its CTA writes"
                     )
@@ -918,14 +926,14 @@ def check_dispatch(
                     geometries[consumer], transport.consumer_axis, size
                 )
                 if consumer_multiplier is None:
-                    raise transport.fallback(
+                    raise transport.refusal(
                         f"C2: the consumer root's split axis is not {size} tasks"
                     )
                 if (
                     consumer_splits.setdefault(consumer, consumer_multiplier)
                     != consumer_multiplier
                 ):
-                    raise transport.fallback(
+                    raise transport.refusal(
                         "C2: per-rank slabs of one consumer root on different axes"
                     )
                 consumer_task = _split_task_of(size, consumer_multiplier)
@@ -959,13 +967,13 @@ def check_dispatch(
                 ):
                     matching.append(multiplier)
             if not matching:
-                raise transport.fallback(
+                raise transport.refusal(
                     f"C2: no axis of {size} producer tasks whose tasks of one key"
                     " write exactly what that key's consumer task reads"
                 )
             common = [m for m in accepted.get(producer, matching) if m in matching]
             if not common:
-                raise transport.fallback(
+                raise transport.refusal(
                     "C2: allocations of one producer root split on different axes"
                 )
             accepted[producer] = common
@@ -998,12 +1006,12 @@ def check_replicated(transport: DsmemTransport, graph: TileDependencyGraph) -> N
     stored = {store.allocation_id for store in stores}
     for access in accesses:
         if access.is_atomic or access.owner_rank is not None:
-            raise transport.fallback(
+            raise transport.refusal(
                 "C2: an atomic or cross-rank access in a replicated slab's"
                 " producer root"
             )
         if access.kind == "load" and access.allocation_id in stored:
-            raise transport.fallback(
+            raise transport.refusal(
                 "C2: a replicated slab's producer root reads what it stores"
             )
     for edge in graph.edges:
@@ -1013,19 +1021,19 @@ def check_replicated(transport: DsmemTransport, graph: TileDependencyGraph) -> N
             if dependency.kind is not TileDependencyKind.READ_AFTER_WRITE or (
                 graph.transport(dependency) not in ("counter", "cluster")
             ):
-                raise transport.fallback(
+                raise transport.refusal(
                     "C2: a later root's write after a replicated slab's producer"
                     " root's access"
                 )
     if not all(_once_a_task(graph, store) for store in stores):
-        raise transport.fallback(
+        raise transport.refusal(
             "C2: a replicated slab's producer root stores in a loop"
         )
     for first, second in combinations(stores, 2):
         if first.allocation_id == second.allocation_id and not _stored_apart(
             first, second
         ):
-            raise transport.fallback(
+            raise transport.refusal(
                 "C2: a replicated slab's producer root may store an element twice"
             )
 
@@ -1033,12 +1041,7 @@ def check_replicated(transport: DsmemTransport, graph: TileDependencyGraph) -> N
 def _stored_apart(first: TileAccess, second: TileAccess) -> bool:
     """Whether two stores of one task write no common element, as the barrier
     walk decides it for two accesses of one iteration (``accesses_apart``)."""
-    graphs = HostFunction.current().device_ir.graphs
-
-    def node(access: TileAccess) -> torch.fx.Node:
-        return list(graphs[access.graph_id].graph.nodes)[access.graph_node_index]
-
-    return accesses_apart(node(first), node(second))
+    return accesses_apart(_access_node(first), _access_node(second))
 
 
 def _once_a_task(graph: TileDependencyGraph, access: TileAccess) -> bool:
@@ -1135,7 +1138,7 @@ def _task_count(
     """The tasks of ``root`` (static counts only)."""
     axis_order, counts, _ = geometries[root]
     if not all(isinstance(counts[axis], int) for axis in axis_order):
-        raise transport.fallback("C2: a dynamic task count")
+        raise transport.refusal("C2: a dynamic task count")
     return math.prod(counts[axis] for axis in axis_order)  # pyrefly: ignore [no-matching-overload]
 
 
@@ -1201,7 +1204,7 @@ def _access_elements(
         transport.numel // transport.slab.size if kind == "store" else transport.numel
     )
     if tasks * touched > _MAX_CHECKED_ELEMENTS:
-        raise transport.fallback("C2: too many elements to check")
+        raise transport.refusal("C2: too many elements to check")
     coordinate_symbols = {coordinate_axis_symbol(axis) for axis in axis_order}
 
     def resolved(expr: object) -> sympy.Expr | None:
@@ -1217,10 +1220,8 @@ def _access_elements(
         return expr.xreplace(subs) if subs else expr
 
     intervals: list[tuple[sympy.Expr, sympy.Expr] | None] = []
-    for position in range(len(access.subscript_dims)):
-        interval = _access_interval_expression(
-            access, position=position, domain=domains[access.root]
-        )
+    for dim in range(len(access.tensor_shape)):
+        interval = task_interval(access, dim, domains[access.root])
         bounds = None if interval is None else tuple(map(resolved, interval))
         intervals.append(
             None
@@ -1238,11 +1239,11 @@ def _access_elements(
         config,
     )
     if None in intervals:
-        raise transport.fallback(
-            f"C2: the {kind}'s interval of subscript {intervals.index(None)} is unknown"
+        raise transport.refusal(
+            f"C2: the {kind}'s interval of dimension {intervals.index(None)} is unknown"
         )
     if tensor_strides is None or storage_offset is None:
-        raise transport.fallback(
+        raise transport.refusal(
             f"C2: the {kind}'s strides or offset from the load's view are dynamic"
         )
     out = []
@@ -1258,13 +1259,12 @@ def _access_elements(
         # On the host whatever the default device.
         storage = torch.tensor([storage_offset], device="cpu")
         slab = torch.tensor([0], device="cpu")
-        for position, interval in enumerate(intervals):
+        for dim, interval in enumerate(intervals):
             assert interval is not None
             begin, end = (int(sympy.sympify(e).subs(coordinates)) for e in interval)
             index = torch.arange(begin, end, device="cpu")
-            dim = access.subscript_dims[position]
-            relative = index - begin if ranges[position] else index
+            relative = index - begin if ranges[dim] else index
             storage = (storage[:, None] + index * tensor_strides[dim]).flatten()
-            slab = (slab[:, None] + relative * strides[position]).flatten()
+            slab = (slab[:, None] + relative * strides[dim]).flatten()
         out.append((storage, slab))
     return out

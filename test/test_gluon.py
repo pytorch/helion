@@ -22,6 +22,7 @@ from helion._testing.dot_scaled import decode_e2m1
 from helion._testing.dot_scaled import with_sign_bits
 from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import nvfp4_mm
+from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import split_k_mm
 import helion.language as hl
 
@@ -85,6 +86,21 @@ def decayed_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc * 0.5, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def copied_decay_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            prev = acc
+            r = 1.0 / (torch.sum(torch.abs(acc), dim=1) * 0.001 + 1.0)
+            acc = torch.addmm(prev * r[:, None], x[tile_m, tile_k], y[tile_k, tile_n])
         out[tile_m, tile_n] = acc
     return out
 
@@ -383,6 +399,80 @@ def scores_with_reversed_bias(
         dist = tile_m.index[:, None] + (n - 1) - keys[None, :]
         logits = scores + hl.load(bias, [tile_m.index[:, None], dist]).to(torch.float32)
         out[tile_m] = torch.sum(logits, dim=1)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def head_row_scores(
+    cache: torch.Tensor, slots: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """Each block's queries against the cache rows ``slots`` picks from head 1 of
+    a [rows, heads, dim] cache, the head index spread over the columns as
+    ``1 + cols * 0``: a register gather of whole rows straight into a dot."""
+    blocks = slots.size(0)
+    dim = hl.specialize(cache.size(2))
+    out = torch.empty(
+        [blocks, q.size(1), slots.size(1)], dtype=torch.float32, device=q.device
+    )
+    for tile_b in hl.tile(blocks, block_size=1):
+        cols = hl.arange(dim)
+        picked = slots[tile_b.begin, :]
+        keys = hl.load(cache, [picked[:, None], 1 + cols[None, :] * 0, cols[None, :]])
+        out[tile_b.begin, :, :] = hl.dot(
+            q[tile_b.begin, :, :], keys.T, out_dtype=torch.float32
+        )
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def column_softmax_stats(
+    k: torch.Tensor, q: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per 128 rows of k, each column of k @ q.T's max and its exp2 sum, the
+    softmax statistics of attention with keys as the MMA's rows: reductions over
+    the rows of a tensor-memory tile, a row per thread (and the integer part's
+    max)."""
+    m = k.size(0)
+    n = q.size(0)
+    peak = torch.empty([m // 128, n], dtype=torch.float32, device=k.device)
+    total = torch.empty([m // 128, n], dtype=torch.float32, device=k.device)
+    whole = torch.empty([m // 128, n], dtype=torch.int32, device=k.device)
+    for tile_m in hl.tile(m, block_size=128):
+        scores = hl.dot(k[tile_m, :], q[:, :].T, out_dtype=torch.float32)
+        best = torch.amax(scores, dim=0)
+        peak[tile_m.id, :] = best
+        total[tile_m.id, :] = torch.sum(torch.exp2(scores - best[None, :]), dim=0)
+        whole[tile_m.id, :] = torch.amax(scores.to(torch.int32), dim=0)
+    return peak, total, whole
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def scaled_by_group_sums(x: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
+    """x times per-16-column coefficients summed over 4 row blocks: gathers with no
+    contiguity (each address repeats over 16 columns) beside the tile's own load."""
+    out = torch.empty_like(x)
+    flat = coef.view(-1)
+    for t, c in hl.tile(x.size(), block_size=[8, 512]):
+        acc = hl.zeros([t, c], dtype=torch.float32)
+        for k in hl.static_range(4):
+            rows = (k * x.size(0) + t.index)[:, None] * coef.size(1)
+            acc = acc + hl.load(flat, [rows + (c.index // 16)[None, :]])
+        xv = x[t, c].to(torch.float32)
+        out[t, c] = (xv * acc).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def biased_argmax(parts: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """Per column of ``parts``, the K parts summed plus a bias, then the lowest id at
+    the max (a router's top-1): the sum's row, which a warp holds whole, meets the
+    bias load, spread one element per thread, in a convert-cost tie."""
+    n = hl.specialize(parts.size(2))
+    out = torch.empty([parts.size(1)], dtype=torch.int32, device=parts.device)
+    for t in hl.tile(parts.size(1), block_size=1):
+        key = torch.sum(parts[:, t.begin, :], dim=0) + bias[hl.arange(n)]
+        top = torch.amax(key, dim=0)
+        out[t.begin] = torch.amin(torch.where(key == top, hl.arange(n), n), dim=0)
     return out
 
 
@@ -734,6 +824,80 @@ class TestGluon(TestCase):
         expected = (q.float() @ k.float().T + bias.gather(1, dist).float()).sum(1)
         torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
 
+    def test_reduction_over_tensor_memory_rows(self) -> None:
+        # The f32 sum over the 128 rows of a [128, 16] tile (a row per thread),
+        # and the max where no f32 redux.sync takes it (sm_103), take the rows
+        # into registers first: one butterfly shuffle for the row lane left, not
+        # five for each of the 16 columns (80).
+        k, q = (
+            torch.randint(-3, 4, shape, device=DEVICE).to(torch.bfloat16)
+            for shape in ((256, 64), (16, 64))
+        )  # integer scores: exact in fp32
+        asm, (peak, total, whole) = _asm(column_softmax_stats, (k, q), num_stages=1)
+        scores = (k.float() @ q.float().T).view(2, 128, 16)
+        best = scores.amax(1)
+        torch.testing.assert_close(peak, best, rtol=1e-3, atol=1e-3)
+        expected = torch.exp2(scores - best[:, None, :]).sum(1)
+        torch.testing.assert_close(total, expected, rtol=1e-3, atol=1e-3)
+        # (The conversions stay in the warp: shared memory, no shuffles.)
+        self.assertLess(asm["ptx"].count("shfl.sync"), 5 * 16)
+        # The int32 max reduces a whole warp with one redux.sync a column: kept.
+        torch.testing.assert_close(whole, scores.int().amax(1))
+        self.assertIn("redux.sync.max.s32", asm["ptx"])
+        # gluon_layout's model of Triton's warpReduce: no f32 redux.sync on
+        # sm_103, so a Triton that starts emitting one fails here.
+        if torch.cuda.get_device_capability() == (10, 3):
+            self.assertNotRegex(asm["ptx"], r"redux\.sync\.max[.a-zA-Z]*\.f32")
+
+    def test_gathered_rows_load_sixteen_bytes(self) -> None:
+        # The head index spread over the columns (1 + cols * 0) is constant along
+        # them, as in Triton's axis info, so the gather loads each row's 256
+        # contiguous bf16 16 bytes a thread, not one element at a time.
+        cache = torch.randn(512, 2, 256, device=DEVICE, dtype=torch.bfloat16)
+        slots = torch.randint(0, 512, (4, 64), device=DEVICE, dtype=torch.int32)
+        q = torch.randn(4, 64, 256, device=DEVICE, dtype=torch.bfloat16)
+        asm, out = _asm(head_row_scores, (cache, slots, q), num_stages=1)
+        layouts = dict(re.findall(r"^(#\w+) = (.*)$", asm["ttgir"], re.MULTILINE))
+        gathers = re.findall(
+            r"tt\.load .*tensor<64x256x!tt\.ptr<bf16>, (#\w+)>", asm["ttgir"]
+        )
+        self.assertTrue(gathers)
+        for layout in gathers:
+            self.assertIn("sizePerThread = [1, 8]", layouts[layout])
+        keys = cache[slots.long(), 1].float()
+        torch.testing.assert_close(
+            out, q.float() @ keys.transpose(1, 2), rtol=1e-3, atol=1e-2
+        )
+
+    def test_gather_takes_its_neighbours_width(self) -> None:
+        # As Triton's coalesce, the gathers (one element per thread on their own)
+        # load in the vector layout of the tile's load and store beside them:
+        # re-issued there, not converted; no layout conversion is left.
+        x = torch.randn(8, 512, device=DEVICE, dtype=torch.bfloat16)
+        coef = torch.randn(32, 2048, device=DEVICE)
+        asm, out = _asm(scaled_by_group_sums, (x, coef), num_warps=8)
+        self.assertNotIn("ttg.convert_layout", asm["ttgir"])
+        self.assertEqual(asm["ttgir"].count("tt.load"), 5)
+        cols = torch.arange(512, device=DEVICE) // 16
+        acc = sum(coef[k * 8 : (k + 1) * 8, cols] for k in range(4))
+        torch.testing.assert_close(out, (x.float() * acc).to(torch.bfloat16))
+
+    def test_tie_keeps_a_row_a_warp_holds_whole(self) -> None:
+        # The bias load's coalesced layout gives each thread one element (no vector
+        # a conversion could narrow), so it does not win the tie with the sum's row
+        # (whole in each warp) as a global access: the bias converts, and the max /
+        # min over the row reduce within a warp, as before the anchor rule.
+        # Integer parts (exact sums) and distinct sub-integer biases: one max per column.
+        parts = torch.randint(-4, 5, (18, 8, 128), device=DEVICE).float()
+        bias = torch.randperm(128, device=DEVICE).float() / 1024
+        asm, out = _asm(biased_argmax, (parts, bias), num_warps=4)
+        rows = re.findall(
+            r"\}\) : \(tensor<128x(?:f32|i32), ([^)]*)\) -> ", asm["ttgir"]
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r.startswith("#ttg.slice") for r in rows), rows)
+        self.assertEqual(out.tolist(), (parts.sum(0) + bias).argmax(-1).tolist())
+
     def test_pipelined_pointer_loads(self) -> None:
         # Pointer loads feeding a dot stream num_stages - 1 steps ahead (cp.async):
         # a tcgen05 dot reads their slots, mma.sync reads them back, and so does
@@ -854,6 +1018,40 @@ class TestGluon(TestCase):
         for k in range(0, 256, 64):
             expected = expected * 0.5 + x[:, k : k + 64].float() @ y[k : k + 64].float()
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        # Not when a copy of it made ahead of its first read feeds the rescale
+        # (the copy would keep the loop's first value).
+        code, out = code_and_output(copied_decay_mm, (x, y), block_sizes=[128, 64, 64])
+        expected = torch.zeros(128, 64, device=DEVICE)
+        for k in range(0, 256, 64):
+            r = 1.0 / (expected.abs().sum(1, keepdim=True) * 0.001 + 1.0)
+            expected = expected * r + x[:, k : k + 64].float() @ y[k : k + 64].float()
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
+    def test_flash_loop_dots_issue_asynchronously(self) -> None:
+        # Flash attention's loop dots issue asynchronously, each waited for where
+        # its result is first read or its restaged operand next written, the
+        # second P V product onto the first's tensor memory: with keys staged
+        # from registers, read from ring slots, and in an unrolled loop (its
+        # remainder takes the main loop's restage buffers).
+        torch.manual_seed(0)
+        q, k, v = (
+            (0.3 * torch.randn(shape, device=DEVICE)).to(torch.bfloat16)
+            for shape in ([128, 128], [5, 2, 64, 128], [5, 2, 64, 128])
+        )
+        s = q.float() @ k.flatten(0, 2).float().T
+        p = torch.exp2(s - s.amax(1, keepdim=True))
+        expected = p.bfloat16().float() @ v.flatten(0, 2).float() / p.sum(1)[:, None]
+        for config in (
+            {"indexing": "pointer", "num_stages": 1},
+            {"indexing": "tensor_descriptor", "num_stages": 3},
+            {"indexing": "pointer", "num_stages": 1, "range_unroll_factors": [0, 2]},
+        ):
+            with self.subTest(**config):
+                code, out = code_and_output(
+                    paired_attention, (q, k, v), block_sizes=[], num_warps=4, **config
+                )
+                self.assertNotRegex(code, r"tmem_dot\(.*, True(, \w+)?\)")
+                torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
 
     def test_invariant_copies_ahead_of_the_loop(self) -> None:
         # A small loop-invariant load (fewer elements than threads: it keeps an

@@ -1,12 +1,33 @@
 from __future__ import annotations
 
+import contextlib
 import math
+from typing import TYPE_CHECKING
 from typing import Callable
 
 import torch
 import triton
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 _GRAPH_REPEATS = 256
+
+
+@contextlib.contextmanager
+def _on_a_side_stream() -> Iterator[None]:
+    """Run the block on a fresh side stream, ordered after the current
+    stream's work (the caller may still be writing the timed function's
+    inputs there, and a side stream does not wait for it by itself) and
+    before its next work, also when the block raises behind work that it
+    queued."""
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(stream):
+            yield
+    finally:
+        torch.cuda.current_stream().wait_stream(stream)
 
 
 def do_bench_cudagraph_with_cache_clear(
@@ -42,7 +63,7 @@ def do_bench_cudagraph_with_cache_clear(
         if cache is not None:
             cache.zero_()
 
-    with torch.cuda.stream(torch.cuda.Stream()):
+    with _on_a_side_stream():
         clear_cache()
         fn()
         if grad_to_none is not None:

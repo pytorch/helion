@@ -21,6 +21,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import mpp_matmul
 from helion._compiler.metal._constants import NIBBLE_PAD
 from helion._compiler.metal.metal_jit import _MetalKernel
 from helion._compiler.metal.metal_jit import _spans_fit
@@ -141,6 +142,37 @@ def _w4a8_args(m: int, k: int = 512, n: int = 256) -> tuple[torch.Tensor, ...]:
 def _codes_args(m: int, x_dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
     x = torch.randint(-127, 128, (m, 256), dtype=torch.int8).to(x_dtype)
     return x, torch.randint(0, 256, (128, 128), dtype=torch.uint8)
+
+
+def test_provided_steps_keep_16_rows() -> None:
+    """A provided stepped config with 8 rows, under the 16-row floor of a
+    matmul's default (``MetalBackend.min_dot_search_size``), takes 16 rows,
+    as normalization gave it before the search reached 8; on threads of its
+    own, which codegen checks, it compiles at 16 rows (``MetalRetry``); a
+    searched one keeps its rows and stages the codes whole."""
+    args = _w4a8_args(128)
+    spec = cpu_bind(w4a8_steps, args).config_spec
+    provided = helion.Config(
+        block_sizes=[8, 64], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    spec.normalize(provided)
+    assert provided["block_sizes"] == [16, 64]
+    assert provided[METAL_MPP_STAGE_NIBBLES] == 3
+    knobs = {
+        "num_threads": [1, 32],
+        "num_warps": 1,
+        "metal_matmul": "mpp",
+        "metal_mpp_stage_nibbles": 3,
+    }
+    eight = render_msl(w4a8_steps, args, helion.Config(block_sizes=[8, 64], **knobs))
+    sixteen = render_msl(w4a8_steps, args, helion.Config(block_sizes=[16, 64], **knobs))
+    assert eight == sixteen
+    searched = helion.Config(
+        block_sizes=[8, 64], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    spec.normalize(searched, _fix_invalid=True)
+    assert searched["block_sizes"] == [8, 64]
+    assert searched[METAL_MPP_STAGE_NIBBLES] == 1
 
 
 def test_search_offers_staging_beside_an_int8_lhs() -> None:
@@ -840,15 +872,19 @@ def test_stepped_words_carried_only_over_fixed_rows() -> None:
 
 def test_stepped_rows_past_the_live_ones_masked_by_word() -> None:
     """An M that the tile doesn't divide (508 rows over 64) zeroes the
-    gathered rows past the live ones with one mask per row, ANDed into each
-    of the row's words, not a select per element; a whole M has no mask."""
+    gathered rows past the live ones, where something reads them, with one
+    mask per row, ANDed into each of the row's words, not a select per
+    element; where nothing does (``mpp_matmul.rows_unobserved``, as in
+    ``w4a8_steps``) and at a whole M there is no mask."""
     config = helion.Config(
         block_sizes=[64, 64],
         num_warps=4,
         metal_mpp_stage_nibbles=3,
         metal_mpp_stage_buffers=2,
     )
-    partial = render_msl(w4a8_steps, _w4a8_args(508), config)
+    assert "_g0mk" not in render_msl(w4a8_steps, _w4a8_args(508), config)
+    with patch.object(mpp_matmul, "rows_unobserved", return_value=False):
+        partial = render_msl(w4a8_steps, _w4a8_args(508), config)
     assert "const uint _g0mk0 = " in partial and "const uint _g0mk1 = " in partial
     # One AND per word, into a masked copy the extracts read.
     assert "_g0w0_0m = _g0w0_0 & _g0mk0;" in partial

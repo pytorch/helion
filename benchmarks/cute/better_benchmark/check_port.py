@@ -16,7 +16,10 @@ better-benchmark's: the error against its reference, eager PyTorch on
 float64 copies of the inputs with the graph's own casts kept, may be at most
 3x Inductor's or 1e-5 of the output's magnitude, and a bf16 or fp16 element
 may also be one unit in the last place off), and outputs that depend on
-random numbers must match Inductor's compiled outputs (masks exactly).
+random numbers must match Inductor's compiled outputs (masks exactly). The
+gate calls ``forward`` right after seeding PyTorch's generators, as it
+called Inductor's compile, so a port whose graph draws its seeds on the
+host draws the same ones (``common.AnchoredGate.check``).
 An integer or boolean output that Inductor's own compiled output does not
 reproduce either (eager leaves the order of ``topk``'s tied values to its
 implementation, and Inductor's decomposition returns them in index order)

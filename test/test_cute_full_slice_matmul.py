@@ -758,6 +758,7 @@ def test_rank1_updates_store_vectors_along_n() -> None:
                 num_threads=[16, 32],
                 loop_orders=[[1, 0]],
                 cute_vector_widths=[1, 8],
+                cute_pair_lane_math=False,
             )
         )
     ast.parse(code)

@@ -7,12 +7,14 @@ question deterministic and fault-free. The tensor lives in CUDA managed
 memory that is resident on the CPU, and its last byte is the last byte of a
 2 MiB UVM block. A GPU access to a managed page migrates the page, which
 removes its CPU mapping, so ``/proc/self/pagemap`` afterwards names the pages
-that left the CPU; UVM's own read-ahead stays inside the faulting block, so
-a page gone from another block than the tensor's own shows that the kernel
-touched that block. Whole blocks of the same allocation lie on both sides,
-the margins (``margin_blocks`` of them behind the tensor's end and as many in
-front of its first block): the stray access migrates a page instead of
-faulting, whether or not the kernel is correct.
+that left the CPU (an entry with neither the present nor the swapped bit
+set; a page that the kernel paged out stays the CPU's,
+``cpu_resident_pages``); UVM's own read-ahead stays inside the faulting
+block, so a page gone from another block than the tensor's own shows that
+the kernel touched that block. Whole blocks of the same
+allocation lie on both sides, the margins (``margin_blocks`` of them behind
+the tensor's end and as many in front of its first block): the stray access
+migrates a page instead of faulting, whether or not the kernel is correct.
 
 A page that left a margin shows a device access to that margin, whatever else
 the observation shows: a caller fails on it first
@@ -77,12 +79,28 @@ PAGE_BYTES = mmap.PAGESIZE
 UVM_BLOCK_BYTES = 2 << 20
 # Whole blocks are whole pages.
 assert UVM_BLOCK_BYTES % PAGE_BYTES == 0
+# Two bits of a pagemap entry: the page is mapped, and the entry is a swap
+# entry (Documentation/admin-guide/mm/pagemap.rst: "page present", "page
+# swapped").
 _PAGEMAP_PRESENT = np.uint64(1 << 63)
+_PAGEMAP_SWAPPED = np.uint64(1 << 62)
 _BITS = {size: np.dtype(f"<i{size}") for size in (1, 2, 4, 8)}
 
 
 def cpu_resident_pages(address: int, size: int) -> np.ndarray:
-    """Which pages of ``size`` bytes at ``address`` the CPU has mapped.
+    """Which pages of ``size`` bytes at ``address`` the CPU holds: mapped, or
+    out of the page table in the kernel's keeping.
+
+    The kernel marks as swapped each page-table entry that is neither mapped
+    nor clear: a page that reclaim paged out to swap under memory pressure,
+    or one that is moving between the host's own frames (compaction migrates
+    pages at any time). Such a page went to no device; counted as gone, a
+    loaded host's reclaim would read as a kernel's touch. A managed page that
+    a device takes has neither the present nor the swapped bit set (other
+    bits, such as soft-dirty, may be): the UVM driver removes the CPU's
+    mapping of the page. (HMM's device-private entries, which a device
+    holds, are swap entries too; they belong to system memory that HMM
+    migrates, not to a managed allocation.)
 
     One flag a page; the range starts and ends on pages of the host. Raises
     ``unittest.SkipTest`` when ``/proc/self/pagemap`` does not say.
@@ -96,7 +114,7 @@ def cpu_resident_pages(address: int, size: int) -> np.ndarray:
         raise SkipTest(f"cannot read /proc/self/pagemap: {error}") from error
     if len(entries) != pages:
         raise SkipTest("short read of /proc/self/pagemap")
-    return (entries & _PAGEMAP_PRESENT) != 0
+    return (entries & (_PAGEMAP_PRESENT | _PAGEMAP_SWAPPED)) != 0
 
 
 class _Bytes:
@@ -259,7 +277,7 @@ class BlockEndTensor:
         self._host[...] = values.contiguous().view(bits).numpy()
         self.reset()
 
-    def _present(self) -> np.ndarray:
+    def _resident(self) -> np.ndarray:
         return cpu_resident_pages(self._region, self._size)
 
     def reset(self) -> None:
@@ -267,7 +285,7 @@ class BlockEndTensor:
         torch.cuda.synchronize(self.tensor.device)
         # One CPU write per page migrates it back without changing its bytes.
         self._bytes[::PAGE_BYTES] += 0
-        if not self._present().all():
+        if not self._resident().all():
             raise SkipTest("managed pages do not show as CPU resident")
 
     def read_on_device(self, address: int) -> None:
@@ -294,16 +312,17 @@ class BlockEndTensor:
         """
         device = self.tensor.device
         torch.cuda.synchronize(device)
-        gone = np.flatnonzero(~self._present()) * PAGE_BYTES + self._region
+        gone = np.flatnonzero(~self._resident()) * PAGE_BYTES + self._region
         first = self.base // PAGE_BYTES * PAGE_BYTES
         past = gone[gone >= self.end]
         front = gone[gone < self._first_block]
         for page in self._far_pages:
             _read_on_device(page, device)
         torch.cuda.synchronize(device)
-        present = self._present()
+        resident = self._resident()
         front_seen, behind_seen = (
-            not present[(page - self._region) // PAGE_BYTES] for page in self._far_pages
+            not resident[(page - self._region) // PAGE_BYTES]
+            for page in self._far_pages
         )
         return PageTouches(
             tensor_pages=int(((gone >= first) & (gone < self.end)).sum()),

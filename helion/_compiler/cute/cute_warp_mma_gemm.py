@@ -71,7 +71,12 @@ if TYPE_CHECKING:
 WARP_MMA_FAMILY_KEY = "cute_matmul_family"
 MATMUL_FAMILY_TCGEN05 = "tcgen05"
 MATMUL_FAMILY_WARP_MMA = "warp_mma"
-MATMUL_FAMILIES: tuple[str, ...] = (MATMUL_FAMILY_TCGEN05, MATMUL_FAMILY_WARP_MMA)
+MATMUL_FAMILY_SIMT_GEMV = "simt_gemv"
+MATMUL_FAMILIES: tuple[str, ...] = (
+    MATMUL_FAMILY_TCGEN05,
+    MATMUL_FAMILY_WARP_MMA,
+    MATMUL_FAMILY_SIMT_GEMV,
+)
 WARP_MMA_WARPS_KEY = "cute_warp_mma_warps"
 WARP_MMA_WARP_CHOICES: tuple[int, ...] = (1, 2, 4, 8)
 WARP_MMA_DEFAULT_WARPS = 1
@@ -956,7 +961,11 @@ def warp_mma_store_matches(
 
 
 def _k_loop_candidates(
-    env: CompileEnvironment, graphs: Sequence[GraphInfo], block_ids: list[int]
+    env: CompileEnvironment,
+    graphs: Sequence[GraphInfo],
+    block_ids: list[int],
+    *,
+    allow_prologue: bool = False,
 ) -> list[tuple[Node, _CuteMmaNode]]:
     """The dense matmuls over the K block of the loops over ``block_ids``."""
     from .cute_mma import analyze_cute_mma_node
@@ -972,6 +981,13 @@ def _k_loop_candidates(
             )
             if (
                 candidate is not None
+                and (
+                    allow_prologue
+                    or candidate.operands.prologue is None
+                    or candidate.operands.prologue.raw_mode == "tma_shifted"
+                )
+                and candidate.side_k_reduction is None
+                and not candidate.operands.requires_pure_tma_tcgen05
                 and env.canonical_block_id(candidate.operands.k_block_id) == k_block_id
             ):
                 candidates.append((node, candidate))

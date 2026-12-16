@@ -1,0 +1,298 @@
+"""Blackwell GPU end-to-end numerical verification for the unified tcgen05
+staged epilogue spine (``epilogue_dag.py`` + ``staged_epilogue.py``)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+import helion
+from helion._testing import DEVICE
+import helion.language as hl
+
+
+def _requires_sm100() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("requires Blackwell (SM100+) GPU")
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _lse_ce_gpu(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    tgt: torch.Tensor,
+    pmax: torch.Tensor,
+    psum: torch.Tensor,
+    ptgt: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    logits = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v = acc.to(x.dtype)
+        logits[tile_m, tile_n] = v
+        vf = v.to(torch.float32)
+        mx = torch.amax(vf, 1)
+        pmax[tile_m, tile_n.id] = mx
+        psum[tile_m, tile_n.id] = torch.sum(torch.exp(vf - mx[:, None]), 1)
+        hit = tile_n.index[None, :] == tgt[tile_m][:, None]
+        ptgt[tile_m, tile_n.id] = torch.sum(torch.where(hit, vf, 0.0), 1)
+    return logits, pmax, psum, ptgt
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mxfp8_gpu(
+    x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    q = torch.empty([m, n], dtype=torch.float8_e4m3fn, device=x.device)
+    sf = torch.empty([m, n // 32], dtype=torch.uint8, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc.to(torch.bfloat16).to(torch.float32) + b[tile_n].to(torch.float32)
+        nb = tile_n.block_size // 32
+        yb = y.reshape(tile_m, nb, 32)
+        s = torch.amax(torch.abs(yb), -1) / 448.0
+        e = torch.clamp(torch.ceil(torch.log2(s)), -127.0, 127.0)
+        e = torch.where(s == 0.0, torch.full_like(e, -127.0), e)
+        q[tile_m, tile_n] = (
+            (yb / torch.exp2(e)[:, :, None])
+            .reshape(tile_m, tile_n)
+            .to(torch.float8_e4m3fn)
+        )
+        sf[tile_m, tile_n.begin // 32 + hl.arange(0, nb)] = (e + 127.0).to(torch.uint8)
+    return q, sf
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _nvfp4_gpu(
+    x: torch.Tensor, wt: torch.Tensor, norm: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    q = torch.empty([m, n // 2], dtype=torch.uint8, device=x.device)
+    sf = torch.empty([m, n // 16], dtype=torch.float8_e4m3fn, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc.to(torch.bfloat16).to(torch.float32)
+        nb = tile_n.block_size // 16
+        yb = y.reshape(tile_m, nb, 16)
+        s = torch.clamp(torch.amax(torch.abs(yb), -1) / (6.0 * norm[0]), max=448.0).to(
+            torch.float8_e4m3fn
+        )
+        sfd = s.to(torch.float32) * norm[0]
+        r = torch.where(sfd > 0.0, 1.0 / sfd, 0.0)
+        z = yb * r[:, :, None]
+        az = torch.abs(z)
+        code = torch.where(
+            az >= 5.0,
+            7,
+            torch.where(
+                az >= 3.5,
+                6,
+                torch.where(
+                    az >= 2.5,
+                    5,
+                    torch.where(
+                        az >= 1.75,
+                        4,
+                        torch.where(
+                            az >= 1.25,
+                            3,
+                            torch.where(az >= 0.75, 2, torch.where(az >= 0.25, 1, 0)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        code = torch.where(z < 0.0, code + 8, code)
+        packed = torch.sum(
+            code.reshape(tile_m, tile_n.block_size // 2, 2) << (hl.arange(0, 2) * 4),
+            -1,
+        ).to(torch.uint8)
+        q[tile_m, tile_n.begin // 2 + hl.arange(0, tile_n.block_size // 2)] = packed
+        sf[tile_m, tile_n.begin // 16 + hl.arange(0, nb)] = s
+    return q, sf
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _qknorm_rc_gpu(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    nw: torch.Tensor,
+    cos: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        t = acc.to(x.dtype).to(torch.float32)
+        rstd = torch.rsqrt(torch.mean(t * t, -1, keepdim=True) + eps)
+        out[tile_m, tile_n] = (
+            t
+            * rstd
+            * nw[None, tile_n].to(torch.float32)
+            * cos[tile_m, tile_n].to(torch.float32)
+        ).to(x.dtype)
+    return out
+
+
+def test_staged_epilogue_lse_ce_tail_n_and_target_gather_gpu() -> None:
+    _requires_sm100()
+    torch.manual_seed(0)
+    x = torch.randn(512, 256, dtype=torch.bfloat16, device=DEVICE) * 0.2
+    wt = torch.randn(256, 504, dtype=torch.bfloat16, device=DEVICE) * 0.2
+    tgt = torch.randint(0, 504, (512,), dtype=torch.int32, device=DEVICE)
+    pmax = torch.empty(512, 4, dtype=torch.float32, device=DEVICE)
+    psum = torch.empty(512, 4, dtype=torch.float32, device=DEVICE)
+    ptgt = torch.empty(512, 4, dtype=torch.float32, device=DEVICE)
+    cfg = helion.Config(
+        block_sizes=[128, 128, 64],
+        pid_type="flat",
+        tcgen05_persistence_model="non_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+        tcgen05_c_stages=2,
+    )
+    fn = _lse_ce_gpu.bind((x, wt, tgt, pmax, psum, ptgt)).compile_config(cfg)
+    logits, pmax, psum, ptgt = fn(x, wt, tgt, pmax, psum, ptgt)
+    ref_v = (x.float() @ wt.float()).to(torch.bfloat16)
+    ref_vf = ref_v.float()
+    torch.testing.assert_close(logits, ref_v, atol=2e-2, rtol=2e-2)
+    for c in range(4):
+        lo, hi = c * 128, min((c + 1) * 128, 504)
+        sl = ref_vf[:, lo:hi]
+        rmx = sl.amax(-1)
+        rsm = torch.exp(sl - rmx.unsqueeze(-1)).sum(-1)
+        cols = torch.arange(lo, hi, device=DEVICE, dtype=torch.int32)[None, :]
+        rtg = torch.where(cols == tgt[:, None], sl, 0.0).sum(-1)
+        torch.testing.assert_close(pmax[:, c], rmx, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(psum[:, c], rsm, atol=5e-2, rtol=2e-2)
+        torch.testing.assert_close(ptgt[:, c], rtg, atol=2e-2, rtol=2e-2)
+
+
+def test_staged_epilogue_mxfp8_2cta_and_nvfp4_nibble_pack_gpu() -> None:
+    _requires_sm100()
+    torch.manual_seed(1)
+    x = torch.randn(512, 256, dtype=torch.bfloat16, device=DEVICE) * 0.2
+    wt = torch.randn(256, 512, dtype=torch.bfloat16, device=DEVICE) * 0.2
+    b = torch.randn(512, dtype=torch.bfloat16, device=DEVICE) * 0.2
+
+    cfg_2cta = helion.Config(
+        block_sizes=[256, 128, 64],
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+        tcgen05_cta_group="two",
+        tcgen05_cluster_m=2,
+        tcgen05_c_stages=2,
+    )
+    q_mx, sf_mx = _mxfp8_gpu.bind((x, wt, b)).compile_config(cfg_2cta)(x, wt, b)
+    ref_y = (x.float() @ wt.float()).to(torch.bfloat16).float() + b.float()
+    ref_yb = ref_y.view(512, 16, 32)
+    ref_s = ref_yb.abs().amax(-1) / 448.0
+    ref_e = torch.where(
+        ref_s == 0.0,
+        torch.full_like(ref_s, -127.0),
+        torch.clamp(torch.ceil(torch.log2(ref_s)), -127.0, 127.0),
+    )
+    ref_sf = (ref_e + 127.0).to(torch.uint8)
+    ref_q = (
+        (ref_yb / torch.exp2(ref_e).unsqueeze(-1))
+        .view(512, 512)
+        .to(torch.float8_e4m3fn)
+    )
+    assert (sf_mx == ref_sf).float().mean().item() > 0.995
+    q_deq = q_mx.float() * torch.exp2(sf_mx.float() - 127.0).repeat_interleave(
+        32, dim=-1
+    )
+    ref_deq = ref_q.float() * torch.exp2(ref_sf.float() - 127.0).repeat_interleave(
+        32, dim=-1
+    )
+    torch.testing.assert_close(q_deq, ref_deq, atol=5e-2, rtol=5e-2)
+
+    norm = torch.tensor([0.5], dtype=torch.float32, device=DEVICE)
+    cfg_1cta = helion.Config(
+        block_sizes=[128, 128, 64],
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+        tcgen05_c_stages=2,
+    )
+    q_fp4, sf_fp4 = _nvfp4_gpu.bind((x, wt, norm)).compile_config(cfg_1cta)(x, wt, norm)
+    ref_y4 = (x.float() @ wt.float()).to(torch.bfloat16).float().view(512, 32, 16)
+    ref_s4 = torch.clamp(ref_y4.abs().amax(-1) / (6.0 * norm[0]), max=448.0).to(
+        torch.float8_e4m3fn
+    )
+    ref_sfd = ref_s4.float() * norm[0]
+    ref_r = torch.where(ref_sfd > 0.0, 1.0 / ref_sfd, 0.0)
+    ref_z = ref_y4 * ref_r.unsqueeze(-1)
+    ref_az = ref_z.abs()
+    ref_c = torch.where(
+        ref_az >= 5.0,
+        7,
+        torch.where(
+            ref_az >= 3.5,
+            6,
+            torch.where(
+                ref_az >= 2.5,
+                5,
+                torch.where(
+                    ref_az >= 1.75,
+                    4,
+                    torch.where(
+                        ref_az >= 1.25,
+                        3,
+                        torch.where(
+                            ref_az >= 0.75, 2, torch.where(ref_az >= 0.25, 1, 0)
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    ref_c = torch.where(ref_z < 0.0, ref_c + 8, ref_c)
+    ref_q4 = (
+        (ref_c.view(512, 256, 2)[:, :, 0] & 0xF)
+        | ((ref_c.view(512, 256, 2)[:, :, 1] & 0xF) << 4)
+    ).to(torch.uint8)
+    assert (sf_fp4 == ref_s4).float().mean().item() > 0.99
+    assert (q_fp4 == ref_q4).float().mean().item() > 0.99
+
+
+def test_staged_epilogue_qknorm_rc_2pass_gpu() -> None:
+    _requires_sm100()
+    torch.manual_seed(2)
+    x = torch.randn(512, 256, dtype=torch.bfloat16, device=DEVICE) * 0.2
+    wt = torch.randn(256, 128, dtype=torch.bfloat16, device=DEVICE) * 0.2
+    nw = torch.randn(128, dtype=torch.bfloat16, device=DEVICE)
+    cos = torch.randn(512, 128, dtype=torch.bfloat16, device=DEVICE)
+    cfg = helion.Config(
+        block_sizes=[128, 64],
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+        tcgen05_c_stages=2,
+    )
+    out = _qknorm_rc_gpu.bind((x, wt, nw, cos, 1e-6)).compile_config(cfg)(
+        x, wt, nw, cos, 1e-6
+    )
+    ref_t = (x.float() @ wt.float()).to(torch.bfloat16).float()
+    ref_rstd = torch.rsqrt((ref_t * ref_t).mean(-1, keepdim=True) + 1e-6)
+    ref = (ref_t * ref_rstd * nw.float() * cos.float()).to(torch.bfloat16)
+    torch.testing.assert_close(out, ref, atol=5e-2, rtol=5e-2)

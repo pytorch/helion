@@ -25,6 +25,8 @@ on CPU; the ``cuda`` tests run them against eager.
 from __future__ import annotations
 
 import ast
+from contextlib import ExitStack
+from contextlib import contextmanager
 import functools
 from itertools import combinations
 from types import SimpleNamespace
@@ -41,17 +43,24 @@ import helion
 from helion import exc
 from helion._compiler import tile_strategy
 from helion._compiler.cute.autotune import search_surface
+from helion._compiler.cute.autotune.heuristics import cute_lane_carry_rows
 from helion._compiler.cute.autotune.heuristics.cute import _row_lanes_hold_tile
+from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
+    CuteLaneCarryOneWaveHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
     CuteLaneCarryRowHeuristic,
 )
 from helion._compiler.cute.interchanged_store_dce import _reordered_instances_never_meet
+from helion._compiler.cute.interchanged_store_dce import _serial_mixed_radix_never_meets
 from helion._compiler.cute.interchanged_store_dce import (
     serial_loop_outside_lanes_keeps_memory,
 )
+from helion._compiler.cute.interchanged_store_dce import update_proven_int32_names
 from helion._compiler.cute.lane_loops import split
 from helion._compiler.cute.lane_loops import tile_trips
 from helion._compiler.cute.lane_loops.markers import HELION_LANE_CARRY_ATTR
+from helion._compiler.cute.reduction_coordinates import captured_reduction_coordinates
 from helion._compiler.cute.reduction_lanes import sequence_tile_holds_warp_lanes
 from helion._compiler.cute.tile_bounds import SerialRangeFacts
 from helion._testing import DEVICE
@@ -59,11 +68,13 @@ from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_lane_programs import run_lane_program
+from helion._testing.new_axis_kernels import mask_row_counts_new_axis
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
 
     from helion._testing.cute_lane_programs import Buffer
     from helion._testing.cute_lane_programs import Pointer
@@ -295,12 +306,10 @@ def test_a_producer_both_passes_need_is_copied_for_the_consume_pass() -> None:
 
 
 @pytest.mark.usefixtures("cute_compile_env")
-def test_a_hand_back_that_reads_the_reduction_is_no_accumulate_statement() -> None:
-    """The split checks the hand-backs on its own: one whose value is
-    computed from the reduction cannot run in the accumulate pass, ahead of
-    the reduction, so every hand-back stays among the consumers, where a
-    statement that is no store is refused.  (``_lane_carry_nest`` declines
-    such a nest; here its nest is given one after the fact.)"""
+def test_a_hand_back_that_reads_the_reduction_runs_in_the_consume_pass() -> None:
+    """A hand-back whose value is computed from the reduction cannot run in the
+    accumulate pass ahead of finalization, so it stays in the consume pass as a
+    per-lane append to the thread-private carry list without an owner guard."""
     body = _interchange()
     (inner,) = _lane_loops(_serial_loop(body))
     (update,) = (
@@ -309,13 +318,29 @@ def test_a_hand_back_that_reads_the_reduction_is_no_accumulate_statement() -> No
         if ast.unparse(statement) == "dot = dot + product"
     )
     cast("ast.Assign", update).value = ast.parse("dot + reduced", mode="eval").body
-    with pytest.raises(exc.BackendUnsupported, match="standalone call has side"):
-        split.split_lane_loop_reductions(
-            body,
-            uniform_names={*_TENSORS, "base"},
-            proven_disjoint_tensor_pairs=_PAIRS,
-            rename_groups=_RENAMES,
-        )
+    lowered = split.split_lane_loop_reductions(
+        body,
+        uniform_names={*_TENSORS, "base"},
+        proven_disjoint_tensor_pairs=_PAIRS,
+        rename_groups=_RENAMES,
+    )
+    accumulate, consume = _lane_loops(_serial_loop(lowered))
+    assert not any(".append(dot)" in ast.unparse(s) for s in accumulate.body)
+    assert any(".append(dot)" in ast.unparse(s) for s in consume.body)
+    # Also execute the lowered single nest on CPU buffers and verify values.
+    buffers = _execute(lowered)
+    arrays = _arrays()
+    source = arrays["source"].reshape(_ROWS, _VEC)
+    product = source * arrays["weight"]
+    reduced = product.sum(-1, keepdims=True)
+    expected_out = arrays["scales"][:, None] * (product - reduced)
+    np.testing.assert_allclose(
+        buffers["output"].values.reshape(_ROWS, _VEC), expected_out
+    )
+    np.testing.assert_allclose(
+        buffers["dots"].values,
+        np.broadcast_to(reduced, (_ROWS, _VEC)).sum(0),
+    )
 
 
 @pytest.mark.parametrize(
@@ -515,11 +540,6 @@ def _mutated(old: str, new: str) -> str:
 @pytest.mark.parametrize(
     ("source", "reason"),
     [
-        pytest.param(
-            _mutated("dot = dot + product", "dot = dot + reduced"),
-            "a carried value reads a lane reduction",
-            id="reduction",
-        ),
         pytest.param(
             _mutated(
                 "dot = dot + product",
@@ -1068,13 +1088,6 @@ def test_a_tile_one_condition_short_keeps_its_lane_loop(
         ),
         pytest.param(
             _trip_mutated(
-                f"product, 'sum', 0.0, {_FOLD}", f"result, 'sum', 0.0, {_FOLD}"
-            ),
-            "a carried value reads a lane reduction",
-            id="reduction",
-        ),
-        pytest.param(
-            _trip_mutated(
                 "    col = base + lane\n",
                 "    f = 2.0\n    col = base + lane\n    s = f * col\n    f = 3.0\n",
             ).replace("(product - reduced)", "(product - reduced) + s"),
@@ -1374,6 +1387,44 @@ def _reduced_behind(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _odd_streams(
+    planes: torch.Tensor,
+    masked: torch.Tensor,
+    column: torch.Tensor,
+    shifted: torch.Tensor,
+    gathered: torch.Tensor,
+    order: torch.Tensor,
+    later: torch.Tensor,
+    grad: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row operands read other than as one whole row a load: two planes of
+    one tensor, rows behind an ``extra_mask``, one column of each row, rows
+    from their fifth element on, rows gathered in another order, the rows of
+    the split after the tile's, and rows that two loads read."""
+    splits, rows, hidden = grad.shape
+    row_sum = torch.empty([splits, rows], dtype=torch.float32, device=grad.device)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=grad.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            a = planes[0, tile_s, tile_r, :] * planes[1, tile_s, tile_r, :]
+            b = hl.load(
+                masked,
+                [tile_s, tile_r, slice(None)],
+                extra_mask=(tile_r.index % 2 == 0)[None, :, None],
+            )
+            c = column[tile_s, tile_r, 0:1]
+            d = shifted[tile_s, tile_r, 4 : hidden + 4]
+            e = gathered[tile_s, tile_r, order]
+            f = later[tile_s.index + 1, tile_r, :]
+            row_sum[tile_s, tile_r] = torch.sum(
+                a + b * c + d + e + f + grad[tile_s, tile_r, :], dim=-1
+            )
+            acc = acc + torch.sum(grad[tile_s, tile_r, :] * a, dim=1)
+        partial[tile_s, :] = acc
+    return row_sum, partial
+
+
 def _kernel(fn: Callable[..., Any]) -> Any:
     return helion.kernel(fn, backend="cute", static_shapes=True, autotune_effort="none")
 
@@ -1394,6 +1445,7 @@ _KERNELS = {
         _running_rows,
         _decaying_partials,
         _reduced_behind,
+        _odd_streams,
     )
 }
 _SPLITS, _SERIAL_ROWS = 5, 3
@@ -1438,6 +1490,17 @@ def _args(
         return rand(*shape), torch.empty(shape, device=device)
     if name == "_scaled_rows":
         return rand(*shape), rand(*shape), rand(_SPLITS, rows)
+    if name == "_odd_streams":
+        return (
+            rand(2, *shape),
+            rand(*shape),
+            rand(*shape),
+            rand(_SPLITS, rows, hidden + 8),
+            rand(*shape),
+            torch.arange(hidden - 1, -1, -1, device=device),
+            rand(_SPLITS + 1, rows, hidden),
+            rand(*shape),
+        )
     return (rand(*shape),)
 
 
@@ -1588,12 +1651,22 @@ def test_configs_the_two_nests_lower_never_reach_the_single_nest() -> None:
     ("name", "reason"),
     [
         ("_in_place", "a load may read a tensor the nest writes"),
-        ("_reduction_fed_partials", "a carried value reads a lane reduction"),
     ],
 )
 def test_a_kernel_outside_the_proofs_keeps_its_refusal(name: str, reason: str) -> None:
     with pytest.raises(exc.BackendUnsupported, match=reason):
         _render(name, 32, 8)
+
+
+def test_reduction_fed_partials_lowers_to_single_nest_with_consume_carry() -> None:
+    """A carried partial that reads a finalized row reduction (e.g. centered
+    rows or RMSNorm backward) lowers to one nest at trip=1 and trip=2, keeping
+    its hand-back in the consume pass."""
+    for trip in (1, 2):
+        rows = _SERIAL_ROWS if trip == 1 else _TILED_ROWS
+        code = _render("_reduction_fed_partials", 32, 8, rows=rows, trip=trip)
+        assert len(_row_loops(code)) == 1, code
+        assert "_lane0" in code, code
 
 
 def test_a_row_the_vectors_do_not_tile_never_forms_the_nest() -> None:
@@ -1759,11 +1832,6 @@ def test_row_sums_that_are_only_stored_run_several_rows_per_trip() -> None:
         ),
         ("_stored_tile_sums", _TILED_ROWS, "is no plain assignment"),
         ("_in_place", _TILED_ROWS, "a load may read a tensor the nest writes"),
-        (
-            "_reduction_fed_partials",
-            _TILED_ROWS,
-            "a carried value reads a lane reduction",
-        ),
     ],
 )
 def test_a_tile_outside_the_proofs_keeps_its_refusal(
@@ -1840,11 +1908,14 @@ def test_the_seeds_plant_the_vector_rows(
 @pytest.mark.parametrize(
     ("name", "hidden", "seeded"),
     [
-        # No whole warps of vectors tile the row.
-        ("_mix_order", 100, 0),
-        # The lowering declines these kernels at every config.
+        # Non-warp-multiple rows fall back to warp-rounded trip=1 layouts (32x4, 64x2).
+        ("_mix_order", 100, 2),
+        # Odd rows no vector width divides get no seed.
+        ("_mix_order", 101, 0),
+        # The lowering declines in-place nests at every config.
         ("_in_place", 768, 0),
-        ("_reduction_fed_partials", 768, 0),
+        # Carried partials reading row reductions lower to the single nest.
+        ("_reduction_fed_partials", 768, 9),
         # The tile's sums are stored: one row per trip only.
         ("_stored_tile_sums", 768, 3),
         # The rows go to an argument, proven apart from the input.
@@ -1885,6 +1956,407 @@ def test_an_output_that_is_the_input_is_refused() -> None:
                 exc.BackendUnsupported, match="a load may read a tensor the nest writes"
             ):
                 bound.to_code(_vector_row(bound, 32, 8, trip))
+
+
+@contextmanager
+def _device(
+    bound: BoundKernel, num_sm: int | None = None, l2_bytes: int | None = None
+) -> Iterator[None]:
+    """The compile environment of ``bound`` as on a device of ``num_sm`` SMs
+    and ``l2_bytes`` of L2, where given."""
+    spec = bound.config_spec
+    with ExitStack() as stack:
+        stack.enter_context(bound.env)
+        if num_sm is not None:
+            stack.enter_context(patch.object(spec, "num_sm", num_sm))
+        if l2_bytes is not None:
+            stack.enter_context(
+                patch.object(
+                    cute_lane_carry_rows, "_device_l2_bytes", return_value=l2_bytes
+                )
+            )
+        yield
+
+
+def _one_wave(
+    bound: BoundKernel, num_sm: int | None = None, l2_bytes: int | None = None
+) -> list[helion.Config]:
+    """The one-wave seed of ``bound`` on that device (``_device``)."""
+    with _device(bound, num_sm, l2_bytes):
+        return CuteLaneCarryOneWaveHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+
+
+def _leads(
+    bound: BoundKernel, num_sm: int | None = None, l2_bytes: int | None = None
+) -> list[helion.Config]:
+    """The one-wave seed of ``bound`` where it is the compiler's pick."""
+    with _device(bound, num_sm, l2_bytes):
+        return CuteLaneCarryOneWaveHeuristic.lead_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+
+
+def _stream_policies(bound: BoundKernel, *streams: str) -> list[str]:
+    """``load_eviction_policies`` with the read-only load on the slots of the
+    named tensors."""
+    loads = [fact for fact in bound.config_spec.memory_op_facts if fact.kind == "load"]
+    policies = [""] * len(loads)
+    for fact in loads:
+        if fact.tensor_name in streams:
+            policies[cast("int", fact.eviction_index)] = "nc_l2_first"
+    return policies
+
+
+@pytest.mark.parametrize(
+    ("hidden", "rows", "num_sm", "minimum"),
+    [
+        # The five splits, a CTA each, at one CTA per SM, two and three.
+        (768, _TILED_ROWS, 148, 1),
+        (768, _TILED_ROWS, 3, 2),
+        (768, _TILED_ROWS, 2, 3),
+        # Five per SM: the searched count that holds them is 6, at which the
+        # row's 96 threads launch with 112 registers each.
+        (768, _TILED_ROWS, 1, None),
+        # 256 threads keep 128 registers at two CTAs per SM, not at three.
+        (2048, 8, 3, 2),
+        (2048, 8, 2, None),
+        # One warp keeps them at six.
+        (256, 2, 1, 6),
+        # A loop of three rows runs none of its trips at two rows.
+        (768, _SERIAL_ROWS, 148, None),
+    ],
+)
+def test_a_grid_of_one_wave_declares_its_ctas_per_sm(
+    hidden: int, rows: int, num_sm: int, minimum: int | None
+) -> None:
+    seeds = _one_wave(_bind("_mix_order", hidden, rows), num_sm)
+    assert [seed.config["cute_min_blocks_per_mp"] for seed in seeds] == (
+        [] if minimum is None else [minimum]
+    )
+
+
+def test_the_one_wave_seed_is_the_widest_row_at_two_rows_per_trip() -> None:
+    bound = _bind("_mix_order", 768, _TILED_ROWS)
+    spec = bound.config_spec
+    carrier = next(
+        seed for seed in _seeds(bound) or [] if _layout(bound, seed) == (96, 8, 2, 2)
+    )
+    counted = {**carrier.config, "cute_min_blocks_per_mp": 1}
+    # The operands a row reduction reads once, bf16 and fp32.  The weight is
+    # read again for every row; the residual and the scale feed no reduction.
+    policies = _stream_policies(bound, "grad", "x_hat")
+    stream_bytes = _SPLITS * _TILED_ROWS * 768 * (2 + 4)
+    with patch("torch.version.cuda", "13.0"):
+        # Streams an L2 holds stay in it for the kernel that reads them next.
+        (resident,) = _one_wave(bound, l2_bytes=stream_bytes)
+        (seed,) = _one_wave(bound, l2_bytes=stream_bytes - 1)
+    assert dict(resident.config) == counted
+    assert dict(seed.config) == {**counted, "load_eviction_policies": policies}
+    # No knob is lost to normalization, and the seed renders the one nest
+    # with the declared count and the read-only packets.
+    normalized = spec.normalized_config(seed)
+    assert all(normalized.config[key] == value for key, value in seed.config.items())
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM),
+        patch("torch.version.cuda", "13.0"),
+    ):
+        code = bound.to_code(normalized)
+    assert len(_row_loops(code)) == 1, code
+    assert "block=(96, 1, 1)" in code, code
+    assert "_lane_unroll_loads" in code, code
+    assert "._helion_cute_min_blocks_per_mp = 1\n" in code, code
+    assert "_cute_load_nc_l2_evict_first_16b(grad.iterator" in code, code
+    assert "_cute_load_nc_l2_evict_first_32b(x_hat.iterator" in code, code
+    assert "_cute_load_nc_l2_evict_first_32b(residual.iterator" not in code, code
+    # A target without the read-only packet load takes the count alone.
+    with patch("torch.version.cuda", "12.8"):
+        (plain,) = _one_wave(bound, l2_bytes=0)
+    assert dict(plain.config) == counted
+
+
+def test_the_policy_goes_on_the_packets_the_read_only_load_takes() -> None:
+    """384 columns tile whole warps at four columns per thread at most: the
+    fp32 stream loads 16-byte packets and takes the policy, the bf16 one
+    8-byte packets, which the read-only load does not take."""
+    bound = _bind("_mix_order", 384, _TILED_ROWS)
+    spec = bound.config_spec
+    with patch("torch.version.cuda", "13.0"):
+        (seed,) = _one_wave(bound, num_sm=3, l2_bytes=0)
+    assert _layout(bound, seed) == (96, 4, 2, 2)
+    assert seed.config["load_eviction_policies"] == _stream_policies(bound, "x_hat")
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM),
+        patch("torch.version.cuda", "13.0"),
+    ):
+        code = bound.to_code(spec.normalized_config(seed))
+    assert "_cute_load_nc_l2_evict_first_16b(x_hat.iterator" in code, code
+    assert code.count("_cute_load_nc_l2_evict_first") == 2, code
+    # At two columns per thread no stream's packet takes it.
+    narrow = _bind("_mix_order", 64, _TILED_ROWS)
+    with patch("torch.version.cuda", "13.0"):
+        (seed,) = _one_wave(narrow, num_sm=3, l2_bytes=0)
+    assert _layout(narrow, seed) == (32, 2, 2, 2)
+    assert "load_eviction_policies" not in seed.config
+
+
+def _bind_with(name: str, *replaced: tuple[int, torch.Tensor]) -> BoundKernel:
+    """The kernel of ``_bind(name, 768, _TILED_ROWS)``, with each ``(position,
+    tensor)`` of ``replaced`` as its argument there, as a device of five SMs
+    binds it: a CTA per SM of the five splits, where the seed leads once its
+    streams load packets."""
+    args = list(_args(name, 768, rows=_TILED_ROWS))
+    for position, tensor in replaced:
+        args[position] = tensor
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM, num_sm=_SPLITS):
+        return _KERNELS[name]._bind_isolated(tuple(args))
+
+
+# The bytes of one fp32 operand of the grid's rows of 768 columns.
+_STREAM_BYTES = _SPLITS * _TILED_ROWS * 768 * 4
+
+
+@pytest.mark.parametrize("case", ["splits", "element", "loads"])
+def test_the_l2_bound_counts_what_the_kernel_reads_of_a_stream(case: str) -> None:
+    """The streams exceed L2 where what the kernel reads of them does,
+    whatever the operands hold beyond that."""
+    if case == "splits":
+        # Four times the grid's splits: the kernel reads the first five.
+        bound = _bind_with(
+            "_mix_order", (2, torch.zeros(4 * _SPLITS, _TILED_ROWS, 768))
+        )
+        read = _STREAM_BYTES // 2 + _STREAM_BYTES
+        packets: tuple[str, ...] = ("grad", "x_hat")
+    elif case == "element":
+        # One element per row, which every column reads, of as many splits:
+        # one element for each row of the grid, and no packet.
+        bound = _bind_with("_mix_order", (2, torch.zeros(4 * _SPLITS, _TILED_ROWS, 1)))
+        read = _STREAM_BYTES // 2 + _SPLITS * _TILED_ROWS * 4
+        packets = ("grad",)
+    else:
+        # Both planes of the one operand, one element per row of the
+        # column, rows of 768 of the 776 the shifted operand holds, five of
+        # the six splits of the later one, and the rows of the operand that
+        # two loads read once: no more than it holds.
+        bound = _bind_with("_odd_streams")
+        read = 7 * _STREAM_BYTES + _SPLITS * _TILED_ROWS * 4
+        packets = ("planes", "grad")
+    with patch("torch.version.cuda", "13.0"):
+        (resident,) = _one_wave(bound, l2_bytes=read)
+        (seed,) = _one_wave(bound, l2_bytes=read - 1)
+    assert "load_eviction_policies" not in resident.config
+    assert seed.config["load_eviction_policies"] == _stream_policies(bound, *packets)
+
+
+@pytest.mark.parametrize("case", ["row stride", "base", "dtype", "element", "odd"])
+def test_a_stream_loaded_element_by_element_takes_no_policy_and_no_lead(
+    case: str,
+) -> None:
+    """Streams whose 16 or 32 bytes per thread the nest does not load as one
+    packet: the seed keeps its count, names the policy on the other streams
+    and is no lead, at bind as afterwards."""
+    shape = (_SPLITS, _TILED_ROWS, 768)
+    name, packets = "_mix_order", ("grad",)
+    elements: tuple[str, ...] = ("x_hat",)
+    if case == "row stride":
+        # Rows 769 elements apart start off a packet of eight.
+        replaced = (2, torch.zeros(_SPLITS, _TILED_ROWS, 769)[..., :768])
+    elif case == "base":
+        # A view one element into its storage starts off a packet too.
+        replaced = (2, torch.zeros(_SPLITS * _TILED_ROWS * 768 + 1)[1:].view(shape))
+    elif case == "dtype":
+        # An int16 row is 16 bytes per thread that the nest's vectorizer
+        # has no packet for.
+        name, packets, elements = "_row_sums", ("grad_weighted", "x_hat"), ("grad",)
+        replaced = (2, torch.zeros(shape, dtype=torch.int16))
+    elif case == "element":
+        # One element per row, rows eight elements apart: a layout of
+        # packets that holds none.
+        replaced = (2, torch.zeros(_SPLITS, _TILED_ROWS, 8)[..., :1])
+    else:
+        # A masked load, one column of a row, a row from its fifth element
+        # on, a gathered row and the row of a computed split, beside two
+        # loads of whole rows of one operand.
+        name, packets = "_odd_streams", ("planes", "grad")
+        elements = ("masked", "column", "shifted", "gathered", "later")
+        replaced = None
+    bound = _bind_with(name, *([] if replaced is None else [replaced]))
+    spec = bound.config_spec
+    with patch("torch.version.cuda", "13.0"):
+        (seed,) = _one_wave(bound, l2_bytes=0)
+        assert _leads(bound, l2_bytes=0) == []
+    assert _layout(bound, seed) == (96, 8, 2, 2)
+    assert seed.config["cute_min_blocks_per_mp"] == 1
+    assert seed.config["load_eviction_policies"] == _stream_policies(bound, *packets)
+    # The bind planted it without the mark (and, on the CPU's modelled L2,
+    # without the policy).
+    assert spec.autotuner_heuristics[-1] == "cute_lane_carry_one_wave"
+    assert dict(spec.compiler_seed_configs[-1].config) == {
+        key: value
+        for key, value in seed.config.items()
+        if key != "load_eviction_policies"
+    }
+    assert spec.autotuner_lead_seeds == []
+    # What the gate reads is what the lowering does: the other streams load
+    # read-only packets and these their elements.
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM),
+        patch("torch.version.cuda", "13.0"),
+    ):
+        code = bound.to_code(spec.normalized_config(seed))
+    for stream in packets:
+        assert f"b({stream}.iterator" in code, code
+    for operand in elements:
+        assert f"({operand}.iterator" in code, code
+        assert f"b({operand}.iterator" not in code, code
+        assert f"cute.arch.load({operand}.iterator" not in code, code
+
+
+def test_a_seed_the_space_does_not_hold_is_not_planted() -> None:
+    bound = _bind("_mix_order", 768, _TILED_ROWS)
+    assert len(_one_wave(bound)) == 1
+    with patch.object(
+        bound.config_spec,
+        "normalized_config",
+        side_effect=exc.InvalidConfig("pinned"),
+    ):
+        assert _one_wave(bound) == []
+        assert _leads(bound) == []
+
+
+def test_the_one_wave_seed_is_appended_behind_the_seeds_the_kernel_had() -> None:
+    bound = _bind("_mix_order", 768, _TILED_ROWS)
+    spec = bound.config_spec
+    (seed,) = _one_wave(bound)
+    rows = _seeds(bound)
+    assert rows is not None
+    # Appended: the seeds ahead of it are the ones the kernel had, and the
+    # config it runs with untuned declares no count.
+    assert [dict(planted.config) for planted in spec.compiler_seed_configs] == [
+        *(dict(row.config) for row in rows),
+        dict(seed.config),
+    ]
+    assert spec.autotuner_heuristics == [
+        "cute_lane_carry_row",
+        "cute_lane_carry_one_wave",
+    ]
+    assert spec.default_config().config["cute_min_blocks_per_mp"] == 0
+    assert not any(spec.default_config().config["load_eviction_policies"])
+    # Five CTAs on the modelled 148 SMs: no search times it ahead of the rest.
+    assert spec.autotuner_lead_seeds == []
+
+
+@pytest.mark.parametrize(
+    ("hidden", "num_sm", "leads"),
+    [
+        # A CTA per SM or more, in 16-byte bf16 and 32-byte fp32 packets.
+        (768, 5, True),
+        (768, 2, True),
+        # Fewer CTAs than SMs.
+        (768, 6, False),
+        # 8-byte bf16 packets, and 4- and 8-byte ones.
+        (384, 3, False),
+        (64, 3, False),
+    ],
+)
+def test_the_one_wave_seed_leads_where_it_was_timed(
+    hidden: int, num_sm: int, leads: bool
+) -> None:
+    bound = _bind("_mix_order", hidden, _TILED_ROWS)
+    (seed,) = _one_wave(bound, num_sm)
+    assert _leads(bound, num_sm) == ([seed] if leads else [])
+
+
+def test_a_bind_on_fewer_sms_marks_the_one_wave_seed_as_the_lead() -> None:
+    """The kernel of five splits as a device of three SMs binds it: the seed
+    declares two CTAs per SM and is the seed a search times first."""
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM, num_sm=3):
+        bound = _KERNELS["_mix_order"]._bind_isolated(
+            _args("_mix_order", 768, rows=_TILED_ROWS)
+        )
+    spec = bound.config_spec
+    (seed,) = _one_wave(bound)
+    assert seed.config["cute_min_blocks_per_mp"] == 2
+    assert dict(spec.compiler_seed_configs[-1].config) == dict(seed.config)
+    assert spec.autotuner_lead_seeds == [seed]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # The tile's sums are stored: one row per trip only.
+        "_stored_tile_sums",
+        # The lowering declines the kernel at every config.
+        "_in_place",
+        # No row is reduced inside the loop.
+        "_reduced_behind",
+    ],
+)
+def test_a_kernel_without_two_rows_per_trip_gets_no_one_wave_seed(name: str) -> None:
+    bound = _bind(name, 768, _TILED_ROWS)
+    spec = bound.config_spec
+    assert _one_wave(bound) == []
+    assert _leads(bound) == []
+    assert "cute_lane_carry_one_wave" not in spec.autotuner_heuristics
+    assert spec.autotuner_lead_seeds == []
+
+
+def test_an_empty_grid_binds_without_a_one_wave_seed() -> None:
+    """A grid of no splits has no CTAs per SM to declare: the kernel binds
+    with the rows' seeds alone."""
+    args = tuple(arg[:0] for arg in _args("_row_sums", 768, rows=_TILED_ROWS))
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _KERNELS["_row_sums"].bind(args)
+    spec = bound.config_spec
+    assert spec.autotuner_heuristics == ["cute_lane_carry_row"]
+    assert len(spec.compiler_seed_configs) == 9
+    assert _one_wave(bound) == []
+    assert "config_num_sm" not in bound.env.compiler_fact_specialization_facts
+
+
+@pytest.mark.parametrize(
+    ("name", "rows", "keyed"),
+    [
+        ("_mix_order", _TILED_ROWS, True),
+        # None of the loop's trips runs two rows: no seed on any device.
+        ("_mix_order", _SERIAL_ROWS, False),
+        # The rows' structure, which the lowering declines.
+        ("_in_place", _TILED_ROWS, False),
+        # No row is reduced inside the loop.
+        ("_reduced_behind", _TILED_ROWS, False),
+    ],
+)
+def test_the_binding_is_keyed_on_the_sm_count_where_the_seed_follows_it(
+    name: str, rows: int, keyed: bool
+) -> None:
+    """The declared count follows the SM count, so a kernel that takes the
+    seed on some device binds again on a device with another count (at one
+    SM this one gets none), and no other kernel does."""
+    bound = _bind(name, 768, rows)
+    if name == "_in_place":
+        assert search_surface.cute_lane_carry_row(bound.config_spec) is not None
+    assert ("config_num_sm" in bound.env.compiler_fact_specialization_facts) is keyed
+
+
+def test_disabled_heuristics_leave_the_sm_count_out_of_the_key() -> None:
+    """With the heuristics disabled nothing is seeded, so the binding of a
+    kernel that takes the one-wave seed otherwise does not follow the SM
+    count."""
+    assert "config_num_sm" in (
+        _bind("_mix_order", 768, _TILED_ROWS).env.compiler_fact_specialization_facts
+    )
+    kernel = helion.kernel(
+        _mix_order,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        disable_autotuner_heuristics=True,
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = kernel.bind(_args("_mix_order", 768, rows=_TILED_ROWS))
+    assert bound.config_spec.compiler_seed_configs == []
+    assert "config_num_sm" not in bound.env.compiler_fact_specialization_facts
 
 
 def test_the_rows_knobs_open_on_the_structure() -> None:
@@ -1986,7 +2458,7 @@ def test_seeds_that_never_compile_on_the_nest_are_not_planted() -> None:
     heuristics = spec.autotuner_heuristics
     assert "cute_resident_reduction" not in heuristics
     assert "cute_tile_vec" not in heuristics
-    assert heuristics == ["cute_lane_carry_row"]
+    assert heuristics == ["cute_lane_carry_row", "cute_lane_carry_one_wave"]
     schedules = {
         seed.config.get("cute_reduction_schedule")
         for seed in spec.compiler_seed_configs
@@ -2070,7 +2542,10 @@ def test_the_tile_vector_gives_way_to_rows_per_trip() -> None:
     included, it plants nothing."""
     bound = _bind("_row_sums", 768, _TILED_ROWS)
     spec = bound.config_spec
-    assert spec.autotuner_heuristics == ["cute_lane_carry_row"]
+    assert spec.autotuner_heuristics == [
+        "cute_lane_carry_row",
+        "cute_lane_carry_one_wave",
+    ]
     _grid_tile, row_tile = (item.block_ids[0] for item in spec.block_sizes)
     assert all(
         spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], row_tile)
@@ -2295,6 +2770,21 @@ def test_rows_per_trip_match_eager(
     _check(bound.compile_config(config)(*args), _expected(name, args, trip))
 
 
+# The one-wave seed as a kernel whose streams exceed L2 plants it (these few
+# rows as on a device without one, so the target's read-only loads run): the
+# count is launch metadata and the policies are cache hints, so the results
+# are the two-row trip's.
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("name", ["_mix_order", "_row_sums"])
+def test_the_one_wave_seed_matches_eager(name: str) -> None:
+    bound, args = _compiled(name, 96, 8, _TILED_ROWS)
+    (seed,) = _one_wave(bound, l2_bytes=0)
+    config = bound.config_spec.normalized_config(seed)
+    assert config.config["cute_min_blocks_per_mp"] >= 1
+    _check(bound.compile_config(config)(*args), _expected(name, args, 2))
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 def test_one_nest_matches_eager_at_its_edges() -> None:
@@ -2359,6 +2849,34 @@ def test_byte_packets_change_no_bit() -> None:
 
 @pytest.mark.cuda
 @skipIfNotCUDA()
+def test_byte_packets_behind_a_trailing_new_axis_match_eager() -> None:
+    """``mask[tile, :, None]`` reads the mask's last dim along the row the
+    reduction rolls: the knob is offered there, the row loads as byte
+    packets, and the counts are eager's."""
+    mask = torch.rand(64, 4096, device=DEVICE) > 0.4
+    bound = _kernel(mask_row_counts_new_axis).bind((mask,))
+    spec = bound.config_spec
+    (row,) = spec.reduction_loops.valid_block_ids()
+    config = helion.Config(
+        block_sizes=[1],
+        reduction_loops=[1024],
+        num_threads=[
+            64 if block_id == row else 1
+            for block_id in spec.num_threads.valid_block_ids()
+        ],
+        cute_vector_widths=[
+            8 if block_id == row else 1
+            for block_id in spec.cute_vector_widths.valid_block_ids()
+        ],
+        cute_bool_byte_packets=True,
+    )
+    assert "cutlass.Uint64)" in bound.to_code(config)
+    out = bound.compile_config(config)(mask)
+    assert torch.equal(out, mask.to(torch.float32).sum(1, keepdim=True))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
 def test_one_nest_matches_eager_on_views() -> None:
     """Offset, strided and permuted views of larger buffers: the operands
     whose rows are not contiguous packets fall back to their scalar loads,
@@ -2418,3 +2936,707 @@ def test_rows_per_trip_match_eager_on_views() -> None:
     torch.testing.assert_close(partial, x.sum(1), rtol=2e-4, atol=2e-3)
     # The rows between the output's are untouched.
     assert torch.all(buffer[:, 0::2] == -7.0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _non_pow2_reshape_mix_order(
+    x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, ws: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        rdim = hl.zeros([tile_y, 768]).size(1)
+        part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
+        for tile_x in hl.tile(x.size(1)):
+            row = x[tile_y, tile_x, :]
+            s = torch.sum(row * scale[:], -1)
+            centered = row - s.reshape([tile_y, tile_x, 1])
+            out[tile_y, tile_x, :] = centered
+            part0 = part0 + torch.sum(row, 1)
+        ws[0, tile_y, :] = part0
+
+
+def test_shape_metadata_reshape_and_dead_zeros_prefix_keep_single_nest() -> None:
+    """``reshape([tile_y, tile_x, 1])`` traces ``aten.sym_size.int(part0, 0)``,
+    and ``hl.zeros([tile_y, 768]).size(1)`` leaves a dead pure ``cutlass.Float32(0.0)``
+    expression in the lane prefix. Neither triggers computed-fragment fallback
+    or blocks ``_lane_carry_nest``."""
+    args = (
+        torch.empty(4, 8, 768, dtype=torch.float32),
+        torch.empty(768, dtype=torch.float32),
+        torch.empty(4, 8, 768, dtype=torch.float32),
+        torch.empty(1, 4, 768, dtype=torch.float32),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _non_pow2_reshape_mix_order.bind(args)
+        with bound.env, bound.host_function:
+            assert not captured_reduction_coordinates(
+                bound.env,
+                bound.host_function.device_ir.graphs,
+                physical_axes=frozenset(),
+            )
+            seeds = CuteLaneCarryRowHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        assert seeds is not None and len(seeds) == 9
+        code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+    assert len(_row_loops(code)) == 1, code
+    assert "fragment_smem" not in code, code
+    assert "_lane0" in code, code
+
+
+@pytest.mark.usefixtures("cute_compile_env")
+def test_dead_pure_prefix_expr_allowed_but_impure_prefix_expr_declined() -> None:
+    """A dead pure ``cutlass.Float32(0.0)`` in the lane prefix is ignored by
+    ``_lane_carry_nest``, while an unknown standalone call still fails."""
+    body = _interchange(
+        _mutated("    dot = 0.0\n", "    cutlass.Float32(0.0)\n    dot = 0.0\n")
+    )
+    assert len(_lane_loops(_serial_loop(body))) == 1
+
+    with pytest.raises(
+        exc.BackendUnsupported, match="the lane loop's prefix cannot be rerun"
+    ):
+        _interchange(
+            _mutated("    dot = 0.0\n", "    unknown_effect()\n    dot = 0.0\n")
+        )
+
+
+@pytest.mark.parametrize(
+    ("expr", "span", "expected"),
+    [
+        # Strided 2-D view ``S = 1376 >= R * D = 1370``: strictly injective.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1376"
+                " + _cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(1370)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            True,
+        ),
+        # Non-injective ``S = 1360 < D = 1370``: distinct rows collide.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1360"
+                " + _cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(1370)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            False,
+        ),
+        # Opposite signs on quotient and remainder: not monotone.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1376"
+                " - _cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(1370)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            False,
+        ),
+        # Raw C-truncating ``%`` is not paired with floored ``//`` for arbitrary integers.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1376"
+                " + (mb + indices_0 * 128) % 1370)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            False,
+        ),
+        # Genuine 32-bit wrap collision: ``D = 4``, ``S = 2**30`` -> ``u = 2**31 - 4``
+        # and ``u + 16 = -2**31 + 12`` both map to ``3221225472 (mod 2**32)``.
+        (
+            (
+                "out0.iterator + cutlass.Int32(mb // 4 * 1073741824"
+                " + _cute_python_mod(cutlass.Int32(mb), cutlass.Int32(4)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            16,
+            False,
+        ),
+        # Narrowing cast mismatch: wide Int64 quotient dividend vs Int32-narrowed
+        # remainder dividend collide at mb=0 (2**31 - 1) and mb=1 (2**31).
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(cutlass.Int64(mb) + 2147483647) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(cutlass.Int64(mb) + 2147483647), cutlass.Int32(3))"
+                " - 2147483647)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Unproven free name ``n`` may hold an Int64 value, so stripping the
+        # remainder's ``cutlass.Int32`` wrapper is refused.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(n + mb) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(n + mb), cutlass.Int32(3))"
+                " - n)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Constant subexpression folding outside signed Int32 (65536*32768 + 1
+        # = 2**31 + 1 promotes to Int64 in CuTe DSL) must also refuse stripping.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(mb - (65536 * 32768 + 1)) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(mb - (65536 * 32768 + 1)), cutlass.Int32(3))"
+                " + 65536 * 32768)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Plain Python int names ``k = 3`` / ``a = 65536, b = 32768`` are NOT
+        # proven DSL Int32 scalars so constant folding through them cannot widen
+        # silently across the remainder's ``cutlass.Int32`` cast.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(mb - k * 715827883) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(mb - k * 715827883), cutlass.Int32(3))"
+                " + 65536 * 32768)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(mb - (a * b + 1)) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(mb - (a * b + 1)), cutlass.Int32(3))"
+                " + a * b)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Mixed-width dividend: an inner Int32 wrap inside a wider Int64
+        # dividend ``u = cutlass.Int64(cutlass.Int32(mb + 2147483647)) * 8``
+        # jumps by -8 * 2**32 and collides at mb=0 and mb=1.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(cutlass.Int64(cutlass.Int32(mb + 2147483647)) * 8) // 5 * 536870912"
+                " + _cute_python_mod(cutlass.Int64(cutlass.Int32(mb + 2147483647)) * 8, cutlass.Int32(5))"
+                " - 1610612737)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+    ],
+)
+def test_serial_mixed_radix_injectivity_proof(
+    expr: str, span: int, expected: bool
+) -> None:
+    tracked: set[str] = {"mb", "indices_0"}
+    for stmt in ast.parse("k = 3\na = 65536\nb = 32768\n").body:
+        update_proven_int32_names(stmt, tracked)
+    assert tracked == {"mb", "indices_0"}
+    address = ast.parse(expr, mode="eval").body
+    assert (
+        _serial_mixed_radix_never_meets(
+            address,
+            "mb",
+            span,
+            {("out0", 0): 1},
+            proven_int32_names=frozenset(tracked),
+        )
+        is expected
+    )
+
+
+@pytest.mark.usefixtures("cute_compile_env")
+def test_mixed_radix_transposed_store_and_loop_width_invalidation() -> None:
+    """3-D transposed mixed-radix stores with lane offset (e.g. ``56*(u%56) +
+    3136*(u//3136) + (u//56)%56`` scaled by row stride 80 + lane) prove
+    injective when ``lane_extent <= row_stride`` and decline when lanes could
+    overlap across rows or a pre-loop ``Int32`` name is rebound to ``Int64``
+    inside an enclosing loop."""
+    addr_3d = ast.parse(
+        (
+            "out0.iterator + cutlass.Int32("
+            "_cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(56)) * 56"
+            " + (mb + indices_0 * 128) // 3136 * 3136"
+            " + _cute_python_mod(cutlass.Int32((mb + indices_0 * 128) // 56), cutlass.Int32(56))"
+            ") * cutlass.Int32(out0.layout.stride[0])"
+            " + cutlass.Int32(lane) * cutlass.Int32(out0.layout.stride[1])"
+        ),
+        mode="eval",
+    ).body
+    strides_80 = {("out0", 0): 80, ("out0", 1): 1}
+    assert _serial_mixed_radix_never_meets(
+        addr_3d,
+        "mb",
+        127,
+        strides_80,
+        lane_var="lane",
+        lane_coeff=1,
+        lane_extent=8,
+        proven_int32_names=frozenset({"mb", "indices_0"}),
+    )
+    # If lanes span >= row stride (81 > 80), adjacent rows can overlap.
+    assert not _serial_mixed_radix_never_meets(
+        addr_3d,
+        "mb",
+        127,
+        strides_80,
+        lane_var="lane",
+        lane_coeff=1,
+        lane_extent=81,
+        proven_int32_names=frozenset({"mb", "indices_0"}),
+    )
+
+    # An enclosing ``range_constexpr`` loop that rebinds a pre-loop Int32 name
+    # ``n`` to ``Int64`` on a later iteration must invalidate ``n`` before
+    # analyzing the nested lane loop.
+    marker = (
+        f"{_STORE}(1, {_VEC}, 'cutlass.Float32', output.iterator + index, result, None)"
+    )
+    inner_loop = _lane_loop(
+        _mutated(
+            marker,
+            "(output.iterator + cutlass.Int32("
+            "((n + row) // 3) * 3"
+            " + _cute_python_mod(cutlass.Int32(n + row), cutlass.Int32(3)) - n"
+            ")).store(reduced)",
+        )
+    )
+    outer = ast.parse(
+        "n = cutlass.Int32(2147483647)\n"
+        "for outer_i in cutlass.range_constexpr(2):\n"
+        "    pass\n"
+    ).body
+    outer_for = cast("ast.For", outer[1])
+    outer_for.body = [inner_loop, ast.parse("n = cutlass.Int64(2147483647)").body[0]]
+    with pytest.raises(exc.BackendUnsupported, match="no affine address"):
+        split.interchange_lane_outside_serial_reductions(
+            outer,
+            proven_disjoint_tensor_pairs=_PAIRS,
+            rename_groups=_RENAMES,
+            new_var=lambda name: f"_{name}",
+        )
+
+    # The same rebinding inside a loop body must also invalidate ``n`` before
+    # entering the loop's ``else`` clause.
+    outer_else = ast.parse(
+        "n = cutlass.Int32(2147483647)\n"
+        "for outer_i in cutlass.range_constexpr(1):\n"
+        "    n = cutlass.Int64(2147483647)\n"
+        "else:\n"
+        "    pass\n"
+    ).body
+    outer_else_for = cast("ast.For", outer_else[1])
+    outer_else_for.orelse = [
+        _lane_loop(
+            _mutated(
+                marker,
+                "(output.iterator + cutlass.Int32("
+                "((n + row) // 3) * 3"
+                " + _cute_python_mod(cutlass.Int32(n + row), cutlass.Int32(3)) - n"
+                ")).store(reduced)",
+            )
+        )
+    ]
+    with pytest.raises(exc.BackendUnsupported, match="no affine address"):
+        split.interchange_lane_outside_serial_reductions(
+            outer_else,
+            proven_disjoint_tensor_pairs=_PAIRS,
+            rename_groups=_RENAMES,
+            new_var=lambda name: f"_{name}",
+        )
+
+    # A ``range_constexpr`` loop whose own target rebinds a pre-loop Int32
+    # name ``n`` must also invalidate ``n`` before entering ``else``.
+    target_else = ast.parse(
+        "n = cutlass.Int32(2147483647)\n"
+        "for n in cutlass.range_constexpr(2147483648, 2147483649):\n"
+        "    pass\n"
+        "else:\n"
+        "    pass\n"
+    ).body
+    target_else_for = cast("ast.For", target_else[1])
+    target_else_for.orelse = [
+        _lane_loop(
+            _mutated(
+                marker,
+                "(output.iterator + cutlass.Int32("
+                "((n + row - 1) // 3) * 3"
+                " + _cute_python_mod(cutlass.Int32(n + row - 1), cutlass.Int32(3)) - (n - 1)"
+                ")).store(reduced)",
+            )
+        )
+    ]
+    with pytest.raises(exc.BackendUnsupported, match="no affine address"):
+        split.interchange_lane_outside_serial_reductions(
+            target_else,
+            proven_disjoint_tensor_pairs=_PAIRS,
+            rename_groups=_RENAMES,
+            new_var=lambda name: f"_{name}",
+        )
+
+
+def test_serial_loop_outside_lanes_keeps_memory_lane_invariant_divmod_store() -> None:
+    """End-to-end check of ``serial_loop_outside_lanes_keeps_memory`` on a
+    lane-invariant strided 2-D divmod store: ``S >= D`` passes when ``row`` is
+    proven Int32 (static range), refuses when ``S < D``, and refuses when
+    ``row``'s width is unproven and the remainder carries an extra Int32 cast."""
+    marker = (
+        f"{_STORE}(1, {_VEC}, 'cutlass.Float32', output.iterator + index, result, None)"
+    )
+    for stride, expected_reason in (
+        (5, None),
+        (2, "a store of the serial loop has no affine address"),
+    ):
+        divmod_store = (
+            "(output.iterator + cutlass.Int32("
+            f"(row // 3) * {stride} + _cute_python_mod(cutlass.Int32(row), cutlass.Int32(3))"
+            ")).store(reduced)"
+        )
+        loop = _lane_loop(_mutated(marker, divmod_store))
+        (serial,) = (
+            statement for statement in loop.body if isinstance(statement, ast.For)
+        )
+        assert (
+            serial_loop_outside_lanes_keeps_memory(loop, serial, _PAIRS, set(), {})
+            == expected_reason
+        ), f"stride={stride}"
+
+    # An unproven outer name ``n`` is outside ``proven_int32_names``, so an
+    # unmatched ``cutlass.Int32(row + n)`` on the remainder is declined until
+    # ``n`` is proven Int32.
+    unproven_loop = _lane_loop(
+        _mutated(
+            marker,
+            "(output.iterator + cutlass.Int32("
+            "((row + n) // 3) * 5"
+            " + _cute_python_mod(cutlass.Int32(row + n), cutlass.Int32(3))"
+            ")).store(reduced)",
+        )
+    )
+    (unproven_serial,) = (
+        statement for statement in unproven_loop.body if isinstance(statement, ast.For)
+    )
+    assert (
+        serial_loop_outside_lanes_keeps_memory(
+            unproven_loop, unproven_serial, _PAIRS, set(), {}
+        )
+        == "a store of the serial loop has no affine address"
+    )
+    assert (
+        serial_loop_outside_lanes_keeps_memory(
+            unproven_loop,
+            unproven_serial,
+            _PAIRS,
+            set(),
+            {},
+            proven_int32_names=frozenset({"n"}),
+        )
+        is None
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _divmod_2d_mix_order(
+    x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, ws: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        rdim = hl.zeros([tile_y, x.size(2)]).size(1)
+        part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
+        for tile_x in hl.tile(x.size(1)):
+            row = x[tile_y, tile_x, :]
+            s = torch.sum(row * scale[:], -1)
+            idx = tile_x.index + x.size(1) * tile_y.index.reshape([tile_y, 1])
+            out[1376 * (idx // 1370) + (idx % 1370)] = s
+            part0 = part0 + torch.sum(row, 1)
+        ws[0, tile_y, :] = part0
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_3d_mix_order(
+    x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, ws: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        rdim = hl.zeros([tile_y, x.size(2)]).size(1)
+        part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
+        for tile_x in hl.tile(x.size(1)):
+            row = x[tile_y, tile_x, :]
+            s = torch.sum(row * scale[:], -1)
+            centered = row - s.reshape([tile_y, tile_x, 1])
+            idx = tile_x.index + x.size(1) * tile_y.index.reshape([tile_y, 1])
+            out[4 * (idx % 4) + 16 * (idx // 16) + ((idx // 4) % 4), :] = centered
+            part0 = part0 + torch.sum(row, 1)
+        ws[0, tile_y, :] = part0
+
+
+def test_rendered_divmod_and_3d_transposed_mix_order_use_single_nest() -> None:
+    """End-to-end CPU render confirming both 2-D strided divmod stores and
+    3-D transposed mixed-radix stores with non-warp-multiple ``r = 80`` pass
+    the memory proof and lower into a single ``_lane_carry_nest``."""
+    args_2d = (
+        torch.empty(16, 128, 768, dtype=torch.float32),
+        torch.empty(768, dtype=torch.float32),
+        torch.empty(2 * 1376, dtype=torch.float32),
+        torch.empty(1, 16, 768, dtype=torch.float32),
+    )
+    args_3d = (
+        torch.empty(16, 16, 80, dtype=torch.float32),
+        torch.empty(80, dtype=torch.float32),
+        torch.empty(256, 80, dtype=torch.float32),
+        torch.empty(1, 16, 80, dtype=torch.float32),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        for kern, args in (
+            (_divmod_2d_mix_order, args_2d),
+            (_transposed_3d_mix_order, args_3d),
+        ):
+            bound = kern.bind(args)
+            seeds = _seeds(bound)
+            assert seeds is not None and len(seeds) >= 3
+            code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+            assert len(_row_loops(code)) == 1, code
+            assert "_lane0" in code, code
+            assert "_cute_python_mod" in code, code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reduction_fed_carry_without_reduction_store(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    out = x.new_empty(x.size(0), x.size(2))
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            part = part + torch.sum(row - row.sum(-1, keepdim=True), 1)
+        out[tile_s, :] = part
+    return out
+
+
+def test_warp_rounded_non_multiple_rows_seed_and_render() -> None:
+    """``r = 144`` is not a multiple of ``32 * V`` but falls back to
+    warp-rounded ``trip=1`` masked layouts (32x8, 64x4, 96x2) without setting
+    ``cute_unpadded_rows``, and renders cleanly to a single nest with masks.
+    Power-of-two rows <= 32 and nests without a reduction-fed store get no
+    seeds."""
+    bound = _bind("_mix_order", 144, _TILED_ROWS)
+    seeds = _seeds(bound)
+    assert seeds is not None
+    assert [_layout(bound, seed) for seed in seeds] == [
+        (32, 8, 1, 1),
+        (64, 4, 1, 1),
+        (96, 2, 1, 1),
+    ]
+    assert all("cute_unpadded_rows" not in seed.config for seed in seeds)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+    assert len(_row_loops(code)) == 1, code
+    assert "< 144" in code, code
+    assert "_lane0" in code, code
+
+    # Power-of-two rows <= 32 do not take warp-rounded masked layouts.
+    assert _seeds(_bind("_mix_order", 32, _TILED_ROWS)) is None
+    # A carried value reading a row reduction without any store reading one is
+    # still declined by ``_lane_carry_nest``, so the heuristic emits no seeds.
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        no_store_bound = _reduction_fed_carry_without_reduction_store.bind(
+            (torch.empty(_SPLITS, _TILED_ROWS, 768),)
+        )
+    assert search_surface.cute_lane_carry_row(no_store_bound.config_spec) is not None
+    assert _seeds(no_store_bound) is None
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_reduction_fed_partials_and_warp_rounded_row_match_eager() -> None:
+    """Reduction-fed carried partials (``_reduction_fed_partials``, trip=1 and
+    trip=2), warp-rounded non-warp-multiple rows (``hidden=144``), and 3-D
+    transposed mixed-radix stores (``_transposed_3d_mix_order``) match eager
+    PyTorch on GPU."""
+    torch.manual_seed(0)
+    x = torch.randn(_SPLITS, _TILED_ROWS, 768, device=DEVICE)
+    bound = _KERNELS["_reduction_fed_partials"].bind((x,))
+    expected_out = x - x.sum(-1, keepdim=True)
+    expected_partial = expected_out.sum(1)
+    for trip in (1, 2):
+        config = _vector_row(bound, 192, 4, trip, cute_lane_unroll=trip)
+        assert len(_row_loops(bound.to_code(config))) == 1
+        out, partial = bound.compile_config(config)(x)
+        torch.testing.assert_close(out, expected_out, rtol=2e-4, atol=2e-3)
+        torch.testing.assert_close(partial, expected_partial, rtol=2e-4, atol=2e-3)
+
+    args_144 = _args("_mix_order", 144, DEVICE, _TILED_ROWS)
+    bound_144 = _KERNELS["_mix_order"].bind(args_144)
+    config_144 = _vector_row(bound_144, 64, 4)
+    assert len(_row_loops(bound_144.to_code(config_144))) == 1
+    _check(
+        bound_144.compile_config(config_144)(*args_144),
+        _expected("_mix_order", args_144),
+    )
+
+    x_3d = torch.randn(16, 16, 80, device=DEVICE, dtype=torch.float32)
+    scale_3d = torch.randn(80, device=DEVICE, dtype=torch.float32)
+    out_3d = torch.empty(256, 80, device=DEVICE, dtype=torch.float32)
+    ws_3d = torch.empty(1, 16, 80, device=DEVICE, dtype=torch.float32)
+    bound_3d = _transposed_3d_mix_order.bind((x_3d, scale_3d, out_3d, ws_3d))
+    config_3d = _vector_row(bound_3d, 32, 4)
+    assert len(_row_loops(bound_3d.to_code(config_3d))) == 1
+    bound_3d.compile_config(config_3d)(x_3d, scale_3d, out_3d, ws_3d)
+    u = torch.arange(256, device=DEVICE).reshape(16, 16)
+    perm = 4 * (u % 4) + 16 * (u // 16) + ((u // 4) % 4)
+    expected_centered = x_3d - (x_3d * scale_3d).sum(-1, keepdim=True)
+    expected_out_3d = torch.empty_like(out_3d)
+    expected_out_3d[perm.reshape(-1)] = expected_centered.reshape(-1, 80)
+    torch.testing.assert_close(out_3d, expected_out_3d, rtol=2e-4, atol=2e-3)
+    torch.testing.assert_close(ws_3d[0], x_3d.sum(1), rtol=2e-4, atol=2e-3)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mix_order_relaxed_atomic_add(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    out: torch.Tensor,
+    table: torch.Tensor,
+    ws: torch.Tensor,
+) -> None:
+    """MixOrderReduction nest with a relaxed void ``hl.atomic_add`` to a
+    disjoint scatter table alongside a normal store and carried partial."""
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :].to(torch.float32)
+            row_sum = row.sum(-1, keepdim=True)
+            centered = row - row_sum * (1.0 / x.size(2))
+            part = part + centered.sum(1)
+            out[tile_s, tile_r, :] = centered.to(out.dtype)
+            row_idx = idx[tile_s, tile_r]
+            hl.atomic_add(
+                table,
+                [row_idx.reshape([tile_s, tile_r, 1]), hl.arange(0, x.size(2))],
+                centered,
+            )
+        ws[tile_s, :] = part
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mix_order_acq_rel_atomic_add(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    out: torch.Tensor,
+    table: torch.Tensor,
+    ws: torch.Tensor,
+) -> None:
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :].to(torch.float32)
+            centered = row - row.sum(-1, keepdim=True) * (1.0 / x.size(2))
+            part = part + centered.sum(1)
+            out[tile_s, tile_r, :] = centered.to(out.dtype)
+            row_idx = idx[tile_s, tile_r]
+            hl.atomic_add(
+                table,
+                [row_idx.reshape([tile_s, tile_r, 1]), hl.arange(0, x.size(2))],
+                centered,
+                sem="acq_rel",
+            )
+        ws[tile_s, :] = part
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mix_order_returning_atomic_add(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    out: torch.Tensor,
+    table: torch.Tensor,
+    ws: torch.Tensor,
+) -> None:
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :].to(torch.float32)
+            centered = row - row.sum(-1, keepdim=True) * (1.0 / x.size(2))
+            part = part + centered.sum(1)
+            row_idx = idx[tile_s, tile_r]
+            prev = hl.atomic_add(
+                table,
+                [row_idx.reshape([tile_s, tile_r, 1]), hl.arange(0, x.size(2))],
+                centered,
+            )
+            out[tile_s, tile_r, :] = (centered + prev).to(out.dtype)
+        ws[tile_s, :] = part
+
+
+def test_mix_order_relaxed_void_atomic_add_seeds_and_rejects_unsafe_forms() -> None:
+    """Relaxed void ``hl.atomic_add`` to a disjoint tensor inside a
+    MixOrderReduction nest admits ``CuteLaneCarryRowHeuristic`` seeds (trips
+    1, 2, 4), renders to a single row loop with ``cute.crd2idx`` treated as
+    write-free, and rejects non-relaxed, value-returning, or aliased atomics."""
+    args = (
+        torch.empty(_SPLITS, _TILED_ROWS, 768, dtype=torch.bfloat16),
+        torch.zeros(_SPLITS, _TILED_ROWS, dtype=torch.int64),
+        torch.empty(_SPLITS, _TILED_ROWS, 768, dtype=torch.bfloat16),
+        torch.empty(64, 768, dtype=torch.float32),
+        torch.empty(_SPLITS, 768, dtype=torch.float32),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _mix_order_relaxed_atomic_add.bind(args)
+        seeds = _seeds(bound)
+        assert seeds is not None and len(seeds) >= 3
+        code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+        assert len(_row_loops(code)) == 1, code
+        assert code.count("cute.arch.load(x.iterator") == 1, code
+        assert "_cute_store_" in code, code
+
+        # Non-relaxed sem="acq_rel" is declined.
+        bound_acq = _mix_order_acq_rel_atomic_add.bind(args)
+        assert _seeds(bound_acq) is None
+
+        # Value-returning atomic_add is declined.
+        bound_ret = _mix_order_returning_atomic_add.bind(args)
+        assert _seeds(bound_ret) is None
+
+        # Aliased atomic target (table aliases ws) is declined.
+        ws_big = torch.empty(64, 768, dtype=torch.float32)
+        aliased_args = (args[0], args[1], args[2], ws_big, ws_big[:_SPLITS])
+        bound_alias = _mix_order_relaxed_atomic_add.bind(aliased_args)
+        assert _seeds(bound_alias) is None
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_mix_order_relaxed_atomic_add_matches_eager() -> None:
+    """GPU numerics check for relaxed void ``hl.atomic_add`` inside
+    ``_lane_carry_nest`` (trips 1 and 2)."""
+    torch.manual_seed(0)
+    x = torch.randn(_SPLITS, _TILED_ROWS, 768, device=DEVICE, dtype=torch.bfloat16)
+    idx = torch.randint(0, 32, (_SPLITS, _TILED_ROWS), device=DEVICE, dtype=torch.int64)
+    out = torch.empty_like(x)
+    table = torch.zeros(32, 768, device=DEVICE, dtype=torch.float32)
+    ws = torch.empty(_SPLITS, 768, device=DEVICE, dtype=torch.float32)
+    bound = _mix_order_relaxed_atomic_add.bind((x, idx, out, table, ws))
+    xf = x.float()
+    expected_centered = xf - xf.sum(-1, keepdim=True) * (1.0 / 768)
+    expected_table = torch.zeros_like(table)
+    expected_table.index_add_(0, idx.reshape(-1), expected_centered.reshape(-1, 768))
+    for trip in (1, 2):
+        table.zero_()
+        cfg = _vector_row(bound, 192, 4, trip, cute_lane_unroll=trip)
+        assert len(_row_loops(bound.to_code(cfg))) == 1
+        bound.compile_config(cfg)(x, idx, out, table, ws)
+        torch.testing.assert_close(
+            out.float(),
+            expected_centered.to(torch.bfloat16).float(),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        torch.testing.assert_close(ws, expected_centered.sum(1), rtol=2e-3, atol=5e-3)
+        torch.testing.assert_close(table, expected_table, rtol=2e-3, atol=5e-3)

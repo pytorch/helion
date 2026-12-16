@@ -246,6 +246,11 @@ class AttentionScorePlan:
     # compile-time factor that turns it into the exp2-domain scale (1 for an
     # ``exp2`` body, ``log2(e)`` for ``exp``).  None for a literal scale.
     runtime_scale: sympy.Expr | None = None
+    # True when the matcher admitted a non-standard literal or dense
+    # ``runtime_scale`` plan (not a standard ``1 / sqrt(head_dim)`` literal
+    # or flex plan). Used to keep ``effective_probability_log2_shift = 0``
+    # on those plans.
+    custom_scale: bool = False
     # The flex envelope that is dense attention (``flex_match`` records it):
     # the trivial walk (one KV block covering the sequence, the tables never
     # read) with neither a mask region (torch's ``noop_mask``, a constant-true

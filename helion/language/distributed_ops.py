@@ -22,6 +22,7 @@ import torch
 from torch.fx import has_side_effect
 
 from .. import exc
+from .._compiler.utils import refuse_bool_index_entry
 from . import _decorators
 from ._decorators import args_to_proxies
 
@@ -163,6 +164,8 @@ def _prepare_remote_copy_args(
     else:
         dst_index = Tile._prepare_index(dst_index)
         dst_index = Tile._tiles_to_sizes_for_index(dst_index)
+    for entry in (*src_index, *dst_index):
+        refuse_bool_index_entry(entry)
     if isinstance(src, torch.Tensor) and isinstance(dst, torch.Tensor):
         _validate_copy_contract(src, src_index, dst, dst_index)
     return src, src_index, device_id, dst, dst_index

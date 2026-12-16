@@ -100,17 +100,44 @@ from helion._compiler.cute.autotune.heuristics.cute import (
 from helion._compiler.cute.autotune.heuristics.cute import (
     _tcgen05_grouped_worklist_seed_family,
 )
+from helion._compiler.cute.autotune.heuristics.cute_column_per_sm import (
+    CuteColumnPerSmHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
+    CuteFallbackTileHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
     CuteFullChunkRowHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
+    CuteLaneCarryOneWaveHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_launch_bounds import (
     CutePointwiseMinBlocksHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_low_grid_cluster import (
+    CuteLowGridClusterHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
     CuteRolledClusterPacketHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteFlooredPacketRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteLaneSplitCtaRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_strided_launch_bound import (
+    CuteStridedLaunchBoundHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_tile_vec_stored import (
+    CuteTileVecStoredHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_tile_vec_unmasked import (
+    CuteTileVecUnmaskedHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_transposed_slab_reduction import (
+    CuteTransposedSlabReductionHeuristic,
 )
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.cute_flash import FLASH_CAUSAL_KV_ORDER_KEY
@@ -848,6 +875,7 @@ class TestAutotunerHeuristic(TestCase):
         env.backend = TritonBackend()
         env.config_spec = MagicMock()
         env.config_spec.autotuner_heuristics = ["stale"]
+        env.config_spec.autotuner_lead_seeds = [helion.Config(block_sizes=[64])]
         env.config_spec.compiler_seed_timeout_retry_repetitions = 3
         env.settings = Settings(disable_autotuner_heuristics=True)
 
@@ -859,6 +887,7 @@ class TestAutotunerHeuristic(TestCase):
 
         self.assertEqual(configs, [])
         self.assertEqual(env.config_spec.autotuner_heuristics, [])
+        self.assertEqual(env.config_spec.autotuner_lead_seeds, [])
         self.assertIsNone(env.config_spec.compiler_seed_timeout_retry_repetitions)
 
     def test_compiler_fact_hook_runs_once_before_disabled_return(self) -> None:
@@ -1152,7 +1181,7 @@ class TestAutotunerHeuristic(TestCase):
         spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
         good = helion.Config(block_sizes=[64])
         # A value normalization rejects, and the structure of another layout
-        # (``flatten`` checks the number of per-block values).
+        # with more per-block values than can fit the live layout.
         bad = [
             helion.Config(block_sizes=["invalid"]),
             helion.Config(block_sizes=[8, 8]),
@@ -4507,6 +4536,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_nvfp4_attention_sm120",
     "cute_ragged_k_gemm",
     "cute_companion_pipeline",
+    "cute_coalesced_transpose_copy",
 )
 
 
@@ -4526,18 +4556,37 @@ class TestHeuristicRegistry(TestCase):
         self.assertEqual(HEURISTICS_BY_BACKEND["cute"], CUTE_HEURISTICS)
         self.assertEqual(CuteBackend().autotuner_heuristics(), CUTE_HEURISTICS)
 
+    @pytest.mark.cpu_only
+    @onlyBackends(["cute"])
     def test_cute_appended_families_stay_outside_the_ranked_tuple(self) -> None:
         # They are planted after every post-processing step, never ranked.
         self.assertNotIn(CuteFullChunkRowHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteRolledClusterPacketHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CutePointwiseMinBlocksHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteLaneSplitCtaRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteColumnPerSmHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteFlooredPacketRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTileVecUnmaskedHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLowGridClusterHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTileVecStoredHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTransposedSlabReductionHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLaneCarryOneWaveHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteStridedLaunchBoundHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteFallbackTileHeuristic, CUTE_HEURISTICS)
         self.assertEqual(
             CUTE_SEED_FACT_HEURISTICS,
             (
                 CuteRolledClusterPacketHeuristic,
                 CutePointwiseMinBlocksHeuristic,
                 CuteLaneSplitCtaRowHeuristic,
+                CuteColumnPerSmHeuristic,
+                CuteFlooredPacketRowHeuristic,
+                CuteTileVecUnmaskedHeuristic,
+                CuteLowGridClusterHeuristic,
+                CuteTileVecStoredHeuristic,
+                CuteTransposedSlabReductionHeuristic,
+                CuteLaneCarryOneWaveHeuristic,
+                CuteStridedLaunchBoundHeuristic,
             ),
         )
         self.assertEqual(
@@ -4555,12 +4604,14 @@ class TestHeuristicRegistry(TestCase):
                 "triton_h100_formula_matmul",
                 "triton_h100_multi_matmul",
                 "triton_skinny_gemm",
+                "triton_amd_cdna_matmul",
                 "triton_b200_packed_mxfp8",
                 "triton_b200_formula_matmul",
                 "triton_b200_multi_matmul",
                 "triton_matmul_reduction_epilogue",
                 "triton_reduction",
                 "triton_reduction_narrow",
+                "triton_reduction_split",
                 "triton_pointwise",
             ),
             "tileir": (
@@ -4588,10 +4639,14 @@ class TestHeuristicRegistry(TestCase):
                 "metal_staged_matmul",
                 "metal_fragment_matmul",
                 "metal_nax_matmul",
+                "metal_share_matmul",
                 "metal_mpp_matmul",
+                "metal_mpp_chain",
                 "metal_split_reduction",
                 "metal_slice_epilogue",
                 "metal_threaded_partial_reduction",
+                "metal_row_carry",
+                "metal_merge_rows",
             ),
         }
         for backend, names in expected.items():
@@ -5094,6 +5149,54 @@ class TestTritonSkinnyGemmHeuristic(TestCase):
 
         assert config is not None
         self.assertEqual(config.config["block_sizes"], [16, 64, 128])
+
+    def test_triton_skinny_gemm_seed_follows_the_block_slots(self) -> None:
+        # An [n, m] tile loop: block id 0 (the helper's first slot) is N, of
+        # 8192, and block id 1 is M, of 16.
+        env = self._make_triton_env_with_block_sizes(m_max=8192, n_max=16, k_max=128)
+        env.config_spec.matmul_facts.append(
+            self._matmul_fact(
+                static_m=16,
+                static_n=8192,
+                static_k=128,
+                m_block_id=1,
+                n_block_id=0,
+            )
+        )
+
+        with patch("helion._hardware.get_hardware_info", return_value=MI350_HARDWARE):
+            self.assertTrue(TritonSkinnyGemmHeuristic.is_eligible(env, MagicMock()))
+        config = TritonSkinnyGemmHeuristic.get_seed_config(env, MagicMock())
+
+        assert config is not None
+        self.assertEqual(config.config["block_sizes"], [64, 16, 128])
+        # A config of the spec: the search takes it as it is.
+        env.config_spec.compiler_seed_configs = [config]
+        generation = env.config_spec.create_config_generation()
+        ((_, transferred),) = generation.seed_flat_config_pairs()
+        self.assertEqual(transferred.config["block_sizes"], [64, 16, 128])
+
+    def test_triton_skinny_gemm_seed_declines_other_slots(self) -> None:
+        # A fourth tunable axis, which the seed would not size, and M and K
+        # in one slot (of the two the spec has), which would take one of
+        # their sizes only.
+        extra = self._make_triton_env_with_block_sizes()
+        extra.config_spec.block_sizes.append(BlockSizeSpec(block_id=3, size_hint=64))
+        extra.config_spec.matmul_facts.append(self._matmul_fact())
+        shared = self._make_triton_env_with_block_sizes()
+        shared.config_spec.block_sizes.disable_block_id(2)
+        shared.config_spec.matmul_facts.append(self._matmul_fact(k_block_id=0))
+        for name, env in {"fourth axis": extra, "M and K shared": shared}.items():
+            with (
+                self.subTest(name=name),
+                patch(
+                    "helion._hardware.get_hardware_info",
+                    return_value=MI350_HARDWARE,
+                ),
+            ):
+                self.assertFalse(
+                    TritonSkinnyGemmHeuristic.is_eligible(env, MagicMock())
+                )
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler seed configs are not generated in ref eager mode")
@@ -15582,79 +15685,3 @@ def test_cute_row_hints_preserve_fixed_leading_axis(
             spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], row)
             == 1
         )
-
-
-@skipUnlessBackends(["cute"])
-def test_cute_dot_row_reduction_seed_keeps_the_softmax_axis_in_thread() -> None:
-    """``hl.dot`` over head_dim whose result is reduced (``amax``/``sum``) over
-    the key tile: the key tile's ``num_threads`` slot seeds (and defaults to) 1,
-    so the row statistics and the ``p @ v`` running sum stay in registers."""
-    fp8_attention_kernel = import_example("fp8_attention").fp8_attention_kernel
-
-    from helion._compiler.cute.autotune.heuristics.cute_dot_row_reduction import (
-        CuteDotRowReductionHeuristic,
-    )
-
-    kernel = helion.kernel(
-        fp8_attention_kernel.fn,
-        backend="cute",
-        static_shapes=True,
-        autotune_effort="none",
-    )
-    batch, heads, seq_len, head_dim = 1, 4, 256, 64
-    q = torch.empty((batch * heads, seq_len, head_dim), dtype=torch.float8_e4m3fn)
-    v = torch.empty((batch * heads, head_dim, seq_len), dtype=torch.float8_e4m3fn)
-    with mock_cuda_unavailable(), forbid_native_compile():
-        bound = cpu_bind(kernel, (q, q, v, batch, heads))
-        assert bound.host_function is not None
-        device_ir = bound.host_function.device_ir
-        assert CuteDotRowReductionHeuristic.is_eligible(bound.env, device_ir)
-        seed = CuteDotRowReductionHeuristic.get_seed_config(bound.env, device_ir)
-        assert seed is not None
-        spec = bound.config_spec
-        key_tile = next(
-            graph.block_ids[0]
-            for graph in device_ir.graphs
-            if type(graph).__name__ == "ForLoopGraphInfo" and len(graph.block_ids) == 1
-        )
-        slot = [item.block_id for item in spec.num_threads].index(key_tile)
-        assert seed["num_threads"][slot] == 1
-        assert sum(seed["num_threads"]) == 1
-        assert "cute_dot_row_reduction" in spec.autotuner_heuristics
-        assert spec.default_config()["num_threads"] == seed["num_threads"]
-        code = bound.to_code(spec.default_config())
-        # The key tile runs as a per-thread lane loop: the row max and sum
-        # accumulate in registers instead of block-wide grouped reductions.
-        assert "qk_max_lane_acc" in code
-        assert "l_ij_lane_acc" in code
-
-
-@skipUnlessBackends(["cute"])
-def test_cute_dot_row_reduction_seed_needs_a_row_reduction() -> None:
-    """A dot whose N axis is only stored (no reduction over it) gets no seed."""
-    from helion._compiler.cute.autotune.heuristics.cute_dot_row_reduction import (
-        CuteDotRowReductionHeuristic,
-    )
-
-    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-    def scores(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        batch_heads, seq_len, _ = q.shape
-        out = torch.empty(
-            [batch_heads, seq_len, seq_len], dtype=torch.float32, device=q.device
-        )
-        for bh in hl.grid(batch_heads):
-            for tile_m in hl.tile(seq_len):
-                q_tile = q[bh, tile_m, :]
-                for tile_n in hl.tile(seq_len):
-                    k_tile = k[bh, tile_n, :]
-                    out[bh, tile_m, tile_n] = hl.dot(q_tile, k_tile.transpose(0, 1))
-        return out
-
-    q = torch.empty(2, 64, 64, dtype=torch.bfloat16)
-    with mock_cuda_unavailable(), forbid_native_compile():
-        bound = cpu_bind(scores, (q, q))
-        assert bound.host_function is not None
-        assert not CuteDotRowReductionHeuristic.is_eligible(
-            bound.env, bound.host_function.device_ir
-        )
-        assert "cute_dot_row_reduction" not in bound.config_spec.autotuner_heuristics

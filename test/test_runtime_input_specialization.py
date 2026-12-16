@@ -2269,7 +2269,9 @@ class TestLayoutProvenance(unittest.TestCase):
                 env.tensor_layout_is_symbolically_exact(specialized_like.fake_value)
             )
 
-    def test_specialized_input_layout_does_not_cross_input_aliases(self) -> None:
+    def test_shared_input_storage_layout_requires_every_alias_specialized(
+        self,
+    ) -> None:
         env = CompileEnvironment(
             torch.device("cpu"),
             helion.Settings(backend="triton", static_shapes=False),
@@ -2287,6 +2289,10 @@ class TestLayoutProvenance(unittest.TestCase):
             self._specialize_all_input_strides(env, fake_input)
             self.assertFalse(env.tensor_layout_is_symbolically_exact(fake_input))
             self.assertFalse(env.tensor_layout_is_symbolically_exact(fake_alias))
+            # Once every alias of the storage is specialized, any view's is.
+            self._specialize_all_input_strides(env, fake_alias)
+            self.assertTrue(env.tensor_layout_is_symbolically_exact(fake_input))
+            self.assertTrue(env.tensor_layout_is_symbolically_exact(fake_alias))
 
     def test_factory_layout_registration_requires_fresh_storage(self) -> None:
         env = CompileEnvironment(
@@ -2420,10 +2426,11 @@ class TestDerivedInputStorageProvenance(unittest.TestCase):
                 other = x[1:]
                 env.input_sources[other] = LocalSource("other", is_input=True)
                 self.assertIsNone(env.tensor_storage_input_source(view))
-                # Existing alignment selects the sole zero-offset owner, unchanged.
-                self.assertEqual(
-                    env.tensor_descriptor_alignment_source(view), env.input_sources[x]
-                )
+                # Both inputs lie a constant distance from the view, and a later
+                # call may pass them in separate storages: no owner, so no
+                # alignment source (the input at the storage's start no longer
+                # owns its views).
+                self.assertIsNone(env.tensor_descriptor_alignment_source(view))
                 env.input_sources.pop(other)
                 with (
                     patch.object(env.settings, "static_shapes", False),

@@ -252,7 +252,7 @@ class FragmentKnobHeuristic(AutotunerHeuristic):
         knob = cls.knob
         attention = cute_env_state(env).bf16_kv_attention_match
         if attention is not None and attention.lq is None:
-            # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``), so no
+            # A proved BF16-KV attention replaces its whole root (``plan_bf16_kv_attention``), so no
             # fragment knob applies, and its runtime-length launch keys only the source's specializations.  (A
             # static-length match keeps the fact: its plan needs the exact input metadata.)
             return frozenset()

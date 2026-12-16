@@ -9,7 +9,10 @@ form from ``math_templates.nan_extremum_expr``.  The extrema of one
 expression are a chain too: the maxima and minima of a register program
 (``helion.runtime.cute.register_tensor``) compare int32 through the same
 keys.  ``torch.fmax`` / ``torch.fmin`` keep their signed form: the sorting
-network of a top-k is made of them."""
+network of a top-k is made of them.  The elementwise chains that stay wrong
+(KNOWN_GAPS.md, ptxas-signed-extrema-chains) are kept out of the sorts and
+bounded gathers that a tile's index, a squeeze or inline assembly make
+provable (the tests from ``test_sort_of_random_samples_compiles`` on)."""
 
 from __future__ import annotations
 
@@ -19,16 +22,21 @@ import itertools
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
 import helion
+from helion import exc
+from helion._compiler.cute.dtypes import cute_cast_text
+from helion._compiler.cute.handler_ops import kernel_has_signed_integer_extrema
 from helion._compiler.cute.lane_loops.markers import _combine_expr
 from helion._compiler.cute.lane_loops.markers import _LaneReduceMarker
 from helion._compiler.cute.math_templates import nan_extremum_expr
 from helion._compiler.cute.resident_sequence import _combine as sequence_combine
+from helion._compiler.device_ir import DeviceIR
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.integer_extremum_kernels import LOOPED
@@ -36,6 +44,11 @@ from helion._testing.integer_extremum_kernels import NESTED
 from helion._testing.integer_extremum_kernels import ONE_WARP
 from helion._testing.integer_extremum_kernels import SEQUENCE
 from helion._testing.integer_extremum_kernels import SEQUENCE_FOUR_WARPS
+from helion._testing.integer_extremum_kernels import bool_extrema
+from helion._testing.integer_extremum_kernels import clamp_rows_by_a_number
+from helion._testing.integer_extremum_kernels import clamps_by_numbers_and_tensors
+from helion._testing.integer_extremum_kernels import clamps_of_computed_values
+from helion._testing.integer_extremum_kernels import register_bool_extrema
 from helion._testing.integer_extremum_kernels import register_maxima_of_negated
 from helion._testing.integer_extremum_kernels import register_minima_of_negated
 from helion._testing.integer_extremum_kernels import row_argmin_of_negated
@@ -518,3 +531,436 @@ def test_a_register_program_takes_an_int32_extremum_over_unsigned_keys(
     for plain in (emitted(cutlass.Int64), emitted(cutlass.Int32, False)):
         assert plain.count(f"arith.{op}si") == 1 and "arith.xori" not in plain
     assert torch.cuda.is_initialized() == initialized
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", cute_rng_stream="word0"
+)
+def _random_order(seeds: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    # A random permutation per column: the sorted dim leads and the tile is
+    # the last dim, as in the kernel Inductor fuses for a batch shuffle.
+    count, columns = order.shape
+    for column in hl.tile(columns):
+        sample = hl.rand([count, column], seed=seeds[0])
+        _, index = torch.sort(sample.permute(1, 0), dim=-1)
+        order[:, column] = index.permute(1, 0).to(order.dtype)
+    return order
+
+
+def test_sort_of_random_samples_compiles() -> None:
+    """``hl.rand`` samples sort: their Philox products are pure inline
+    assembly over the tile's index, and the select ``hl.rand`` takes of its
+    words is no extremum to the gate that the tests below hold."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _random_order,
+            (torch.empty(1, dtype=torch.int64), torch.empty((4, 6), dtype=torch.int16)),
+        )
+        source = bound.to_code(bound.config_spec.default_config())
+    assert "fragment_topk_previous_rank" in source
+    assert "mul.hi.u32" in source
+    assert "sort_rank" not in source
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _extremum_beside_computed_keys(
+    x: torch.Tensor,
+    values: torch.Tensor,
+    indices: torch.Tensor,
+    other: torch.Tensor,
+    steps: int,
+    form: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sorts int32 keys that read the tile's index, pass a squeeze or come
+    out of inline assembly, in a kernel that takes a signed-integer extremum:
+    ``form`` says where."""
+    for row in hl.tile(values.size(0)):
+        lane = hl.arange(values.size(1))[None, :]
+        v = x[row, :]
+        if form == "of_the_index":
+            t = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            keys = torch.maximum(torch.maximum(-t, -(t * 2)), -(t + 1))
+        elif form == "before_the_index":
+            a, b, c = -v, -(v * 2), -(v + 1)
+            first = torch.where(a > b, a, b)
+            chain = torch.where(first > c, first, c)
+            keys = chain + row.index[:, None].to(torch.int32)
+        elif form == "before_a_squeeze":
+            chain = torch.maximum(torch.maximum(-v, -(v * 2)), -(v + 1))
+            keys = chain[:, :, None].squeeze(-1)
+        elif form == "select_of_copies":
+            t = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            a, b = -t, -(t * 2)
+            keys = torch.where(a > b, a.clone(), b)
+        elif form == "select_like_the_one_of_rand":
+            wide = (row.index[:, None] * 7 + lane * 5).to(torch.int64)
+            scaled = torch.sub(-wide, 1, alpha=2)
+            keys = torch.where(wide < 0, scaled, wide).to(torch.int32)
+        elif form == "of_inline_assembly":
+            keys = hl.inline_asm_elementwise(
+                "add.s32 $0, $1, $2;",
+                "=r,r,r",
+                [torch.maximum(-v, -(v * 2)), v],
+                dtype=torch.int32,
+                is_pure=True,
+                pack=1,
+            )
+        elif form == "fmax_in_a_store":
+            keys = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            other[row, :] = torch.fmax(-v, -(v * 2))
+        else:
+            keys = (row.index[:, None] * 7 + lane * 5).to(torch.int32)
+            best = v
+            for _step in range(steps):
+                best = torch.maximum(best, -best)
+            other[row, :] = best
+        value, index = torch.sort(keys, dim=-1)
+        values[row, :] = value
+        indices[row, :] = index
+    return values, indices
+
+
+_GATE = "helion._compiler.cute.fragment_context.kernel_has_signed_integer_extrema"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "of_the_index",
+        "before_the_index",
+        "before_a_squeeze",
+        "select_of_copies",
+        "select_like_the_one_of_rand",
+        "of_inline_assembly",
+        "fmax_in_a_store",
+        "in_a_loop",
+    ],
+)
+def test_computed_keys_add_no_sort_to_a_kernel_with_an_integer_extremum(
+    form: str,
+) -> None:
+    """Keys that read a tile's index, pass a squeeze or come out of inline
+    assembly have a provable length only in a kernel that takes no
+    signed-integer extremum.  Chains of such extrema that the backend does
+    not key return wrong elements (KNOWN_GAPS.md,
+    ptxas-signed-extrema-chains), and these keys add no sort to a kernel that
+    can hold one, wherever the extremum is: taken of the index, taken before
+    the index or the squeeze joins the keys, written as a select of copies,
+    as the select ``hl.rand`` takes but for the ``alpha`` of its subtraction
+    (the kernels of that one sort:
+    ``test_sort_of_random_samples_compiles``), as an operand of the
+    assembly, as a ``torch.fmax`` in another statement, or in a loop's body.
+    Each form is a rank sort once the gate is off: the refusal is the gate's."""
+    x = torch.zeros((5, 8), dtype=torch.int32)
+    arguments = (
+        x,
+        torch.zeros_like(x),
+        torch.zeros((5, 8), dtype=torch.int64),
+        torch.zeros_like(x),
+        2,
+        form,
+    )
+    with cpu_render_target():
+        bound = cpu_bind(_extremum_beside_computed_keys, arguments)
+        with pytest.raises(exc.BackendUnsupported, match="torch.sort input"):
+            bound.to_code(bound.config_spec.default_config())
+        with patch(_GATE, return_value=False):
+            ungated = cpu_bind(_extremum_beside_computed_keys, arguments)
+            source = ungated.to_code(ungated.config_spec.default_config())
+    assert "fragment_topk_previous_rank" in source
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _extremum_beside_computed_gather(
+    x: torch.Tensor, steps: int, form: hl.constexpr
+) -> torch.Tensor:
+    """Gathers within int32 rows, in a kernel that takes a signed-integer
+    extremum.  ``form`` says which operand reads the tile's index."""
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        lane = hl.arange(x.size(1))[None, :]
+        v = x[row, :]
+        index = v.to(torch.int64) % x.size(1)
+        if form == "loaded":
+            out[row, :] = torch.gather(torch.maximum(-v, -(v * 2)), -1, index)
+        elif form == "source_of_the_index":
+            t = (row.index[:, None] * 7 + lane * 5).to(x.dtype)
+            out[row, :] = torch.gather(torch.maximum(-t, -(t * 2)), -1, index)
+        elif form == "index_of_the_index":
+            t = (row.index[:, None] * 7 + lane * 5).to(x.dtype)
+            computed = (t % x.size(1)).to(torch.int64)
+            out[row, :] = torch.gather(torch.maximum(-v, -(v * 2)), -1, computed)
+        else:
+            t = (row.index[:, None] * 7 + lane * 5).to(x.dtype)
+            left = v
+            for _step in range(steps):
+                left = torch.maximum(-t, -(t * 2)) + left
+                left = torch.gather(left, -1, left.to(torch.int64) % x.size(1))
+            out[row, :] = left
+    return out
+
+
+@pytest.mark.parametrize(
+    "form", ["loaded", "source_of_the_index", "index_of_the_index", "in_a_loop"]
+)
+def test_computed_operands_add_no_gather_to_a_kernel_with_an_integer_extremum(
+    form: str,
+) -> None:
+    """An operand that reads the tile's index has provable extents only in a
+    kernel that takes no signed-integer extremum.  A gather of loaded rows
+    that take one stays a bounded-gather root; one with the tile's index in
+    its source, in its index beside an extremum in its source, or in a loop's
+    body with the extremum, is a root only once the gate is off."""
+    x = torch.zeros((7, 8), dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(_extremum_beside_computed_gather, (x, 2, form))
+        roots = bound.config_spec.cute_fragment_bounded_gather_root_ids
+        assert bool(roots) == (form == "loaded")
+        with patch(_GATE, return_value=False):
+            ungated = cpu_bind(_extremum_beside_computed_gather, (x, 2, form))
+            assert ungated.config_spec.cute_fragment_bounded_gather_root_ids
+
+
+def test_a_kernel_that_is_being_lowered_counts_as_one_with_an_extremum() -> None:
+    """While ``lower_to_device_ir`` runs, the kernel's graphs may still grow
+    an extremum, and its host function has no device IR to read: computed
+    rows get no length then."""
+    node = torch.fx.Graph().placeholder("x")
+    with DeviceIR():
+        assert kernel_has_signed_integer_extrema(node)
+
+
+def test_the_extrema_of_two_bools_are_their_disjunction_and_conjunction() -> None:
+    """A ``cutlass.Boolean`` is one bit, which the DSL's extremum compares
+    as a signed number: True is below False, and ``cute.math.max`` of two
+    bools returned their conjunction.  ``torch.maximum``, ``torch.fmax`` and
+    a clamp from below are an or instead, the three minima an and."""
+    x = torch.empty(72, dtype=torch.bool)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(bool_extrema, (x, x))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "cute.math.max(" not in code and "cute.math.min(" not in code
+    operand = r"cutlass\.Boolean\(\w+\)"
+    assert len(re.findall(rf"= {operand} \| {operand}$", code, re.MULTILINE)) == 3
+    assert len(re.findall(rf"= {operand} & {operand}$", code, re.MULTILINE)) == 3
+
+
+def test_a_register_region_reads_its_bool_inputs_as_booleans() -> None:
+    """A bool tensor is bytes behind a ``Uint8`` pointer.  The register
+    region copied the raw byte into its ``cutlass.Boolean`` register tensor,
+    which the DSL refuses (``Type mismatch, store Int8 (-> Int8) to Tensor
+    with element type Boolean``); each of the three loads compares the byte
+    against zero, and the region's extrema are an and and an or."""
+    rows = torch.empty(16, 4, 8, dtype=torch.bool)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(register_bool_extrema, (rows, rows, rows))
+        code = bound.to_code(bound.config_spec.default_config())
+    # Three inputs and the result.
+    assert code.count("cute.make_rmem_tensor(8, cutlass.Boolean)") == 4
+    loads = re.findall(
+        r"^\s*register_input\w*\[\w+\] = (\w+)\[.*\] != cutlass\.Uint8\(0\)$",
+        code,
+        re.MULTILINE,
+    )
+    assert sorted(loads) == ["a", "b", "c"]
+    assert "cute.math.max(" not in code and "cute.math.min(" not in code
+    operand = r"cutlass\.Boolean\(\w+\)"
+    assert len(re.findall(rf"= {operand} & {operand}$", code, re.MULTILINE)) == 8
+    assert len(re.findall(rf"= {operand} \| {operand}$", code, re.MULTILINE)) == 8
+
+
+# A conversion to uint64 (through Int64: ``dtypes.cute_cast_text``), and
+# the two extrema of a clamp of uint64 elements by a number: the unsigned
+# one, and the one taken in Int64 and converted back.
+_UINT64 = r"cutlass\.Uint64\(cutlass\.Int64\((\w+)\)\)"
+_UNSIGNED_EXTREMUM = (
+    rf"cute\.math\.(max|min)\({_UINT64}, {_UINT64}, propagate_nan=True\)"
+)
+_SIGNED_EXTREMUM = (
+    r"cutlass\.Uint64\(cutlass\.Int64\(cute\.math\.(max|min)\("
+    r"cutlass\.Int64\((\w+)\), cutlass\.Int64\((\w+)\), propagate_nan=True\)\)\)"
+)
+# A run-time number selects between them by its sign.
+_SELECTED_EXTREMUM = (
+    rf"{_SIGNED_EXTREMUM} if cutlass\.Int64\((\w+)\) < 0 else {_UNSIGNED_EXTREMUM}"
+)
+
+
+def _clamps_code(dtype: torch.dtype) -> str:
+    """The code of the clamps of ``dtype`` elements by numbers and by a
+    tensor (``clamps_by_numbers_and_tensors``)."""
+    with cpu_render_target():
+        elements = torch.empty(64, dtype=dtype)
+        bounds = torch.empty(4, dtype=torch.int64)
+        arguments = (elements, bounds, -5, 1000)
+        bound = cpu_bind(clamps_by_numbers_and_tensors, arguments)
+        return bound.to_code(bound.config_spec.default_config())
+
+
+def _selected_extrema(code: str) -> list[str]:
+    """The kinds of the extrema of ``code`` that a run-time number selects
+    by its sign, after checking each one: both extrema are of the same kind
+    and operands, and the number tested is the one compared."""
+    kinds = []
+    for assigned in re.findall(r"^\s+v_\d+ = (.*)$", code, re.MULTILINE):
+        selected = re.fullmatch(_SELECTED_EXTREMUM, assigned)
+        if selected is None:
+            continue
+        signed, elements, number, tested, unsigned, same, again = selected.groups()
+        assert signed == unsigned
+        assert elements == same
+        assert number == tested == again
+        kinds.append(signed)
+    return kinds
+
+
+def test_a_clamp_of_uint64_elements_by_a_number_compares_by_its_sign() -> None:
+    """Eager compares the number of a clamp as the number it is.  One that
+    is not below zero is a uint64 value, and the unsigned extremum with it
+    is right for every element.  One below zero keeps the Int64 comparison
+    that the clamp had while a uint64 element was a signed register, which
+    leaves the elements below 2**63, as eager does (an unsigned comparison
+    with the converted number, 2**64 - 5 for -5, would replace every one of
+    them; ``KNOWN_GAPS.md``, ``clamp-bound-not-a-python-integer``, has the
+    elements it gets wrong).  A literal picks its extremum where the kernel
+    is generated; a run-time number selects in the kernel.  A bound that is
+    a tensor is another node: eager converts it, and it is compared
+    unsigned."""
+    code = _clamps_code(torch.uint64)
+    assigned = re.findall(r"^\s+v_\d+ = (.*)$", code, re.MULTILINE)
+    # clamp_min, clamp_max and clamp by the run-time numbers.
+    assert _selected_extrema(code) == ["max", "min", "max", "min"]
+    assert code.count(" = cutlass.Uint64(cutlass.Int64(low))\n") == 2
+    assert code.count(" = cutlass.Uint64(cutlass.Int64(high))\n") == 2
+    # clamp_min and clamp by the literal -5.
+    signed = [re.fullmatch(_SIGNED_EXTREMUM, text) for text in assigned]
+    assert [match.group(1) for match in signed if match] == ["max", "max"]
+    # clamp by the literal 1000; then the tensor bound of clamp_min, maximum
+    # and clamp_max.
+    unsigned = [re.fullmatch(_UNSIGNED_EXTREMUM, text) for text in assigned]
+    kinds = [match.group(1) for match in unsigned if match]
+    assert kinds == ["min", "max", "max", "min"]
+    assert code.count(" = -5\n") == 2 and code.count(" = 1000\n") == 1
+    assert code.count(" = cutlass.Uint64(cutlass.Int64(bound))\n") == 3
+    # The rows of a [2, 4, 4] tensor under hl.grid are a computed fragment,
+    # which has a lowering of its own: the same extremum.
+    with cpu_render_target():
+        rows = torch.empty(2, 4, 4, dtype=torch.uint64)
+        bound = cpu_bind(clamp_rows_by_a_number, (rows, -5))
+        fragment = bound.to_code(bound.config_spec.default_config())
+    assert _selected_extrema(fragment) == ["max"]
+
+
+def test_a_signed_value_of_the_loop_is_converted_to_uint64_through_int64() -> None:
+    """``tile.begin - 5`` is an Int32 in the kernel, -5 in the first tile.
+    The DSL widens by the signedness of the type it converts to, so
+    ``cutlass.Uint64`` of it is 4294967291; through ``cutlass.Int64`` it is
+    the 64 bits of -5, as torch converts a signed number and as the
+    conversion was while a uint64 value was an ``Int64``: where a clamp
+    takes it for its bound, which then is a number below zero in the tiles
+    where it is one, and where a select takes it for a value.  The clamps
+    by the numbers that are not below zero, zero among them, and of the
+    values of other extrema are unsigned."""
+    with cpu_render_target():
+        elements = torch.empty(32, dtype=torch.uint64)
+        bound = cpu_bind(clamps_of_computed_values, (elements, elements.clone(), 9))
+        code = bound.to_code(bound.config_spec.default_config())
+    numbers = re.findall(r"^\s+(\w+) = -5 \+ tile_begin_0$", code, re.MULTILINE)
+    converted = re.findall(rf"^\s+(\w+) = {_UINT64}$", code, re.MULTILINE)
+    of_the_loop = [target for target, source in converted if source in numbers]
+    assert len(of_the_loop) == 3
+    assert [target.startswith("scalar_tensor") for target in of_the_loop] == [
+        False,
+        False,
+        True,
+    ]
+    # The clamps by the argument and, twice, by the number of the loop.
+    assert _selected_extrema(code) == ["min", "max", "max"]
+    for target in of_the_loop[:2]:
+        assert f"if cutlass.Int64({target}) < 0 else" in code
+    assigned = re.findall(r"^\s+v_\d+ = (.*)$", code, re.MULTILINE)
+    # No number of the trace is below zero.
+    assert not [text for text in assigned if re.fullmatch(_SIGNED_EXTREMUM, text)]
+    # The maximum and its clamp by 5, the minimum and its clamp by 3, the
+    # clamps by 7 and by 0.
+    unsigned = [re.fullmatch(_UNSIGNED_EXTREMUM, text) for text in assigned]
+    kinds = [match.group(1) for match in unsigned if match]
+    assert kinds == ["max", "min", "min", "max", "min", "max"]
+    assert cute_cast_text("value", "cutlass.Uint64") == (
+        "cutlass.Uint64(cutlass.Int64(value))"
+    )
+    assert cute_cast_text("value", "cutlass.Uint32") == "cutlass.Uint32(value)"
+
+
+@pytest.mark.parametrize("cutlass_name", ["Uint32", "Uint8", "Int64"])
+def test_a_clamp_of_other_elements_by_a_number_is_lowered_as_before(
+    cutlass_name: str,
+) -> None:
+    """Only uint64 elements changed their register type.  A clamp of uint32
+    or uint8 elements by a number converts the number and compares
+    unsigned, and one of int64 elements compares as it did: no extremum is
+    taken in another type than the elements'."""
+    dtype = getattr(torch, cutlass_name.lower())
+    code = _clamps_code(dtype)
+    assert not re.findall(_SIGNED_EXTREMUM, code, re.MULTILINE)
+    extremum = (
+        rf" = cute\.math\.(?:max|min)\(cutlass\.{cutlass_name}\(\w+\), "
+        rf"cutlass\.{cutlass_name}\(\w+\), propagate_nan=True\)$"
+    )
+    assert len(re.findall(extremum, code, re.MULTILINE)) == 10
+    if dtype is torch.uint8:
+        # -5 and 1000 in eight bits.
+        assert code.count(" = cutlass.Uint8(251)\n") == 2
+        assert code.count(" = cutlass.Uint8(232)\n") == 1
+    else:
+        assert code.count(" = -5\n") == 2 and code.count(" = 1000\n") == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _clamp_by_an_integer_taken_at_a_hint(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    block_size = hl.register_block_size(x.size(0))
+    high = min(block_size - 3, 3) * 128 - 128
+    for tile in hl.tile(x.size(0), block_size=block_size):
+        out[tile] = torch.clamp_max(x[tile], high)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _clamp_by_an_element_of_a_comprehension(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=32):
+        high = [tile.begin * 3 for j in (0,)][0]  # noqa: RUF015
+        out[tile] = torch.clamp_max(x[tile], high)
+    return out
+
+
+def _uint8_clamp_bound(kernel: Kernel[Any]) -> str:
+    """What the kernel's clamp of uint8 elements takes for its bound: the
+    text assigned to the second operand of its one extremum."""
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (torch.empty(32, dtype=torch.uint8),))
+        code = bound.to_code(bound.config_spec.default_config())
+    (name,) = re.findall(
+        r" = cute\.math\.min\(cutlass\.Uint8\(load\), cutlass\.Uint8\((\w+)\), ", code
+    )
+    (assigned,) = re.findall(rf"^\s+{name} = (.*)$", code, re.MULTILINE)
+    return assigned
+
+
+def test_a_uint8_clamp_by_an_integer_taken_at_a_hint_keeps_its_constant() -> None:
+    """Tracing evaluates the host statement's ``min(block_size - 3, 3)`` at
+    the hint of the block size, 32, and hands the clamp the Python integer
+    256 (``KNOWN_GAPS.md``, ``python-number-taken-at-a-hint``).  Converted,
+    that is 0 in eight bits, the bound that the kernel has at a block size
+    of 4: the constant stays as it was."""
+    bound = _uint8_clamp_bound(_clamp_by_an_integer_taken_at_a_hint)
+    assert bound == "cutlass.Uint8(0)"
+
+
+def test_a_uint8_clamp_by_an_element_of_a_comprehension_takes_the_runs_number() -> None:
+    """An element of a comprehension over a loop value is the run's number,
+    not the hint's: the clamp converts it as it converts ``tile.begin * 3``
+    written in the loop, with no constant."""
+    bound = _uint8_clamp_bound(_clamp_by_an_element_of_a_comprehension)
+    assert re.fullmatch(r"cutlass\.Uint8\([a-z_]\w*\)", bound)
