@@ -1029,7 +1029,9 @@ def _stub_export_cache(
             wide_empty_grid=False,
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
-            without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
+            without_per_call_facts=lambda *, static_aot=False, keeps_host_function=False: (
+                contextlib.nullcontext()
+            ),
         ),
         kernel=helion.kernel(namespace["demo"], static_shapes=static),
         _normalized_config_copy=lambda config: config,
@@ -1975,7 +1977,9 @@ def test_dynamic_standalone_still_accepts_pointer_config(tmp_path: Path) -> None
             wide_empty_grid=False,
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
-            without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
+            without_per_call_facts=lambda *, static_aot=False, keeps_host_function=False: (
+                contextlib.nullcontext()
+            ),
         ),
         kernel=SimpleNamespace(
             name="demo",
@@ -2124,7 +2128,9 @@ def _bind_static_export_inputs(cache: AOTAutotuneCache, *args: object) -> None:
         cache.kernel.env = SimpleNamespace(
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
-            without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
+            without_per_call_facts=lambda *, static_aot=False, keeps_host_function=False: (
+                contextlib.nullcontext()
+            ),
         )
         cache.kernel.host_function = None
     kernel = cache.kernel.kernel
@@ -4188,13 +4194,17 @@ def test_a_standalone_module_is_generated_without_per_call_facts(
     # The standalone module selects a config, or under static shapes a
     # variant, by the arguments' metadata and holds no cache key: its code is
     # generated inside the binding's ``without_per_call_facts()``, as the
-    # code of a dependency-free export is.
+    # code of a dependency-free export is.  Its dispatcher calls each
+    # variant's generated host function, which runs the host code's asserts.
     inside: list[int] = []
     depth = [0]
 
     @contextlib.contextmanager
-    def without_per_call_facts(*, static_aot: bool = False) -> Iterator[None]:
+    def without_per_call_facts(
+        *, static_aot: bool = False, keeps_host_function: bool = False
+    ) -> Iterator[None]:
         assert static_aot is static
+        assert keeps_host_function
         depth[0] += 1
         try:
             yield

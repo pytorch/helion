@@ -407,6 +407,90 @@ def _stores_a_new_tensor_each_iteration(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _stores_the_halves_of_its_rows(x: torch.Tensor) -> torch.Tensor:
+    # The row's width is fixed; its count and strides are not.
+    hl.specialize(x.size(1))
+    for tile_m in hl.tile(x.size(0)):
+        half = hl.arange(64)
+        x[tile_m, half] = x.new_ones([tile_m, 64])
+        x[tile_m, half + 64] = x.new_zeros([tile_m, 64])
+    return x
+
+
+def _stores_the_halves_of_its_contiguous_rows(x: torch.Tensor) -> torch.Tensor:
+    assert x.is_contiguous()
+    hl.specialize(x.size(1))
+    for tile_m in hl.tile(x.size(0)):
+        half = hl.arange(64)
+        x[tile_m, half] = x.new_ones([tile_m, 64])
+        x[tile_m, half + 64] = x.new_zeros([tile_m, 64])
+    return x
+
+
+def _asserts_contiguity_after_its_loop(x: torch.Tensor) -> torch.Tensor:
+    hl.specialize(x.size(1))
+    for tile_m in hl.tile(x.size(0)):
+        half = hl.arange(64)
+        x[tile_m, half] = x.new_ones([tile_m, 64])
+        x[tile_m, half + 64] = x.new_zeros([tile_m, 64])
+    # Runs after the device code.
+    assert x.is_contiguous()
+    return x
+
+
+_lay_out_by_strides = torch.as_strided
+
+# An operator whose implementations lay a view of its input out by strides,
+# which the host code's text does not show.
+_ROWS_LIBRARY = torch.library.Library("helion_barrier_hazards", "FRAGMENT")
+_ROWS_LIBRARY.define("rows(Tensor(a) x) -> Tensor(a)")
+
+
+def _rows_by_strides(x: torch.Tensor) -> torch.Tensor:
+    return x.as_strided((x.size(0), 128), (128, 1))
+
+
+_ROWS_LIBRARY.impl("rows", _rows_by_strides, "CompositeExplicitAutograd")
+torch.library.register_fake("helion_barrier_hazards::rows", _rows_by_strides)
+
+
+def _lays_out_a_view_by_strides_beside_its_assert(x: torch.Tensor) -> torch.Tensor:
+    assert x.is_contiguous()
+    hl.specialize(x.size(1))
+    # An alias the host code's text does not name.
+    rows = _lay_out_by_strides(x, (x.size(0), 128), (128, 1))
+    for tile_m in hl.tile(rows.size(0)):
+        half = hl.arange(64)
+        rows[tile_m, half] = rows.new_ones([tile_m, 64])
+        rows[tile_m, half + 64] = rows.new_zeros([tile_m, 64])
+    return x
+
+
+def _lays_out_a_view_in_an_operator_beside_its_assert(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    assert x.is_contiguous()
+    hl.specialize(x.size(1))
+    rows = torch.ops.helion_barrier_hazards.rows(x)
+    for tile_m in hl.tile(rows.size(0)):
+        half = hl.arange(64)
+        rows[tile_m, half] = rows.new_ones([tile_m, 64])
+        rows[tile_m, half + 64] = rows.new_zeros([tile_m, 64])
+    return x
+
+
+def _reads_a_stride_beside_its_assert(x: torch.Tensor) -> torch.Tensor:
+    assert x.is_contiguous()
+    # A stride of a dimension that may have one element is any.
+    assert x.stride(1) == 1
+    hl.specialize(x.size(1))
+    for tile_m in hl.tile(x.size(0)):
+        half = hl.arange(64)
+        x[tile_m, half] = x.new_ones([tile_m, 64])
+        x[tile_m, half + 64] = x.new_zeros([tile_m, 64])
+    return x
+
+
 def _stores_its_head_blocks_each_iteration(
     x: torch.Tensor, y: torch.Tensor
 ) -> torch.Tensor:
@@ -1460,6 +1544,58 @@ def test_an_allocation_under_dynamic_shapes_takes_no_barrier() -> None:
             (torch.randn(32, 128),),
         )
         assert _BARRIER not in bound.to_code(helion.Config(block_sizes=[1, 16]))
+
+
+@skipUnlessTritonBarriers
+def test_a_host_assert_of_contiguity_proves_the_layout() -> None:
+    # Under dynamic shapes the key leaves strides open: a row-strided view's
+    # rows may overlap, so the halves of a row are not provably apart.  Every
+    # call reaches the device code past the host code's assert, which fixes
+    # the strides as the contiguous strides of the sizes; no key is added.
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(
+                _stores_the_halves_of_its_contiguous_rows, static_shapes=False
+            ),
+            (torch.randn(32, 128),),
+        )
+        assert [s.local_name for s in bound.env.asserted_contiguity_used] == ["x"]
+        # The specialized width alone.
+        assert [
+            extra((torch.randn(8, 128),)) for extra in bound._specialize_extra()
+        ] == [128]
+        assert bound.reads_inductor_call_facts
+        config = helion.Config(block_sizes=[1])
+        assert _BARRIER not in bound.to_code(config)
+        # An ahead-of-time export calls the generated host function.
+        with bound.env.without_per_call_facts(keeps_host_function=True):
+            assert _BARRIER not in bound.to_code(config)
+        # Inductor's render, or a dependency-free export, may bypass it.
+        with bound.env.without_per_call_facts():
+            assert _BARRIER in bound.to_code(config)
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize(
+    "fn",
+    [
+        # No assert, an assert that runs after the device code, and one beside
+        # a read of a stride or a layout by strides, through an alias or in an
+        # operator's implementation.
+        _stores_the_halves_of_its_rows,
+        _asserts_contiguity_after_its_loop,
+        _reads_a_stride_beside_its_assert,
+        _lays_out_a_view_by_strides_beside_its_assert,
+        _lays_out_a_view_in_an_operator_beside_its_assert,
+    ],
+)
+def test_a_layout_no_host_assert_proves_keeps_its_barrier(fn: object) -> None:
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(fn, static_shapes=False), (torch.randn(32, 128),)
+        )
+        assert not bound.env.asserted_contiguity_used
+        assert _BARRIER in bound.to_code(helion.Config(block_sizes=[1]))
 
 
 @skipUnlessTritonBarriers

@@ -807,9 +807,12 @@ class Backend(abc.ABC):
         """Whether the code generated for the kernel traced as ``device_ir``
         reads the facts of ``binds_inductor_call_facts``: every kernel of such
         a backend, and a kernel of another one whose lowering reads them
-        (``BoundKernel.reads_inductor_call_facts``).  Called with ``env``
-        active."""
-        return self.binds_inductor_call_facts
+        (``BoundKernel.reads_inductor_call_facts``), as a layout proof that
+        rests on the host code's asserts does
+        (``CompileEnvironment.layout_is_asserted_contiguous``): Inductor
+        launches the code from its graph, without the host function.  Called
+        with ``env`` active."""
+        return self.binds_inductor_call_facts or bool(env.asserted_contiguity_used)
 
     @property
     def isolates_unaligned_lowering_binds(self) -> bool:

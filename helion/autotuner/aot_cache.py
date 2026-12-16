@@ -1548,11 +1548,13 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 # of those facts (``export_runtime_guards``).
                 # It holds no cache key either, and is generated without the facts
                 # of one (``without_per_call_facts``).
+                # Its dispatcher calls each variant's generated host
+                # function, which runs the host code's asserts.
                 with (
                     self.kernel.env.without_storage_facts()
                     if policy is None
                     else contextlib.nullcontext(),
-                    self.kernel.env.without_per_call_facts(),
+                    self.kernel.env.without_per_call_facts(keeps_host_function=True),
                 ):
                     triton_codes.append(self.kernel.to_triton_code(config))
                 compiled_any = True
@@ -1967,7 +1969,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 self.kernel.env.without_storage_facts()
                 if policy is None
                 else contextlib.nullcontext(),
-                self.kernel.env.without_per_call_facts(static_aot=True),
+                self.kernel.env.without_per_call_facts(
+                    static_aot=True, keeps_host_function=True
+                ),
             ):
                 code = self.kernel.to_triton_code(config)
         except Exception as error:
