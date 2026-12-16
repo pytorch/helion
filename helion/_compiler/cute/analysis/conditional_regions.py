@@ -241,10 +241,12 @@ class _RegionProof:
             _require(phi.args == (lhs, rhs) and not phi.kwargs)
             _require(_same_metadata(phi, values[0]) and _same_metadata(phi, values[1]))
             self.branches.append(BranchJoin(call, index, phi, values[0], values[1]))
-        # Tracing returns branch-local assignments as well as names joined in
-        # the parent. Keep every such output explicit in the certificate. The
-        # exact call-user check above proves that none is extracted outside
-        # this branch; effect validation still owns the entire child graph.
+        # A branch's outputs that no join reads: tracing gives a branch no
+        # output for a name only it binds (WalkDeviceAST), but one bound only
+        # in the other branch's nested statements keeps its output. Keep every
+        # such output explicit in the certificate. The exact call-user check
+        # above proves that none is extracted outside this branch; effect
+        # validation still owns the entire child graph.
         for slots, region in zip(used, (true, false), strict=True):
             self.unjoined.extend(
                 UnjoinedBranchOutput(call, region.graph.graph_id, slot, value)

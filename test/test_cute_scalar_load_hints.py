@@ -650,6 +650,13 @@ def test_search_configs_open_the_hint_forms() -> None:
         # The flat layout holds neither knob, and the round trip is stable.
         assert not set(_BOTH) & set(spec._flat_fields())
         assert generation.flatten(decoded) == flat
+        # Configs read from Python can use a tuple for the same per-load values.
+        tuple_donor = helion.Config.from_dict(
+            decoded.config
+            | {"load_eviction_policies": tuple(decoded["load_eviction_policies"])}
+        )
+        transferred = generation.transfer_seed(tuple_donor)
+        assert transferred is not None and transferred[1] == decoded
         # A config without a policy decodes without either.
         plain = generation.unflatten(generation.flatten(policy_config(bound, ["", ""])))
         assert not set(_BOTH) & set(plain.config)
@@ -673,11 +680,20 @@ def test_overridden_policies_decide_the_forms() -> None:
             generation.flatten(policy_config(bound, policies))
             for policies in (["l1_l2_last", "last"], ["nc_l2_first", ""], ["", ""])
         ]
-        fixed = ConfigGeneration(spec, overrides={"load_eviction_policies": hinted})
-        candidates = [fixed.unflatten(list(flat)) for flat in flats]
+        candidates = []
+        for fixed_policies in (hinted, tuple(hinted)):
+            fixed = ConfigGeneration(
+                spec, overrides={"load_eviction_policies": fixed_policies}
+            )
+            candidates.extend(fixed.unflatten(list(flat)) for flat in flats)
+        transferred = []
         for decoded in candidates:
-            assert decoded.config["load_eviction_policies"] == hinted
+            assert list(decoded.config["load_eviction_policies"]) == hinted
             assert {key: decoded.config.get(key) for key in _BOTH} == _BOTH
+            # The next search may reuse the selected candidate without its pin.
+            pair = generation.transfer_seed(decoded)
+            assert pair is not None and pair[1]["load_eviction_policies"] == hinted
+            transferred.append(pair[1])
         # Overridden to no policy, a config carries no form.
         plain = ConfigGeneration(spec, overrides={"load_eviction_policies": ["", ""]})
         for flat in flats:
@@ -694,7 +710,7 @@ def test_overridden_policies_decide_the_forms() -> None:
             decoded = chosen.unflatten(list(flat))
             assert decoded.config["cute_scalar_load_hints"] is False
             assert decoded.config["cute_wide_packet_hints"] is True
-    (code,) = {bound.to_code(decoded) for decoded in candidates}
+    (code,) = {bound.to_code(decoded) for decoded in (*candidates, *transferred)}
     assert code.count("_cute_element_policy_load_if(") == 2
 
 

@@ -52,6 +52,53 @@ hardware instead of reusing another backend's explicit configs. See
 
    Configuration for reduction operations within loops.
 
+.. autoattribute:: Config.reduction_splits
+
+   ROCm Triton only. The number of programs (a power of two, 1 to 32768) that
+   split a row reduction, one entry for the reduction it applies to. Without
+   it, a kernel such as ``out[tile_m] = x[tile_m, :].sum(-1)`` gives each
+   program whole rows, so a few long rows run on a few compute units. With
+   ``reduction_splits=[S]`` the row is cut into chunks of about ``n / S``
+   elements (whole loop blocks for a looped reduction) and the launch grid
+   gets a second axis of a program per chunk (``S`` at most): each reduces
+   one chunk of the row and stores its partial result, in the reduction's
+   accumulator dtype (fp32 for fp16 and bf16 sums, int64 for integer sums),
+   into a workspace that the generated host code allocates; after the launch
+   the host code combines the partials with ``torch.sum``, ``torch.amax`` or
+   ``torch.amin`` and stores them into the output through the kernel's casts
+   (one more launch, and one more for each cast on the way to the output's
+   dtype). Float sums are rounded in another order, never from
+   half-precision partials; integer sums, max and min give the same values.
+
+   That host step costs time on every call, about 5.5 us of host time on an
+   MI350 host (the workspace's ``torch.empty`` and the ``torch.sum``). A
+   kernel called eagerly pays it in full, while CUDA and HIP graphs hide it:
+   an fp32 sum of ``[1, 131072]`` split 128 ways ran in 5.2 us graph-timed
+   against 9.6 us unsplit, but took 15.9 us a call eagerly against 10.2 us
+   unsplit.
+
+   It applies to a kernel with one root loop over one ``hl.tile`` (from 0,
+   unit step) and no other device loops, whose body loads tiles of rows of a
+   static length (``x[tile, :]`` of an ``[m, n]`` tensor among them, no extra
+   mask; ``static_shapes``, the default, makes it static), combines them
+   elementwise, reduces them once over the row with a sum, amax or amin, and
+   stores the result, through casts, into a 1-D output that the tile's range
+   covers (``out[tile] = ...``), with float or integer dtypes throughout.
+   Other kernels ignore it, as do kernels compiled into an Inductor graph
+   with a fused prologue or epilogue (there a persistent reduction rolls into
+   loops of the chunk the split gave each program, two elements at least),
+   and bindings whose extents or dtypes it cannot take (an output longer than
+   the tile's range, rows that broadcast a dim of 1). Defaults to no split
+   (``1``). The autotuner, which on ROCm ranks short kernels by graph replay
+   and so does not see the host step, offers splits only where an eager call
+   does not lose: rows that the kernel's loads read at least 2 MiB of
+   (``[1, 524288]`` fp32 broke even eagerly on MI350, longer rows gained),
+   and fewer than eight rows per compute unit, seeded with about two programs
+   per compute unit; for other rows it keeps ``1``. ``autotune_multi`` tunes
+   its shapes in the search space of the first one, so the first shape's rows
+   decide whether splits are tried for all of them. A config may set it for
+   shorter rows, for example for a kernel run under graphs.
+
 .. autoattribute:: Config.num_warps
 
    Number of warps (groups of 32 threads) per thread block. Higher values increase parallelism but may reduce occupancy.
@@ -119,7 +166,7 @@ settings between configurations.
 
 .. autoattribute:: Config.reduction_fusion
 
-   Fold multiple independent looped reductions that read the same operand into one loop with a single shared load. Trades global-memory bandwidth for register pressure, so it is autotuned.
+   Fold multiple independent looped reductions that read the same operand into one loop with a single shared load. On Metal, and on Triton in a kernel that sets ``fast_math``, it also folds a looped max and the sum of ``exp(x - max)`` over the same row (softmax, log_softmax, cross entropy) into one loop with an online softmax; Triton needs the setting as the online softmax's rescales can round a sum less accurately than the two loops. Trades global-memory bandwidth for register pressure and arithmetic, so it is autotuned.
 ```
 
 ### Execution and Indexing
@@ -186,6 +233,20 @@ settings between configurations.
       not read), and a config that rolls a reduction (``reduction_loops``) numbers the
       loads that the reduction's loop does not need ahead of the loop's.
 
+.. autoattribute:: Config.transposed_dot_loads
+
+   ROCm Triton only. Loads a 2-D tile whose one use is its transpose into
+   ``hl.dot`` (``hl.dot(k[i, tile_t, :].T, v)``) in the transposed order instead
+   of transposing the loaded tile, so Triton can copy it to shared memory and
+   read it back with transposing reads, which lets the loop pipeline it. It
+   applies to pointer loads of bf16 and fp16 tiles inside device loops, indexed
+   only by scalars, tiles and full slices, with no extra mask and no dim of size
+   or block size 1; other loads keep the transpose. Faster for some kernels and
+   schedules and slower for others (measured on MI350, gfx950, whose transposing
+   reads it relies on; other ROCm targets search it unmeasured), so the
+   autotuner searches it for kernels with such a load; a config without it
+   keeps the transpose (``False``).
+
 .. autoattribute:: Config.prefetch_indexing
 
    Form of each ``hl.prefetch``, in the same formats as ``indexing`` (a single string, or a
@@ -230,6 +291,26 @@ settings between configurations.
    - Forces store indexing to ``"tensor_descriptor"``
 
    See the :doc:`epilogue subtiling example </examples/epilogue_subtiling>` for usage patterns.
+
+.. autoattribute:: Config.flatten_dot_stores
+
+   AMD CDNA only (Triton backend). Store a multi-dimensional tile that holds
+   a matmul result as a flat 1-D tensor. This applies to stores with
+   ``"pointer"`` indexing whose value is a dot accumulator, possibly through
+   pointwise ops such as a cast or a bias add and carried out of the ``for``
+   loops that accumulate it; other stores (block pointers, tensor descriptors,
+   Inductor-fused epilogues, broadcast values, a dot result that a device
+   ``if`` takes from outside it, a tile that shares a dimension between
+   flattened loops, and a store whose ``extra_mask`` is not a tensor, such as
+   a Boolean ``hl.register_tunable``, or has a dimension that no tile indexes)
+   keep their form. Triton's AMD backend
+   otherwise stores such a tile straight from the MFMA register layout (8
+   bytes a lane per row with the 16x16 instructions); the flat store makes
+   it rearrange the tile through shared memory, so that each lane usually
+   writes 16 contiguous bytes of a contiguous output. It pairs well with the
+   ``".cs"`` store cache modifier, which then skips the write-back of the
+   output. The stored values are the same. Defaults to ``False``; the
+   autotuner searches it for kernels with such a store.
 ```
 
 ### Memory and Caching
@@ -237,16 +318,20 @@ settings between configurations.
 ```{eval-rst}
 .. autoattribute:: Config.load_eviction_policies
 
-   Eviction policies for load operations issued from device loops. Provide one policy
-   per ``hl.load`` site discovered in the kernel. Allowed values:
+   Eviction policies for loads issued from device loops. A single value applies
+   to every tunable load. A list supplies policies in tunable-load order.
 
    - ``""``: No eviction policy (omitted)
    - ``"first"``: Maps to Triton ``eviction_policy='evict_first'``
    - ``"last"``: Maps to Triton ``eviction_policy='evict_last'``
+   - CuTe also accepts ``"streaming"`` and ``"l1_l2_first"`` for evict-first
+     hints, ``"l2_last"`` and ``"l1_l2_last"`` for retention hints, and
+     ``"nc_l2_first"`` for eligible read-only loads. Each memory operation
+     uses the hints its hardware load form supports.
 
    Notes:
 
-   - The number of entries must match the number of load sites considered tunable by the kernel.
+   - With a shorter list, the remaining loads use their default policy.
    - An explicit ``eviction_policy=...`` argument passed to ``hl.load`` overrides this config.
 ```
 

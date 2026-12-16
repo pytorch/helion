@@ -52,6 +52,7 @@ _FORMER_SURFACE = frozenset(
     {
         "cute_matmul_family",
         "cute_warp_mma_warps",
+        "tcgen05_a_side_k_stats_cache",
         "tcgen05_a_source",
         "tcgen05_ab_stages",
         "tcgen05_ab_startup_prefill",

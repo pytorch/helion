@@ -4,11 +4,16 @@ Role: planner (the ``cute_cluster_n`` decision of a per-thread strategy).  ``Per
 strategy, before its first device loop, whether the knob applies
 (``CuteBackend.apply_lane_cluster_split``); when it does, the loop's single
 lane-looped axis divides its elements across ``cluster_n`` CTAs in addition
-to the CTA's own threads (``LaneLoopContext.cluster_n``) and the device
-function's ``cute_state.simt_cluster_n`` is set so the host-side call emits
-the extra grid dim and the cluster launch shape.  ``cluster_split_races`` is
+to the CTA's own threads (``PerThreadNDTileStrategy.lane_cluster_n``) and the
+device function's ``cute_state.simt_cluster_n`` is set so the host-side call
+emits the extra grid dim and the cluster launch shape.  The split is that
+strategy's alone: the loops of another strategy over the same block were not
+checked for it, and every CTA of the cluster runs them whole, which is what
+``cluster_split_races`` takes them to do.  ``cluster_split_races`` is
 the memory check this decision shares with the rolled-reduction split
-(``CuteLoopedReductionEmitter._maybe_apply_cute_rolled_cluster``).
+(``CuteLoopedReductionEmitter._maybe_apply_cute_rolled_cluster``), and
+``rolled_cluster_split_races`` asks it of a config at binding, for the seed
+heuristics that emit a rolled split only where the backend takes it.
 """
 
 from __future__ import annotations
@@ -19,11 +24,13 @@ from typing import TYPE_CHECKING
 import torch
 from torch.utils import _pytree as pytree
 
+from ... import exc
 from ...language import _tracing_ops
 from ...language.memory_ops import load
 from ...language.memory_ops import store
 from ...language.quantized_ops import load_bfloat16_x16_to_float16
 from ...language.quantized_ops import load_float4_e2m1fn_x16_to_float16
+from ...language.scan_ops import _associative_scan
 from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import WhileLoopGraphInfo
@@ -32,11 +39,18 @@ from ..device_ir import device_loop_bounds
 from ..device_ir_analysis import TENSOR_ROUTING_OPS
 from ..host_function import HostFunction
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
+from ..tile_strategy import DeviceLoopState
+from ..tile_strategy import PerThreadNDTileStrategy
 from .loop_nesting import constexpr_live_graph_ids
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Sequence
+
+    from ...runtime.config import Config
+    from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
     from ..inductor_lowering import CodegenState
-    from ..tile_strategy import PerThreadNDTileStrategy
     from ..tile_strategy import TileStrategy
 
 
@@ -69,6 +83,113 @@ def _while_varies(graph: torch.fx.Graph, block_id: int) -> bool:
     [output] = [node for node in graph.nodes if node.op == "output"]
     leaves = pytree.tree_leaves(output.args)
     return len(leaves) != 1 or _spans(_fake(leaves[0]), block_id)
+
+
+# Ops whose lowering reads a loaded operand from memory again, at other
+# positions of one dim than the element's own, with the positions of the
+# operand and of the dim among their arguments: the serial fallback of a scan
+# (``scan_ops._cute_codegen_serial_scan``, the only scan a split axis has),
+# the rank sort of ``torch.sort`` and ``torch.topk``
+# (``scan_ops.cute_rank_sort_lines``) and ``torch.gather``
+# (``aten_lowering.codegen_gather_cute``).
+_REREAD_OPS = {
+    _associative_scan: (1, 2),
+    torch.ops.aten.sort.default: (0, 1),
+    torch.ops.aten.sort.stable: (0, 1),
+    torch.ops.aten.topk.default: (0, 2),
+    torch.ops.aten.gather.default: (0, 1),
+}
+
+
+def _along(value: torch.Tensor, dim: object, block_id: int) -> bool:
+    """Whether dim ``dim`` of ``value`` is ``block_id``'s: the dim of that
+    block, or one no block owns that has the block's extent, which the
+    lowerings of ``_REREAD_OPS`` may take for the block
+    (``cute_reshape._resolve_dim_block_id``; they ask more of such a dim, so
+    this counts some they would not)."""
+    if not isinstance(dim, int) or not -value.ndim <= dim < value.ndim:
+        return False
+    env = CompileEnvironment.current()
+    size = value.shape[dim]
+    owner = env.get_block_id(size)
+    if owner is not None:
+        return owner == block_id
+    extent = env.block_sizes[block_id].size
+    return (
+        isinstance(size, (int, torch.SymInt))
+        and isinstance(extent, (int, torch.SymInt))
+        and env.known_equal(extent, size)
+    )
+
+
+def _rereads_stored_tile(strategy: TileStrategy, block_id: int) -> bool:
+    """Whether an op of ``_REREAD_OPS`` in the kernel's live graphs runs
+    along ``block_id`` over a load of memory the kernel stores to.
+
+    Such an op reads the tile from memory again in every CTA of a cluster
+    that splits ``block_id``, the peers' slices included, while the race
+    check counts its load as the CTA's own slice.  With the tile's tensor
+    stored through that mapping (``x[row, col] = hl.cumsum(x[row, col],
+    dim=1)``, or a store in an earlier loop of the strategy) a CTA reads
+    elements its peer may or may not have stored yet.
+
+    The answer is conservative: any store of the live graphs to memory the
+    load may share counts, wherever it stands, also one that cannot run in
+    the launch that runs the op (the other side of a runtime ``if``).
+    """
+    env = CompileEnvironment.current()
+    host = HostFunction.current()
+    graphs = strategy.fn.codegen.codegen_graphs
+    live = constexpr_live_graph_ids(host.device_ir, graphs, strategy.fn)
+    reread: list[torch.Tensor] = []
+    stored: list[torch.Tensor] = []
+    pending = [*host.device_ir.root_ids]
+    seen: set[int] = set()
+    while pending:
+        info = graphs[pending.pop()]
+        if info.graph_id in seen:
+            continue
+        seen.add(info.graph_id)
+        for node in info.graph.nodes:
+            pending.extend(
+                child
+                for child in control_flow_child_graph_ids(node)
+                if live is None or child in live
+            )
+            if node.op != "call_function":
+                continue
+            if node.target is store:
+                if isinstance(tensor := _fake(node.args[0]), torch.Tensor):
+                    stored.append(tensor)
+                continue
+            if node.target not in _REREAD_OPS:
+                continue
+            operand, dim = (
+                node.args[position] if position < len(node.args) else None
+                for position in _REREAD_OPS[node.target]
+            )
+            dim = node.kwargs.get("dim", -1) if dim is None else dim
+            sources = [
+                leaf
+                for leaf in pytree.tree_leaves(operand)
+                if isinstance(value := _fake(leaf), torch.Tensor)
+                and _along(value, dim, block_id)
+            ]
+            walked: set[torch.fx.Node] = set()
+            while sources:
+                source = sources.pop()
+                if source in walked:
+                    continue
+                walked.add(source)
+                if source.target is not load:
+                    sources.extend(source.all_input_nodes)
+                elif isinstance(tensor := _fake(source.args[0]), torch.Tensor):
+                    reread.append(tensor)
+    return any(
+        source.untyped_storage() is tensor.untyped_storage()
+        or not tensors_have_proven_disjoint_storage(env, source, tensor)
+        for source, tensor in itertools.product(reread, stored)
+    )
 
 
 def _overlaps_itself(tensor: torch.Tensor) -> bool:
@@ -104,11 +225,19 @@ _Access = tuple[torch.Tensor, bool, object]
 _PACKED_LOADS = (load_bfloat16_x16_to_float16, load_float4_e2m1fn_x16_to_float16)
 
 
-def _cluster_accesses(strategy: TileStrategy, block_id: int) -> list[_Access] | None:
-    """The loads and stores of the kernel's live graphs (CuTe emits only the
-    taken side of a branch whose test is a constant for the config:
-    ``loop_nesting.constexpr_live_graph_ids``), or None when the check cannot
-    tell which memory each CTA reaches: an access of memory no tensor names
+def _cluster_accesses(
+    graphs: Sequence[GraphInfo],
+    live: frozenset[int] | None,
+    splits: Callable[[ForLoopGraphInfo], bool],
+    block_id: int,
+) -> list[_Access] | None:
+    """The loads and stores of ``graphs``, the kernel's codegen graphs, in
+    its ``live`` ones (CuTe emits only the taken side of a branch whose test
+    is a constant for the config: ``loop_nesting.constexpr_live_graph_ids``,
+    None for all of them), or None when the check cannot tell which memory
+    each CTA reaches.  ``splits`` holds for the device loops of the split:
+    the ones its ``strategy`` emits, as the rest of this text calls them.
+    The check cannot tell for an access of memory no tensor names
     (a stack tensor's buffers may be any tensor's storage), a store to a
     tensor whose static sizes and strides let two indices name one element
     (``_overlaps_itself``: no element mapping of it is one-to-one), a call that
@@ -154,9 +283,6 @@ def _cluster_accesses(strategy: TileStrategy, block_id: int) -> list[_Access] | 
     """
     env = CompileEnvironment.current()
     host = HostFunction.current()
-    fn = strategy.fn
-    graphs = fn.codegen.codegen_graphs
-    live = constexpr_live_graph_ids(host.device_ir, graphs, fn)
     accesses: list[_Access] = []
     parents: dict[int, torch.fx.Node] = {}
     # The bounds of the split loop around each graph nested in it.
@@ -176,11 +302,7 @@ def _cluster_accesses(strategy: TileStrategy, block_id: int) -> list[_Access] | 
         if info.graph_id in seen:
             continue
         seen.add(info.graph_id)
-        if (
-            isinstance(info, ForLoopGraphInfo)
-            and fn.tile_strategy.block_id_to_strategy.get(tuple(info.block_ids))
-            is strategy
-        ):
+        if isinstance(info, ForLoopGraphInfo) and splits(info):
             bounds = device_loop_bounds(info, parents, block_id)
             # Rolled reductions and ``hl.tile`` loops carry their bounds.
             assert bounds is not None
@@ -343,7 +465,63 @@ def cluster_split_races(strategy: TileStrategy, block_id: int) -> bool:
     """
     if HostFunction.current().device_ir.has_atomic_ops():
         return True
-    accesses = _cluster_accesses(strategy, block_id)
+    fn = strategy.fn
+    graphs = fn.codegen.codegen_graphs
+    strategies = fn.tile_strategy.block_id_to_strategy
+    return _split_races(
+        graphs,
+        constexpr_live_graph_ids(HostFunction.current().device_ir, graphs, fn),
+        lambda info: strategies.get(tuple(info.block_ids)) is strategy,
+        block_id,
+    )
+
+
+def rolled_cluster_split_races(
+    device_ir: DeviceIR, config: Config, block_id: int
+) -> bool:
+    """``cluster_split_races`` for the reduction over ``block_id`` that
+    ``config`` rolls, asked at binding: a seed heuristic emits the split
+    only where this is False, and no tile strategy exists yet.
+
+    The answer is the one code generation gets for ``config``.  The graphs
+    are the config's codegen graphs.  The split's loops are the rolled loops
+    over ``block_id`` alone, which are the loops its reduction strategy
+    emits.  Two inputs are disjoint by the storage-span fact read off the
+    arguments the bound kernel's key is built from, the fact code generation
+    finds recorded (``allow_unbound``).  Which side of a branch the config
+    makes dead is the device function's to say, so a kernel with a branch
+    counts as racing.
+    """
+    host = device_ir.host_function
+    assert host is not None
+    assert block_id in device_ir._rolled_reduction_block_ids(config)
+    graphs = device_ir.config_codegen_graphs(config)
+    if device_ir.has_atomic_ops() or any(
+        info.graph.find_nodes(op="call_function", target=_tracing_ops._if)
+        for info in graphs
+    ):
+        return True
+    with host:
+        return _split_races(
+            graphs,
+            None,
+            lambda info: info.block_ids == [block_id],
+            block_id,
+            allow_unbound=True,
+        )
+
+
+def _split_races(
+    graphs: Sequence[GraphInfo],
+    live: frozenset[int] | None,
+    splits: Callable[[ForLoopGraphInfo], bool],
+    block_id: int,
+    *,
+    allow_unbound: bool = False,
+) -> bool:
+    """The rule of ``cluster_split_races`` on the accesses of ``graphs``
+    (``_cluster_accesses``), for a kernel without atomics."""
+    accesses = _cluster_accesses(graphs, live, splits, block_id)
     if accesses is None:
         return True
     env = CompileEnvironment.current()
@@ -356,7 +534,9 @@ def cluster_split_races(strategy: TileStrategy, block_id: int) -> bool:
         return storage
 
     for left, right in itertools.combinations(tensors, 2):
-        if not tensors_have_proven_disjoint_storage(env, tensors[left], tensors[right]):
+        if not tensors_have_proven_disjoint_storage(
+            env, tensors[left], tensors[right], allow_unbound=allow_unbound
+        ):
             parent[group(left)] = group(right)
     groups: dict[int, list[tuple[bool, object]]] = {}
     for tensor, is_store, key in accesses:
@@ -373,6 +553,25 @@ def cluster_split_races(strategy: TileStrategy, block_id: int) -> bool:
     return False
 
 
+def loop_cluster_n(loop: object, block_id: int) -> int | None:
+    """The thread-block-cluster width the loop state ``loop`` divides
+    ``block_id`` by (1 when its lane loop over the block is not split), or
+    None when ``loop`` is not a device loop of a per-thread strategy with a
+    lane loop over ``block_id``.
+
+    The split is the loop's strategy's
+    (``PerThreadNDTileStrategy.lane_cluster_n``): a loop of another strategy
+    over the same block is not divided, whichever of the two is emitted
+    first."""
+    if (
+        isinstance(loop, DeviceLoopState)
+        and block_id in loop.lane_loop_blocks
+        and isinstance(loop.strategy, PerThreadNDTileStrategy)
+    ):
+        return loop.strategy.lane_cluster_n(block_id)
+    return None
+
+
 def apply_cluster_split(
     strategy: PerThreadNDTileStrategy, env: CompileEnvironment, state: CodegenState
 ) -> None:
@@ -381,7 +580,9 @@ def apply_cluster_split(
     one tile covers the whole extent, no sibling axis on a thread dim, a
     warp-multiple thread count, a per-CTA slice that keeps a whole vec chunk
     per thread and no CTA race on a tensor the kernel writes
-    (``cluster_split_races``).
+    (``cluster_split_races``).  A split that all of these admit is refused
+    when a scan, a sort or a gather would read its tile again from a tensor
+    the kernel stores to (``_rereads_stored_tile``).
     """
     cl = strategy.fn.config.config.get("cute_cluster_n", 1)
     if not isinstance(cl, int) or cl <= 1:
@@ -438,5 +639,16 @@ def apply_cluster_split(
     # accesses.
     if cluster_split_races(strategy, block_id):
         return
-    strategy.lane_context(block_id).cluster_n = cl
+    if _rereads_stored_tile(strategy, block_id):
+        # Refused, not declined: without the split every thread walks
+        # ``cl`` times the elements, and an in-place scan that then takes
+        # the serial fallback across a thread's lanes reads what its earlier
+        # lanes stored (KNOWN_GAPS.md,
+        # cute-serial-scan-rereads-stored-source).
+        raise exc.BackendUnsupported(
+            "cute",
+            "cute_cluster_n > 1 would split a tile that a scan, a sort or a "
+            "gather reads again from a tensor the kernel stores to",
+        )
+    strategy._cute_cluster_n_by_block[block_id] = cl
     strategy.fn.cute_state.lanes.simt_cluster_n = cl

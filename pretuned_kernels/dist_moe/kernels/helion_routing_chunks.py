@@ -229,8 +229,8 @@ def place_chunks_with_layout(
     The tables are those of ``layout_chunks`` followed by ``place_chunks``. No
     CTA waits for another: each sums the snapshot's counts of the chunks in
     front of its own (the prefix of its rows) and of all chunks (the padded
-    boundaries of the experts), a count a thread, then ranks its 128 slots for
-    every local expert at once in one packed scan. The first chunk's CTA also
+    boundaries of the experts), a count a thread, then ranks its 128 slots in
+    one packed scan per group of up to eight local experts. The first chunk's CTA also
     writes the sizes, the boundaries, the receive counts and the status, and
     raises a bad status itself (a header mismatch, the receive capacity or an
     expert slab exceeded), so no device assertion has to follow this launch;
@@ -264,9 +264,21 @@ def place_chunks_with_layout(
         mine = (slot < slots) & (digit >= 0) & (digit < local)
         own = torch.clamp(digit, min=0, max=local - 1)
         # No expert has more than 128 rows in a chunk: eight bits a rank.
-        shift = own.to(torch.int64) * 8
-        ranked = torch.cumsum(mine.to(torch.int64) << shift, dim=0)
-        order = ((ranked >> shift) & 255).to(torch.int32)
+        if local <= 8:
+            shift = own.to(torch.int64) * 8
+            ranked = torch.cumsum(mine.to(torch.int64) << shift, dim=0)
+            order = ((ranked >> shift) & 255).to(torch.int32)
+        else:
+            # A chunk has 128 slots. Eight byte-sized counts fit in one
+            # rank scan; each slot takes its position from its expert's scan.
+            shift = (own % 8).to(torch.int64) * 8
+            order = hl.zeros([tile], dtype=torch.int32)
+            for word in hl.static_range((local + 7) // 8):
+                member = mine & (own // 8 == word)
+                ranked = torch.cumsum(member.to(torch.int64) << shift, dim=0)
+                order = torch.where(
+                    member, ((ranked >> shift) & 255).to(torch.int32), order
+                )
         start = hl.zeros([tile], dtype=torch.int32)
         prefix = hl.zeros([tile], dtype=torch.int32)
         physical = hl.zeros([tile], dtype=torch.int32) - 1
@@ -278,58 +290,60 @@ def place_chunks_with_layout(
             early = hl.zeros([tile], dtype=torch.int64)
             for stride in hl.static_range(strides):
                 chunk = lane + 128 * stride
-                for d in hl.static_range(min(per, local - group * per)):
-                    count = hl.load(
-                        counts,
-                        [chunk, rank * local + group * per + d],
-                        extra_mask=chunk < total,
-                    )
-                    word = count.to(torch.int64) << (d * bits)
-                    every = every + word
-                    early = early + torch.where(chunk < c.begin, word, 0)
+                for d in hl.static_range(min(per, local)):
+                    if group * per + d < local:
+                        count = hl.load(
+                            counts,
+                            [chunk, rank * local + group * per + d],
+                            extra_mask=chunk < total,
+                        )
+                        word = count.to(torch.int64) << (d * bits)
+                        every = every + word
+                        early = early + torch.where(chunk < c.begin, word, 0)
             arrived = torch.sum(every, dim=0)
             ahead = torch.sum(early, dim=0)
-            for d in hl.static_range(min(per, local - group * per)):
-                expert = group * per + d
-                n = ((arrived >> (d * bits)) & ((1 << bits) - 1)).to(torch.int32)
-                padded = ((n + 127) // 128) * 128
-                here = own == expert
-                start = torch.where(here, base, start)
-                prefix = torch.where(
-                    here,
-                    ((ahead >> (d * bits)) & ((1 << bits) - 1)).to(torch.int32),
-                    prefix,
-                )
-                most = torch.maximum(most, n)
-                if atom_rows is not None:
-                    # Each padded expert starts and ends on a 128-row boundary:
-                    # one entry is the physical first row of an entire atom.
-                    compact = atom * 128
-                    inside = (compact >= base) & (compact < base + padded)
-                    physical = torch.where(
-                        inside, expert * rows + compact - base, physical
+            for d in hl.static_range(min(per, local)):
+                if group * per + d < local:
+                    expert = group * per + d
+                    n = ((arrived >> (d * bits)) & ((1 << bits) - 1)).to(torch.int32)
+                    padded = ((n + 127) // 128) * 128
+                    here = own == expert
+                    start = torch.where(here, base, start)
+                    prefix = torch.where(
+                        here,
+                        ((ahead >> (d * bits)) & ((1 << bits) - 1)).to(torch.int32),
+                        prefix,
                     )
-                if c.begin == 0:
-                    hl.store(
-                        sizes,
-                        [lane * 0 + expert],
-                        padded.expand_as(lane),
-                        extra_mask=lane == 0,
-                    )
-                    hl.store(
-                        edges,
-                        [lane * 0 + expert + 1],
-                        (base + padded).to(torch.int64).expand_as(lane),
-                        extra_mask=lane == 0,
-                    )
-                if c.begin == total - 1:
-                    # The padding of an expert is fewer than 128 rows.
-                    hole = base + n + lane
-                    clear = (lane < padded - n) & (hole < limit)
-                    zero = torch.zeros_like(hole, dtype=torch.int64)
-                    hl.store(fwd, [hole], zero, extra_mask=clear)
-                    hl.store(scatter, [hole], zero, extra_mask=clear)
-                base = base + padded
+                    most = torch.maximum(most, n)
+                    if atom_rows is not None:
+                        # Each padded expert starts and ends on a 128-row boundary:
+                        # one entry is the physical first row of an entire atom.
+                        compact = atom * 128
+                        inside = (compact >= base) & (compact < base + padded)
+                        physical = torch.where(
+                            inside, expert * rows + compact - base, physical
+                        )
+                    if c.begin == 0:
+                        hl.store(
+                            sizes,
+                            [lane * 0 + expert],
+                            padded.expand_as(lane),
+                            extra_mask=lane == 0,
+                        )
+                        hl.store(
+                            edges,
+                            [lane * 0 + expert + 1],
+                            (base + padded).to(torch.int64).expand_as(lane),
+                            extra_mask=lane == 0,
+                        )
+                    if c.begin == total - 1:
+                        # The padding of an expert is fewer than 128 rows.
+                        hole = base + n + lane
+                        clear = (lane < padded - n) & (hole < limit)
+                        zero = torch.zeros_like(hole, dtype=torch.int64)
+                        hl.store(fwd, [hole], zero, extra_mask=clear)
+                        hl.store(scatter, [hole], zero, extra_mask=clear)
+                    base = base + padded
         good = base <= limit
         for peer in hl.static_range(world):
             good = good & valid[peer]
@@ -381,19 +395,21 @@ def place_chunks_with_layout(
                         theirs = hl.zeros([tile], dtype=torch.int64)
                         for stride in hl.static_range(strides):
                             chunk = lane + 128 * stride
-                            for d in hl.static_range(min(per, local - group * per)):
-                                count = hl.load(
-                                    counts,
-                                    [chunk, other * local + group * per + d],
-                                    extra_mask=chunk < total,
-                                )
-                                theirs = theirs + (count.to(torch.int64) << (d * bits))
+                            for d in hl.static_range(min(per, local)):
+                                if group * per + d < local:
+                                    count = hl.load(
+                                        counts,
+                                        [chunk, other * local + group * per + d],
+                                        extra_mask=chunk < total,
+                                    )
+                                    theirs = theirs + (count.to(torch.int64) << (d * bits))
                         sent = torch.sum(theirs, dim=0)
-                        for d in hl.static_range(min(per, local - group * per)):
-                            n = ((sent >> (d * bits)) & ((1 << bits) - 1)).to(
-                                torch.int32
-                            )
-                            arriving = arriving + ((n + 127) // 128) * 128
+                        for d in hl.static_range(min(per, local)):
+                            if group * per + d < local:
+                                n = ((sent >> (d * bits)) & ((1 << bits) - 1)).to(
+                                    torch.int32
+                                )
+                                arriving = arriving + ((n + 127) // 128) * 128
                     hl.store(
                         recv,
                         [lane * 0 + other],

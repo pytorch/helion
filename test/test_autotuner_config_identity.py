@@ -25,6 +25,8 @@ from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import IntegerFragment
+from helion.autotuner.config_fragment import ListOf
 from helion.autotuner.config_fragment import NumWarpsFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
@@ -34,6 +36,7 @@ from helion.autotuner.config_spec import ReductionLoopSpec
 from helion.autotuner.external import create_user_config_spec
 from helion.autotuner.handoff import HandoffPolicy
 from helion.autotuner.handoff import _HandoffSession
+from helion.autotuner.llm.configs import parse_response_configs
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.pattern_search import PatternSearch
 from helion.autotuner.surrogate_pattern_search import LFBOPatternSearch
@@ -338,10 +341,80 @@ def test_external_seed_treats_user_tunable_names_as_mapping_keys() -> None:
             {"self": 2, "maxnreg": None},
             {"self": 1, "maxnreg": 64},
         ]
+        for held in ({"maxnreg": 64}, {"self": 1}):
+            pinned = ConfigGeneration(spec, overrides=held)
+            result = pinned.unflatten(pinned.flatten(explicit))
+            assert result.config == explicit.config | held
         # A donor can have dimensions outside this search's own fragments.
         narrowed = create_user_config_spec({"maxnreg": EnumFragment((64, None))})
         (pair,) = ConfigGeneration(narrowed).user_seed_flat_config_pairs([explicit])
         assert pair[1].config == {"maxnreg": None}
+        policies = create_user_config_spec(
+            {"load_eviction_policies": EnumFragment((1, 7))}
+        )
+        (proposal,) = parse_response_configs(
+            '{"configs": [{"load_eviction_policies": 7}]}',
+            config_spec=policies,
+            default_config_dict={},
+            log=Mock(),
+        )
+        assert proposal.config == {"load_eviction_policies": 7}
+
+
+def test_tuple_seed_entries_preserve_per_slot_and_scalar_enum_meanings() -> None:
+    class FilteredEnum(EnumFragment):
+        pass
+
+    class SmallInteger(IntegerFragment):
+        pass
+
+    scalar = ("x", "y")
+    other = ("y", "x")
+    with cpu_target():
+        spec = create_user_config_spec(
+            {
+                "numbers": ListOf(IntegerFragment(1, 1024), length=2),
+                "filtered": ListOf(
+                    FilteredEnum((scalar, "x", "y"), search_choices=("x", "y")),
+                    length=2,
+                ),
+                "truncated": ListOf(SmallInteger(1, 2), length=2),
+                "policies": ListOf(EnumFragment(("", "first", "last")), length=2),
+                "composite": ListOf(EnumFragment((scalar, other)), length=2),
+            }
+        )
+        gen = ConfigGeneration(spec)
+        for inputs, expected in (
+            ((("last",), scalar), (["last", ""], [scalar, scalar])),
+            (
+                (("first", "last", ""), (scalar, other)),
+                (["first", "last"], [scalar, other]),
+            ),
+        ):
+            donor = helion.Config.from_dict(
+                dict(zip(("policies", "composite"), inputs, strict=True))
+            )
+            donor.config.update(numbers=(7, 33), filtered=scalar, truncated=(1, 2, 99))
+            pair = gen.transfer_seed(donor)
+            assert pair is not None
+            flat, decoded = pair
+            assert (decoded["policies"], decoded["composite"]) == expected
+            assert decoded["numbers"] == [7, 33]
+            assert decoded["filtered"] == [scalar, scalar]
+            assert decoded["truncated"] == [1, 2]
+            assert gen.unflatten(flat) == decoded
+        # An unretained opaque suffix does not participate in slot comparison.
+        result = gen.transfer_seed(
+            helion.Config.from_dict({"policies": ("last", "first", bytearray())})
+        )
+        assert result is not None and result[1]["policies"] == ["last", "first"]
+        # External callers can also seed an unlisted tuple-shaped scalar.
+        unknown = ("other", "pair")
+        result = gen.transfer_seed(
+            helion.Config.from_dict({"policies": unknown, "composite": unknown})
+        )
+        assert result is not None
+        assert result[1]["composite"] == result[1]["policies"] == [unknown, unknown]
 
 
 def test_seed_transfer_retains_scalar_type_and_zero_sign() -> None:

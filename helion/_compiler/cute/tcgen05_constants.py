@@ -1397,7 +1397,10 @@ TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
 # pointwise and weight-dequant prologues.
 TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY = "tcgen05_prologue_xform_warps"
 TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES: tuple[int, ...] = (4, 8)
-# Operand-A staging source for Blackwell (sm_100a) A-prologues:
+# Row-stats cache for read-only SMEM side K-reductions (publish row stats
+# once on tile N=0 and reuse across N>0 tiles of the same M block).
+TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY = "tcgen05_a_side_k_stats_cache"
+# Operand-A staging source for Blackwell (sm_100a) A-prologues & side-K:
 # ``"smem"`` (in-place SS MMA rewrite) or ``"tmem"`` (4-stage TS MMA ring).
 TCGEN05_A_SOURCE_CONFIG_KEY = "tcgen05_a_source"
 TCGEN05_A_SOURCE_SMEM = "smem"

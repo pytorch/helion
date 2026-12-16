@@ -28,8 +28,10 @@ from ...._compiler.cute.block_scaled_config import nvfp4_stage_bytes
 from ...._compiler.cute.block_scaled_config import paired_direct_tiles
 from ...._compiler.cute.block_scaled_config import valid_gate_clamp
 from ...._compiler.cute.block_scaled_epilogue import validate_pointwise_epilogue_plan
+from ...._compiler.cute.block_scaled_gated_columns import BF16_TABLE_SIZE
 from ...._compiler.cute.block_scaled_window_program import valid_window_program
 from ...._compiler.cute.companion_device import state_bytes
+from ..plan_facts import uses_dedicated_mxfp8_consumer
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
 
@@ -54,9 +56,7 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or plan.get("scale_fold_threads", 256) == 0
         )
     )
-    single_mxfp8 = (
-        plan.get("format") == "mxfp8" and not batched_mxfp8 and not direct_2d_unfolded
-    )
+    single_mxfp8 = uses_dedicated_mxfp8_consumer(plan)
     plan_format = cast("str", plan.get("format", "nvfp4"))
     if (
         plan_format not in ("nvfp4", "mxfp4", "mxfp8")
@@ -243,8 +243,11 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # A gate quantized again in windows: the lane that owns a row of an
     # epilogue chunk replays the program on the window it holds.
     program = plan.get("window_program")
-    if ("window_program" in plan or "window_codes_idx" in plan) and not (
-        valid_window_program(program)
+    tables = plan.get("window_table_idxs", ())
+    if not isinstance(tables, tuple) or ("window_table_idxs" in plan and not tables):
+        raise exc.BackendUnsupported("cute", "invalid gate window table operands")
+    if ("window_program" in plan or "window_codes_idx" in plan or tables) and not (
+        valid_window_program(program, len(tables))
         and isinstance(program, tuple)
         and "gated_columns" in plan
         and "gated_lane_pairs" not in plan
@@ -256,6 +259,27 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and plan.get("window_codes_idx") != plan.get("out_idx")
     ):
         raise exc.BackendUnsupported("cute", "invalid gate window program")
+    if "gate_table_idx" in plan:
+        if (
+            "gated_columns" not in plan
+            or "row_placement_slots" in plan
+            or program is not None
+            or tables
+        ):
+            raise exc.BackendUnsupported("cute", "invalid paired gate table")
+        tables = (plan["gate_table_idx"],)
+    if tables:
+        schema = ctx.schema_key
+        layout = ("tensor", "torch.float32", 1, (BF16_TABLE_SIZE,), (1,))
+        if schema is None or any(
+            type(index) is not int
+            or not 0 <= index < len(schema)
+            or len(schema[index]) not in (5, 6)
+            or schema[index][:5] != layout
+            for index in tables
+        ):
+            what = "paired gate" if "gate_table_idx" in plan else "gate window"
+            raise exc.BackendUnsupported("cute", f"invalid {what} table layout")
     # Single-matrix MXFP8 has its own staged TMA epilogue. The direct
     # accumulator ring serves batched and 2-D direct plans across NVFP4, MXFP4,
     # and MXFP8, with C slots that are disjoint or share scale columns at 256.
@@ -640,7 +664,9 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                     f"batched block-scaled {role} does not match the bound layout",
                 )
         if "companion" in plan:
-            _check_companion(ctx, plan, batches * m, [plan[r + "_idx"] for r in roles])
+            _check_companion(
+                ctx, plan, batches * m, [*(plan[r + "_idx"] for r in roles), *tables]
+            )
     elif "companion" in plan:
         raise exc.BackendUnsupported(
             "cute", "a companion pipeline feeds a batched projection only"
@@ -778,6 +804,9 @@ def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
         trailing = (
             "(" + "".join(f"arg{index}, " for index in state_and_producer) + ")",
         )
+    if "window_table_idxs" in plan:
+        tables = cast("tuple[int, ...]", plan["window_table_idxs"])
+        trailing += ("(" + "".join(f"arg{index}, " for index in tables) + ")",)
     entry_host_call(
         body,
         plan,
@@ -804,7 +833,12 @@ def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
             ),
             *(
                 key
-                for key in ("window_codes_idx", "k_prefix_idx", "row_base_idx")
+                for key in (
+                    "gate_table_idx",
+                    "window_codes_idx",
+                    "k_prefix_idx",
+                    "row_base_idx",
+                )
                 if key in plan
             ),
             *(("rhs1_idx", "rhs1_scale_idx") if plan.get("dual_b") is True else ()),

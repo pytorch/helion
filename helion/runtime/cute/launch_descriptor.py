@@ -33,6 +33,7 @@ from ... import exc
 from .plan_facts import tcgen05_has_worklist_tensormaps
 from .plan_facts import tcgen05_plan_orientation
 from .plan_facts import tcgen05_static_tensor_maps
+from .plan_facts import uses_dedicated_mxfp8_consumer
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -162,6 +163,9 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         # A grouped worklist carries the same guard under its own family.
         "helion_paged_attention",
         "helion_mma_dag_alias",
+        # Scalar Int64 workspace pointer sized from compile-time constants;
+        # imposes no runtime-layout requirement on the GEMM operands.
+        "helion_tcgen05_side_k_stats",
         "helion_small_biased_attention",
         "helion_flash_row_mma",
         "helion_warp_mma_gemm",
@@ -296,24 +300,22 @@ FASTPATH_EXCLUDED_KINDS = frozenset(
 )
 
 
-def _single_mxfp8(plan: Mapping[str, object]) -> bool:
-    """The single-matrix MXFP8 consumer. A batched MXFP8 plan is the direct
-    consumer the NVFP4 batch uses: it TMAs both payloads and both scales, and
-    its launch checks the caller's output against every read."""
-    return plan.get("format") == "mxfp8" and "block_scaled_batch_size" not in plan
-
-
 def block_scaled_aligned_inputs(plan: Mapping[str, object]) -> tuple[str, ...]:
     """Index keys of a block-scaled plan's inputs read with an alignment
-    assumption: MXFP8 TMA reads the original FP8 allocations; the fused NVFP4
-    consumer TMAs the packed sources and their scales; the linear preparation
-    reads a side with a proved qword recipe as 8-byte words."""
-    if _single_mxfp8(plan):
+    assumption. The fused consumer TMAs each packed operand and its scales,
+    including dual-B's second weights. Linear preparation reads sides with
+    a proved qword recipe as 8-byte words."""
+    if uses_dedicated_mxfp8_consumer(plan):
         if plan.get("sf_tma") is True:
             return ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
         return ("lhs_idx", "rhs_idx")
     if plan.get("prepare") == "fused":
-        return ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
+        inputs = ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
+        return (
+            (*inputs, "rhs1_idx", "rhs1_scale_idx")
+            if plan.get("dual_b") is True
+            else inputs
+        )
     return tuple(
         f"{side}_idx"
         for side in ("lhs", "rhs")
@@ -522,12 +524,13 @@ def _compiled_dtypes(
 
 
 def _staged_strided_reads(plans: Sequence[dict[str, object]]) -> frozenset[int]:
-    """Staged inputs copied element by element through their own strides: the
-    physically indexed NVFP4 reads, whose view may leave gaps between rows or
-    read one byte through several overlapping windows."""
+    """Staged, physically indexed inputs must preserve their original strides,
+    including gaps between rows and reads through overlapping windows."""
     indices: set[int] = set()
     for plan in plans:
-        if plan.get("kind") != "block_scaled_mma" or _single_mxfp8(plan):
+        if plan.get("kind") != "block_scaled_mma" or uses_dedicated_mxfp8_consumer(
+            plan
+        ):
             continue
         for key in block_scaled_aligned_inputs(plan):
             index = plan.get(key)
@@ -547,23 +550,27 @@ def _singleton(
 
 def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
     for plan in plans:
-        if (
-            plan.get("kind") == "block_scaled_mma"
-            and not _single_mxfp8(plan)
-            and all(
-                key in plan
-                for key in (
-                    "lhs_idx",
-                    "rhs_idx",
-                    "lhs_scale_idx",
-                    "rhs_scale_idx",
-                    "out_idx",
-                )
+        if plan.get("kind") == "block_scaled_mma" and all(
+            key in plan
+            for key in (
+                "lhs_idx",
+                "rhs_idx",
+                "lhs_scale_idx",
+                "rhs_scale_idx",
+                "out_idx",
             )
         ):
             # Source-specialized single-root plans still need to check the
             # caller's writable byte interval against every actual read.
             roles = ["lhs", "rhs", "lhs_scale", "rhs_scale"]
+            if plan.get("dual_b") is True:
+                if not all(
+                    type(plan.get(k)) is int for k in ("rhs1_idx", "rhs1_scale_idx")
+                ):
+                    raise exc.BackendUnsupported(
+                        "cute", "invalid dual-B block-scaled plan"
+                    )
+                roles.extend(("rhs1", "rhs1_scale"))
             if "row_prefix_idx" in plan:
                 roles.append("row_prefix")
             if "k_prefix_idx" in plan:
@@ -574,6 +581,8 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
                 roles.extend(("row_multiplier", "post_multiplier"))
             if "row_placement_slots" in plan:
                 roles.extend(("route_index", "inverse_owner", "other_out"))
+            if "gate_table_idx" in plan:
+                roles.append("gate_table")
             if "window_codes_idx" in plan:
                 # The plane a window program stores its codes in: every CTA
                 # writes it while the others still read the operands.
@@ -584,11 +593,24 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
                 # The producers of a joined launch write the row operand
                 # while the tiles read the other tensors.
                 stored += ("lhs",)
+            tables = plan.get("window_table_idxs", ())
+            if not isinstance(tables, tuple) or not all(
+                type(i) is int and i >= 0 for i in tables
+            ):
+                raise exc.BackendUnsupported(
+                    "cute", "invalid gate window table operands"
+                )
             return {
                 "family": "block-scaled contraction",
-                "tensor_idx": [plan[name + "_idx"] for name in roles],
-                "tensor_names": roles,
-                "stored": [name in stored for name in roles],
+                "tensor_idx": [*(plan[name + "_idx"] for name in roles), *tables],
+                "tensor_names": [
+                    *roles,
+                    *(f"window_table_{i}" for i in range(len(tables))),
+                ],
+                "stored": [
+                    *(name in stored for name in roles),
+                    *([False] * len(tables)),
+                ],
             }
     return _singleton(plans, "helion_mma_dag_alias", "multiple mma_dag alias plans")
 
@@ -602,6 +624,7 @@ class CuteLaunchDescriptor:
     grouped_static_plans: tuple[dict[str, object], ...]
     split_k_plan: dict[str, object] | None
     merged_sync_plan: dict[str, object] | None
+    side_k_stats_plan: dict[str, object] | None
     fixup_plan: dict[str, object] | None
     chunk_prepare_plan: dict[str, object] | None
     chunk_recurrence_plan: dict[str, object] | None
@@ -672,6 +695,11 @@ class CuteLaunchDescriptor:
                 plans,
                 "helion_tcgen05_merged_sync",
                 "multiple tcgen05 merged-sync wrapper plans",
+            ),
+            side_k_stats_plan=_singleton(
+                plans,
+                "helion_tcgen05_side_k_stats",
+                "multiple tcgen05 side-K stats wrapper plans",
             ),
             fixup_plan=_singleton(
                 plans, "helion_mma_dag_fixup", "multiple mma_dag fixup wrapper plans"

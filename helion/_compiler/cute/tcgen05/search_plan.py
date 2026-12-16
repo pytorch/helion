@@ -28,6 +28,7 @@ from ...compile_environment import FixedBlockSizeSource
 from ...compile_environment import _is_supported_tensor_input_source
 from ...compile_environment import _symint_free_symbols
 from ..cp_async_operand import tcgen05_cp_async_a_strided_layout
+from ..cute_simt_gemv import SimtGemvPrologueBCastFacts
 from ..cute_simt_gemv import simt_gemv_admission_reason
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
@@ -1785,6 +1786,8 @@ def _plan_cute_tcgen05_search_candidate(
     override_static_k: int | None = None,
     prologue_static_k: int | None = None,
     swapped_prologue: bool = False,
+    has_prologue: bool = False,
+    simt_gemv_b_cast: SimtGemvPrologueBCastFacts | None = None,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -2410,26 +2413,56 @@ def _plan_cute_tcgen05_search_candidate(
         )
         is None
     )
-    simt_gemv_admitted = (
-        not contraction_under_device_if
-        and not rhs_is_grouped
-        and not is_tf32
-        and simt_gemv_admission_reason(
-            static_m=static_m,
-            static_n=static_n,
-            static_k=static_k,
-            leading=leading_work_multiplier,
-            lhs_dtype=lhs.dtype,
-            rhs_dtype=rhs.dtype,
-            lhs_major=lhs_source_major,
-            rhs_major=rhs_source_major,
-            lhs_strides=static_strides(lhs_source),
-            rhs_strides=static_strides(rhs_source),
-            operands_permuted=operands_permuted,
-            operand_casts=operand_casts,
+    if has_prologue and simt_gemv_b_cast is None:
+        simt_gemv_admitted = False
+    else:
+        if simt_gemv_b_cast is not None:
+            sg_m, sg_n, sg_k = (
+                simt_gemv_b_cast.orig_m,
+                simt_gemv_b_cast.orig_n,
+                simt_gemv_b_cast.orig_k,
+            )
+            sg_lhs_dt, sg_rhs_dt = (
+                simt_gemv_b_cast.lhs_dtype,
+                simt_gemv_b_cast.rhs_dtype,
+            )
+            sg_lhs_maj = _tcgen05_tma_matrix_major(simt_gemv_b_cast.lhs_fake)
+            sg_rhs_maj = _tcgen05_tma_matrix_major(simt_gemv_b_cast.rhs_fake)
+            sg_lhs_st = static_strides(simt_gemv_b_cast.lhs_fake)
+            sg_rhs_st = static_strides(simt_gemv_b_cast.rhs_fake)
+            sg_permuted, sg_casts = False, False
+            sg_rhs_raw_dt = simt_gemv_b_cast.rhs_raw_dtype
+            sg_rhs_n_dim = simt_gemv_b_cast.rhs_n_stride_dim
+        else:
+            sg_m, sg_n, sg_k = static_m, static_n, static_k
+            sg_lhs_dt, sg_rhs_dt = lhs.dtype, rhs.dtype
+            sg_lhs_maj, sg_rhs_maj = lhs_source_major, rhs_source_major
+            sg_lhs_st = static_strides(lhs_source)
+            sg_rhs_st = static_strides(rhs_source)
+            sg_permuted, sg_casts = operands_permuted, operand_casts
+            sg_rhs_raw_dt, sg_rhs_n_dim = None, 1
+        simt_gemv_admitted = (
+            not contraction_under_device_if
+            and not rhs_is_grouped
+            and not is_tf32
+            and simt_gemv_admission_reason(
+                static_m=sg_m,
+                static_n=sg_n,
+                static_k=sg_k,
+                leading=leading_work_multiplier,
+                lhs_dtype=sg_lhs_dt,
+                rhs_dtype=sg_rhs_dt,
+                lhs_major=sg_lhs_maj,
+                rhs_major=sg_rhs_maj,
+                lhs_strides=sg_lhs_st,
+                rhs_strides=sg_rhs_st,
+                operands_permuted=sg_permuted,
+                operand_casts=sg_casts,
+                rhs_raw_dtype=sg_rhs_raw_dt,
+                rhs_n_stride_dim=sg_rhs_n_dim,
+            )
+            is None
         )
-        is None
-    )
     if operand_casts and not warp_mma_admitted:
         return reject()
 
@@ -2568,6 +2601,7 @@ def enable_cute_tcgen05_search(
     leading_block_id: int | None = None,
     warp_mma_plain_kernel: bool = True,
     dense_swap_ab_plain_kernel: bool = False,
+    simt_gemv_plain_kernel: bool = False,
     output_dtype_bytes: int | None = None,
     output_stores: int = 1,
     plain_epilogue: bool = False,
@@ -2604,6 +2638,10 @@ def enable_cute_tcgen05_search(
     prologue_tma_store_available: bool = True,
     prologue_has_k_vecs: bool = False,
     a_prologue_k_vec_count: int = 0,
+    a_side_k_reduction: bool = False,
+    a_side_k_reduction_with_prologue: bool = False,
+    a_side_k_reduction_term_count: int = 0,
+    a_side_k_reduction_post_count: int = 0,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2736,7 +2774,21 @@ def enable_cute_tcgen05_search(
         spec.tcgen05.prologue_tma_store_available = prologue_tma_store_available
         spec.tcgen05.prologue_has_k_vecs = prologue_has_k_vecs
         spec.tcgen05.a_prologue_k_vec_count = a_prologue_k_vec_count
-    if prologue_side is not None:
+    if a_side_k_reduction:
+        spec.tcgen05.prologue_active = True
+        spec.tcgen05.prologue_side = "A"
+        spec.tcgen05.prologue_can_coop_n2 = False
+        spec.tcgen05.a_side_k_reduction = True
+        spec.tcgen05.a_side_k_reduction_with_prologue = a_side_k_reduction_with_prologue
+        spec.tcgen05.a_side_k_reduction_term_count = a_side_k_reduction_term_count
+        spec.tcgen05.a_side_k_reduction_post_count = a_side_k_reduction_post_count
+        if static_m is not None and static_m < 256 and static_m != 128:
+            max_search_m = max(max_search_m, 256)
+            with contextlib.suppress(KeyError):
+                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+                m_block_spec.allow_overshoot(256)
+                m_block_spec.pads_unit_extent = True
+    if prologue_side is not None or a_side_k_reduction:
         # Unified operand prologues lower at bm in (64, 128, 256) and
         # effective bk in (64, 128); M-paired bm=512 and bk=256 tiles are
         # plain-GEMM only and otherwise fall back to slow scalar SIMT loops
@@ -3144,7 +3196,13 @@ def enable_cute_tcgen05_search(
     assert plan.tcgen05_family_admitted or warp_mma_admitted
     spec._cute_tcgen05_config.warp_mma_admitted = warp_mma_admitted
     spec._cute_tcgen05_config.simt_gemv_admitted = (
-        plan.simt_gemv_admitted and dense_swap_ab_plain_kernel and not radix_store
+        plan.simt_gemv_admitted
+        and simt_gemv_plain_kernel
+        and not radix_store
+        and member_count == 1
+        and output_stores == 1
+        and not spec._cute_tcgen05_config.staged_epilogue
+        and spec._cute_tcgen05_config.tile_factor is None
     )
     spec._cute_tcgen05_config.tcgen05_family_admitted = plan.tcgen05_family_admitted
     spec._cute_tcgen05_config.tcgen05_min_search_m = plan.min_search_m

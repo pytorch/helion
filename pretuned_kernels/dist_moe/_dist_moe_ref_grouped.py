@@ -204,6 +204,9 @@ class ProjectPlaced(_bindings.Reference):
         row the kernel must not store: every seventh has a route past both
         ranks, and every eleventh a slot that names another row."""
         _operands(arguments, seed)
+        # Unowned slots keep the caller's contents in each peer buffer.
+        arguments["dest0"].fill_(37)
+        arguments["dest1"].fill_(-23)
         offsets, routes, owners = (
             arguments[name] for name in ("offsets", "routes", "owners")
         )
@@ -225,8 +228,10 @@ class ProjectPlaced(_bindings.Reference):
         routes.copy_(route.to(routes.dtype))
         owners.copy_(owner.to(owners.dtype))
 
-    def eager(self, arguments: Arguments) -> Callable[[], object]:
-        a, weight, offsets, routes, owners, dest0, dest1 = arguments.values
+    def _placements(
+        self, arguments: Arguments
+    ) -> list[tuple[int, int, int, list[tuple[torch.Tensor, torch.Tensor]]]]:
+        a, _, offsets, routes, owners, dest0, _ = arguments.values
         live = runs(offsets, a.size(0))
         slots, width = dest0.size(0), routes.size(1)
         # Which rows each destination takes is read from the routes here, on
@@ -244,6 +249,26 @@ class ProjectPlaced(_bindings.Reference):
                 )
                 placed.append((m[belongs].to(a.device), offset[belongs].to(a.device)))
             plan.append((expert, lo, hi, placed))
+        return plan
+
+    def written_rows(self, arguments: Arguments) -> dict[str, torch.Tensor]:
+        masks = [
+            torch.zeros(dest.size(0), dtype=torch.bool, device=dest.device)
+            for dest in (arguments["dest0"], arguments["dest1"])
+        ]
+        for _, _, _, placed in self._placements(arguments):
+            for mask, (_, slots) in zip(masks, placed, strict=True):
+                mask[slots] = True
+        return {
+            "dest0": masks[0],
+            "dest1": masks[1],
+            "result0": masks[0],
+            "result1": masks[1],
+        }
+
+    def eager(self, arguments: Arguments) -> Callable[[], object]:
+        a, weight, _, _, _, dest0, dest1 = arguments.values
+        plan = self._placements(arguments)
 
         def program() -> tuple[torch.Tensor, torch.Tensor]:
             for expert, lo, hi, placed in plan:

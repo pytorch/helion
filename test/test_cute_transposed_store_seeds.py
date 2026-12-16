@@ -4908,6 +4908,56 @@ def test_dual_output_masked_batched_transpose_seeds_staged_store() -> None:
         assert "_cute_store_u16_vec(" in code_dual
 
 
+def test_batched_staged_store_seed_pairs_its_lanes_into_the_image() -> None:
+    """The seeds of ``_batched_staged_store_seeds`` leave ``cute_pair_lane_math``
+    out, so they render with it on: the masked half's product is one packed
+    multiply per two lanes, and ``stage_cta_loads``, which runs after the
+    pairs, still stages the transposed output, both lanes of a pair storing
+    into the image.  With the knob off the lanes are scalar and the staging
+    is the same."""
+    in0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out1 = torch.empty_strided((128, 16, 256), (1, 32768, 128), dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _dual_output_masked_batched_transpose,
+            (in0, out0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        seed = next(
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        )
+        assert "cute_pair_lane_math" not in seed.config
+        paired = bound.to_code(seed)
+        scalar = bound.to_code(
+            helion.Config(**{**seed.config, "cute_pair_lane_math": False})
+        )
+    assert paired.count("cute.arch.mul_packed_f32x2(") == 1
+    assert "_packed_f32x2(" not in scalar
+    staging = [
+        line
+        for line in scalar.splitlines()
+        if "_cta_" in line and "indices_2" not in line
+    ]
+    assert any("_cta_store = cute.arch.alloc_smem(" in line for line in staging)
+    for code, stores in ((paired, 2), (scalar, 1)):
+        # The image, the barrier and the flush are the same; each lane's
+        # store goes to the image and none to ``out1`` itself.
+        assert [
+            line
+            for line in code.splitlines()
+            if "_cta_" in line and "indices_2" not in line
+        ] == staging
+        assert code.count(")).store(cutlass.BFloat16(") == stores
+        assert code.count("(_cta_store + (") == stores + 1
+        assert code.count("out1.iterator") == 1
+        assert code.count("cute.arch.store(out1.iterator + ") == 1
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _gathered_odd_store_cat(
     in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor

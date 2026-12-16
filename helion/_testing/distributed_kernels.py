@@ -7,10 +7,12 @@ group (``test/test_gluon_units.py``, ``test/test_distributed_codegen.py``,
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed import distributed_c10d
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 import helion
@@ -20,13 +22,29 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 
+def _init_fake_process_group(world: int) -> None:
+    """Initialize the default process group as a fake one of ``world`` ranks.
+
+    init_process_group() first sets the distributed environment variables
+    from JustKnobs (torch._utils_internal), which fbcode's builds of PyTorch
+    read from Configerator: a test without network access fails there, and a
+    fake group uses none of those variables. Open-source builds do nothing in
+    that step."""
+    with patch.object(
+        distributed_c10d, "set_pytorch_distributed_envs_from_justknobs", lambda: None
+    ):
+        dist.init_process_group(
+            backend="fake", store=FakeStore(), rank=0, world_size=world
+        )
+
+
 @pytest.fixture
 def fake_group() -> Generator[str, None, None]:
     """A fake process group of 4 ranks, to bind distributed kernels on CPU;
     yields its name."""
     if dist.is_initialized():
         pytest.skip("needs exclusive control of the process group")
-    dist.init_process_group(backend="fake", store=FakeStore(), rank=0, world_size=4)
+    _init_fake_process_group(4)
     assert dist.group.WORLD is not None
     try:
         yield dist.group.WORLD.group_name
@@ -37,7 +55,7 @@ def fake_group() -> Generator[str, None, None]:
 def fake_world(world: int, *kernels: helion.Kernel) -> str:
     """Recreate the fake group with ``world`` ranks and reset ``kernels``."""
     dist.destroy_process_group()
-    dist.init_process_group(backend="fake", store=FakeStore(), rank=0, world_size=world)
+    _init_fake_process_group(world)
     # The new group reuses the old name, so a cached bind would be stale.
     for kernel in kernels:
         kernel.reset()

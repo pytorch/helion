@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import ast
+from functools import cache
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -22,7 +24,11 @@ from helion._testing import DEVICE
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import require_blackwell_tcgen05_runtime
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -65,6 +71,7 @@ def _grouped_dual_b_geglu(
     wg: torch.Tensor,
     wu: torch.Tensor,
     offs: torch.Tensor,
+    up_policy: hl.constexpr = None,
 ) -> torch.Tensor:
     rows, k = x.shape
     groups, n, _ = wg.shape
@@ -81,7 +88,8 @@ def _grouped_dual_b_geglu(
         for tk in hl.tile(k):
             a = hl.load(x, [r, tk], extra_mask=valid[:, None])
             acc_g = torch.addmm(acc_g, a, wg[gi, tn, tk].T)
-            acc_u = torch.addmm(acc_u, a, wu[gi, tn, tk].T)
+            up = hl.load(wu, [gi, tn, tk], eviction_policy=up_policy)
+            acc_u = torch.addmm(acc_u, a, up.T)
         val = (F.gelu(acc_g) * acc_u).to(out.dtype)
         hl.store(out, [r, tn], val, extra_mask=valid[:, None])
     return out
@@ -269,14 +277,249 @@ def test_grouped_dual_b_swiglu_codegen(
         assert "'grouped_dual_b_1cta': True" in src
 
 
+@pytest.mark.parametrize(
+    ("cluster_m", "up_policy", "expected"),
+    [
+        (1, "streaming", {"evict_last", "evict_first"}),
+        (2, "streaming", set()),
+        (2, "l2_last", {"evict_last"}),
+    ],
+)
+def test_two_grouped_weights_keep_their_load_policies(
+    cluster_m: int, up_policy: str, expected: set[str]
+) -> None:
+    bound, _ = _shared_swiglu_cpu_bind()
+    cfg = _dual_b_cfg(
+        cluster_m=cluster_m,
+        cluster_n=1,
+        source_m=128 * cluster_m,
+        mma_n=128 * cluster_m,
+    )
+    slots = bound.config_spec.load_eviction_policies.length  # type: ignore[attr-defined]
+    dimensions = bound.config_spec.iter_search_dimensions()  # type: ignore[attr-defined]
+    policies = next(
+        dim.values for dim in dimensions if dim.name == "load_eviction_policies"
+    )
+    assert policies is not None
+    opposing = [""] * (slots - 2) + ["l2_last", "streaming"]
+    assert opposing in policies
+    generation = ConfigGeneration(bound.config_spec)  # type: ignore[attr-defined]
+    searched = generation.unflatten(
+        generation.flatten(
+            helion.Config(**(cfg.config | {"load_eviction_policies": opposing}))
+        )
+    )
+    if cluster_m == 1:
+        assert searched["load_eviction_policies"] == opposing
+    else:
+        assert not searched.get("load_eviction_policies")
+    # The carrier begins at M=16. Repair selects its physical width and the
+    # correct one- or two-CTA source tile before resolving the copy policies.
+    for supplied in (True, False):
+        sampled = cfg.config | {
+            "block_sizes": [16, 128, 64],
+            "load_eviction_policies": opposing,
+        }
+        if not supplied:
+            sampled.pop("tcgen05_grouped_worklist_source_m_tile")
+        repaired = generation.unflatten(generation.flatten(helion.Config(**sampled)))
+        assert repaired.block_sizes == [128, 128, 64]
+        assert repaired["tcgen05_cluster_m"] == cluster_m
+        assert repaired["tcgen05_grouped_worklist_source_m_tile"] == 128 * cluster_m
+        assert repaired.get("load_eviction_policies") == (
+            opposing if cluster_m == 1 else None
+        )
+        assert generation.unflatten(generation.flatten(repaired)) == repaired
+    cfg.config["load_eviction_policies"] = ("",) * (slots - 2) + ("l2_last", up_policy)
+    with gb300_target(), forbid_cuda_work():
+        code = bound.to_code(cfg)  # type: ignore[attr-defined]
+    assert "'grouped_dual_b': True" in code
+    hints = {
+        ast.unparse(kw.value).removeprefix("_cute_tma_l2_").removesuffix("()")
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "cute.copy"
+        for kw in node.keywords
+        if kw.arg == "cache_policy"
+    }
+    assert hints == expected
+
+
+@cache
+def _geglu_cpu_bind() -> tuple[BoundKernel[torch.Tensor], tuple[torch.Tensor, ...]]:
+    args = (
+        torch.empty((1024, 256), dtype=torch.bfloat16),
+        torch.empty((4, 256, 256), dtype=torch.bfloat16),
+        torch.empty((4, 256, 256), dtype=torch.bfloat16),
+        torch.arange(0, 1025, 256, dtype=torch.int32),
+    )
+    with gb300_target(), forbid_cuda_work():
+        return _grouped_dual_b_geglu._bind_isolated(args), args
+
+
+def _hinted_copy_descriptors(code: str) -> set[tuple[str, str]]:
+    copies = set()
+    for node in ast.walk(ast.parse(code)):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "cute.copy":
+            keywords = {kw.arg: ast.unparse(kw.value) for kw in node.keywords}
+            if "cache_policy" in keywords:
+                copies.add((keywords.get("tma_desc_ptr", ""), keywords["cache_policy"]))
+    return copies
+
+
+@pytest.mark.parametrize("ctas", [1, 2])
+def test_weight_loaded_after_the_first_addmm_keeps_its_policy(ctas: int) -> None:
+    bound, _ = _geglu_cpu_bind()
+    cfg = _dual_b_cfg(
+        cluster_m=ctas,
+        cluster_n=1,
+        source_m=128 * ctas,
+        mma_n=128 * ctas,
+        carrier_bm=256,
+    )
+    with gb300_target(), forbid_cuda_work():
+        initial = [""] * (bound.config_spec.load_eviction_policies.length - 2)
+        cfg.config["load_eviction_policies"] = initial + (
+            ["", "streaming"] if ctas == 1 else ["l2_last", "l2_last"]
+        )
+        src = bound.to_code(cfg)
+    assert "'grouped_dual_b': True" in src
+    assert _hinted_copy_descriptors(src) == {
+        (
+            "tcgen05_grouped_tensormap_b2_desc_ptr"
+            if ctas == 1
+            else "tcgen05_grouped_tensormap_b_desc_ptr",
+            "_cute_tma_l2_evict_first()" if ctas == 1 else "_cute_tma_l2_evict_last()",
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    ("form", "hinted"), [("scalar", True), ("full", True), ("short", False)]
+)
+def test_uniform_policy_does_not_need_the_delayed_weight_position(
+    form: str, hinted: bool
+) -> None:
+    bound, _ = _geglu_cpu_bind()
+    cfg = _dual_b_cfg(cluster_m=2, cluster_n=1, source_m=256, mma_n=256, carrier_bm=256)
+    slots = bound.config_spec.load_eviction_policies.length
+    cfg.config["load_eviction_policies"] = (
+        "l2_last"
+        if form == "scalar"
+        else ["l2_last"] * (slots if form == "full" else slots - 1)
+    )
+    # Model an unknown first slot without changing the fused kernel's operand
+    # eligibility. A uniform policy only needs to know the load owns a slot.
+    with (
+        gb300_target(),
+        forbid_cuda_work(),
+        patch(
+            "helion._compiler.cute.cute_mma._first_config_dependent_eviction_slot",
+            return_value=0,
+        ),
+    ):
+        source = bound.to_code(cfg)
+        spec = bound.config_spec
+        sites = spec.tcgen05.grouped_tma_policy_sites
+        assert sites[2] is not None
+        with patch.object(
+            spec.tcgen05,
+            "grouped_tma_policy_sites",
+            (*sites[:2], sites[2]._replace(stable=False)),
+        ):
+            generation = ConfigGeneration(spec)
+            transferred = generation.unflatten(generation.flatten(cfg))
+            transferred_source = bound.to_code(transferred)
+    shared = ("tcgen05_grouped_tensormap_b_desc_ptr", "_cute_tma_l2_evict_last()")
+    for program in (source, transferred_source):
+        assert (shared in _hinted_copy_descriptors(program)) is hinted
+
+
+@pytest.mark.parametrize("held", [1, 2])
+def test_geometry_overrides_select_the_effective_weight_policies(held: int) -> None:
+    bound, _ = _shared_swiglu_cpu_bind()
+    sampled = 3 - held
+    cfg = _dual_b_cfg(
+        cluster_m=sampled, cluster_n=1, source_m=128 * sampled, mma_n=128 * sampled
+    ).config
+    overrides = _dual_b_cfg(
+        cluster_m=held, cluster_n=1, source_m=128 * held, mma_n=128 * held
+    ).config
+    overrides["tcgen05_warp_register_reallocation"] = held == 2
+    slots = bound.config_spec.load_eviction_policies.length  # type: ignore[attr-defined]
+    key = "load_eviction_policies"
+    opposing = [""] * (slots - 2) + ["l2_last", "streaming"]
+    proposal = helion.Config(**(cfg | {key: opposing}))
+    gen = ConfigGeneration(bound.config_spec, overrides=overrides)  # type: ignore[attr-defined]
+    chosen = gen.unflatten(gen.flatten(proposal))
+    assert chosen.get(key) == (opposing if held == 1 else None)
+    assert gen.unflatten(gen.flatten(chosen)) == chosen
+    assert gen.layer_overrides(proposal).get(key) == chosen.get(key)
+    spec = bound.config_spec  # type: ignore[attr-defined]
+    external, _ = spec.search_proposal(proposal, overrides)
+    assert gen.layer_overrides(external).get(key) == chosen.get(key)
+    ordinary, changed = spec.search_proposal(proposal, {})
+    assert ordinary.get(key) == (opposing if sampled == 1 else None)
+    assert (key in changed) == (sampled == 2)
+    bm, bn, bk = overrides["block_sizes"]
+    for sizes in ((bm, bn, bk), [[bm, bn], bk], ((bm, bn), bk)):
+        alternate = overrides | {"block_sizes": sizes}
+        alternate_gen = ConfigGeneration(spec, overrides=alternate)
+        admitted, _ = spec.search_proposal(proposal, alternate)
+        assert alternate_gen.layer_overrides(admitted) == gen.layer_overrides(external)
+        assert alternate_gen.unflatten(alternate_gen.flatten(proposal)) == chosen
+    # A user-held policy is applied after projection, even if the two-CTA
+    # copy must emit its neutral hint for the two different priorities.
+    pinned = ConfigGeneration(bound.config_spec, overrides=overrides | {key: opposing})  # type: ignore[attr-defined]
+    assert pinned.unflatten(pinned.flatten(proposal))[key] == opposing
+    pinned_proposal, _ = spec.search_proposal(proposal, overrides | {key: opposing})
+    assert pinned.layer_overrides(pinned_proposal)[key] == opposing
+
+
+def test_grouped_llm_and_flat_search_share_policy_identity() -> None:
+    bound, _ = _shared_swiglu_cpu_bind()
+    spec = bound.config_spec  # type: ignore[attr-defined]
+    generation = ConfigGeneration(spec)
+    key = "load_eviction_policies"
+    a_only = ["", "", "l2_last", "", ""]
+    opposing = ["", "", "l2_last", "l2_last", "streaming"]
+    cfg = _dual_b_cfg(cluster_m=2, cluster_n=1, source_m=256, mma_n=256)
+    direct = helion.Config.from_dict(cfg.config | {key: a_only})
+    conflicting = helion.Config.from_dict(cfg.config | {key: opposing})
+    admitted, changes = spec.search_proposal(conflicting, {})
+    assert admitted == spec.search_proposal(direct, {})[0]
+    sampled = generation.unflatten(generation.flatten(conflicting))
+    assert admitted.get(key) == sampled.get(key) == a_only
+    assert key in changes
+    for flag in ("cute_wide_packet_hints", "cute_scalar_load_hints"):
+        assert admitted[flag] is sampled[flag] is True
+        assert flag in changes
+    sparse = helion.Config.from_dict({"block_sizes": cfg.block_sizes, key: opposing})
+    assert not spec.search_proposal(sparse, {})[0].get(key)
+    assert not generation.unflatten(generation.flatten(sparse)).get(key)
+
+
+def test_authored_load_priority_owns_no_grouped_policy_slot() -> None:
+    _, args = _geglu_cpu_bind()
+    with gb300_target(), forbid_cuda_work():
+        bound = _grouped_dual_b_geglu._bind_isolated((*args, "evict_last"))
+        slots = bound.config_spec.tcgen05.grouped_tma_policy_sites
+        assert slots[1] is not None and slots[1].stable and slots[2] is None
+        cfg = _dual_b_cfg(
+            cluster_m=2, cluster_n=1, source_m=256, mma_n=256, carrier_bm=256
+        )
+        count = bound.config_spec.load_eviction_policies.length
+        cfg.config["load_eviction_policies"] = ["l2_last"] * count
+        generation = ConfigGeneration(bound.config_spec)
+        transferred = generation.unflatten(generation.flatten(cfg))
+        assert not transferred["load_eviction_policies"][slots[1].index]
+        assert _hinted_copy_descriptors(bound.to_code(cfg)) == _hinted_copy_descriptors(
+            bound.to_code(transferred)
+        )
+
+
 def test_grouped_dual_b_geglu_fp_contraction_and_scalar_silu_codegen() -> None:
     groups, rows, k, n = 4, 1024, 256, 256
-    args = (
-        torch.empty((rows, k), dtype=torch.bfloat16),
-        torch.empty((groups, n, k), dtype=torch.bfloat16),
-        torch.empty((groups, n, k), dtype=torch.bfloat16),
-        torch.arange(0, rows + 1, rows // groups, dtype=torch.int32),
-    )
+    bound, args = _geglu_cpu_bind()
     cfg = _dual_b_cfg(
         cluster_m=2,
         cluster_n=1,
@@ -286,7 +529,7 @@ def test_grouped_dual_b_geglu_fp_contraction_and_scalar_silu_codegen() -> None:
         carrier_bn=128,
     )
     with gb300_target(), forbid_cuda_work():
-        src = _grouped_dual_b_geglu._bind_isolated(args).to_code(cfg)
+        src = bound.to_code(cfg)
         src_bf16 = _grouped_dual_b_geglu_bf16_round._bind_isolated(args).to_code(cfg)
         args_unpad = (
             torch.empty((rows, k), dtype=torch.bfloat16),

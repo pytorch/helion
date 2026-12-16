@@ -227,6 +227,54 @@ def test_guarded_lanes_keep_the_staged_form() -> None:
     assert hinted.count(".load()") == 0
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _doubled_windows(x: torch.Tensor, window: int, pad: int) -> torch.Tensor:
+    """``sliding_windows`` with an fp32 product on every element."""
+    window, pad = hl.specialize(window), hl.specialize(pad)
+    _, seq, channels = x.shape
+    flat = x.view(-1)
+    n = flat.size(0)
+    out = torch.empty([n, window], dtype=x.dtype, device=x.device)
+    for tile_n, tile_k in hl.tile([n, window]):
+        i = tile_n.index
+        k = tile_k.index
+        src = ((i // channels) % seq)[:, None] + k[None, :] - pad
+        in_seq = (src >= 0) & (src < seq)
+        offset = i[:, None] + channels * (k[None, :] - pad)
+        value = hl.load(flat, [offset], extra_mask=in_seq).to(torch.float32)
+        out[tile_n, tile_k] = (value * 2.0).to(x.dtype)
+    return out
+
+
+def test_paired_lanes_keep_the_staged_form() -> None:
+    # ``pair_lane_math`` runs before ``stage_cta_stores`` and is on unless a
+    # config says otherwise.  A 4-slot window fills its 4-slot tile, so the
+    # stores have no mask and the V-loops are bodies the pairs take: each
+    # slot's product is one packed multiply per two lanes.  The proof takes
+    # that call for the product it replaces, and the tile stages as it does
+    # with scalar lanes.
+    args = (_windows(), 4, 1)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_doubled_windows, args, capability=(10, 3))
+        paired, scalar = (
+            bound.to_code(
+                bound.config_spec.normalized_config(
+                    helion.Config.from_dict(_TILE | knob)
+                )
+            )
+            for knob in ({}, {"cute_pair_lane_math": False})
+        )
+    assert paired.count("cute.arch.mul_packed_f32x2(") == 4
+    assert "_packed_f32x2(" not in scalar
+    for code in (paired, scalar):
+        assert "= cute.arch.alloc_smem(cutlass.BFloat16, 256, alignment=16)" in code
+        assert code.count("cute.arch.sync_threads()") == 1
+        assert _direct_stores(code) == 0
+    # Both lanes of a pair store into the image.
+    assert paired.count("- _cta_stage_base)).store(") == 8
+    assert scalar.count("- _cta_stage_base)).store(") == 4
+
+
 def _declines(
     kernel: Kernel[Any],
     args: tuple[object, ...],
@@ -317,6 +365,7 @@ def _stage(source: str, **overrides: Any) -> tuple[bool, str]:
             "out": torch.empty(24, 2, dtype=torch.bfloat16),
             "x": torch.empty(48, dtype=torch.bfloat16),
         },
+        "parameters": {"out", "x"},
         "base_aligned": lambda tensor: True,
         "proven_disjoint_tensor_pairs": {frozenset(("out", "x"))},
         "proven_tensor_stride_values": {("out", 0): 2, ("out", 1): 1},
@@ -368,6 +417,105 @@ def test_the_proof_stages_a_row_tile() -> None:
     assert "_cta_stage_base_1 = cutlass.Int32(tile_offset_0) * 2" in code
     assert "if _cta_stage_thread_2 < 1:" in code
     assert "(out.iterator + cutlass.Int32(indices_0)" not in code
+
+
+# The two lanes of ``_ROWS`` as ``cute_pair_lane_math`` leaves them: one trip
+# of the pair loop, a packet of the two elements, one call for both lanes.
+_PAIRED_ROWS = """
+    tile_offset_0 = cutlass.Int32(cute.arch.block_idx()[0]) * _BLOCK_SIZE_0
+    indices_0 = tile_offset_0 + cutlass.Int32(cute.arch.thread_idx()[0])
+    packet = cute.arch.load(x.iterator + cutlass.Int32(indices_0) * 2, ir.VectorType.get([2], cutlass.Uint16.mlir_type))
+    for lane_1_pair in cutlass.range_constexpr(1):
+        value = cutlass.Float32(cutlass.Uint16(packet[2 * lane_1_pair]).bitcast(cutlass.BFloat16))
+        value_b = cutlass.Float32(cutlass.Uint16(packet[2 * lane_1_pair + 1]).bitcast(cutlass.BFloat16))
+        {pair}
+        {store}
+        {store_b}
+"""
+_LANES = "(value, value_b)"
+_PAIRS = {
+    "product": f"value, value_b = cute.arch.mul_packed_f32x2({_LANES}, {_LANES})",
+    "sum": f"value, value_b = cute.arch.add_packed_f32x2({_LANES}, {_LANES})",
+    "difference": f"value, value_b = cute.arch.sub_packed_f32x2({_LANES}, {_LANES})",
+    "fma": (
+        f"value, value_b = cute.arch.fma_packed_f32x2({_LANES}, {_LANES}, {_LANES})"
+    ),
+    "exp": f"value, value_b, scale, scale_b = _cute_exp_f32x2_parts{_LANES}",
+    "half_extremum": (
+        "value = cute.arch.fmax(value, _cute_half_packet_extremum_f32("
+        "packet, 2, cutlass.BFloat16, 'max'), nan=True)"
+    ),
+    # The exact division's pair, and the scalar helper it replaces.
+    "division": (
+        "value, value_b = _cute_exact_div_fast_f32x2(value, value_b, divisor, recip)"
+    ),
+    "scalar_division": "value = _cute_exact_div_fast_f32(value, divisor, recip)",
+}
+
+
+def _paired_rows(pair: str) -> str:
+    return _PAIRED_ROWS.format(
+        pair=_PAIRS[pair],
+        store=_STORE.replace("lane_1", "2 * lane_1_pair"),
+        store_b=_STORE.replace("lane_1", "2 * lane_1_pair + 1").replace(
+            "(value)", "(value_b)"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "pair", ["product", "sum", "difference", "fma", "exp", "half_extremum"]
+)
+def test_the_proof_takes_the_packed_calls_of_paired_lanes(pair: str) -> None:
+    # What ``pair_lane_math`` and ``pack_half_extremum_folds`` put into a
+    # lane loop for arithmetic the proof takes (``*``, ``+``, ``-``,
+    # ``cute.math.fma``, ``cute.math.exp``, ``cute.arch.fmax``): register
+    # arithmetic as well, so the body stages as ``_ROWS`` does.
+    staged, code = _stage(_paired_rows(pair))
+    assert staged
+    assert "alloc_smem(cutlass.BFloat16, 8, alignment=16)" in code
+    assert "(out.iterator + cutlass.Int32(indices_0)" not in code
+    assert _PAIRS[pair] in code
+
+
+@pytest.mark.parametrize("pair", ["division", "scalar_division"])
+def test_the_proof_declines_the_exact_division_paired_or_not(pair: str) -> None:
+    # No rule of the relocation proofs covers the exact division's helper,
+    # so its pair is not taken either: the knob does not decide the staging.
+    source = _paired_rows(pair)
+    before = ast.unparse(ast.parse(textwrap.dedent(source)))
+    staged, code = _stage(source)
+    assert not staged
+    assert code == before
+
+
+@pytest.mark.parametrize(
+    "case", ["name_bound_in_the_body", "name_of_a_parameter", "half_fold_of_a_tensor"]
+)
+def test_the_proof_takes_a_packed_call_only_for_what_the_pairs_emit(case: str) -> None:
+    # The proof knows a packed call by its name and runs apart from the
+    # passes that emit it.  It takes one only in a body the pairing takes,
+    # where neither a statement nor a parameter of the kernel binds a name
+    # the pairing reads as the generated module's: bound to
+    # ``cute.arch.lane_idx``, the exp pair's name is no arithmetic.  And it
+    # takes the half fold only of a loaded packet, a register value: the
+    # helper reads a tensor's lanes from memory.
+    overrides: dict[str, Any] = {}
+    source = _paired_rows("exp")
+    if case == "name_bound_in_the_body":
+        source = "\n    _cute_exp_f32x2_parts = cute.arch.lane_idx" + source
+    elif case == "name_of_a_parameter":
+        overrides["parameters"] = {"out", "x", "_cute_exp_f32x2_parts"}
+    else:
+        source = _paired_rows("half_extremum").replace(
+            "_cute_half_packet_extremum_f32(packet,",
+            "_cute_half_packet_extremum_f32(x,",
+        )
+        assert "_cute_half_packet_extremum_f32(x," in source
+    before = ast.unparse(ast.parse(textwrap.dedent(source)))
+    staged, code = _stage(source, **overrides)
+    assert not staged
+    assert code == before
 
 
 @pytest.mark.parametrize(

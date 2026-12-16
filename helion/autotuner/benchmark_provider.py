@@ -503,6 +503,10 @@ def _resident_baseline_graphs(
         and _BENCHMARK_CUDAGRAPH_ENV not in os.environ
         and (backend is None or backend.get_do_bench() in (None, do_bench))
         and _active_handoff.get() is None
+        # NVIDIA only: HIP graphs are captured as well
+        # (``_cudagraph_unavailable_reason``), but this clock's batches and its
+        # restart on a capture miss have not run on ROCm.
+        and torch.version.hip is None
         and _cudagraph_unavailable_reason() is None
     )
 
@@ -915,6 +919,13 @@ class BenchmarkProvider(abc.ABC):
     # config compiled); kept for the search's batch summary and surfaced as
     # the no-viable-config error when a budget cut ends the batch early.
     batch_first_compile_error: Exception | None = None
+    # The configs of the last batch that the backend declined when it
+    # generated their code (``exc.InvalidConfig``, ``exc.BackendUnsupported``):
+    # the compiler never saw them and nothing was timed, so a search that
+    # counts its trials need not count them. Empty for a provider that does
+    # not tell them from other failures, and for a kernel of a process
+    # group, whose ranks must count alike and need not decline alike.
+    batch_declined_configs: Sequence[Config] = ()
 
     @abc.abstractmethod
     def __init__(
@@ -1219,7 +1230,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # this process sets it once, after its initial population
     # (``PopulationBasedSearch._settle_candidate_timer``). An event pair
     # around one launch also holds the launch's time on the host, which a
-    # replay leaves out. False: CUDA events time them.
+    # replay leaves out. A search on ROCm, whose benchmark worker cannot
+    # trace, sets it as well, and the worker's jobs then read the same
+    # batches (``_worker_replay_batch_us``). False: CUDA events time them.
     replay_search_candidates: bool = False
     # This shape's multi-input baseline was measured in a resident graph.
     # Its candidates must all give comparable readings.
@@ -1322,6 +1335,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
         # installs to price the initial population.
         self.batch_configs_started: int = 0
+        # With a pool, whether a config of the batch in progress has compiled
+        # on every rank, as its budget steps learn it (``_budget_step_synced``).
+        self._batch_compiled_on_every_rank: bool = False
         self._effective_source_hashes: set[str] = set()
         self._effective_source_results: dict[str, BenchmarkResult] = {}
         self._invalid_effective_source_hashes: set[str] = set()
@@ -1441,8 +1457,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         of the size of a batch of candidates, which the budget covers as it
         covers theirs.  The hook is asked as it is, without agreeing the
         cutoff across a process group: only a search that reads its
-        candidates from the CUDA activity trace runs such a pass, and none
-        in a process group does.  Without ``autotune_budget_seconds`` the
+        candidates from the CUDA activity trace, or from graph replays in
+        the worker on ROCm, runs such a pass, and none in a process group
+        does.  Without ``autotune_budget_seconds`` the
         hook never says stop and every function is timed.
         """
         previous = self._isolated_timings_budgeted
@@ -3862,7 +3879,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             args_path=args_path,
         )
 
-    def _budget_step_synced(self, *, protected: bool) -> tuple[bool, bool]:
+    def _budget_step_synced(
+        self, *, protected: bool, compiled_last: bool | None = None
+    ) -> tuple[bool, bool]:
         """Ask the budget hook before a compile or benchmark step.
 
         Returns ``(exceeded, stop)``. ``exceeded`` is whether any rank's hook
@@ -3877,16 +3896,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         collectives would deadlock the group); a protected step still asks
         the hook (a hook that counts or logs sees every step) and still takes
         part in the collective so every rank runs the same number of them.
+        ``protected`` is this rank's reading, of its own measurements, which
+        a failure on one rank only makes differ: the step is protected on
+        every rank when it is on one. ``compiled_last``, for a compile with
+        a pool, is whether this rank compiled the config the batch attempted
+        before this one: that compile is protected only while no config of
+        the batch has compiled on every rank, which is what the batch goes
+        on to time (``compile_unit``).
         Single-process autotune skips the all-gather because
         ``all_gather_object`` returns ``[obj]`` when distributed is not
         initialized.
         """
-        exceeded = any(
-            all_gather_object(
-                self.budget_exceeded_fn(),
-                process_group_name=self.kernel.env.process_group_name,
-            )
+        steps = all_gather_object(
+            (self.budget_exceeded_fn(), protected, compiled_last),
+            process_group_name=self.kernel.env.process_group_name,
         )
+        exceeded = any(step[0] for step in steps)
+        protected = any(step[1] for step in steps)
+        if compiled_last is not None:
+            if all(step[2] for step in steps):
+                self._batch_compiled_on_every_rank = True
+            protected = protected and not self._batch_compiled_on_every_rank
         return exceeded, exceeded and not protected
 
     def _precompile_pool_enabled(self) -> bool:
@@ -4068,14 +4098,26 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         batch still attempts up to ``_BUDGET_EXEMPT_CANDIDATES`` more
         candidates (compiles; with a pool also that many timings of already
         compiled configs, and no further compile once something in the batch
-        is compiled) so a budget that runs out early returns a config when
-        one of those works instead of ``NoConfigFound``; a runtime failure
-        or a compile failure uses one of those attempts. The cutoff is
-        synchronized across the process group via ``_budget_step_synced``.
+        is compiled, on every rank of a process group) so a budget that runs
+        out early returns a config when one of those works instead of
+        ``NoConfigFound``; a runtime failure or a compile failure uses one of
+        those attempts. The cutoff and the exemption are synchronized across
+        the process group via ``_budget_step_synced``: a rank goes on while
+        a peer has nothing measured.
         Without a pool a compiler seed's source is known only once the seed
         itself is compiled: a representative of that source timed earlier
         is not treated as a seed (no timeout retry), the seed is when its
         turn comes.
+
+        The no-viable-config error (see :meth:`BenchmarkProvider.benchmark`)
+        is raised, or kept, when the batch ends: a rank of a process group on
+        which no config compiled first takes part in every collective of the
+        batch, as its peers do. A peer drops the configs that failed on that
+        rank (``peer_compilation_fail``), and the ranks share the error: a
+        rank with no such error of its own raises, or keeps, an
+        ``AutotuneError`` naming a peer's, so the ranks end the search
+        together. (Not ``NoConfigFound``, after which some callers go on: a
+        best-of-K trial, a stage of the LLM-seeded hybrid.)
 
         The precompile-phase wait (``PrecompileFuture.wait_for_all``)
         is not budget-aware: once the compile loop has queued
@@ -4098,7 +4140,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         self._no_viable_config_error = None
         self.batch_configs_started = 0
+        self._batch_compiled_on_every_rank = False
         self.batch_first_compile_error = None
+        declined: list[Config] = []
+        self.batch_declined_configs = declined
         all_configs = configs
         compiled: dict[int, Callable[..., object]] = {}
         inline_compile_times: dict[int, float] = {}
@@ -4223,13 +4268,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # Past the budget, a few more candidates still compile while
                 # the search has no successful measurement (streaming times
                 # each at once; with a pool, only while nothing in the batch
-                # is compiled yet, since compiled configs are timed first).
+                # has compiled on every rank yet, since compiled configs are
+                # timed first).
                 protected = (
                     metrics.num_successful_candidate_measurements == 0
                     and exemptions["compile"] < _BUDGET_EXEMPT_CANDIDATES
-                    and (streaming or not compiled)
                 )
-                exceeded, stop = self._budget_step_synced(protected=protected)
+                exceeded, stop = self._budget_step_synced(
+                    protected=protected,
+                    compiled_last=None
+                    if streaming
+                    else bool(attempted) and attempted[-1] in compiled,
+                )
                 if stop:
                     return False
                 if exceeded:
@@ -4340,6 +4390,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     )
                     self._record_compile_failure(config, e)
                     record_compile_failure_row(i)
+                    if (
+                        isinstance(e, (exc.InvalidConfig, exc.BackendUnsupported))
+                        and self.kernel.env.process_group_name is None
+                    ):
+                        declined.append(config)
                     maybe_dump_triton_failure(
                         self.kernel, config, e, captured_output=captured[0] or None
                     )
@@ -4354,8 +4409,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     if first_error["value"] is None:
                         first_error["value"] = e
                     if no_viable_config:
-                        if raise_if_no_viable_config:
-                            raise
+                        # Kept, or raised at the end of the batch: a rank
+                        # that raised here would leave its peers waiting in
+                        # the collectives between here and there. (The end
+                        # of the batch finds the error without this, but
+                        # takes the batch's first one.)
                         self._no_viable_config_error = e
                 return True
 
@@ -4757,9 +4815,33 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             and metrics.num_successful_candidate_measurements == 0
             and self._no_viable_config_error is None
         ):
-            if raise_if_no_viable_config:
-                raise first_error["value"]
             self._no_viable_config_error = first_error["value"]
+        if self.batch_configs_started and not compiled:
+            # No config of the batch compiled on every rank, which the ranks
+            # of a process group agree on (``compile_unit``). They share the
+            # no-viable-config error too: a rank with none of its own has a
+            # peer's, so the ranks end the search together, where a rank
+            # that went on waited in collectives the others never join. An
+            # ``AutotuneError`` ends a search as a compile error does; after
+            # ``NoConfigFound`` some callers go on to another trial or stage.
+            own = self._no_viable_config_error
+            reasons = all_gather_object(
+                None if own is None else _first_line(own),
+                process_group_name=self.kernel.env.process_group_name,
+            )
+            on_a_peer = next((reason for reason in reasons if reason is not None), None)
+            if own is None and on_a_peer is not None:
+                self._no_viable_config_error = exc.AutotuneError(
+                    "No config compiled on every rank of the process group; "
+                    f"on a peer rank: {on_a_peer}"
+                )
+        # The one place the no-viable-config error leaves the batch, past
+        # every collective of it: a rank on which nothing compiled has paired
+        # each of them with its peers, as a rank that keeps the error does.
+        no_viable_config_error = self._no_viable_config_error
+        if raise_if_no_viable_config and no_viable_config_error is not None:
+            self._no_viable_config_error = None
+            raise no_viable_config_error
 
         # Repairs discovered in this batch update its positional results. The
         # provider also retains them for the search to apply to members and
@@ -5128,6 +5210,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     warmup=1,
                     rep=CANDIDATE_WINDOW_MS,
                     fixed_repetitions=retry_repetitions,
+                    candidate=True,
                 )
             if latency is None:
                 return None
@@ -5304,7 +5387,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         try:
             return self._run_subprocess_benchmark_job(
-                fn, warmup=1, rep=CANDIDATE_WINDOW_MS
+                fn, warmup=1, rep=CANDIDATE_WINDOW_MS, candidate=True
             )
         except BenchmarkCompileTimeout as error:
             if error.cold_start_seconds is None or self.budget_exceeded_fn():
@@ -5314,7 +5397,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"compile deadline ({error}) as the first job of a fresh worker "
                 f"that took {error.cold_start_seconds:.1f}s to start"
             )
-        return self._run_subprocess_benchmark_job(fn, warmup=1, rep=CANDIDATE_WINDOW_MS)
+        return self._run_subprocess_benchmark_job(
+            fn, warmup=1, rep=CANDIDATE_WINDOW_MS, candidate=True
+        )
 
     def _run_subprocess_accuracy_check_job(
         self, fn: CompiledConfig, *, config: Config | None = None
@@ -5381,7 +5466,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         args_slot: int | None = None,
         timeout: float | None = None,
         l2_flush_mode: str | None = None,
+        candidate: bool = False,
     ) -> float | None:
+        """Time ``fn`` in the benchmark worker; ``None`` when the worker
+        cannot take it (the caller falls back in-process, or a re-timing has
+        no reading). A ``candidate``'s first reading is the one that may fall
+        back to the CUDA events in a search that reads graph replays
+        (``replay_timer_kwargs``); any other window of such a search that the
+        replays do not read, which the worker's timer returns as ``inf``, is
+        no reading."""
         if self._precompile_args_path is None or self._subprocess_wrapper_unloadable:
             return None
         phase_cache_key: tuple[str, int] | None = None
@@ -5407,6 +5500,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         worker = self._get_benchmark_worker()
         if phase_cache_key is not None:
             self._phase_worker_touched = True
+        # a search that reads graph replays in the worker reads them in its
+        # candidates', re-timings' and per-call flushed final windows, as
+        # the in-process timers do (``replay_timer_kwargs``)
+        replay_batch_us = self._worker_replay_batch_us(l2_flush_mode)
 
         job = BenchmarkJob(
             fn_spec=fn_spec,
@@ -5430,6 +5527,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.trace_search_candidates and l2_flush_mode is None
             ),
             phase_cache_key=phase_cache_key,
+            replay_batch_us=replay_batch_us,
+            replay_batch_only=replay_batch_us is not None and not candidate,
         )
         if timeout is None:
             timeout = float(self.settings.autotune_benchmark_timeout)
@@ -5439,7 +5538,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # the window runs a profiling session in the worker
             self.worker_profiled = True
         try:
-            return float(
+            timing = float(
                 worker.run(
                     job,
                     timeout=timeout,
@@ -5454,6 +5553,55 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 raise
             self._disable_unloadable_benchmark_worker(error)
             return None
+        if job.replay_batch_only and not math.isfinite(timing):
+            # (a launch or a batch that could not be captured, samples the
+            # flushes left nothing of: the member keeps the reading it has)
+            return None
+        return timing
+
+    def _worker_replay_batch_us(self, l2_flush_mode: str | None) -> float | None:
+        """The kernel time of a batched graph replay that a benchmark job in
+        the window of ``l2_flush_mode`` reads (``BenchmarkJob.replay_batch_us``)
+        in a search that settled on graph replays in the worker
+        (``replay_search_candidates``; the in-process timers take
+        ``replay_timer_kwargs``): the search's own windows (no regime named)
+        and the final selection's per-call flushed ones. ``None`` for other
+        regimes, other searches and a wall-clock worker."""
+        if (
+            not self.replay_search_candidates
+            or l2_flush_mode not in (None, "call")
+            or self._subprocess_benchmark_uses_wall_clock()
+        ):
+            return None
+        return SEARCH_REPLAY_BATCH_US
+
+    def worker_graph_replay_window(
+        self, fn: CompiledConfig
+    ) -> IsolatedBenchmarkTiming | None:
+        """One re-timing window of ``fn`` in the benchmark worker on the
+        batched graph replays of a search that settles on them there
+        (``_worker_replay_batch_us``): whether the worker reads ``fn`` from
+        them. A reading says it does. ``None`` says it does not: a launch
+        or a batch that cannot be captured (one that synchronizes with the
+        host), a job the worker cannot take or that fails, a worker that
+        cannot time at all. An ``IsolatedBenchmarkFailure`` is a window
+        that timed out or left a sticky device error (``benchmark_isolated``).
+        ``graph_replay_reads`` asks this process the same; asking the worker
+        keeps the probe's graph capture out of the autotuning process, whose
+        cooperative launches side-stream launches can slow on ROCm
+        (``benchmarking._capture_stream``)."""
+        previous = self.replay_search_candidates
+        self.replay_search_candidates = True
+        try:
+            timings = self.benchmark_isolated(
+                [fn],
+                warmup=1,
+                rep=CANDIDATE_WINDOW_MS,
+                desc="Graph replay probe",
+            )
+        finally:
+            self.replay_search_candidates = previous
+        return None if timings is None else timings[0]
 
     def _get_benchmark_worker(self) -> BenchmarkWorker:
         if self._benchmark_worker is None:
@@ -5804,6 +5952,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return None
         if args_slots is None:
             args_slots = [None] * len(fns)
+        run_job = self._run_subprocess_benchmark_job
+        if fixed_repetitions is not None:
+            # (named only where given: a job without them is asked as before)
+            run_job = functools.partial(run_job, fixed_repetitions=fixed_repetitions)
 
         timings: list[IsolatedBenchmarkTiming] = []
         for index, (fn, args_slot) in enumerate(zip(fns, args_slots, strict=True)):
@@ -5816,18 +5968,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self._shutdown_isolated_worker(index - 1 if index else None, timings)
             try:
                 try:
-                    timing = self._run_subprocess_benchmark_job(
+                    timing = run_job(
                         cast("CompiledConfig", fn),
                         warmup=warmup,
                         rep=rep,
                         args_slot=args_slot,
                         timeout=timeout,
                         l2_flush_mode=l2_flush_mode,
-                        **(
-                            {"fixed_repetitions": fixed_repetitions}
-                            if fixed_repetitions is not None
-                            else {}
-                        ),
                     )
                 except BenchmarkWorkerUnkillable as error:
                     # the worker that could not be reaped ran this candidate;

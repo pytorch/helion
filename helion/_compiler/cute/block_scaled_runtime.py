@@ -906,6 +906,7 @@ class Sm100BlockScaledGemm:
         pooled: bool = False,
         mixed_rows: bool = False,
         window_program: tuple | None = None,
+        window_table_count: int = 0,
         companion: tuple[int, Any] | None = None,
         rows_first: bool = False,
         l2_group_m: int = 1,
@@ -1075,7 +1076,7 @@ class Sm100BlockScaledGemm:
         # of gated values, half the chunk's columns, and stores its bytes and
         # its code itself.
         assert window_program is None or (
-            valid_window_program(window_program)
+            valid_window_program(window_program, window_table_count)
             and gated_columns != 0
             and not gated_lane_pairs
             and epilogue_n == 2 * window_program[0]
@@ -1084,6 +1085,7 @@ class Sm100BlockScaledGemm:
             and logical_m_per_cta == 128
         )
         self.window_program = window_program
+        self.window_table_count = window_table_count
         assert type(reuse_row_scale) is bool and (
             not reuse_row_scale or block_scaled_batch_size is not None
         )
@@ -2456,15 +2458,28 @@ class Sm100BlockScaledGemm:
 
     @cute.jit
     def _paired_gate_value(
-        self, x: cutlass.Float32, y: cutlass.Float32
+        self, raw: cutlass.BFloat16, y: cutlass.Float32, tables: tuple
     ) -> cutlass.BFloat16:
-        return cutlass.BFloat16(self._paired_gate_product(x, y))
+        return cutlass.BFloat16(self._paired_gate_product(raw, y, tables))
 
     @cute.jit
     def _paired_gate_product(
-        self, x: cutlass.Float32, y: cutlass.Float32
+        self, raw: cutlass.BFloat16, y: cutlass.Float32, tables: tuple
     ) -> cutlass.Float32:
         """The gate of one rounded pair, before any rounding of its own."""
+        if cutlass.const_expr(len(tables) != 0):
+            assert self.window_program is None and len(tables) == 1
+            # Read before widening: a BF16-to-FP32 conversion can quiet a NaN.
+            factor = tables[0][cutlass.Int32(raw.bitcast(cutlass.Uint16))]
+            if cutlass.const_expr(self.gated_clamp is not None):
+                assert self.gated_clamp is not None
+                _, limit = self.gated_clamp
+                y = cute.arch.fmax(y, cutlass.Float32(-limit), nan=False)
+                y = cute.arch.fmin(
+                    y, cutlass.Float32(limit), nan=False
+                ) + cutlass.Float32(1.0)
+            return factor * y
+        x = cutlass.Float32(raw)
         arg = x
         if cutlass.const_expr(self.gated_clamp is not None):
             assert self.gated_clamp is not None
@@ -2657,8 +2672,8 @@ class Sm100BlockScaledGemm:
         (``_balanced_worker``); without them the grid's row is.
         ``row_origin`` is the element of a flat ``output`` that holds the
         batch's first row (``block_scaled_row_base``).
-        ``window_codes`` is the one plane that takes the code of every
-        window of a gate quantized again (``block_scaled_window_program``).
+        ``window_codes`` carries the writable code plane and any lookup tables
+        for a window program, or the single read-only factor table for a dense gate.
 
         With ``bounds`` (``cute_scaled_persistent="pooled"``) the tiles are
         those of the whole batch: each warp looks its tile's product, rows
@@ -2754,7 +2769,7 @@ class Sm100BlockScaledGemm:
             )
         codes = None
         if cutlass.const_expr(self.window_program is not None):
-            assert len(window_codes) == 1
+            assert len(window_codes) == 1 + self.window_table_count
             assert len(placement) == 0 and not self.tma_output
             # A pool takes the plane of each tile's product in its loop.
             assert (batch_index is None) == (bounds is not None)
@@ -4626,9 +4641,9 @@ class Sm100BlockScaledGemm:
                                 gate = (f // self.gated_columns) * (
                                     2 * self.gated_columns
                                 ) + f % self.gated_columns
-                                x = cutlass.Float32(narrowed[gate])
+                                x = narrowed[gate]
                                 y = cutlass.Float32(narrowed[gate + self.gated_columns])
-                                values[j] = self._paired_gate_value(x, y)
+                                values[j] = self._paired_gate_value(x, y, window_codes)
                             packets = cute.recast_tensor(values, cutlass.Uint32)
                             even = cute.make_rmem_tensor(8, cutlass.BFloat16)
                             odd = cute.make_rmem_tensor(8, cutlass.BFloat16)
@@ -4677,6 +4692,7 @@ class Sm100BlockScaledGemm:
                                 tile_codes,
                                 m_start + tid,
                                 (n_start + ni * self.epi_n) // self.epi_n,
+                                window_codes[1:],
                             )
                     else:
                         assert shared_c is not None
@@ -4734,24 +4750,26 @@ class Sm100BlockScaledGemm:
                                         cute.copy(store_atom, src, panels[None, panel])
                                     for j in cutlass.range_constexpr(8):
                                         if cutlass.const_expr(self.gated_columns >= 8):
-                                            x = cutlass.Float32(panels[j, 0])
+                                            x = panels[j, 0]
                                             y = cutlass.Float32(panels[j, 1])
                                         else:
                                             gate = (j // self.gated_columns) * (
                                                 2 * self.gated_columns
                                             ) + j % self.gated_columns
                                             up = gate + self.gated_columns
-                                            x = cutlass.Float32(
-                                                panels[gate % 8, gate // 8]
-                                            )
+                                            x = panels[gate % 8, gate // 8]
                                             y = cutlass.Float32(panels[up % 8, up // 8])
                                         if cutlass.const_expr(float_gate):
                                             assert products is not None
                                             products[j % 4, j // 4] = (
-                                                self._paired_gate_product(x, y)
+                                                self._paired_gate_product(
+                                                    x, y, window_codes
+                                                )
                                             )
                                         else:
-                                            values[j] = self._paired_gate_value(x, y)
+                                            values[j] = self._paired_gate_value(
+                                                x, y, window_codes
+                                            )
                                     address = cutlass.Int64(gm) * output_strides[
                                         0
                                     ] + cutlass.Int64(gn)

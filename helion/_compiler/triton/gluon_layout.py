@@ -228,6 +228,8 @@ class _Loop:
     taken: collections.Counter[object] = dataclasses.field(
         default_factory=collections.Counter
     )
+    # An unrolled loop's remainder: the main loop's loop buffers (``loop_buffer``).
+    lent: list[Any] | None = None
 
 
 _STATE: dict[int, _Meta] = {}
@@ -331,7 +333,7 @@ class HelionGluonSemantic(GluonSemantic):
             if out.dtype.is_ptr():
                 ptr_ty = out.type.element_ty if _is_block(out) else out.dtype
                 elem = max(1, ptr_ty.element_ty.primitive_bitwidth // 8)
-            return _binary_ai(name, lhs, rhs, elem)
+            return _binary_ai(name, lhs, rhs, elem, shape)
         if name in _COMBINE:
             lhs, rhs = self._ai(args[0], shape), self._ai(args[1], shape)
             return _combine_ai(name, lhs, rhs, shape)
@@ -457,6 +459,10 @@ class HelionGluonSemantic(GluonSemantic):
             keys = {y.handle.id(), *itertools.islice(self.meta, new, None)}
             made.append((y, {k: dataclasses.replace(self.meta[k]) for k in keys}))
             return y
+        return self._take(loop, key, made, shared)
+
+    def _take(self, loop: _Loop, key: object, made: list[Any], shared: bool) -> Any:
+        """The next of ``made`` the trace of ``loop``'s body takes (``_ahead``)."""
         loop.taken[key] += not shared
         if (index := loop.taken[key] - 1 if not shared else 0) >= len(made):
             return None
@@ -523,12 +529,16 @@ class HelionGluonSemantic(GluonSemantic):
 
     def loop_buffer(self, element_ty: Any, shape: Any, layout: Any) -> Any:
         """Shared memory allocated ahead of the innermost loop being traced: the
-        dry run allocates, the body takes them in the same order."""
+        dry run allocates, the body takes them in the same order.  An unrolled
+        loop's remainder takes its main loop's (from its first unrolled step's),
+        which the main loop's last MMAs may still read: one set per loop."""
         shape = [gl._unwrap_if_constexpr(s) for s in shape]
         allocate = functools.partial(
             super().allocate_shared, element_ty, shape, layout, None
         )
         loops = self.generator._hl_loops
+        if loops and loops[-1].lent is not None:
+            return self._take(loops[-1], "buffer", loops[-1].lent, False)
         return self._ahead(loops[-1], "buffer", allocate) if loops else allocate()
 
     def _copy(self, value: Any, layout: Any) -> Any:
@@ -1098,7 +1108,21 @@ class HelionGluonSemantic(GluonSemantic):
         return super().atom_red_typechecking_impl(ptr, val, mask, op)
 
 
-def _binary_ai(name: str, lhs: _AI, rhs: _AI, elem: int) -> _AI:
+def _binary_ai(name: str, lhs: _AI, rhs: _AI, elem: int, shape: list[int]) -> _AI:
+    """Triton's AxisInfo of an add, sub or mul (``elem``: a pointer's element bytes)
+    of ``shape``: a result of known value (two constants, or a product with a zero)
+    is that constant over the whole shape (``BinaryOpVisitorImpl``)."""
+    value = None
+    if lhs.value is not None and rhs.value is not None:
+        value = {
+            "add": lhs.value + rhs.value,
+            "sub": lhs.value - rhs.value,
+            "mul": lhs.value * rhs.value,
+        }[name]
+    elif name == "mul" and 0 in (lhs.value, rhs.value):
+        value = 0
+    if value is not None:
+        return _AI.constant(value, shape)
     contig, div, const = [], [], []
     for d in range(len(lhs.contig)):
         lc, rc, lk, rk = lhs.contig[d], rhs.contig[d], lhs.const[d], rhs.const[d]
@@ -1124,14 +1148,7 @@ def _binary_ai(name: str, lhs: _AI, rhs: _AI, elem: int) -> _AI:
             dv = _gcd(ld, rd)
         contig.append(c)
         div.append(dv)
-    value = None
-    if lhs.value is not None and rhs.value is not None:
-        value = {
-            "add": lhs.value + rhs.value,
-            "sub": lhs.value - rhs.value,
-            "mul": lhs.value * rhs.value,
-        }[name]
-    return _AI(tuple(contig), tuple(div), tuple(const), value)
+    return _AI(tuple(contig), tuple(div), tuple(const))
 
 
 _COMBINE = {
@@ -1409,6 +1426,8 @@ def install(enabled: Any) -> None:
             self.semantic = HelionGluonSemantic(self.builder, self)
         # Loops being traced, the ``if`` and the loop carries being traced.
         self._hl_loops, self._hl_if, self._hl_carry = [], None, None
+        # The loop last traced, and the next one's ``_Loop.lent``.
+        self._hl_last, self._hl_lent = None, None
 
     def _verify_loop_carried_variable(
         self: Any, name: str, loop_val: Any, live_val: Any
@@ -1457,15 +1476,19 @@ def install(enabled: Any) -> None:
             if not isinstance(self.semantic, HelionGluonSemantic):
                 return visit(self, node)
             if isinstance(node, ast.For) and (loops := _unrolled(self, node)):
-                for loop in loops:
-                    self.visit(loop)
+                main, remainder = loops
+                self.visit(main)
+                self._hl_lent = self._hl_last.ahead.setdefault("buffer", [])
+                self.visit(remainder)
                 return None
             invariant = {v.handle.id() for v in self.lscope.values() if _is_block(v)}
-            self._hl_loops.append(_Loop(self._get_insertion_point_and_loc(), invariant))
+            loop = _Loop(self._get_insertion_point_and_loc(), invariant)
+            loop.lent, self._hl_lent = self._hl_lent, None
+            self._hl_loops.append(loop)
             try:
                 return visit(self, node)
             finally:
-                self._hl_loops.pop()
+                self._hl_last = self._hl_loops.pop()
 
         return visit_node
 
@@ -1488,8 +1511,10 @@ def install(enabled: Any) -> None:
         try:
             names, handles, tys = find_carries(self, node, liveins, ignore)
         finally:
-            # The loop op goes at the insertion point next: no hoisting there after.
+            # The loop op goes at the insertion point next: no hoisting there after
+            # (the body's trace takes what the dry run took again).
             self._hl_loops[-1].open = False
+            self._hl_loops[-1].taken.clear()
             # The dry run's ops are erased: forget their values (their addresses get reused) and uses.
             for k in set(_STATE) - keys:
                 del _STATE[k]

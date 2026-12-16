@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 import helion
 from helion._compiler.cute.cute_mma import analyze_cute_mma_node
+from helion._compiler.cute.cute_simt_gemv import simt_gemv_prologue_b_cast_facts
 from helion._compiler.cute.pipeline_smem import Tcgen05PipelineSmemFacts
 from helion._compiler.cute.pipeline_smem import prologue_extra_smem_bytes
 from helion._compiler.cute.tcgen05.operand_prologue import prologue_register_budget
@@ -52,6 +53,7 @@ from helion._testing.cute_operand_prologue_kernels import k_scale_q_only_rank4_a
 from helion._testing.cute_operand_prologue_kernels import k_scale_qk_dual_ab
 from helion._testing.cute_operand_prologue_kernels import k_softmax_pv_a
 from helion._testing.cute_operand_prologue_kernels import k_swiglu_a
+from helion._testing.cute_operand_prologue_kernels import k_weight_cast_kn
 from helion._testing.cute_operand_prologue_kernels import k_weight_cast_nk
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
@@ -2840,6 +2842,372 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             code_i4_16m = bk_i4_16m.to_code(bk_i4_16m.config_spec.default_config())
             ast.parse(code_i4_16m)
             self.assertIn("cache_policy=", code_i4_16m)
+
+    def test_simt_gemv_b_cast_prologue_admission_and_codegen(self) -> None:
+        """Pure K-major fp32->bf16/fp16 B-cast prologues admit simt_gemv at M<=4
+        while keeping tcgen05 prologues persistent and rejecting non-cast / MN-major
+        / bias-epilogue / N-first-root prologues."""
+
+        @helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+        def k_cast_scaled_nk(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n, _ = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], (w[tn, tk] * 2.0).to(x.dtype).t())
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+        def k_cast_bias_nk(
+            x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n, _ = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].to(x.dtype).t())
+                out[tm, tn] = (acc + bias[None, tn]).to(x.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+        def k_cast_n_first(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n, _ = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tn, tm in hl.tile([n, m]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].to(x.dtype).t())
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+        def k_cast_a_side(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            _, n = w.size()
+            out = torch.empty([m, n], dtype=w.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk].to(w.dtype), w[tk, tn])
+                out[tm, tn] = acc.to(w.dtype)
+            return out
+
+        @helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+        def k_cast_scaled_kn(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            _, n = w.size()
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], (w[tk, tn] * 2.0).to(x.dtype))
+                out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        with forbid_cuda_work(), gb300_target():
+            # 1. Admitted: M=1 bf16 and M=3 fp16 K-major fp32->16b B-cast ([N, K]).
+            bk1 = cpu_bind(
+                k_weight_cast_nk,
+                (
+                    torch.empty((1, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.float32),
+                ),
+            )
+            self.assertTrue(bk1.config_spec.tcgen05.simt_gemv_admitted)
+            self.assertIn("flat", bk1.config_spec.allowed_pid_types)
+            sg_seeds = [
+                s
+                for s in bk1.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            ]
+            self.assertEqual([s.config["block_sizes"][1] for s in sg_seeds], [4, 8, 2])
+            code1 = bk1.to_code(sg_seeds[0])
+            ast.parse(code1)
+            self.assertIn("load_nc_l2_evict_first_32b as _cute_simt_gemv_ld_w", code1)
+            self.assertIn("load_v16b_l1_l2_evict_last as _cute_simt_gemv_ld_x", code1)
+            self.assertIn("round_f32x2_to_bf16_f32x2 as _cute_simt_gemv_round2", code1)
+            self.assertIn("bf16x4_to_f32x4 as _cute_simt_gemv_unpack4", code1)
+            self.assertIn("unroll=2", code1)
+            self.assertIn(
+                "_gv_w_vtype = ir.VectorType.get([8], cutlass.Float32.mlir_type)", code1
+            )
+            self.assertIn("block=(32, 8, 1)", code1)
+            self.assertIn("'aligned_bytes': {'x': 16, 'w': 32}", code1)
+            self.assertIn("w.layout.stride[0]", code1)
+            self.assertIn("1: 'cutlass.Float32'", code1)
+            self.assertIn("'held_sizes': [[1, 4096], [4096, 4096], [1, 4096]]", code1)
+
+            # FP16 M=1 K=4096 selects fp16 round/unpack PTX helpers; a 16B-only
+            # aligned weight base falls back cleanly to 16B cooperative loads.
+            bk1_f16 = cpu_bind(
+                k_weight_cast_nk,
+                (
+                    torch.empty((1, 4096), dtype=torch.float16),
+                    torch.empty((512, 4096), dtype=torch.float32),
+                ),
+            )
+            s1_f16 = next(
+                s
+                for s in bk1_f16.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            )
+            code1_f16 = bk1_f16.to_code(s1_f16)
+            ast.parse(code1_f16)
+            self.assertIn(
+                "round_f32x2_to_fp16_f32x2 as _cute_simt_gemv_round2", code1_f16
+            )
+            self.assertIn("fp16x4_to_f32x4 as _cute_simt_gemv_unpack4", code1_f16)
+
+            w_align16 = torch.empty((512 * 4096 + 4,), dtype=torch.float32)[4:].view(
+                512, 4096
+            )
+            bk1_a16 = cpu_bind(
+                k_weight_cast_nk,
+                (torch.empty((1, 4096), dtype=torch.bfloat16), w_align16),
+            )
+            s1_a16 = next(
+                s
+                for s in bk1_a16.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            )
+            code1_a16 = bk1_a16.to_code(s1_a16)
+            ast.parse(code1_a16)
+            self.assertIn(
+                "load_nc_l2_evict_first_16b as _cute_simt_gemv_ld_w", code1_a16
+            )
+            self.assertIn(
+                "load_v8b_l1_l2_evict_last as _cute_simt_gemv_ld_x", code1_a16
+            )
+            self.assertIn("'aligned_bytes': {'x': 16, 'w': 16}", code1_a16)
+            self.assertIn("block=(32, 8, 1)", code1_a16)
+
+            # Strict validation passes simt_gemv flat, defaults an omitted
+            # pid_type on tcgen05 to persistent, and leaves explicit tcgen05
+            # flat alone (matching prior behavior); repair turns sampled
+            # tcgen05 flat persistent and restores tcgen05 tile floors.
+            strict_sg = dict(sg_seeds[0].config)
+            bk1.config_spec.normalize(strict_sg, _fix_invalid=False)
+            self.assertEqual(strict_sg["cute_matmul_family"], "simt_gemv")
+            self.assertEqual(strict_sg["pid_type"], "flat")
+
+            tc_seed_no_pid = dict(
+                next(
+                    s
+                    for s in bk1.config_spec.compiler_seed_configs
+                    if s.config.get("cute_matmul_family", "tcgen05") == "tcgen05"
+                ).config
+            )
+            tc_seed_no_pid.pop("pid_type", None)
+            bk1.config_spec.normalize(tc_seed_no_pid, _fix_invalid=False)
+            self.assertTrue(str(tc_seed_no_pid["pid_type"]).startswith("persistent"))
+
+            explicit_tc_flat: dict[str, object] = {
+                "block_sizes": [1, 4, 128],
+                "pid_type": "flat",
+                "cute_matmul_family": "tcgen05",
+            }
+            strict_tc_flat = dict(explicit_tc_flat)
+            bk1.config_spec.normalize(strict_tc_flat, _fix_invalid=False)
+            self.assertEqual(strict_tc_flat["pid_type"], "flat")
+            rep_tc = dict(explicit_tc_flat)
+            bk1.config_spec.normalize(rep_tc, _fix_invalid=True)
+            self.assertTrue(str(rep_tc["pid_type"]).startswith("persistent"))
+            self.assertGreaterEqual(rep_tc["block_sizes"][0], 8)
+            self.assertGreaterEqual(rep_tc["block_sizes"][1], 64)
+            idem_tc = dict(rep_tc)
+            bk1.config_spec.normalize(idem_tc, _fix_invalid=True)
+            self.assertEqual(idem_tc, rep_tc)
+
+            # ConfigGeneration round-trip keeps simt_gemv seeds and valid randoms.
+            gen1 = ConfigGeneration(bk1.config_spec)
+            def1 = gen1.default_flat_config_pair()
+            assert def1 is not None
+            self.assertTrue(str(def1[1].config["pid_type"]).startswith("persistent"))
+            gen_sg = [
+                c
+                for _, c in gen1.seed_flat_config_pairs()
+                if c.config.get("cute_matmul_family") == "simt_gemv"
+            ]
+            self.assertEqual(len(gen_sg), 3)
+            rng_state = random.getstate()
+            random.seed(0)
+            try:
+                for _ in range(24):
+                    flat = gen1.random_flat()
+                    cfg = gen1.unflatten(flat)
+                    idem = dict(cfg.config)
+                    bk1.config_spec.normalize(idem, _fix_invalid=True)
+                    self.assertEqual(idem, cfg.config)
+                    if cfg.config.get("cute_matmul_family") == "tcgen05":
+                        self.assertTrue(
+                            str(cfg.config["pid_type"]).startswith("persistent")
+                        )
+            finally:
+                random.setstate(rng_state)
+
+            bk3 = cpu_bind(
+                k_weight_cast_nk,
+                (
+                    torch.empty((3, 1024), dtype=torch.float16),
+                    torch.empty((512, 1024), dtype=torch.float32),
+                ),
+            )
+            self.assertTrue(bk3.config_spec.tcgen05.simt_gemv_admitted)
+            s3 = next(
+                s
+                for s in bk3.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            )
+            self.assertEqual(s3.config["block_sizes"][0], 4)
+            code3 = bk3.to_code(s3)
+            ast.parse(code3)
+            self.assertIn("_gv_wv1 = _cute_simt_gemv_ld16_evict_first", code3)
+            self.assertIn("block=(32, 4, 1)", code3)
+
+            # 1b. Admitted column-major [K, N] FP32 weights (non-square
+            # [1024, 256], 16B cooperative, rhs_n_stride_dim=1, w.layout.stride[1],
+            # held_sizes=[1024, 256]), plus direct check of the unswapped
+            # operands.swapped=False branch in simt_gemv_prologue_b_cast_facts.
+            bk_col = cpu_bind(
+                k_weight_cast_kn,
+                (
+                    torch.empty((1, 1024), dtype=torch.bfloat16),
+                    torch.empty((256, 1024), dtype=torch.float32).t(),
+                ),
+            )
+            self.assertTrue(bk_col.config_spec.tcgen05.swap_ab)
+            self.assertTrue(bk_col.config_spec.tcgen05.simt_gemv_admitted)
+            s_col = next(
+                s
+                for s in bk_col.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            )
+            code_col = bk_col.to_code(s_col)
+            ast.parse(code_col)
+            self.assertIn("w.layout.stride[1]", code_col)
+            self.assertIn(
+                "load_nc_l2_evict_first_16b as _cute_simt_gemv_ld_w", code_col
+            )
+            self.assertIn("load_v8b_l1_l2_evict_last as _cute_simt_gemv_ld_x", code_col)
+            self.assertIn("block=(32, 8, 1)", code_col)
+            self.assertIn(
+                "'held_sizes': [[1, 1024], [1024, 256], [1, 256]]",
+                code_col,
+            )
+
+            bk_unswapped = cpu_bind(
+                k_weight_cast_kn,
+                (
+                    torch.empty((1, 1024), dtype=torch.bfloat16),
+                    torch.empty((64, 1024), dtype=torch.float32).t(),
+                ),
+            )
+            with bk_unswapped._env, bk_unswapped.host_function:
+                unswapped_facts = None
+                graphs_u = bk_unswapped.host_function.device_ir.graphs
+                for gi in graphs_u:
+                    for fx_node in gi.graph.nodes:
+                        cand_u = analyze_cute_mma_node(
+                            fx_node, graphs=graphs_u, allow_integer_casts=True
+                        )
+                        if cand_u is not None:
+                            self.assertFalse(cand_u.operands.swapped)
+                            unswapped_facts = simt_gemv_prologue_b_cast_facts(
+                                cand_u.operands
+                            )
+                assert unswapped_facts is not None
+                self.assertEqual(
+                    (
+                        unswapped_facts.orig_m,
+                        unswapped_facts.orig_n,
+                        unswapped_facts.orig_k,
+                        unswapped_facts.rhs_n_stride_dim,
+                    ),
+                    (1, 64, 1024, 1),
+                )
+
+            # 2. Non-eligible prologues decline simt_gemv (including A-side
+            # cast and scaled K-major B-cast across both N=64 and N=256) and
+            # keep flat disallowed whenever persistent tcgen05 is enabled.
+            for fn_rej, args_rej in (
+                (
+                    k_weight_cast_nk,
+                    (
+                        torch.empty((8, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float32),
+                    ),
+                ),
+                (
+                    k_weight_cast_kn,
+                    (
+                        torch.empty((1, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float32),
+                    ),
+                ),
+                (
+                    k_cast_scaled_nk,
+                    (
+                        torch.empty((1, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float32),
+                    ),
+                ),
+                (
+                    k_cast_a_side,
+                    (
+                        torch.empty((1, 4096), dtype=torch.float32),
+                        torch.empty((64, 4096), dtype=torch.bfloat16).t(),
+                    ),
+                ),
+                (
+                    k_cast_a_side,
+                    (
+                        torch.empty((1, 4096), dtype=torch.float32),
+                        torch.empty((256, 4096), dtype=torch.bfloat16).t(),
+                    ),
+                ),
+                (
+                    k_cast_scaled_kn,
+                    (
+                        torch.empty((1, 4096), dtype=torch.bfloat16),
+                        torch.empty((64, 4096), dtype=torch.float32).t(),
+                    ),
+                ),
+                (
+                    k_cast_scaled_kn,
+                    (
+                        torch.empty((1, 4096), dtype=torch.bfloat16),
+                        torch.empty((256, 4096), dtype=torch.float32).t(),
+                    ),
+                ),
+                (
+                    k_cast_bias_nk,
+                    (
+                        torch.empty((1, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float32),
+                        torch.empty((4096,), dtype=torch.bfloat16),
+                    ),
+                ),
+                (
+                    k_cast_n_first,
+                    (
+                        torch.empty((1, 4096), dtype=torch.bfloat16),
+                        torch.empty((4096, 4096), dtype=torch.float32),
+                    ),
+                ),
+            ):
+                bk_rej = cpu_bind(fn_rej, args_rej)
+                self.assertFalse(bk_rej.config_spec.tcgen05.simt_gemv_admitted)
+                if bk_rej.config_spec.tcgen05.prologue_active and any(
+                    p.startswith("persistent")
+                    for p in bk_rej.config_spec.allowed_pid_types
+                ):
+                    self.assertNotIn("flat", bk_rej.config_spec.allowed_pid_types)
 
 
 if __name__ == "__main__":

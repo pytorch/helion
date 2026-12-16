@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
+    from .tcgen05.side_k_reduction import SideKReductionEpilogueHandles
     from .warp_row_unroll import WarpRowUnroll
 
 
@@ -258,6 +259,14 @@ class CuteCodegenState:
     table_mask_values: dict[tuple[torch.fx.Node, int, int], str] = dataclasses.field(
         default_factory=dict
     )
+    # What is known at compile time of the (begin, end, step) of each range
+    # of a nested ND loop, None for a runtime operand, by the loop's region
+    # instance and the range's offset variable: what decides, once the body
+    # is rendered, whether a counter that no gather widened can run its
+    # range (``_check_unwidened_range``).
+    known_device_ranges: dict[
+        int, dict[str, tuple[int | None, int | None, int | None]]
+    ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
@@ -617,14 +626,28 @@ class CuteTcgen05State:
     grouped_pre_rows: Tcgen05GroupedPreRowsSpec | None = None
     grouped_a_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_xform_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
+    prologue_xform_role_pdl_wait: bool = False
     prologue_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_suppressed_nodes: set[Node] = dataclasses.field(default_factory=set)
+    # Verified side K-reduction handoff and suppressed root/loop nodes
+    # (``tcgen05/side_k_reduction.py``).
+    side_k_reduction_epilogue: SideKReductionEpilogueHandles | None = None
+    side_k_reduction_absorbed_loops: set[Node] = dataclasses.field(default_factory=set)
+    side_k_reduction_suppressed_root_nodes: set[Node] = dataclasses.field(
+        default_factory=set
+    )
+    side_k_reduction_active_anchors: set[Node] = dataclasses.field(default_factory=set)
     epi_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_prelude_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_full_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_edge_tile_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     epi_role_tile_counter_var: str | None = None
     epi_role_tile_counter_increment_per_tile: bool = True
+    # Root-graph FX nodes of small 2-D auxiliary row reductions lowered inline
+    # inside the tcgen05 epilogue (``_AuxiliaryTensorLoadExpr.colvec_row_reduce``).
+    colvec_row_reduce_suppressed_root_nodes: set[Node] = dataclasses.field(
+        default_factory=set
+    )
     cluster_shape: tuple[int, int, int] | None = None
     # ``tcgen05_fallback_cluster``: the fallback cluster the preferred
     # ``cluster_shape`` launches with, and the ``cutlass.Constexpr`` body
@@ -896,6 +919,17 @@ class CuteLaneState:
     # it does not fold that keeps one of them, and a reduce of another
     # block with the same key is not one.
     lane_fold_site_identities: dict[str, set[tuple[str, str]]] = dataclasses.field(
+        default_factory=dict
+    )
+    # The sums after a device loop that read a carry which folded the lanes
+    # of that loop's own blocks (``cute/lane_merged_carries.py``): each with
+    # those blocks (canonical ids) and the thread-block-cluster width that
+    # loop divided each by (``lane_cluster_split.loop_cluster_n``).  A thread
+    # holds the sum of the lanes it ran in the loop, so the sum adds across
+    # that width.  The width is the one of the carry's own loop: a loop of
+    # another strategy over the same block may be split where this one is
+    # not.
+    lane_merged_carry_sums: dict[Node, dict[int, int]] = dataclasses.field(
         default_factory=dict
     )
     resident_reduction_layouts: dict[str, ResidentReductionLayout] = dataclasses.field(

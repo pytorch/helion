@@ -586,6 +586,27 @@ class ListOf(ConfigSpecFragment):
     inner: ConfigSpecFragment
     length: int
 
+    def _tuple_is_per_slot(self, value: tuple[object, ...]) -> bool:
+        """A tuple of recognized entries is per-slot unless it is itself an inner choice."""
+        if isinstance(self.inner, EnumFragment):
+            choices = self.inner.choices
+        elif type(self.inner) in _BUILTIN_TUNABLE_FRAGMENTS:
+            # The remaining built-in scalar fragments describe numbers.
+            return True
+        else:
+            available = self.inner.search_values()
+            if available is None:
+                return False
+            choices = tuple(available)
+        # An enum's declared domain can be wider than its active choices.
+        # A donor suffix beyond this binding's slots cannot disqualify its prefix.
+        if any(_same_search_value(value, choice) for choice in choices):
+            return False
+        return all(
+            any(_same_search_value(item, choice) for choice in choices)
+            for item in value[: self.length]
+        )
+
     def default(self) -> list[object]:
         """Return a list of default values."""
         return [self.inner.default() for _ in range(self.length)]

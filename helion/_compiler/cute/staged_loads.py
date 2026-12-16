@@ -55,8 +55,9 @@ only when it proves, for the generated body:
   in the image box is written by exactly one thread (bijective write coverage)
   and is not already coalesced along both thread and inner axes.  The body has
   no early ``return`` or other irregular control flow, no barrier, shared
-  memory or warp collective, and every other call is a load, a store, or one
-  the relocation proofs call pure.
+  memory or warp collective, and every other call is a load, a store, one
+  the relocation proofs call pure or a packed call of paired lanes
+  (``staged_stores.effect_free_call``).
 * Footprint and bounds.  The body is run symbolically over the thread block as
   ``cute_staged_store``'s proof runs it.  Every load's element offset must be
   the same combination of CTA-uniform symbols plus a per-thread number, and
@@ -108,7 +109,6 @@ import numpy as np
 import torch
 
 from ..ast_extension import statement_from_string
-from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import names_stored_or_deleted
@@ -142,7 +142,9 @@ from .staged_stores import _pointer_terms
 from .staged_stores import _Symbol
 from .staged_stores import _Value
 from .staged_stores import _with_static_strides
+from .staged_stores import effect_free_call
 from .staged_stores import grid_admitted
+from .staged_stores import lane_pair_packets
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -645,12 +647,14 @@ def _effects_allow(
     sites: Collection[ast.Assign | ast.Expr],
     stores: Mapping[int, tuple[str, int, int]],
     tensors: Collection[str],
+    packets: frozenset[str] | None,
     *,
     store_mode: bool = False,
 ) -> bool:
-    """No call but loads, the stores of other tensors, pure ones, trace-time
-    list appends and dependent-launch markers; ``tensor`` named only in its
-    staged accesses' addresses."""
+    """No call but loads, the stores of other tensors, pure ones, the packed
+    calls of paired lanes (``effect_free_call`` with the body's
+    ``lane_pair_packets``), trace-time list appends and dependent-launch
+    markers; ``tensor`` named only in its staged accesses' addresses."""
     if store_mode:
         access_calls = [
             cast("ast.Call", cast("ast.Expr", site).value) for site in sites
@@ -705,7 +709,7 @@ def _effects_allow(
                 # the relocation proofs do not clear (``side_effect()``) may.
                 if call_path_str(node.func) in _PDL_CALLS:
                     continue
-                if not _is_proven_relocatable_call(node, allow_load=True):
+                if not effect_free_call(node, packets):
                     return False
             elif isinstance(node, ast.Name) and node.id == tensor:
                 # ``alias = x``: the staged tensor read past its loads.
@@ -1656,6 +1660,7 @@ def stage_cta_loads(
     body: list[ast.stmt],
     *,
     tensors: Mapping[str, torch.Tensor],
+    parameters: Collection[str],
     base_aligned: Callable[[torch.Tensor], bool],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
@@ -1694,6 +1699,7 @@ def stage_cta_loads(
         ) = _sites(body, tensors, proven_tensor_stride_values)
     except _Decline:
         return False
+    packets = lane_pair_packets(body, parameters)
     plans: list[tuple[str, _Plan]] = []
     lead_loop_info: tuple[int, ast.For, str, int] | None = None
     remaining_smem = smem_budget
@@ -1707,7 +1713,7 @@ def stage_cta_loads(
                 frozenset((tensor, other)) not in proven_disjoint_tensor_pairs
                 for other in written
             )
-            or not _effects_allow(body, tensor, sites, stores, tensors)
+            or not _effects_allow(body, tensor, sites, stores, tensors, packets)
         ):
             continue
         plan: _Plan | None = None
@@ -1778,7 +1784,7 @@ def stage_cta_loads(
                 if other != tensor
             )
             or not _effects_allow(
-                body, tensor, s_sites, stores, tensors, store_mode=True
+                body, tensor, s_sites, stores, tensors, packets, store_mode=True
             )
         ):
             continue

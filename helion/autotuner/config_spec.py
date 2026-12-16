@@ -24,6 +24,7 @@ from .._compat import _regs_per_block
 from .._compat import amd_base_arch
 from .._compat import device_num_sm
 from .._compat import get_triton_version
+from .._compat import is_amd_cdna_device
 from .._compat import num_compute_units
 from .._compat import supports_amd_cdna_tunables
 from .._compat import supports_maxnreg
@@ -1041,8 +1042,9 @@ INBAND_PROTOCOLS: tuple[str, ...] = ("tagged", "lamport")
 BACKEND_TUNABLE_KEYS: frozenset[str] = _get_backend_tunable_keys()
 # Generic keys whose support is gated per backend (``supports_config_key``)
 # rather than declared by one backend's surface: the Triton host descriptor and
-# cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, the
-# cross-loop pipeline and Gluon ring knobs, and the prefetch forms.
+# cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, transposed
+# dot operand loads, dot-store flattening and reduction splits, the cross-loop
+# pipeline and Gluon ring knobs, and the prefetch forms.
 _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
     {
         "cross_loop_pipeline",
@@ -1063,7 +1065,10 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "pallas_worklist_buffer_count",
         "pallas_indirect_access_mode",
         "pallas_pre_broadcast",
+        "transposed_dot_loads",
         "xcd_remap",
+        "flatten_dot_stores",
+        "reduction_splits",
     }
 )
 # The generic keys every backend's ``ConfigSpec`` understands.
@@ -1164,6 +1169,18 @@ def get_valid_store_cache_modifiers(backend_name: str) -> tuple[str, ...]:
     if backend_name == "triton" and supports_amd_cdna_tunables():
         return ("", ".cs", ".wt")
     return ("",)
+
+
+def _canonical_config(config: helion.Config | None) -> str | None:
+    """``config`` as the persistent cache identity names a compiler config
+    (``ConfigSpec.cache_fingerprint_hash``)."""
+    if config is None:
+        return None
+    return json.dumps(
+        config.config,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 class SearchDimensionInfo(NamedTuple):
@@ -1295,6 +1312,9 @@ class ConfigSpec:
         # support/search/normalize decisions match the device used in codegen
         # (rather than the current device).  1 disables/no-ops xcd_remap.
         self.num_xcd: int = get_num_xcd(device)
+        # Whether a store writes a dot result (``flatten_dot_stores`` applies):
+        # set by the backend's ``register_search_surface``.
+        self.has_dot_stores: bool = False
         # Persistent grid SM/CU count of the compile device (after reserved_sms);
         # used to check XCD-alignment of the persistent_interleaved grid stride.
         # Defaults to the device CU count (consistent with num_xcd) when not
@@ -1307,7 +1327,14 @@ class ConfigSpec:
         self.l2_groupings: BlockIdSequence[L2GroupingSpec] = BlockIdSequence()
         self.flatten_loops: BlockIdSequence[FlattenLoopSpec] = BlockIdSequence()
         self.reduction_loops: BlockIdSequence[ReductionLoopSpec] = BlockIdSequence()
+        # Set by ``TritonBackend.register_search_surface``: the reduction dim
+        # of the row reduction ``reduction_splits`` can split across programs
+        # (``helion/_compiler/triton/reduction_split.py``).
+        self.reduction_splits: BlockIdSequence[ReductionSplitSpec] = BlockIdSequence()
         self.reduction_fusion_available: bool = False
+        # Set by ``TritonBackend.register_search_surface`` when a load in a
+        # device loop can take the ``transposed_dot_loads`` order.
+        self.transposed_dot_loads_available: bool = False
         self.cute_vector_widths: BlockIdSequence[VectorWidthSpec] = BlockIdSequence()
         self.cute_lane_layouts: BlockIdSequence[CuteLaneLayoutSpec] = BlockIdSequence()
         self.cute_reduction_reloads: BlockIdSequence[CuteReductionReloadSpec] = (
@@ -1671,6 +1698,15 @@ class ConfigSpec:
         # collective marker; the ``cute_collective_*`` fragments then stay out
         # of the search surface while normalization keeps their defaults.
         self.cute_collective_knobs_enabled: bool = True
+        # Set by the CuTe seed postprocessing when the compiler seeds held
+        # seeds of the gathered pipeline (``cute_collective_compute``
+        # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs
+        # are searchable then. It withholds the seeds from a binding whose
+        # operand layouts the pipeline's proof refuses
+        # (``withhold_unproved_gathered_seeds``), and knobs that only the kept
+        # seeds opened would change the search space with the operands' sizes
+        # and alignment.
+        self.cute_gathered_mma_seeded: bool = False
         self.has_pallas_inner_loops: bool = False
         # Set by the Pallas graph lowering when an inner-loop dot can consume
         # an f32 producer directly instead of its explicit bf16/f16 cast.
@@ -2239,6 +2275,12 @@ class ConfigSpec:
         # retry. ``None`` leaves all benchmark behavior unchanged.
         self.compiler_seed_timeout_retry_repetitions: int | None = None
         self.autotuner_heuristics: list[str] = []
+        # Seeds the compiler ranks first, in its order: its structural pick
+        # for this kernel among the seeds it emits. ``HeuristicSearch``, which
+        # times only some of the seeds, takes these right after a promoted
+        # default; no other search reads them. They are part of the
+        # persistent cache identity (``cache_fingerprint_hash``).
+        self.autotuner_lead_seeds: list[helion.Config] = []
         self.matmul_facts: list[MatmulFact] = []
         # Whole-kernel composed contraction fact (built for ANY kernel with >=1
         # matmul fact); both matmul front ends read it so workload analysis is
@@ -2649,6 +2691,13 @@ class ConfigSpec:
             return (
                 self.target_device_capability is not None
                 and self.backend.supports_config_key(key)
+            )
+        if key == "flatten_dot_stores":
+            # By the compile device, not the GPU ``supports_amd_cdna_tunables``
+            # read first (KNOWN_GAPS.md,
+            # amd-cdna-tunables-follow-the-first-current-gpu).
+            return self.backend.supports_config_key(key) and (
+                is_amd_cdna_device(self.device)
             )
         if (
             key == "cross_loop_pipeline"
@@ -3318,6 +3367,17 @@ class ConfigSpec:
                     config["reduction_fusion"] = False
                 else:
                     raise InvalidConfig("reduction_fusion must be a bool")
+        if self.supports_config_key("transposed_dot_loads"):
+            if self.transposed_dot_loads_available:
+                config.setdefault("transposed_dot_loads", False)
+            if (
+                "transposed_dot_loads" in config
+                and type(config["transposed_dot_loads"]) is not bool
+            ):
+                if _fix_invalid:
+                    config["transposed_dot_loads"] = False
+                else:
+                    raise InvalidConfig("transposed_dot_loads must be a bool")
         if self.supports_config_key("load_eviction_policies"):
             config.setdefault(
                 "load_eviction_policies", self.load_eviction_policies.default()
@@ -3674,6 +3734,37 @@ class ConfigSpec:
                 config["xcd_remap"] = False
         else:
             config.pop("xcd_remap", None)
+
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            flatten_dot_stores = config.setdefault("flatten_dot_stores", False)
+            if not isinstance(flatten_dot_stores, bool):
+                raise InvalidConfig(
+                    "Invalid value for 'flatten_dot_stores': "
+                    f"{flatten_dot_stores!r} must be a bool"
+                )
+        else:
+            # A hint for stores of dot results: a kernel without them (or a
+            # target without the knob, under _fix_invalid) ignores it.
+            config.pop("flatten_dot_stores", None)
+
+        if (
+            self.supports_config_key("reduction_splits")
+            and self.reduction_splits
+            and all(spec.splittable for spec in self.reduction_splits)
+        ):
+            splits = self.reduction_splits._normalize(
+                "reduction_splits", config.get("reduction_splits", ()), flatten=True
+            )
+            # No split is the code of a config without the option.
+            if all(split == 1 for split in splits):
+                config.pop("reduction_splits", None)
+            else:
+                config["reduction_splits"] = splits
+        else:
+            # A kernel without the row reduction it splits, a binding whose
+            # extents or dtypes it cannot take (or a target without the
+            # knob, under _fix_invalid) ignores it.
+            config.pop("reduction_splits", None)
 
         surface.normalize_strategy(self, config, fix_invalid=_fix_invalid)
 
@@ -4500,6 +4591,16 @@ class ConfigSpec:
         a search (``unversioned_aot_owner``)."""
         return self.unversioned_aot_bundle or self.unversioned_aot_owner
 
+    def searches_reduction_splits(self) -> bool:
+        """Whether the search offers splits of ``reduction_splits``: the
+        kernel has the row reduction it splits and the rows are worth
+        splitting (``ReductionSplitSpec.searched``)."""
+        return (
+            self.supports_config_key("reduction_splits")
+            and len(self.reduction_splits) > 0
+            and all(spec.searched(self) for spec in self.reduction_splits)
+        )
+
     def _flat_fields(
         self,
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -4574,6 +4675,10 @@ class ConfigSpec:
             "reduction_fusion"
         ):
             fields["reduction_fusion"] = BooleanFragment()
+        if self.transposed_dot_loads_available and self.supports_config_key(
+            "transposed_dot_loads"
+        ):
+            fields["transposed_dot_loads"] = BooleanFragment()
         if (
             self.supports_config_key("pallas_load_buffer_count")
             and self.has_pallas_inner_loops
@@ -4679,6 +4784,10 @@ class ConfigSpec:
             fields["epilogue_subtile"] = EnumFragment(
                 choices=self.epilogue_subtile_autotune_choices
             )
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            fields["flatten_dot_stores"] = BooleanFragment()
+        if self.supports_config_key("reduction_splits") and self.reduction_splits:
+            fields["reduction_splits"] = self.reduction_splits
         fields.update(self.search_surface.extra_fields(self))
         # Add tunable parameters
         fields.update(self.user_defined_tunables)
@@ -4751,6 +4860,11 @@ class ConfigSpec:
         targets with no compiler default, seed, or user-declared built-in domain
         retain the historical structural hash verbatim. Declared domains affect
         persistent reuse but not the flat layout shared across shapes.
+
+        The seeds the compiler ranks first (``autotuner_lead_seeds``) are
+        part of that seed policy: ``HeuristicSearch`` times them before the
+        other seeds, so the ordered list is included where it is not empty.
+        A spec without lead seeds keeps the key it had.
         """
         structural_hash = self.structural_fingerprint_hash(
             advanced_controls_files=advanced_controls_files
@@ -4763,8 +4877,15 @@ class ConfigSpec:
             else hashlib.sha256(repr((legacy_hash, policy)).encode("utf-8")).hexdigest()
         )
         if self.compiler_seed_overflow_requested and self.compiler_seed_configs:
-            return hashlib.sha256(
+            result = hashlib.sha256(
                 repr((result, "compiler_seed_overflow:v1")).encode("utf-8")
+            ).hexdigest()
+        if self.autotuner_lead_seeds:
+            lead_seeds = tuple(
+                _canonical_config(config) for config in self.autotuner_lead_seeds
+            )
+            result = hashlib.sha256(
+                repr((result, "autotuner_lead_seeds:v1", lead_seeds)).encode("utf-8")
             ).hexdigest()
         return result
 
@@ -4820,18 +4941,9 @@ class ConfigSpec:
         ):
             return structural_hash
 
-        def canonical_config(config: helion.Config | None) -> str | None:
-            if config is None:
-                return None
-            return json.dumps(
-                config.config,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-
         compiler_config_identity = (
-            canonical_config(self.compiler_default_config),
-            tuple(canonical_config(config) for config in self.compiler_seed_configs),
+            _canonical_config(self.compiler_default_config),
+            tuple(_canonical_config(config) for config in self.compiler_seed_configs),
         )
         return hashlib.sha256(
             repr(
@@ -5525,6 +5637,92 @@ _CUTE_REDUCTION_RELOAD_CHOICES: tuple[str, ...] = (
 )
 # Manual unroll of the row lane loop of a sunk vector nest (``cute_vloop_sink``).
 _CUTE_LANE_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+
+
+# The largest ``reduction_splits`` entry: the launch grid's second axis.
+MAX_REDUCTION_SPLITS = 32768
+# The search offers splits up to this many, of at least
+# ``MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS`` elements of the row per requested
+# split and at most ``MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS`` requested
+# splits per compute unit (rounded up to a power of two over the rows); the
+# programs a split launches cut the row into equal power-of-two or
+# whole-loop chunks, so the last one may hold fewer elements.
+MAX_SEARCHED_REDUCTION_SPLITS = 4096
+MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS = 256
+MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS = 8
+# The search offers splits only of rows that the kernel's loads read at least
+# this many bytes of.  A split adds host work to every call (the workspace's
+# allocation and the PyTorch reduction of the partials, about 5.5 us on an
+# MI350 host) that the ROCm autotuner does not see, since it ranks short
+# kernels by graph replay.  Called eagerly, a kernel whose unsplit program
+# reads a shorter row runs faster than that host work allows: on MI350 an
+# unsplit fp32 sum of [1, 131072] took 10.2 us a call, split 15.9 us, while
+# a row of 2 MiB ([1, 524288] fp32) broke even (16.6 us unsplit, 15.6 us
+# split) and longer rows gained.
+MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES = 1 << 21
+
+
+class ReductionSplitSpec(_PowerOfTwoBlockIdItem):
+    """The number of programs ``reduction_splits`` splits a row reduction
+    across, for the reduction dim it can split (``Config.reduction_splits``);
+    ``rows`` is the size hint of the rows the root loop tiles, ``length``
+    the row's length and ``row_bytes`` what the kernel's loads read of one
+    row. 1, the default, does not split it.  Every kernel with the row
+    reduction's structure has the field, whatever its extents and dtypes, so
+    that its search space has the same structure at every shape
+    (``structural_fingerprint``, which ``autotune_multi`` compares); a
+    binding whose extents or dtypes the split cannot take (not
+    ``splittable``) ignores the option, a config may set any split for the
+    others, and the search offers splits only where :meth:`searched` holds,
+    else 1 alone."""
+
+    def __init__(
+        self,
+        block_ids: list[int],
+        rows: int,
+        length: int,
+        row_bytes: int,
+        splittable: bool,
+    ) -> None:
+        super().__init__(block_ids)
+        self.rows = rows
+        self.length = length
+        self.row_bytes = row_bytes
+        self.splittable = splittable
+
+    def _search_high(self, base: ConfigSpec) -> int:
+        by_length = (
+            prev_power_of_2(self.length) // MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS
+        )
+        programs = MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS * base.num_sm
+        by_programs = next_power_of_2(-(-programs // max(self.rows, 1)))
+        return min(by_length, by_programs, MAX_SEARCHED_REDUCTION_SPLITS)
+
+    def searched(self, base: ConfigSpec) -> bool:
+        """Whether the search covers this split: rows of at least
+        ``MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES``, and room for two
+        programs per row within the bounds of :meth:`_search_high`."""
+        return (
+            self.splittable
+            and self.row_bytes >= MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES
+            and self._search_high(base) >= 2
+        )
+
+    def _fragment(self, base: ConfigSpec) -> PowerOfTwoFragment:
+        high = self._search_high(base) if self.searched(base) else 1
+        return PowerOfTwoFragment(1, high, 1)
+
+    def _normalize(self, name: str, value: object) -> int | None:
+        split = super()._normalize(name, value)
+        if split is None or split > MAX_REDUCTION_SPLITS:
+            raise InvalidConfig(
+                f"{name} must be a power of two from 1 to {MAX_REDUCTION_SPLITS}, "
+                f"got {value!r}"
+            )
+        return split
+
+    def _fill_missing(self) -> int:
+        return 1
 
 
 def _as_sequence(value: object) -> list[object]:

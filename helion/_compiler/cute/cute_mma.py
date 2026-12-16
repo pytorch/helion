@@ -83,6 +83,9 @@ from .aux_tensor import tcgen05_aux_only_epilogue_stores
 from .aux_tensor import tcgen05_promoted_rowvec_epilogue
 from .aux_tensor import unwrap_terminal_transpose_2d
 from .cache_hint_forms import L2_EVICT_FIRST_POLICY
+from .cache_hint_forms import STAGED_LOAD_L2_HINTS
+from .cache_hint_forms import GroupedTmaPolicySlot
+from .cache_hint_forms import uniform_staged_load_policy
 from .cp_async_operand import Tcgen05CpAsyncALayout
 from .cp_async_operand import Tcgen05CpAsyncAPlan
 from .cp_async_operand import tcgen05_cp_async_a_operand_layout
@@ -237,6 +240,12 @@ from .tcgen05.operand_row_view import operand_row_view
 from .tcgen05.pointwise_epilogue import is_tensorssa_dtype
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
+from .tcgen05.side_k_reduction import ASideKReductionMatch
+from .tcgen05.side_k_reduction import SideKReductionEpilogueHandles
+from .tcgen05.side_k_reduction import _is_colvec_broadcast_node
+from .tcgen05.side_k_reduction import build_a_side_k_reduction_role_stmts
+from .tcgen05.side_k_reduction import is_side_k_reduction_loop_graph
+from .tcgen05.side_k_reduction import match_a_side_k_reduction
 from .tcgen05.tmem_a_xform import build_tmem_a_xform_role_stmts
 from .tcgen05.tmem_a_xform import is_tmem_a_kvec_tma_eligible
 from .tcgen05.tmem_a_xform import tcgen05_tmem_a_admitted
@@ -254,6 +263,7 @@ from .tcgen05_config import seeds
 from .tcgen05_config import smem
 from .tcgen05_config import surface
 from .tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
+from .tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -1041,6 +1051,67 @@ class Tcgen05GroupedWorklistSeedFacts(NamedTuple):
     per_element_block_k: tuple[int, ...] = ()
 
 
+def _first_config_dependent_eviction_slot(device_ir: DeviceIR) -> int | None:
+    """First load slot that can shift when a CuTe block-size branch is folded."""
+    from ..device_ir import MEMORY_OP_FACT_META
+    from ..device_ir import codegen_node_order
+    from ..device_ir import control_flow_child_graph_ids
+
+    # Facts count both sides of a block-size branch. CuTe lowers only its
+    # chosen side, so later load slots are not known independently of tiling.
+    conditional_graphs = [
+        child
+        for info in device_ir.graphs
+        for node in info.graph.nodes
+        if node.target is _tracing_ops._if
+        and _config_picks_the_side(node, may_fold=True)
+        for child in control_flow_child_graph_ids(node)
+    ]
+    return min(
+        (
+            fact.eviction_index
+            for _, node in codegen_node_order(
+                device_ir.graphs, conditional_graphs, unreached=False
+            )
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ())
+            if fact.eviction_index is not None
+        ),
+        default=None,
+    )
+
+
+def _grouped_tma_policy_slot(operand: _MmaOperandInfo) -> int | None:
+    from ..device_ir import MEMORY_OP_FACT_META
+
+    facts = operand.load.meta.get(MEMORY_OP_FACT_META, ())
+    if len(facts) == 1 and operand.grouped_a_prologue_root is None:
+        return facts[0].eviction_index
+    return None
+
+
+def _grouped_tma_policy_sites(
+    proof: _Rank3RhsGroupedProof, device_ir: DeviceIR, *, direct_lhs: bool
+) -> tuple[GroupedTmaPolicySlot | None, ...]:
+    """Prove configurable grouped loads separately from the stability of their slots."""
+    if not proof.rhs.rhs_is_grouped:
+        return ()
+    cutoff = _first_config_dependent_eviction_slot(device_ir)
+
+    def site(operand: _MmaOperandInfo) -> GroupedTmaPolicySlot | None:
+        ordinal = _grouped_tma_policy_slot(operand)
+        if ordinal is None:
+            return None
+        return GroupedTmaPolicySlot(ordinal, cutoff is None or ordinal < cutoff)
+
+    sites: tuple[GroupedTmaPolicySlot | None, ...] = (
+        site(proof.lhs) if direct_lhs else None,
+        site(proof.rhs),
+    )
+    if proof.dual_b is not None:
+        sites = (*sites, site(proof.dual_b.second_rhs))
+    return sites if any(s is not None and s.stable for s in sites) else ()
+
+
 @dataclass(frozen=True)
 class Tcgen05GroupedWorklistAnalysis:
     """Schedule-independent compiler facts for a grouped worklist input.
@@ -1055,6 +1126,7 @@ class Tcgen05GroupedWorklistAnalysis:
     metadata_tensor: torch.Tensor
     packed_tensor: torch.Tensor
     grouped_tensor: torch.Tensor
+    tma_policy_sites: tuple[GroupedTmaPolicySlot | None, ...] = ()
     output_dtype: torch.dtype | None = None
     device_layout_kind: Literal["split_sizes", "offsets"] | None = None
     full_coverage_supported: bool = False
@@ -7708,6 +7780,19 @@ def _analyze_mma_operands(
             if graphs is not None
             else (resolved_dir.graphs if resolved_dir is not None else None)
         )
+        if (
+            resolved_dir is not None
+            and len(resolved_dir.root_ids) > 1
+            and cute_env_state(env).fission_plan is not None
+            and (graphs is None or list(graphs) == list(resolved_dir.graphs))
+        ):
+            from .pipeline_smem import pipeline_region_graphs
+
+            scoped_graphs = pipeline_region_graphs(
+                resolved_dir, mma_node, separately_launched=True
+            )
+            if scoped_graphs is not None:
+                search_graphs = scoped_graphs
         if search_graphs is not None:
             loop_info = next(
                 (
@@ -9173,6 +9258,9 @@ class _CuteMmaNode(_CuteMmaTarget):
     # two rank-3 packed-group contractions share A and feed a single grouped
     # cross-accumulator store epilogue; ``()`` otherwise.
     grouped_dual_b_chains: tuple[Node, ...] = ()
+    # Side K-reduction over TMA-staged operand A feeding the store epilogue
+    # as per-row SMEM column vectors (``tcgen05/side_k_reduction.py``).
+    side_k_reduction: ASideKReductionMatch | None = None
 
     @property
     def requires_scalar_fallback(self) -> bool:
@@ -9539,10 +9627,19 @@ def analyze_cute_mma_node(
     if operands is None:
         return None
     if operands.prologue is not None:
+        # Local import avoids helion.language -> cute._codegen_modules -> device_ir cycle.
+        from .materialized_fission_codegen import is_single_consumer_row_stats_fission
+
+        env_cur = CompileEnvironment.current()
         is_multi_root = (
             len(device_ir.root_ids) > 1
+            and not is_single_consumer_row_stats_fission(
+                device_ir,
+                cute_env_state(env_cur).fission_plan,
+                graph=node.graph,
+            )
             if device_ir is not None
-            else CompileEnvironment.current().config_spec.tcgen05.multi_root_kernel
+            else env_cur.config_spec.tcgen05.multi_root_kernel
         )
         if target.requires_accumulator_seed or is_multi_root:
             return None
@@ -9593,6 +9690,16 @@ def analyze_cute_mma_node(
             else:
                 return None
     sk_graphs = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
+    if (
+        device_ir is not None
+        and len(device_ir.root_ids) > 1
+        and cute_env_state(CompileEnvironment.current()).fission_plan is not None
+    ):
+        from .pipeline_smem import pipeline_region_graphs
+
+        scoped_sk = pipeline_region_graphs(device_ir, node, separately_launched=True)
+        if scoped_sk is not None:
+            sk_graphs = list(scoped_sk)
     if operands.prologue is not None and operands.prologue.side_store is not None:
         ss = operands.prologue.side_store
         pro_ss = operands.prologue
@@ -9640,6 +9747,37 @@ def analyze_cute_mma_node(
             )
         ):
             return None
+    side_k_reduction: ASideKReductionMatch | None = None
+    if (
+        fixed_n is None
+        and sk_graphs
+        and not target.requires_accumulator_seed
+        and operands.secondary_prologue is None
+        and (
+            operands.prologue is None
+            or (
+                operands.prologue.side == "A"
+                and operands.prologue.raw_mode == "inplace"
+            )
+        )
+    ):
+        side_k_reduction = match_a_side_k_reduction(
+            node,
+            operands.lhs,
+            operands.rhs,
+            a_prologue=operands.prologue,
+            graphs=sk_graphs,
+            env=CompileEnvironment.current(),
+        )
+    # Any prologue with escaping inner users is admitted strictly when every
+    # escaped user belongs to the co-matched side K-reduction.
+    if operands.prologue is not None and operands.prologue.escaping_inner_users:
+        if (
+            side_k_reduction is None
+            or not operands.prologue.escaping_inner_users
+            <= side_k_reduction.k_loop_nodes
+        ):
+            return None
     if fixed_n is not None and fixed_n.is_interleaved_pair:
         loop_mmas = [
             n
@@ -9649,15 +9787,27 @@ def analyze_cute_mma_node(
         ]
         if set(loop_mmas) != {node, fixed_n.interleaved_partner_addmm}:
             return None
-    elif not _mma_loop_is_exclusive(node) and not (
-        operands.prologue is not None
-        and operands.prologue.side_store is not None
-        and _loop_holds_only(
-            node.graph,
-            _collect_node_dependencies(node)
-            | operands.prologue.side_store.condition_nodes,
+    elif (
+        not _mma_loop_is_exclusive(node)
+        and not (
+            operands.prologue is not None
+            and operands.prologue.side_store is not None
+            and _loop_holds_only(
+                node.graph,
+                _collect_node_dependencies(node)
+                | operands.prologue.side_store.condition_nodes,
+            )
+        )
+        and not (
+            side_k_reduction is not None
+            and side_k_reduction.mode == "same_loop"
+            and _loop_holds_only(
+                node.graph,
+                _collect_node_dependencies(node) | side_k_reduction.k_loop_nodes,
+            )
         )
     ):
+        side_k_reduction = None
         chains = _mma_member_chains(node)
         member_graphs = (
             list(device_ir.graphs) if device_ir is not None else list(graphs or ())
@@ -9919,6 +10069,7 @@ def analyze_cute_mma_node(
         k_parts=k_parts,
         has_later_seeded_mma_loop=later_seeded_mma,
         grouped_dual_b_chains=grouped_dual_b_chains,
+        side_k_reduction=side_k_reduction,
     )
     tcgen05 = CompileEnvironment.current().config_spec.tcgen05
     graph_list = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
@@ -10072,6 +10223,7 @@ def _tcgen05_swap_ab_common_admissible(
     )
     if (
         candidate.dual_b is not None
+        or candidate.side_k_reduction is not None
         or operands.swapped
         or (operands.has_leading_passthrough and not batched_prologue_swap)
         or (
@@ -10364,7 +10516,15 @@ def _tcgen05_swap_ab_skinny_admissible(
     ):
         return False
     graph_list = list(graphs)
-    if not graph_list or tcgen05_row_reduction_sinks(graph_list, node):
+    if (
+        not graph_list
+        or tcgen05_row_reduction_sinks(graph_list, node)
+        or any(
+            leaf.colvec_row_reduce is not None
+            for _sn, ch in (analyze_tcgen05_matmul_store_chains(graph_list, node) or ())
+            for leaf in ch.auxiliary_tensor_loads
+        )
+    ):
         return False
     # Every output destination must have exact shape ``(M, N)``: its transposed
     # view is the whole tensor (no out-of-bounds write past M into a taller
@@ -12370,6 +12530,9 @@ def analyze_tcgen05_grouped_worklist(
                     else proof.lhs.source_fake
                 )
                 return Tcgen05GroupedWorklistAnalysis(
+                    tma_policy_sites=_grouped_tma_policy_sites(
+                        proof, device_ir, direct_lhs=a_producer is None
+                    ),
                     seed_facts=Tcgen05GroupedWorklistSeedFacts(
                         groups,
                         packed_m,
@@ -12746,10 +12909,13 @@ def _trace_acc_init_node(
                 _graph_tensor_output_count(current.graph) > 1
                 or _graph_tensor_output_count(graph_info.graph) > 1
             ) and not (
-                # a members loop carries one accumulator per chain, each
-                # placeholder bound to its own initial value
+                # a members or side K-reduction loop carries one accumulator
+                # per chain/term, each placeholder bound to its own initial value
                 current.graph is graph_info.graph
-                and _is_members_loop_graph(current.graph)
+                and (
+                    _is_members_loop_graph(current.graph)
+                    or is_side_k_reduction_loop_graph(current.graph)
+                )
             ):
                 return current
             if current.graph is graph_info.graph:
@@ -13397,8 +13563,8 @@ def prepare_cute_collective_lane_loop_suppression(
         is not None
     }
     # When preparing the root graph, scan sibling K-loop graphs for matched
-    # operand prologues and suppress their outer (hoisted MN-vector) nodes
-    # before the root graph emits dead scalar loads for them.
+    # operand prologues and side K-reductions and suppress their outer /
+    # absorbed nodes before the root graph emits dead scalar loads or loops.
     from ..device_ir import ForLoopGraphInfo
 
     for other_gi in cg.codegen_graphs:
@@ -13408,7 +13574,10 @@ def prepare_cute_collective_lane_loop_suppression(
             other_cand = analyze_cute_mma_node(other_node, graphs=cg.codegen_graphs)
             if (
                 other_cand is None
-                or other_cand.operands.prologue is None
+                or (
+                    other_cand.operands.prologue is None
+                    and other_cand.side_k_reduction is None
+                )
                 or other_cand.requires_accumulator_seed
                 or other_cand.has_later_seeded_mma_loop
             ):
@@ -13426,21 +13595,50 @@ def prepare_cute_collective_lane_loop_suppression(
             ):
                 continue
             o_prologue = o_ana.prologue
-            assert o_prologue is not None
             o_bk = prologue_effective_bk(o_prologue, o_bk)
-            if not _tcgen05_operand_prologue_planned(
+            if o_prologue is not None and not _tcgen05_operand_prologue_planned(
                 cg.device_function, other_cand, bm=o_bm, bn=o_bn, bk=o_bk
             ):
                 continue
-            all_outer = list(o_prologue.owned_outer_nodes)
-            if other_cand.operands.secondary_prologue is not None:
-                all_outer.extend(
-                    other_cand.operands.secondary_prologue.owned_outer_nodes
+            if (
+                other_cand.side_k_reduction is not None
+                and not _tcgen05_side_k_reduction_planned(
+                    cg.device_function, other_cand, bm=o_bm, bn=o_bn, bk=o_bk
                 )
-            outer_nodes = [n for n in all_outer if n.graph is graph]
-            if outer_nodes:
-                _register_collective_handled_loads(cute_state, *outer_nodes)
-                cute_state.tcgen05.prologue_suppressed_nodes.update(outer_nodes)
+            ):
+                continue
+            if o_prologue is not None:
+                all_outer = list(o_prologue.owned_outer_nodes)
+                if other_cand.operands.secondary_prologue is not None:
+                    all_outer.extend(
+                        other_cand.operands.secondary_prologue.owned_outer_nodes
+                    )
+                outer_nodes = [n for n in all_outer if n.graph is graph]
+                if outer_nodes:
+                    _register_collective_handled_loads(cute_state, *outer_nodes)
+                    cute_state.tcgen05.prologue_suppressed_nodes.update(outer_nodes)
+            if other_cand.side_k_reduction is not None:
+                sr = other_cand.side_k_reduction
+                cute_state.tcgen05.side_k_reduction_active_anchors.add(other_node)
+                if sr.reduce_for_loop is not None:
+                    cute_state.tcgen05.side_k_reduction_absorbed_loops.add(
+                        sr.reduce_for_loop
+                    )
+                cute_state.tcgen05.side_k_reduction_suppressed_root_nodes.update(
+                    sr.root_nodes_to_suppress
+                )
+                reduce_loads = sr.reduce_load_nodes
+                for kn in sr.k_loop_nodes:
+                    if kn not in reduce_loads and kn.op != "placeholder":
+                        cute_state.tcgen05.side_k_reduction_suppressed_root_nodes.add(
+                            kn
+                        )
+                for pt in sr.post_terminals:
+                    for u in pt.users:
+                        if u.graph is graph and _is_colvec_broadcast_node(u):
+                            cute_state.tcgen05.side_k_reduction_suppressed_root_nodes.add(
+                                u
+                            )
     for node in graph.nodes:
         candidate = analyzed_candidates.get(node)
         if candidate is not None:
@@ -13607,6 +13805,13 @@ def prepare_cute_collective_lane_loop_suppression(
             ):
                 continue
             if (
+                candidate.side_k_reduction is not None
+                and not _tcgen05_side_k_reduction_planned(
+                    cg.device_function, candidate, bm=bm, bn=bn, bk=bk
+                )
+            ):
+                continue
+            if (
                 analysis.has_leading_passthrough
                 and not _mma_tiles_are_static_full(analysis, bm=bm, bn=bn, bk=bk)
                 and not _ragged_batched_tcgen05_config(
@@ -13617,6 +13822,7 @@ def prepare_cute_collective_lane_loop_suppression(
             if (
                 candidate.dual_b is None
                 and analysis.prologue is None
+                and candidate.side_k_reduction is None
                 and not _operand_infos_exclusive_for_mma(lhs_operand, rhs_operand, node)
             ):
                 continue
@@ -13657,6 +13863,8 @@ def prepare_cute_collective_lane_loop_suppression(
                 cute_state.tcgen05.prologue_suppressed_nodes.update(
                     op.owned_outer_nodes
                 )
+            if candidate.side_k_reduction is not None:
+                handled_nodes.extend(candidate.side_k_reduction.reduce_load_nodes)
             if candidate.dual_b is not None:
                 rhs2_op = _analyze_mma_operand(
                     candidate.dual_b.rhs2_node,
@@ -14082,6 +14290,8 @@ class _InitialPrefetchTmaArgs:
     use_tma_b: bool = True
     tma_desc_ptr_a: str | None = None
     tma_desc_ptr_b: str | None = None
+    # Optional cache-policy keywords of physical A, B and the second B copy.
+    tma_cache_keywords: tuple[str, str, str] = ("", "", "")
     # 1-CTA grouped dual-B: second dynamic per-group B descriptor (wu[group])
     # copied into the second half of the stacked B SMEM stage (tma_sB2).
     tma_desc_ptr_b2: str | None = None
@@ -14133,6 +14343,8 @@ class _InitialPrefetchTmaArgs:
     prologue_row_gather: bool = False
     prologue_side_copies: tuple[tuple[str, str, str], ...] = ()
     prologue_coop_slice_idx: str | None = None
+    prologue_a_mcast_mask: str | None = None
+    fallback_cluster_var: str | None = None
     # Blackwell TMEM-A (``tcgen05_a_source='tmem'``): split ``a_pipe``
     # (``PipelineTmaAsync``, TMA -> xform warps) with optional hardware
     # multicast across ``cluster_n=2`` and TMA-staged 1-D K-vectors.
@@ -14181,6 +14393,31 @@ def _tma_copy_prologue_src(
         f"        cute.arch.mbarrier_arrive_and_expect_tx("
         f"{bar}, cutlass.Int32({args.prologue_raw_tx_bytes}))\n"
     )
+
+    def _emit_a_copy(copy_atom: str, copy_g: str, copy_s: str) -> str:
+        if (
+            args.prologue_a_mcast_mask is not None
+            and args.fallback_cluster_var is not None
+        ):
+            return (
+                f"    if cutlass.const_expr(not {args.fallback_cluster_var}):\n"
+                f"        cute.copy({copy_atom}, {copy_g}[None, {k_offset}], "
+                f"{copy_s}[None, {stage_idx}], tma_bar_ptr={bar}, "
+                f"mcast_mask={args.prologue_a_mcast_mask})\n"
+                "    else:\n"
+                f"        cute.copy({copy_atom}, {copy_g}[None, {k_offset}], "
+                f"{copy_s}[None, {stage_idx}], tma_bar_ptr={bar})\n"
+            )
+        a_mcast = (
+            f", mcast_mask={args.prologue_a_mcast_mask}"
+            if args.prologue_a_mcast_mask is not None
+            else ""
+        )
+        return (
+            f"    cute.copy({copy_atom}, {copy_g}[None, {k_offset}], "
+            f"{copy_s}[None, {stage_idx}], tma_bar_ptr={bar}{a_mcast})\n"
+        )
+
     if args.prologue_side == "AB":
         src += (
             f"    cute.copy({args.tma_atom_a}, {args.tma_gA}[None, {k_offset}], "
@@ -14196,16 +14433,91 @@ def _tma_copy_prologue_src(
                 f"tma_bar_ptr={bar})\n"
             )
         else:
-            src += (
-                f"    cute.copy({atom}, {gmem}[None, {k_offset}], "
-                f"{smem}[None, {stage_idx}], tma_bar_ptr={bar})\n"
-            )
+            src += _emit_a_copy(atom, gmem, smem)
     for s_atom, s_gmem, s_smem in args.prologue_side_copies:
-        src += (
-            f"    cute.copy({s_atom}, {s_gmem}[None, {k_offset}], "
-            f"{s_smem}[None, {stage_idx}], tma_bar_ptr={bar})\n"
-        )
+        src += _emit_a_copy(s_atom, s_gmem, s_smem)
     return src
+
+
+def _late_grouped_tma_policy(
+    df: DeviceFunction, operand: _MmaOperandInfo, policies: list[str] | tuple[str, ...]
+) -> str:
+    """Policy for a second weight whose fused copy is emitted at the first addmm."""
+    persistent = _grouped_tma_policy_slot(operand)
+    if persistent is None:
+        return ""
+    ir = df.codegen.host_function.device_ir
+    pairs = ir.config_memory_op_fact_pairs(df.config)
+    # Folding can remove slots. If all slots the config can reach carry the
+    # same physical priority, its value is known without locating this load.
+    last = max(
+        (
+            after.eviction_index
+            for _, after in pairs
+            if after.eviction_index is not None
+        ),
+        default=-1,
+    )
+    uniform = uniform_staged_load_policy(policies, last + 1)
+    if uniform is not None:
+        return uniform
+    ambiguous = _first_config_dependent_eviction_slot(ir)
+    if ambiguous is not None and (
+        persistent >= ambiguous
+        or any(before.eviction_index != after.eviction_index for before, after in pairs)
+    ):
+        return ""
+    positions = {
+        after.eviction_index
+        for before, after in pairs
+        if before.eviction_index == persistent
+    }
+    if len(positions) == 1:
+        (slot,) = positions
+        if slot is not None and slot < len(policies):
+            return policies[slot]
+    return ""
+
+
+def _grouped_tma_cache_keywords(
+    df: DeviceFunction, plan: Tcgen05PipelinePlan
+) -> tuple[str, str, str]:
+    """TMA cache keywords for the persistent grouped plan's physical A, B and second B."""
+    policies = df.config.get("load_eviction_policies", [])
+    if (
+        not policies
+        or not plan.tcgen05_grouped_static_persistent
+        or not plan.rhs_operand.rhs_is_grouped
+    ):
+        return "", "", ""
+
+    def keyword(operand: _MmaOperandInfo) -> str:
+        if operand.grouped_a_prologue_root is not None:
+            return ""
+        slot = df.cute_state.load_eviction_slots.get(operand.load)
+        if isinstance(policies, str):
+            if slot is None and _grouped_tma_policy_slot(operand) is None:
+                return ""
+            policy = policies
+        else:
+            assert isinstance(policies, (list, tuple))
+            if slot is None:
+                policy = _late_grouped_tma_policy(df, operand, policies)
+            else:
+                policy = policies[slot] if slot < len(policies) else ""
+        hint = STAGED_LOAD_L2_HINTS.get(policy)
+        return f", cache_policy=_cute_tma_l2_{hint}()" if hint else ""
+
+    lhs, rhs = keyword(plan.lhs_operand), keyword(plan.rhs_operand)
+    second = ""
+    proof = plan.rhs_rank3_grouped_proof
+    if plan.tcgen05_grouped_dual_b and proof is not None and proof.dual_b is not None:
+        second = keyword(proof.dual_b.second_rhs)
+        if plan.tcgen05_is_two_cta and rhs != second:
+            # Both CTAs issue one shared copy, selecting their weight through
+            # the descriptor. A single encoded hint must suit both loads.
+            rhs = ""
+    return (rhs, lhs, second) if plan.tcgen05_nm_orientation else (lhs, rhs, second)
 
 
 def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
@@ -14287,6 +14599,7 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             for g, (atom, gmem, smem) in enumerate(args.member_a)
         )
     k_sel = _hier_k_tma_coord(args, k_offset)
+    desc += args.tma_cache_keywords[0]
     src = (
         f"    cute.copy({args.tma_atom_a}, "
         f"{args.tma_gA}[None, {k_sel}], "
@@ -14363,7 +14676,8 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
     desc = f", tma_desc_ptr={args.tma_desc_ptr_b}" if args.tma_desc_ptr_b else ""
     if args.tma_desc_ptr_b2 is not None:
         assert args.tma_gB2 and args.tma_sB2
-        desc2 = f", tma_desc_ptr={args.tma_desc_ptr_b2}"
+        desc += args.tma_cache_keywords[1]
+        desc2 = f", tma_desc_ptr={args.tma_desc_ptr_b2}{args.tma_cache_keywords[2]}"
         return (
             f"    cute.copy({args.tma_atom_b}, "
             f"{args.tma_gB}[None, {k_offset}], "
@@ -14374,6 +14688,8 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             f"{args.tma_sB2}[None, {args.tma_producer_state}.index], "
             f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc2})\n"
         )
+    if not args.member_b:
+        desc += args.tma_cache_keywords[1]
     copies = args.member_b or (
         (
             (args.tma_atom_b, args.tma_gB, args.tma_sB),
@@ -17275,14 +17591,15 @@ def write_beside_collective_matmul(
     return None
 
 
-def _config_picks_the_side(if_node: Node) -> bool:
+def _config_picks_the_side(if_node: Node, *, may_fold: bool = False) -> bool:
     """Whether a config, not the device, picks the side of ``if_node`` that
     runs, under every config: its test is a constant, or it reads nothing but
     block sizes that every config makes integers (a searched block, a fixed
     one written as an integer).  Codegen folds such a test and emits one side
     inline (``DeviceFunction.evaluate_constexpr_condition``).  A test on
     loaded data, on a tile's position or on a block whose size is no integer
-    is the device's."""
+    is the device's. For a config-independent load-slot cutoff, ``may_fold``
+    also admits block sizes that can become integers in only some configs."""
     test = if_node.args[0]
     value = test.meta["val"] if isinstance(test, Node) else test
     if isinstance(value, (bool, int)):
@@ -17298,6 +17615,8 @@ def _config_picks_the_side(if_node: Node) -> bool:
         info = origins.get(symbol)
         if info is None or not isinstance(info.origin, BlockSizeOrigin):
             return False
+        if may_fold:
+            continue
         source = env.block_sizes[info.origin.block_id].block_size_source
         if isinstance(source, FixedBlockSizeSource):
             if not isinstance(source.value, int):
@@ -19789,6 +20108,64 @@ class _Tcgen05ProloguePlan:
     secondary: _Tcgen05ProloguePlan | None = None
 
 
+def _post_scalars_n_invariant(
+    df: DeviceFunction,
+    post_scalars: Sequence[torch.fx.Node],
+    n_offset_var: str,
+) -> bool:
+    """Return True when every post-DAG scalar leaf is provably invariant across
+    N tiles (host placeholders, concrete Python scalars, or SymInt/SymFloat
+    expressions whose rendered AST references only host kernel arguments)."""
+    for snode in post_scalars:
+        if snode.op == "placeholder":
+            continue
+        sval = snode.meta.get("val")
+        if isinstance(sval, (bool, int, float)):
+            continue
+        if not isinstance(sval, (torch.SymInt, torch.SymFloat)):
+            return False
+        expr_src = df.sympy_expr(cast("sympy.Expr", sval.node.expr))
+        # Read df.arguments after df.sympy_expr, which lazily registers host
+        # symbol arguments (e.g. module constants like _source_module_attr__EPS)
+        # while never registering device tile-offset locals such as n_offset_var.
+        host_names = {"cutlass", *(arg.name for arg in df.arguments)}
+        names = {
+            node.id
+            for node in ast.walk(ast.parse(expr_src, mode="eval"))
+            if isinstance(node, ast.Name)
+        }
+        if n_offset_var in names or not names.issubset(host_names):
+            return False
+    return True
+
+
+def _render_scalar_node_locals(
+    df: DeviceFunction, scalar_nodes: Sequence[Node]
+) -> dict[Node, str]:
+    """Bind scalar FX nodes (Python literals, SymFloat/SymInt, or host args) to
+    CuTeDSL scalar expressions for operand prologues and side K-reductions."""
+    out: dict[Node, str] = {}
+    for snode in scalar_nodes:
+        sval = snode.meta.get("val")
+        if isinstance(sval, bool):
+            out[snode] = f"cutlass.Boolean({sval})"
+        elif type(sval) is int:
+            out[snode] = f"cutlass.Int32({sval})"
+        elif isinstance(sval, float):
+            out[snode] = f"cutlass.Float32({sval!r})"
+        elif isinstance(sval, torch.SymFloat):
+            out[snode] = (
+                f"cutlass.Float32({df.sympy_expr(cast('sympy.Expr', sval.node.expr))})"
+            )
+        elif isinstance(sval, torch.SymInt):
+            out[snode] = (
+                f"cutlass.Int32({df.sympy_expr(cast('sympy.Expr', sval.node.expr))})"
+            )
+        else:
+            out[snode] = snode.name
+    return out
+
+
 @dataclass(frozen=True, kw_only=True)
 class Tcgen05PipelinePlan:
     """Every decision ``plan_tcgen05_pipeline`` makes for one MMA root.
@@ -19908,6 +20285,8 @@ class Tcgen05PipelinePlan:
     tcgen05_prologue: _Tcgen05ProloguePlan | None = None
     tcgen05_a_source_tmem: bool = False
     tcgen05_acc_overlap_cols: int = 0
+    tcgen05_side_k_reduction: ASideKReductionMatch | None = None
+    tcgen05_side_k_xform_warps: int = 0
 
     @property
     def tcgen05_dual_b_slot_axis(self) -> int | None:
@@ -20930,7 +21309,15 @@ def _tcgen05_operand_prologue_planned(
         or cfg.get("tcgen05_warp_spec_c_input_warps", 0) != 0
         or cfg.get("tcgen05_warp_spec_epi_load_warps", 0) != 0
         or cfg.get("tcgen05_warp_spec_ab_load_warps", 1) != 1
-        or bool(cfg.get("tcgen05_fallback_cluster", False))
+        or (
+            bool(cfg.get("tcgen05_fallback_cluster", False))
+            and not (
+                candidate.side_k_reduction is not None
+                and cluster_m == 2
+                and cluster_n == 2
+                and not _tcgen05_tmem_a_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+            )
+        )
         or bool(knobs.ab_startup_prefill)
         or knobs.c_store_mode != TCGEN05_C_STORE_MODE_NORMAL
         or cfg.get("tcgen05_tile_n", 0) != 0
@@ -21019,31 +21406,261 @@ def _tcgen05_operand_prologue_planned(
     )
 
 
-def _render_scalar_node_locals(
-    df: DeviceFunction, scalar_nodes: Sequence[Node]
-) -> dict[Node, str]:
-    """Bind scalar FX nodes (Python literals, SymFloat/SymInt, or host args) to
-    CuTeDSL scalar expressions for operand prologues."""
-    out: dict[Node, str] = {}
-    for snode in scalar_nodes:
-        sval = snode.meta.get("val")
-        if isinstance(sval, bool):
-            out[snode] = f"cutlass.Boolean({sval})"
-        elif type(sval) is int:
-            out[snode] = f"cutlass.Int32({sval})"
-        elif isinstance(sval, float):
-            out[snode] = f"cutlass.Float32({sval!r})"
-        elif isinstance(sval, torch.SymFloat):
-            out[snode] = (
-                f"cutlass.Float32({df.sympy_expr(cast('sympy.Expr', sval.node.expr))})"
+def _tcgen05_tmem_a_planned(
+    fn: DeviceFunction, candidate: _CuteMmaNode, *, bm: int, bn: int, bk: int
+) -> bool:
+    """Envelope-time TMEM-A admission check matching ``plan_tcgen05_pipeline``."""
+    config = fn.config
+    lhs = candidate.operands.lhs
+    rhs = candidate.operands.rhs
+    prologue = candidate.operands.prologue
+    m_size = lhs.matrix_rows if isinstance(lhs.matrix_rows, int) else None
+    n_size = rhs.matrix_cols if isinstance(rhs.matrix_cols, int) else None
+    k_size = rhs.matrix_rows if isinstance(rhs.matrix_rows, int) else None
+    raw_acc = config.get("tcgen05_acc_stages")
+    acc_stages = (
+        int(cast("int", raw_acc))
+        if isinstance(raw_acc, int)
+        else _tcgen05_acc_stage_count(bn)
+    )
+    raw_aux_pf = config.get("tcgen05_aux_prefetch_subtiles", 0)
+    aux_pf = int(cast("int", raw_aux_pf)) if isinstance(raw_aux_pf, int) else 0
+    env = CompileEnvironment.current()
+    cgs = fn.codegen.codegen_graphs
+    fx_node = next(
+        (
+            node
+            for graph_info in cgs
+            for node in graph_info.graph.nodes
+            if (target := _decode_cute_mma_target(node, graphs=cgs)) is not None
+            and target.lhs is candidate.lhs
+            and target.rhs is candidate.rhs
+        ),
+        None,
+    )
+    use_tma_store = fx_node is not None and not tcgen05_sinks_only(cgs, fx_node)
+    if use_tma_store and fx_node is not None:
+        traced_stores = _trace_mma_to_stores(fx_node, cgs)
+        if traced_stores is not None:
+            use_tma_store = all(
+                _tcgen05_tma_destination_is_legal(
+                    env,
+                    store,
+                    output_column_major=candidate.output_column_major,
+                    transposed=False,
+                )
+                for store in traced_stores
             )
-        elif isinstance(sval, torch.SymInt):
-            out[snode] = (
-                f"cutlass.Int32({df.sympy_expr(cast('sympy.Expr', sval.node.expr))})"
+    return tcgen05_tmem_a_admitted(
+        a_source=config.get(TCGEN05_A_SOURCE_CONFIG_KEY),
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=int(cast("int", config.get("tcgen05_cluster_m", 1))),
+        cluster_n=int(cast("int", config.get("tcgen05_cluster_n", 1))),
+        input_dtype_bytes=lhs.mma_dtype.itemsize,
+        m_size=m_size,
+        n_size=n_size,
+        k_size=k_size,
+        acc_stages=acc_stages,
+        prologue_side=prologue.side if prologue is not None else "A",
+        prologue_raw_mode=prologue.raw_mode if prologue is not None else "inplace",
+        prologue_raw_itemsize=(
+            prologue.raw_dtype.itemsize
+            if prologue is not None
+            else lhs.mma_dtype.itemsize
+        ),
+        prologue_is_mn_major=(prologue.is_mn_major if prologue is not None else False),
+        has_side_2d=bool(prologue.side_2d) if prologue is not None else False,
+        prologue_is_batched=(
+            bool(prologue.batch_block_ids) if prologue is not None else False
+        ),
+        has_group_vecs=bool(prologue.group_vecs) if prologue is not None else False,
+        has_compact_side_2d=(
+            any(s.mode != "sw128" for s in prologue.side_2d)
+            if prologue is not None
+            else False
+        ),
+        has_side_store=(
+            prologue.side_store is not None if prologue is not None else False
+        ),
+        is_packed_int4=(prologue.is_packed_int4 if prologue is not None else False),
+        primary_tma_aligned=(
+            prologue.primary_tma_aligned if prologue is not None else True
+        ),
+        input_is_bf16=(lhs.mma_dtype is torch.bfloat16),
+        has_k_vecs=bool(prologue.k_vecs) if prologue is not None else False,
+        c_store_mode=config.get(
+            TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
+        ),
+        epilogue_layout=config.get(
+            TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL
+        ),
+        aux_prefetch_subtiles=aux_pf,
+        use_tma_store_epilogue=use_tma_store,
+    )
+
+
+def _smem_side_k_mcast_n_admitted(
+    *,
+    cluster_m: int,
+    cluster_n: int,
+    has_secondary_prologue: bool,
+    m_size: object,
+    n_size: object,
+    bm: int,
+    bn: int,
+    prologue: OperandPrologueMatch | None,
+) -> bool:
+    """Whether SMEM side-K reduction admits 2x2 (cluster_m=2, cluster_n=2)
+    hardware A-multicast on whole 2-CTA M tiles and even N-tile pairs."""
+    return (
+        cluster_m == 2
+        and cluster_n == 2
+        and not has_secondary_prologue
+        and isinstance(m_size, int)
+        and isinstance(n_size, int)
+        and m_size % bm == 0
+        and n_size % (bn * cluster_n) == 0
+        and (
+            prologue is None
+            or (
+                prologue.side == "A"
+                and prologue.raw_mode == "inplace"
+                and not prologue.is_packed_int4
+                and prologue.paired_k is None
+                and all(s.mode == "sw128" for s in prologue.side_2d)
             )
-        else:
-            out[snode] = snode.name
-    return out
+        )
+    )
+
+
+def _tcgen05_side_k_reduction_planned(
+    fn: DeviceFunction, candidate: _CuteMmaNode, *, bm: int, bn: int, bk: int
+) -> bool:
+    """Whether ``plan_tcgen05_pipeline`` lowers ``candidate.side_k_reduction``
+    (standalone or combined with a side-A ``inplace`` ``OperandPrologueMatch``)
+    under ``fn.config``."""
+    sr = candidate.side_k_reduction
+    if (
+        sr is None
+        or candidate.output_column_major
+        or candidate.operands.swapped
+        or candidate.operands.secondary_prologue is not None
+    ):
+        return False
+    prologue = candidate.operands.prologue
+    if prologue is not None and not _tcgen05_operand_prologue_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
+        return False
+    if bk not in (64, 128):
+        return False
+    lhs = candidate.operands.lhs
+    rhs = candidate.operands.rhs
+    m_size = lhs.matrix_rows
+    n_size = rhs.matrix_cols
+    k_size = rhs.matrix_rows
+    if not (
+        isinstance(m_size, int)
+        and isinstance(n_size, int)
+        and isinstance(k_size, int)
+        and k_size >= bk
+        and k_size % bk == 0
+    ):
+        return False
+    cfg = fn.config
+    knobs = Tcgen05Knobs.from_config(cfg)
+    cluster_m = cfg.get("tcgen05_cluster_m", 1)
+    cluster_n = cfg.get("tcgen05_cluster_n", 1)
+    split_k_val = knobs.int_or(knobs.split_k, 1)
+    if (
+        not isinstance(cluster_m, int)
+        or not isinstance(cluster_n, int)
+        or cluster_m not in (1, 2)
+        or cluster_n not in (1, 2)
+        or split_k_val != 1
+    ):
+        return False
+    if cluster_n == 2 and not _tcgen05_tmem_a_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
+        if not _smem_side_k_mcast_n_admitted(
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            has_secondary_prologue=len(candidate.operands.all_prologues) > 1,
+            m_size=m_size,
+            n_size=n_size,
+            bm=bm,
+            bn=bn,
+            prologue=prologue,
+        ):
+            return False
+    is_two_cta = _tcgen05_use_2cta_instrs(
+        bm=bm,
+        cluster_m=cluster_m,
+        input_dtype=lhs.mma_dtype,
+        cta_group=cast("str", cfg.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto")),
+    )
+    # Epilogue handoff (``tcgen05_colvec_fragment_single_m_row``) requires
+    # ``cta_m == 128`` and ``epi_tile_m >= 128``: 2-CTA ``bm=256`` at
+    # ``cluster_m=2`` or 1-CTA ``bm=128`` at ``cluster_m=1``.
+    if not (
+        (cluster_m == 2 and is_two_cta and bm == 256)
+        or (cluster_m == 1 and not is_two_cta and bm == 128)
+    ):
+        return False
+    epi_tile_m_override = cfg.get("tcgen05_layout_overrides_epi_tile_m")
+    if epi_tile_m_override not in (None, 128):
+        return False
+    if bn not in (64, 128, 256):
+        return False
+    if n_size % bn != 0:
+        return False
+    if m_size % bm != 0:
+        if not (cluster_m == 2 and is_two_cta and bm == 256):
+            return False
+        if knobs.aux_load_placement == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT:
+            return False
+        if cluster_n == 2 and l2_swizzle_size_from_config(cfg) > 1:
+            return False
+    if (
+        _choose_mma_impl(
+            lhs.mma_dtype,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            config=cfg,
+            input_device=lhs.source_fake.device,
+        )
+        != "tcgen05"
+    ):
+        return False
+    if not _is_persistent_pid_config(cfg):
+        return False
+    if (
+        knobs.int_or(knobs.epi_warp_groups, 1) != 1
+        or cfg.get("tcgen05_warp_spec_store_warps", 0) != 0
+        or cfg.get("tcgen05_warp_spec_c_input_warps", 0) != 0
+        or cfg.get("tcgen05_warp_spec_epi_load_warps", 0) != 0
+        or cfg.get("tcgen05_warp_spec_ab_load_warps", 1) != 1
+        or (
+            bool(cfg.get("tcgen05_fallback_cluster", False))
+            and not (
+                cluster_m == 2
+                and cluster_n == 2
+                and not _tcgen05_tmem_a_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+            )
+        )
+        or bool(knobs.ab_startup_prefill)
+        or knobs.c_store_mode != TCGEN05_C_STORE_MODE_NORMAL
+        or cfg.get("tcgen05_tile_n", 0) != 0
+    ):
+        return False
+    xw = cfg.get(TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY, 4)
+    if prologue is None and xw != 4:
+        return False
+    return xw in TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
 
 
 def _member_chains_have_a_tile(
@@ -24382,6 +24999,45 @@ def plan_tcgen05_pipeline(
             coop_val=p_coop_n,
             sec_plan=sec_plan,
         )
+    tcgen05_side_k_reduction: ASideKReductionMatch | None = None
+    tcgen05_side_k_xform_warps = 0
+    if candidate is not None and candidate.side_k_reduction is not None:
+        sk_suppressed = (
+            fx_node is not None
+            and fx_node in df.cute_state.tcgen05.side_k_reduction_active_anchors
+        )
+        if (
+            mma_impl != "tcgen05"
+            or not tcgen05_use_tma_pipeline
+            or tcgen05_m_subtile_count != 1
+            or tcgen05_n_subtile_count != 1
+            or not _tcgen05_side_k_reduction_planned(df, candidate, bm=bm, bn=bn, bk=bk)
+            or (
+                not tcgen05_static_output_tiles
+                and not (
+                    tcgen05_role_local_m_edge_tma
+                    and tcgen05_use_output_edge_tma_store_for_full_tiles
+                    and (
+                        not env.config_spec.tcgen05.aux_kernel_detected
+                        or tcgen05_simt_aux_partial_output
+                    )
+                )
+            )
+        ):
+            if sk_suppressed:
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute", "side K-reduction tcgen05 envelope not met"
+                    )
+                )
+            return Declined("side K-reduction tcgen05 envelope not met")
+        tcgen05_side_k_reduction = candidate.side_k_reduction
+        if tcgen05_prologue is not None:
+            tcgen05_side_k_xform_warps = tcgen05_prologue.xform_warps
+        else:
+            tcgen05_side_k_xform_warps = 4
+        for rs in tcgen05_side_k_reduction.row_stores:
+            df.placeholder_args.add(df.tensor_arg(rs.dst_tensor).name)
     tcgen05_output_tma_store_proven = (
         tcgen05_dual_b
         or tcgen05_nm_orientation
@@ -24554,10 +25210,12 @@ def plan_tcgen05_pipeline(
     requested_tmem_a = (
         df.config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
     )
-    if tcgen05_prologue is not None and tcgen05_prologue.match.side == "A":
+    if (
+        tcgen05_prologue is not None and tcgen05_prologue.match.side == "A"
+    ) or tcgen05_side_k_reduction is not None:
         raw_aux_pf = df.config.get("tcgen05_aux_prefetch_subtiles", 0)
         aux_pf = int(cast("int", raw_aux_pf)) if isinstance(raw_aux_pf, int) else 0
-        pm_tmem = tcgen05_prologue.match
+        pm_tmem = tcgen05_prologue.match if tcgen05_prologue is not None else None
         if tcgen05_tmem_a_admitted(
             a_source=df.config.get(TCGEN05_A_SOURCE_CONFIG_KEY),
             bm=bm,
@@ -24570,19 +25228,35 @@ def plan_tcgen05_pipeline(
             n_size=n_size if isinstance(n_size, int) else None,
             k_size=k_total_size,
             acc_stages=tcgen05_acc_stage_count_value,
-            prologue_side=pm_tmem.side,
-            prologue_raw_mode=pm_tmem.raw_mode,
-            prologue_raw_itemsize=pm_tmem.raw_dtype.itemsize,
-            prologue_is_mn_major=pm_tmem.is_mn_major,
-            has_side_2d=bool(pm_tmem.side_2d),
-            prologue_is_batched=bool(pm_tmem.batch_block_ids),
-            has_group_vecs=bool(pm_tmem.group_vecs),
-            has_compact_side_2d=any(s.mode != "sw128" for s in pm_tmem.side_2d),
-            has_side_store=pm_tmem.side_store is not None,
-            is_packed_int4=pm_tmem.is_packed_int4,
-            primary_tma_aligned=pm_tmem.primary_tma_aligned,
+            prologue_side=pm_tmem.side if pm_tmem is not None else "A",
+            prologue_raw_mode=pm_tmem.raw_mode if pm_tmem is not None else "inplace",
+            prologue_raw_itemsize=(
+                pm_tmem.raw_dtype.itemsize
+                if pm_tmem is not None
+                else input_dtype.itemsize
+            ),
+            prologue_is_mn_major=(
+                pm_tmem.is_mn_major if pm_tmem is not None else False
+            ),
+            has_side_2d=bool(pm_tmem.side_2d) if pm_tmem is not None else False,
+            prologue_is_batched=(
+                bool(pm_tmem.batch_block_ids) if pm_tmem is not None else False
+            ),
+            has_group_vecs=bool(pm_tmem.group_vecs) if pm_tmem is not None else False,
+            has_compact_side_2d=(
+                any(s.mode != "sw128" for s in pm_tmem.side_2d)
+                if pm_tmem is not None
+                else False
+            ),
+            has_side_store=(
+                pm_tmem.side_store is not None if pm_tmem is not None else False
+            ),
+            is_packed_int4=(pm_tmem.is_packed_int4 if pm_tmem is not None else False),
+            primary_tma_aligned=(
+                pm_tmem.primary_tma_aligned if pm_tmem is not None else True
+            ),
             input_is_bf16=(input_dtype is torch.bfloat16),
-            has_k_vecs=bool(pm_tmem.k_vecs),
+            has_k_vecs=bool(pm_tmem.k_vecs) if pm_tmem is not None else False,
             m_subtile_count=tcgen05_m_subtile_count,
             n_subtile_count=tcgen05_n_subtile_count,
             c_store_mode=knobs.c_store_mode,
@@ -24609,22 +25283,33 @@ def plan_tcgen05_pipeline(
         ):
             tcgen05_a_source_tmem = True
             is_mn8_tmem_plan = (
-                pm_tmem.raw_mode == "compact_tma"
+                pm_tmem is not None
+                and pm_tmem.raw_mode == "compact_tma"
                 and pm_tmem.is_mn_major
                 and pm_tmem.raw_dtype.itemsize == 1
                 and not pm_tmem.is_packed_int4
             )
             is_i4_tmem_plan = (
-                pm_tmem.is_i4_tmem_compact and input_dtype is torch.bfloat16
+                pm_tmem is not None
+                and pm_tmem.is_i4_tmem_compact
+                and input_dtype is torch.bfloat16
             )
-            tcgen05_prologue = replace(
-                tcgen05_prologue,
-                xform_warps=(
-                    tcgen05_prologue.xform_warps
-                    if (is_mn8_tmem_plan or is_i4_tmem_plan)
-                    else 4
-                ),
-                coop_n=1,
+            if tcgen05_prologue is not None:
+                tcgen05_prologue = replace(
+                    tcgen05_prologue,
+                    xform_warps=(
+                        tcgen05_prologue.xform_warps
+                        if (is_mn8_tmem_plan or is_i4_tmem_plan)
+                        else 4
+                    ),
+                    coop_n=1,
+                )
+            if tcgen05_side_k_reduction is not None:
+                tcgen05_side_k_xform_warps = 4
+            tmem_xw_for_occ = (
+                tcgen05_prologue.xform_warps
+                if tcgen05_prologue is not None
+                else tcgen05_side_k_xform_warps
             )
             if df.config.get("cute_min_blocks_per_mp") == 2:
                 ab_2cta_cap = smem.max_ab_stages_that_fit(
@@ -24642,7 +25327,7 @@ def plan_tcgen05_pipeline(
                     a_source_tmem=True,
                     cluster_m=tcgen05_cluster_m,
                     cluster_n=tcgen05_cluster_n,
-                    xform_warps=tcgen05_prologue.xform_warps,
+                    xform_warps=tmem_xw_for_occ,
                     bk=bk,
                     bn=bn,
                     acc_stages=tcgen05_acc_stage_count_value,
@@ -24668,6 +25353,38 @@ def plan_tcgen05_pipeline(
                 0,
                 tcgen05_acc_stage_count_value * bn + tmem_a_ring_cols - tmem_total_cols,
             )
+        elif tcgen05_side_k_reduction is not None and tcgen05_cluster_n > 1:
+            if not _smem_side_k_mcast_n_admitted(
+                cluster_m=tcgen05_cluster_m,
+                cluster_n=tcgen05_cluster_n,
+                has_secondary_prologue=(
+                    tcgen05_prologue is not None
+                    and tcgen05_prologue.secondary is not None
+                ),
+                m_size=m_size,
+                n_size=n_size,
+                bm=bm,
+                bn=bn,
+                prologue=pm_tmem,
+            ):
+                if (
+                    fx_node is not None
+                    and fx_node in df.cute_state.tcgen05.side_k_reduction_active_anchors
+                ):
+                    return refused(
+                        exc.BackendUnsupported(
+                            "cute",
+                            "side K-reduction at cluster_n > 1 requires TMEM-A or 2x2 whole-tile SMEM A-multicast",
+                        )
+                    )
+                return Declined(
+                    "side K-reduction at cluster_n > 1 requires TMEM-A or 2x2 whole-tile SMEM A-multicast"
+                )
+            # Side-K uses hardware TMA A-multicast rather than coop-N DSMEM
+            # forwarding; reset coop_n=1 so TMA partition, host wrapper, and
+            # side-K barrier tx_bytes all agree on full-CTA A tiles.
+            if tcgen05_prologue is not None and tcgen05_prologue.coop_n > 1:
+                tcgen05_prologue = replace(tcgen05_prologue, coop_n=1)
         elif requested_tmem_a:
             return refused(
                 exc.InvalidConfig(
@@ -24759,6 +25476,7 @@ def plan_tcgen05_pipeline(
             or tcgen05_grouped_dual_b
             or grouped_a_prologue_exclusive
             or tcgen05_prologue is not None
+            or tcgen05_side_k_reduction is not None
             or _operand_infos_exclusive_for_mma(lhs_info, rhs_info, fx_node)
         )
     )
@@ -26978,6 +27696,8 @@ def plan_tcgen05_pipeline(
         tcgen05_prologue=tcgen05_prologue,
         tcgen05_a_source_tmem=tcgen05_a_source_tmem,
         tcgen05_acc_overlap_cols=tcgen05_acc_overlap_cols,
+        tcgen05_side_k_reduction=tcgen05_side_k_reduction,
+        tcgen05_side_k_xform_warps=tcgen05_side_k_xform_warps,
         mma_impl=mma_impl,
         acc_expr=acc_expr,
         k_offset_var=k_offset_var,
@@ -27866,15 +28586,17 @@ def _fallback_cluster_refusal(
     plan: Tcgen05PipelinePlan, matmul_plan: CuteTcgen05MatmulPlan
 ) -> str | None:
     """What a ``tcgen05_fallback_cluster`` kernel lacks, or ``None``: the
-    role-local persistent CtaGroup.TWO pipeline of a plain or ``c_input_warps=0``
-    aux GEMM (SIMT/rowvec aux or ``epi_tma``) on a 4-CTA cluster, static or
-    CLC, TMA-loading one or two 256-row A subtiles per stage.  Its fallback
-    body differs from the preferred one in
+    role-local persistent CtaGroup.TWO pipeline of a plain, ``c_input_warps=0``
+    aux GEMM (SIMT/rowvec aux or ``epi_tma``), or SMEM side K-reduction on a
+    4-CTA cluster, static or CLC, TMA-loading one or two 256-row A subtiles per
+    stage.  Its fallback body differs from the preferred one in
     the physical cluster only (``fallback_cluster``):
     the cluster layout behind the pipelines and multicast masks, the CTA rank
     mask, the A/B ring's release count, the CLC mailbox fan-out and its
     release count, the N lane that splits the operand L2 prefetch's A rows
-    (``_build_operand_l2_prefetch``), and the A/B TMA atoms."""
+    (``_build_operand_l2_prefetch``), the A/B TMA atoms, and (for SMEM side-K
+    reductions) gating ``mcast_mask`` off on A and side-2D TMA copies in the
+    fallback pair."""
     if not (
         plan.tcgen05_is_two_cta
         and plan.tcgen05_cluster_m == 2
@@ -29588,8 +30310,13 @@ def _emit_mma_pipeline(
         tcgen05_tmem_barrier_thread_count_value = _tcgen05_tmem_barrier_thread_count(
             tcgen05_epi_warp_count_value
         ) + (
-            32 * plan.tcgen05_prologue.xform_warps
-            if plan.tcgen05_a_source_tmem and plan.tcgen05_prologue is not None
+            32
+            * (
+                plan.tcgen05_prologue.xform_warps
+                if plan.tcgen05_prologue is not None
+                else plan.tcgen05_side_k_xform_warps
+            )
+            if plan.tcgen05_a_source_tmem
             else 0
         )
         # Each CtaGroup.TWO CTA has its own epilogue warps consuming
@@ -29691,6 +30418,35 @@ def _emit_mma_pipeline(
         if plan.tcgen05_member_count > 1:
             assert isinstance(mma, _CuteMmaNode)
             df.cute_state.tcgen05.matmul_fx_nodes.update(mma.member_chains)
+        # Commit-time suppression for epilogue ``colvec_row_reduce`` leaves
+        # owned by this matmul: ``_colvec_row_reduce_stores_valid`` proves
+        # both ``leaf.load_node`` and ``leaf.colvec_row_reduce_node`` follow
+        # this matmul's ``_for_loop`` in the root graph, so registering them
+        # here guarantees neither load nor reduction is ever suppressed when
+        # ``plan_tcgen05_pipeline`` declines (even with multiple matmuls).
+        if committed_chains := analyze_tcgen05_matmul_store_chains(
+            cg.codegen_graphs, fx_node
+        ):
+            for _sn, ch in committed_chains:
+                for leaf in ch.auxiliary_tensor_loads:
+                    if leaf.colvec_row_reduce_node is None:
+                        continue
+                    rr_node = leaf.colvec_row_reduce_node
+                    df.cute_state.tcgen05.colvec_row_reduce_suppressed_root_nodes.add(
+                        rr_node
+                    )
+                    cur_arg = rr_node.args[0]
+                    while (
+                        isinstance(cur_arg, torch.fx.Node)
+                        and cur_arg is not leaf.load_node
+                        and cur_arg.graph is rr_node.graph
+                        and len(cur_arg.users) == 1
+                    ):
+                        df.cute_state.tcgen05.colvec_row_reduce_suppressed_root_nodes.add(
+                            cur_arg
+                        )
+                        cur_arg = cur_arg.args[0] if cur_arg.args else None
+                    _register_collective_handled_loads(df.cute_state, leaf.load_node)
         # Every output store this accumulator reaches (``None`` when the
         # fanout is untraced, which the store lowering limits to one store),
         # then its row-reduction and row-scatter sinks: epilogue sites without
@@ -29831,6 +30587,15 @@ def _emit_mma_pipeline(
                 or plan.tcgen05_simt_aux_partial_output
             )
         )
+        if (
+            plan.tcgen05_side_k_reduction is not None
+            and not plan.tcgen05_static_output_tiles
+            and not tcgen05_partial_output_tma_store
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "side K-reduction on partial-M tiles requires partial-output TMA store epilogue",
+            )
         tcgen05_tma_store_full_tiles_only = plan.tma_store_full_tiles_only_for(
             tcgen05_partial_output_tma_store
         )
@@ -31260,12 +32025,22 @@ def _emit_mma_pipeline(
             prologue_xform_warp_count=(
                 plan.tcgen05_prologue.xform_warps
                 if plan.tcgen05_prologue is not None
-                else 0
+                else (
+                    plan.tcgen05_side_k_xform_warps
+                    if plan.tcgen05_side_k_reduction is not None
+                    else 0
+                )
             ),
             prologue_coop_n=(
-                plan.tcgen05_prologue.coop_n if plan.tcgen05_prologue is not None else 1
+                plan.tcgen05_prologue.coop_n
+                if (
+                    plan.tcgen05_prologue is not None
+                    and plan.tcgen05_side_k_reduction is None
+                )
+                else 1
             ),
             tmem_a_two_cta_per_sm=plan.tcgen05_tmem_a_two_cta_per_sm,
+            has_side_k_reduction=(plan.tcgen05_side_k_reduction is not None),
             persistence_model=tcgen05_persistence_model_for_plan,
             cluster_n=plan.tcgen05_cluster_n,
             cluster_split_k=plan.tcgen05_cluster_split_k,
@@ -31288,9 +32063,16 @@ def _emit_mma_pipeline(
             aux_tensor_descriptors=aux_tensor_descriptors_value,
             allow_c_input_aux=allow_c_input_aux,
             flat_role_launch_warp_count=(
-                8 + plan.tcgen05_prologue.xform_warps
-                if plan.tcgen05_prologue is not None
-                else 8
+                8
+                + (
+                    plan.tcgen05_prologue.xform_warps
+                    if plan.tcgen05_prologue is not None
+                    else (
+                        plan.tcgen05_side_k_xform_warps
+                        if plan.tcgen05_side_k_reduction is not None
+                        else 0
+                    )
+                )
             )
             if tcgen05_use_flat_role_coordinates
             else None,
@@ -31598,6 +32380,7 @@ def _emit_mma_pipeline(
             elif (
                 plan.knobs.warp_register_reallocation
                 and plan.tcgen05_prologue is None
+                and plan.tcgen05_side_k_reduction is None
                 and (
                     plan.row_profile is None
                     or plan.row_profile.paired_protocol is None
@@ -32907,11 +33690,16 @@ def _emit_mma_pipeline(
     tma_atom_b2 = df.new_var("tma_atom_b2") if dual_b_two_cta else ""
     tma_tensor_b2 = df.new_var("tma_tensor_b2") if dual_b_two_cta else ""
     prologue_plan = plan.tcgen05_prologue
+    side_k_red = plan.tcgen05_side_k_reduction
     prologue_secondary = prologue_plan.secondary if prologue_plan is not None else None
     prologue_side = (
         "AB"
         if prologue_secondary is not None
-        else (prologue_plan.match.side if prologue_plan is not None else None)
+        else (
+            prologue_plan.match.side
+            if prologue_plan is not None
+            else ("A" if side_k_red is not None else None)
+        )
     )
     prologue_row_gather = (
         prologue_plan is not None and prologue_plan.match.raw_mode == "row_gather"
@@ -32953,6 +33741,10 @@ def _emit_mma_pipeline(
         and not tmem_a_mn8_raw
         and not tmem_a_i4_raw
     )
+    sk_hit_smem_ptr: str | None = None
+    sk_stats_ws_var: str | None = None
+    sk_stats_flags_byte_off: int = 0
+    sk_stats_n_tiles: int = 0
     tmem_a_pipe: str | None = None
     tmem_a_prod_state: str | None = None
     tmem_a_cons_state: str | None = None
@@ -32971,6 +33763,11 @@ def _emit_mma_pipeline(
     a_kvec_smems_by_idx: list[str | None] = []
     a_kvec_tma_s: list[str] = []
     a_kvec_tma_g: list[str] = []
+    sStats_ptr: str | None = None
+    stats_ready_mbar: str | None = None
+    stats_empty_mbar: str | None = None
+    stats_prod_state: str | None = None
+    stats_cons_state: str | None = None
     prologue_side_tma_atoms: list[str] = []
     prologue_side_tma_tensors: list[str] = []
     prologue_side_smem_ptrs: list[str | None] = []
@@ -33848,6 +34645,7 @@ def _emit_mma_pipeline(
     dec_a_pipeline = ""
     gcoop_a_full_mbar = ""
     gcoop_a_empty_mbar = ""
+    tma_cache_keywords = _grouped_tma_cache_keywords(df, plan)
     if plan.mma_impl == "tcgen05":
         assert plan.tcgen05_plan is not None
         # ``tcgen05_matmul_plan`` is initialized in the same
@@ -34359,10 +35157,26 @@ def _emit_mma_pipeline(
                     ab_wrapper_plan["prologue_b_raw_tma_order"] = sb_order
                 if plan.tcgen05_a_source_tmem:
                     ab_wrapper_plan["a_source_tmem"] = True
+                elif side_k_red is not None and plan.tcgen05_cluster_n > 1:
+                    ab_wrapper_plan["a_side_k_mcast_n"] = True
                 if prologue_side_tma_entries:
                     ab_wrapper_plan["prologue_side_2d"] = prologue_side_tma_entries
                 if a_kvec_tma_entries:
                     ab_wrapper_plan["prologue_a_kvecs"] = a_kvec_tma_entries
+                ab_wrapper_plan["kernel_args"] = list(ab_kernel_args)
+            elif side_k_red is not None:
+                ab_wrapper_plan["prologue_side"] = "A"
+                ab_wrapper_plan["prologue_raw_mode"] = "inplace"
+                ab_wrapper_plan["prologue_raw_major"] = "k"
+                ab_wrapper_plan["prologue_raw_dtype"] = plan.input_dtype_str
+                ab_wrapper_plan["prologue_raw_arg_name"] = plan.lhs_arg_name
+                ab_wrapper_plan["prologue_raw_tma_order"] = (0, 1)
+                ab_wrapper_plan["prologue_is_packed_int4"] = False
+                ab_wrapper_plan["prologue_coop_n"] = 1
+                if plan.tcgen05_a_source_tmem:
+                    ab_wrapper_plan["a_source_tmem"] = True
+                elif plan.tcgen05_cluster_n > 1:
+                    ab_wrapper_plan["a_side_k_mcast_n"] = True
                 ab_wrapper_plan["kernel_args"] = list(ab_kernel_args)
             if (
                 plan.row_union_plan is not None
@@ -34432,6 +35246,51 @@ def _emit_mma_pipeline(
                 fallback_ab_plan = dict(ab_wrapper_plan)
                 fallback_ab_plan["kernel_args"] = fallback_ab_args
                 fallback_ab_plan["cluster_n"] = 1
+                if side_k_red is not None:
+                    twin_map = dict(zip(ab_kernel_args, fallback_ab_args, strict=True))
+                    for pk in (
+                        "prologue_side",
+                        "prologue_raw_mode",
+                        "prologue_raw_major",
+                        "prologue_raw_dtype",
+                        "prologue_raw_arg_name",
+                        "prologue_raw_tma_order",
+                        "prologue_is_packed_int4",
+                        "prologue_coop_n",
+                    ):
+                        if pk in ab_wrapper_plan:
+                            fallback_ab_plan[pk] = ab_wrapper_plan[pk]
+                    if "prologue_side_2d" in ab_wrapper_plan:
+                        raw_s2d = cast(
+                            "list[dict[str, object]]",
+                            ab_wrapper_plan["prologue_side_2d"],
+                        )
+                        fallback_ab_plan["prologue_side_2d"] = [
+                            {
+                                **entry,
+                                "atom_name": twin_map[cast("str", entry["atom_name"])],
+                                "tensor_name": twin_map[
+                                    cast("str", entry["tensor_name"])
+                                ],
+                            }
+                            for entry in raw_s2d
+                        ]
+                    if "prologue_a_kvecs" in ab_wrapper_plan:
+                        raw_kv = cast(
+                            "list[dict[str, object]]",
+                            ab_wrapper_plan["prologue_a_kvecs"],
+                        )
+                        fallback_ab_plan["prologue_a_kvecs"] = [
+                            {
+                                **entry,
+                                "atom_name": twin_map[cast("str", entry["atom_name"])],
+                                "tensor_name": twin_map[
+                                    cast("str", entry["tensor_name"])
+                                ],
+                            }
+                            for entry in raw_kv
+                        ]
+                    fallback_ab_plan["kernel_args"] = list(fallback_ab_args)
                 cute_codegen_state(cg).wrapper_plans.append(fallback_ab_plan)
             # Prefetch every TMA descriptor the kernel receives as an argument
             # once at kernel entry, mirroring the CUTLASS sm100 kernels and the
@@ -34521,6 +35380,7 @@ def _emit_mma_pipeline(
             1024
             if (
                 prologue_plan is not None
+                or side_k_red is not None
                 or (tcgen05_last_tile_staging and plan.tcgen05_n_subtile_count > 1)
                 or (
                     plan.grouped_a_producer_plan is not None
@@ -35824,10 +36684,12 @@ def _emit_mma_pipeline(
                     )
             # tma_partition consumes the per-tile gA_part / gB_part, so the
             # resulting (tma_sA, tma_gA) / (tma_sB, tma_gB) are also per-tile.
-            tmem_a_mcast_n = plan.tcgen05_a_source_tmem and plan.tcgen05_cluster_n > 1
+            a_mcast_n = (
+                plan.tcgen05_a_source_tmem or side_k_red is not None
+            ) and plan.tcgen05_cluster_n > 1
             tma_a_cta_coord_expr = (
                 tma_a_cta_coord
-                if tmem_a_mcast_n
+                if a_mcast_n
                 else (
                     "0"
                     if prologue_side in ("A", "AB")
@@ -35845,7 +36707,7 @@ def _emit_mma_pipeline(
             )
             tma_a_cta_layout_expr = (
                 tma_a_cta_layout
-                if tmem_a_mcast_n
+                if a_mcast_n
                 else (
                     "cute.make_layout(1)"
                     if prologue_side in ("A", "AB")
@@ -36864,13 +37726,21 @@ def _emit_mma_pipeline(
                         )
 
                     grouped_gather4_b_src_fn = _make_g4_copy_fn()
-            if prologue_plan is not None:
-                pm = prologue_plan.match
-                p_coop_n = prologue_plan.coop_n
-                p_xform_warps = prologue_plan.xform_warps
+            if prologue_plan is not None or side_k_red is not None:
+                pm = prologue_plan.match if prologue_plan is not None else None
+                p_coop_n = (
+                    prologue_plan.coop_n
+                    if (prologue_plan is not None and side_k_red is None)
+                    else 1
+                )
+                p_xform_warps = (
+                    prologue_plan.xform_warps
+                    if prologue_plan is not None
+                    else plan.tcgen05_side_k_xform_warps
+                )
                 p_cta_m = plan.tcgen05_mma_bm // (2 if plan.tcgen05_is_two_cta else 1)
                 p_cta_n = plan.tcgen05_mma_bn // (2 if plan.tcgen05_is_two_cta else 1)
-                p_cta_mn = p_cta_m if pm.side == "A" else p_cta_n
+                p_cta_mn = p_cta_m if (pm is None or pm.side == "A") else p_cta_n
                 p_eff_mn = p_cta_mn // p_coop_n if p_coop_n > 1 else p_cta_mn
                 if prologue_no_tma:
                     primary_tx = 0
@@ -36881,6 +37751,7 @@ def _emit_mma_pipeline(
                     assert pm is not None
                     primary_tx = p_eff_mn * plan.bk * pm.raw_dtype.itemsize
                 elif prologue_compact_tma:
+                    assert pm is not None
                     bk_raw_tx = plan.bk // 2 if pm.is_packed_int4 else plan.bk
                     primary_tx = p_cta_mn * bk_raw_tx * pm.raw_dtype.itemsize
                 else:
@@ -36903,7 +37774,10 @@ def _emit_mma_pipeline(
                 prologue_raw_tx_bytes = primary_tx + side_tx + kvec_tx
                 p_xform_groups = (
                     1
-                    if prologue_plan.match.raw_mode == "tma_shifted"
+                    if (
+                        prologue_plan is not None
+                        and prologue_plan.match.raw_mode == "tma_shifted"
+                    )
                     else xform_groups(p_xform_warps)
                 )
                 assert warp_idx is not None
@@ -37015,9 +37889,10 @@ def _emit_mma_pipeline(
                             "tcgen05_prologue_xform_issue_state"
                         )
                     prologue_xform_step_var = df.new_var("tcgen05_prologue_xform_step")
+                    p_consolidate_ready = side_k_red is not None and p_xform_groups == 1
                     p_ready_count = (
                         (2 if plan.tcgen05_is_two_cta else 1)
-                        if p_coop_n > 1
+                        if (p_coop_n > 1 or p_consolidate_ready)
                         else (p_xform_warps // p_xform_groups)
                         * (2 if plan.tcgen05_is_two_cta else 1)
                     )
@@ -37033,7 +37908,7 @@ def _emit_mma_pipeline(
                             f"cutlass.Int64, {plan.tcgen05_ab_stage_count_value}, alignment=8)"
                         )
                     )
-                    coop_mbar_init_line = ""
+                    extra_mbar_init_lines = ""
                     if p_coop_n > 1:
                         prologue_coop_rx_mbar = df.new_var(
                             "tcgen05_prologue_coop_rx_mbar"
@@ -37054,14 +37929,14 @@ def _emit_mma_pipeline(
                                 ),
                             )
                         )
-                        coop_mbar_init_line = f"\n            cute.arch.mbarrier_init({prologue_coop_rx_mbar} + _p_ms, cutlass.Int32(1))"
+                        extra_mbar_init_lines += f"\n            cute.arch.mbarrier_init({prologue_coop_rx_mbar} + _p_ms, cutlass.Int32(1))"
                     p_mbar_init_src = (
                         f"if {warp_idx} == cutlass.Int32(0):\n"
                         "    with cute.arch.elect_one():\n"
                         f"        for _p_ms in cutlass.range_constexpr({plan.tcgen05_ab_stage_count_value}):\n"
                         f"            cute.arch.mbarrier_init({prologue_raw_full_mbar} + _p_ms, cutlass.Int32(1))\n"
                         f"            cute.arch.mbarrier_init({prologue_ready_mbar} + _p_ms, cutlass.Int32({p_ready_count}))"
-                        + coop_mbar_init_line
+                        + extra_mbar_init_lines
                     )
                     if tcgen05_split_barrier_init:
                         tcgen05_deferred_barrier_inits.append(p_mbar_init_src)
@@ -37088,7 +37963,140 @@ def _emit_mma_pipeline(
                             f"{prologue_xform_step_var} = cutlass.Int32(0)"
                         )
                     )
-                # A K-split cluster's MMA releases its own pair's stages only: the
+                if side_k_red is not None:
+                    sStats_ptr = df.new_var("tcgen05_side_k_sStats")
+                    stats_ready_mbar = df.new_var("tcgen05_side_k_stats_ready")
+                    stats_empty_mbar = df.new_var("tcgen05_side_k_stats_empty")
+                    stats_prod_state = df.new_var("tcgen05_side_k_stats_prod")
+                    stats_cons_state = df.new_var("tcgen05_side_k_stats_cons")
+                    sr_acc_stages = plan.tcgen05_acc_stage_count_value
+                    sr_n_terms = len(side_k_red.terms)
+                    sr_n_posts = len(side_k_red.post_terminals)
+                    sr_sstats_cols = sr_n_posts * sr_acc_stages + (
+                        sr_n_terms
+                        if (not plan.tcgen05_a_source_tmem and p_xform_groups > 1)
+                        else 0
+                    )
+                    prefix.extend(
+                        (
+                            statement_from_string(
+                                f"{sStats_ptr} = cute.arch.alloc_smem("
+                                f"cutlass.Float32, {p_cta_mn * sr_sstats_cols}, alignment=128)"
+                            ),
+                            statement_from_string(
+                                f"{stats_ready_mbar} = cute.arch.alloc_smem("
+                                f"cutlass.Int64, {sr_acc_stages}, alignment=8)"
+                            ),
+                            statement_from_string(
+                                f"{stats_empty_mbar} = cute.arch.alloc_smem("
+                                f"cutlass.Int64, {sr_acc_stages}, alignment=8)"
+                            ),
+                        )
+                    )
+                    if (
+                        df.config.get(TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY) is True
+                        and prologue_plan is None
+                        and not plan.tcgen05_a_source_tmem
+                        and p_xform_groups == 1
+                        and sr_n_terms >= 1
+                        and not plan.leading_globals
+                        and plan.tcgen05_grouped_plan is None
+                        and tcgen05_split_k_value == 1
+                        and plan.tcgen05_cluster_n in (1, 2)
+                        and plan.bm == plan.tcgen05_mma_bm
+                        and plan.bn == plan.tcgen05_mma_bn
+                        and plan.n_size > plan.tcgen05_mma_bn
+                        and _post_scalars_n_invariant(
+                            df, side_k_red.post_scalars, plan.n_offset_var
+                        )
+                    ):
+                        df.cute_state.tcgen05.prologue_xform_role_pdl_wait = True
+                        sk_hit_smem_ptr = df.new_var("tcgen05_side_k_hit_smem")
+                        prefix.append(
+                            statement_from_string(
+                                f"{sk_hit_smem_ptr} = cute.arch.alloc_smem("
+                                "cutlass.Int32, 1, alignment=4)"
+                            )
+                        )
+                        sk_stats_ws_var = df.new_var("tcgen05_side_k_stats_workspace")
+                        sk_stats_slots = -(-plan.m_size // plan.tcgen05_mma_bm) * (
+                            2 if plan.tcgen05_is_two_cta else 1
+                        )
+                        sk_stats_flags_byte_off = (
+                            -(-(sk_stats_slots * p_cta_mn * sr_n_posts * 4) // 256)
+                            * 256
+                        )
+                        sk_stats_n_tiles = -(-plan.n_size // plan.tcgen05_mma_bn)
+                        cute_codegen_state(cg).wrapper_plans.append(
+                            {
+                                "kind": "helion_tcgen05_side_k_stats",
+                                "param": sk_stats_ws_var,
+                                "slots": sk_stats_slots,
+                                "rows_per_slot": p_cta_mn,
+                                "n_posts": sr_n_posts,
+                                "flags_byte_off": sk_stats_flags_byte_off,
+                            }
+                        )
+                        df.wrapper_only_params.append(sk_stats_ws_var)
+                        df.wrapper_only_param_annotations[sk_stats_ws_var] = (
+                            "cutlass.Int64"
+                        )
+                    sr_mbar_init_src = (
+                        f"if {warp_idx} == cutlass.Int32(0):\n"
+                        "    with cute.arch.elect_one():\n"
+                        f"        for _sk_ss in cutlass.range_constexpr({sr_acc_stages}):\n"
+                        f"            cute.arch.mbarrier_init({stats_ready_mbar} + _sk_ss, cutlass.Int32(4))\n"
+                        f"            cute.arch.mbarrier_init({stats_empty_mbar} + _sk_ss, cutlass.Int32(4))"
+                    )
+                    if tcgen05_split_barrier_init:
+                        tcgen05_deferred_barrier_inits.append(sr_mbar_init_src)
+                        tcgen05_deferred_init_warps.add(0)
+                    else:
+                        prefix.append(statement_from_string(sr_mbar_init_src))
+                    prefix.extend(
+                        (
+                            statement_from_string(
+                                f"{stats_prod_state} = cutlass.pipeline.make_pipeline_state("
+                                f"cutlass.pipeline.PipelineUserType.Producer, {sr_acc_stages})"
+                            ),
+                            statement_from_string(
+                                f"{stats_cons_state} = cutlass.pipeline.make_pipeline_state("
+                                f"cutlass.pipeline.PipelineUserType.Consumer, {sr_acc_stages})"
+                            ),
+                        )
+                    )
+                    stat_vars = tuple(
+                        df.new_var(f"tcgen05_side_k_stat_{p}")
+                        for p in range(sr_n_posts)
+                    )
+                    pt_index = {pt: p for p, pt in enumerate(side_k_red.post_terminals)}
+                    row_store_handles: list[tuple[int, str, int | str]] = []
+                    for rs in side_k_red.row_stores:
+                        rs_arg = df.tensor_arg(rs.dst_tensor).name
+                        rs_s0 = rs.dst_tensor.stride()[0]
+                        rs_stride: int | str = (
+                            int(rs_s0)
+                            if isinstance(rs_s0, int)
+                            else f"{rs_arg}.layout.stride[0]"
+                        )
+                        row_store_handles.append(
+                            (pt_index[rs.post_terminal], rs_arg, rs_stride)
+                        )
+                    df.cute_state.tcgen05.side_k_reduction_epilogue = (
+                        SideKReductionEpilogueHandles(
+                            post_terminals=side_k_red.post_terminals,
+                            stat_vars=stat_vars,
+                            sStats_ptr=sStats_ptr,
+                            stats_ready_mbar=stats_ready_mbar,
+                            stats_empty_mbar=stats_empty_mbar,
+                            stats_cons_state=stats_cons_state,
+                            cta_m=p_cta_mn,
+                            bn=plan.tcgen05_mma_bn,
+                            acc_stages=sr_acc_stages,
+                            row_stores=tuple(row_store_handles),
+                        )
+                    )
+            # A K-split cluster's MMA releases its own pair's stages only: the
             # other pair loads (and frees) a different K half.  The empty
             # barriers' arrival mask drops the A-multicast peers (the
             # cluster's other N lane), ``mcast_mode_mn=(0, 1)``; without it
@@ -37244,6 +38252,7 @@ def _emit_mma_pipeline(
                     # TMA-load role body.
                     assert tma_warp is not None
                     prefetch_args = _InitialPrefetchTmaArgs(
+                        tma_cache_keywords=tma_cache_keywords,
                         tma_pipeline=tma_pipeline,
                         tma_producer_state=tma_producer_state,
                         tma_barrier_ptr=tma_barrier_ptr,
@@ -37335,6 +38344,18 @@ def _emit_mma_pipeline(
                             )
                         ),
                         prologue_coop_slice_idx=prologue_coop_slice_idx,
+                        prologue_a_mcast_mask=(
+                            tma_a_mcast_mask
+                            if side_k_red is not None
+                            and not plan.tcgen05_a_source_tmem
+                            and plan.tcgen05_cluster_n > 1
+                            else None
+                        ),
+                        fallback_cluster_var=(
+                            df.cute_state.tcgen05.fallback_cluster_var
+                            if plan.tcgen05_fallback_cluster
+                            else None
+                        ),
                         tmem_a_pipe=tmem_a_pipe,
                         tmem_a_producer_state=tmem_a_prod_state,
                         tmem_a_mcast_mask=(
@@ -38116,6 +39137,11 @@ def _emit_mma_pipeline(
         if plan.mma_impl == "tcgen05" and plan.tcgen05_use_tma:
             assert plan.tcgen05_plan is not None
             assert tma_warp is not None
+            sk_ready_done_var = (
+                df.new_var("tcgen05_sk_ready_done")
+                if side_k_red is not None and prologue_ready_mbar is not None
+                else ""
+            )
             # The validated explicit two-CTA store-box family uses a CuTe
             # range with no-unroll metadata so its guarded K-iteration body
             # remains compact.  The generated N,M worklist admits BK64 and
@@ -38140,6 +39166,7 @@ def _emit_mma_pipeline(
                 )
             )
             tma_kloop_args = _PerKiterTmaArgs(
+                tma_cache_keywords=tma_cache_keywords,
                 member_b=_tcgen05_member_copies(
                     None if member_varies_a else tcgen05_members
                 ),
@@ -38171,6 +39198,18 @@ def _emit_mma_pipeline(
                     )
                 ),
                 prologue_coop_slice_idx=prologue_coop_slice_idx,
+                prologue_a_mcast_mask=(
+                    tma_a_mcast_mask
+                    if side_k_red is not None
+                    and not plan.tcgen05_a_source_tmem
+                    and plan.tcgen05_cluster_n > 1
+                    else None
+                ),
+                fallback_cluster_var=(
+                    df.cute_state.tcgen05.fallback_cluster_var
+                    if plan.tcgen05_fallback_cluster
+                    else None
+                ),
                 tmem_a_pipe=tmem_a_pipe,
                 tmem_a_producer_state=tmem_a_prod_state,
                 tmem_a_mcast_mask=(
@@ -38188,11 +39227,25 @@ def _emit_mma_pipeline(
                     f"{tmem_t_pipe}.consumer_wait({tmem_t_cons_state})"
                     if tmem_t_pipe is not None and tmem_t_cons_state is not None
                     else (
-                        f"cute.arch.mbarrier_wait("
-                        f"{prologue_ready_mbar} + {tma_consumer_state}.index, "
-                        f"{tma_consumer_state}.phase)"
-                        if prologue_ready_mbar is not None
-                        else None
+                        (
+                            # Spin on mbarrier_test_wait for SMEM side-K: avoids
+                            # Blackwell's mbarrier.try_wait suspend-sleep stall
+                            # on CTA-scope remote cluster arrives from xform.
+                            f"{sk_ready_done_var} = cutlass.Int32(0)\n"
+                            f"while {sk_ready_done_var} == cutlass.Int32(0):\n"
+                            f"    if cute.arch.mbarrier_test_wait("
+                            f"{prologue_ready_mbar} + {tma_consumer_state}.index, "
+                            f"{tma_consumer_state}.phase):\n"
+                            f"        {sk_ready_done_var} = cutlass.Int32(1)"
+                        )
+                        if side_k_red is not None and prologue_ready_mbar is not None
+                        else (
+                            f"cute.arch.mbarrier_wait("
+                            f"{prologue_ready_mbar} + {tma_consumer_state}.index, "
+                            f"{tma_consumer_state}.phase)"
+                            if prologue_ready_mbar is not None
+                            else None
+                        )
                     )
                 ),
                 tma_pipeline=tma_pipeline,
@@ -38800,7 +39853,6 @@ def _emit_mma_pipeline(
                     if plan.tcgen05_use_role_local_mma_exec:
                         emitted.mma_exec_role.append(exec_role_stmt)
                     if plan.tcgen05_a_source_tmem:
-                        assert prologue_plan is not None
                         assert tmem_tCrA_xform is not None
                         assert tmem_a_pipe is not None
                         assert tmem_a_cons_state is not None
@@ -38811,12 +39863,22 @@ def _emit_mma_pipeline(
                         tmem_cta_m = plan.tcgen05_mma_bm // (
                             2 if plan.tcgen05_is_two_cta else 1
                         )
+                        post_scalar_locals_tmem = (
+                            _render_scalar_node_locals(df, side_k_red.post_scalars)
+                            if side_k_red is not None
+                            else {}
+                        )
                         tmem_side_smems = [
                             s for s in prologue_side_smems if s is not None
                         ]
                         tmem_xform_stmts = build_tmem_a_xform_role_stmts(
                             df,
-                            a_prologue=prologue_plan.match,
+                            a_prologue=(
+                                prologue_plan.match
+                                if prologue_plan is not None
+                                else None
+                            ),
+                            side_red=side_k_red,
                             sA_var=smem_a,
                             side_sA_vars=tmem_side_smems,
                             tCrA_xform_var=tmem_tCrA_xform,
@@ -38829,14 +39891,36 @@ def _emit_mma_pipeline(
                             a_cons_state=tmem_a_cons_state,
                             t_pipe_var=tmem_t_pipe,
                             t_prod_state=tmem_t_prod_state,
-                            k_vec_arg_names=prologue_plan.k_vec_arg_names,
+                            sStats_ptr_var=sStats_ptr,
+                            stats_ready_mbar=stats_ready_mbar,
+                            stats_empty_mbar=stats_empty_mbar,
+                            stats_prod_state=stats_prod_state,
+                            k_vec_arg_names=(
+                                prologue_plan.k_vec_arg_names
+                                if prologue_plan is not None
+                                else ()
+                            ),
                             k_vec_smem_vars=a_kvec_smems_by_idx,
-                            mn_vec_arg_names=prologue_plan.mn_vec_arg_names,
-                            group_vec_arg_names=prologue_plan.group_vec_arg_names,
-                            prologue_scalar_locals=prologue_plan.scalar_locals,
+                            mn_vec_arg_names=(
+                                prologue_plan.mn_vec_arg_names
+                                if prologue_plan is not None
+                                else ()
+                            ),
+                            group_vec_arg_names=(
+                                prologue_plan.group_vec_arg_names
+                                if prologue_plan is not None
+                                else ()
+                            ),
+                            prologue_scalar_locals=(
+                                prologue_plan.scalar_locals
+                                if prologue_plan is not None
+                                else {}
+                            ),
+                            post_scalar_locals=post_scalar_locals_tmem,
                             cta_m=tmem_cta_m,
                             bk=plan.bk,
                             ab_stages=plan.tcgen05_ab_stage_count_value,
+                            acc_stages=plan.tcgen05_acc_stage_count_value,
                             is_two_cta=plan.tcgen05_is_two_cta,
                             a_xform_warp_begin=tcgen05_matmul_plan.prologue_xform_warp_begin,
                             m_size=plan.m_size,
@@ -38844,7 +39928,11 @@ def _emit_mma_pipeline(
                             input_dtype=plan.input_dtype,
                             m_tile_origin_expr=plan.m_offset_var,
                             mma_slice_linear_var=mma_slice_linear,
-                            xform_warps=prologue_plan.xform_warps,
+                            xform_warps=(
+                                prologue_plan.xform_warps
+                                if prologue_plan is not None
+                                else plan.tcgen05_side_k_xform_warps
+                            ),
                             sA_ptr_var=smem_a_ptr,
                             step_var=prologue_xform_step_var or "",
                             k_tile_begin_expr=(
@@ -38875,6 +39963,88 @@ def _emit_mma_pipeline(
                         prefix.extend(tmem_xform_stmts)
                         emitted.per_tile.extend(tmem_xform_stmts)
                         emitted.prologue_xform_role.extend(tmem_xform_stmts)
+                    elif side_k_red is not None:
+                        assert prologue_raw_full_mbar is not None
+                        assert prologue_ready_mbar is not None
+                        assert prologue_xform_cons_state is not None
+                        assert prologue_xform_step_var is not None
+                        assert sStats_ptr is not None
+                        assert stats_ready_mbar is not None
+                        assert stats_empty_mbar is not None
+                        assert stats_prod_state is not None
+                        assert tcgen05_matmul_plan is not None
+                        assert mma_slice_linear is not None
+                        sk_cta_m = plan.tcgen05_mma_bm // (
+                            2 if plan.tcgen05_is_two_cta else 1
+                        )
+                        sk_xform_warps = (
+                            prologue_plan.xform_warps
+                            if prologue_plan is not None
+                            else plan.tcgen05_side_k_xform_warps
+                        )
+                        post_scalar_locals = _render_scalar_node_locals(
+                            df, side_k_red.post_scalars
+                        )
+                        sk_side_ptrs = [
+                            p for p in prologue_side_smem_ptrs if p is not None
+                        ]
+                        sk_xform_stmts = build_a_side_k_reduction_role_stmts(
+                            df,
+                            side_k_red,
+                            a_prologue=(
+                                prologue_plan.match
+                                if prologue_plan is not None
+                                else None
+                            ),
+                            sA_ptr_var=smem_a_ptr,
+                            side_sA_ptr_vars=sk_side_ptrs,
+                            a_raw_full_mbar=prologue_raw_full_mbar,
+                            a_ready_mbar=prologue_ready_mbar,
+                            consolidate_ready=(xform_groups(sk_xform_warps) == 1),
+                            sStats_ptr_var=sStats_ptr,
+                            stats_ready_mbar=stats_ready_mbar,
+                            stats_empty_mbar=stats_empty_mbar,
+                            xform_cons_state=prologue_xform_cons_state,
+                            xform_step_var=prologue_xform_step_var,
+                            ab_pipeline=tma_pipeline,
+                            stats_prod_state=stats_prod_state,
+                            k_vec_arg_names=(
+                                prologue_plan.k_vec_arg_names
+                                if prologue_plan is not None
+                                else ()
+                            ),
+                            mn_vec_arg_names=(
+                                prologue_plan.mn_vec_arg_names
+                                if prologue_plan is not None
+                                else ()
+                            ),
+                            prologue_scalar_locals=(
+                                prologue_plan.scalar_locals
+                                if prologue_plan is not None
+                                else {}
+                            ),
+                            post_scalar_locals=post_scalar_locals,
+                            cta_m=sk_cta_m,
+                            bk=plan.bk,
+                            ab_stages=plan.tcgen05_ab_stage_count_value,
+                            acc_stages=plan.tcgen05_acc_stage_count_value,
+                            is_two_cta=plan.tcgen05_is_two_cta,
+                            a_xform_warp_begin=tcgen05_matmul_plan.prologue_xform_warp_begin,
+                            xform_warps=sk_xform_warps,
+                            m_size=plan.m_size,
+                            k_size=plan.k_total_size,
+                            input_dtype=plan.input_dtype,
+                            m_tile_origin_expr=plan.m_offset_var,
+                            mma_slice_linear_var=mma_slice_linear,
+                            stats_cache_ws_var=sk_stats_ws_var,
+                            stats_cache_hit_smem_var=sk_hit_smem_ptr,
+                            stats_cache_flags_byte_off=sk_stats_flags_byte_off,
+                            stats_cache_n_tiles=sk_stats_n_tiles,
+                            n_tile_origin_expr=plan.n_offset_var,
+                        )
+                        prefix.extend(sk_xform_stmts)
+                        emitted.per_tile.extend(sk_xform_stmts)
+                        emitted.prologue_xform_role.extend(sk_xform_stmts)
                     elif prologue_plan is not None:
                         assert prologue_raw_full_mbar is not None
                         assert prologue_ready_mbar is not None

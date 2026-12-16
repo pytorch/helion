@@ -30,6 +30,8 @@ from ..tcgen05_constants import TCGEN05_TMEM_A_STAGES
 from ..tcgen05_constants import TCGEN05_TMEM_A_TWO_CTA_ACC_COLS
 from .operand_prologue import dtype_str as _cutlass_dtype_str
 from .pointwise_epilogue import emit_fx_dag
+from .side_k_reduction import _host_tensor_arg_name
+from .side_k_reduction import _try_build_unified_xform_dag
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
     from ...device_function import DeviceFunction
     from .operand_prologue import OperandPrologueMatch
     from .operand_prologue import PrologueVecLeaf
+    from .side_k_reduction import ASideKReductionMatch
 
 
 def tmem_a_prologue_eligible(
@@ -275,7 +278,11 @@ def tcgen05_tmem_a_admitted(
     )
     if not valid_cluster:
         return False
-    if not (isinstance(m_size, int) and m_size % bm == 0):
+    m_divisible = isinstance(m_size, int) and m_size > 0 and m_size % bm == 0
+    m_edge_two_cta = (
+        isinstance(m_size, int) and m_size > 0 and cluster_m == 2 and bm == 256
+    )
+    if not (m_divisible or m_edge_two_cta):
         return False
     swapped_one_cta = (
         swapped_prologue and cluster_m == 1 and bm == 128 and cluster_n == 1
@@ -388,7 +395,8 @@ def tmem_a_kvec_tma_eligible_count(
 def build_tmem_a_xform_role_stmts(
     df: DeviceFunction,
     *,
-    a_prologue: OperandPrologueMatch,
+    a_prologue: OperandPrologueMatch | None,
+    side_red: ASideKReductionMatch | None = None,
     sA_var: str,
     side_sA_vars: Sequence[str],
     tCrA_xform_var: str,
@@ -399,13 +407,19 @@ def build_tmem_a_xform_role_stmts(
     a_cons_state: str,
     t_pipe_var: str,
     t_prod_state: str,
+    sStats_ptr_var: str | None = None,
+    stats_ready_mbar: str | None = None,
+    stats_empty_mbar: str | None = None,
+    stats_prod_state: str | None = None,
     k_vec_arg_names: Sequence[str],
     k_vec_smem_vars: Sequence[str | None],
     mn_vec_arg_names: Sequence[str],
     prologue_scalar_locals: Mapping[torch.fx.Node, str],
+    post_scalar_locals: Mapping[torch.fx.Node, str] | None = None,
     cta_m: int,
     bk: int,
     ab_stages: int,
+    acc_stages: int = 2,
     is_two_cta: bool,
     a_xform_warp_begin: int,
     m_size: int,
@@ -423,28 +437,33 @@ def build_tmem_a_xform_role_stmts(
 ) -> list[ast.stmt]:
     """Emit the 4- or 8-warp TMEM-A transform role body for one tile.
 
-    Applies ``a_prologue`` (pointwise ops, ``side_2d``, ``mn_vecs`` with or
-    without hoisted MN DAGs, K-major fp32/int8/fp8/packed-int4 TMA with
-    optional group scales and packed ``i8x16_to_bf16x16`` / ``u4x16``
-    unpack, MN-major 8-bit ``ldmatrix.m16n16.x2.trans.b8`` ->
-    ``tcgen05.st.16x256b.x2``, and TMA-staged or GMEM-fallback ``k_vecs``)
-    via ``emit_fx_dag`` and stores the transformed tile into the 4-stage
-    TMEM-A ring."""
+    Handles pure ``a_prologue``, pure ``side_red`` (``A_fold``), and combined
+    ``a_prologue + side_red`` (``A_reordered``) uniformly through
+    ``emit_fx_dag``."""
+    assert a_prologue is not None or side_red is not None
     is_mn8_trans = (
-        a_prologue.raw_mode == "compact_tma"
+        a_prologue is not None
+        and a_prologue.raw_mode == "compact_tma"
         and a_prologue.is_mn_major
         and a_prologue.raw_dtype.itemsize == 1
         and not a_prologue.is_packed_int4
         and input_dtype is torch.bfloat16
         and not a_prologue.k_vecs
+        and side_red is None
     )
     is_k8_compact = (
-        a_prologue.raw_mode == "compact_tma"
+        a_prologue is not None
+        and a_prologue.raw_mode == "compact_tma"
         and not a_prologue.is_mn_major
         and a_prologue.raw_dtype.itemsize == 1
         and not a_prologue.is_packed_int4
     )
-    is_i4_compact = a_prologue.is_i4_tmem_compact and input_dtype is torch.bfloat16
+    is_i4_compact = (
+        a_prologue is not None
+        and a_prologue.is_i4_tmem_compact
+        and input_dtype is torch.bfloat16
+        and side_red is None
+    )
     assert (
         cta_m == 128
         and bk
@@ -458,7 +477,7 @@ def build_tmem_a_xform_role_stmts(
     dtype_str = _cutlass_dtype_str(input_dtype)
 
     if is_mn8_trans:
-        assert a_prologue.dag is not None
+        assert a_prologue is not None and a_prologue.dag is not None
         assert sA_ptr_var
         assert xform_warps in (4, 8)
         n_groups_w = xform_warps // 4
@@ -785,23 +804,29 @@ def build_tmem_a_xform_role_stmts(
     kvec_in_vars: list[str | None] = []
     kvec_r_vars: list[str] = []
     kvec_r1d_vars: list[str | None] = []
-    assert len(k_vec_smem_vars) == len(a_prologue.k_vecs)
-    for ki, smem_kv in enumerate(k_vec_smem_vars):
-        kvec_in_vars.append(
-            df.new_var(f"_ta_sKV{ki}_in") if smem_kv is not None else None
-        )
-        kvec_r_vars.append(df.new_var(f"_ta_rKV{ki}_g"))
-        kvec_r1d_vars.append(
-            None if smem_kv is not None else df.new_var(f"_ta_rKV1d{ki}_g")
-        )
+    if a_prologue is not None:
+        assert len(k_vec_smem_vars) == len(a_prologue.k_vecs)
+        for ki, smem_kv in enumerate(k_vec_smem_vars):
+            kvec_in_vars.append(
+                df.new_var(f"_ta_sKV{ki}_in") if smem_kv is not None else None
+            )
+            kvec_r_vars.append(df.new_var(f"_ta_rKV{ki}_g"))
+            kvec_r1d_vars.append(
+                None if smem_kv is not None else df.new_var(f"_ta_rKV1d{ki}_g")
+            )
 
     mvec_val_vars: list[str] = []
-    for mi in range(len(a_prologue.mn_vecs)):
-        mvec_val_vars.append(df.new_var(f"_ta_mv{mi}"))
+    if a_prologue is not None:
+        for mi in range(len(a_prologue.mn_vecs)):
+            mvec_val_vars.append(df.new_var(f"_ta_mv{mi}"))
+
+    n_terms = len(side_red.terms) if side_red is not None else 0
+    n_posts = len(side_red.post_terminals) if side_red is not None else 0
+    stat_r_vars = [df.new_var(f"_ta_rS{t}") for t in range(n_terms)]
 
     raw_dtype = (
         a_prologue.raw_dtype
-        if a_prologue.raw_mode in ("ldg", "compact_tma")
+        if a_prologue is not None and a_prologue.raw_mode in ("ldg", "compact_tma")
         else input_dtype
     )
     raw_dtype_str = _cutlass_dtype_str(raw_dtype)
@@ -909,69 +934,70 @@ def build_tmem_a_xform_role_stmts(
     kvec_src_1d_exprs: list[str | None] = []
     bm_mma = cta_m * (2 if is_two_cta else 1)
     grp_elems = bk // n_groups  # 16 contiguous K-elements per group
-    for ki, (kv_leaf, kv_arg, smem_kv, kv_in) in enumerate(
-        zip(
-            a_prologue.k_vecs,
-            k_vec_arg_names,
-            k_vec_smem_vars,
-            kvec_in_vars,
-            strict=True,
-        )
-    ):
-        kv_dt_str = _cutlass_dtype_str(kv_leaf.dtype)
-        if smem_kv is not None and kv_in is not None:
-            # TMA-staged k_vec: allocate a full K-tile register buffer so
-            # all 4 LDS.128s issue back-to-back with sA at the top of the
-            # K-loop (overlapping SMEM latency) instead of stalling inside
-            # each group iteration.
-            lines.append(
-                f"{kvec_r_vars[ki]} = cute.make_rmem_tensor({frag_shape_var}, {kv_dt_str})"
+    if a_prologue is not None:
+        for ki, (kv_leaf, kv_arg, smem_kv, kv_in) in enumerate(
+            zip(
+                a_prologue.k_vecs,
+                k_vec_arg_names,
+                k_vec_smem_vars,
+                kvec_in_vars,
+                strict=True,
             )
-            kv_bc = df.new_var(f"_ta_sKV{ki}_bc")
-            kv_part = df.new_var(f"_ta_tCsKV{ki}")
-            lines.extend(
-                (
-                    (
-                        f"{kv_bc} = cute.make_tensor({smem_kv}.iterator, "
-                        f"cute.make_layout(({bm_mma}, {bk}, {ab_stages}), "
-                        f"stride=(0, 1, {bk})))"
-                    ),
-                    f"{kv_part} = {thr_mma_var}.partition_A({kv_bc})",
-                    (
-                        f"_, _, {kv_in}, _ = "
-                        "cutlass.utils.mixed_input_helpers.transform_partition("
-                        "cute.nvgpu.tcgen05.OperandSource.TMEM, "
-                        "cutlass.utils.mixed_input_helpers.TransformMode.ConvertOnly, "
-                        f"None, {copy_atom_var}, {kv_part}, {tCrA_xform_var}, {xf_tidx})"
-                    ),
+        ):
+            kv_dt_str = _cutlass_dtype_str(kv_leaf.dtype)
+            if smem_kv is not None and kv_in is not None:
+                # TMA-staged k_vec: allocate a full K-tile register buffer so
+                # all 4 LDS.128s issue back-to-back with sA at the top of the
+                # K-loop (overlapping SMEM latency) instead of stalling inside
+                # each group iteration.
+                lines.append(
+                    f"{kvec_r_vars[ki]} = cute.make_rmem_tensor({frag_shape_var}, {kv_dt_str})"
                 )
-            )
-            kvec_src_1d_exprs.append(None)
-        else:
-            # Non-staged GMEM fallback (e.g. fp32 k_vec): allocate a
-            # single-group (16-element) buffer to avoid spilling live
-            # registers across the GMEM loads.
-            lines.append(
-                f"{kvec_r_vars[ki]} = cute.make_rmem_tensor({grp_shape_var}, {kv_dt_str})"
-            )
-            kv_r1d = kvec_r1d_vars[ki]
-            assert kv_r1d is not None
-            lines.append(
-                f"{kv_r1d} = cute.make_tensor("
-                f"{kvec_r_vars[ki]}.iterator, cute.make_layout(({grp_elems},), stride=(1,)))"
-            )
-            if kv_leaf.ndim == 2:
-                kv_1d_expr = (
-                    f"{kv_arg}[cutlass.Int32(0), None]"
-                    if kv_leaf.row_major_2d
-                    else f"{kv_arg}[None, cutlass.Int32(0)]"
+                kv_bc = df.new_var(f"_ta_sKV{ki}_bc")
+                kv_part = df.new_var(f"_ta_tCsKV{ki}")
+                lines.extend(
+                    (
+                        (
+                            f"{kv_bc} = cute.make_tensor({smem_kv}.iterator, "
+                            f"cute.make_layout(({bm_mma}, {bk}, {ab_stages}), "
+                            f"stride=(0, 1, {bk})))"
+                        ),
+                        f"{kv_part} = {thr_mma_var}.partition_A({kv_bc})",
+                        (
+                            f"_, _, {kv_in}, _ = "
+                            "cutlass.utils.mixed_input_helpers.transform_partition("
+                            "cute.nvgpu.tcgen05.OperandSource.TMEM, "
+                            "cutlass.utils.mixed_input_helpers.TransformMode.ConvertOnly, "
+                            f"None, {copy_atom_var}, {kv_part}, {tCrA_xform_var}, {xf_tidx})"
+                        ),
+                    )
                 )
+                kvec_src_1d_exprs.append(None)
             else:
-                kv_1d_expr = kv_arg
-            kvec_src_1d_exprs.append(kv_1d_expr)
+                # Non-staged GMEM fallback (e.g. fp32 k_vec): allocate a
+                # single-group (16-element) buffer to avoid spilling live
+                # registers across the GMEM loads.
+                lines.append(
+                    f"{kvec_r_vars[ki]} = cute.make_rmem_tensor({grp_shape_var}, {kv_dt_str})"
+                )
+                kv_r1d = kvec_r1d_vars[ki]
+                assert kv_r1d is not None
+                lines.append(
+                    f"{kv_r1d} = cute.make_tensor("
+                    f"{kvec_r_vars[ki]}.iterator, cute.make_layout(({grp_elems},), stride=(1,)))"
+                )
+                if kv_leaf.ndim == 2:
+                    kv_1d_expr = (
+                        f"{kv_arg}[cutlass.Int32(0), None]"
+                        if kv_leaf.row_major_2d
+                        else f"{kv_arg}[None, cutlass.Int32(0)]"
+                    )
+                else:
+                    kv_1d_expr = kv_arg
+                kvec_src_1d_exprs.append(kv_1d_expr)
 
     hoisted_mn_vars: dict[torch.fx.Node, str] = {}
-    if a_prologue.mn_vecs or a_prologue.group_vecs:
+    if a_prologue is not None and (a_prologue.mn_vecs or a_prologue.group_vecs):
         if is_two_cta:
             lines.append(
                 f"{m_base_var} = ({m_tile_origin_expr}) "
@@ -1026,8 +1052,16 @@ def build_tmem_a_xform_role_stmts(
     # transposed view s.t() of shape [K/g, N]), an in-loop load ahead of
     # consumer_wait hits L1 directly without spilling a dynamically indexed
     # rmem buffer to local memory.
+    for sr_v in stat_r_vars:
+        lines.extend(
+            (
+                f"{sr_v} = cute.make_rmem_tensor({grp_shape_var}, cutlass.Float32)",
+                f"{sr_v}.fill(cutlass.Float32(0.0))",
+            )
+        )
+
     k_gvec_preloaded: list[tuple[str, str] | None] = []
-    if a_prologue.group_vecs:
+    if a_prologue is not None and a_prologue.group_vecs:
         eff_splits = max(1, split_k_splits)
         slice_k_tiles = -(-k_tiles // eff_splits)
         for gvi, (gv_leaf, gv_arg) in enumerate(
@@ -1096,28 +1130,29 @@ def build_tmem_a_xform_role_stmts(
         )
         ind = "    "
     gvec_val_vars: list[str] = []
-    for gvi, (gv_leaf, gv_arg) in enumerate(
-        zip(a_prologue.group_vecs, group_vec_arg_names, strict=True)
-    ):
-        gv_dt_str = _cutlass_dtype_str(gv_leaf.dtype)
-        gk_expr = (
-            k_idx_var
-            if gv_leaf.group_k == bk
-            else f"({k_idx_var} * cutlass.Int32({bk})) // cutlass.Int32({gv_leaf.group_k})"
-        )
-        gv_v = df.new_var(f"_ta_gv{gvi}")
-        pre = k_gvec_preloaded[gvi]
-        if pre is not None:
-            buf_var, g0_var = pre
-            lines.append(f"{ind}{gv_v} = {buf_var}[{gk_expr} - {g0_var}]")
-        else:
-            idx_expr = (
-                f"({gk_expr}, {grow_var})"
-                if gv_leaf.group_first
-                else f"({grow_var}, {gk_expr})"
+    if a_prologue is not None:
+        for gvi, (gv_leaf, gv_arg) in enumerate(
+            zip(a_prologue.group_vecs, group_vec_arg_names, strict=True)
+        ):
+            gv_dt_str = _cutlass_dtype_str(gv_leaf.dtype)
+            gk_expr = (
+                k_idx_var
+                if gv_leaf.group_k == bk
+                else f"({k_idx_var} * cutlass.Int32({bk})) // cutlass.Int32({gv_leaf.group_k})"
             )
-            lines.append(f"{ind}{gv_v} = {gv_dt_str}({gv_arg}[{idx_expr}])")
-        gvec_val_vars.append(gv_v)
+            gv_v = df.new_var(f"_ta_gv{gvi}")
+            pre = k_gvec_preloaded[gvi]
+            if pre is not None:
+                buf_var, g0_var = pre
+                lines.append(f"{ind}{gv_v} = {buf_var}[{gk_expr} - {g0_var}]")
+            else:
+                idx_expr = (
+                    f"({gk_expr}, {grow_var})"
+                    if gv_leaf.group_first
+                    else f"({grow_var}, {gk_expr})"
+                )
+                lines.append(f"{ind}{gv_v} = {gv_dt_str}({gv_arg}[{idx_expr}])")
+            gvec_val_vars.append(gv_v)
     lines.extend(
         (
             f"{ind}{a_pipe_var}.consumer_wait({a_cons_state})",
@@ -1142,8 +1177,55 @@ def build_tmem_a_xform_role_stmts(
                 f"{ind}cute.autovec_copy({kv_in}[(None, None, None, None, {a_cons_state}.index)], {kv_r})"
             )
 
+    unified_dag = (
+        _try_build_unified_xform_dag(side_red, a_prologue)
+        if side_red is not None
+        else None
+    )
+    unified_includes_pro = (
+        unified_dag is not None
+        and a_prologue is not None
+        and a_prologue.dag_root in unified_dag.output_specs
+    )
+
+    def _load_kvecs_for_group(gi_idx: int) -> list[str]:
+        assert a_prologue is not None
+        loaded: list[str] = []
+        for ki in range(len(a_prologue.k_vecs)):
+            kv_ssa = df.new_var(f"_ta_kv{ki}_g{gi_idx}")
+            kv_in = kvec_in_vars[ki]
+            if kv_in is not None:
+                lines.append(
+                    f"{ind}{kv_ssa} = {kvec_r_vars[ki]}[(None, None, None, {gi_idx})].load()"
+                )
+            else:
+                src_1d = kvec_src_1d_exprs[ki]
+                kv_r1d = kvec_r1d_vars[ki]
+                assert src_1d is not None and kv_r1d is not None
+                lines.extend(
+                    (
+                        (
+                            f"{ind}cute.autovec_copy("
+                            f"cute.local_tile({src_1d}, ({grp_elems},), "
+                            f"({k_idx_var} * cutlass.Int32({n_groups}) + cutlass.Int32({gi_idx}),)), "
+                            f"{kv_r1d})"
+                        ),
+                        f"{ind}{kv_ssa} = {kvec_r_vars[ki]}.load()",
+                    )
+                )
+            loaded.append(kv_ssa)
+        return loaded
+
+    def _emit_stat_accum(term_idx: int, red_out: str, red_dt: torch.dtype) -> None:
+        red_f32 = (
+            red_out if red_dt is torch.float32 else f"({red_out}).to(cutlass.Float32)"
+        )
+        lines.append(
+            f"{ind}{stat_r_vars[term_idx]}.store({stat_r_vars[term_idx]}.load() + {red_f32})"
+        )
+
     if is_i4_compact:
-        assert a_prologue.nibble_unpack is not None
+        assert a_prologue is not None and a_prologue.nibble_unpack is not None
         assert a_prologue.dag is not None
         nib = a_prologue.nibble_unpack
         zp_off_var = ""
@@ -1232,89 +1314,146 @@ def build_tmem_a_xform_role_stmts(
             a0_ssa = df.new_var(f"_ta_a0_g{gi}")
             lines.append(f"{ind}{a0_ssa} = {tArA_raw}[(None, None, None, {gi})].load()")
             sf_ssa_by_idx: list[str] = []
-            for j, (_sf_leaf, sr_v) in enumerate(
-                zip(a_prologue.side_2d, side_r_vars, strict=True)
-            ):
-                sf_ssa = df.new_var(f"_ta_sf{j}_g{gi}")
-                lines.append(f"{ind}{sf_ssa} = {sr_v}[(None, None, None, {gi})].load()")
-                sf_ssa_by_idx.append(sf_ssa)
+            sf_by_host: dict[str, str] = {}
+            if a_prologue is not None:
+                for j, (sf_leaf, sr_v) in enumerate(
+                    zip(a_prologue.side_2d, side_r_vars, strict=True)
+                ):
+                    sf_ssa = df.new_var(f"_ta_sf{j}_g{gi}")
+                    lines.append(
+                        f"{ind}{sf_ssa} = {sr_v}[(None, None, None, {gi})].load()"
+                    )
+                    sf_ssa_by_idx.append(sf_ssa)
+                    sf_host = _host_tensor_arg_name(sf_leaf.load_node)
+                    if sf_host is not None:
+                        sf_by_host[sf_host] = sf_ssa
 
-            fast_k_i8_kind, fast_k_i8_idx = a_prologue.fast_int8_bf16_scale
-            if (
-                raw_dtype is torch.int8
-                and input_dtype is torch.bfloat16
-                and (
-                    a_prologue.fast_int8_identity
-                    or (fast_k_i8_kind == "mn" and fast_k_i8_idx >= 0)
-                    or (fast_k_i8_kind == "group" and fast_k_i8_idx >= 0)
-                )
-            ):
-                # SM100 exact packed int8 -> bf16x16 conversion via s2f6x2 +
-                # bit-exact bf16 scale multiply (matching the MN-major path).
-                bf16_v = df.new_var(f"_ta_bf16_g{gi}")
-                lines.append(f"{ind}{bf16_v} = _cute_i8x16_to_bf16x16({a0_ssa})")
-                if a_prologue.fast_int8_identity:
-                    fast_out = bf16_v
-                elif fast_k_i8_kind == "mn":
-                    fast_out = f"({bf16_v} * {mvec_val_vars[fast_k_i8_idx]})"
-                else:
-                    fast_out = f"({bf16_v} * {gvec_val_vars[fast_k_i8_idx]})"
-                lines.append(f"{ind}{tArA}[(None, None, None, {gi})].store({fast_out})")
-            else:
-                if raw_dtype is torch.float8_e4m3fn:
-                    a0_expr = df.new_var(f"_ta_a0f32_g{gi}")
-                    lines.append(f"{ind}{a0_expr} = _cute_e4m3x16_to_f32x16({a0_ssa})")
-                elif raw_dtype is torch.int8 and input_dtype is torch.bfloat16:
-                    a0_expr = df.new_var(f"_ta_a0bf_g{gi}")
-                    lines.append(f"{ind}{a0_expr} = _cute_i8x16_to_bf16x16({a0_ssa})")
-                else:
-                    a0_expr = a0_ssa
-                pro_inputs: dict[torch.fx.Node, str] = dict(prologue_scalar_locals)
-                pro_inputs[a_prologue.primary_2d.load_node] = a0_expr
-                for j, sf_leaf in enumerate(a_prologue.side_2d):
-                    pro_inputs[sf_leaf.load_node] = sf_ssa_by_idx[j]
-                for ki, kv_leaf in enumerate(a_prologue.k_vecs):
-                    kv_ssa = df.new_var(f"_ta_kv{ki}_g{gi}")
-                    kv_in = kvec_in_vars[ki]
-                    if kv_in is not None:
-                        lines.append(
-                            f"{ind}{kv_ssa} = {kvec_r_vars[ki]}[(None, None, None, {gi})].load()"
-                        )
-                    else:
-                        src_1d = kvec_src_1d_exprs[ki]
-                        kv_r1d = kvec_r1d_vars[ki]
-                        assert src_1d is not None and kv_r1d is not None
-                        lines.extend(
-                            (
-                                (
-                                    f"{ind}cute.autovec_copy("
-                                    f"cute.local_tile({src_1d}, ({grp_elems},), "
-                                    f"({k_idx_var} * cutlass.Int32({n_groups}) + cutlass.Int32({gi}),)), "
-                                    f"{kv_r1d})"
-                                ),
-                                f"{ind}{kv_ssa} = {kvec_r_vars[ki]}.load()",
-                            )
-                        )
-                    pro_inputs[kv_leaf.load_node] = kv_ssa
-                for mi, mv_leaf in enumerate(a_prologue.mn_vecs):
-                    pro_inputs[mv_leaf.load_node] = mvec_val_vars[mi]
-                for gvi, gv_leaf in enumerate(a_prologue.group_vecs):
-                    pro_inputs[gv_leaf.load_node] = gvec_val_vars[gvi]
-                pro_inputs.update(hoisted_mn_vars)
-                assert a_prologue.dag is not None
-                pro_outs = emit_fx_dag(
-                    a_prologue.dag,
-                    pro_inputs,
+            if unified_dag is not None:
+                assert side_red is not None
+                u_inputs: dict[torch.fx.Node, str] = {}
+                for term in side_red.terms:
+                    for pn in term.primary_loads_in_reduce:
+                        u_inputs[pn] = a0_ssa
+                    for hname, snode in term.side_loads_in_reduce:
+                        u_inputs[snode] = sf_by_host[hname]
+                if unified_includes_pro:
+                    assert a_prologue is not None
+                    u_inputs.update(prologue_scalar_locals)
+                    u_inputs[a_prologue.primary_2d.load_node] = a0_ssa
+                    for j, sf_leaf in enumerate(a_prologue.side_2d):
+                        u_inputs[sf_leaf.load_node] = sf_ssa_by_idx[j]
+                    kv_ssas = _load_kvecs_for_group(gi)
+                    for kv_leaf, kv_ssa in zip(a_prologue.k_vecs, kv_ssas, strict=True):
+                        u_inputs[kv_leaf.load_node] = kv_ssa
+                    for mi, mv_leaf in enumerate(a_prologue.mn_vecs):
+                        u_inputs[mv_leaf.load_node] = mvec_val_vars[mi]
+                    for gvi, gv_leaf in enumerate(a_prologue.group_vecs):
+                        u_inputs[gv_leaf.load_node] = gvec_val_vars[gvi]
+                    u_inputs.update(hoisted_mn_vars)
+                u_outs = emit_fx_dag(
+                    unified_dag,
+                    u_inputs,
                     new_var=df.new_var,
                     lines=lines,
                     indent=ind,
-                    prefix=f"_ta_pro_g{gi}",
+                    prefix=f"_ta_u_g{gi}",
                 )
-                pro_out = pro_outs[a_prologue.dag_root]
-                # 16-element TMEM-A fragments convert natively via ``.to(...)``.
-                lines.append(
-                    f"{ind}{tArA}[(None, None, None, {gi})].store(({pro_out}).to({dtype_str}))"
-                )
+                for t, term in enumerate(side_red.terms):
+                    _emit_stat_accum(
+                        t,
+                        u_outs[term.elem_node],
+                        unified_dag.output_specs[term.elem_node].actual_dtype,
+                    )
+                if unified_includes_pro:
+                    assert a_prologue is not None
+                    pro_out = u_outs[a_prologue.dag_root]
+                    lines.append(
+                        f"{ind}{tArA}[(None, None, None, {gi})].store(({pro_out}).to({dtype_str}))"
+                    )
+            elif side_red is not None:
+                for t, term in enumerate(side_red.terms):
+                    red_inputs: dict[torch.fx.Node, str] = dict.fromkeys(
+                        term.primary_loads_in_reduce, a0_ssa
+                    )
+                    for hname, snode in term.side_loads_in_reduce:
+                        red_inputs[snode] = sf_by_host[hname]
+                    red_outs = emit_fx_dag(
+                        term.elem_dag,
+                        red_inputs,
+                        new_var=df.new_var,
+                        lines=lines,
+                        indent=ind,
+                        prefix=f"_ta_red{t}_g{gi}",
+                    )
+                    _emit_stat_accum(
+                        t,
+                        red_outs[term.elem_node],
+                        term.elem_dag.output_specs[term.elem_node].actual_dtype,
+                    )
+
+            if a_prologue is not None and not unified_includes_pro:
+                fast_k_i8_kind, fast_k_i8_idx = a_prologue.fast_int8_bf16_scale
+                if (
+                    raw_dtype is torch.int8
+                    and input_dtype is torch.bfloat16
+                    and (
+                        a_prologue.fast_int8_identity
+                        or (fast_k_i8_kind == "mn" and fast_k_i8_idx >= 0)
+                        or (fast_k_i8_kind == "group" and fast_k_i8_idx >= 0)
+                    )
+                ):
+                    # SM100 exact packed int8 -> bf16x16 conversion via s2f6x2 +
+                    # bit-exact bf16 scale multiply (matching the MN-major path).
+                    bf16_v = df.new_var(f"_ta_bf16_g{gi}")
+                    lines.append(f"{ind}{bf16_v} = _cute_i8x16_to_bf16x16({a0_ssa})")
+                    if a_prologue.fast_int8_identity:
+                        fast_out = bf16_v
+                    elif fast_k_i8_kind == "mn":
+                        fast_out = f"({bf16_v} * {mvec_val_vars[fast_k_i8_idx]})"
+                    else:
+                        fast_out = f"({bf16_v} * {gvec_val_vars[fast_k_i8_idx]})"
+                    lines.append(
+                        f"{ind}{tArA}[(None, None, None, {gi})].store({fast_out})"
+                    )
+                else:
+                    if raw_dtype is torch.float8_e4m3fn:
+                        a0_expr = df.new_var(f"_ta_a0f32_g{gi}")
+                        lines.append(
+                            f"{ind}{a0_expr} = _cute_e4m3x16_to_f32x16({a0_ssa})"
+                        )
+                    elif raw_dtype is torch.int8 and input_dtype is torch.bfloat16:
+                        a0_expr = df.new_var(f"_ta_a0bf_g{gi}")
+                        lines.append(
+                            f"{ind}{a0_expr} = _cute_i8x16_to_bf16x16({a0_ssa})"
+                        )
+                    else:
+                        a0_expr = a0_ssa
+                    pro_inputs: dict[torch.fx.Node, str] = dict(prologue_scalar_locals)
+                    pro_inputs[a_prologue.primary_2d.load_node] = a0_expr
+                    for j, sf_leaf in enumerate(a_prologue.side_2d):
+                        pro_inputs[sf_leaf.load_node] = sf_ssa_by_idx[j]
+                    kv_ssas = _load_kvecs_for_group(gi)
+                    for kv_leaf, kv_ssa in zip(a_prologue.k_vecs, kv_ssas, strict=True):
+                        pro_inputs[kv_leaf.load_node] = kv_ssa
+                    for mi, mv_leaf in enumerate(a_prologue.mn_vecs):
+                        pro_inputs[mv_leaf.load_node] = mvec_val_vars[mi]
+                    for gvi, gv_leaf in enumerate(a_prologue.group_vecs):
+                        pro_inputs[gv_leaf.load_node] = gvec_val_vars[gvi]
+                    pro_inputs.update(hoisted_mn_vars)
+                    assert a_prologue.dag is not None
+                    pro_outs = emit_fx_dag(
+                        a_prologue.dag,
+                        pro_inputs,
+                        new_var=df.new_var,
+                        lines=lines,
+                        indent=ind,
+                        prefix=f"_ta_pro_g{gi}",
+                    )
+                    pro_out = pro_outs[a_prologue.dag_root]
+                    # 16-element TMEM-A fragments convert natively via ``.to(...)``.
+                    lines.append(
+                        f"{ind}{tArA}[(None, None, None, {gi})].store(({pro_out}).to({dtype_str}))"
+                    )
 
     if n_groups_w > 1:
         assert step_var
@@ -1358,6 +1497,61 @@ def build_tmem_a_xform_role_stmts(
                 f"{ind}{t_prod_state}.advance()",
                 "cute.arch.fence_view_async_tmem_store()",
                 f"{t_pipe_var}.producer_commit({prev_t_state})",
+            )
+        )
+
+    if side_red is not None:
+        assert sStats_ptr_var is not None
+        assert stats_ready_mbar is not None
+        assert stats_empty_mbar is not None
+        assert stats_prod_state is not None
+        sStats_var = df.new_var("_ta_sStats")
+        st_idx = df.new_var("_ta_st_idx")
+        sstats_cols = n_posts * acc_stages
+        lines.append(
+            f"{sStats_var} = cute.make_tensor("
+            f"{sStats_ptr_var}, cute.make_layout(({cta_m}, {sstats_cols}), stride=(1, {cta_m})))"
+        )
+        red_scalars: list[str] = []
+        for t in range(n_terms):
+            rv = df.new_var(f"_ta_sum{t}")
+            lines.append(
+                f"{rv} = {stat_r_vars[t]}.load().reduce("
+                "cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
+            )
+            red_scalars.append(rv)
+        lines.extend(
+            (
+                f"{st_idx} = {stats_prod_state}.index",
+                f"cute.arch.mbarrier_wait({stats_empty_mbar} + {st_idx}, {stats_prod_state}.phase)",
+            )
+        )
+        post_inputs: dict[torch.fx.Node, str] = dict(post_scalar_locals or {})
+        for t, term in enumerate(side_red.terms):
+            post_inputs[term.reduce_phi] = red_scalars[t]
+        post_outs = emit_fx_dag(
+            side_red.post_dag,
+            post_inputs,
+            new_var=df.new_var,
+            lines=lines,
+            indent="",
+            prefix="_ta_post",
+        )
+        for p, pt in enumerate(side_red.post_terminals):
+            col_expr = (
+                f"{st_idx}"
+                if n_posts == 1
+                else f"{st_idx} * cutlass.Int32({n_posts}) + cutlass.Int32({p})"
+            )
+            lines.append(
+                f"{sStats_var}[({xf_tidx}, {col_expr})] = cutlass.Float32({post_outs[pt]})"
+            )
+        lines.extend(
+            (
+                "cute.arch.sync_warp()",
+                f"if {lane_var} == cutlass.Int32(0):",
+                f"    cute.arch.mbarrier_arrive({stats_ready_mbar} + {st_idx})",
+                f"{stats_prod_state}.advance()",
             )
         )
 

@@ -209,7 +209,8 @@ _BASE_VALID_KEYS = """
     pallas_worklist_grouping pid_type prefetch_indexing range_flattens
     range_multi_buffers range_num_stages range_unroll_factors
     range_warp_specializes reduction_fusion
-    reduction_loops static_ranges store_cache_modifiers tcgen05_a_source
+    reduction_loops static_ranges store_cache_modifiers tcgen05_a_side_k_stats_cache
+    tcgen05_a_source
     tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
@@ -251,8 +252,9 @@ _BASE_VALID_KEYS = """
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
-    tcgen05_worklist_program_subtiles waves_per_eu
-    xcd_remap
+    tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
+    xcd_remap flatten_dot_stores
+    reduction_splits
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
@@ -430,7 +432,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     pallas_pre_broadcast pallas_use_low_level_scheduler
     pallas_worklist_bucket_rows
     pallas_worklist_buffer_count pallas_worklist_grouping
-    prefetch_indexing store_cache_modifiers tcgen05_a_source tcgen05_ab_stages
+    prefetch_indexing store_cache_modifiers tcgen05_a_side_k_stats_cache
+    tcgen05_a_source tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist
     tcgen05_aux_load_mode tcgen05_aux_load_placement tcgen05_aux_prefetch_subtiles
@@ -471,8 +474,9 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
-    tcgen05_worklist_program_subtiles waves_per_eu
-    xcd_remap
+    tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
+    xcd_remap flatten_dot_stores
+    reduction_splits
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
@@ -724,7 +728,8 @@ _BASE_CUTE_ACCEPTED = """
     l2_groupings load_eviction_policies loop_orders maxnreg num_sm_multiplier
     num_stages num_threads num_warps pallas_internal_scratch pid_type range_flattens
     range_multi_buffers range_num_stages range_unroll_factors range_warp_specializes
-    reduction_fusion reduction_loops static_ranges tcgen05_a_source
+    reduction_fusion reduction_loops static_ranges tcgen05_a_side_k_stats_cache
+    tcgen05_a_source
     tcgen05_ab_stages
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
@@ -824,8 +829,9 @@ _BASE_PALLAS_ACCEPTED = """
 # row runs on: ``host_tensor_descriptors`` needs a CUDA device of capability
 # >= 9.0, ``cross_loop_pipeline``,
 # ``cross_loop_inband_protocol`` and ``prefetch_indexing`` are off on ROCm,
-# ``waves_per_eu`` / ``matrix_instr_nonkdim`` / ``xcd_remap`` are AMD tunables
-# accepted only there, and the MTIA tunables only on MTIA.
+# ``waves_per_eu`` / ``matrix_instr_nonkdim`` / ``xcd_remap`` /
+# ``transposed_dot_loads`` / ``flatten_dot_stores`` / ``reduction_splits`` are
+# AMD tunables accepted only there, and the MTIA tunables only on MTIA.
 _DEVICE_DECIDED_KEYS = frozenset(
     {
         "host_tensor_descriptors",
@@ -835,6 +841,9 @@ _DEVICE_DECIDED_KEYS = frozenset(
         "matrix_instr_nonkdim",
         "waves_per_eu",
         "xcd_remap",
+        "transposed_dot_loads",
+        "flatten_dot_stores",
+        "reduction_splits",
         *get_mtia_tunable_fragments(),
     }
 )

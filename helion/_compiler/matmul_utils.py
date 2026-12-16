@@ -317,6 +317,14 @@ def _pad_tensor(
     return x
 
 
+def dot_operand(value: ast.AST, dtype: torch.dtype) -> ast.AST:
+    """``value`` as a dot operand of ``dtype``, its FX dtype (or the operand
+    pair's common one): cast to it, which is no op when the value holds it.
+    An element-wise result may hold a 16-bit value in fp32, the consumer
+    casting it (``truediv``), and an MMA takes its declared operand dtype."""
+    return cast_ast(value, dtype)
+
+
 def emit_tl_dot_with_padding(
     lhs: ast.AST,
     rhs: ast.AST,
@@ -347,7 +355,7 @@ def emit_tl_dot_with_padding(
 
     m, k, n = lhs_shape_list[-2], lhs_shape_list[-1], rhs_shape_list[-1]
     common_dtype = torch.promote_types(lhs_dtype, rhs_dtype)
-    lhs_cast, rhs_cast = cast_ast(lhs, common_dtype), cast_ast(rhs, common_dtype)
+    lhs_cast, rhs_cast = dot_operand(lhs, common_dtype), dot_operand(rhs, common_dtype)
     m, n, k = (_resolve_dim_size(d) for d in (m, n, k))
 
     fuse_acc = (

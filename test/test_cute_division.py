@@ -507,3 +507,36 @@ def test_the_standalone_launcher_compiles_as_the_launcher_does(
         for compile_under in (launcher, standalone):
             with pytest.raises(ValueError, match="option"):
                 compile_under(bad)
+
+
+def test_the_c_export_compiles_as_the_launcher_does_without_the_ffi_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ahead-of-time C export (``helion.experimental.cute_export``) compiles with the launcher's
+    options, the default division included, except the TVM FFI bridge, which
+    it leaves out even where the launch's options name it: ``export_to_c``'s
+    entry point takes the launch's plain arguments."""
+    import cutlass.cute as cute
+
+    compile_ = _RecordingCompile()
+    monkeypatch.setattr(cute, "compile", compile_)
+
+    def launcher(options: str | None) -> object:
+        return compile_with_options(
+            "jit", ("a",), merge_default_compile_options(options)
+        )
+
+    def exported(options: str | None) -> object:
+        return compile_with_options("jit", ("a",), options, tvm_ffi=False)
+
+    for options in (
+        None,
+        "--enable-tvm-ffi",
+        IEEE_DIVISION_COMPILE_OPTION,
+        f"--enable-tvm-ffi {NO_FP_CONTRACTION_COMPILE_OPTION} --generate-line-info",
+    ):
+        expected = _recorded(compile_, launcher, options)
+        expected[2] = [option for option in expected[2] if option[0] != "EnableTVMFFI"]
+        assert _recorded(compile_, exported, options) == expected, options
+    with pytest.raises(ValueError, match="option"):
+        exported("--keep-ptx")

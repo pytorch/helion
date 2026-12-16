@@ -401,6 +401,8 @@ class ConfigGeneration:
                 assert len(indices) == 1
                 field = self.flat_spec[indices[0]]
                 if isinstance(field, ListOf):
+                    if isinstance(value, tuple) and field._tuple_is_per_slot(value):
+                        value = list(value)
                     if not isinstance(value, list):
                         value = [
                             _copy_config_structure(value) for _ in range(field.length)
@@ -715,6 +717,10 @@ class ConfigGeneration:
                 flash_pipeline_family=self._flash_pipeline_family_override,
             )
         assert next(count) == len(flat_values)
+        if self._override_values:
+            self.config_spec.search_surface.prepare_decoded_overrides(
+                self, config, flat_values
+            )
         config = self._apply_overrides(config)
         # Overrides may reintroduce pointer stores that break subtiled outputs
         self.config_spec.fix_epilogue_subtile_store_indexing(config.config)

@@ -290,6 +290,7 @@ def _analyzed_specialized_mma_plan(
     from ..cute_mma import _tcgen05_member_group_planned
     from ..cute_mma import _tcgen05_operand_prologue_planned
     from ..cute_mma import _tcgen05_padded_operand_planned
+    from ..cute_mma import _tcgen05_side_k_reduction_planned
     from ..cute_mma import analyze_cute_mma_node
     from ..cute_mma import ensure_tcgen05_fragment_epilogue_plan
 
@@ -411,6 +412,10 @@ def _analyzed_specialized_mma_plan(
     if (
         candidate.operands.prologue is not None
         and not _tcgen05_operand_prologue_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+    ):
+        return None
+    if candidate.side_k_reduction is not None and not _tcgen05_side_k_reduction_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
     ):
         return None
     if (

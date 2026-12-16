@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import itertools
 import math
 from pathlib import Path
 import tempfile
 import typing
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 import warnings
 
@@ -15,6 +17,9 @@ import pytest
 import torch
 from torch._decomp.decompositions import silu as core_silu
 import torch._inductor.decomposition as inductor_decomp
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.nn.attention.flex_attention import create_block_mask
+from torch.nn.attention.flex_attention import create_mask
 import torch.nn.functional as F
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
@@ -34,15 +39,20 @@ from helion._testing import float32_matmul_precision
 from helion._testing import get_test_float32_matmul_precision
 from helion._testing import import_example
 from helion._testing import import_path
+from helion._testing import in_ref_eager_mode
 from helion._testing import is_rocm
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
+from helion._testing import output_only
 from helion._testing import skipIfA10G
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfNotTriton
 from helion._testing import skipIfPallas
 from helion._testing import skipIfPallasInterpret
+from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
@@ -60,6 +70,7 @@ from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import one_element_table_batch
 from helion._testing.paged_attention_batch import one_page_pool_batch
 from helion._testing.paged_attention_batch import paged_batch
+import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
 from helion.runtime.settings import is_pallas_interpret
@@ -162,6 +173,54 @@ class TestExamples(RefEagerTestBase, TestCase):
             args,
             args[0] @ args[1],
             block_sizes=[128, 128, 128],
+        )
+
+    @skipIfNotTriton("the matmul backward uses the split-K kernel on Triton only")
+    def test_matmul_split_k_partials(self):
+        # k = 1200 splits into 8 chunks of 160 (5 tiles) with a short last one,
+        # and m and n are not multiples of the tile: split_k=1 stores, split_k=8
+        # adds the partial sums of 8 programs per tile and scales the sum.
+        args = (
+            torch.randn([1200, 72], device=DEVICE, dtype=HALF_DTYPE).T,
+            torch.randn([1200, 40], device=DEVICE, dtype=HALF_DTYPE),
+            2.0,
+        )
+        expected = 2.0 * (args[0].float() @ args[1].float())
+        for split_k in (1, 8):
+            check_example(
+                "matmul",
+                args,
+                expected.to(HALF_DTYPE),
+                fn_name="matmul_split_k_partials",
+                block_sizes=[32, 32, 32],
+                split_k=split_k,
+            )
+        # m = n = 128, k = 64: the partials are capped at one slice, so
+        # split_k=8 sums a single chunk.
+        args = (
+            torch.randn([64, 128], device=DEVICE, dtype=HALF_DTYPE).T,
+            torch.randn([64, 128], device=DEVICE, dtype=HALF_DTYPE),
+            1.0,
+        )
+        check_example(
+            "matmul",
+            args,
+            (args[0].float() @ args[1].float()).to(HALF_DTYPE),
+            fn_name="matmul_split_k_partials",
+            block_sizes=[32, 32, 16],
+            split_k=8,
+        )
+        # alpha scales the sum of the partials: partial sums of +16 and -16
+        # scaled by 2**125 one by one would overflow to inf - inf.
+        y = torch.ones([32, 16], device=DEVICE)
+        y[16:] = -1
+        check_example(
+            "matmul",
+            (torch.ones([16, 32], device=DEVICE), y, 2.0**125),
+            torch.zeros([16, 16], device=DEVICE),
+            fn_name="matmul_split_k_partials",
+            block_sizes=[16, 16, 16],
+            split_k=2,
         )
 
     def test_matmul_default(self):
@@ -306,6 +365,11 @@ class TestExamples(RefEagerTestBase, TestCase):
         original_configs = mod.matmul.configs
         self.addCleanup(setattr, mod.matmul, "configs", original_configs)
         mod.matmul.configs = [config]
+        # The weight gradient on Triton: two K splits, so the partial sums are
+        # added. The other backends compute it with ``matmul``.
+        split_kernel = mod.matmul_split_k_partials
+        self.addCleanup(setattr, split_kernel, "configs", split_kernel.configs)
+        split_kernel.configs = [helion.Config(block_sizes=[16, 16, 16], split_k=2)]
 
         mat1 = torch.randn(
             [128, 128], device=DEVICE, dtype=torch.float32, requires_grad=True
@@ -339,6 +403,9 @@ class TestExamples(RefEagerTestBase, TestCase):
         original_configs = mod.matmul.configs
         self.addCleanup(setattr, mod.matmul, "configs", original_configs)
         mod.matmul.configs = [config]
+        split_kernel = mod.matmul_split_k_partials
+        self.addCleanup(setattr, split_kernel, "configs", split_kernel.configs)
+        split_kernel.configs = [helion.Config(block_sizes=[16, 16, 16], split_k=2)]
 
         bias = torch.randn(
             [128, 128], device=DEVICE, dtype=torch.float32, requires_grad=True
@@ -365,6 +432,71 @@ class TestExamples(RefEagerTestBase, TestCase):
         torch.testing.assert_close(bias.grad, bias_ref.grad, atol=1e-1, rtol=1e-2)
         torch.testing.assert_close(mat1.grad, mat1_ref.grad, atol=1e-1, rtol=1e-2)
         torch.testing.assert_close(mat2.grad, mat2_ref.grad, atol=1e-1, rtol=1e-2)
+
+    @skipIfNotTriton("the matmul backward uses the split-K kernel on Triton only")
+    def test_matmul_bwd_small_shapes(self):
+        """The backward of matmul_autograd and addmm_autograd over dimensions
+        of 0 to 3 and a short last chunk of k, against eager autograd: the
+        weight gradient takes ``matmul`` for a batch of 0 or 1 rows and for an
+        empty gradient, and the split kernel otherwise."""
+        mod = import_path(EXAMPLES_DIR / "matmul.py")
+        split_kernel = mod.matmul_split_k_partials
+        # Pinned configs, restored on teardown (see test_matmul_bwd).
+        for kernel, config in (
+            (mod.matmul, helion.Config(block_sizes=[16, 16, 16])),
+            (
+                mod.matmul_split_k_partials,
+                helion.Config(block_sizes=[16, 16, 16], split_k=2),
+            ),
+        ):
+            self.addCleanup(setattr, kernel, "configs", kernel.configs)
+            kernel.configs = [config]
+
+        def check(fn, ref_fn, *shapes):
+            inputs = [torch.randn(s, device=DEVICE, requires_grad=True) for s in shapes]
+            refs = [t.detach().clone().requires_grad_(True) for t in inputs]
+            out, ref = fn(*inputs), ref_fn(*refs)
+            grad_out = torch.randn_like(ref)
+            out.backward(grad_out)
+            ref.backward(grad_out)
+            torch.testing.assert_close(out, ref, atol=1e-1, rtol=1e-2)
+            for t, r in zip(inputs, refs, strict=True):
+                torch.testing.assert_close(t.grad, r.grad, atol=1e-1, rtol=1e-2)
+
+        # (M, K, N) of mat1 [M, K] @ mat2 [K, N], and whether the weight
+        # gradient mat1.T @ grad_out (a reduction over M) is split.
+        for (m, k, n), splits in (
+            ((0, 3, 2), False),
+            ((1, 3, 2), False),
+            ((3, 0, 2), False),
+            ((3, 2, 0), False),
+            ((2, 1, 3), True),
+            ((33, 3, 1), True),  # chunks of 32 rows and of 1 row
+        ):
+            # Count the backward's calls of the split kernel.
+            calls = Mock(wraps=split_kernel, settings=split_kernel.settings)
+            with patch.object(mod, "matmul_split_k_partials", calls):
+                check(mod.matmul_autograd, torch.matmul, [m, k], [k, n])
+                check(
+                    lambda bias, mat1, mat2: mod.addmm_autograd(
+                        bias, mat1, mat2, 2.0, 0.5
+                    ),
+                    lambda bias, mat1, mat2: torch.addmm(
+                        bias, mat1, mat2, alpha=2.0, beta=0.5
+                    ),
+                    [m, n],
+                    [m, k],
+                    [k, n],
+                )
+            self.assertEqual(calls.call_count, 2 if splits else 0)
+        # A backend set on ``matmul`` alone moves the weight gradient too.
+        with patch.object(mod.matmul.settings, "backend", "metal"):
+            self.assertFalse(
+                mod._splits_weight_grad(
+                    torch.empty([33, 3], device=DEVICE),
+                    torch.empty([33, 1], device=DEVICE),
+                )
+            )
 
     def test_matmul_layernorm_static_shapes(self):
         args = (
@@ -1009,6 +1141,61 @@ class TestExamples(RefEagerTestBase, TestCase):
             rtol=1e-2,
             atol=1e-2,
         )
+
+    @skipIfNotTriton("RMSNormFunction launches rms_norm_bwd_partials on Triton")
+    def test_rms_norm_bwd_partials(self):
+        """The backward that RMSNormFunction launches on Triton: the partial
+        weight gradients of 67 blocks of 32 rows in tiles of 16 (the last
+        block 8 rows) and a gradient for the input whose hidden size is no
+        power of two, then the partials' sum in chunks of 16 rows and 64-wide
+        tiles (the last ones short), into the weight's dtype."""
+        mod = import_example("rms_norm")
+        self.assertTrue(mod._rms_norm_bwd_on_triton())
+        m, n, rows_per_block = 2120, 1000, 32
+        x = torch.randn([m, n], device=DEVICE)
+        weight = torch.randn([n], device=DEVICE)
+        grad_out = torch.randn([m, n], device=DEVICE)
+        # The fewest rows, a power of two, that make at most one block per
+        # compute unit for the Helion sum, and a quarter as many for ATen's.
+        num_sm = helion.runtime.get_num_sm(x.device)
+        for helion_sum, max_blocks in ((True, num_sm), (False, max(num_sm // 4, 1))):
+            rows = mod.rms_norm_bwd_rows_per_block(m, x.device, helion_sum)
+            self.assertEqual(rows, helion.next_power_of_2(rows))
+            self.assertLessEqual(helion.cdiv(m, rows), max_blocks)
+            if rows > 1:
+                self.assertGreater(helion.cdiv(m, rows // 2), max_blocks)
+        rsqrt = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5)
+        x_ref = x.detach().clone().requires_grad_(True)
+        weight_ref = weight.detach().clone().requires_grad_(True)
+        torch.nn.functional.rms_norm(x_ref, [n], weight_ref, 1e-5).backward(grad_out)
+        products = torch.nn.functional.pad(
+            x * grad_out * rsqrt, (0, 0, 0, -m % rows_per_block)
+        )
+        expected_blocks = products.view(-1, rows_per_block, n).sum(1)
+
+        grad_x, grad_weight_blocks = output_only(
+            mod.rms_norm_bwd_partials,
+            (grad_out, x, weight, rsqrt, rows_per_block),
+            block_sizes=[16],
+            num_warps=4,
+        )
+        torch.testing.assert_close(grad_x, x_ref.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            grad_weight_blocks, expected_blocks, rtol=1e-4, atol=1e-4
+        )
+        for dtype in (torch.float32, HALF_DTYPE):
+            grad_weight = output_only(
+                mod.rms_norm_bwd_sum_partials,
+                (grad_weight_blocks, weight.to(dtype)),
+                block_sizes=[64],
+                reduction_loops=[16],
+            )
+            torch.testing.assert_close(
+                grad_weight,
+                weight_ref.grad.to(dtype),
+                rtol=1e-4 if dtype == torch.float32 else 1e-2,
+                atol=1e-3 if dtype == torch.float32 else 1e-1,
+            )
 
     def test_embedding_pointers(self):
         args = (
@@ -1681,6 +1868,22 @@ class TestExamples(RefEagerTestBase, TestCase):
             split_k=8,
         )
 
+    @onlyBackends(["triton", "pallas"])
+    @skipIfFn(
+        lambda: _get_backend() == "pallas" and not is_pallas_interpret(),
+        "uint8 and bool rows on a TPU are not checked here",
+    )
+    def test_sum_integer_dtypes(self):
+        # A row of 256 uint8 or bool ones sums to 256, which neither input
+        # dtype holds: such rows sum to int32, as int32 rows do.
+        sum_kernel = import_example("sum").sum_kernel
+        expected = torch.full([8], 256, device=DEVICE, dtype=torch.int32)
+        for dtype in (torch.uint8, torch.bool, torch.int32):
+            x = torch.ones([8, 256], device=DEVICE, dtype=dtype)
+            torch.testing.assert_close(
+                output_only(sum_kernel, (x,), block_sizes=[8]), expected
+            )
+
     def test_sum(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -1690,6 +1893,31 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="sum_kernel",
             block_sizes=[8],
         )
+
+    def test_sum_1d_split(self):
+        # A long 1D sum runs as two launches of sum_kernel: the rows of a view,
+        # then their partial sums (and the elements past the last full row).
+        mod = import_example("sum")
+        kernel = helion.kernel(
+            mod.sum_kernel.fn, config=helion.Config(block_sizes=[1], num_warps=4)
+        )
+        shapes = []
+
+        def sum_kernel(x: torch.Tensor) -> torch.Tensor:
+            shapes.append(tuple(x.shape))
+            return kernel(x)
+
+        with patch.object(mod, "sum_kernel", sum_kernel):
+            for n in (65536, 65536 + 5):
+                x = torch.randn([n], device=DEVICE, dtype=torch.float32)
+                # The FP64 reference on the host: a TPU has no 64-bit types.
+                torch.testing.assert_close(
+                    mod.sum_1d(x).cpu(),
+                    x.cpu().double().sum().float(),
+                    rtol=1e-5,
+                    atol=1e-3,
+                )
+        self.assertEqual(shapes, [(16, 4096), (1, 16), (16, 4096), (1, 21)])
 
     def test_long_sum_manual(self):
         # longsum_manual uses hl.register_block_size to get a static bound for the
@@ -1722,8 +1950,51 @@ class TestExamples(RefEagerTestBase, TestCase):
             )
 
     @xfailIfPallas("JAX tracer error with dynamic shapes")
-    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfFn(
+        lambda: _get_backend() == "cute" and in_ref_eager_mode(),
+        "hl.jagged_tile does not support ref mode yet",
+    )
     def test_jagged_mean(self):
+        if _get_backend() == "cute":
+            self._check_cute_jagged_mean()
+            return
+        num_rows, max_cols = 32, 64
+        M = 8  # number of features
+        lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
+        # Rows without elements: the kernel stores their zeros itself.
+        lengths[::7] = 0
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        x_data = torch.randn(nnz, M, dtype=torch.float32, device=DEVICE)
+        # Rows without valid features, and rows whose features end before
+        # the second feature tile, which reads none of their elements.
+        feature_counts = torch.randint(
+            0, M + 1, (num_rows,), dtype=torch.int32, device=DEVICE
+        )
+        args = (x_data, x_offsets, feature_counts, M)
+
+        mod = import_path(EXAMPLES_DIR / "jagged_mean.py")
+        expected = mod.reference_jagged_mean_kernel_pytorch(
+            x_data, x_offsets, feature_counts, M
+        )
+
+        check_example(
+            "jagged_mean",
+            args,
+            expected,
+            fn_name="jagged_mean_kernel",
+            block_sizes=[16, 4],
+            rows_per_tile=2,
+        )
+
+    def _check_cute_jagged_mean(self):
+        # On CuTe, jagged_mean_kernel is the example's rows-only kernel
+        # (_jagged_mean_kernel_cute), checked with its own inputs and config.
         num_rows, max_cols = 32, 64
         M = 8  # number of features
         lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
@@ -1860,6 +2131,36 @@ class TestExamples(RefEagerTestBase, TestCase):
             rtol=0.1,
         )
 
+    @onlyBackends(["triton"])
+    @skipIfCudaCapabilityLessThan((9, 0), reason="FP8 requires CUDA capability >= 9.0")
+    def test_fp8_attention_long_uniform_rows(self):
+        """At 2048 equal scores every softmax weight is 2**-11, below FP8's
+        smallest subnormal (2**-9).  The kernel casts the weights relative to
+        the row max (here 1) to FP8, and so does the reference: both give the
+        mean of V, where normalized weights cast to FP8 would give zero."""
+        batch, heads, seq_len, head_dim = 1, 2, 2048, 64
+        shape = (batch, heads, seq_len, head_dim)
+        q = torch.zeros(shape, dtype=HALF_DTYPE, device=DEVICE)
+        k = torch.randn(shape, dtype=HALF_DTYPE, device=DEVICE)
+        v = 1.0 + 0.5 * torch.randn(shape, dtype=HALF_DTYPE, device=DEVICE)
+        mod = import_path(EXAMPLES_DIR / "fp8_attention.py")
+        q_fp8, k_fp8, v_fp8 = mod.preprocess_fp8_attention_inputs(q, k, v)
+        expected = mod.fp8_attention_pytorch(q, k, v)()
+        # Each row is the mean of V, within half an FP8 step near 1.
+        mean_v = v_fp8.float().mean(dim=-1).reshape(batch, heads, 1, head_dim)
+        torch.testing.assert_close(
+            expected.float(), mean_v.expand(shape), atol=0.0625, rtol=0.0
+        )
+        check_example(
+            "fp8_attention",
+            (q_fp8, k_fp8, v_fp8, batch, heads),
+            expected,
+            fn_name="fp8_attention_kernel",
+            block_sizes=[64, 64],
+            atol=0.2,
+            rtol=0.1,
+        )
+
     def test_layernorm_with_bias(self):
         x = -2.3 + 0.5 * torch.randn([32, 64], device=DEVICE, dtype=torch.bfloat16)
         weight = torch.randn([64], device=DEVICE, dtype=torch.bfloat16)
@@ -1922,7 +2223,14 @@ class TestExamples(RefEagerTestBase, TestCase):
             reduction_loops=32,
         )
 
-    def _run_layernorm_bwd(self, batch_size: int, dim: int, seed: int = 0) -> None:
+    def _run_layernorm_bwd(
+        self,
+        batch_size: int,
+        dim: int,
+        seed: int = 0,
+        fn_name: str = "layer_norm_bwd",
+        compute_bias_grad: bool = True,
+    ) -> None:
         eps = 1e-4
         atol = 3e-2
         rtol = 5e-2
@@ -1951,22 +2259,25 @@ class TestExamples(RefEagerTestBase, TestCase):
         expected = (
             x_ref.grad.detach(),
             weight_ref.grad.detach(),
-            bias_ref.grad.detach(),
+            bias_ref.grad.detach() if compute_bias_grad else None,
         )
 
-        args = (grad_out, x, mean, rstd, weight, True)
+        args = (grad_out, x, mean, rstd, weight, compute_bias_grad)
+        config = {"block_sizes": [32, 1], "num_warps": 4, "num_stages": 3}
 
         check_example(
             "layer_norm",
             args,
             expected,
-            fn_name="layer_norm_bwd",
-            block_sizes=[32, 1],
-            num_warps=4,
-            num_stages=3,
+            fn_name=fn_name,
             rtol=rtol,
             atol=atol,
+            **config,
         )
+        if not compute_bias_grad:
+            # check_example reads an expected None as "any value".
+            kernel = getattr(import_example("layer_norm"), fn_name)
+            self.assertIsNone(output_only(kernel, args, **config)[2])
 
     @skipIfA10G("accuracy check fails on A10G GPUs")
     def test_layernorm_bwd(self):
@@ -1978,6 +2289,144 @@ class TestExamples(RefEagerTestBase, TestCase):
     def test_layernorm_bwd_large_batch(self):
         """Regression test: large batch, small dim."""
         self._run_layernorm_bwd(batch_size=1152 * 1000, dim=16, seed=1)
+
+    @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
+    @skipIfA10G("accuracy check fails on A10G GPUs")
+    def test_layernorm_bwd_one_sum(self):
+        """The backward that LayerNormFunction launches on Triton: the dW and
+        dB partial rows of 64 blocks of rows in one buffer and one host sum,
+        with and without the bias gradient."""
+        mod = import_example("layer_norm")
+        self.assertIs(mod._layer_norm_bwd_kernel(), mod.layer_norm_bwd_one_sum)
+        for compute_bias_grad in (True, False):
+            self._run_layernorm_bwd(
+                batch_size=2048,
+                dim=64,
+                fn_name="layer_norm_bwd_one_sum",
+                compute_bias_grad=compute_bias_grad,
+            )
+
+    @skipIfNotTriton(
+        "LayerNormFunction sums the partials with layer_norm_bwd_sum_partials on Triton"
+    )
+    @skipIfA10G("accuracy check fails on A10G GPUs")
+    def test_layernorm_bwd_partials(self):
+        """The backward that LayerNormFunction launches on Triton: the partial
+        weight and bias gradients of 67 blocks of 32 rows in tiles of 16 (the
+        last block 8 rows), then their sums in chunks of 16 rows and 64-wide
+        tiles (the last ones short), with and without the bias gradient, and
+        into a bias of another dtype than the weight's."""
+        mod = import_example("layer_norm")
+        m, n, rows_per_block, eps = 2120, 1000, 32, 1e-5
+        x = -2.3 + 0.5 * torch.randn([m, n], device=DEVICE)
+        weight = torch.randn([n], device=DEVICE)
+        bias = torch.randn([n], device=DEVICE)
+        # Inputs up to 16 MiB keep layer_norm_bwd_one_sum and its host sum.
+        big = x.new_empty([4096, 1025])
+        self.assertTrue(mod._layer_norm_bwd_sums_partials_in_helion(big))
+        self.assertFalse(mod._layer_norm_bwd_sums_partials_in_helion(big[:, :1024]))
+        # At most one block of rows per compute unit, the fewest rows that do.
+        rows = mod.layer_norm_bwd_rows_per_block(4096, big.device)
+        num_sm = helion.runtime.get_num_sm(big.device)
+        self.assertEqual(rows, helion.next_power_of_2(rows))
+        self.assertLessEqual(helion.cdiv(4096, rows), num_sm)
+        if rows > 1:
+            self.assertGreater(helion.cdiv(4096, rows // 2), num_sm)
+        grad_out = torch.randn([m, n], device=DEVICE)
+        mean = x.mean(dim=-1)
+        rstd = torch.rsqrt(x.var(dim=-1, unbiased=False) + eps)
+        x_ref, weight_ref, bias_ref = (
+            t.detach().clone().requires_grad_(True) for t in (x, weight, bias)
+        )
+        torch.nn.functional.layer_norm(x_ref, [n], weight_ref, bias_ref, eps).backward(
+            grad_out
+        )
+        x_hat = (x - mean[:, None]) * rstd[:, None]
+
+        def per_block(products: torch.Tensor) -> torch.Tensor:
+            products = torch.nn.functional.pad(products, (0, 0, 0, -m % rows_per_block))
+            return products.view(-1, rows_per_block, n).sum(1)
+
+        sum_config = {"block_sizes": [64], "reduction_loops": [16]}
+        for compute_bias_grad in (True, False):
+            grad_x, grad_weight_blocks, grad_bias_blocks = output_only(
+                mod.layer_norm_bwd_partials,
+                (grad_out, x, mean, rstd, weight, rows_per_block, compute_bias_grad),
+                block_sizes=[16],
+                num_warps=4,
+            )
+            torch.testing.assert_close(grad_x, x_ref.grad, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(
+                grad_weight_blocks, per_block(grad_out * x_hat), rtol=1e-4, atol=1e-4
+            )
+            if compute_bias_grad:
+                torch.testing.assert_close(
+                    grad_bias_blocks, per_block(grad_out), rtol=1e-4, atol=1e-4
+                )
+            else:
+                self.assertIsNone(grad_bias_blocks)
+            grad_weight, grad_bias = output_only(
+                mod.layer_norm_bwd_sum_partials,
+                (
+                    grad_weight_blocks,
+                    grad_bias_blocks,
+                    weight,
+                    bias if compute_bias_grad else None,
+                ),
+                **sum_config,
+            )
+            torch.testing.assert_close(
+                grad_weight, weight_ref.grad, rtol=1e-4, atol=1e-3
+            )
+            if compute_bias_grad:
+                torch.testing.assert_close(
+                    grad_bias, bias_ref.grad, rtol=1e-4, atol=1e-3
+                )
+            else:
+                self.assertIsNone(grad_bias)
+        # The bias gradient takes the bias's dtype, FP32 beside a HALF_DTYPE
+        # weight, where rounding to HALF_DTYPE would miss the tolerance.
+        grad_weight, grad_bias = output_only(
+            mod.layer_norm_bwd_sum_partials,
+            (grad_weight_blocks, per_block(grad_out), weight.to(HALF_DTYPE), bias),
+            **sum_config,
+        )
+        self.assertEqual(grad_weight.dtype, HALF_DTYPE)
+        self.assertEqual(grad_bias.dtype, torch.float32)
+        torch.testing.assert_close(grad_bias, bias_ref.grad, rtol=1e-4, atol=1e-3)
+
+    @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
+    def test_layernorm_function_bias_of_another_dtype(self):
+        """LayerNormFunction below 16 MiB, with a HALF_DTYPE weight and an
+        FP32 bias: the bias gradient comes in FP32, at column sums of 65536,
+        which HALF_DTYPE would round (float16 to infinity)."""
+        mod = import_example("layer_norm")
+        m, n = 65536, 16
+        x = torch.randn([m, n], device=DEVICE, requires_grad=True)
+        weight = torch.randn([n], device=DEVICE, dtype=HALF_DTYPE).requires_grad_()
+        bias = torch.randn([n], device=DEVICE, requires_grad=True)
+        self.assertFalse(mod._layer_norm_bwd_sums_partials_in_helion(x))
+
+        def configured(kernel: helion.Kernel, **config: object) -> helion.Kernel:
+            return helion.kernel(
+                kernel.fn,
+                config=helion.Config(**config),
+                ignore_warnings=list(kernel.settings.ignore_warnings),
+            )
+
+        with (
+            patch.object(
+                mod, "layer_norm_fwd", configured(mod.layer_norm_fwd, block_sizes=[32])
+            ),
+            patch.object(
+                mod,
+                "layer_norm_bwd_one_sum",
+                configured(mod.layer_norm_bwd_one_sum, block_sizes=[64, 16]),
+            ),
+        ):
+            mod.layer_norm(x, [n], weight, bias, 1e-5).backward(torch.ones_like(x))
+        self.assertEqual(bias.grad.dtype, torch.float32)
+        torch.testing.assert_close(bias.grad, torch.full_like(bias, float(m)))
 
     def test_softmax_bwd(self):
         m, n = 2048, 2048
@@ -2003,6 +2452,53 @@ class TestExamples(RefEagerTestBase, TestCase):
             atol=1e-3,
         )
 
+    def test_softmax_bwd_tile_sums_keep_fp32(self):
+        # Each row's sum of softmax_output * grad_output is 1 + eps / 2, exact
+        # in FP32 and a tie that rounds to 1 in the inputs' dtype. With the
+        # tile sums in FP32 the first two columns' gradients are -eps / 4 and
+        # eps / 4; tile sums rounded to the inputs' dtype give 0 and eps / 2.
+        m, n = 8, 128
+        eps = torch.finfo(HALF_DTYPE).eps
+        softmax_output = torch.zeros([m, n], device=DEVICE, dtype=HALF_DTYPE)
+        softmax_output[:, :2] = 0.5
+        grad_out = torch.zeros([m, n], device=DEVICE, dtype=HALF_DTYPE)
+        grad_out[:, 0] = 1.0
+        grad_out[:, 1] = 1.0 + eps
+        expected = torch.zeros_like(grad_out)
+        expected[:, 0] = -eps / 4
+        expected[:, 1] = eps / 4
+        check_example(
+            "softmax",
+            (grad_out, softmax_output),
+            expected,
+            fn_name="softmax_bwd",
+            block_sizes=[8, 128, 128],
+            rtol=0,
+            atol=0,
+        )
+
+    @skipIfNotTriton("FP64 sums are checked on Triton")
+    def test_softmax_bwd_fp64_sums_in_fp64(self):
+        # Each row's products, about 2**23 + 0.125 and -2**23 + 0.125, sum to
+        # 0.25 in FP64 and to 0 in FP32, which rounds both to +-2**23: the
+        # third column's gradient is 0.5 * (0 - 0.25) only with FP64 sums. An
+        # FP64 softmax_output makes the sums FP64 whatever grad_output's dtype.
+        m, n = 8, 128
+        softmax_output = torch.zeros([m, n], device=DEVICE, dtype=torch.float64)
+        softmax_output[:, :3] = torch.tensor(
+            [0.25 + 2**-28, 0.25 - 2**-28, 0.5], dtype=torch.float64
+        )
+        for dtype in (torch.float64, torch.float32):
+            grad_out = torch.zeros([m, n], device=DEVICE, dtype=dtype)
+            grad_out[:, :2] = torch.tensor([2.0**25, -(2.0**25)], dtype=dtype)
+            result = output_only(
+                import_example("softmax").softmax_bwd,
+                (grad_out, softmax_output),
+                block_sizes=[8, 128, 128],
+            )
+            expected = softmax_output * (grad_out.double() - 0.25)
+            torch.testing.assert_close(result, expected.to(dtype), rtol=0, atol=0)
+
     def test_layernorm_without_bias(self):
         x = -2.3 + 0.5 * torch.randn([32, 64], device=DEVICE, dtype=torch.bfloat16)
         weight = torch.randn([64], device=DEVICE, dtype=torch.bfloat16)
@@ -2024,6 +2520,38 @@ class TestExamples(RefEagerTestBase, TestCase):
     @xfailIfPallas("JAX tracer error with dynamic shapes")
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
     def test_jagged_softmax(self):
+        if _get_backend() == "cute":
+            self._check_cute_jagged_softmax()
+            return
+        num_rows, max_cols = 128, 64
+        M = 13  # number of features: a second feature tile, cut short
+        lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        x_data = torch.randn(nnz, M, dtype=torch.float32, device=DEVICE)
+        args = (x_data, x_offsets)
+
+        # Import and use the reference implementation
+        mod = import_path(EXAMPLES_DIR / "jagged_softmax.py")
+        expected = mod.reference_jagged_softmax_pytorch(x_data, x_offsets)
+
+        check_example(
+            "jagged_softmax",
+            args,
+            expected,
+            fn_name="jagged_softmax_kernel",
+            block_sizes=[8, 16, 16],
+            rows_per_tile=2,
+        )
+
+    def _check_cute_jagged_softmax(self):
+        # On CuTe, jagged_softmax_kernel is the example's rows-only kernel
+        # (_jagged_softmax_kernel_cute), checked with its own inputs and config.
         num_rows, max_cols = 128, 64
         M = 8  # number of features
         lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
@@ -2047,6 +2575,32 @@ class TestExamples(RefEagerTestBase, TestCase):
             expected,
             fn_name="jagged_softmax_kernel",
             block_sizes=[16, 8, 16, 16],
+        )
+
+    @xfailIfPallas("JAX tracer error with dynamic shapes")
+    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfCute(
+        "checks the tiled kernel's float32 statistics and -inf guard; the CuTe "
+        "backend's jagged_softmax_kernel is the rows-only kernel"
+    )
+    def test_jagged_softmax_bfloat16_and_infinities(self):
+        # Row 0: feature 0 starts with a block of -inf (no NaN may come of
+        # it). Row 1: 8192 zeros, whose sum a bfloat16 accumulator stops
+        # at 4096.
+        x_data = torch.randn(17 + 8192, 2, device=DEVICE).to(torch.bfloat16)
+        x_data[:16, 0] = float("-inf")
+        x_data[17:] = 0
+        x_offsets = torch.tensor([0, 17, 17 + 8192], device=DEVICE)
+        mod = import_path(EXAMPLES_DIR / "jagged_softmax.py")
+        expected = mod.reference_jagged_softmax_pytorch(x_data, x_offsets)
+        check_example(
+            "jagged_softmax",
+            (x_data, x_offsets),
+            expected,
+            fn_name="jagged_softmax_kernel",
+            block_sizes=[2, 16, 16],
+            atol=1e-6,
+            rtol=2e-2,
         )
 
     @skipIfRefEager("checks the decomposition cache; runs no kernel")
@@ -2315,6 +2869,87 @@ class TestExamples(RefEagerTestBase, TestCase):
             expected,
             fn_name="grouped_gemm_jagged_persistent",
         )
+
+    @onlyBackends(["triton"])
+    def test_grouped_gemm_jagged_persistent_round_robin(self):
+        # An empty group, a group of one row, groups whose sizes are not
+        # multiples of the row tile (the deal across groups then starts from
+        # an inexact count of the earlier tiles), and a group of 564 32x32
+        # tiles: more tiles than current GPUs have workers, with a partial
+        # last round.
+        torch.manual_seed(0)
+        K, N = 64, 64
+        dtype = torch.bfloat16
+        mod = import_example("grouped_gemm")
+        group_A = [
+            torch.randn(rows, K, device=DEVICE, dtype=dtype)
+            for rows in (33, 0, 64, 95, 1, 9001)
+        ]
+        group_B = [torch.randn(K, N, device=DEVICE, dtype=dtype)] * len(group_A)
+        args = mod._pack_group_inputs(group_A, group_B)
+        expected = torch.cat([a @ group_B[0] for a in group_A], dim=0)
+        for block_sizes in ([32, 32, 32], [64, 128, 64]):
+            check_example(
+                "grouped_gemm",
+                args,
+                expected,
+                fn_name="grouped_gemm_jagged_persistent_round_robin",
+                block_sizes=block_sizes,
+            )
+
+        # The per-call wrapper's packing builds the same tensors, and the
+        # TritonBench wrappers run this kernel on the Triton backend only:
+        # TileIR, which this test also runs on, keeps
+        # grouped_gemm_jagged_persistent there.
+        for got, want in zip(
+            mod._pack_group_inputs_per_call(group_A, group_B), args, strict=True
+        ):
+            self.assertEqual(got.dtype, want.dtype)
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        self.assertIs(
+            mod._tritonbench_persistent_kernel(),
+            mod.grouped_gemm_jagged_persistent_round_robin
+            if _get_backend() == "triton"
+            else mod.grouped_gemm_jagged_persistent,
+        )
+
+        # The per-call closure packs in every call, the pack-once closure
+        # once, when it is built (a stub stands in for the kernel).
+        packs = []
+
+        def counted(packer):
+            def pack(*packer_args):
+                packs.append(packer.__name__)
+                return packer(*packer_args)
+
+            return pack
+
+        with (
+            patch.object(mod, "_pack_group_inputs", counted(mod._pack_group_inputs)),
+            patch.object(
+                mod,
+                "_pack_group_inputs_per_call",
+                counted(mod._pack_group_inputs_per_call),
+            ),
+            patch.object(
+                mod, "_tritonbench_persistent_kernel", return_value=lambda *a: a[0]
+            ),
+        ):
+            per_call = mod.grouped_gemm_jagged_persistent_tritonbench(
+                None, group_A, group_B
+            )
+            self.assertEqual(packs, [])
+            per_call()
+            per_call()
+            self.assertEqual(packs, ["_pack_group_inputs_per_call"] * 2)
+            packs.clear()
+            pack_once = mod.grouped_gemm_jagged_persistent_preprocessed_tritonbench(
+                None, group_A, group_B
+            )
+            self.assertEqual(packs, ["_pack_group_inputs"])
+            pack_once()
+            pack_once()
+            self.assertEqual(packs, ["_pack_group_inputs"])
 
     def test_grouped_gemm_jagged_moe(self):
         # One weight matrix per group. Uneven groups: an empty one, and ones
@@ -2619,6 +3254,56 @@ class TestExamples(RefEagerTestBase, TestCase):
                 **config,
             )
 
+    @skipIfNotTriton("int4_gemm's kernels are written for the Triton backend")
+    def test_int4_gemm_triton(self):
+        mod = import_path(EXAMPLES_DIR / "int4_gemm.py")
+        K, N = 1024, 256
+        A = torch.randn(64, K, dtype=torch.bfloat16, device=DEVICE)
+        B_unpacked = torch.randint(-8, 8, (K, N), dtype=torch.int8, device=DEVICE)
+        B_halves = mod.pack_int4_halves(B_unpacked)
+        W = B_unpacked.to(torch.bfloat16)
+        configs = {
+            "matmul_bf16_int4_halves_split_k": {
+                "block_sizes": [16, 64, 64],
+                "num_warps": 4,
+                "num_stages": 2,
+            },
+            "sum_partials": {"block_sizes": [16, 64], "num_warps": 4},
+            "matmul_bf16": {"block_sizes": [32, 64, 64], "num_warps": 4},
+        }
+        # unpack_int4_halves keeps the fixed config it ships with.
+        with contextlib.ExitStack() as stack:
+            for name, config in configs.items():
+                kernel = helion.kernel(
+                    getattr(mod, name).fn,
+                    static_shapes=True,
+                    config=helion.Config(**config),
+                )
+                stack.enter_context(patch.object(mod, name, kernel))
+            stack.enter_context(patch.object(mod, "UNPACK_ONCE_MIN_M", 64))
+            torch.testing.assert_close(
+                mod.unpack_int4_halves(B_halves).view(K, N), W, rtol=0, atol=0
+            )
+            # 1 and 32 rows run the split-K kernel in two chunks of K (both
+            # leave only a few output tiles), 64 (the patched threshold) the
+            # unpack-once GEMM.
+            programs = helion.runtime.get_num_sm(A.device)
+            for m in (1, 32, 64):
+                with self.subTest(m=m):
+                    if m < 64:
+                        self.assertEqual(mod.split_k_chunks(m, N, K // 2, programs), 2)
+                    torch.testing.assert_close(
+                        mod.int4_gemm(A[:m], B_halves).float(),
+                        A[:m].float() @ W.float(),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+        # The split follows the device's program count: one row by 7168
+        # columns is 112 output tiles, which 132 programs (H100) split in 2
+        # chunks of K and 256 (MI350) in 4.
+        self.assertEqual(mod.split_k_chunks(1, 7168, 4096, 132), 2)
+        self.assertEqual(mod.split_k_chunks(1, 7168, 4096, 256), 4)
+
     @onlyBackends(["cute"])
     @onlyOn(["cuda", "xpu"])
     @skipIfCudaCapabilityLessThan(
@@ -2743,8 +3428,45 @@ class TestExamples(RefEagerTestBase, TestCase):
             mod.nvfp4_gemv_bf16in(bad_k_weight, x_bf16[:-2], weight_scale)
 
     @xfailIfPallas("JAX tracer error")
-    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfFn(
+        lambda: _get_backend() == "cute" and in_ref_eager_mode(),
+        "hl.jagged_tile does not support ref mode yet",
+    )
     def test_jagged_sum(self):
+        if _get_backend() == "cute":
+            self._check_cute_jagged_sum()
+            return
+        num_rows, max_cols = 128, 64
+        M = 13  # number of features: a second feature tile, cut short
+        lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
+        # Rows without elements: the kernel stores their zeros itself.
+        lengths[::7] = 0
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        x_data = torch.randn(nnz, M, dtype=torch.float32, device=DEVICE)
+        args = (x_data, x_offsets)
+
+        # Import and use the reference implementation
+        mod = import_path(EXAMPLES_DIR / "jagged_sum.py")
+        expected = mod.reference_jagged_sum_kernel_pytorch(x_data, x_offsets)
+
+        check_example(
+            "jagged_sum",
+            args,
+            expected,
+            fn_name="jagged_sum_kernel",
+            block_sizes=[16, 8],
+            rows_per_tile=4,
+        )
+
+    def _check_cute_jagged_sum(self):
+        # On CuTe, jagged_sum_kernel is the example's rows-only kernel
+        # (_jagged_sum_kernel_cute), checked with its own inputs and config.
         num_rows, max_cols = 128, 64
         M = 8  # number of features
         lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
@@ -2769,6 +3491,54 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="jagged_sum_kernel",
             block_sizes=[16, 8, 16],
         )
+
+    # Checks the tiled kernels' own accumulator dtypes, which every backend but
+    # CuTe (it runs the rows-only kernels) inherits; float64 and int64 values
+    # are out of the other backends' way.
+    @onlyBackends(["triton"])
+    def test_jagged_sum_and_mean_keep_wide_dtypes(self):
+        lengths = torch.tensor([3, 0, 1, 9, 256], device=DEVICE)
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        sum_mod = import_path(EXAMPLES_DIR / "jagged_sum.py")
+        mean_mod = import_path(EXAMPLES_DIR / "jagged_mean.py")
+        # float64 values add up in float64 ...
+        x64 = torch.randn(nnz, 8, dtype=torch.float64, device=DEVICE)
+        result = output_only(
+            sum_mod.jagged_sum_kernel, (x64, x_offsets), block_sizes=[16, 8]
+        )
+        expected = sum_mod.reference_jagged_sum_kernel_pytorch(x64, x_offsets)
+        torch.testing.assert_close(result, expected, atol=1e-12, rtol=1e-12)
+        counts = torch.tensor([8, 3, 8, 5, 8], dtype=torch.int32, device=DEVICE)
+        result = output_only(
+            mean_mod.jagged_mean_kernel,
+            (x64, x_offsets, counts, 8),
+            block_sizes=[16, 8],
+        )
+        expected = mean_mod.reference_jagged_mean_kernel_pytorch(
+            x64, x_offsets, counts, 8
+        )
+        torch.testing.assert_close(result, expected, atol=1e-12, rtol=1e-12)
+        # ... integers exactly (float32 would round 2**24 + 1) ...
+        x_int = torch.full((nnz, 8), 2**24 + 1, dtype=torch.int64, device=DEVICE)
+        result = output_only(
+            sum_mod.jagged_sum_kernel, (x_int, x_offsets), block_sizes=[16, 8]
+        )
+        expected = sum_mod.reference_jagged_sum_kernel_pytorch(x_int, x_offsets)
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+        # ... and the mean, like torch.mean, takes no integers.
+        x_int8 = torch.ones((nnz, 8), dtype=torch.int8, device=DEVICE)
+        with self.assertRaisesRegex(AssertionError, "floating-point"):
+            output_only(
+                mean_mod.jagged_mean_kernel,
+                (x_int8, x_offsets, counts, 8),
+                block_sizes=[16, 8],
+            )
 
     @skipIfXPU("Timeout on XPU")
     def test_fused_linear_jsd(self):
@@ -2842,10 +3612,10 @@ class TestExamples(RefEagerTestBase, TestCase):
     def test_fused_linear_jsd_flushed_probabilities(self):
         """Rows whose softmax probabilities are fp32 subnormals.
 
-        fast_math's approximate exp and division flush them to zero; both JSD
-        kernels clamp the mixture before its log, otherwise the loss is
-        p * (log p - log 0) = NaN.  student == teacher, so the JSD and the
-        gradient are zero.
+        fast_math's approximate exp and division flush them to zero; the JSD
+        kernels clamp the mixture before its log, otherwise the loss and the
+        gradient are p * (log p - log 0) = NaN.  student == teacher, so the
+        JSD and the gradient are zero.
         """
         beta = 0.5
         ignore_index = -100
@@ -2867,99 +3637,308 @@ class TestExamples(RefEagerTestBase, TestCase):
             atol=1e-6,
             rtol=0,
         )
+        # Every row's max is 0, its sum of exp is 1 (log sum 0), and the loss
+        # and both KL terms are 0.
+        zeros = torch.zeros(16, device=DEVICE)
         check_example(
             "fused_linear_jsd",
-            args,
-            (torch.zeros(16, device=DEVICE), torch.zeros_like(student_logits)),
-            fn_name="jsd_kernel",
+            (beta, temperature, student_logits, teacher_logits),
+            (zeros,) * 7,
+            fn_name="jsd_loss_kernel",
             emit_code=False,
-            block_sizes=[1],
+            block_sizes=[1, 256],
+            atol=1e-6,
+            rtol=0,
+        )
+        check_example(
+            "fused_linear_jsd",
+            (1 - beta, beta, temperature, student_logits, teacher_logits)
+            + (zeros,) * 5,
+            torch.zeros_like(student_logits),
+            fn_name="jsd_grad_kernel",
+            emit_code=False,
+            block_sizes=[1, 256],
             atol=1e-6,
             rtol=0,
         )
 
     def test_fused_linear_jsd_fwd(self):
-        """Exercise the autograd-wrapped FusedLinearJSDFunction path
-        (FusedLinearJSDFunction.forward -> jsd_kernel per chunk).
+        """Exercise both autograd functions: FusedLinearJSDFunction, which
+        takes the gradients in its chunked forward, and LinearJSDFunction,
+        which computes the loss only and the gradients in its backward.
 
         This is the user-facing API; the existing `test_fused_linear_jsd`
         only covers the simpler `fused_linear_jsd_kernel` JSD-only path.
         The default budget makes this shape a single chunk; four chunks of
         32 rows of fp32 [chunk, k] logits exercise the multi-chunk loop.
+        Both heads' inputs and weights require gradients.
         """
-        self._check_fused_linear_jsd_fwd(m=128, n=512, k=1024, chunk_rows=32)
+        self._check_fused_linear_jsd_fwd(
+            m=128,
+            n=512,
+            k=1024,
+            chunk_rows=32,
+            train_teacher=True,
+            check_linear_jsd_fwd=True,
+        )
 
     def test_fused_linear_jsd_fwd_ragged_chunks(self):
-        """Chunking whose last chunk is partial (48 rows in chunks of 32 and
-        16): the forward writes grad_input row slices and the weight
+        """Chunking whose last chunk is shorter (49 rows in chunks of 25 and
+        24): the forward writes grad_input row slices and the weight
         gradient without zero fills, so every row must be covered exactly
-        once and the first chunk must initialize the accumulators.
+        once and the first chunk must initialize the accumulators.  The
+        teacher is frozen, so only the student's gradients are taken.
+        linear_jsd_fwd does not chunk, test_fused_linear_jsd_fwd covers it.
         """
-        self._check_fused_linear_jsd_fwd(m=48, n=256, k=512, chunk_rows=32)
+        self._check_fused_linear_jsd_fwd(
+            m=49,
+            n=256,
+            k=512,
+            chunk_rows=32,
+            train_teacher=False,
+            check_linear_jsd_fwd=False,
+        )
 
-    def _check_fused_linear_jsd_fwd(self, m: int, n: int, k: int, chunk_rows: int):
-        beta = 0.5
+    def test_fused_linear_jsd_fwd_bf16(self):
+        """bf16 heads, every gradient: linear_jsd_fwd casts the logits
+        gradient to bf16 for the GEMMs, as autograd of the reference does,
+        and matches it in bf16.  fused_linear_jsd_fwd takes no bf16 head's
+        input gradient (test_fused_linear_jsd_fwd_half_input_gradients).
+        """
+        self._check_fused_linear_jsd_fwd(
+            m=48,
+            n=256,
+            k=512,
+            chunk_rows=24,
+            train_teacher=True,
+            check_linear_jsd_fwd=True,
+            dtype=torch.bfloat16,
+            check_fused_linear_jsd_fwd=False,
+        )
+
+    @skipIfPallasTpu("float16 is not supported on TPU")
+    def test_fused_linear_jsd_fwd_half_input_gradients(self):
+        """fp16 heads whose input gradient of the per-row loss sum is 2.7
+        times fp16's largest value per row, where eager's, of the mean over
+        16 rows, fits.  FusedLinearJSDFunction's forward takes the gradient
+        of that sum (it cannot know grad_output) with an fp32 input-gradient
+        GEMM, which refuses an fp16 or bf16 weight.  LinearJSDFunction scales
+        the logits gradient by grad_output / batch before the cast, as
+        autograd of the reference does, and gives the reference's finite
+        gradients.
+        """
+        m = k = 16
+        temperature = 1 / 32
+        mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
+        self._pin_jsd_kernels(mod, chunk_rows=8, k=k)
+
+        def operand(column_1: torch.Tensor | float) -> torch.Tensor:
+            """An fp16 input or weight (both [16, 2]): column 1 as given,
+            column 0 zero."""
+            t = torch.zeros([m, 2], device=DEVICE, dtype=torch.float16)
+            t[:, 1] = column_1
+            return t
+
+        # Hidden size 2.  Column 1 makes the logits: the student prefers the
+        # last classes, the teacher the first.  Column 0 of the weights, which
+        # the inputs leave at zero, is set below to +-32768 with the sign of
+        # the head's logits gradient for each class, so column 0 of a row's
+        # input gradient is 32768 times the L1 norm of its logits gradient.
+        preference = torch.linspace(-1 / 16, 1 / 16, k, device=DEVICE)
+        tensors = [operand(1), operand(preference), operand(1), operand(-preference)]
+
+        def loss_and_grads(
+            fn: typing.Callable[..., torch.Tensor], tensors: list[torch.Tensor]
+        ) -> tuple[torch.Tensor, ...]:
+            leaves = [t.clone().requires_grad_(True) for t in tensors]
+            x, w, tx, tw = leaves
+            loss = fn(0.5, -100, temperature, w, tw, x, tx)
+            return loss.detach(), *torch.autograd.grad(loss, leaves)
+
+        # The weights' gradients (column 1: the mean over rows of the logits
+        # gradient) give each class's sign.
+        grads = loss_and_grads(mod.fused_linear_jsd_pytorch, tensors)
+        for weight, grad in zip(tensors[1::2], grads[2::2], strict=True):
+            weight[:, 0] = torch.where(grad[:, 1] >= 0, 32768.0, -32768.0)
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch, tensors)
+        result = loss_and_grads(mod.linear_jsd_fwd, tensors)
+        for grad, expected_grad in zip(result, expected, strict=True):
+            self.assertTrue(expected_grad.isfinite().all().item())
+            torch.testing.assert_close(grad, expected_grad, atol=1e-2, rtol=1e-2)
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.assertRaisesRegex(RuntimeError, "same dtype"):
+                loss_and_grads(mod.fused_linear_jsd_fwd, [t.to(dtype) for t in tensors])
+
+    @onlyOn(["cuda", "rocm", "xpu"])
+    def test_fused_linear_jsd_fwd_autocast(self):
+        """Mixed precision: fp32 weights, bf16 activations, the forward under
+        bf16 autocast and the backward outside it.  LinearJSDFunction's
+        backward runs its GEMMs in the logits' bf16, as autograd of the
+        reference does, and keeps no operand of the frozen teacher's GEMM,
+        whose input here is an inference tensor (which cannot be saved).
+        Neither backward is differentiable again: asking for a second
+        derivative raises instead of returning a partial one.
+        """
+        m, n, k = 48, 256, 512
+        beta = 0.25
+        ignore_index = -100
+        temperature = float(n) ** 0.5
+        mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
+        self._pin_jsd_kernels(mod, chunk_rows=24, k=k)
+        student_input = torch.randn([m, n], device=DEVICE, dtype=torch.bfloat16)
+        student_weight = torch.randn([k, n], device=DEVICE)
+        teacher_weight = torch.randn([k, n], device=DEVICE)
+        with torch.inference_mode():
+            teacher_input = torch.randn([m, n], device=DEVICE, dtype=torch.bfloat16)
+
+        def loss_and_grads(
+            fn: typing.Callable[..., torch.Tensor],
+        ) -> tuple[torch.Tensor, ...]:
+            x = student_input.clone().requires_grad_(True)
+            w = student_weight.clone().requires_grad_(True)
+            with torch.enable_grad():
+                with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
+                    loss = fn(
+                        beta,
+                        ignore_index,
+                        temperature,
+                        w,
+                        teacher_weight,
+                        x,
+                        teacher_input,
+                    )
+                return loss.detach(), *torch.autograd.grad(loss, (x, w))
+
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch)
+        for fn in (mod.fused_linear_jsd_fwd, mod.linear_jsd_fwd):
+            result = loss_and_grads(fn)
+            torch.testing.assert_close(result[0], expected[0], atol=1e-1, rtol=1e-2)
+            for grad, expected_grad in zip(result[1:], expected[1:], strict=True):
+                torch.testing.assert_close(grad, expected_grad, atol=2e-6, rtol=2e-2)
+            x = student_input.clone().requires_grad_(True)
+            w = student_weight.clone().requires_grad_(True)
+            with torch.enable_grad():
+                with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
+                    loss = fn(
+                        beta,
+                        ignore_index,
+                        temperature,
+                        w,
+                        teacher_weight,
+                        x,
+                        teacher_input,
+                    )
+                (grad_x,) = torch.autograd.grad(loss, x, create_graph=True)
+                with self.assertRaises(RuntimeError):
+                    torch.autograd.grad(grad_x.sum(), w)
+
+    def test_fused_linear_jsd_fwd_empty_batch(self):
+        """No rows: both functions give the loss and gradients of autograd of
+        the reference, a NaN mean, empty input gradients and zero weight
+        gradients.  FusedLinearJSDFunction's chunking divided by zero there,
+        and scaling its weight gradients by grad_output / 0 makes NaNs."""
+        n, k = 64, 256
+        mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
+        self._pin_jsd_kernels(mod, chunk_rows=32, k=k)
+        leaves = [
+            torch.randn(shape, device=DEVICE).requires_grad_(True)
+            for shape in ([0, n], [k, n], [0, n], [k, n])
+        ]
+        x, w, tx, tw = leaves
+
+        def loss_and_grads(
+            fn: typing.Callable[..., torch.Tensor],
+        ) -> tuple[torch.Tensor, ...]:
+            loss = fn(0.25, -100, 8.0, w, tw, x, tx)
+            return loss.detach(), *torch.autograd.grad(loss, leaves)
+
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch)
+        for fn in (mod.fused_linear_jsd_fwd, mod.linear_jsd_fwd):
+            result = loss_and_grads(fn)
+            self.assertTrue(result[0].isnan().item())
+            for grad, expected_grad in zip(result, expected, strict=True):
+                torch.testing.assert_close(grad, expected_grad, equal_nan=True)
+
+    def _pin_jsd_kernels(self, mod: typing.Any, chunk_rows: int, k: int) -> None:
+        """Pin the JSD kernels' configs so we skip autotune (CI speed) and
+        shrink the logits byte budget to chunk_rows rows of fp32 [chunk, k].
+        Block sizes [16, 128] are a small safe pick across backends.  The
+        kernels are process-wide singletons (``import_path`` caches the
+        module); restore the mutated ``configs`` / ``settings.static_shapes``
+        and budget on teardown so the changes don't leak into other tests.
+        """
+        for kernel in (mod.jsd_loss_kernel, mod.jsd_grad_kernel):
+            self.addCleanup(setattr, kernel, "configs", kernel.configs)
+            self.addCleanup(
+                setattr,
+                kernel.settings,
+                "static_shapes",
+                kernel.settings.static_shapes,
+            )
+            kernel.settings.static_shapes = True
+            kernel.configs = [helion.Config(block_sizes=[16, 128], num_warps=16)]
+        self.addCleanup(setattr, mod, "LOGITS_CHUNK_BYTES", mod.LOGITS_CHUNK_BYTES)
+        mod.LOGITS_CHUNK_BYTES = chunk_rows * k * 4
+
+    def _check_fused_linear_jsd_fwd(
+        self,
+        m: int,
+        n: int,
+        k: int,
+        chunk_rows: int,
+        train_teacher: bool,
+        check_linear_jsd_fwd: bool,
+        dtype: torch.dtype = torch.float32,
+        check_fused_linear_jsd_fwd: bool = True,
+    ):
+        # Not 0.5, so that swapping the mixture weights in the teacher's
+        # gradient would change it.
+        beta = 0.25
         ignore_index = -100
         # Use temperature = sqrt(hidden_dim) so logits/temperature has std ~1
         # and softmax stays in fp32 range.
         temperature = float(n) ** 0.5
 
-        student_input = torch.randn([m, n], device=DEVICE, dtype=torch.float32)
-        teacher_input = torch.randn([m, n], device=DEVICE, dtype=torch.float32)
-        student_weight = torch.randn([k, n], device=DEVICE, dtype=torch.float32)
-        teacher_weight = torch.randn([k, n], device=DEVICE, dtype=torch.float32)
+        student_input = torch.randn([m, n], device=DEVICE, dtype=dtype)
+        teacher_input = torch.randn([m, n], device=DEVICE, dtype=dtype)
+        student_weight = torch.randn([k, n], device=DEVICE, dtype=dtype)
+        teacher_weight = torch.randn([k, n], device=DEVICE, dtype=dtype)
 
         mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
-        # Pin jsd_kernel's config so we skip autotune (CI speed). Block size 16
-        # is a small safe pick across backends.  ``mod.jsd_kernel`` is a
-        # process-wide singleton (``import_path`` caches the module); restore
-        # the mutated ``configs`` / ``settings.static_shapes`` on teardown so
-        # the changes don't leak into other tests.
-        original_configs = mod.jsd_kernel.configs
-        original_static_shapes = mod.jsd_kernel.settings.static_shapes
-        self.addCleanup(setattr, mod.jsd_kernel, "configs", original_configs)
-        self.addCleanup(
-            setattr, mod.jsd_kernel.settings, "static_shapes", original_static_shapes
-        )
-        mod.jsd_kernel.settings.static_shapes = True
-        mod.jsd_kernel.configs = [helion.Config(block_sizes=[16], num_warps=16)]
-        # Shrink the logits byte budget to chunk_rows rows of fp32 [chunk, k].
-        original_budget = mod.LOGITS_CHUNK_BYTES
-        self.addCleanup(setattr, mod, "LOGITS_CHUNK_BYTES", original_budget)
-        mod.LOGITS_CHUNK_BYTES = chunk_rows * k * 4
+        self._pin_jsd_kernels(mod, chunk_rows, k)
 
         def loss_and_grads(
             fn: typing.Callable[..., torch.Tensor],
         ) -> tuple[torch.Tensor, ...]:
-            # The forward precomputes the gradients of the mean loss w.r.t.
-            # the student input and weight; compare them with autograd of
-            # the reference, not only the loss.
-            x = student_input.detach().clone().requires_grad_(True)
-            w = student_weight.detach().clone().requires_grad_(True)
+            # Compare the gradients of the mean loss with autograd of the
+            # reference, not only the loss.
+            leaves = [
+                t.detach().clone().requires_grad_(True)
+                for t in (student_input, student_weight, teacher_input, teacher_weight)
+            ]
+            x, w, tx, tw = leaves
+            if not train_teacher:
+                tx, tw = teacher_input, teacher_weight
             with torch.enable_grad():
-                loss = fn(
-                    beta,
-                    ignore_index,
-                    temperature,
-                    w,
-                    teacher_weight,
-                    x,
-                    teacher_input,
-                )
-                grad_x, grad_w = torch.autograd.grad(loss, (x, w))
-            return loss.detach(), grad_x, grad_w
+                loss = fn(beta, ignore_index, temperature, w, tw, x, tx)
+                wrt = (x, w, tx, tw) if train_teacher else (x, w)
+                grads = torch.autograd.grad(loss, wrt)
+            return loss.detach(), *grads
 
-        result, grad_input, grad_weight = loss_and_grads(mod.fused_linear_jsd_fwd)
-        expected, expected_grad_input, expected_grad_weight = loss_and_grads(
-            mod.fused_linear_jsd_pytorch
-        )
-        torch.testing.assert_close(result, expected, atol=1e-1, rtol=1e-2)
-        torch.testing.assert_close(
-            grad_input, expected_grad_input, atol=1e-6, rtol=2e-2
-        )
-        torch.testing.assert_close(
-            grad_weight, expected_grad_weight, atol=1e-6, rtol=2e-2
-        )
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch)
+        fns = [mod.fused_linear_jsd_fwd] if check_fused_linear_jsd_fwd else []
+        if check_linear_jsd_fwd:
+            fns.append(mod.linear_jsd_fwd)
+        # In bf16 the reference and the functions round to bf16 at different
+        # steps (the logits gradient, GEMM outputs): a looser absolute tolerance.
+        grad_atol = 1e-6 if dtype == torch.float32 else 2e-6
+        for fn in fns:
+            result = loss_and_grads(fn)
+            torch.testing.assert_close(result[0], expected[0], atol=1e-1, rtol=1e-2)
+            for grad, expected_grad in zip(result[1:], expected[1:], strict=True):
+                torch.testing.assert_close(
+                    grad, expected_grad, atol=grad_atol, rtol=2e-2
+                )
 
     @xfailIfPallas("JAX tracer error")
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
@@ -2989,6 +3968,46 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="jagged_layer_norm_kernel",
             block_sizes=[4, 8, 8, 8, 8, 8, 8],
         )
+
+    @xfailIfPallas("JAX tracer error")
+    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfCute(
+        "checks the autotuned kernel's float32 statistics; the CuTe backend's "
+        "jagged_layer_norm_kernel keeps the values' dtype"
+    )
+    def test_jagged_layer_norm_dtypes(self):
+        # The mean and variance of float16 values accumulate in float32, each
+        # block cast before its sum: the last row's block of eight 16384s adds
+        # up to 131072, past float16's largest value.
+        lengths = torch.tensor([7, 1, 30, 12, 8], device=DEVICE)
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        x_data = torch.randn(int(x_offsets[-1]), 8, device=DEVICE).half()
+        x_data[-8:] = 16384
+        mod = import_path(EXAMPLES_DIR / "jagged_layer_norm.py")
+        expected = mod.reference_jagged_layer_norm_pytorch(
+            x_data.float(), x_offsets, 1e-6
+        ).half()
+        check_example(
+            "jagged_layer_norm",
+            (x_data, x_offsets, 1e-6),
+            expected,
+            fn_name="jagged_layer_norm_kernel",
+            block_sizes=[4, 8, 8, 8, 8, 8, 8],
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        # Integers, which layer_norm rejects as well, would truncate the output.
+        with self.assertRaisesRegex(AssertionError, "floating-point"):
+            output_only(
+                mod.jagged_layer_norm_kernel,
+                (x_data.to(torch.int32), x_offsets, 1e-6),
+                block_sizes=[4, 8, 8, 8, 8, 8, 8],
+            )
 
     @skipIfFn(
         lambda: _get_backend() != "cute",
@@ -3526,6 +4545,84 @@ class TestExamples(RefEagerTestBase, TestCase):
         out = mod.helion_flex_attention(q, k, v)
         expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
         torch.testing.assert_close(out, expected, atol=1e-1, rtol=1e-1)
+        # ``block_mask=None`` reuses one empty mask per device rather than
+        # building one on every call.
+        self.assertIs(mod._empty_block_mask(q, k), mod._empty_block_mask(q, k))
+
+    @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @onlyOn(["cuda", "rocm"])
+    def test_flex_attention_empty_mask_in_cuda_graph(self):
+        """A captured call without a mask reads the cached empty mask (no mask
+        construction in the graph), as does a call on another stream; a
+        capture with nothing cached builds a mask and zero tables for itself
+        and leaves the caches empty; fake tensors and torch.compile neither
+        read nor fill the caches; tables made in inference mode are ordinary
+        tensors."""
+        q, k, v = [
+            torch.randn((2, 4, 256, 64), dtype=HALF_DTYPE, device=DEVICE)
+            for _ in range(3)
+        ]
+        mod = import_path(EXAMPLES_DIR / "flex_attention.py")
+        original_configs = mod.helion_flex_attention_kernel.configs
+        self.addCleanup(
+            setattr, mod.helion_flex_attention_kernel, "configs", original_configs
+        )
+        mod.helion_flex_attention_kernel.configs = [helion.Config(block_sizes=[64, 64])]
+        self.addCleanup(mod._EMPTY_BLOCK_MASKS.update, dict(mod._EMPTY_BLOCK_MASKS))
+        self.addCleanup(mod._ZERO_BLOCK_TABLES.update, dict(mod._ZERO_BLOCK_TABLES))
+        mod._EMPTY_BLOCK_MASKS.clear()
+        mod._ZERO_BLOCK_TABLES.clear()
+
+        with torch.inference_mode():
+            eager = mod.helion_flex_attention(q, k, v)
+        cached = mod._empty_block_mask(q, k)
+        self.assertIs(mod._EMPTY_BLOCK_MASKS[q.device], cached)
+        self.assertFalse(cached.kv_num_blocks.is_inference())
+        self.assertTrue(mod._ZERO_BLOCK_TABLES)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.assertIs(mod._empty_block_mask(q, k), cached)
+            captured = mod.helion_flex_attention(q, k, v)
+        captured.zero_()
+        graph.replay()
+        torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+        # Another stream reads the same, filled, mask.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            self.assertIs(mod._empty_block_mask(q, k), cached)
+            other = mod.helion_flex_attention(q, k, v)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(other, eager, rtol=0, atol=0)
+
+        with FakeTensorMode() as fake_mode:
+            fake_q, fake_k = fake_mode.from_tensor(q), fake_mode.from_tensor(k)
+            self.assertIsNot(mod._empty_block_mask(fake_q, fake_k), cached)
+        # Fake inputs outside their mode do not read the cache either.
+        self.assertIsNot(mod._empty_block_mask(fake_q, fake_k), cached)
+        self.assertIs(mod._empty_block_mask(q, k), cached)
+        # torch.compile traces the construction of a table (no graph break).
+        compiled = torch.compile(
+            mod._zero_block_table_like, backend="eager", fullgraph=True
+        )
+        torch.testing.assert_close(
+            compiled(cached.kv_num_blocks), torch.zeros_like(cached.kv_num_blocks)
+        )
+
+        # A capture with nothing cached makes its tables inside the graph and
+        # keeps none of them.
+        mod._EMPTY_BLOCK_MASKS.clear()
+        mod._ZERO_BLOCK_TABLES.clear()
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            self.assertIsNot(mod._empty_block_mask(q, k), cached)
+            mod.helion_flex_attention(q, k, v)
+        self.assertEqual(mod._EMPTY_BLOCK_MASKS, {})
+        self.assertEqual(mod._ZERO_BLOCK_TABLES, {})
+        with FakeTensorMode() as fake_mode:
+            fake_q, fake_k = fake_mode.from_tensor(q), fake_mode.from_tensor(k)
+            mod._empty_block_mask(fake_q, fake_k)
+        mod._empty_block_mask(fake_q, fake_k)
+        self.assertEqual(mod._EMPTY_BLOCK_MASKS, {})
 
     def _flex_attention_block_mask_cases(self):
         """Run the example with multi-block causal and 2D-neighborhood BlockMasks.
@@ -3533,9 +4630,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         Yields ``(out, lse, expected, expected_lse)`` per mask, the references
         computed from the dense mask.
         """
-        from torch.nn.attention.flex_attention import create_block_mask
-        from torch.nn.attention.flex_attention import create_mask
-
         z, h, n_ctx, head_dim = 2, 2, 512, 64
         q, k, v = [
             torch.randn((z, h, n_ctx, head_dim), dtype=HALF_DTYPE, device=DEVICE)
@@ -3590,6 +4684,131 @@ class TestExamples(RefEagerTestBase, TestCase):
         ) in self._flex_attention_block_mask_cases():
             self.assertFalse(torch.isnan(out).any().item())
             torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+    @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @xfailIfTileIR("tileir fails to compile flex attention")
+    @onlyBackends(["triton"])
+    def test_flex_attention_backward(self):
+        """The example's backward against autograd through SDPA, for a
+        multi-block causal BlockMask (its Q-block walks have whole tiles)."""
+        z, h, n_ctx, head_dim = 2, 2, 256, 64
+        q, k, v = [
+            torch.randn(
+                (z, h, n_ctx, head_dim),
+                dtype=HALF_DTYPE,
+                device=DEVICE,
+                requires_grad=True,
+            )
+            for _ in range(3)
+        ]
+
+        def causal(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        mod = import_path(EXAMPLES_DIR / "flex_attention.py")
+        for kernel, block_sizes in (
+            (mod.helion_flex_attention_kernel, [64, 64]),
+            (mod._flex_attention_bwd_preprocess, [1, 1, 64]),
+            (mod.helion_flex_attention_backward_kernel, [64, 64]),
+        ):
+            self.addCleanup(setattr, kernel, "configs", kernel.configs)
+            kernel.configs = [helion.Config(block_sizes=block_sizes)]
+        block_mask = create_block_mask(causal, z, h, n_ctx, n_ctx, device=DEVICE)
+        out, lse = mod.helion_flex_attention(
+            q, k, v, block_mask=block_mask, return_lse=True
+        )
+        grad_out = torch.randn_like(out)
+        grads = mod.helion_flex_attention_backward(
+            q, k, v, out, lse, grad_out, block_mask=block_mask
+        )
+        dense = create_mask(causal, z, h, n_ctx, n_ctx, device=DEVICE)
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), attn_mask=dense
+        )
+        expected_grads = torch.autograd.grad(expected, (q, k, v), grad_out.float())
+        for grad, expected_grad in zip(grads, expected_grads, strict=True):
+            torch.testing.assert_close(
+                grad.float(), expected_grad.float(), atol=2e-2, rtol=2e-2
+            )
+
+    @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @xfailIfTileIR("tileir fails to compile flex attention")
+    @onlyBackends(["triton"])
+    def test_flex_attention_document_mask(self):
+        """TritonBench's document mask, a mask_mod that subscripts the tensors
+        it captures by the positions, runs through the TritonBench adapter
+        (which rewrites it with ``hl.load``) and matches the dense mask:
+        documents of uneven lengths, the last tile partial."""
+        lengths = [100, 37, 238, 125]
+        n_ctx = sum(lengths)
+
+        def prefix_lm(b, h, q_idx, kv_idx):
+            # Depends on the positions within the document, not only on
+            # their difference: the first 16 keys of a document are visible
+            # from all of it.
+            return (kv_idx < 16) | (q_idx >= kv_idx)
+
+        # A per-position table sized to the longest document: every seventh
+        # key of a document is visible from all of it.
+        table = (torch.arange(max(lengths), device=DEVICE) % 7 == 0).to(torch.int32)
+
+        def global_keys(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) | (table[kv_idx] != 0)
+
+        def global_keys_hl(b, h, q_idx, kv_idx):
+            # The same mask reading its table with hl.load, which the kernel
+            # compiles: it must get positions within the table, the lanes of
+            # the partial last tile included.
+            return (q_idx >= kv_idx) | (hl.load(table, [kv_idx]) != 0)
+
+        def generate_doc_mask_mod(mask_mod, offsets):
+            # As TritonBench's (and attention-gym's) generate_doc_mask_mod.
+            counts = offsets[1:] - offsets[:-1]
+            document_id = torch.repeat_interleave(
+                torch.arange(len(counts), device=DEVICE, dtype=torch.int32), counts
+            )
+
+            def doc_mask_mod(b, h, q_idx, kv_idx):
+                same_doc = document_id[q_idx] == document_id[kv_idx]
+                q_logical = q_idx - offsets[document_id[q_idx]]
+                kv_logical = kv_idx - offsets[document_id[kv_idx]]
+                return same_doc & mask_mod(b, h, q_logical, kv_logical)
+
+            return doc_mask_mod
+
+        offsets = torch.cumsum(
+            torch.tensor([0, *lengths], dtype=torch.int32, device=DEVICE), dim=-1
+        )
+        q, k, v = [
+            torch.randn((1, 2, n_ctx, 64), dtype=HALF_DTYPE, device=DEVICE)
+            for _ in range(3)
+        ]
+        mod = import_path(EXAMPLES_DIR / "flex_attention.py")
+        original_configs = mod.helion_flex_attention_kernel.configs
+        self.addCleanup(
+            setattr, mod.helion_flex_attention_kernel, "configs", original_configs
+        )
+        mod.helion_flex_attention_kernel.configs = [helion.Config(block_sizes=[64, 64])]
+        # The inner mask of the dense mask and the block tables, and the one
+        # of the mask Helion runs.
+        for inner, helion_inner in [
+            (prefix_lm, prefix_lm),
+            (global_keys, global_keys_hl),
+        ]:
+            doc_mask_mod = generate_doc_mask_mod(inner, offsets)
+            block_mask = copy.copy(
+                create_block_mask(doc_mask_mod, 1, 1, n_ctx, n_ctx, device=DEVICE)
+            )
+            block_mask.mask_mod = generate_doc_mask_mod(helion_inner, offsets)
+            run = mod.flex_attention_tritonbench(
+                None, q, k, v, None, block_mask, "document_mask", {}
+            )
+            out = run()
+            dense = create_mask(doc_mask_mod, 1, 1, n_ctx, n_ctx, device=DEVICE)
+            expected = torch.nn.functional.scaled_dot_product_attention(
+                q.float(), k.float(), v.float(), attn_mask=dense
+            )
+            torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
 
     @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
     @xfailIfPallas(
@@ -3988,7 +5207,7 @@ class TestExamples(RefEagerTestBase, TestCase):
     def _linear_attn_monkeypatch_test(
         self,
         variant,
-        layer,
+        make_layer,
         seq_len,
         fla_mod,
         fla_attr,
@@ -4000,10 +5219,12 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._skip_linear_engine_autotune()
         helion_fwd = get_helion_fwd_kernel(variant)
+        engine_calls = [0]
 
         def _our_chunk(
             q, k, v, g=None, beta=None, scale=None, use_qk_l2norm_in_kernel=False, **kw
         ):
+            engine_calls[0] += 1
             if scale is None:
                 scale = q.shape[-1] ** -0.5
             if use_qk_l2norm_in_kernel:
@@ -4020,8 +5241,10 @@ class TestExamples(RefEagerTestBase, TestCase):
             assert isinstance(o_hf, torch.Tensor)
             return _tf(o_hf), None
 
+        # Seed before the layer initializes its weights, so that the
+        # tolerances below do not depend on what ran before this test.
         torch.manual_seed(42)
-        layer = layer.cuda().to(dtype)
+        layer = make_layer().cuda().to(dtype)
         hidden = torch.randn(2, seq_len, 256, device=DEVICE, dtype=dtype)
 
         # Reference
@@ -4042,20 +5265,32 @@ class TestExamples(RefEagerTestBase, TestCase):
             setattr(fla_mod, fla_attr, orig)
 
         label = variant.name
+        # FLA's layers pick their kernel by mode and sequence length (GLA's
+        # takes fused_recurrent for 64 tokens or fewer): the comparison
+        # below only tests the engine if the layer called the patched chunk
+        # function.
+        self.assertGreater(
+            engine_calls[0], 0, f"{label}: the layer did not call {fla_attr}"
+        )
         fwd_err = (
             out_ours.float() - out_ref.float()
         ).norm() / out_ref.float().norm().clamp(min=1e-8)
         bwd_err = (
             grad_ours.float() - grad_ref.float()
         ).norm() / grad_ref.float().norm().clamp(min=1e-8)
-        self.assertLess(
-            fwd_err.item(), 0.05, f"{label} monkeypatch fwd error: {fwd_err}"
+        # (assertGreater: ref-eager mode counts it, not assertLess)
+        self.assertGreater(
+            0.05, fwd_err.item(), f"{label} monkeypatch fwd error: {fwd_err}"
         )
-        self.assertLess(
-            bwd_err.item(), 0.10, f"{label} monkeypatch bwd error: {bwd_err}"
+        self.assertGreater(
+            0.10, bwd_err.item(), f"{label} monkeypatch bwd error: {bwd_err}"
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_gla(self):
         """Monkey-patch FLA's GatedLinearAttention to use our engine, verify fwd+bwd."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -4068,7 +5303,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.FULL_GLA,
-            GatedLinearAttention(
+            lambda: GatedLinearAttention(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=0.5,
@@ -4084,6 +5319,10 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_delta_rule(self):
         """Monkey-patch FLA's DeltaNet to use our engine, verify fwd+bwd."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -4101,7 +5340,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.DELTA_RULE,
-            DeltaNet(
+            lambda: DeltaNet(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=1.0,
@@ -4118,6 +5357,10 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_gated_delta_rule(self):
         """Monkey-patch FLA's GatedDeltaNet to use our engine, verify fwd+bwd."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -4150,7 +5393,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.GATED_DELTA_RULE,
-            GatedDeltaNet(
+            lambda: GatedDeltaNet(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=1.0,
@@ -4167,6 +5410,10 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_simple_gla(self):
         """Monkey-patch FLA's SimpleGatedLinearAttention to use our engine."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -4179,7 +5426,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.SIMPLE_GLA,
-            SimpleGatedLinearAttention(
+            lambda: SimpleGatedLinearAttention(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=1.0,

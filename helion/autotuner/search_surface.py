@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from .config_spec import BlockSizeSpec
     from .config_spec import ConfigSpec
     from .config_spec import ReductionLoopSpec
+    from .heuristic_policy import HeuristicPolicy
 
 
 class BackendSearchSurface:
@@ -78,6 +79,17 @@ class BackendSearchSurface:
     def supports_key(self, key: str) -> bool:
         """Whether this surface accepts a backend-specific config key."""
         return key in self.config_keys or key in self.debug_keys
+
+    def heuristic_search_policy(
+        self, config_spec: ConfigSpec
+    ) -> HeuristicPolicy | None:
+        """What ``HeuristicSearch`` should try first on ``config_spec``'s
+        kernel (which single changes of the best seed, which knobs to walk
+        early or leave alone, which structures to branch to, which knobs
+        together lay a loop out on threads, for its geometry steps and its
+        loop layouts), or ``None`` for the default policy, which knows
+        nothing about the knobs."""
+        return None
 
     def explain_unavailable_key(self, key: str, config_spec: ConfigSpec) -> str | None:
         """Why the config key ``key`` is unavailable to ``config_spec``'s
@@ -348,6 +360,12 @@ class BackendSearchSurface:
     ) -> None:
         """Drop the keys of the base default (``base``) that a promoted
         default's own knobs (``promoted``, layered over it next) re-derive."""
+        return
+
+    def prepare_decoded_overrides(
+        self, generation: ConfigGeneration, config: Config, flat_values: FlatConfig
+    ) -> None:
+        """Recover a sampled coordinate whose physical meaning changes under a pin."""
         return
 
     def prepare_flat_config(
