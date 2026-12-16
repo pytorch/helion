@@ -1257,6 +1257,61 @@ def step_mm_then_step_pair_mm(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def step_pair_around_filled_mm(
+    x: torch.Tensor, w: torch.Tensor, v: torch.Tensor, z: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """``step_pair_mm``'s two per-step dots around an inner K loop whose dot reads
+    an operand the body computes at each inner step (``z @ 2y``): body work
+    between the dots the MMA partition issues at each step."""
+    m, _ = x.size()
+    _, n = w.size()
+    k = z.size(1)
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            a = x[tile_m, :]
+            acc = hl.dot(a, w[:, tile_n], out_dtype=torch.float32)
+            r = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                b = (y[tile_k, tile_n] * 2).to(torch.bfloat16)
+                r = hl.dot(z[tile_m, tile_k], b, acc=r)
+            other = hl.dot(a, v[:, tile_n], out_dtype=torch.float32)
+            out[tile_m, tile_n] = (acc + other + r).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def step_pair_then_mm(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    scale: torch.Tensor,
+    u: torch.Tensor,
+) -> torch.Tensor:
+    """``step_pair_mm`` then a K-loop dot of its output: a step group in a root
+    another root depends on (a cross-loop dependency, ``cross_loop_pipeline``)."""
+    m, _ = x.size()
+    _, n = w.size()
+    _, n2 = u.size()
+    pair = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    out = torch.empty([m, n2], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            a = x[tile_m, :]
+            acc = hl.dot(a, w[:, tile_n], out_dtype=torch.float32)
+            other = hl.dot(a, v[:, tile_n], out_dtype=torch.float32)
+            pair[tile_m, tile_n] = (
+                acc * scale[tile_n][None, :] + torch.relu(other)
+            ).to(torch.bfloat16)
+    for tile_p, tile_q in hl.tile([m, n2]):
+        acc2 = hl.zeros([tile_p, tile_q], dtype=torch.float32)
+        for tile_j in hl.tile(n):
+            acc2 = hl.dot(pair[tile_p, tile_j], u[tile_j, tile_q], acc=acc2)
+        out[tile_p, tile_q] = acc2
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def scaled_panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Each N step's dot of the task's row panel, scaled once ahead of the loop:
     an operand the body computes that every step's dot reads unchanged."""

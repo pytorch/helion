@@ -65,7 +65,9 @@ from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
 from helion._testing.gluon_kernels import step_mm_then_step_pair_mm
+from helion._testing.gluon_kernels import step_pair_around_filled_mm
 from helion._testing.gluon_kernels import step_pair_mm
+from helion._testing.gluon_kernels import step_pair_then_mm
 from helion._testing.gluon_kernels import step_scaled_mm
 from helion._testing.gluon_kernels import summed_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wide_mm_then_paired_attention
@@ -3743,6 +3745,68 @@ class TestGluonRing(TestCase):
         self.assertEqual(mma.count("acc_commit("), 2)
         self.assertEqual(code.count("acc_buffers(128, 64, 2)"), 3)
         self.assertEqual(code.count("ring_barriers(2, 2)"), 1)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups_around_body_work(self) -> None:
+        """Per-step dots with body work between them (an inner loop of a
+        body-computed operand) form no step group: the body's one wait for the
+        group would come before the work the MMA side waits for.  Exactly the
+        body-issued dots."""
+        x = torch.randn([384, 64], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        z = torch.randn([384, 256], device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn([256, 448], device=DEVICE, dtype=torch.bfloat16)
+        code, outs = self._issue_alike(
+            step_pair_around_filled_mm,
+            (x, w, v, z, y),
+            {
+                **RING,
+                "block_sizes": [128, 64, 64],
+                "range_warp_specializes": [None, True, None],
+            },
+        )
+        self.assertNotIn("acc_slot(", code)
+        self.assertNotIn("acc_wait(", code)
+        self.assertTrue(torch.equal(outs[0], outs[1]))
+        expected = (
+            x.float() @ (w.float() + v.float())
+            + z.float() @ (y.float() * 2).bfloat16().float()
+        )
+        torch.testing.assert_close(outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups_in_every_pipeline(self) -> None:
+        """A step group in a root another depends on, whatever the cross-loop
+        pipeline (the barrier pipeline's statement lists shared by its phases'
+        loops too): one group, exactly the default pipeline's results."""
+        x = torch.randn([384, 64], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        scale = torch.randn([448], device=DEVICE, dtype=torch.float32)
+        u = torch.randn([448, 256], device=DEVICE, dtype=torch.bfloat16)
+        args = (x, w, v, scale, u)
+        slots = len(step_pair_then_mm.bind(args).config_spec.range_warp_specialize)
+        config = {
+            **RING,
+            "block_sizes": [128, 64, 128, 128, 64],
+            "range_warp_specializes": [True] * slots,
+            "cross_loop_mma_issue": ["mma", "body"],
+        }
+        _, expected = code_and_output(step_pair_then_mm, args, **config)
+        for pipeline in ("barrier", "static"):
+            with self.subTest(pipeline=pipeline):
+                code, out = code_and_output(
+                    step_pair_then_mm, args, **config, cross_loop_pipeline=pipeline
+                )
+                # (A copy of the root's loop each phase of the pipeline it
+                # appears in: one slot and one wait each.)
+                groups = code.count("acc_slot(")
+                self.assertGreaterEqual(groups, 1)
+                self.assertEqual(code.count("acc_wait("), groups)
+                self.assertTrue(torch.equal(out, expected))
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

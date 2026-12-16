@@ -2689,12 +2689,22 @@ class RingLowering:
             return
         if len(self.per_step) < 2:
             return
+        if any(site.descriptor is None for site in self.sites.values()):
+            # (A filled operand makes the body arrive for MMA steps it passes,
+            # ``ring_pass``: one between a group's take and its last MMA would
+            # wait for the group's commit.)
+            log.info("the ring: no step groups: a filled operand")
+            return
         groups: dict[tuple[torch.fx.Node, ...], tuple[object, ...]] = {}
         ordinals: collections.Counter[tuple[object, ...]] = collections.Counter()
         found: list[
             tuple[list[ast.stmt], dict[torch.fx.Node, dict[str, ast.stmt]]]
         ] = []
+        seen: set[int] = set()  # (a block several statements share, once)
         for block in _blocks(body):
+            if id(block) in seen:
+                continue
+            seen.add(id(block))
             marks: dict[torch.fx.Node, dict[str, ast.stmt]] = {}
             for statement in block:
                 mark = getattr(statement, "_plan", None)
@@ -2709,6 +2719,7 @@ class RingLowering:
                 len(marks) >= 2
                 and not crossed
                 and all(len(roles) == 4 for roles in marks.values())
+                and _group_span_clear(block, marks)
             ):
                 found.append((block, marks))
         renamed: dict[torch.fx.Node, int] = {}
@@ -4920,6 +4931,44 @@ def _path(block: list[ast.stmt], target: ast.stmt) -> list[tuple[list[ast.stmt],
             if found := _path(inner, target):
                 return [(block, index), *found]
     return []
+
+
+# The statements a step group's span may hold beside its members' own: the MMA
+# side's slot acquires, views and dots, step counters' steps, and values: none
+# the MMA side could wait for from the body (``_group_span_clear``).
+_GROUP_SPAN_CALLS = (
+    frozenset(
+        ["ring_acquire", "ring_stack", "tmem_dot", "tmem_dot_scaled", "ring_commit"]
+    )
+    | _SLOT_VIEW_CALLS
+)
+
+
+def _group_span_clear(
+    block: list[ast.stmt], marks: Mapping[torch.fx.Node, Mapping[str, ast.stmt]]
+) -> bool:
+    """Whether ``block`` holds nothing the MMA side could wait for from the body
+    between a step group's first and last statements (``marks``: each
+    member's): the body's one wait for the group's commit comes before its
+    first take, the commit after the last member's MMA.  Only the members'
+    statements, the MMA side's slot acquires, views and dots, step counters'
+    steps and pure values; no loop or branch (a body-issued loop's steps, a
+    wait), no other call."""
+    at = {id(st): i for i, st in enumerate(block)}
+    places = [at[id(st)] for roles in marks.values() for st in roles.values()]
+    members = {id(st) for roles in marks.values() for st in roles.values()}
+    for statement in block[min(places) : max(places) + 1]:
+        if id(statement) in members or _step_of(statement) is not None:
+            continue
+        if not isinstance(statement, (ast.Assign, ast.Expr)):
+            return False
+        for call in (c for c in ast.walk(statement) if isinstance(c, ast.Call)):
+            if not (
+                _is_tl_call(call, _GROUP_SPAN_CALLS, _MODULES)
+                or (_effect_kind(call) == "pure" and not _is_load(call))
+            ):
+                return False
+    return True
 
 
 def _blocks(tree: ast.AST) -> list[list[ast.stmt]]:
