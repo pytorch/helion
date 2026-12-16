@@ -809,7 +809,8 @@ def task_pace(empty, step, S: gl.constexpr, idle):
 # Asynchronous releases: a ring kernel's body posts each keyed peer release's
 # counter word on a ring a one-warp publisher partition drains, so the
 # release's system fence stalls the publisher, not the body.  The body's last
-# post is the end word, which stops the publisher.
+# post is the end word, right after its last keyed release: it stops the
+# publisher, which retires while the body finishes.
 RELEASE_END = gl.constexpr(1 << 62)
 
 
@@ -859,7 +860,8 @@ def publish_releases(
     (the ring's full barriers, at CTA scope, acquire them), then one system
     fence and a relaxed add on every rank per counter word, each a release
     of every store the body made before posting it (release cumulativity:
-    the body's CTA barrier, then the ring's barriers); until the end word."""
+    the body's CTA barrier, then the ring's barriers); until the end word (a
+    batch of it alone releases nothing: no fence)."""
     step = 0
     live = 1
     while live != 0:
@@ -870,14 +872,17 @@ def publish_releases(
         while i < end:
             mbarrier.wait(full.index(i % S), (i // S) & 1)  # pyrefly: ignore [unsupported-operation]
             i = i + 1
-        gl.inline_asm_elementwise(
-            "fence.acq_rel.sys; mov.u32 $0, $1;",
-            "=r,r",
-            [end],
-            dtype=gl.int32,
-            is_pure=False,
-            pack=1,
-        )
+        # A batch of the end word alone (the last post) releases nothing: no
+        # fence.
+        if (end - step > 1) | (_shared_word(words, step % S) != RELEASE_END):  # pyrefly: ignore [unsupported-operation]
+            gl.inline_asm_elementwise(
+                "fence.acq_rel.sys; mov.u32 $0, $1;",
+                "=r,r",
+                [end],
+                dtype=gl.int32,
+                is_pure=False,
+                pack=1,
+            )
         i = step
         while i < end:
             word = _shared_word(words, i % S)  # pyrefly: ignore [unsupported-operation]
@@ -3917,8 +3922,16 @@ class RingLowering:
                     )
                 ],
             )
-            body.body.append(
-                self.release_post(f"{RELEASE_END.value}", ptrs, world, lanes)
+            # The end word right after the last statement advancing the posts'
+            # step (its own operand): the publisher retires while the body
+            # finishes, and no post follows it.
+            last = next(
+                i
+                for i in reversed(range(len(body.body)))
+                if _RELEASE_STEP in _stored_names(body.body[i : i + 1])
+            )
+            body.body.insert(
+                last + 1, self.release_post(f"{RELEASE_END.value}", ptrs, world, lanes)
             )
         if timeline is not None:
             foreign = set().union(*(n for r, n in stamps.items() if r != "body"))
@@ -6295,12 +6308,7 @@ def _stamp_ring(
                 ]
             elif _stored_names([statement]) & releases:
                 after.append(part("body", "drained"))
-            elif (
-                attr == "release_post"
-                and call is not None
-                # (Not the end word, posted after the last task.)
-                and str(RELEASE_END.value) not in ast.unparse(call.args[-1])
-            ) or (
+            elif (attr == "release_post" and call is not None) or (
                 attr.startswith("atomic")
                 and any(
                     k.arg == "sem"

@@ -1307,8 +1307,9 @@ class TestInbandCodegen(TestCase):
     @unittest.skipUnless(gluon_api_available(), "native gluon kernels: Triton >= 3.8")
     def test_async_release_posts_to_a_publisher(self) -> None:
         """A ring kernel's body posts each task's keyed peer release (the
-        counter word) after its drain and CTA barrier, and its end word last; a
-        one-warp publisher partition issues them, one system fence a batch.
+        counter word) after its drain and CTA barrier, and its end word right
+        after the last (ahead of the next root); a one-warp publisher partition
+        issues them, one system fence a batch (none for the end word's alone).
         The CTA never grows: the publisher takes its padding warp (beside the
         1-warp producer), else the gated producer's second warp (producers
         holding tensors, as Muse's: forced here), else none and the kernel
@@ -1351,6 +1352,10 @@ class TestInbandCodegen(TestCase):
             ]
             self.assertEqual(len(fenced), 1)
             self.assertIn("num_warps(1)", fenced[0][: fenced[0].index("{")])
+            self.assertRegex(
+                fenced[0],
+                r"scf\.if %\w+ \{\n *%\w+ = tt\.elementwise_inline_asm \"fence",
+            )
             return sorted(re.findall(r"num_warps\((\d)\)", "".join(heads)))
 
         args = (symm, x, w, group)
@@ -1388,6 +1393,10 @@ class TestInbandCodegen(TestCase):
         )
         self.assertEqual(len(posts), 2)
         self.assertEqual(posts[-1], str(1 << 62))
+        self.assertLess(
+            body.index(str(1 << 62)),
+            body.index("tile_dependency_root_1_scheduled_task("),
+        )
         drain = body.index(
             "tl.debug_barrier()", body.index("cp.async.bulk.wait_group 0")
         )
