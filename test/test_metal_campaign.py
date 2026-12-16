@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import itertools
 import json
 import math
 from pathlib import Path
@@ -847,19 +848,109 @@ class TestReportTrack4(unittest.TestCase):
         ax = fig.add_axes((0.1, 0.1, 0.8, 0.8))
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 2)
-        a = ax.text(0.50, 1.0, "1.13×", ha="center", va="bottom", fontsize=8)
-        b = ax.text(0.52, 1.0, "1.14×", ha="center", va="bottom", fontsize=8)
-        c = ax.text(0.95, 1.0, "2.0×", ha="center", va="bottom", fontsize=8)
-        report.t4_unclash(fig, [a, b, c])
         renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
-        self.assertFalse(
-            report.extent(a, renderer).overlaps(report.extent(b, renderer))
-        )
-        self.assertEqual(c.get_position()[1], 1.0)
+        # The taller bar's label goes above, whichever side it is on (the right one's
+        # when the bars are equal); a label clear of its neighbours stays.
+        for left, right in ((1.13, 1.14), (1.14, 1.13), (1.13, 1.13)):
+            for t in list(ax.texts):
+                t.remove()
+            a = ax.text(0.50, 1.0, f"{left:.2f}×", ha="center", va="bottom", fontsize=8)
+            b = ax.text(
+                0.52, 1.0, f"{right:.2f}×", ha="center", va="bottom", fontsize=8
+            )
+            c = ax.text(0.95, 1.0, "2.0×", ha="center", va="bottom", fontsize=8)
+            report.t4_unclash(fig, [a, b, c], [left, right, 2.0])
+            ea, eb = report.extent(a, renderer), report.extent(b, renderer)
+            self.assertFalse(ea.overlaps(eb))
+            low, high = (eb, ea) if left > right else (ea, eb)
+            self.assertGreaterEqual(high.y0, low.y1)
+            unmoved = b if left > right else a
+            self.assertEqual(unmoved.get_position()[1], 1.0)
+            self.assertEqual(c.get_position()[1], 1.0)
+        # A chain: lifting a left label above its right neighbour must not leave it on
+        # the label further left; the passes repeat until no two overlap.
+        for t in list(ax.texts):
+            t.remove()
+        chain = [
+            ax.text(x, y, s, ha="center", va="bottom", fontsize=8)
+            for x, y, s in (
+                (0.46, 1.06, "1.24×"),
+                (0.50, 1.0, "1.10×"),
+                (0.54, 1.0, "1.09×"),
+            )
+        ]
+        report.t4_unclash(fig, chain, [1.24, 1.10, 1.09])
+        boxes = [report.extent(t, renderer) for t in chain]
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        # The labels of overlapping bars stack in the bars' order.
+        self.assertGreaterEqual(boxes[0].y0, boxes[1].y1)
+        self.assertGreaterEqual(boxes[1].y0, boxes[2].y1)
+
+    def test_plot4_stacked_labels_stay_inside_their_axes(self) -> None:
+        # A tall stack of near-equal labels (each lifted above its right neighbour)
+        # ends inside its axes, below the panel's title: the row's y-limit grows.
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        rows = [
+            {
+                "panel": "gguf",
+                "checkpoint": "qwen35-27b-gguf",
+                "label": label,
+                "system": system,
+                "baseline": "stock Transformers",
+                "speedup": v,
+                "speedup_range": [1200.0, 1250.0],
+                "rounds": 3,
+                "status": "ok",
+            }
+            for (label, system), v in zip(
+                (
+                    ("tg128", "llamacpp"),
+                    ("tg128", "helion"),
+                    ("verify1", "llamacpp"),
+                    ("verify1", "helion"),
+                    ("verify4", "llamacpp"),
+                ),
+                (1240.0, 1239.0, 1238.0, 1237.0, 1236.0),
+                strict=True,
+            )
+        ]
+        seen: list[bool] = []
+        clear: list[bool] = []
+        limits: list[tuple[float, ...]] = []
+
+        def check(fig: object, out: Path, name: str) -> str:
+            renderer = fig.canvas.get_renderer()  # type: ignore[attr-defined]
+            for ax in fig.axes:  # type: ignore[attr-defined]
+                box = ax.get_window_extent(renderer)
+                boxes = [
+                    report.extent(t, renderer)
+                    for t in ax.texts
+                    if t.get_text().endswith("×")
+                ]
+                seen.extend(b.y1 <= box.y1 + 0.5 for b in boxes)
+                clear.extend(
+                    not a.overlaps(b) for a, b in itertools.combinations(boxes, 2)
+                )
+            # The GGUF row's three panels (the first three axes) share one limit.
+            limits.extend(ax.get_ylim() for ax in fig.axes[:3])  # type: ignore[attr-defined]
+            plt.close(fig)  # pyrefly: ignore[bad-argument-type]
+            return name
+
+        with patch.object(report, "save", side_effect=check):
+            report.plot_transformers({"numbers": {"rows": rows}}, Path("."), "CHIP")
+        self.assertEqual(len(seen), 5)
+        self.assertTrue(all(seen))
+        self.assertTrue(clear and all(clear))
+        self.assertEqual(len(set(limits)), 1)
+        self.assertGreater(limits[0][1], 1250 * 1.28)
 
     def test_plot4_footnote(self) -> None:
-        # The footnote's run line: the chip, the summary's decode rule (none without it),
-        # the rounds the bars took (none when a bar has no count) and the range lines.
+        # The footnote's run line: the chip, the rounds the bars took (none when a bar
+        # has no count) and the range lines; then the summary's decode rule on its own
+        # line (empty without it).
         from benchmarks.metal.campaign import report
         import matplotlib.pyplot as plt
 
@@ -893,11 +984,12 @@ class TestReportTrack4(unittest.TestCase):
             report.plot_transformers(
                 {"numbers": {"rows": [{**row, "rounds": None}]}}, Path("."), "CHIP"
             )
-        self.assertIn("CHIP.  DECODE RULE.", seen[0])
-        self.assertIn("Each bar: the median of 3 rounds.", seen[0])
-        self.assertIn("CHIP.", seen[1])
+        # The chip with the rounds on one line, the decode rule on its own.
+        self.assertIn("CHIP.  Each bar: the median of 3 rounds.", seen[0])
+        self.assertIn("DECODE RULE.", seen[0])
         self.assertIn(
-            "Each bar: the median of 3-5 rounds.  Thin lines span the rounds.", seen[1]
+            "CHIP.  Each bar: the median of 3-5 rounds.  Thin lines span the rounds.",
+            seen[1],
         )
         self.assertIn("CHIP.", seen[2])
         self.assertFalse(any("the median" in t for t in seen[2]))

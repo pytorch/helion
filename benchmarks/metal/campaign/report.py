@@ -1195,21 +1195,70 @@ def t4_value(v: float) -> str:
     return f"{v:.2f}×" if v < 2 else f"{v:.1f}×"
 
 
-def t4_unclash(fig: Figure, labels: list[Text]) -> None:
-    """Raise a bar's value label above its left neighbour's when the two would
-    overlap (pairs of near-equal bars), from left to right."""
+def t4_unclash(fig: Figure, labels: list[Text], values: list[float]) -> None:
+    """When two value labels of one panel would overlap (pairs of near-equal
+    bars), raise the label of the taller bar (``values``: each label's bar; the
+    right one's when the bars are equal) above the other's, until no two
+    overlap: the labels then stack in the bars' order whichever side is taller.
+    The passes end: a label moves only because of a label below it in that
+    order, so the lowest never moves; once the k - 1 labels below one have
+    stopped, it rises at most k - 1 more times, at least once in each pass in
+    which it moves, so fewer than n ** 2 passes settle a panel of n labels."""
     renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
-    for left, right in itertools.pairwise(labels):
-        a = extent(left, renderer)
-        b = extent(right, renderer)
-        ax = right.axes
-        if ax is None or left.axes is not ax:
-            continue
-        if a.x1 > b.x0 and a.y0 < b.y1 and b.y0 < a.y1:
-            inv = ax.transData.inverted()
-            x, y = right.get_position()
-            lift = inv.transform((0, a.y1 + 1))[1] - inv.transform((0, b.y0))[1]
-            right.set_position((x, y + lift))
+    panels: dict[int, list[tuple[Text, tuple[float, float]]]] = {}
+    for text, v in zip(labels, values, strict=True):
+        if text.axes is not None:
+            panels.setdefault(id(text.axes), []).append(
+                (text, (v, text.get_position()[0]))
+            )
+    for group in panels.values():
+        for _ in range(len(group) ** 2 + 1):
+            moved = False
+            for (p, kp), (q, kq) in itertools.combinations(group, 2):
+                a, b = extent(p, renderer), extent(q, renderer)
+                if not (a.x0 < b.x1 and b.x0 < a.x1 and a.y0 < b.y1 and b.y0 < a.y1):
+                    continue
+                (_, below), (high, above) = (
+                    ((p, a), (q, b)) if kp < kq else ((q, b), (p, a))
+                )
+                inv = high.axes.transData.inverted()  # pyrefly: ignore[missing-attribute]
+                x, y = high.get_position()
+                lift = (
+                    inv.transform((0, below.y1 + 1))[1]
+                    - inv.transform((0, above.y0))[1]
+                )
+                high.set_position((x, y + lift))
+                moved = True
+            if not moved:
+                break
+
+
+def t4_fit(fig: Figure, rows: list[tuple[list[Axes], list[Text]]]) -> bool:
+    """Raise each row's shared y-limit, on every axes of the row, until all of
+    its value labels lie inside their axes, below the panels' titles (a stack of
+    labels can climb past the headroom); whether it raised one. A label's anchor
+    is in data units and its height in pixels, so a limit ``Y`` fits it when
+    ``y / Y * H + h <= H`` (``H`` the axes' height): ``Y >= y / (1 - h / H)``.
+    A raised limit makes every label taller in data units, so stacked labels can
+    overlap again: ``plot_transformers`` reruns ``t4_unclash`` until this raises
+    nothing."""
+    renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
+    raised = False
+    for axes, labels in rows:
+        top = axes[0].get_ylim()[1]
+        need = top
+        for t in labels:
+            ax = t.axes
+            assert ax is not None
+            room = ax.get_window_extent(renderer).height
+            h = extent(t, renderer).height + 2
+            if h < room:
+                need = max(need, t.get_position()[1] / (1 - h / room))
+        if need > top * (1 + 1e-9):
+            for ax in axes:
+                ax.set_ylim(0, need)
+            raised = True
+    return raised
 
 
 def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | None:
@@ -1223,7 +1272,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     color and a thin line for its range over rounds. The y scale is shared
     within a row. A vertical small-multiples chart by design: the owner gave
     this figure as the example. The footnote gives the definitions, then the
-    chip, the decode rule and the rounds."""
+    chip with the rounds, then the decode rule on its own line."""
     rows_all = t4_rows(t4)
     if not any(t4_ok(r) for r in rows_all):
         return None
@@ -1271,6 +1320,8 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     width = 0.42
     lefts = (0.054, 0.364, 0.674)
     labels: list[Text] = []
+    values: list[float] = []
+    rows: list[tuple[list[Axes], list[Text]]] = []
     drawn: list[dict[str, Any]] = []
     ranges = False
     for (key, title, _), (head_y, bottom) in zip(
@@ -1299,6 +1350,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
         axes = [fig.add_axes((left, bottom, 0.276, 0.185)) for left in lefts]
         top = 1.0
         row_labels: list[Text] = []
+        row_values: list[float] = []
         for name, ax in zip(T4_ORDER[key], axes, strict=True):
             found = t4_panel_rows(rows_all, name)
             model = T4_MODEL.get(name.rsplit("-", 1)[0], name)
@@ -1346,6 +1398,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
                             )
                             ranges = True
                         hi = max(hi, hi_r)
+                    row_values.append(v)
                     row_labels.append(
                         ax.text(
                             i + dx,
@@ -1375,7 +1428,13 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
         for ax in axes:
             ax.set_ylim(0, top * 1.28)
         labels += row_labels
-    t4_unclash(fig, labels)
+        values += row_values
+        rows.append((axes, row_labels))
+    # Each fit that raises a row's limit can bring stacked labels back together.
+    for _ in range(16):
+        t4_unclash(fig, labels, values)
+        if not t4_fit(fig, rows):
+            break
     rule = str((t4 or {}).get("decode_rule") or "").strip()
     # The rounds, when every drawn bar records its count; the range lines' meaning, when
     # one was drawn.
@@ -1389,8 +1448,8 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     )
     lines = [
         *T4_FOOTNOTE,
-        f"{chip}." + (f"  {rule}" if rule else ""),
-        (rounds + ("  Thin lines span the rounds." if ranges else "")).strip(),
+        f"{chip}." + rounds + ("  Thin lines span the rounds." if ranges else ""),
+        rule,
     ]
     for y, line in zip((0.086, 0.062, 0.038, 0.014), lines, strict=True):
         fig.text(0.054, y, line, fontsize=10, color=T4_NOTE_C, ha="left", va="center")
