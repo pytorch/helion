@@ -453,11 +453,14 @@ mlx-lm; llama-bench feeds random tokens, so llama.cpp has none), read back
 after the timed repetitions, and the report compares Transformers + Helion's
 decodes, in both modes, and mlx-lm's synced decodes with stock Transformers'
 first timed decode for the same prompt, in every counted round and
-repetition, as the tokens they share before they first part: a check that
-catches a timed decode whose numbers changed its kept greedy tokens (not an
-error that leaves every argmax as it was, or one that shows only past the
-kept tokens). mlx-lm's own loop is left out of it: stream_generate may pick
-an end-of-sequence token that generate, with min_new_tokens, never does.
+repetition, as the tokens they share before they first part (decode steps
+0-31 from an empty cache; the appendix counts apart the timed decodes that
+part within steps 0-2, the first calls, over a cache of only 1 to 3 keys): a
+check that catches a timed decode whose numbers changed its kept greedy
+tokens (not an error that leaves every argmax as it was, or one that shows
+only past the kept tokens). mlx-lm's own loop is left out of it:
+stream_generate may pick an end-of-sequence token that generate, with
+min_new_tokens, never does.
 
 Verify and prefill compute the logits of the last position only, as a
 llama-bench `pp` test does (a batch that asks for no other output):

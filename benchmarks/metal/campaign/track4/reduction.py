@@ -548,11 +548,13 @@ def shared_prefix(a: list[int], b: list[int]) -> int:
 def decode_tokens(name: str, rounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Per counted round, decode mode and engine other than stock that keeps them, its timed
     decodes' first greedy tokens against stock Transformers' first timed decode for the same
-    prompt: per comparison, the timed repetitions compared, the tokens kept (``of``), and the
-    fewest any repetition shares with stock before it first parts (``shared``), with whether
-    stock's own repetitions agree.  llama.cpp keeps none (llama-bench feeds random tokens);
-    mlx-lm's own loop is left out: stream_generate may pick an end-of-sequence token that
-    generate (with min_new_tokens) never does, so the two would part by policy."""
+    prompt: per comparison, the timed repetitions compared, the tokens kept (``of``), each
+    repetition's tokens shared with stock before it first parts (``shared_each``) and
+    whether a token of it differs (``parted_each``), the fewest (``shared``) and the
+    repetition that shares them (``rep``), with whether stock's own repetitions agree.
+    llama.cpp keeps none (llama-bench feeds random tokens); mlx-lm's own loop is left out:
+    stream_generate may pick an end-of-sequence token that generate (with min_new_tokens)
+    never does, so the two would part by policy."""
     c = pins.CHECKPOINTS[name]
     decode = next(m for m in pins.MEASUREMENTS if m["phase"] == "decode")
     out = []
@@ -577,7 +579,14 @@ def decode_tokens(name: str, rounds: list[dict[str, Any]]) -> list[dict[str, Any
                         "reps": len(reps),
                         "of": min(len(stock[0]), *(len(r) for r in reps)),
                         "shared": min(shared),
-                        # The repetition (from 1) that shares the fewest.
+                        # Each repetition's shared tokens, whether a token of it differs from
+                        # stock's (not just one list running out), and the one (from 1)
+                        # sharing the fewest.
+                        "shared_each": shared,
+                        "parted_each": [
+                            n < min(len(stock[0]), len(r))
+                            for n, r in zip(shared, reps, strict=True)
+                        ],
                         "rep": shared.index(min(shared)) + 1,
                         "stock_reps_agree": all(r == stock[0] for r in stock),
                     }
@@ -1260,12 +1269,24 @@ def unit_line(model: str, u: dict[str, Any]) -> str:
     )
 
 
+# The decode steps (from an empty cache, counting from 0) whose partings the appendix counts
+# apart: the first calls, over a cache of only 1 to 3 keys (the Qwen3.5 hub tunes failed their
+# accuracy checks at the first).
+EARLY_STEPS = 3
+
+
 def tokens_text(per: list[dict[str, Any]]) -> str:
     """The appendix's line on the engines' decode tokens against stock Transformers'
     (``decode_tokens``): per checkpoint and engine, how many comparisons, and all the kept
-    tokens shared, or the fewest a repetition shared before it parted and where; the checkpoints
-    without a counted comparison (no tokens kept, or no counted round) are named."""
+    tokens shared, or the fewest a repetition shared before it parted and where, with how many
+    timed decodes part within the first ``EARLY_STEPS`` decode steps; the checkpoints without a
+    counted comparison (no tokens kept, or no counted round) are named."""
     parts, missing = [], []
+    # the tokens every comparison kept (their own counts; the pin for a run without any)
+    kept = min(
+        (t["of"] for p in per for t in p["decode_tokens"]),
+        default=pins.DECODE_TOKENS_KEPT,
+    )
     for p in per:
         by_engine: dict[str, list[dict[str, Any]]] = {}
         for t in p["decode_tokens"]:
@@ -1277,6 +1298,11 @@ def tokens_text(per: list[dict[str, Any]]) -> str:
         for engine, ts in by_engine.items():
             worst = min(ts, key=operator.itemgetter("shared", "round"))
             reps = sum(t["reps"] for t in ts)
+            early = sum(
+                parted and x < EARLY_STEPS
+                for t in ts
+                for x, parted in zip(t["shared_each"], t["parted_each"], strict=True)
+            )
             said.append(
                 f"{ENGINE_NAMES[engine]} "
                 + (
@@ -1284,19 +1310,25 @@ def tokens_text(per: list[dict[str, Any]]) -> str:
                     if worst["shared"] == worst["of"]
                     else f"the first {worst['shared']} of {worst['of']} at the fewest of "
                     f"{reps} timed decodes (round {worst['round']}, {worst['mode']}, "
-                    f"repetition {worst['rep']}; they part at token {worst['shared'] + 1})"
+                    f"repetition {worst['rep']}; they part at decode step {worst['shared']})"
                 )
                 + (
                     ""
                     if all(t["stock_reps_agree"] for t in ts)
                     else " (stock Transformers' own repetitions disagree)"
                 )
+                + (
+                    f", with {early} of its {reps} timed decodes parting within decode steps "
+                    f"0-{EARLY_STEPS - 1}"
+                    if early
+                    else ""
+                )
             )
         parts.append(f"{p['check']['model']}: " + ", ".join(said))
     return (
-        "Decode tokens (each counted round's timed decodes' first greedy tokens, against stock "
-        "Transformers' first timed decode for the same prompt, as the tokens both share before "
-        "they first part; "
+        "Decode tokens (each counted round's timed decodes' first greedy tokens, at least decode "
+        f"steps 0 to {kept - 1} from an empty cache, against stock Transformers' first timed "
+        "decode for the same prompt, as the tokens both share before they first part; "
         "llama-bench feeds random tokens, so llama.cpp has none, and mlx-lm's own loop, which "
         "may pick an end-of-sequence token that generate never does, is left out): "
         + "; ".join(parts)

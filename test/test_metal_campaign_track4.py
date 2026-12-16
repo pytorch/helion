@@ -1783,7 +1783,7 @@ class TestReduction(unittest.TestCase):
         # llama.cpp keeps none, mlx-lm's own loop is left out; a run without them says so.
         ref = list(range(32))
 
-        def keep(*reps: list[int]):
+        def keep(reps: tuple):
             def apply(rec: dict) -> dict:
                 for mode in pins.MODES:
                     rec["result"]["measurements"][f"tg128|{mode}"]["token_ids"] = list(
@@ -1793,14 +1793,21 @@ class TestReduction(unittest.TestCase):
 
             return apply
 
-        off = [*ref[:5], 99, *ref[6:]]
+        def part(step: int) -> list[int]:
+            return [*ref[:step], 99, *ref[step + 1 :]]
+
         slots = {1: "abc", 2: "cab", 3: "bca"}  # helion, stock, mlx-lm per round
         over = {}
         for r, order in slots.items():
             for slot, engine in zip(order, ("helion", "stock", "mlxlm"), strict=True):
-                # mlx-lm parts from stock in round 2's second repetition only.
-                reps = (ref, off) if (engine, r) == ("mlxlm", 2) else (ref,)
-                over[f"time-r{r}{slot}-{engine}"] = keep(*reps)
+                # mlx-lm parts from stock at decode step 5 in round 2's second repetition, and
+                # in round 3 at steps 1, 2 (counted early) and 3 (not) after a matching first
+                reps = (ref,)
+                if engine == "mlxlm":
+                    reps = {2: (ref, part(5)), 3: (ref, part(1), part(2), part(3))}.get(
+                        r, reps
+                    )
+                over[f"time-r{r}{slot}-{engine}"] = keep(reps)
         out = _run_dir(self, "llama31-8b-mlx4", 3, **over)
         summary = reduction.reduce(out, _tmpdir(self) / "report")
         got = summary["numbers"]["decode_tokens"]["llama31-8b-mlx4"]
@@ -1809,13 +1816,22 @@ class TestReduction(unittest.TestCase):
             (by[("mlxlm", 2, "synced")]["shared"], by[("mlxlm", 2, "synced")]["of"]),
             (5, 32),
         )
+        self.assertEqual(by[("mlxlm", 3, "synced")]["shared_each"], [32, 1, 2, 3])
+        self.assertEqual(
+            by[("mlxlm", 3, "synced")]["parted_each"], [False, True, True, True]
+        )
         # mlx-lm's own loop is left out (its end-of-sequence policy is not generate's).
         self.assertNotIn(("mlxlm", 1, "own loop"), by)
         self.assertTrue(all(t["shared"] == 32 for t in got if t["engine"] == "helion"))
         self.assertIn(
+            "at least decode steps 0 to 31 from an empty cache, against stock",
+            summary["markdown"],
+        )
+        self.assertIn(
             "Llama-3.1-8B 4-bit: Transformers + Helion all 32 in all 6 timed decodes, mlx-lm "
-            "the first 5 of 32 at the fewest of 4 timed decodes (round 2, synced, repetition "
-            "2; they part at token 6).",
+            "the first 1 of 32 at the fewest of 7 timed decodes (round 3, synced, repetition "
+            "2; they part at decode step 1), with 2 of its 7 timed decodes parting within decode "
+            "steps 0-2.",
             summary["markdown"],
         )
         bare = reduction.reduce(_run_dir(self, "llama31-8b-gguf", 3), _tmpdir(self))
