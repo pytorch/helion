@@ -15,7 +15,8 @@ applied once through sum(x)); from 4 rows its product form with the weight
 rounded once to x's dtype.  On an M5 both providers compute MLX 0.32.5's
 numerics, each through its own library's dispatch (on an M4, MLX's 4-row
 kernel, ``affine_qmv_mma``, keeps the weight in float).  The inputs,
-reference and baselines are qmm_affine4's.
+reference and baselines are qmm_affine4's (torch's, PyTorch's own int4
+matmul on its int4pack format).
 """
 
 from __future__ import annotations
@@ -26,5 +27,6 @@ from .qmm_affine4 import helion  # noqa: F401
 from .qmm_affine4 import inputs  # noqa: F401
 from .qmm_affine4 import mlx  # noqa: F401
 from .qmm_affine4 import reference  # noqa: F401
+from .qmm_affine4 import to_mps  # noqa: F401
 
 MODE = "fwd"
