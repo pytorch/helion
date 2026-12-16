@@ -157,6 +157,12 @@ DECODE_WARM = 5
 # The first greedy tokens of each timed decode a record keeps (its measurement's token_ids), to
 # compare the engines' decodes of the same prompt.
 DECODE_TOKENS_KEPT = 32
+# A prefill or verify forward longer than this many seconds (untimed or timed; a verify's cache
+# fill included) heats the GPU by itself: the next timed forward then waits for the cooldown
+# again (``engines.Pacing``), so that every timed prefill and verify forward starts on a cooled
+# GPU.  Decode's forwards are one token each, and its repetitions run back to back by design.  A
+# run records it (its request's long_forward_s).
+LONG_FORWARD_S = 5.0
 
 # The install pins (benchmarks/metal/campaign/pins.json's install_track4): llama.cpp's
 # release and build, the hub's commit, and the Transformers side's versions.

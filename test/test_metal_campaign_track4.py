@@ -179,6 +179,49 @@ class TestPlan(unittest.TestCase):
         }
         self.assertFalse(campaign.spoiled(clear, quiet, calm, decode, probe))
 
+        # A timed repetition a long-forward cooldown preceded is judged on its own first
+        # second too.
+        def paced(*starts: float) -> dict:
+            pp = {
+                "foreign_flag": False,
+                "start_pstate": 12.5,
+                "paced_starts": list(starts),
+            }
+            return {"measurements": {"pp2048": pp}}
+
+        self.assertTrue(campaign.spoiled(clear, quiet, calm, paced(12.4, 11.0), probe))
+        self.assertFalse(campaign.spoiled(clear, quiet, calm, paced(12.4, 12.2), probe))
+
+        # A non-nominal end state does not spoil a unit whose every timed prefill repetition
+        # passed the post-check (each its own first second), with a kept probe and spans.
+        def reps(*starts: float, unspanned: tuple[str, ...] = ()) -> dict:
+            pp = {
+                "foreign_flag": False,
+                "start_pstate": 12.5,
+                "rep_starts": list(starts),
+            }
+            return {"measurements": {"pp2048": pp}, "unspanned": list(unspanned)}
+
+        fair = {**quiet, "thermal": "fair"}
+        self.assertFalse(campaign.spoiled(clear, fair, calm, reps(12.5, 12.3), probe))
+        self.assertTrue(campaign.spoiled(clear, fair, calm, reps(12.5, 11.9), probe))
+        self.assertTrue(campaign.spoiled(clear, fair, calm, reps(12.5, 12.3)))
+        self.assertTrue(
+            campaign.spoiled(
+                clear, fair, calm, reps(12.5, unspanned=("pp2048",)), probe
+            )
+        )
+        self.assertTrue(campaign.spoiled(clear, fair, calm, reps(), probe))
+        self.assertTrue(campaign.post_checked(reps(12.5, 12.3), 13.0))
+        self.assertFalse(campaign.post_checked(reps(12.5, 12.3), None))
+
+    def test_unit_timeout_counts_the_long_forward_cooldowns(self) -> None:
+        # Two pace points per timed verify repetition and one per timed prefill repetition.
+        self.assertEqual(
+            campaign.unit_timeout(3),
+            campaign.UNIT_TIMEOUT_S + 3 * (2 * 3 + 1) * campaign.COOL_CAP_S,
+        )
+
     def test_hub_cache_seed(self) -> None:
         # A seed names its source, Helion tree, hub commit and torch; one tuned with another
         # Helion tree or torch is refused; without the file the cache was tuned from empty.
@@ -693,6 +736,34 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(d["measurements"]["pp512"]["foreign_max_total"], 40.0)
         self.assertEqual(d["prefill_vm"]["pageins"], 7)  # from 9.0 to 13.0
         self.assertEqual(d["foreign_by_process"], {"x": 30.0})
+        # The long-forward rule: each paced repetition's own first second, and the
+        # measurements it acted on.
+        self.assertEqual(d["long_forward"], {})
+        self.assertEqual(d["measurements"]["pp2048"]["paced_starts"], [])
+        # A prefill's every timed repetition's own first second.
+        (only,) = d["measurements"]["pp2048"]["rep_starts"]
+        self.assertAlmostEqual(only, 12.0)
+        self.assertEqual(len(d["measurements"]["pp512"]["rep_starts"]), 2)
+        result["measurements"]["pp2048"]["long_forward"] = {
+            "threshold_s": 5.0,
+            "longest_s": 6.0,
+            "cooldowns": [{"cooled": True}],
+            "paced": [0],
+        }
+        paced = campaign.diagnostics(u, result, mon, ("nominal",) * 2, prev, 9.5)
+        (start,) = paced["measurements"]["pp2048"]["paced_starts"]
+        self.assertAlmostEqual(start, 12.0)
+        self.assertEqual(
+            paced["long_forward"],
+            {
+                "pp2048": {
+                    "longest_s": 6.0,
+                    "cooldowns": 1,
+                    "paced": [0],
+                    "uncooled": False,
+                }
+            },
+        )
         empty = campaign.diagnostics(
             u, None, {**mon, "gpu_before": None}, ("nominal",) * 2
         )
@@ -788,6 +859,122 @@ class TestWindows(unittest.TestCase):
         out = engines.measure(Engine(), list(range(3000)), 1, lambda: next(gave_up))  # type: ignore[arg-type]
         self.assertEqual(list(out), ["tg128|synced", "tg128|own loop"])
         self.assertEqual(out["tg128|own loop"], {"cooldown": {"cooled": False}})
+
+    def test_measure_paces_long_forwards(self) -> None:
+        # The long-forward rule: within prefill and verify, a timed forward after a forward
+        # over LONG_FORWARD_S waits for the cooldown again; an untimed repetition waits before
+        # none of its forwards; decode is not paced.
+        calls: list[str] = []
+        long = pins.LONG_FORWARD_S + 1
+
+        class Engine:
+            def __init__(self) -> None:
+                self.decoded: list = []
+                self.pacing: engines.Pacing | None = None
+
+            def decode(self, ids: list[int], depth: int, steps: int) -> float:
+                calls.append("dec")
+                self.decoded.append(lambda: [1])
+                return long
+
+            own_decode = decode
+
+            def verify(self, ids: list[int], depth: int, tokens: int) -> float:
+                engines.forward_took(self.pacing, long)  # the cache fill
+                engines.before_timed(self.pacing)  # before the untimed forward
+                engines.forward_took(self.pacing, 0.01)  # the untimed forward
+                engines.before_timed(self.pacing)  # before the timed one
+                calls.append(f"v{tokens}")
+                engines.forward_took(self.pacing, 0.01)
+                return 0.01
+
+            def prefill(self, ids: list[int]) -> float:
+                engines.before_timed(self.pacing)
+                calls.append("pp")
+                engines.forward_took(self.pacing, long)
+                return long
+
+        def cool() -> dict:
+            calls.append("cool")
+            return {"cooled": True}
+
+        out = engines.measure(Engine(), list(range(3000)), 2, cool)  # type: ignore[arg-type]
+        warm = pins.DECODE_WARM
+        self.assertEqual(
+            calls,
+            [
+                "cool", *["dec"] * (warm + 2), "cool", *["dec"] * (warm + 2),
+                "cool", "v1", "cool", "v1", "cool", "v1",
+                "v4", "cool", "v4", "cool", "v4",
+                "v16", "cool", "v16", "cool", "v16",
+                "cool", "pp", "cool", "pp", "cool", "pp",
+            ],
+        )  # fmt: skip
+        self.assertEqual(
+            out["pp2048"]["long_forward"],
+            {
+                "threshold_s": pins.LONG_FORWARD_S,
+                "longest_s": long,
+                "cooldowns": [{"cooled": True}] * 2,
+                "paced": [0, 1],
+            },
+        )
+        self.assertEqual(out["verify4"]["long_forward"]["paced"], [0, 1])
+        self.assertNotIn("long_forward", out["tg128|synced"])
+        # A cooldown that gave up ends the measurements, its record in the measurement's.
+        gave_up = iter([{"cooled": True}] * 3 + [{"cooled": False}])
+        calls.clear()
+        out = engines.measure(Engine(), list(range(3000)), 2, lambda: next(gave_up))  # type: ignore[arg-type]
+        self.assertEqual(list(out), ["tg128|synced", "tg128|own loop", "verify1"])
+        self.assertEqual(out["verify1"]["cooldown"], {"cooled": False})
+        self.assertEqual(out["verify1"]["long_forward"]["paced"], [0])
+        # A long forward still waiting for its cooldown carries over to the block's next
+        # measurement; an untimed repetition waits at no pace point.
+        seen: list[dict] = []
+
+        def cooled() -> dict:
+            seen.append({"cooled": True})
+            return seen[-1]
+
+        p = engines.Pacing(cooled)
+        p.forward(long)
+        p.before_timed()
+        self.assertEqual(seen, [])
+        p.begin()
+        p.timed, p.rep = True, 0
+        p.before_timed()
+        self.assertEqual((seen, p.paced), ([{"cooled": True}], [0]))
+        p.before_timed()
+        self.assertEqual(len(seen), 1)  # nothing long since that cooldown
+
+    def test_llama_bench_marks_an_uncooled_long_forward(self) -> None:
+        # llama-bench runs its repetitions back to back: a timed prefill or verify forward
+        # over LONG_FORWARD_S marks its measurement uncooled (decode carries no such record).
+        def run(cmd: list[str]) -> list[tuple[dict, list[list[float]]]]:
+            r = int(cmd[cmd.index("-r") + 1])
+            n_gen = int(cmd[cmd.index("-n") + 1])
+            return [
+                (
+                    {
+                        "n_prompt": int(n),
+                        "n_gen": n_gen,
+                        "n_depth": int(cmd[-1]),
+                        "samples_ns": [int(6e9 if n == "2048" else 1e8)] * r,
+                    },
+                    [],
+                )
+                for n in cmd[cmd.index("-p") + 1].split(",")
+            ]
+
+        c = pins.CHECKPOINTS["llama31-8b-gguf"]
+        with (
+            patch.object(engines, "run_jsonl", side_effect=run),
+            patch.object(pins, "checkpoint_dir", return_value=Path("/m")),
+        ):
+            m = engines.llama_bench(c, 2)["measurements"]
+        self.assertTrue(m["pp2048"]["long_forward"]["uncooled"])
+        self.assertFalse(m["verify4"]["long_forward"]["uncooled"])
+        self.assertNotIn("long_forward", m["tg128|synced"])
 
     def test_llama_bench_runs_each_measurement_after_the_cooldown(self) -> None:
         # One invocation per block (decode; the verify sizes together; prefill), in order,
@@ -1842,6 +2029,166 @@ class TestReduction(unittest.TestCase):
         )
         self.assertEqual(reduction.shared_prefix([1, 2, 3], [1, 2, 4]), 2)
         self.assertEqual(reduction.shared_prefix([1, 2], [1, 2, 3]), 2)
+
+    def test_long_forward_rule(self) -> None:
+        # A run with the long-forward rule: where it ran cooldowns, in the method text and its
+        # own appendix line; llama-bench uncooled fails the rows.  A run from before the rule
+        # joins one with it only where the rule would not have triggered.
+        def paced(rec: dict) -> dict:
+            rec["result"]["measurements"]["pp2048"]["long_forward"] = {
+                "threshold_s": 5.0,
+                "longest_s": 9.5,
+                "cooldowns": [{"cooled": True}] * 3,
+                "paced": [0, 1, 2],
+            }
+            return rec
+
+        def with_rule(out: Path) -> Path:
+            settings = json.loads((out / "settings.json").read_text())
+            settings["request"] |= {
+                "long_forward_s": 5.0,
+                "end_state_by_post_check": True,
+                "helion_head": "e" * 40,
+                "machine_id": "m5",
+                "python": "3.14.10",
+                "torch": "2.16.0",
+            }
+            (out / "settings.json").write_text(json.dumps(settings))
+            return out
+
+        def ended_fair(rec: dict) -> dict:
+            rec = paced(rec)
+            rec["probe"] = {"pstate_first_s": 12.45}
+            rec["diagnostics"] = {
+                "thermal_end": "fair",
+                "measurements": {"pp2048": {"rep_starts": [12.6, 12.5, 12.7]}},
+            }
+            return rec
+
+        over = {f"time-r{r}{s}-stock": paced for r, s in ((1, "b"), (2, "a"), (3, "c"))}
+        over["time-r2a-stock"] = ended_fair
+        d = with_rule(_run_dir(self, "qwen35-27b-gguf", 3, **over))
+        summary = reduction.reduce(d, _tmpdir(self))
+        lf = summary["numbers"]["long_forward"]["qwen35-27b-gguf"]
+        self.assertEqual((lf["longest_s"], lf["timed_only"]), (9.5, True))
+        self.assertEqual(
+            [
+                (t["engine"], t["label"], t["round"], t["cooldowns"])
+                for t in lf["triggered"]
+            ],
+            [("stock", "pp2048", r, 3) for r in (1, 2, 3)],
+        )
+        md = summary["markdown"]
+        self.assertIn(
+            "and within prefill and verify a timed forward that follows a forward longer than "
+            "5 s",
+            md,
+        )
+        self.assertIn(
+            "Counted units that ended with the thermal state not nominal (each timed prefill "
+            "repetition started within 1 P-state of the probe): Qwen3.5-27B Q4_K_M stock "
+            "Transformers, round 2 (ended fair; pp2048 P12.60, 12.50, 12.70, probe P12.45).",
+            md,
+        )
+        self.assertIn(
+            "Long-forward cooldowns (a timed forward after a forward over 5 s): Qwen3.5-27B "
+            "Q4_K_M stock Transformers pp2048: 9 cooldowns over rounds 1, 2, 3.",
+            md,
+        )
+        # Joined with a run from before the rule whose counted forwards are short: accepted,
+        # and its entry says the rule would not have triggered.
+        old = _run_dir(self, "llama31-8b-gguf", 3)
+        settings = json.loads((old / "settings.json").read_text())
+        settings["request"] |= {
+            "machine_id": "m5",
+            "python": "3.14.10",
+            "torch": "2.16.0",
+        }
+        (old / "settings.json").write_text(json.dumps(settings))
+        record = _tmpdir(self) / "msl.json"
+        record.write_text(
+            json.dumps(
+                {
+                    "heads": ["f" * 40, "e" * 40],
+                    "kernels": 4,
+                    "differing": [],
+                    "how": "rendered",
+                    "file": "x",
+                }
+            )
+        )
+        joined = reduction.reduce([old, d], _tmpdir(self), record)["markdown"]
+        self.assertIn(
+            "no long-forward rule: its recorded prefill and verify forwards in counted rounds "
+            "(the timed ones; its untimed forwards were not recorded) were all under 5 s (the "
+            "longest 0.00 s, ",
+            joined,
+        )
+        self.assertIn(
+            "; no end-state rule: none of its counted units ended with the thermal state not "
+            "nominal",
+            joined,
+        )
+        self.assertIn(
+            "Helion eeeeeeeee, no GPU probe kept, long-forward rule at 5 s, end state judged "
+            "by the post-check",
+            joined,
+        )
+
+        # One whose counted forward was long: refused.
+        def slow(rec: dict) -> dict:
+            rec["result"]["measurements"]["pp2048"]["seconds"] = [6.0, 6.1, 6.2]
+            return rec
+
+        slow_dir = _run_dir(self, "gemma3-12b-gguf", 3, **{"time-r1a-helion": slow})
+        settings = json.loads((slow_dir / "settings.json").read_text())
+        settings["request"] |= {
+            "machine_id": "m5",
+            "python": "3.14.10",
+            "torch": "2.16.0",
+        }
+        (slow_dir / "settings.json").write_text(json.dumps(settings))
+        with self.assertRaisesRegex(
+            ValueError, "forward of 6.20 s is over the rule's 5 s"
+        ):
+            reduction.reduce([slow_dir, d], _tmpdir(self), record)
+
+        # One whose counted unit ended with the thermal state not nominal: refused.
+        def hot_end(rec: dict) -> dict:
+            rec["diagnostics"] = {"thermal_end": "fair", "measurements": {}}
+            return rec
+
+        hot_dir = _run_dir(self, "gemma3-12b-gguf", 3, **{"time-r1a-helion": hot_end})
+        settings = json.loads((hot_dir / "settings.json").read_text())
+        settings["request"] |= {
+            "machine_id": "m5",
+            "python": "3.14.10",
+            "torch": "2.16.0",
+        }
+        (hot_dir / "settings.json").write_text(json.dumps(settings))
+        with self.assertRaisesRegex(
+            ValueError, "1 of its counted units ended with the"
+        ):
+            reduction.reduce([hot_dir, d], _tmpdir(self), record)
+        # llama-bench's uncooled long forward fails the rows.
+        rec = {
+            "rc": 0,
+            "result": {
+                "measurements": {
+                    "pp2048": {
+                        "long_forward": {
+                            "uncooled": True,
+                            "longest_s": 6.0,
+                            "threshold_s": 5.0,
+                        }
+                    }
+                }
+            },
+        }
+        self.assertIn(
+            "pp2048: a forward of 6.00 s, over the long-forward rule's 5 s",
+            reduction.engine_problem(rec, "llamacpp") or "",
+        )
 
     def test_several_run_directories(self) -> None:
         # Run directories with different checkpoints, the same recorded protocol and pins but

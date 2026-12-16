@@ -440,27 +440,53 @@ timed ones (llama.cpp: one llama-bench invocation with `-r 8` after its own
 warm-up run, keeping repetitions 6-8), so an engine whose GPU clock sags
 under sustained load is measured sagged. Verify and prefill keep the cooled
 start: one prompt, or one verify forward between drafts, is a short burst.
-On the M5 Max (Llama 3.1 8B mlx 4-bit), Transformers + Helion's decode
-cooled against sustained: synced 113.8 against 110.3 tok/s, own loop 118.5
-against 114.8; mlx-lm's does not move (own loop 114.1 against 113.6). mlx-lm
-decodes at about P9 and 23 W, in its own benchmark tool (`python -m
-mlx_lm.benchmark -p 16 -g 128`: 116 tok/s at P9.5 and 24 W) as in this
-harness, whatever the warm-up; Transformers + Helion runs at P13 and 50 W
-cooled and sags under sustained load (P11.4-12.3). The report's appendix
-gives each engine's decode clock from each run's diagnostics. Each timed
-decode keeps its first 32 greedy tokens (the Transformers engines and
-mlx-lm; llama-bench feeds random tokens, so llama.cpp has none), read back
-after the timed repetitions, and the report compares Transformers + Helion's
-decodes, in both modes, and mlx-lm's synced decodes with stock Transformers'
-first timed decode for the same prompt, in every counted round and
-repetition, as the tokens they share before they first part (decode steps
-0-31 from an empty cache; the appendix counts apart the timed decodes that
-part within steps 0-2, the first calls, over a cache of only 1 to 3 keys): a
-check that catches a timed decode whose numbers changed its kept greedy
-tokens (not an error that leaves every argmax as it was, or one that shows
-only past the kept tokens). mlx-lm's own loop is left out of it:
-stream_generate may pick an end-of-sequence token that generate, with
-min_new_tokens, never does.
+A forward longer than 5 s (`pins.LONG_FORWARD_S`), untimed or timed, a
+prefill's or a verify's, its cache fill included, heats the GPU by itself:
+in any engine but llama.cpp the next timed prefill or verify forward then
+waits for the cooldown again (`engines.Pacing`; a verify's cooldown comes
+after its fill and before its untimed forward, so its timed forward still
+follows that one warm; a second comes before the timed forward only when the
+untimed one was long itself), and the prefill post-check judges each such
+repetition's first second too, so a slow engine's timed prefill does not
+start on a GPU its own untimed one throttled (stock Transformers on
+Qwen3.5-27B GGUF runs one 2048-token forward in about 10 s). A forward made
+long by compiling (a shape's first use) triggers it too; that cooldown costs
+time only. llama-bench runs its repetitions back to back, so a llama.cpp
+prefill or verify forward over 5 s fails the checkpoint's rows (every unit
+of a round must count). A unit's record names the measurements the rule
+acted on (`long_forward`), and the appendix lists them. A timing unit that
+ends with the thermal state not nominal still counts when every timed
+prefill repetition started within the post-check's margin of the probe (its
+own first second each: `campaign.post_checked`), at full clocks: a slow
+engine's own load leaves that end state after a user's single cold prompt
+too. The next unit's start gate still waits for nominal, and the appendix
+lists every counted unit that ended so. A run from before these rules joins
+a run with them in one report only when its records show nothing they would
+have changed: none of its recorded prefill or verify forwards in counted
+rounds (the timed ones; its untimed forwards were not recorded) was longer
+than the rule's seconds, and none of its counted units ended with the
+thermal state not nominal (such a unit was spoiled then), which the appendix
+states per run directory. On the M5 Max (Llama 3.1 8B mlx 4-bit),
+Transformers + Helion's decode cooled against sustained: synced 113.8
+against 110.3 tok/s, own loop 118.5 against 114.8; mlx-lm's does not move
+(own loop 114.1 against 113.6). mlx-lm decodes at about P9 and 23 W, in its
+own benchmark tool (`python -m mlx_lm.benchmark -p 16 -g 128`: 116 tok/s at
+P9.5 and 24 W) as in this harness, whatever the warm-up; Transformers +
+Helion runs at P13 and 50 W cooled and sags under sustained load
+(P11.4-12.3). The report's appendix gives each engine's decode clock from
+each run's diagnostics. Each timed decode keeps its first 32 greedy tokens
+(the Transformers engines and mlx-lm; llama-bench feeds random tokens, so
+llama.cpp has none), read back after the timed repetitions, and the report
+compares Transformers + Helion's decodes, in both modes, and mlx-lm's synced
+decodes with stock Transformers' first timed decode for the same prompt, in
+every counted round and repetition, as the tokens they share before they
+first part (decode steps 0-31 from an empty cache; the appendix counts apart
+the timed decodes that part within steps 0-2, the first calls, over a cache
+of only 1 to 3 keys): a check that catches a timed decode whose numbers
+changed its kept greedy tokens (not an error that leaves every argmax as it
+was, or one that shows only past the kept tokens). mlx-lm's own loop is left
+out of it: stream_generate may pick an end-of-sequence token that generate,
+with min_new_tokens, never does.
 
 Verify and prefill compute the logits of the last position only, as a
 llama-bench `pp` test does (a batch that asks for no other output):
@@ -642,24 +668,25 @@ cooldown gave up after 300 seconds (the engine then stops) or one of whose
 prefill measurements averaged, over its first second of timed repetitions,
 more than one P-state below the probe (a decode's P-state also follows its
 load, a host sync every step, so decode is not judged by it); that started
-before both gates cleared; or that ended with the thermal state not nominal,
-is redone (up to four times) and never counts, and a round counts only with
-all three of its runs clean. Each run's record keeps those readings and its
-diagnostics: its place in the round, the run before it and the seconds since
-that run ended, the thermal state at its start and end, the GPU's time off
-and active and its mean power since the previous run, the paging from its
-first prefill repetition to its last (`vm_stat`'s counters, read with the
-CPU), and per measurement its cooldown, the GPU's P-state and power over its
-first second, and its mean performance state, mean power, time under a
-thermal cap, and the largest foreign CPU use over its timed repetitions. The
-report gives each engine's median over rounds with its range, its value in
-every round, and every run's diagnostics; each speedup is the median over
-rounds of each round's ratio of tokens per second to stock Transformers',
-with its range, and Transformers + Helion over the format's engine is the
-appendix's table. A unit that failed is
-not run again (delete its record under `t4/` to run it again). Track 4 runs
-on its own too (resumable; `--budget-seconds` ends it after the unit running
-when the budget runs out, exit status 3, to be resumed):
+before both gates cleared; or that ended with the thermal state not nominal
+(unless every timed prefill repetition started within a P-state of the
+probe: below), is redone (up to four times) and never counts, and a round
+counts only with all three of its runs clean. Each run's record keeps those
+readings and its diagnostics: its place in the round, the run before it and
+the seconds since that run ended, the thermal state at its start and end,
+the GPU's time off and active and its mean power since the previous run, the
+paging from its first prefill repetition to its last (`vm_stat`'s counters,
+read with the CPU), and per measurement its cooldown, the GPU's P-state and
+power over its first second, and its mean performance state, mean power,
+time under a thermal cap, and the largest foreign CPU use over its timed
+repetitions. The report gives each engine's median over rounds with its
+range, its value in every round, and every run's diagnostics; each speedup
+is the median over rounds of each round's ratio of tokens per second to
+stock Transformers', with its range, and Transformers + Helion over the
+format's engine is the appendix's table. A unit that failed is not run again
+(delete its record under `t4/` to run it again). Track 4 runs on its own too
+(resumable; `--budget-seconds` ends it after the unit running when the
+budget runs out, exit status 3, to be resumed):
 
 ```bash
 python -m benchmarks.metal.campaign.track4 run OUT/t4 --expected-head $(git rev-parse HEAD)

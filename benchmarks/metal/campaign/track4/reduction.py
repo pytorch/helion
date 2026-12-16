@@ -445,6 +445,14 @@ def engine_problem(rec: dict[str, Any] | None, engine: str) -> str | None:
     result = rec.get("result")
     if rec.get("rc") != 0 or result is None:
         return f"time run failed (rc {rec.get('rc')})"
+    for label, m in (result.get("measurements") or {}).items():
+        lf = m.get("long_forward") or {}
+        if lf.get("uncooled"):
+            return (
+                f"{label}: a forward of {lf['longest_s']:.2f} s, over the long-forward rule's "
+                f"{lf['threshold_s']:g} s, with no cooldown before the next (llama-bench runs "
+                "its repetitions back to back)"
+            )
     return (result.get("stock") or {}).get("problem") if engine == "stock" else None
 
 
@@ -594,6 +602,77 @@ def decode_tokens(name: str, rounds: list[dict[str, Any]]) -> list[dict[str, Any
     return out
 
 
+def long_forwards(
+    name: str, recs: dict[str, Any], rounds: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Over a checkpoint's counted rounds, its prefill and verify measurements' longest forward
+    (``longest_s``, with ``where`` it ran: a run from before the long-forward rule records its
+    timed forwards alone, ``timed_only``) and where the rule ran cooldowns (``triggered``:
+    engine, measurement, round, cooldowns)."""
+    longest, where, timed_only, triggered = 0.0, None, False, []
+    for x in rounds:
+        for engine, rs in recs["time"][x["round"]].items():
+            for rec in rs:
+                for label, m in rec["result"]["measurements"].items():
+                    if "|" in label:  # a decode mode: one-token forwards
+                        continue
+                    lf = m.get("long_forward")
+                    s = (
+                        lf["longest_s"]
+                        if lf
+                        else max(m.get("seconds") or [m.get("ms_median", 0.0) / 1e3])
+                    )
+                    timed_only = timed_only or lf is None
+                    if s > longest:
+                        longest = s
+                        where = f"{ENGINE_NAMES[engine]} {label}, round {x['round']}"
+                    if lf and lf["cooldowns"]:
+                        triggered.append(
+                            {
+                                "engine": engine,
+                                "label": label,
+                                "round": x["round"],
+                                "cooldowns": len(lf["cooldowns"]),
+                            }
+                        )
+    return {
+        "longest_s": longest,
+        "where": where,
+        "timed_only": timed_only,
+        "triggered": triggered,
+    }
+
+
+def ended_hot(
+    recs: dict[str, Any], rounds: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The counted timing units that ended with the thermal state not nominal (counted because
+    every timed prefill repetition passed the post-check): engine, round, end state, the probe's
+    P-state and each prefill measurement's repetitions' first-second P-states."""
+    out = []
+    for x in rounds:
+        for engine, rs in recs["time"][x["round"]].items():
+            for rec in rs:
+                diag = rec.get("diagnostics") or {}
+                end = diag.get("thermal_end") or (rec.get("after") or {}).get("thermal")
+                if end in (None, "nominal"):
+                    continue
+                out.append(
+                    {
+                        "engine": engine,
+                        "round": x["round"],
+                        "thermal_end": end,
+                        "probe": (rec.get("probe") or {}).get("pstate_first_s"),
+                        "rep_starts": {
+                            label: w.get("rep_starts")
+                            for label, w in (diag.get("measurements") or {}).items()
+                            if label.startswith("pp")
+                        },
+                    }
+                )
+    return out
+
+
 def side_tps(x: dict[str, Any], side: str, keys: dict[str, str]) -> float:
     """A round's tokens per second of ``side`` at its key (``keys``: side -> key)."""
     return x[side][keys[side]]["tps_median"]
@@ -671,6 +750,8 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
     effect = foreign_effect(name, recs, rounds)
     clocks = decode_clocks(name, recs, rounds)
     agreement = decode_tokens(name, rounds)
+    forwards = long_forwards(name, recs, rounds)
+    ended = ended_hot(recs, rounds)
     rows = []
     for m in pins.MEASUREMENTS:
         decode = m["phase"] == "decode"
@@ -750,6 +831,8 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "foreign_effect": effect,
         "decode_clocks": clocks,
         "decode_tokens": agreement,
+        "long_forward": forwards,
+        "ended_hot": ended,
         "units": units,
         "tuned_keys": tuned_count(recs.get("tune")),
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
@@ -807,6 +890,19 @@ def markdown(
     # whether verify was timed warm (a run without the key does not say: before the warm verify
     # it was timed right after the fill, and the first runs with it did not record it).
     warm = int(req.get("decode_warm") or 1)
+    # The long-forward rule of the report's run directories (those from before it joined only
+    # where it would not have triggered: ``rule_problem``).
+    rule = next(
+        (
+            h["long_forward"]["rule_s"]
+            for h in heads or []
+            if h["long_forward"]["rule_s"]
+        ),
+        req.get("long_forward_s"),
+    )
+    end_rule = any(h["end_state"]["rule"] for h in heads or []) or bool(
+        req.get("end_state_by_post_check")
+    )
     tg = next(m for m in pins.MEASUREMENTS if m["phase"] == "decode")["tokens"]
     lines = [
         (
@@ -833,7 +929,24 @@ def markdown(
             f"cache), and {DECODE_RULE[0].lower()}{DECODE_RULE[1:]} {req['rounds']} rounds, each "
             "engine once per round in a fresh process, in an order that rotates by one place "
             "each round; before each decode mode, before the verify sizes together and before "
-            "prefill, every engine waits until the GPU has idled for the run's cooldown; "
+            "prefill, every engine waits until the GPU has idled for the run's cooldown"
+            + (
+                f", and within prefill and verify a timed forward that follows a forward "
+                f"longer than {rule:g} s (untimed or timed, a verify's cache fill included) "
+                "waits for it again, the prefill post-check judging each such repetition's "
+                "first second too (llama-bench runs its repetitions back to back, so a "
+                f"llama.cpp forward over {rule:g} s fails the checkpoint's rows)"
+                if rule
+                else ""
+            )
+            + (
+                "; a unit that ends with the thermal state not nominal still counts when every "
+                "timed prefill repetition started within the post-check's margin of the probe, "
+                "at full clocks"
+                if end_rule
+                else ""
+            )
+            + "; "
             f"{req['reps']} timed repetitions per measurement after one untimed one"
             + (
                 f", and for decode after {warm} untimed ones back to back (about {warm * tg} "
@@ -880,6 +993,7 @@ def markdown(
                         if (h.get("probe") or {}).get("pstate_first_s") is not None
                         else ", no GPU probe kept"
                     )
+                    + rule_text(h, rule)
                     for h in heads
                 )
                 + "."
@@ -995,6 +1109,10 @@ def markdown(
             ),
         ]
     lines += ["", tokens_text(per)]
+    if rule:
+        lines += ["", long_forward_text(per, rule)]
+    if end_rule:
+        lines += ["", ended_hot_text(per)]
     below = below_stock(per)
     lines += [
         "",
@@ -1338,6 +1456,86 @@ def tokens_text(per: list[dict[str, Any]]) -> str:
     )
 
 
+def rule_text(h: dict[str, Any], rule: float | None) -> str:
+    """A run directory's long-forward rule in the appendix's list of run directories: none when
+    no directory of the report has one, else the rule's seconds, or (a directory from before it)
+    its longest counted forward, under the rule's seconds."""
+    lf = h["long_forward"]
+    if rule is None:
+        return ""
+    if lf["rule_s"] is not None:
+        return f", long-forward rule at {lf['rule_s']:g} s" + (
+            ", end state judged by the post-check" if h["end_state"]["rule"] else ""
+        )
+    return (
+        ", no long-forward rule: "
+        + (
+            "no counted rounds"
+            if lf["where"] is None
+            else "its recorded prefill and verify forwards in counted rounds"
+            + (
+                " (the timed ones; its untimed forwards were not recorded)"
+                if lf["timed_only"]
+                else ""
+            )
+            + f" were all under {rule:g} s (the longest {lf['longest_s']:.2f} s, {lf['where']})"
+        )
+        + (
+            "; no end-state rule: none of its counted units ended with the thermal state not "
+            "nominal"
+            if not h["end_state"]["rule"]
+            else ""
+        )
+    )
+
+
+def ended_hot_text(per: list[dict[str, Any]]) -> str:
+    """The appendix's line on the counted units that ended with the thermal state not nominal
+    (``ended_hot``): by checkpoint, engine and round, with its prefill repetitions' first-second
+    P-states against the probe."""
+    parts = []
+    for p in per:
+        for u in p["ended_hot"]:
+            starts = "; ".join(
+                f"{label} P" + ", ".join(f"{s:.2f}" for s in ss if s is not None)
+                for label, ss in u["rep_starts"].items()
+                if ss
+            )
+            parts.append(
+                f"{p['check']['model']} {ENGINE_NAMES[u['engine']]}, round {u['round']} "
+                f"(ended {u['thermal_end']}; {starts or 'no prefill repetitions'}"
+                + (f", probe P{u['probe']:.2f}" if u["probe"] is not None else "")
+                + ")"
+            )
+    return (
+        "Counted units that ended with the thermal state not nominal (each timed prefill "
+        f"repetition started within {PROBE_MARGIN:g} P-state of the probe): "
+        + ("; ".join(parts) if parts else "none")
+        + "."
+    )
+
+
+def long_forward_text(per: list[dict[str, Any]], rule: float) -> str:
+    """The appendix's line on where the long-forward rule (``rule`` seconds) ran cooldowns in
+    the counted rounds."""
+    parts = []
+    for p in per:
+        by: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for t in p["long_forward"]["triggered"]:
+            by.setdefault((t["engine"], t["label"]), []).append(t)
+        for (engine, label), ts in by.items():
+            parts.append(
+                f"{p['check']['model']} {ENGINE_NAMES[engine]} {label}: "
+                f"{sum(t['cooldowns'] for t in ts)} cooldowns over rounds "
+                + ", ".join(str(t["round"]) for t in ts)
+            )
+    return (
+        f"Long-forward cooldowns (a timed forward after a forward over {rule:g} s): "
+        + ("; ".join(parts) if parts else "none in the counted rounds")
+        + "."
+    )
+
+
 def msl_identity_text(identity: dict[str, Any]) -> str:
     """The appendix's sentence for an MSL-identity record: {"heads": [Helion heads], "kernels":
     how many tuned kernels were rendered at every head, "differing": the ones whose MSL differs,
@@ -1427,6 +1625,9 @@ PROTOCOL_KEYS = (
 )
 
 
+# The protocol keys of rules a run from before them lacks (None): such a directory joins one with
+# the rule only where it would not have changed anything (``rule_problem``).
+RULE_KEYS = ("long_forward_s", "end_state_by_post_check")
 # The pins every run directory of one report must share: only the Helion head may differ.
 SHARED_PINS = ("hub", "llama_cpp", "versions", "stock_kernels", "text")
 # The keys an MSL-identity record holds (``msl_identity_text``).
@@ -1455,6 +1656,10 @@ def load_runs(t4s: list[Path]) -> list[tuple[Path, dict[str, Any]]]:
         unknown = [k for k, v in protocol(settings).items() if v is None]
         if unknown:
             raise ValueError(f"{t4} does not record {', '.join(unknown)}")
+    for k in RULE_KEYS:
+        values = {s["request"].get(k) for _, s in runs} - {None}
+        if len(values) > 1:
+            raise ValueError(f"run directories with different {k}: {values}")
     first = runs[0][1]
     for t4, settings in runs[1:]:
         differ = [k for k, v in protocol(settings).items() if v != protocol(first)[k]]
@@ -1465,6 +1670,31 @@ def load_runs(t4s: list[Path]) -> list[tuple[Path, dict[str, Any]]]:
                 + ", ".join(differ)
             )
     return runs
+
+
+def rule_problem(heads: list[dict[str, Any]]) -> str | None:
+    """Why run directories from before the long-forward or the end-state rule cannot join one
+    with it: a counted prefill or verify forward of theirs over the rule's seconds (the rule
+    would have triggered there), or a counted unit of theirs that ended with the thermal state
+    not nominal (before the end-state rule such a unit was spoiled, so none should count)."""
+    rule = next(
+        (h["long_forward"]["rule_s"] for h in heads if h["long_forward"]["rule_s"]),
+        None,
+    )
+    end_rule = any(h["end_state"]["rule"] for h in heads)
+    for h in heads:
+        lf = h["long_forward"]
+        if rule is not None and lf["rule_s"] is None and lf["longest_s"] > rule:
+            return (
+                f"{h['dir']} has no long-forward rule, and its {lf['where']} forward of "
+                f"{lf['longest_s']:.2f} s is over the rule's {rule:g} s"
+            )
+        if end_rule and not h["end_state"]["rule"] and h["end_state"]["ended_hot"]:
+            return (
+                f"{h['dir']} has no end-state rule, and {h['end_state']['ended_hot']} of its "
+                "counted units ended with the thermal state not nominal"
+            )
+    return None
 
 
 def identity_problem(
@@ -1521,6 +1751,11 @@ def run_heads(t4: Path, settings: dict[str, Any], out_dir: Path) -> dict[str, An
         "python": settings["request"].get("python"),
         "torch": settings["request"].get("torch"),
         "chip": settings.get("chip"),
+        # The run's long-forward rule (None before it); ``reduce`` turns it into
+        # ``long_forward`` with the directory's longest counted forward.
+        "long_forward_s": settings["request"].get("long_forward_s"),
+        # The run's end-state rule (None before it); ``reduce`` turns it into ``end_state``.
+        "end_state_by_post_check": settings["request"].get("end_state_by_post_check"),
     }
 
 
@@ -1542,6 +1777,24 @@ def reduce(
             f"{msl_identity} does not hold an MSL-identity record (a JSON object)"
         )
     heads = [run_heads(d, s, out_dir) for d, s in runs]
+    for h in heads:
+        mine = [p["long_forward"] for p in per if p["checkpoint"] in h["checkpoints"]]
+        top = max(mine, key=operator.itemgetter("longest_s"), default=None)
+        h["long_forward"] = {
+            "rule_s": h.pop("long_forward_s"),
+            "longest_s": top["longest_s"] if top else 0.0,
+            "where": top["where"] if top else None,
+            "timed_only": any(lf["timed_only"] for lf in mine),
+            "cooldowns": sum(t["cooldowns"] for lf in mine for t in lf["triggered"]),
+        }
+        h["end_state"] = {
+            "rule": bool(h.pop("end_state_by_post_check")),
+            "ended_hot": sum(
+                len(p["ended_hot"]) for p in per if p["checkpoint"] in h["checkpoints"]
+            ),
+        }
+    if len(heads) > 1 and (problem := rule_problem(heads)):
+        raise ValueError(problem)
     probe = heads[0]["probe"]
     distinct = sorted({h["helion_head"] for h in heads})
     # The tuned kernels of the directories measured before the last directory's head.
@@ -1598,6 +1851,9 @@ def reduce(
             "decode_clocks": {p["checkpoint"]: p["decode_clocks"] for p in per},
             # The engines' decode tokens against stock Transformers' (``decode_tokens``).
             "decode_tokens": {p["checkpoint"]: p["decode_tokens"] for p in per},
+            # Each checkpoint's longest counted prefill or verify forward and where the
+            # long-forward rule ran cooldowns (``long_forwards``).
+            "long_forward": {p["checkpoint"]: p["long_forward"] for p in per},
             # Reference engines below stock Transformers, to be looked at (``below_stock``).
             "below_stock": [
                 {

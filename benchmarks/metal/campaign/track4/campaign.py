@@ -26,26 +26,28 @@ before each decode mode, before the verify sizes together and before prefill
 every engine's measurements start on a cool GPU; the run's probe (``probe.py``, once
 per run, before the gates) gives the P-state a fixed load reaches on a cooled GPU.  While the
 engine runs, a monitor (``monitor.Monitor``) reads foreign CPU every two seconds and the GPU's
-performance state every half second.  A timing unit is spoiled when it started before both gates
-cleared; when a measurement's cooldown gave up after ``COOL_CAP_S`` (the engine then stops), or
-a prefill measurement's first second of timed repetitions averaged more than ``PROBE_MARGIN``
-P-states below the run's probe; when a reading during one of its timed repetitions or the first
-one after it (the spans the engine records for each measurement; every reading of the unit when
-a measurement has none), or the reading right after the unit, showed a foreign process above the
-gate's per-process limit or all of them above its total (or could not tell); or when the thermal
-state was not nominal at its end.  A spoiled unit runs again (up to ``EXTRA_ATTEMPTS`` times)
-and never counts.  What the engine does outside its timed repetitions (loading the model,
-compiling, warming up, filling a cache) is not timed: a reading taken then counts only when it
-is the first after a timed span, whose end ``ps``'s decaying average still covers, unless a
-measurement has no spans, when every reading during the unit counts.  Each timing unit's record
-keeps the monitor's readings, and every unit's record its diagnostics: its place in the round,
-the thermal state at its start and end, the GPU's state before it, the paging over its prefill
-repetitions, and per measurement its cooldown, the GPU's P-state and power over its first
-second, its mean performance state, power and time under a thermal cap, and the largest foreign
-CPU use.
-``settings.json`` records the request (commit, tree, checkpoints, rounds, repetitions, the
-foreign-CPU limits, Python, torch, the Mac, the pins); a resumption must ask for the same.
-"""
+performance state every half second. Within prefill and verify a timed forward after a forward
+longer than ``pins.LONG_FORWARD_S`` waits for the cooldown again (``engines.Pacing``). A timing
+unit is spoiled when it started before both gates cleared; when a measurement's cooldown (a
+block's or a long-forward one) gave up after ``COOL_CAP_S`` (the engine then stops), or a prefill
+measurement's first second of timed repetitions, or of a repetition a long-forward cooldown
+preceded, averaged more than ``PROBE_MARGIN`` P-states below the run's probe; when a reading
+during one of its timed repetitions or the first one after it (the spans the engine records for
+each measurement; every reading of the unit when a measurement has none), or the reading right
+after the unit, showed a foreign process above the gate's per-process limit or all of them above
+its total (or could not tell); or when the thermal state was not nominal at its end, unless every
+timed prefill repetition started within ``PROBE_MARGIN`` of the probe (``post_checked``). A
+spoiled unit runs again (up to ``EXTRA_ATTEMPTS`` times) and never counts. What the engine does
+outside its timed repetitions (loading the model, compiling, warming up, filling a cache) is not
+timed: a reading taken then counts only when it is the first after a timed span, whose end
+``ps``'s decaying average still covers, unless a measurement has no spans, when every reading
+during the unit counts. Each timing unit's record keeps the monitor's readings, and every unit's
+record its diagnostics: its place in the round, the thermal state at its start and end, the GPU's
+state before it, the paging over its prefill repetitions, and per measurement its cooldown, the
+GPU's P-state and power over its first second, its mean performance state, power and time under a
+thermal cap, and the largest foreign CPU use. ``settings.json`` records the request (commit, tree,
+checkpoints, rounds, repetitions, the foreign-CPU limits, Python, torch, the Mac, the pins); a
+resumption must ask for the same."""
 
 from __future__ import annotations
 
@@ -77,7 +79,8 @@ DONE_MARKER = ".track4_done"
 LOCK = "supervisor.lock"
 EXTRA_ATTEMPTS = 4
 TUNE_TIMEOUT_S = 4 * 3600
-# A timing unit runs up to four cooldowns of up to COOL_CAP_S before its work.
+# A timing unit runs up to four block cooldowns of up to COOL_CAP_S before its work, and the
+# long-forward rule more (``unit_timeout``); the other phases (but tune) run none.
 UNIT_TIMEOUT_S = 3600
 GATE_CAP_S = 240.0
 # Before each timed measurement the GPU must have been idle this long (engines.Cooldown), waiting
@@ -126,6 +129,12 @@ def request(
         # forward once untimed, the cache rolled back).  The report's method text follows them.
         "decode_warm": pins.DECODE_WARM,
         "verify_warm": True,
+        # The long-forward rule: a timed prefill or verify forward after a forward longer than
+        # this waits for the cooldown again (``engines.Pacing``).
+        "long_forward_s": pins.LONG_FORWARD_S,
+        # A timing unit that ends with the thermal state not nominal is not spoiled when every
+        # timed prefill repetition passed the post-check (``post_checked``).
+        "end_state_by_post_check": True,
         "python": platform.python_version(),
         "torch": importlib.metadata.version("torch"),
         "machine_id": machine_id(),
@@ -451,8 +460,34 @@ def diagnostics(
                 **monitor.window(mon, ss),
                 "cooldown": measurements[label].get("cooldown"),
                 **start_of(mon, ss),
+                # A prefill's timed repetitions, each its own first second's P-state (a
+                # non-nominal end state is judged by them: ``post_checked``).
+                "rep_starts": [start_of(mon, [s])["start_pstate"] for s in ss]
+                if label.startswith("pp")
+                else [],
+                # Each timed repetition a long-forward cooldown preceded: its own first second's
+                # P-state, which the prefill post-check judges too.
+                "paced_starts": [
+                    start_of(mon, [ss[i]])["start_pstate"]
+                    for i in (measurements[label].get("long_forward") or {}).get(
+                        "paced"
+                    )
+                    or []
+                ],
             }
             for label, ss in spans.items()
+        },
+        # The measurements the long-forward rule acted on: cooldowns it ran, or (llama-bench)
+        # a long forward it could not follow with one.
+        "long_forward": {
+            label: {
+                "longest_s": lf["longest_s"],
+                "cooldowns": len(lf["cooldowns"]),
+                "paced": lf["paced"],
+                "uncooled": bool(lf.get("uncooled")),
+            }
+            for label, m in measurements.items()
+            if (lf := m.get("long_forward")) and (lf["cooldowns"] or lf.get("uncooled"))
         },
         # Measurements whose cooldown gave up (the engine then stops): the unit is spoiled.
         "cooldowns_gave_up": sorted(
@@ -534,7 +569,11 @@ def run_unit(
             # fails leaves no launch behind.
             append_event(out, {**u, "action": "launched", "t": started})
             rc: int | str = proc.wait(
-                timeout=TUNE_TIMEOUT_S if u["phase"] == "tune" else UNIT_TIMEOUT_S
+                timeout=TUNE_TIMEOUT_S
+                if u["phase"] == "tune"
+                else unit_timeout(reps)
+                if u["phase"] == "time"
+                else UNIT_TIMEOUT_S
             )
         except subprocess.TimeoutExpired:
             rc = "timed-out"
@@ -578,6 +617,13 @@ def run_unit(
         "probe": probe,
     }
     rec["spoiled"] = u["phase"] == "time" and spoiled(gates, after, mon, diag, probe)
+    # A timing unit that ended with the thermal state not nominal and is not spoiled for it:
+    # every timed prefill repetition passed the post-check (``post_checked``).
+    rec["end_state_waived"] = (
+        u["phase"] == "time"
+        and after["thermal"] != "nominal"
+        and post_checked(diag, probe_pstate(probe))
+    )
     return rec
 
 
@@ -633,27 +679,30 @@ def spoiled(
 ) -> bool:
     """Whether a timing unit ran outside the gates: a measurement started before the GPU had
     been idle for ``COOL_S`` (the cooldown gives up after ``COOL_CAP_S``), a prefill
-    measurement's first second of timed repetitions averaged more than ``PROBE_MARGIN``
-    P-states below the run's kept probe, the unit started before the thermal state was
+    measurement's first second of timed repetitions, or the first second of a timed repetition
+    a long-forward cooldown preceded, averaged more than ``PROBE_MARGIN`` P-states below the
+    run's kept probe, the unit started before the thermal state was
     nominal or the CPU quiet (those give up after ``GATE_CAP_S``), had a reading with a
     foreign process flagged (a failed reading counts as flagged) during one of its timed
     repetitions or first after one (during the whole unit when a measurement has no spans) or
-    right after the unit, or ended with the thermal state not nominal."""
+    right after the unit, or ended with the thermal state not nominal, unless every timed
+    prefill repetition passed the post-check (``post_checked``)."""
     windows = diag["measurements"]
+    level = probe_pstate(probe)
     during = (
         any(w["foreign_flag"] for w in windows.values())
         if windows and not diag.get("unspanned")
         else mon["flag"]
     )
-    level = None if not probe or probe.get("error") else probe.get("pstate_first_s")
     # The post-check judges prefill measurements alone: like the probe they keep the GPU
     # busy, where a decode's P-state also follows its load (a host sync every step).
     hot = bool(diag.get("cooldowns_gave_up")) or any(
         level is not None
         and label.startswith("pp")
-        and w.get("start_pstate") is not None
-        and w["start_pstate"] < level - PROBE_MARGIN
+        and p is not None
+        and p < level - PROBE_MARGIN
         for label, w in windows.items()
+        for p in (w.get("start_pstate"), *(w.get("paced_starts") or []))
     )
     return bool(
         hot
@@ -661,7 +710,44 @@ def spoiled(
         or not gates["foreign"].get("quiet")
         or during
         or after["foreign"].get("flag", True)
-        or after["thermal"] != "nominal"
+        or (after["thermal"] != "nominal" and not post_checked(diag, level))
+    )
+
+
+def unit_timeout(reps: int) -> float:
+    """A timing unit's bound: ``UNIT_TIMEOUT_S`` and, for the long-forward rule's cooldowns
+    (``engines.Pacing``), up to ``COOL_CAP_S`` each for two per timed verify repetition (before
+    its untimed forward and before its timed one) and one per timed prefill repetition."""
+    verify = sum(m["phase"] == "verify" for m in pins.MEASUREMENTS)
+    prefill = sum(m["phase"] == "prefill" for m in pins.MEASUREMENTS)
+    return UNIT_TIMEOUT_S + reps * (2 * verify + prefill) * COOL_CAP_S
+
+
+def probe_pstate(probe: dict[str, Any] | None) -> float | None:
+    """The P-state of the run's kept probe (``probe_level``), or None (no probe, or one in
+    error): the post-check then judges nothing."""
+    return None if not probe or probe.get("error") else probe.get("pstate_first_s")
+
+
+def post_checked(diag: dict[str, Any], level: float | None) -> bool:
+    """Whether every timed prefill repetition of a unit passed the post-check: with a kept
+    probe (``level``), each repetition's own first second (``rep_starts``) averaged no more than
+    ``PROBE_MARGIN`` P-states below it, and every prefill measurement recorded its spans.  Such a
+    unit's every timed prefill repetition started at full clocks, so a non-nominal end state
+    after them (a slow engine's own load, which a user's single cold prompt also produces) does
+    not spoil it."""
+    if level is None or any(
+        label.startswith("pp") for label in diag.get("unspanned") or []
+    ):
+        return False
+    starts = [
+        p
+        for label, w in diag["measurements"].items()
+        if label.startswith("pp")
+        for p in w.get("rep_starts") or []
+    ]
+    return bool(starts) and all(
+        p is not None and p >= level - PROBE_MARGIN for p in starts
     )
 
 

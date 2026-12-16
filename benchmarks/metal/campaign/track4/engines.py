@@ -289,6 +289,8 @@ class Transformers:
         self.c = checkpoint
         # Per decode, a function reading back its first greedy tokens (``decoded``).
         self.decoded: list[Callable[[], list[int]]] = []
+        # The long-forward rule of the measurement running (``measure``; None outside one).
+        self.pacing: Pacing | None = None
         root = pins.checkpoint_dir(checkpoint)
         assert root is not None, f"{checkpoint.repo} is not downloaded"
         t0 = time.time()
@@ -374,11 +376,14 @@ class Transformers:
         torch = self.torch
         x = torch.tensor([ids], device="mps")
         with torch.inference_mode():
+            before_timed(self.pacing)
             self.sync()
             t0 = time.perf_counter()
             self.model(x, use_cache=True, logits_to_keep=1)
             self.sync()
-            return time.perf_counter() - t0
+            elapsed = time.perf_counter() - t0
+        forward_took(self.pacing, elapsed)
+        return elapsed
 
     def decode(self, ids: list[int], depth: int, steps: int) -> float:
         torch = self.torch
@@ -421,6 +426,7 @@ class Transformers:
         with torch.inference_mode():
             cache = None
             for start in range(0, depth, FILL_CHUNK):
+                t0 = time.perf_counter()
                 out = self.model(
                     torch.tensor(
                         [ids[start : min(start + FILL_CHUNK, depth)]], device="mps"
@@ -430,14 +436,24 @@ class Transformers:
                     logits_to_keep=1,
                 )
                 cache = self._cache_of(out)
+                self.sync()
+                forward_took(self.pacing, time.perf_counter() - t0)
             x = torch.tensor([ids[depth : depth + tokens]], device="mps")
             filled = copy.deepcopy(cache)
+            # After a long fill the cooldown comes before the untimed forward, so the timed one
+            # still follows it warm; a second only if the untimed forward was long itself.
+            before_timed(self.pacing)
+            t0 = time.perf_counter()
             self.model(x, past_key_values=cache, use_cache=True, logits_to_keep=1)
             self.sync()
+            forward_took(self.pacing, time.perf_counter() - t0)
+            before_timed(self.pacing)
             t0 = time.perf_counter()
             self.model(x, past_key_values=filled, use_cache=True, logits_to_keep=1)
             self.sync()
-            return time.perf_counter() - t0
+            elapsed = time.perf_counter() - t0
+        forward_took(self.pacing, elapsed)
+        return elapsed
 
     def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
         """``generate``'s time for ``steps`` new tokens (greedy, end-of-sequence ignored) after
@@ -875,6 +891,8 @@ class MlxLm:
         self.mx, self.make_cache = mx, make_prompt_cache
         # Per decode, a function reading back its first greedy tokens (``decoded``).
         self.decoded: list[Callable[[], list[int]]] = []
+        # The long-forward rule of the measurement running (``measure``; None outside one).
+        self.pacing: Pacing | None = None
         root = pins.checkpoint_dir(checkpoint)
         assert root is not None, f"{checkpoint.repo} is not downloaded"
         t0 = time.time()
@@ -891,19 +909,25 @@ class MlxLm:
         done = 0
         while done < len(ids):
             n = min(FILL_CHUNK, len(ids) - done)
+            t0 = time.perf_counter()
             self.model(mx.array(ids[done : done + n])[None], cache=cache)
             mx.eval([c.state for c in cache])
+            forward_took(self.pacing, time.perf_counter() - t0)
             done += n
             mx.clear_cache()
 
     def prefill(self, ids: list[int]) -> float:
         mx = self.mx
         cache = self.make_cache(self.model)
+        before_timed(self.pacing)
         t0 = time.perf_counter()
         self._fill(ids[:-1], cache)
+        t1 = time.perf_counter()
         logits = self.model(mx.array(ids[-1:])[None], cache=cache)[:, -1, :]
         mx.eval(logits)
-        return time.perf_counter() - t0
+        end = time.perf_counter()
+        forward_took(self.pacing, end - t1)
+        return end - t0
 
     @staticmethod
     def arrays_state(c: object) -> tuple[object, object, object]:
@@ -929,17 +953,25 @@ class MlxLm:
         # trimmed, as mlx-lm's speculative decoding trims it, other layers' state restored.
         # No buffer-cache flush between them, so the timed forward starts warm.
         saved = [None if c.is_trimmable() else self.arrays_state(c) for c in cache]
+        # After a long fill the cooldown comes before the untimed forward, so the timed one
+        # still follows it warm; a second only if the untimed forward was long itself.
+        before_timed(self.pacing)
+        t0 = time.perf_counter()
         mx.eval(self.model(x, cache=cache)[:, -1, :])
+        forward_took(self.pacing, time.perf_counter() - t0)
         for c, state in zip(cache, saved, strict=True):
             if state is None:
                 c.trim(tokens)
             else:
                 c.state = state
         mx.eval(x)
+        before_timed(self.pacing)
         t0 = time.perf_counter()
         logits = self.model(x, cache=cache)[:, -1, :]
         mx.eval(logits)
-        return time.perf_counter() - t0
+        elapsed = time.perf_counter() - t0
+        forward_took(self.pacing, elapsed)
+        return elapsed
 
     def decode(self, ids: list[int], depth: int, steps: int) -> float:
         mx = self.mx
@@ -1075,6 +1107,77 @@ class Cooldown:
         return monitor.wait_gpu_idle(self.gpu, self.need_s, self.cap_s)
 
 
+class CooldownGaveUp(Exception):
+    """A cooldown inside a measurement (``Pacing``) that gave up: the measurements end, and the
+    unit is spoiled (``record``: what the wait recorded)."""
+
+    def __init__(self, record: dict[str, Any]) -> None:
+        super().__init__(f"the cooldown gave up: {record}")
+        self.record = record
+
+
+class Pacing:
+    """The long-forward rule (``pins.LONG_FORWARD_S``) over one block of prefill or verify
+    measurements (one cooldown precedes the block: ``blocks``): every forward reports its time
+    (``forward``), and at a timed repetition's pace points (``before_timed``: before a verify's
+    untimed forward, after its cache fill, and before the timed forward) the cooldown (``cool``)
+    runs again when a forward longer than the rule's seconds ran since the last cooldown, so that
+    no timed forward starts on a GPU a long forward of its own engine just heated.  The untimed
+    repetitions report their forwards but wait at none (``timed`` False).  A measurement's
+    ``record`` (from its ``begin``) holds its longest forward, each cooldown and the timed
+    repetitions (from 0) one preceded (``paced``); a long forward still waiting for its cooldown
+    carries over to the block's next measurement."""
+
+    def __init__(self, cool: Callable[[], dict[str, Any] | None] | None) -> None:
+        self.cool = cool
+        self.timed = False
+        self.rep = 0
+        self.pending = False
+        self.begin()
+
+    def begin(self) -> None:
+        """Start a measurement's record."""
+        self.longest = 0.0
+        self.cooldowns: list[dict[str, Any]] = []
+        self.paced: list[int] = []
+
+    def forward(self, seconds: float) -> None:
+        self.longest = max(self.longest, seconds)
+        self.pending = self.pending or seconds > pins.LONG_FORWARD_S
+
+    def before_timed(self) -> None:
+        if not (self.timed and self.pending):
+            return
+        self.pending = False
+        cooled = self.cool() if self.cool is not None else None
+        if cooled is None:
+            return
+        self.cooldowns.append(cooled)
+        self.paced.append(self.rep)
+        if not cooled["cooled"]:
+            raise CooldownGaveUp(cooled)
+
+    def record(self) -> dict[str, Any]:
+        return {
+            "threshold_s": pins.LONG_FORWARD_S,
+            "longest_s": self.longest,
+            "cooldowns": self.cooldowns,
+            "paced": self.paced,
+        }
+
+
+def before_timed(pacing: Pacing | None) -> None:
+    """``Pacing.before_timed`` inside a measurement; nothing outside one."""
+    if pacing is not None:
+        pacing.before_timed()
+
+
+def forward_took(pacing: Pacing | None, seconds: float) -> None:
+    """``Pacing.forward`` inside a measurement; nothing outside one."""
+    if pacing is not None:
+        pacing.forward(seconds)
+
+
 def llama_bench(
     checkpoint: pins.Checkpoint,
     reps: int,
@@ -1129,6 +1232,17 @@ def llama_bench(
                 "spans": spans,
                 "cooldown": cooled,
             }
+            if block[0]["phase"] != "decode":
+                # llama-bench runs its repetitions back to back: no cooldown can follow a long
+                # forward, so a timed one over the rule's seconds leaves its timed forwards
+                # uncooled (its untimed warm-up and cache fill are not observable).
+                summary["long_forward"] = {
+                    "threshold_s": pins.LONG_FORWARD_S,
+                    "longest_s": max(seconds),
+                    "cooldowns": [],
+                    "paced": [],
+                    "uncooled": max(seconds) > pins.LONG_FORWARD_S,
+                }
             if label.startswith("tg"):
                 for mode in pins.MODES:
                     out["measurements"][f"{label}|{mode}"] = summary
@@ -1594,17 +1708,25 @@ def check(
 
 # --------------------------------------------------------------------------------- phases
 def timed_reps(
-    run: Callable[[], float], reps: int, tokens: int, warm: int = 1
+    run: Callable[[], float],
+    reps: int,
+    tokens: int,
+    warm: int = 1,
+    pacing: Pacing | None = None,
 ) -> dict[str, Any]:
     """``warm`` untimed repetitions (compiles, conditions the GPU), then ``reps`` timed ones,
-    back to back.  The summary's ``spans`` are the timed parts' wall-clock spans (a
-    repetition's time is taken at its end, after any untimed fill: the span is the time it
-    returns, back to when it returns minus that time), which the driver's monitor describes the
-    machine over."""
+    back to back but for ``pacing``'s cooldowns (``Pacing``: which repetitions are timed).  The
+    summary's ``spans`` are the timed parts' wall-clock spans (a repetition's time is taken at
+    its end, after any untimed fill: the span is the time it returns, back to when it returns
+    minus that time), which the driver's monitor describes the machine over."""
+    if pacing is not None:
+        pacing.timed = False
     for _ in range(warm):
         run()
     seconds, spans = [], []
-    for _ in range(reps):
+    for i in range(reps):
+        if pacing is not None:
+            pacing.timed, pacing.rep = True, i
         s = run()
         end = time.time()
         seconds.append(s)
@@ -1620,10 +1742,12 @@ def measure(
 ) -> dict[str, Any]:
     """Every measurement and mode in turn (``timed_reps``), a cooldown (``cool``; its record in
     each measurement's ``cooldown``) before each decode mode, before the verify sizes together
-    and before prefill, as llama-bench's invocations run them (``blocks``).  Each decode mode
-    runs ``pins.DECODE_WARM`` untimed repetitions before its timed ones, the others one.  A
-    measurement's untimed fill is part of it, after the cooldown.  A cooldown that gave up ends
-    the measurements: the unit is spoiled anyway (its record holds that cooldown alone)."""
+    and before prefill, as llama-bench's invocations run them (``blocks``), and within a prefill
+    or verify measurement before a timed forward that follows a long one (``Pacing``; its record
+    in the measurement's ``long_forward``).  Each decode mode runs ``pins.DECODE_WARM`` untimed
+    repetitions before its timed ones, the others one.  A measurement's untimed fill is part of
+    it, after the cooldown.  A cooldown that gave up ends the measurements: the unit is spoiled
+    anyway (its record holds that cooldown alone)."""
     runs: list[list[tuple[str, Callable[[], float], int, int]]] = []
     for block in blocks():
         m = block[0]
@@ -1670,9 +1794,30 @@ def measure(
         if cooled is not None and not cooled["cooled"]:
             out[run_block[0][0]] = {"cooldown": cooled}
             break
+        # Prefill and verify follow the long-forward rule (``Pacing``, one per block); decode
+        # does not.
+        pacing = None if run_block[0][0] in decode_labels else Pacing(cool)
         for label, run, tokens, warm in run_block:
             engine.decoded.clear()
-            out[label] = {**timed_reps(run, reps, tokens, warm), "cooldown": cooled}
+            if pacing is not None:
+                pacing.begin()
+            engine.pacing = pacing
+            try:
+                out[label] = {
+                    **timed_reps(run, reps, tokens, warm, pacing),
+                    "cooldown": cooled,
+                }
+            except CooldownGaveUp as gave_up:
+                assert pacing is not None
+                out[label] = {
+                    "cooldown": gave_up.record,
+                    "long_forward": pacing.record(),
+                }
+                return out
+            finally:
+                engine.pacing = None
+            if pacing is not None:
+                out[label]["long_forward"] = pacing.record()
             if label in decode_labels:
                 # Each timed decode's first greedy tokens (``pins.DECODE_TOKENS_KEPT``), read
                 # back after the repetitions, so no timed span holds the readback.
