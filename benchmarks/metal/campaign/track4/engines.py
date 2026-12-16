@@ -455,6 +455,48 @@ class Transformers:
         forward_took(self.pacing, elapsed)
         return elapsed
 
+    def verify_cooled(
+        self,
+        ids: list[int],
+        depth: int,
+        sizes: list[int],
+        reps: int,
+        cool: Callable[[], dict[str, Any] | None] | None,
+    ) -> dict[str, Any]:
+        """The verify sizes timed cooled (``verify_block``): the cache filled once with
+        ``depth`` tokens, as ``decode`` fills it, each size's forward once untimed on a copy of
+        it, then ``cool``, then one untimed forward of the first size, then every size's
+        ``reps`` timed forwards back to back, each on a fresh copy of the filled cache."""
+        torch = self.torch
+        with torch.inference_mode():
+            cache = None
+            for start in range(0, depth, FILL_CHUNK):
+                out = self.model(
+                    torch.tensor(
+                        [ids[start : min(start + FILL_CHUNK, depth)]], device="mps"
+                    ),
+                    past_key_values=cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                cache = self._cache_of(out)
+            xs = {
+                n: torch.tensor([ids[depth : depth + n]], device="mps") for n in sizes
+            }
+
+            def prepare(n: int) -> object:
+                filled = copy.deepcopy(cache)
+                self.sync()
+                return filled
+
+            def run(n: int, filled: object) -> None:
+                self.model(
+                    xs[n], past_key_values=filled, use_cache=True, logits_to_keep=1
+                )
+                self.sync()
+
+            return verify_block(prepare, run, None, sizes, reps, cool)
+
     def own_decode(self, ids: list[int], depth: int, steps: int) -> float:
         """``generate``'s time for ``steps`` new tokens (greedy, end-of-sequence ignored) after
         ``depth`` tokens in the cache, filled untimed, as ``decode`` fills it: the prompt is
@@ -930,7 +972,7 @@ class MlxLm:
         return end - t0
 
     @staticmethod
-    def arrays_state(c: object) -> tuple[object, object, object]:
+    def arrays_state(c: object) -> tuple[list[Any], object, object]:
         """A saved copy of an ArraysCache's state (Qwen3.5's gated delta net), whose arrays the
         layers replace rather than write into.  Any other cache that cannot be trimmed (a
         RotatingKVCache past its window) writes into its arrays: no rollback, so refused."""
@@ -972,6 +1014,42 @@ class MlxLm:
         elapsed = time.perf_counter() - t0
         forward_took(self.pacing, elapsed)
         return elapsed
+
+    def verify_cooled(
+        self,
+        ids: list[int],
+        depth: int,
+        sizes: list[int],
+        reps: int,
+        cool: Callable[[], dict[str, Any] | None] | None,
+    ) -> dict[str, Any]:
+        """The verify sizes timed cooled (``verify_block``): the cache filled once with
+        ``depth`` tokens, each size's forward once untimed, then ``cool``, then one untimed
+        forward of the first size, then every size's ``reps`` timed forwards back to back, the
+        cache rolled back to ``depth`` after each forward, untimed (a KV cache trimmed, other
+        layers' state restored, as ``verify``)."""
+        mx = self.mx
+        cache = self.make_cache(self.model)
+        self._fill(ids[:depth], cache)
+        xs = {n: mx.array(ids[depth : depth + n])[None] for n in sizes}
+        mx.eval(list(xs.values()))
+        saved = [None if c.is_trimmable() else self.arrays_state(c) for c in cache]
+        model = self.model
+
+        def run(n: int, _: object) -> None:
+            mx.eval(model(xs[n], cache=cache)[:, -1, :])
+
+        def rollback(n: int) -> None:
+            # A KV cache trimmed; an ArraysCache given a fresh list of its saved arrays (its
+            # layers replace the list's items, so a list put back once would be advanced by
+            # the next forward and never restore depth again).
+            for c, state in zip(cache, saved, strict=True):
+                if state is None:
+                    c.trim(n)
+                else:
+                    c.state = (list(state[0]), state[1], state[2])
+
+        return verify_block(None, run, rollback, sizes, reps, cool)
 
     def decode(self, ids: list[int], depth: int, steps: int) -> float:
         mx = self.mx
@@ -1182,6 +1260,7 @@ def llama_bench(
     checkpoint: pins.Checkpoint,
     reps: int,
     cool: Callable[[], dict[str, Any] | None] | None = None,
+    verify_only: bool = False,
 ) -> dict[str, Any]:
     """llama-bench's tests on the GGUF file, ``reps`` repetitions each after its warm-up run: one
     invocation per block of ``blocks()`` (decode; the verify sizes together; prefill), in
@@ -1190,14 +1269,17 @@ def llama_bench(
     the same invocation, and keeps its last ``reps`` (``-r`` of their sum).  A cooldown that gave
     up ends the measurements: the unit is spoiled anyway (its record holds that cooldown alone).
     Its decode is its own loop, so it stands for both modes.  Each test's ``spans`` are its kept
-    repetitions' wall-clock spans (``run_jsonl``)."""
+    repetitions' wall-clock spans (``run_jsonl``).  ``verify_only``: the verify block alone (a
+    verify-only run; llama-bench restores the filled state for each repetition, so its timed
+    forwards follow no fill of their own but the first's)."""
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None, f"{checkpoint.repo} is not downloaded"
     model = str(root / checkpoint.gguf_file)
     binary = str(pins.llama_cpp_dir() / "llama-bench")
     common = [binary, "-m", model, *pins.LLAMA_CPP["bench_args"]]
     runs = []
-    for block in blocks():
+    chosen = [b for b in blocks() if not verify_only or b[0]["phase"] == "verify"]
+    for block in chosen:
         m = block[0]
         decode = m["phase"] == "decode"
         sizes = ",".join(str(b["tokens"]) for b in block)
@@ -1217,7 +1299,7 @@ def llama_bench(
             ]
         )
     out: dict[str, Any] = {"commands": runs, "measurements": {}}
-    for block, cmd in zip(blocks(), runs, strict=True):
+    for block, cmd in zip(chosen, runs, strict=True):
         cooled = cool() if cool is not None else None
         if cooled is not None and not cooled["cooled"]:
             out["measurements"][key(block[0], pins.MODES[0])] = {"cooldown": cooled}
@@ -1707,6 +1789,54 @@ def check(
 
 
 # --------------------------------------------------------------------------------- phases
+def verify_block(
+    prepare: Callable[[int], object] | None,
+    run: Callable[[int, object], None],
+    rollback: Callable[[int], None] | None,
+    sizes: list[int],
+    reps: int,
+    cool: Callable[[], dict[str, Any] | None] | None,
+) -> dict[str, Any]:
+    """The verify sizes timed cooled, as a verify-only run (``--verify-only``) times them: each
+    size's forward once untimed, then the cooldown, then one untimed forward of the first size
+    (it brings the GPU's clock up from idle at the cost of a short forward's heat), then every
+    size's ``reps`` timed forwards back to back in ``sizes``' order, so that no timed forward
+    runs on the heat of its engine's cache fill or untimed forwards.  Each forward:
+    ``prepare(n)`` makes its cache (Transformers: a copy of the filled cache, synchronized;
+    None: no preparation), ``run(n, cache)`` runs it and waits for its result, the only timed
+    part, and ``rollback(n)`` returns the cache to its filled depth (mlx-lm; None: nothing to
+    undo).  Returns the cooldown's record and, unless it gave up, per size the timed seconds
+    and their wall-clock spans."""
+
+    def untimed(n: int) -> None:
+        run(n, prepare(n) if prepare is not None else None)
+        if rollback is not None:
+            rollback(n)
+
+    for n in sizes:
+        untimed(n)
+    cooled = cool() if cool is not None else None
+    if cooled is not None and not cooled["cooled"]:
+        return {"cooldown": cooled}
+    untimed(sizes[0])
+    out: dict[int, dict[str, list[Any]]] = {}
+    for n in sizes:
+        seconds: list[float] = []
+        spans: list[list[float]] = []
+        for _ in range(reps):
+            cache = prepare(n) if prepare is not None else None
+            t0 = time.perf_counter()
+            run(n, cache)
+            s = time.perf_counter() - t0
+            end = time.time()
+            if rollback is not None:
+                rollback(n)
+            seconds.append(s)
+            spans.append([end - s, end])
+        out[n] = {"seconds": seconds, "spans": spans}
+    return {"cooldown": cooled, "sizes": out}
+
+
 def timed_reps(
     run: Callable[[], float],
     reps: int,
@@ -1732,6 +1862,35 @@ def timed_reps(
         seconds.append(s)
         spans.append([end - s, end])
     return {**summarize_reps(seconds, tokens), "spans": spans}
+
+
+def measure_verify_cooled(
+    engine: Transformers | MlxLm,
+    ids: list[int],
+    reps: int,
+    cool: Callable[[], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """A verify-only run's measurements (``--verify-only``): the verify sizes alone, timed
+    cooled (``verify_block``), each in the same record form as ``measure``'s, with
+    ``verify_cooled`` set.  A cooldown that gave up ends them, its record in the first size's
+    ``cooldown``."""
+    (block,) = [b for b in blocks() if b[0]["phase"] == "verify"]
+    depths = {b["depth"] for b in block}
+    assert len(depths) == 1, "the verify sizes share one cache depth"
+    got = engine.verify_cooled(
+        ids, depths.pop(), [b["tokens"] for b in block], reps, cool
+    )
+    if "sizes" not in got:
+        return {key(block[0]): {"cooldown": got["cooldown"]}}
+    return {
+        key(b): {
+            **summarize_reps(got["sizes"][b["tokens"]]["seconds"], b["tokens"]),
+            "spans": got["sizes"][b["tokens"]]["spans"],
+            "cooldown": got["cooldown"],
+            "verify_cooled": True,
+        }
+        for b in block
+    }
 
 
 def measure(
@@ -1860,6 +2019,8 @@ def main(argv: list[str] | None = None) -> int:
     # The GPU cooldown before each timed measurement (Cooldown; 0: none).
     ap.add_argument("--cool-s", type=float, default=0.0)
     ap.add_argument("--cool-cap-s", type=float, default=300.0)
+    # A verify-only run's time phase: the verify sizes alone, timed cooled (``verify_block``).
+    ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--reference", type=Path)
     ap.add_argument("--dense", type=Path)
     args = ap.parse_args(argv)
@@ -1877,15 +2038,16 @@ def main(argv: list[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     side = args.out.with_suffix(".logprobs.npy")
     cool = Cooldown(args.cool_s, args.cool_cap_s) if args.phase == "time" else None
+    timing = measure_verify_cooled if args.verify_only else measure
     if (args.engine, args.phase) == ("llamacpp", "time"):
-        rec.update(llama_bench(c, args.reps, cool))
+        rec.update(llama_bench(c, args.reps, cool, verify_only=args.verify_only))
     elif (args.engine, args.phase) == ("llamacpp", "reference"):
         rec.update(llama_reference(c, args.text, args.out))
     elif args.engine == "mlxlm" and args.phase in ("time", "reference"):
         eng = MlxLm(c)
         rec["load_s"] = eng.load_s
         if args.phase == "time":
-            rec["measurements"] = measure(
+            rec["measurements"] = timing(
                 eng, text_ids(eng.encode, args.text, need), args.reps, cool
             )
         else:
@@ -1949,7 +2111,7 @@ def main(argv: list[str] | None = None) -> int:
             stand_in=eng.stand_in,
             completed=eng.completed,
         )
-        rec["measurements"] = measure(
+        rec["measurements"] = timing(
             eng, text_ids(eng.encode, args.text, need), args.reps, cool
         )
         # Not when the first cooldown gave up before any forward (the unit is spoiled).
@@ -1985,8 +2147,11 @@ def main(argv: list[str] | None = None) -> int:
                     eng.linear_inputs(),
                     float16_operands(c, str(eng.model.dtype)),
                 )
-            rec["measurements"] = measure(
-                eng, ids, 1 if args.phase == "tune" else args.reps, cool
+            # The tune phase runs every measurement once, verify-only run or not.
+            rec["measurements"] = (
+                measure(eng, ids, 1, cool)
+                if args.phase == "tune"
+                else timing(eng, ids, args.reps, cool)
             )
         after = cache_keys(cache_root)
         added = {

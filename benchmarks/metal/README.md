@@ -249,7 +249,9 @@ step reduce them into one summary instead of OUT/t4, with
 record the join cites). Each directory must have run on the campaign's
 machine with its Python and torch; its Helion commit may differ, and the
 report names each directory's (one directory alone must be at the
-campaign's commit):
+campaign's commit). `--t4-verify-run DIR` (repeatable) adds a verify-only
+run (`track4 run --verify-only`, under "Track 4" below) whose verify rows
+replace those of its checkpoints, checked the same way:
 
 ```bash
 python benchmarks/run_metal_campaign.py report ~/metal-campaign \
@@ -455,16 +457,26 @@ every engine (the report's figure):
   llama-bench warms up once per test on an empty cache, fills the prefix at
   its first repetition at a depth and saves the state, and restores it for
   every later repetition and test at that depth (b13311's llama-bench.cpp);
-  in the M5 Max smoke its first repetition at depth read 6-8 ms slower,
-  which the median of the default three repetitions leaves out. A
-  Transformers or mlx-lm timed verify forward follows its own cache fill and
-  untimed forward, which a slow engine's take long enough to run partly
-  under the thermal cap (stock Transformers' fill took 1-2 s on the M5 Max,
-  about 5 s on Qwen3.5-27B GGUF): that slows stock's verify alone and, within
-  a round, raises every engine's verify ratio over stock by the same factor,
-  leaving the comparison between engines as it is; where the long-forward
-  rule paces stock's fill but not a faster engine's, stock's verify runs
-  cooler, which lowers the other engines' speedups;
+  on the M5 Max its first repetition at depth read up to about 80 ms
+  slower, which the median of the default three repetitions mostly leaves
+  out. Timed warm, a Transformers or mlx-lm verify forward follows its own
+  cache fill and untimed forward, whose heat can leave it partly under the
+  thermal cap, unevenly across engines (stock Transformers' fill took 1-2 s
+  on the M5 Max, about 5 s on Qwen3.5-27B GGUF; mlx-lm's verify 4 ran
+  nearly all capped on the 4-bit checkpoints), and the long-forward rule
+  paces only fills longer than its seconds: the appendix lists each engine's
+  verify capped share. A verify-only run (`track4 run --verify-only`) times
+  verify without that heat: every engine but llama.cpp fills the cache
+  once, runs each size's forward once untimed, waits for the GPU cooldown,
+  runs one untimed forward of verify 1 (it brings the GPU's clock up from
+  idle), then times every size's forwards back to back in the same order,
+  each on a fresh copy of the filled cache (mlx-lm: the cache rolled back
+  after each); llama.cpp runs its verify tests after the cooldown, as
+  before, so its first verify 1 repetition still follows its fill. It
+  runs no checks: `track4 reduce DIR... --verify-run VDIR` takes its verify
+  rows over those of the same checkpoints in the run directories, which
+  keep their decode and prefill rows and checks (the appendix says which
+  rows came from where);
 - prefill of a 2048-token prompt into an empty cache, taken at each unit's
   first timed repetition (after the cooldown and the untimed repetition: the
   same position for every engine, llama-bench's first timed sample
@@ -749,7 +761,8 @@ kernels, text). The appendix gives each directory's checkpoints, Helion head,
 hub cache seed and GPU probe. Directories at different Helion heads join only
 with a record that the earlier directories' tuned kernels render the same MSL
 at every head (`--msl-identity FILE`, a JSON object with `heads` covering every
-directory's, `kernels` at least the earlier directories' tuned kernels, an
+directory's, `kernels` at least the tuned kernels of the earlier directories
+and of checkpoints a verify-only run re-timed at another head, an
 empty `differing`, `how` and `file`), which the appendix cites; a record given
 is checked whatever the heads. `run_metal_campaign.py report` keeps a summary
 that joins directories, never reducing over it, when OUT/t4 is among them and

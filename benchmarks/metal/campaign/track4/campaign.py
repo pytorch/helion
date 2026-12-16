@@ -116,10 +116,26 @@ def machine_id() -> str | None:
 
 
 def request(
-    head: str, tree: Path, checkpoints: list[str], rounds: int, reps: int
+    head: str,
+    tree: Path,
+    checkpoints: list[str],
+    rounds: int,
+    reps: int,
+    verify_only: bool = False,
+    head_note: str | None = None,
 ) -> dict[str, Any]:
-    """What a Track 4 directory measures; a resumption must ask for the same."""
+    """What a Track 4 directory measures; a resumption must ask for the same.  A verify-only
+    run (``verify_only``) times the verify sizes alone, cooled after its fill
+    (``engines.verify_block``), and runs no checks: a report takes its verify rows over
+    another run's of the same checkpoints (``reduction.reduce``'s ``verify_runs``).
+    ``head_note`` says how the Helion head was built when it is no branch's commit."""
+    extra: dict[str, Any] = {}
+    if verify_only:
+        extra["verify_only"] = True
+    if head_note:
+        extra["head_note"] = head_note
     return {
+        **extra,
         "helion_head": head,
         "helion_tree": str(tree),
         "checkpoints": checkpoints,
@@ -160,6 +176,15 @@ def engines_of(checkpoint: str) -> tuple[str, str, str]:
     """A checkpoint's timed engines, in round 1's order: Transformers + Helion, stock
     Transformers, and the engine whose format it is."""
     return ("helion", "stock", pins.CHECKPOINTS[checkpoint].reference)
+
+
+def units_of(
+    checkpoints: list[str], rounds: int, verify_only: bool
+) -> list[dict[str, Any]]:
+    """The units a run's driver runs: ``plan``'s, but a verify-only run's checks (it runs
+    none)."""
+    units = plan(checkpoints, rounds)
+    return [u for u in units if not verify_only or u["phase"] in ("tune", "time")]
 
 
 def plan(checkpoints: list[str], rounds: int) -> list[dict[str, Any]]:
@@ -465,6 +490,20 @@ def diagnostics(
                 "rep_starts": [start_of(mon, [s])["start_pstate"] for s in ss]
                 if label.startswith("pp")
                 else [],
+                # A verify measurement's timed forwards, each its GPU's mean P-state and
+                # seconds under a thermal cap over its own span (prorated GPU samples:
+                # estimates for forwards shorter than a sample).
+                "rep_states": [
+                    {
+                        "seconds": s[1] - s[0],
+                        "pstate": w["gpu_mean_pstate"],
+                        "capped_s": w["gpu_capped_s"],
+                    }
+                    for s in ss
+                    for w in [monitor.window(mon, [s])]
+                ]
+                if label.startswith("verify")
+                else [],
                 # Each timed repetition a long-forward cooldown preceded: its own first second's
                 # P-state, which the prefill post-check judges too.
                 "paced_starts": [
@@ -506,7 +545,12 @@ def diagnostics(
 
 
 def run_unit(
-    out: Path, u: dict[str, Any], text: Path, reps: int, pass_fds: tuple[int, ...]
+    out: Path,
+    u: dict[str, Any],
+    text: Path,
+    reps: int,
+    pass_fds: tuple[int, ...],
+    verify_only: bool = False,
 ) -> dict[str, Any]:
     """One unit in a fresh process, between the gates and under the monitor; returns its
     record."""
@@ -534,6 +578,8 @@ def run_unit(
     probe = None
     if u["phase"] == "time":
         cmd += ["--cool-s", str(COOL_S), "--cool-cap-s", str(COOL_CAP_S)]
+        if verify_only:
+            cmd += ["--verify-only"]
         # Before the gates, so their verdicts are fresh when the engine starts.
         probe = probe_level(out)
     gates = {
@@ -796,10 +842,11 @@ def campaign(
     reps: int,
     budget_s: float,
     pass_fds: tuple[int, ...],
+    verify_only: bool = False,
 ) -> None:
     text = text_file(out)
     deadline = time.time() + budget_s
-    units = plan(checkpoints, rounds)
+    units = units_of(checkpoints, rounds, verify_only)
     # Units in plan order; a spoiled timing unit is the next one again (up to its attempts).
     while todo := left_over(out, units):
         if time.time() >= deadline:
@@ -810,7 +857,7 @@ def campaign(
         previous = json.loads(path.read_text()) if path.exists() else None
         append_event(out, {**u, "action": "start", "t": time.time()})
         print(f"track4: {u['checkpoint']} {unit_name(u)}", flush=True)
-        rec = run_unit(out, u, text, reps, pass_fds)
+        rec = run_unit(out, u, text, reps, pass_fds, verify_only)
         rec["attempt"] = (previous or {}).get("attempt", -1) + 1
         if previous is not None:
             # Every earlier attempt in brief (a spoiled unit never counts, but its values and
@@ -848,10 +895,13 @@ def run(
     rounds: int = 3,
     reps: int = 3,
     budget_s: float = 24 * 3600,
+    verify_only: bool = False,
+    head_note: str | None = None,
 ) -> int:
     """Track 4 in ``out``, resumable: refused (2) when a pin is not met, when another
     request's run is there, or while another driver writes it; 0 when every unit has run
-    (the done marker), 3 when the wall budget left units for a later run."""
+    (the done marker), 3 when the wall budget left units for a later run.  ``verify_only``
+    and ``head_note``: ``request``'s."""
     names = checkpoints or list(pins.CHECKPOINTS)
     unknown = sorted(set(names) - set(pins.CHECKPOINTS))
     if unknown:
@@ -883,7 +933,7 @@ def run(
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, _stop_engine_and_exit)
     try:
-        wanted = request(head, tree, names, rounds, reps)
+        wanted = request(head, tree, names, rounds, reps, verify_only, head_note)
         if (out / "settings.json").exists():
             try:
                 check_request(out, wanted)
@@ -891,7 +941,7 @@ def run(
                 print(f"track4: REFUSED: {exc}", flush=True)
                 return 2
         if (out / DONE_MARKER).exists():
-            if not left_over(out, plan(names, rounds)):
+            if not left_over(out, units_of(names, rounds, verify_only)):
                 print(
                     f"track4 finished in an earlier run ({out / DONE_MARKER})",
                     flush=True,
@@ -952,11 +1002,12 @@ def run(
                 reps=reps,
                 budget_s=budget_s,
                 pass_fds=(lock.fileno(),),
+                verify_only=verify_only,
             )
         except Exception:
             traceback.print_exc()
             return 1
-        if left_over(out, plan(names, rounds)):
+        if left_over(out, units_of(names, rounds, verify_only)):
             return 3
         (out / DONE_MARKER).write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
         return 0

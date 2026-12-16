@@ -222,6 +222,23 @@ class TestPlan(unittest.TestCase):
             campaign.UNIT_TIMEOUT_S + 3 * (2 * 3 + 1) * campaign.COOL_CAP_S,
         )
 
+    def test_verify_only_runs_no_checks(self) -> None:
+        # A verify-only run's request says so (and how its head was built); its driver runs
+        # the tune and timing units alone.  An ordinary run's request is as before.
+        units = campaign.units_of(["llama31-8b-gguf"], 1, True)
+        self.assertEqual({u["phase"] for u in units}, {"tune", "time"})
+        self.assertEqual(
+            campaign.units_of(["llama31-8b-gguf"], 1, False),
+            campaign.plan(["llama31-8b-gguf"], 1),
+        )
+        req = campaign.request("a" * 40, Path("."), ["x"], 1, 3, True, "d4b6506da + 2")
+        self.assertEqual(
+            (req["verify_only"], req["head_note"]), (True, "d4b6506da + 2")
+        )
+        plain = campaign.request("a" * 40, Path("."), ["x"], 1, 3)
+        self.assertNotIn("verify_only", plain)
+        self.assertNotIn("head_note", plain)
+
     def test_hub_cache_seed(self) -> None:
         # A seed names its source, Helion tree, hub commit and torch; one tuned with another
         # Helion tree or torch is refused; without the file the cache was tuned from empty.
@@ -744,6 +761,8 @@ class TestMonitor(unittest.TestCase):
         (only,) = d["measurements"]["pp2048"]["rep_starts"]
         self.assertAlmostEqual(only, 12.0)
         self.assertEqual(len(d["measurements"]["pp512"]["rep_starts"]), 2)
+        # A verify measurement's timed forwards, each its P-state and capped seconds.
+        self.assertEqual(d["measurements"]["pp512"]["rep_states"], [])
         result["measurements"]["pp2048"]["long_forward"] = {
             "threshold_s": 5.0,
             "longest_s": 6.0,
@@ -946,6 +965,142 @@ class TestWindows(unittest.TestCase):
         self.assertEqual((seen, p.paced), ([{"cooled": True}], [0]))
         p.before_timed()
         self.assertEqual(len(seen), 1)  # nothing long since that cooldown
+
+    def test_verify_block_times_cooled_after_the_untimed_forwards(self) -> None:
+        # Each size's forward once untimed, then the cooldown, then one untimed forward of
+        # the first size, then every size's timed forwards back to back in the sizes' order;
+        # only running a forward is timed (not preparing its cache or rolling it back); a
+        # cooldown that gives up ends it.
+        calls: list[str] = []
+        clock = [0.0]
+
+        def prepare(n: int) -> str:
+            calls.append(f"p{n}")
+            clock[0] += 100.0
+            return f"c{n}"
+
+        def run(n: int, cache: object) -> None:
+            calls.append(f"r{n}:{cache}")
+            clock[0] += 0.5 * n
+
+        def rollback(n: int) -> None:
+            calls.append(f"b{n}")
+            clock[0] += 100.0
+
+        def cool() -> dict:
+            calls.append("cool")
+            return {"cooled": True}
+
+        with (
+            patch.object(engines.time, "perf_counter", lambda: clock[0]),
+            patch.object(engines.time, "time", lambda: clock[0]),
+        ):
+            got = engines.verify_block(prepare, run, rollback, [1, 4], 2, cool)
+        one = ["p1", "r1:c1", "b1"]
+        four = ["p4", "r4:c4", "b4"]
+        self.assertEqual(calls, one + four + ["cool"] + one + one + one + four + four)
+        self.assertEqual(got["cooldown"], {"cooled": True})
+        self.assertEqual(got["sizes"][1]["seconds"], [0.5, 0.5])
+        self.assertEqual(got["sizes"][4]["seconds"], [2.0, 2.0])
+        # The span is the run alone: it starts after preparing and ends before the rollback
+        # (each untimed forward advances the clock by 200.5 or 202 s, each timed one's
+        # preparation by 100 s before its start).
+        self.assertEqual(got["sizes"][1]["spans"][0], [703.0, 703.5])
+        self.assertEqual(got["sizes"][4]["spans"][0], [1104.0, 1106.0])
+        # Transformers' form: no rollback; mlx-lm's: no preparation.
+        calls.clear()
+        engines.verify_block(None, run, rollback, [1], 1, None)
+        self.assertEqual(calls, ["r1:None", "b1", "r1:None", "b1", "r1:None", "b1"])
+        gave_up = engines.verify_block(
+            prepare, run, None, [1], 2, lambda: {"cooled": False}
+        )
+        self.assertEqual(gave_up, {"cooldown": {"cooled": False}})
+
+    def test_diagnostics_verify_rep_states(self) -> None:
+        # A verify measurement's timed forwards, each its own P-state and capped seconds.
+        mon = {
+            "gpu_before": [10.0, 30.0, 29.0, 1.0, 3.0, 0.0, 15.0],
+            "gpu": [
+                [12.4, 0.4, 0.0, 0.4, 11.0, 0.4, 40.0],
+                [12.8, 0.4, 0.0, 0.4, 12.0, 0.0, 40.0],
+            ],
+            "foreign": [],
+            "foreign_max_proc": None,
+            "foreign_max_total": 0.0,
+            "foreign_by_process": {},
+        }
+        result = {
+            "measurements": {
+                "verify4": {"tps_median": 1.0, "spans": [[12.0, 12.4], [12.4, 12.8]]}
+            }
+        }
+        u = {"phase": "time", "engine": "stock", "round": 1, "slot": 1}
+        d = campaign.diagnostics(u, result, mon, ("nominal",) * 2, None, 9.5)
+        states = d["measurements"]["verify4"]["rep_states"]
+        self.assertEqual([round(x["pstate"], 3) for x in states], [11.0, 12.0])
+        self.assertEqual([round(x["capped_s"], 3) for x in states], [0.4, 0.0])
+        self.assertEqual([round(x["seconds"], 3) for x in states], [0.4, 0.4])
+
+    def test_measure_verify_cooled(self) -> None:
+        # A verify-only unit's records: the verify sizes alone, in measure's record form, with
+        # verify_cooled set; a cooldown that gave up is the first size's record.
+        class Engine:
+            def __init__(self, cooled: bool) -> None:
+                self.cooled = cooled
+
+            def verify_cooled(self, ids, depth, sizes, reps, cool):
+                if not self.cooled:
+                    return {"cooldown": {"cooled": False}}
+                return {
+                    "cooldown": {"cooled": True},
+                    "sizes": {
+                        n: {
+                            "seconds": [0.01 * n] * reps,
+                            "spans": [[0.0, 0.01 * n]] * reps,
+                        }
+                        for n in sizes
+                    },
+                }
+
+        out = engines.measure_verify_cooled(Engine(True), list(range(3000)), 3)  # type: ignore[arg-type]
+        self.assertEqual(list(out), ["verify1", "verify4", "verify16"])
+        self.assertTrue(out["verify4"]["verify_cooled"])
+        self.assertAlmostEqual(out["verify4"]["tps_median"], 100.0)
+        self.assertEqual(out["verify4"]["cooldown"], {"cooled": True})
+        out = engines.measure_verify_cooled(Engine(False), list(range(3000)), 3)  # type: ignore[arg-type]
+        self.assertEqual(out, {"verify1": {"cooldown": {"cooled": False}}})
+
+    def test_llama_bench_verify_only(self) -> None:
+        # A verify-only run's llama.cpp unit: the verify invocation alone, after its cooldown.
+        cmds: list[list[str]] = []
+
+        def run(cmd: list[str]) -> list[tuple[dict, list[list[float]]]]:
+            cmds.append(cmd)
+            r = int(cmd[cmd.index("-r") + 1])
+            return [
+                (
+                    {
+                        "n_prompt": int(n),
+                        "n_gen": 0,
+                        "n_depth": int(cmd[-1]),
+                        "samples_ns": [int(1e8)] * r,
+                    },
+                    [],
+                )
+                for n in cmd[cmd.index("-p") + 1].split(",")
+            ]
+
+        c = pins.CHECKPOINTS["llama31-8b-gguf"]
+        with (
+            patch.object(engines, "run_jsonl", side_effect=run),
+            patch.object(pins, "checkpoint_dir", return_value=Path("/m")),
+        ):
+            m = engines.llama_bench(c, 2, lambda: {"cooled": True}, verify_only=True)[
+                "measurements"
+            ]
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0][cmds[0].index("-p") + 1], "1,4,16")
+        self.assertEqual(sorted(m), ["verify1", "verify16", "verify4"])
 
     def test_llama_bench_marks_an_uncooled_long_forward(self) -> None:
         # llama-bench runs its repetitions back to back: a timed prefill or verify forward
@@ -2031,6 +2186,139 @@ class TestReduction(unittest.TestCase):
         self.assertEqual(reduction.shared_prefix([1, 2, 3], [1, 2, 4]), 2)
         self.assertEqual(reduction.shared_prefix([1, 2], [1, 2, 3]), 2)
 
+    def test_verify_run_replaces_verify_rows(self) -> None:
+        # A verify-only run's verify rows replace those of its checkpoint, judged by the main
+        # run's checks; decode and prefill stay the main run's.  The appendix names the run,
+        # lists its units and its verify forwards' caps.  Refused: a run that is no
+        # verify-only run, one re-timing a checkpoint no run holds, another protocol.
+        name = "llama31-8b-gguf"
+
+        def paced_verify(rec: dict) -> dict:
+            # The main run's stock verify 4 paced once in its round: superseded by the
+            # verify-only run's rows, so the appendix no longer lists it.
+            rec["result"]["measurements"]["verify4"]["long_forward"] = {
+                "longest_s": 0.1,
+                "cooldowns": [5.0],
+                "paced": [0],
+                "uncooled": False,
+            }
+            return rec
+
+        main = _run_dir(self, name, 3, **{"time-r1b-stock": paced_verify})
+        vdir = _run_dir(self, name, 3)
+        settings = json.loads((vdir / "settings.json").read_text())
+        settings["request"] |= {"verify_only": True, "helion_head": "e" * 40}
+        (vdir / "settings.json").write_text(json.dumps(settings))
+        for u in campaign.plan([name], 3):
+            path = campaign.unit_path(vdir, u)
+            if u["phase"] in reduction.CHECK_PHASES:
+                path.unlink()
+            elif u["phase"] == "time":
+                rec = json.loads(path.read_text())
+                ms = rec["result"]["measurements"]
+                rec["result"]["measurements"] = {
+                    k: {**v, "tps_median": v["tps_median"] * 2}
+                    if u["engine"] == "helion"
+                    else v
+                    for k, v in ms.items()
+                    if k.startswith("verify")
+                }
+                path.write_text(json.dumps(rec))
+        record = _tmpdir(self) / "msl.json"
+        record.write_text(
+            json.dumps(
+                {
+                    "heads": ["f" * 40, "e" * 40],
+                    "kernels": 4,
+                    "differing": [],
+                    "how": "rendered",
+                    "file": "x",
+                }
+            )
+        )
+        summary = reduction.reduce([main], _tmpdir(self), record, [vdir])
+        rows = {(r["label"], r["system"]): r for r in summary["numbers"]["rows"]}
+        self.assertAlmostEqual(rows[("verify4", "helion")]["speedup"], 2.2)
+        self.assertAlmostEqual(rows[("pp2048", "helion")]["speedup"], 1.1)
+        self.assertEqual({r["status"] for r in rows.values()}, {"ok"})
+        self.assertEqual(
+            [r["label"] for r in summary["numbers"]["rows"]][:4],
+            ["tg128", "tg128", "verify1", "verify1"],
+        )
+        self.assertNotIn(
+            "verify4",
+            [t["label"] for t in summary["numbers"]["long_forward"][name]["triggered"]],
+        )
+        main_only = reduction.reduce([main], _tmpdir(self))
+        self.assertIn(
+            "verify4",
+            [
+                t["label"]
+                for t in main_only["numbers"]["long_forward"][name]["triggered"]
+            ],
+        )
+        (vh,) = summary["verify_runs"]
+        self.assertEqual((vh["helion_head"], vh["verify_only"]), ("e" * 40, True))
+        md = summary["markdown"]
+        self.assertIn("Verify re-timed (the verify rows of these checkpoints", md)
+        self.assertIn("Helion eeeeeeeee", md)
+        self.assertIn("Llama-3.1-8B Q4_K_M (verify-only run)", md)
+        self.assertIn("Verify forwards under a thermal cap", md)
+        # One run directory: the "Verify re-timed" line cites the record.
+        self.assertIn("MSL identity: 4 tuned kernels", md)
+        # Refusals.
+        with self.assertRaisesRegex(ValueError, "is no verify-only run"):
+            reduction.reduce([main], _tmpdir(self), record, [main])
+        other = _run_dir(self, "gemma3-12b-gguf", 3)
+        s2 = json.loads((other / "settings.json").read_text())
+        s2["request"] |= {"verify_only": True}
+        (other / "settings.json").write_text(json.dumps(s2))
+        with self.assertRaisesRegex(ValueError, "which no run holds"):
+            reduction.reduce([main], _tmpdir(self), record, [other])
+        # The re-timed checkpoint's tuned kernels count toward the record's: a record
+        # covering fewer kernels than they are does not join the verify-only run's head.
+        small = _tmpdir(self) / "small.json"
+        small.write_text(json.dumps({**json.loads(record.read_text()), "kernels": 1}))
+        with self.assertRaisesRegex(ValueError, "kernels"):
+            reduction.reduce([main], _tmpdir(self), small, [vdir])
+        pinned = json.loads(json.dumps(settings))
+        pinned.setdefault("checkpoints", {})[name] = {"repo": "r", "revision": "x"}
+        (vdir / "settings.json").write_text(json.dumps(pinned))
+        with self.assertRaisesRegex(ValueError, "from other files"):
+            reduction.reduce([main], _tmpdir(self), record, [vdir])
+        settings["request"]["reps"] = 5
+        (vdir / "settings.json").write_text(json.dumps(settings))
+        with self.assertRaisesRegex(ValueError, "differs from .* in reps"):
+            reduction.reduce([main], _tmpdir(self), record, [vdir])
+
+    def test_verify_capped(self) -> None:
+        # Per engine and verify measurement: the median over rounds of the share of its timed
+        # forwards' seconds under a thermal cap, listed from 5 %.
+        def hot(rec: dict) -> dict:
+            for k, m in rec["result"]["measurements"].items():
+                if k.startswith("verify"):
+                    m["spans"] = [[100.0, 100.5]]
+            rec["monitor"] = {
+                "gpu": [[101.0, 1.0, 0.0, 1.0, 11.0, 0.5, 60.0]],
+                "foreign": [],
+            }
+            return rec
+
+        over = dict.fromkeys(
+            ("time-r1b-stock", "time-r2a-stock", "time-r3c-stock"), hot
+        )
+        summary = reduction.reduce(
+            _run_dir(self, "llama31-8b-gguf", 3, **over), _tmpdir(self)
+        )
+        listed = [
+            (u["engine"], u["label"])
+            for u in summary["numbers"]["verify_capped"]["llama31-8b-gguf"]
+            if u["listed"]
+        ]
+        self.assertEqual(
+            listed, [("stock", "verify1"), ("stock", "verify4"), ("stock", "verify16")]
+        )
+
     def test_long_forward_rule(self) -> None:
         # A run with the long-forward rule: where it ran cooldowns, in the method text and its
         # own appendix line; llama-bench uncooled fails the rows.  A run from before the rule
@@ -2093,7 +2381,9 @@ class TestReduction(unittest.TestCase):
         )
         self.assertIn(
             "Long-forward cooldowns (a timed forward after a forward over 5 s): Qwen3.5-27B "
-            "Q4_K_M stock Transformers pp2048: 9 cooldowns in rounds 1, 2, 3.",
+            "Q4_K_M stock Transformers pp2048: 9 cooldowns in rounds 1, 2, 3 (each a cooldown before a "
+            "timed repetition that engines whose forwards stay under the rule do not get, "
+            "which favors this engine).",
             md,
         )
         # Joined with a run from before the rule whose counted forwards are short: accepted,

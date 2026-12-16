@@ -63,6 +63,8 @@ MIN_ROUNDS = 3
 # after it run back to back on a GPU the forwards before them heat, a slow engine's 2-4 s
 # forwards into the thermal cap, which their median would count against the slower engine.
 FIRST_REP = frozenset(m["label"] for m in pins.MEASUREMENTS if m["phase"] == "prefill")
+# The phases of a checkpoint's correctness check, whose records judge its rows.
+CHECK_PHASES = ("reference", "dense", "check")
 # A first prefill repetition the appendix lists as capped: at least this share of its seconds
 # under a thermal cap (median over the counted rounds; ``first_rep_capped``).
 CAPPED_SHARE = 0.05
@@ -752,6 +754,154 @@ def first_rep_capped(
     return out
 
 
+def verify_capped(
+    name: str, recs: dict[str, Any], rounds: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Per engine and verify measurement, over the counted rounds: the estimated share of the
+    unit's timed verify forwards' seconds spent under a thermal cap (``monitor.window`` over
+    each forward's span, prorating each GPU sample by its overlap), the median of the
+    per-round shares (``share``, over the rounds with spans and cap readings: ``rounds``),
+    ``listed`` from ``CAPPED_SHARE``.  A capped forward runs slower than at full clocks."""
+    out = []
+    counted = [x["round"] for x in rounds]
+    labels = [result_key(m) for m in pins.MEASUREMENTS if m["phase"] == "verify"]
+    for engine in engines_of(name):
+        for label in labels:
+            shares = []
+            for r in counted:
+                rec = recs["time"][r][engine][-1]
+                spans = rec["result"]["measurements"][label].get("spans")
+                if not spans:
+                    continue
+                windows = [monitor.window(rec["monitor"], [s]) for s in spans]
+                if any(w["gpu_capped_s"] is None for w in windows):
+                    continue
+                total = sum(s[1] - s[0] for s in spans)
+                shares.append(sum(w["gpu_capped_s"] for w in windows) / total)
+            share = statistics.median(shares) if shares else None
+            out.append(
+                {
+                    "engine": engine,
+                    "label": label,
+                    "share": share,
+                    "rounds": len(shares),
+                    "listed": share is not None and share >= CAPPED_SHARE,
+                }
+            )
+    return out
+
+
+def verify_capped_text(per: list[dict[str, Any]]) -> str:
+    """The appendix's line on the verify measurements whose timed forwards ran partly under a
+    thermal cap (``verify_capped``, of the run each checkpoint's verify rows come from)."""
+    parts = [
+        f"{p['check']['model']} {ENGINE_NAMES[u['engine']]} {u['label']}: median share "
+        f"{u['share']:.0%} over {u['rounds']} round{'s' if u['rounds'] != 1 else ''}"
+        for p in per
+        for u in p["verify_capped"]
+        if u["listed"]
+    ]
+    unjudged = [
+        f"{p['check']['model']} {ENGINE_NAMES[u['engine']]} {u['label']}"
+        for p in per
+        for u in p["verify_capped"]
+        if not u["rounds"]
+    ]
+    return (
+        "Verify forwards under a thermal cap (each counted unit's timed verify forwards; "
+        f"listed from a median {CAPPED_SHARE:.0%} of their seconds capped over the counted "
+        "rounds with spans and cap readings, estimated from the GPU samples overlapping each "
+        "forward): "
+        + ("; ".join(parts) if parts else "none")
+        + (
+            f"; not judged (no span or cap reading): {', '.join(unjudged)}"
+            if unjudged
+            else ""
+        )
+        + "."
+    )
+
+
+def load_verify_runs(
+    verify_runs: list[Path], runs: list[tuple[Path, dict[str, Any]]]
+) -> dict[str, tuple[Path, dict[str, Any]]]:
+    """Per checkpoint, the verify-only run directory whose verify rows replace those of the
+    run directory that holds it (``reduce``'s ``verify_runs``).  Refuses a directory that is no
+    verify-only run, one whose protocol (``PROTOCOL_KEYS``) or pins other than its Helion head
+    (``SHARED_PINS``) differ from the first run directory's, a checkpoint no run directory holds,
+    and a checkpoint two verify-only runs hold."""
+    held = {n: s for _, s in runs for n in s["request"]["checkpoints"]}
+    first = runs[0][1]
+    out: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for d in verify_runs:
+        settings = json.loads((d / "settings.json").read_text())
+        if not settings["request"].get("verify_only"):
+            raise ValueError(f"{d} is no verify-only run (track4 run --verify-only)")
+        differ = [k for k, v in protocol(settings).items() if v != protocol(first)[k]]
+        differ += [k for k in SHARED_PINS if settings.get(k) != first.get(k)]
+        if differ:
+            raise ValueError(
+                f"verify-only run {d} differs from {runs[0][0]} in " + ", ".join(differ)
+            )
+        for n in settings["request"]["checkpoints"]:
+            if n not in held:
+                raise ValueError(
+                    f"verify-only run {d} re-times {n}, which no run holds"
+                )
+            if settings["checkpoints"].get(n) != held[n]["checkpoints"].get(n):
+                raise ValueError(
+                    f"verify-only run {d} re-times {n} from other files than the run whose "
+                    "checks would judge it (its pinned repo, revision or file differ)"
+                )
+            if n in out:
+                raise ValueError(f"two verify-only runs re-time {n}: {out[n][0]}, {d}")
+            out[n] = (d, settings)
+    return out
+
+
+def with_verify_run(
+    p: dict[str, Any], main: Path, name: str, verify: Path, out_dir: Path
+) -> dict[str, Any]:
+    """A checkpoint's reduction ``p`` (from ``main``) with its verify rows replaced by those of
+    the verify-only run ``verify``, judged by ``main``'s correctness checks; its decode and
+    prefill rows, checks and other records stay ``main``'s.  ``verify_run`` names the run, its
+    units (for the appendix's table) and its verify forwards' thermal caps."""
+    checks = {k: v for k, v in load(main, name).items() if k in CHECK_PHASES}
+    v = reduce_checkpoint(verify, name, checks)
+    order = {m["label"]: i for i, m in enumerate(pins.MEASUREMENTS)}
+    rows = [r for r in p["rows"] if r["phase"] != "verify"]
+    rows += [r for r in v["rows"] if r["phase"] == "verify"]
+    rows.sort(key=lambda r: (order[r["label"]], r["system"] != "helion"))
+
+    def of_verify(x: dict[str, Any]) -> bool:
+        return str(x["label"]).startswith("verify")
+
+    # What the appendix says of the verify rows (foreign-CPU effect, long-forward cooldowns,
+    # caps) comes from the run they come from.
+    long_forward = {
+        **p["long_forward"],
+        "triggered": [t for t in p["long_forward"]["triggered"] if not of_verify(t)]
+        + [t for t in v["long_forward"]["triggered"] if of_verify(t)],
+    }
+    return {
+        **p,
+        "rows": rows,
+        "foreign_effect": [e for e in p["foreign_effect"] if not of_verify(e)]
+        + [e for e in v["foreign_effect"] if of_verify(e)],
+        "long_forward": long_forward,
+        "verify_capped": v["verify_capped"],
+        "verify_run": {
+            "dir": str(verify),
+            "path": os.path.relpath(verify.resolve(), out_dir.resolve()),
+            "units": v["units"],
+            "tuned_keys": v["tuned_keys"],
+            "problem": next(
+                (r["status"] for r in v["rows"] if r["status"] != "ok"), None
+            ),
+        },
+    }
+
+
 def side_tps(x: dict[str, Any], side: str, keys: dict[str, str]) -> float:
     """A round's tokens per second of ``side`` at its key (``keys``: side -> key)."""
     return x[side][keys[side]]["tps"]
@@ -765,9 +915,21 @@ def side_ms(x: dict[str, Any], side: str, keys: dict[str, str], decode: bool) ->
     return v["ms"] / (v["tokens"] if decode else 1)
 
 
-def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
+def reduce_checkpoint(
+    t4: Path, name: str, check_recs: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """A checkpoint's rows and appendix records from its run directory ``t4``; ``check_recs``:
+    the correctness-check records to judge it by in place of its own (a verify-only run, which
+    runs none, is judged by the checks of the run whose rows it re-times)."""
     c = pins.CHECKPOINTS[name]
     recs = load(t4, name)
+    if check_recs is not None:
+        recs.update(check_recs)
+    # A verify-only run measures the verify sizes alone: its rows, and nothing of decode or
+    # prefill.
+    verify_only = bool(
+        json.loads((t4 / "settings.json").read_text())["request"].get("verify_only")
+    )
     check = check_entry(c, recs.get("check"))
     failed = check_problem(c, recs, check)
     # The check's verdict, apart from the timing's (the report's precision count keeps to the
@@ -828,13 +990,16 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         key=lambda u: (u["round"], u["slot"] or 0, u["attempt"] or 0),
     )
     effect = foreign_effect(name, recs, rounds)
-    clocks = decode_clocks(name, recs, rounds)
-    agreement = decode_tokens(name, rounds)
+    clocks = [] if verify_only else decode_clocks(name, recs, rounds)
+    agreement = [] if verify_only else decode_tokens(name, rounds)
     forwards = long_forwards(name, recs, rounds)
-    capped = first_rep_capped(name, recs, rounds)
+    capped = [] if verify_only else first_rep_capped(name, recs, rounds)
+    verify_hot = verify_capped(name, recs, rounds)
     ended = ended_hot(recs, rounds)
     rows = []
     for m in pins.MEASUREMENTS:
+        if verify_only and m["phase"] != "verify":
+            continue
         decode = m["phase"] == "decode"
         modes: dict[str, str | None] = dict.fromkeys(("helion", "stock", "reference"))
         if decode and rounds:
@@ -915,6 +1080,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "long_forward": forwards,
         "ended_hot": ended,
         "first_rep_capped": capped,
+        "verify_capped": verify_hot,
         "units": units,
         "tuned_keys": tuned_count(recs.get("tune")),
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
@@ -955,6 +1121,7 @@ def markdown(
     probe: dict[str, Any] | None = None,
     heads: list[dict[str, Any]] | None = None,
     identity: dict[str, Any] | None = None,
+    verify_heads: list[dict[str, Any]] | None = None,
 ) -> str:
     """The appendix's Track 4 section.  ``settings`` are the first run directory's (the
     protocol every directory shares); ``heads``, each directory's own heads when there are
@@ -1049,13 +1216,20 @@ def markdown(
             "engine's median over rounds with its range, and the median over rounds of the "
             "per-round speedup with its range."
             + (
-                " A Transformers or mlx-lm timed verify forward follows its own cache fill and "
-                "untimed forward (llama-bench restores a saved state), which a slow engine's take "
-                "long enough to run partly under the thermal cap: that slows stock's verify alone "
-                "and, within a round, raises every engine's verify ratio over stock by the same "
-                "factor, leaving the comparison between engines as it is; where the long-forward "
-                "rule paces stock's fill but not a faster engine's, stock's verify runs cooler, "
-                "which lowers the other engines' verify speedups."
+                " Timed warm, a Transformers or mlx-lm verify forward follows its own cache fill "
+                "and untimed forward (llama-bench restores a saved state), whose heat can leave "
+                "it partly under the thermal cap, unevenly across engines (the appendix lists "
+                "each engine's capped share), and the long-forward rule paces only fills longer "
+                "than its seconds"
+                + (
+                    "; the verify rows listed under Verify re-timed come from verify-only runs, "
+                    "which time Transformers' and mlx-lm's verify forwards on a GPU cooled after "
+                    "their fill and untimed forwards (llama.cpp, after its cooldown, still fills "
+                    "the prefix at its first verify repetition)"
+                    if verify_heads
+                    else ""
+                )
+                + "."
                 if req.get("verify_warm")
                 else ""
             )
@@ -1227,7 +1401,25 @@ def markdown(
                 else ". Each decode window follows a GPU cooldown and one untimed repetition."
             ),
         ]
-    lines += ["", tokens_text(per), "", first_rep_capped_text(per)]
+    lines += [
+        "",
+        tokens_text(per),
+        "",
+        first_rep_capped_text(per),
+        "",
+        verify_capped_text(per),
+    ]
+    if verify_heads:
+        lines += [
+            "",
+            verify_runs_text(per, verify_heads)
+            # The record the join rests on, when no "Run directories" line cites it.
+            + (
+                f" {msl_identity_text(identity)}"
+                if identity and len(heads or []) <= 1
+                else ""
+            ),
+        ]
     if rule:
         lines += ["", long_forward_text(per, rule)]
     if end_rule:
@@ -1307,7 +1499,12 @@ def markdown(
             )
         ),
     ]
-    units = [unit_line(p["check"]["model"], u) for p in per for u in p["units"]]
+    units = [unit_line(p["check"]["model"], u) for p in per for u in p["units"]] + [
+        unit_line(f"{p['check']['model']} (verify-only run)", u)
+        for p in per
+        if p.get("verify_run")
+        for u in p["verify_run"]["units"]
+    ]
     if units:
         lines += [
             "",
@@ -1612,6 +1809,49 @@ def rule_text(h: dict[str, Any], rule: float | None) -> str:
     )
 
 
+def verify_runs_text(
+    per: list[dict[str, Any]], verify_heads: list[dict[str, Any]]
+) -> str:
+    """The appendix's line on the verify-only runs whose verify rows the report takes: each
+    run's checkpoints, Helion head (and how it was built), hub cache seed and GPU probe, and
+    how it timed verify."""
+    runs = "; ".join(
+        f"{h['dir']} ({', '.join(pins.CHECKPOINTS[n].label for n in h['checkpoints'])}): "
+        f"Helion {h['helion_head'][:9]}"
+        + (f" ({h['head_note']})" if h.get("head_note") else "")
+        + (
+            f", hub cache seeded from {h['hub_cache_seed']['source']}"
+            if h.get("hub_cache_seed")
+            else ""
+        )
+        + (
+            f", GPU probe P{h['probe']['pstate_first_s']:.2f}"
+            if (h.get("probe") or {}).get("pstate_first_s") is not None
+            else ", no GPU probe kept"
+        )
+        for h in verify_heads
+    )
+    failed = [
+        f"{p['check']['model']}: {p['verify_run']['problem']}"
+        for p in per
+        if p.get("verify_run") and p["verify_run"]["problem"]
+    ]
+    return (
+        "Verify re-timed (the verify rows of these checkpoints come from verify-only runs, "
+        "their decode and prefill rows and checks from the run directories above): "
+        + runs
+        + ". A verify-only run times, in every engine but llama.cpp, the verify sizes after "
+        "one cache fill: each size's forward once untimed, then the GPU cooldown, then one "
+        "untimed forward of verify 1 (it brings the GPU's clock up from idle), then every "
+        "size's timed forwards back to back in the same order, each on a fresh copy of the "
+        "filled cache (mlx-lm: the cache rolled back after each), so that no timed forward "
+        "runs on the heat of its own engine's fill; llama.cpp runs llama-bench's verify tests "
+        "after the cooldown, which fill the prefix at verify 1's first repetition (each later "
+        "repetition restores the saved state), so that repetition follows a fill."
+        + (f" Not counted: {'; '.join(failed)}." if failed else "")
+    )
+
+
 def first_rep_capped_text(per: list[dict[str, Any]]) -> str:
     """The appendix's line on the first prefill repetitions that ran partly under a thermal cap
     (``first_rep_capped``), and the engines it could not judge."""
@@ -1685,6 +1925,12 @@ def long_forward_text(per: list[dict[str, Any]], rule: float) -> str:
                 f"{p['check']['model']} {ENGINE_NAMES[engine]} {label}: {n} "
                 f"cooldown{'s' if n != 1 else ''} in round{'s' if len(ts) != 1 else ''} "
                 + ", ".join(str(t["round"]) for t in ts)
+                + (
+                    " (each a cooldown before a timed repetition that engines whose forwards "
+                    "stay under the rule do not get, which favors this engine)"
+                    if label.startswith("pp")
+                    else ""
+                )
             )
     return (
         f"Long-forward cooldowns (a timed forward after a forward over {rule:g} s): "
@@ -1917,16 +2163,25 @@ def run_heads(t4: Path, settings: dict[str, Any], out_dir: Path) -> dict[str, An
 
 
 def reduce(
-    t4s: Path | list[Path], out_dir: Path, msl_identity: Path | None = None
+    t4s: Path | list[Path],
+    out_dir: Path,
+    msl_identity: Path | None = None,
+    verify_runs: list[Path] | None = None,
 ) -> dict[str, Any]:
     """The report's summary of one run directory or of several, whose checkpoints differ and
     whose protocol is the same (``load_runs``); ``msl_identity``: a JSON record that the
     checkpoints of the earlier directories render the same MSL at every directory's Helion
-    head, cited in the appendix."""
+    head, cited in the appendix; ``verify_runs``: verify-only run directories whose verify
+    rows replace those of their checkpoints (``load_verify_runs``, ``with_verify_run``)."""
     runs = load_runs(t4s if isinstance(t4s, list) else [t4s])
     t4, settings = runs[0]
+    overrides = load_verify_runs(verify_runs or [], runs)
     per = [
-        reduce_checkpoint(d, n) for d, s in runs for n in s["request"]["checkpoints"]
+        with_verify_run(reduce_checkpoint(d, n), d, n, overrides[n][0], out_dir)
+        if n in overrides
+        else reduce_checkpoint(d, n)
+        for d, s in runs
+        for n in s["request"]["checkpoints"]
     ]
     identity = json.loads(msl_identity.read_text()) if msl_identity else None
     if msl_identity and not isinstance(identity, dict):
@@ -1952,17 +2207,39 @@ def reduce(
         }
     if len(heads) > 1 and (problem := rule_problem(heads)):
         raise ValueError(problem)
+    verify_heads: list[dict[str, Any]] = []
+    seen_dirs: set[str] = set()
+    for d, s in overrides.values():
+        if str(d) in seen_dirs:
+            continue
+        seen_dirs.add(str(d))
+        h = run_heads(d, s, out_dir)
+        for k in ("long_forward_s", "end_state_by_post_check"):
+            h.pop(k)
+        verify_heads.append(
+            {**h, "verify_only": True, "head_note": s["request"].get("head_note")}
+        )
     probe = heads[0]["probe"]
-    distinct = sorted({h["helion_head"] for h in heads})
-    # The tuned kernels of the directories measured before the last directory's head.
+    distinct = sorted({h["helion_head"] for h in heads + verify_heads})
+    # The tuned kernels of the checkpoints measured at another head than the last run
+    # directory's, or re-timed by a verify-only run at another head than their own run's.
+    main_head = {n: h["helion_head"] for h in heads for n in h["checkpoints"]}
     earlier = {
         n
         for h in heads
         if h["helion_head"] != heads[-1]["helion_head"]
         for n in h["checkpoints"]
+    } | {
+        n
+        for vh in verify_heads
+        for n in vh["checkpoints"]
+        if vh["helion_head"] != main_head[n]
     }
+    # A re-timed checkpoint ran the kernels its verify-only run tuned: the larger count.
     earlier_kernels = sum(
-        p["tuned_keys"] or 0 for p in per if p["checkpoint"] in earlier
+        max(p["tuned_keys"] or 0, (p.get("verify_run") or {}).get("tuned_keys") or 0)
+        for p in per
+        if p["checkpoint"] in earlier
     )
     problem = (
         identity_problem(identity, distinct, earlier_kernels)
@@ -1976,10 +2253,12 @@ def reduce(
         raise ValueError(problem)
     rows = [r for p in per for r in p["rows"]]
     summary = {
-        "markdown": markdown(settings, per, probe, heads, identity),
+        "markdown": markdown(settings, per, probe, heads, identity, verify_heads),
         "helion_commit": settings["request"]["helion_head"],
         # Each run directory's checkpoints and heads (one entry for a single directory).
         "runs": heads,
+        # The verify-only run directories whose verify rows replace their checkpoints'.
+        "verify_runs": verify_heads,
         "msl_identity": identity,
         "decode_rule": DECODE_RULE,
         "check_paths": CHECK_PATHS,
@@ -2014,6 +2293,9 @@ def reduce(
             # Each checkpoint's first prefill repetitions under a thermal cap
             # (``first_rep_capped``).
             "first_rep_capped": {p["checkpoint"]: p["first_rep_capped"] for p in per},
+            # Each checkpoint's verify forwards under a thermal cap, from the run its verify
+            # rows come from (``verify_capped``).
+            "verify_capped": {p["checkpoint"]: p["verify_capped"] for p in per},
             # Reference engines below stock Transformers, to be looked at (``below_stock``).
             "below_stock": [
                 {

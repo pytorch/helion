@@ -9,7 +9,7 @@ usage:
 
 report options: [--findings MD] [--previous-t1 DIR] [--previous-t2 DIR] [--session2 DIR]
   [--archive-url URL] [--t1-rerun OUT2 ...]; report alone: [--t4-run DIR ...]
-  [--t4-msl-identity JSON]
+  [--t4-verify-run DIR ...] [--t4-msl-identity JSON]
 
 ``run`` is the whole campaign, about 11 hours on an M5 Max without Track 4, which adds its
 tune phases and cooled timing rounds (a 24-hour wall budget, past which it stops after the
@@ -62,7 +62,9 @@ made by ``python -m benchmarks.metal.campaign.track4 run``) instead of OUT/t4: t
 step reduces them into one summary (``--t4-msl-identity JSON``: the MSL-identity record a
 join of runs at different Helion heads cites).  Each must have run on OUT's machine with
 its Python and torch; its Helion commit may differ, and the report names each directory's
-(one directory alone must be at the campaign's commit).
+(one directory alone must be at the campaign's commit).  ``--t4-verify-run DIR`` (repeatable,
+with ``--t4-run``) adds a verify-only Track 4 run (``track4 run --verify-only``) whose verify
+rows replace those of its checkpoints, under the same machine check.
 """
 
 from __future__ import annotations
@@ -397,19 +399,22 @@ def writing_supervisor(out: Path, held: list[IO[str]]) -> Path | None:
 
 
 def joined_run_directories(summary: Path) -> list[str]:
-    """The run directories ``summary``, a Track 4 summary, joins (empty when it holds one, or
-    is missing or unreadable: the report step then reduces OUT/t4 again)."""
+    """The run directories ``summary``, a Track 4 summary, joins (empty when it holds one and
+    no verify-only run, or is missing or unreadable: the report step then reduces OUT/t4
+    again)."""
     try:
-        runs = json.loads(summary.read_text()).get("runs") or []
+        data = json.loads(summary.read_text())
     except (FileNotFoundError, ValueError):
         return []
+    runs = data.get("runs") or []
+    verify = data.get("verify_runs") or []
     # A recorded path is relative to the summary's directory (track4's reduce writes it so).
     return (
         [
             str((summary.parent / r["path"]).resolve()) if r.get("path") else r["dir"]
             for r in runs
         ]
-        if len(runs) > 1
+        if len(runs) + len(verify) > 1
         else []
     )
 
@@ -518,13 +523,17 @@ def t4_writing(runs: list[Path], held: list[IO[str]]) -> Path | None:
     return None
 
 
-def t4_input_problem(runs: list[Path], identity: Path | None, out: Path) -> str | None:
-    """Why ``--t4-run``/``--t4-msl-identity`` cannot be used: a record without directories or
-    naming no file, or one directory at another Helion commit than the campaign's (the report
-    would credit Plot 4 to the campaign's commit: join it with another run directory, or
-    measure it as OUT/t4)."""
+def t4_input_problem(
+    runs: list[Path], identity: Path | None, out: Path, verify: list[Path] | None = None
+) -> str | None:
+    """Why ``--t4-run``/``--t4-verify-run``/``--t4-msl-identity`` cannot be used: a record or
+    verify-only runs without directories, a record naming no file, or one directory at another
+    Helion commit than the campaign's (the report would credit Plot 4 to the campaign's commit:
+    join it with another run directory, or measure it as OUT/t4)."""
     if identity and not runs:
         return "--t4-msl-identity needs --t4-run"
+    if verify and not runs:
+        return "--t4-verify-run needs --t4-run"
     if identity and not identity.is_file():
         return f"--t4-msl-identity {identity} is not a file"
     env_path, settings = (
@@ -548,7 +557,7 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
         if busy is not None:
             steps.say(f"REFUSED: a supervisor is still writing {busy}")
             return 2
-    busy = t4_writing(args.t4_run, held)
+    busy = t4_writing([*args.t4_run, *args.t4_verify_run], held)
     if busy is not None:
         steps.say(f"REFUSED: a supervisor is still writing {busy}")
         return 2
@@ -578,7 +587,7 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
     from benchmarks.metal.campaign.report import input_problem
 
     problem = input_problem(args.findings, args.session2) or t4_input_problem(
-        args.t4_run, args.t4_msl_identity, out
+        args.t4_run, args.t4_msl_identity, out, args.t4_verify_run
     )
     if problem:
         steps.say(f"REFUSED: {problem}")
@@ -651,7 +660,14 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
             f"{out} has no environment.json to check --t4-run against"
             if main_env is None
             else next(
-                filter(None, (t4_run_problem(main_env, t4) for t4 in args.t4_run)), None
+                filter(
+                    None,
+                    (
+                        t4_run_problem(main_env, t4)
+                        for t4 in [*args.t4_run, *args.t4_verify_run]
+                    ),
+                ),
+                None,
             )
         )
         for name in track4_reduction.OUTPUTS:
@@ -662,6 +678,8 @@ def report(args: argparse.Namespace, out: Path, steps: Steps) -> int:
         else:
             cmd = [py, "-m", "benchmarks.metal.campaign.track4", "reduce"]
             cmd += [*map(str, args.t4_run), "--to", str(rdir)]
+            for v in args.t4_verify_run:
+                cmd += ["--verify-run", str(v)]
             if args.t4_msl_identity:
                 cmd += ["--msl-identity", str(args.t4_msl_identity)]
             rc = steps.run("t4 reduce", cmd)
@@ -920,6 +938,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                 help="Track 4 run directory for Plot 4 instead of OUT/t4 (repeatable)",
             )
             p.add_argument(
+                "--t4-verify-run",
+                type=Path,
+                action="append",
+                default=[],
+                metavar="DIR",
+                help="a verify-only Track 4 run whose verify rows replace its "
+                "checkpoints' (repeatable)",
+            )
+            p.add_argument(
                 "--t4-msl-identity",
                 type=Path,
                 metavar="JSON",
@@ -927,7 +954,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             )
         else:
             # run's report step takes Plot 4 from OUT/t4, which it measures.
-            p.set_defaults(t4_run=[], t4_msl_identity=None)
+            p.set_defaults(t4_run=[], t4_verify_run=[], t4_msl_identity=None)
         if name == "run":
             p.add_argument(
                 "--tracks", help="track numbers, comma-separated (default: all)"
@@ -953,6 +980,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             setattr(args, name, getattr(args, name).resolve())
     args.t1_rerun = [d.resolve() for d in args.t1_rerun]
     args.t4_run = [d.resolve() for d in args.t4_run]
+    args.t4_verify_run = [d.resolve() for d in args.t4_verify_run]
     return args
 
 

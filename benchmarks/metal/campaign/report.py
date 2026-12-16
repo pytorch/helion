@@ -2758,10 +2758,11 @@ def machine_short(m: dict[str, Any]) -> str | None:
     return ", ".join(p for p in parts if p)
 
 
-def t4_heads(t4: dict[str, Any] | None) -> dict[str, list[str]]:
-    """Track 4's Helion heads, each with its run directories' checkpoints, in order."""
+def t4_heads(t4: dict[str, Any] | None, key: str = "runs") -> dict[str, list[str]]:
+    """Track 4's Helion heads, each with its run directories' checkpoints, in order (``key``
+    "verify_runs": the verify-only runs whose verify rows the summary takes)."""
     out: dict[str, list[str]] = {}
-    for run in (t4 or {}).get("runs") or []:
+    for run in (t4 or {}).get(key) or []:
         out.setdefault(run["helion_head"], []).extend(run["checkpoints"])
     return out
 
@@ -2813,6 +2814,16 @@ def header_lines(
         )
     elif isinstance(t4c, str) and t4c and not (commit and t4c.startswith(commit[:9])):
         at += f" (Plot 4 at {t4c[:9]})"
+    verify = t4_heads(t4, "verify_runs")
+    if verify:
+        at += (
+            " (Plot 4's verify bars re-timed at "
+            + " and ".join(
+                f"{head[:9]} for {', '.join(t4_checkpoint_label(n) for n in names)}"
+                for head, names in verify.items()
+            )
+            + ")"
+        )
     at += rerun_clause(pins)
     return [
         f"# Helion on Metal on the {chip} (blog benchmarks)",
@@ -2824,7 +2835,16 @@ def header_lines(
             + (
                 f", except Plot 4, which joins {directories} Track 4 run directories, each "
                 "run on its own"
+                + (
+                    ", and takes its verify bars from verify-only runs "
+                    "(`track4 run --verify-only`)"
+                    if verify
+                    else ""
+                )
                 if directories > 1
+                else ", except Plot 4's verify bars, which verify-only runs took "
+                "(`track4 run --verify-only`)"
+                if verify
                 else ""
             )
             + (
@@ -4223,22 +4243,35 @@ def reproduction_lines(
     gen = generator_commit()
     reruns = pins.get("t1_reruns") or []
     joined = (t4 or {}).get("runs") or []
-    # A joined Plot 4's arguments, which the Track 1 re-runs' report command carries too.
+    verify_runs = (t4 or {}).get("verify_runs") or []
+    multi = t4_present(t4) and len(joined) + len(verify_runs) > 1
+    # A joined Plot 4's arguments (its run directories and verify-only runs), which the
+    # Track 1 re-runs' report command carries too.
     t4_args = (
         " ".join(f"--t4-run DIR{i + 1}" for i in range(len(joined)))
+        + "".join(f" --t4-verify-run VDIR{i + 1}" for i in range(len(verify_runs)))
         + (
             " --t4-msl-identity MSL_IDENTITY.json"
             if (t4 or {}).get("msl_identity")
             else ""
         )
-        if t4_present(t4) and len(joined) > 1
+        if multi
         else ""
     )
     L += rerun_reproduction(reruns, gen[0] if gen else None, t4_args)
-    if t4_present(t4) and len(joined) > 1:
+    if multi:
+        assert t4 is not None
         L += [
             (
-                f"Plot 4 joins {len(joined)} Track 4 run directories, each run on its own "
+                f"Plot 4 joins {len(joined)} Track 4 run "
+                f"director{'ies' if len(joined) != 1 else 'y'}"
+                + (
+                    f" and takes its verify rows from {len(verify_runs)} verify-only "
+                    f"run{'s' if len(verify_runs) != 1 else ''} (`track4 run --verify-only`)"
+                    if verify_runs
+                    else ""
+                )
+                + ", each run on its own "
                 "(`python -m benchmarks.metal.campaign.track4 run DIR --expected-head SHA "
                 "--checkpoints ...`), into one summary; their checkpoints and heads"
                 + (
@@ -4263,6 +4296,7 @@ def reproduction_lines(
             "# or",
             "python -m benchmarks.metal.campaign.track4 reduce "
             + " ".join(f"DIR{i + 1}" for i in range(len(joined)))
+            + "".join(f" --verify-run VDIR{i + 1}" for i in range(len(verify_runs)))
             + " --to OUT/report"
             + (" --msl-identity MSL_IDENTITY.json" if t4.get("msl_identity") else ""),
             "python -m benchmarks.metal.campaign.report OUT/report \\",
@@ -4277,8 +4311,14 @@ def reproduction_lines(
             "",
             "where "
             + "; ".join(
-                f"DIR{i + 1} is {shlex.quote(run['dir'])}"
-                for i, run in enumerate(joined)
+                [
+                    f"DIR{i + 1} is {shlex.quote(run['dir'])}"
+                    for i, run in enumerate(joined)
+                ]
+                + [
+                    f"VDIR{i + 1} is {shlex.quote(run['dir'])}"
+                    for i, run in enumerate(verify_runs)
+                ]
             )
             + ".",
             "",

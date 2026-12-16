@@ -2242,6 +2242,11 @@ class TestJoinedTrack4(unittest.TestCase):
         self.assertEqual(rmc.joined_run_directories(summary), [])
         summary.write_text(json.dumps({"runs": [{"dir": "a"}, {"dir": "b c"}]}))
         self.assertEqual(rmc.joined_run_directories(summary), ["a", "b c"])
+        # One run directory joined with a verify-only run is a join too.
+        summary.write_text(
+            json.dumps({"runs": [{"dir": "a"}], "verify_runs": [{"dir": "v"}]})
+        )
+        self.assertEqual(rmc.joined_run_directories(summary), ["a"])
         # A recorded path is relative to the summary's directory.
         summary.write_text(
             json.dumps(
@@ -2466,6 +2471,20 @@ class TestTrack4Runs(unittest.TestCase):
         args = rmc.parse_args(["report", str(self.out), "--t4-run", str(b)])
         self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
         self.assertIn("alone is at Helion bbbbbbbbb", steps.said[-1])
+        # A verify-only run joins under the same machine check, as --verify-run; alone, it
+        # is refused.
+        steps = Steps()
+        v = self.run_dir("v", helion_head="d" * 40)
+        args = rmc.parse_args(
+            [*argv, "--t4-msl-identity", str(record), "--t4-verify-run", str(v)]
+        )
+        self.assertEqual(rmc.report(args, self.out, steps), 0)  # type: ignore[arg-type]
+        cmd = steps.cmds["t4 reduce"]
+        self.assertEqual(cmd[cmd.index("--verify-run") + 1], str(v.resolve()))
+        steps = Steps()
+        args = rmc.parse_args(["report", str(self.out), "--t4-verify-run", str(v)])
+        self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
+        self.assertIn("--t4-verify-run needs --t4-run", steps.said[-1])
         # run measures OUT/t4 for its report; it takes no --t4-run.
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             rmc.parse_args(["run", str(self.out), "--t4-run", str(a)])
@@ -2511,6 +2530,34 @@ class TestTrack4Runs(unittest.TestCase):
             "report OUT --t1-rerun OUT2 --t4-run DIR1 --t4-run DIR2 "
             "--t4-msl-identity MSL_IDENTITY.json [--findings MD] [--archive-url URL]",
             text,
+        )
+        # Verify-only runs: both commands, the two-step reduce and the header name them.
+        t4["verify_runs"] = [
+            {"dir": "E/t4", "helion_head": "e" * 40, "checkpoints": ["llama31-8b-gguf"]}
+        ]
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn(
+            "report OUT --t1-rerun OUT2 --t4-run DIR1 --t4-run DIR2 --t4-verify-run VDIR1 "
+            "--t4-msl-identity MSL_IDENTITY.json\n",
+            text,
+        )
+        self.assertIn("reduce DIR1 DIR2 --verify-run VDIR1 --to OUT/report", text)
+        self.assertIn("VDIR1 is E/t4.", text)
+        self.assertIn("takes its verify rows from 1 verify-only run", text)
+        header = "\n".join(report.header_lines(pins, "Apple M5 Max", t4))
+        self.assertIn(
+            "(Plot 4's verify bars re-timed at eeeeeeeee for Llama 3.1 8B GGUF)",
+            header,
+        )
+        self.assertIn(
+            "and takes its verify bars from verify-only runs (`track4 run --verify-only`)",
+            header,
+        )
+        # One run directory and a verify-only run: Plot 4's verify bars are the exception.
+        one = {**t4, "runs": t4["runs"][:1]}
+        header = "\n".join(report.header_lines(pins, "Apple M5 Max", one))
+        self.assertIn(
+            "except Plot 4's verify bars, which verify-only runs took", header
         )
 
     def test_reproduction_names_the_one_step_command(self) -> None:
