@@ -1523,6 +1523,14 @@ def acc_claim(buffers, empty, tile, N: gl.constexpr = 0, TILES: gl.constexpr = 1
 
 
 @gluon.jit
+def acc_slot(buffers, tile, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
+    """MMA side: accumulator ``tile`` of a step group's later dot, which the
+    group's first dot claimed (``acc_claim``: one free barrier for the
+    group's accumulators)."""
+    return _acc_slot(buffers, tile, N, TILES)  # pyrefly: ignore [bad-argument-count]
+
+
+@gluon.jit
 def acc_commit(full, tile, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """MMA side: accumulator ``tile`` is ready once this thread's MMAs complete."""
     for t in gl.static_range(TILES):
@@ -1535,6 +1543,28 @@ def acc_take(buffers, full, empty, tile, N: gl.constexpr = 0, TILES: gl.constexp
     B: gl.constexpr = buffers.shape[0]
     for t in gl.static_range(TILES):
         mbarrier.wait(full.index((tile + t) % B), ((tile + t) // B) & 1)
+    acc = acc_get(_acc_slot(buffers, tile, N, TILES))  # pyrefly: ignore [bad-argument-count]
+    for t in gl.static_range(TILES):
+        mbarrier.arrive(empty.index((tile + t) % B))
+    return acc
+
+
+@gluon.jit
+def acc_wait(full, tile):
+    """Reader side: a step group's accumulators of ``tile`` ready
+    (``gluon_ring.RingLowering._step_groups``); each group dot's
+    ``acc_load`` reads the result, which orders the loads after it."""
+    B: gl.constexpr = full.shape[0]
+    mbarrier.wait(full.index(tile % B), (tile // B) & 1)
+    return tile
+
+
+@gluon.jit
+def acc_load(buffers, empty, tile, ready, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
+    """Reader side: a step group dot's accumulator ``tile``, once the group's
+    are ``ready`` (``acc_wait``), read into the body, then released: the
+    group's free barrier counts its dots' loads."""
+    B: gl.constexpr = buffers.shape[0]
     acc = acc_get(_acc_slot(buffers, tile, N, TILES))  # pyrefly: ignore [bad-argument-count]
     for t in gl.static_range(TILES):
         mbarrier.arrive(empty.index((tile + t) % B))
@@ -1952,6 +1982,17 @@ class Stamp:
     served order."""
 
     before: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class StepAccess:
+    """A statement of a per-step dot's accumulator ring (``ExtendedAST._plan``):
+    its ``role``, ``claim``, ``commit``, ``take`` or ``tile`` (the counter's
+    step), by the dot's name.  The dots one step issues share one claim and
+    one commit (``gluon_ring.RingLowering._step_groups``)."""
+
+    dot: str
+    role: str
 
 
 def waiting(call: str, record: WaitRecord | None) -> ast.AST:
@@ -2656,7 +2697,7 @@ def codegen_tmem_dot(
     onto = onto if isinstance(onto, TensorMemoryValue) else None
     read = not in_place and not chained(device_function, node)
     barrier = device_function.new_var("tmem_done")
-    prefix: list[str] = []
+    prefix: list[str | ast.stmt] = []
     suffix: list[str | ast.stmt]
     # A dot in a loop issues asynchronously, on its own barrier ``own``: a
     # statement reading its result waits for it (a loop-resident accumulator's
@@ -2797,7 +2838,10 @@ def codegen_tmem_dot(
         buffers, full_barriers, empty, tile, *merged = ring
         args, ahead, tiles = merged or ("", "0", "1")
         claimed = tile if ahead == "0" else f"{tile} + {ahead}"
-        prefix.append(f"{tm} = {ALIAS}.acc_claim({buffers}, {empty}, {claimed}{args})")
+        claim = statement_from_string(
+            f"{tm} = {ALIAS}.acc_claim({buffers}, {empty}, {claimed}{args})"
+        )
+        prefix.append(claim)
         # Set until the dot's first MMA (of each loop) issues.
         fresh = "1" if step else device_function.new_var("tmem_fresh", dce=True)
         if not step:
@@ -2809,12 +2853,19 @@ def codegen_tmem_dot(
         result = view("{take}", 1)
         commit = "" if tiles == "1" else f", TILES={tiles}"
         suffix = [
-            f"{ALIAS}.acc_commit({full_barriers}, {tile}{commit})",
+            statement_from_string(
+                f"{ALIAS}.acc_commit({full_barriers}, {tile}{commit})"
+            ),
             statement_from_string(
                 f"{name} = {typed(result) if step else result}", take=take
             ),
-            f"{tile} = {tile} + {tiles}",
+            statement_from_string(f"{tile} = {tile} + {tiles}"),
         ]
+        if step:
+            for statement, role in zip(
+                (claim, *suffix), ("claim", "commit", "take", "tile"), strict=True
+            ):
+                statement._plan = StepAccess(node.name, role)  # pyrefly: ignore [missing-attribute]
     elif in_place:
         # ``name`` joins the loop-carried accumulator's rename group, so before
         # the loop it names the accumulator's initial value: a zero fill the
@@ -2842,12 +2893,15 @@ def codegen_tmem_dot(
             prefix.append(f"{tm}, {barrier} = {ALIAS}.acc_alloc({M}, {N})")
         sync = not lazy
     after = [s if isinstance(s, ast.stmt) else statement_from_string(s) for s in suffix]
+    before = [
+        s if isinstance(s, ast.stmt) else statement_from_string(s) for s in prefix
+    ]
     if loops:
-        loops[-1].outer_prefix.extend(map(statement_from_string, prefix))
+        loops[-1].outer_prefix.extend(before)
         loops[-1].outer_suffix.extend(after)
     else:
-        for statement in prefix:
-            cg.add_statement(statement_from_string(statement))
+        for statement in before:
+            cg.add_statement(statement)
     if not in_place and accumulator is not None and not onto:
         cg.add_statement(
             statement_from_string(

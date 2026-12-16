@@ -1211,6 +1211,27 @@ def step_scaled_mm(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def step_pair_mm(
+    x: torch.Tensor, w: torch.Tensor, v: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """Each N step's ``x @ w`` tile scaled per column plus ReLU of its ``x @ v``
+    tile (K one step, one ``x`` slot both read): two dots whose results are
+    fresh at every step, which the body reads in that step (a step group)."""
+    m, _ = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            a = x[tile_m, :]
+            acc = hl.dot(a, w[:, tile_n], out_dtype=torch.float32)
+            other = hl.dot(a, v[:, tile_n], out_dtype=torch.float32)
+            out[tile_m, tile_n] = (acc * scale[tile_n][None, :] + torch.relu(other)).to(
+                torch.bfloat16
+            )
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def scaled_panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Each N step's dot of the task's row panel, scaled once ahead of the loop:
     an operand the body computes that every step's dot reads unchanged."""

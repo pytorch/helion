@@ -948,7 +948,7 @@ def _tmem_peak(captures: list[tuple[int, int]], nested: Iterable[_Nested]) -> in
 # Calls of a dot's MMA side: on its channels, and on its accumulator ring and
 # held operands.
 _ACC_CALLS = frozenset(
-    ["acc_claim", "acc_commit", "hold_wait", "hold_free", "carry_claim"]
+    ["acc_claim", "acc_slot", "acc_commit", "hold_wait", "hold_free", "carry_claim"]
 )
 _MMA_CALLS = (
     frozenset(
@@ -1403,12 +1403,13 @@ class RingLowering:
         self.open: dict[torch.fx.Node, None] = {}
         # Per ring dot: whether it issues from the MMA partition.
         self.mma: dict[torch.fx.Node | _Tail, bool] = {}
-        # (shape, ordinal in its task) -> accumulator ring.
-        self.acc_rings: dict[tuple[tuple[int, ...], int], int] = {}
+        # (shape, ordinal in its task; a step group's dot: its group and place,
+        # ``_step_groups``) -> accumulator ring.
+        self.acc_rings: dict[tuple[tuple[int, ...], object], int] = {}
         # Each ring dot's root (``tmem_root``).
         self.dot_roots: dict[torch.fx.Node, int | None] = {}
         # Each ring dot's accumulator ring key.
-        self.acc_keys: dict[torch.fx.Node, tuple[tuple[int, ...], int]] = {}
+        self.acc_keys: dict[torch.fx.Node, tuple[tuple[int, ...], object]] = {}
         # The MMA partition stores scales from registers (4-warp layouts).
         self.mma_tensors = False
         # The MMA-partition dots whose ring takes one accumulator a statement.
@@ -1480,6 +1481,11 @@ class RingLowering:
         self.releases: tuple[str, int, int] | None = None
         # A merged ring's dots' view arguments and tiles a claim takes.
         self.acc_views: dict[torch.fx.Node, tuple[str, str]] = {}
+        # Step groups (``_step_groups``): each group's first ring, by index, and
+        # the dots that take its accumulators each step (its free barrier's
+        # count); the group's later rings, which hold buffers only.
+        self.step_counts: dict[int, int] = {}
+        self.step_members: set[int] = set()
         # The sites of tails taking every step of their loop, each to its fill's
         # site (``_emit_tails``): their steps load nothing, so they may take no
         # slot bytes (``_lanes``).
@@ -2663,6 +2669,118 @@ class RingLowering:
                     return None
         return plan
 
+    def _step_groups(self, body: ast.FunctionDef) -> None:
+        """The dots one step issues from the MMA partition (``per_step``, two or
+        more in one block) share their accumulators' synchronization: the
+        first claims, the later ones take their tiles of the same step
+        (``acc_slot``), the last commits once for all; the body's takes each
+        wait on the group's one full barrier and arrive on its one free
+        barrier, which counts them, and the last steps the group's counter.
+        Each dot keeps an accumulator ring of its own shape, keyed by the
+        group: the dots' shapes in order, the group's place among its root's
+        groups of those shapes, the dot's place in it.  So a group never shares
+        a ring with a lone dot (which keeps its key, ``_acc_key``), while equal
+        groups of other roots share theirs, as lone dots do.  Not in loops of
+        carried dots (``_rotate_loop`` moves a step's claims and commits), nor
+        in a regeneration whose rings overfilled tensor memory
+        (``env.acc_groups_disabled``: groups took more; ``env.acc_merged``)."""
+        env = CompileEnvironment.current()
+        if env.acc_groups_disabled or env.acc_merged is not None:
+            return
+        dots = {node.name: node for node in self.per_step}
+        if len(dots) < 2:
+            return
+        groups: dict[tuple[str, ...], tuple[object, ...]] = {}
+        ordinals: collections.Counter[tuple[object, ...]] = collections.Counter()
+        found: list[tuple[list[ast.stmt], dict[str, dict[str, ast.stmt]]]] = []
+        for block in _blocks(body):
+            marks: dict[str, dict[str, ast.stmt]] = {}
+            for statement in block:
+                mark = getattr(statement, "_plan", None)
+                if isinstance(mark, gluon_ops.StepAccess) and mark.dot in dots:
+                    marks.setdefault(mark.dot, {})[mark.role] = statement
+            crossed = any(
+                (record := gluon_ops.wait_record(c)) is not None and record.back_edge
+                for statement in block
+                for c in ast.walk(statement)
+            )
+            if (
+                len(marks) >= 2
+                and not crossed
+                and all(len(roles) == 4 for roles in marks.values())
+            ):
+                found.append((block, marks))
+        renamed: dict[str, int] = {}
+        for _, marks in found:
+            members = tuple(marks)
+            nodes = [dots[n] for n in members]
+            shapes = tuple(
+                tuple(concrete_extents(n.meta["val"].shape)[-2:]) for n in nodes
+            )
+            if members not in groups:
+                kind = (self.dot_roots[nodes[0]], shapes)
+                ordinals[kind] += 1
+                groups[members] = (shapes, ordinals[kind])
+            for i, node in enumerate(nodes):
+                key = (shapes[i], ("step", *groups[members], i))
+                if node.name not in renamed:
+                    renamed[node.name] = self.acc_rings[self.acc_keys[node]]
+                    self.acc_rings.setdefault(
+                        key, max(self.acc_rings.values(), default=-1) + 1
+                    )
+                    self.acc_keys[node] = key
+        if not found:
+            return
+        used = set(self.acc_keys.values())
+        for key in [k for k in self.acc_rings if k not in used]:
+            del self.acc_rings[key]
+        for block, marks in found:
+            nodes = [dots[n] for n in marks]
+            rings = [self.acc_rings[self.acc_keys[n]] for n in nodes]
+            _, full, empty, tile = _acc(rings[0])
+            count = self.step_counts.setdefault(rings[0], len(nodes))
+            if count != len(nodes):
+                raise AccRingsShort(None, groups=True)
+            self.step_members.update(rings[1:])
+            # The body waits once a step, where the first of the group's loads
+            # lands (``gluon_pipeline.sink_waits`` moves the wait to the first
+            # statement reading it): a wait beside each load costs that load's
+            # epilogue its overlap.
+            ready = self.device_function.new_var("acc_ready")
+            wait = statement_from_string(
+                f"{ready} = {{call}}",
+                call=gluon_ops.waiting(
+                    f"{gluon_ops.ALIAS}.acc_wait({full}, {tile})",
+                    gluon_ops.WaitRecord(),
+                ),
+            )
+            block.insert(block.index(marks[nodes[0].name]["take"]), wait)
+            last = len(nodes) - 1
+            for i, (node, ring) in enumerate(zip(nodes, rings, strict=True)):
+                roles = marks[node.name]
+                old = _acc(renamed[node.name])
+                names = dict(zip(old, (_acc(ring)[0], full, empty, tile), strict=True))
+                claim = cast("ast.Assign", roles["claim"])
+                target = cast("ast.Name", claim.targets[0]).id
+                block[block.index(claim)] = statement_from_string(
+                    f"{target} = {gluon_ops.ALIAS}.acc_claim({_acc(ring)[0]}, {empty}, {tile})"
+                    if i == 0
+                    else f"{target} = {gluon_ops.ALIAS}.acc_slot({_acc(ring)[0]}, {tile})"
+                )
+                take = _ring_call(roles["take"], "acc_take")
+                assert take is not None
+                cast("ast.Attribute", take.func).attr = "acc_load"
+                take.args = [
+                    cast("ast.expr", expr_from_string(n))
+                    for n in (_acc(ring)[0], empty, tile, ready)
+                ]
+                take._plan = gluon_ops.WaitRecord(blocking=True, counter=2)  # pyrefly: ignore [missing-attribute]
+                for role in ("commit", "tile"):
+                    if i == last:
+                        ast_rename(roles[role], names)
+                    else:
+                        block.remove(roles[role])
+
     def _live(self, a: torch.fx.Node, b: torch.fx.Node) -> bool:
         """Whether dots ``a`` and ``b``'s accumulators are live together: one
         dot's loop (a ring dot's own graph, ``gluon_ops.resident``) is, or
@@ -2815,7 +2933,7 @@ class RingLowering:
         )
         self.nested.append(_Nested(tile, dot, chain, loop, mma))
 
-    def _acc_depth(self, key: tuple[tuple[int, ...], int]) -> int:
+    def _acc_depth(self, key: tuple[tuple[int, ...], object]) -> int:
         """An accumulator ring's depth: the fills its MMA partition may run ahead
         of the body.  Depth past the fills a worker makes in a launch buys no
         overlap: a ring only one dot fills, once a task (its K loop directly in
@@ -3436,12 +3554,15 @@ class RingLowering:
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
         self.acc_keyed = True
+        self._step_groups(body)
         if self._tmem_left() < 0:
             # The one check whether the rings fit: each at its depth, beside the
             # rest of the CTA's tensor memory.  Short, they merge per row class;
             # still short (or no merge holds them), the per-step dots issue from
             # the body and the rest merge again; then the ring falls back.
             env = CompileEnvironment.current()
+            if self.step_counts:
+                raise AccRingsShort(None, groups=True)
             if env.acc_merged is None and (plan := self._acc_plan()):
                 raise AccRingsShort(plan)
             if not env.acc_steps_body and self.per_step:
@@ -3603,7 +3724,12 @@ class RingLowering:
             boxes[:] = [(b, rename[site], first) for b, site, first in boxes]
         claims = _take_claims(body.body, df.sync_names("claim"))
         ids = list(channels.values())
-        accs = [_acc(index) for index in self.acc_rings.values()]
+        # (A step group's later rings hold buffers only: the group's first
+        # ring's barriers and counter are theirs, ``_step_groups``.)
+        accs = [
+            _acc(index)[:1] if index in self.step_members else _acc(index)
+            for index in self.acc_rings.values()
+        ]
         holds = [(shape, _held(index)) for index, shape in self.holds.items()]
         carries = [(c[1:], _carry(c[0])) for c in self.carries.values()]
         operands = [(c[1:], _operand(c[0])) for c in self.carried.values()]
@@ -3611,7 +3737,7 @@ class RingLowering:
             statement_from_string(f"{counter} = tl.full([], 0, tl.int32)")
             for counter in [
                 *(_channel("step", c) for c in ids),
-                *(acc[3] for acc in accs),
+                *(acc[3] for acc in accs if len(acc) > 1),
                 *(names[3] for _, names in holds),
                 *(names[3] for _, names in carries),
                 *([_TASK_STEP] if claims else []),
@@ -3897,11 +4023,20 @@ class RingLowering:
                 f"{_RELEASE_EMPTY} = {ALIAS}.ring_barriers({_RELEASE_S})",
                 f"{_RELEASE_COUNT} = {ALIAS}.release_count()",
             ]
-        for key, (acc, *bars, _) in zip(self.acc_rings, accs, strict=True):
+        for (key, index), (acc, *bars) in zip(
+            self.acc_rings.items(), accs, strict=True
+        ):
             depth = self._acc_depth(key)
             dims = ", ".join(map(str, [*key[0], depth]))
             setup.append(f"{acc} = {gluon_ops.ALIAS}.acc_buffers({dims})")
-            setup += [f"{b} = {ALIAS}.ring_barriers({depth})" for b in bars]
+            if not bars:
+                continue
+            full, empty, _ = bars
+            count = self.step_counts.get(index, 1)
+            setup += [
+                f"{full} = {ALIAS}.ring_barriers({depth})",
+                f"{empty} = {ALIAS}.ring_barriers({depth}{f', {count}' if count > 1 else ''})",
+            ]
         dtype_str = CompileEnvironment.current().backend.dtype_str
         for (dtype, rows, cols), (buffer, *bars, _) in holds:
             setup.append(
@@ -6089,7 +6224,7 @@ def _stamp_ring(
                 after.append(tag(consumer[c], timeline.step(c, step, "full", full)))
             elif attr == "acc_commit":
                 after.append(part("mma", "commit"))
-            elif attr == "acc_take":
+            elif attr in ("acc_take", "acc_load"):
                 after.append(part("body", "acc"))
             elif attr == "task_take":
                 after += [
@@ -6842,14 +6977,16 @@ class GluonRegeneration(RetryPolicy):
       ``cross_loop_transport``), become keyed peer counters
       (``env.tagged_mirrors_refused``, read by ``ConfigSpec.transport_picks``).
       A spelled ``cross_loop_transport`` is no repair: the config is invalid.
-    - Accumulator rings that overfill tensor memory (``AccRingsShort``) merge
-      per row class (``env.acc_merged``); still short, or where no merge holds
-      them, the per-step dots issue from the body (``env.acc_steps_body``) and
-      the rest merge again.
+    - Accumulator rings that overfill tensor memory (``AccRingsShort``) first
+      give the dots each step issues a ring each again, where step groups took
+      more (``env.acc_groups_disabled``, ``RingLowering._step_groups``); still
+      short, they merge per row class (``env.acc_merged``); still short, or
+      where no merge holds them, the per-step dots issue from the body
+      (``env.acc_steps_body``) and the rest merge again.
 
     Each fires at most once per ``generate_ast`` call (its repair switches off
-    what raised it), ``AccRingsShort`` at most three times (merge, per-step
-    dots to the body, merge).  (A dsmem entry a rule rejects is no repair:
+    what raised it), ``AccRingsShort`` at most four times (step groups off,
+    merge, per-step dots to the body, merge).  (A dsmem entry a rule rejects is no repair:
     the config is invalid, ``DsmemRefusal``.)
     """
 
@@ -6869,6 +7006,7 @@ class GluonRegeneration(RetryPolicy):
             env.ring_fills_disabled,
             env.ring_shares_disabled,
             env.tagged_mirrors_refused,
+            env.acc_groups_disabled,
             env.acc_merged,
             env.acc_steps_body,
         )
@@ -6880,6 +7018,7 @@ class GluonRegeneration(RetryPolicy):
                 env.ring_fills_disabled,
                 env.ring_shares_disabled,
                 env.tagged_mirrors_refused,
+                env.acc_groups_disabled,
                 env.acc_merged,
                 env.acc_steps_body,
             ) = saved
@@ -6890,7 +7029,9 @@ class GluonRegeneration(RetryPolicy):
         env = CompileEnvironment.current()
         if isinstance(signal, AccRingsShort):
             log.info("gluon ring: %s", signal)
-            if signal.plan is None:
+            if signal.groups:
+                env.acc_groups_disabled = True
+            elif signal.plan is None:
                 env.acc_merged, env.acc_steps_body = None, True
             else:
                 env.acc_merged = signal.plan

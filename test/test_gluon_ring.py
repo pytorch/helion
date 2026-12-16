@@ -64,6 +64,7 @@ from helion._testing.gluon_kernels import scaled_state
 from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import step_pair_mm
 from helion._testing.gluon_kernels import step_scaled_mm
 from helion._testing.gluon_kernels import summed_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wide_mm_then_paired_attention
@@ -3655,6 +3656,48 @@ class TestGluonRing(TestCase):
                 self.assertIn("acc_buffers(128, 64, 2)", code)
                 self.assertTrue(torch.equal(outs[0], outs[1]))
                 expected = (x.float() @ w.float()).to(dtype) * scale
+                torch.testing.assert_close(
+                    outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2
+                )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups(self) -> None:
+        """The dots one step issues from the MMA partition share their
+        accumulators' synchronization: one claim (the later dot takes its tile
+        of the same step, ``acc_slot``) and one commit; the body loads both
+        after one wait on the group's full barrier, each load arriving on its
+        free barrier, which counts them; each dot on a ring of its own shape.
+        Exactly the body-issued dots, whatever the task count (an odd step
+        count a task, several tasks a CTA)."""
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        scale = torch.randn([448], device=DEVICE, dtype=torch.float32)
+        for m in (384, 128 * 148 * 6):
+            x = torch.randn([m, 64], device=DEVICE, dtype=torch.bfloat16)
+            code, outs = self._issue_alike(
+                step_pair_mm,
+                (x, w, v, scale),
+                {
+                    **RING,
+                    "block_sizes": [128, 64],
+                    "range_warp_specializes": [None, True],
+                },
+            )
+            mma = re.search(r"def _helion_\w+_mma\(.*?(?=\n@|\ndef )", code, re.DOTALL)
+            assert mma is not None
+            with self.subTest(m=m):
+                self.assertEqual(mma.group(0).count("acc_claim("), 1)
+                self.assertEqual(mma.group(0).count("acc_slot("), 1)
+                self.assertEqual(mma.group(0).count("acc_commit("), 1)
+                self.assertEqual(code.count("acc_buffers(128, 64, 2)"), 2)
+                self.assertEqual(code.count("ring_barriers(2, 2)"), 1)
+                self.assertEqual(code.count("acc_wait("), 1)
+                self.assertEqual(code.count("acc_load("), 2)
+                self.assertTrue(torch.equal(outs[0], outs[1]))
+                expected = (x.float() @ w.float()) * scale + torch.relu(
+                    x.float() @ v.float()
+                )
                 torch.testing.assert_close(
                     outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2
                 )
