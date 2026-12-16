@@ -59,7 +59,8 @@ def checked_q4_kv_views(
     hkv: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The K and V codes views to launch on, after checking each storage's codes, scales and offsets views against the
-    plan's ``rows`` (``LK * C``) and kv heads and one another; raises ``BackendUnsupported`` on a mismatch.  A storage
+    plan's ``rows`` (``LK * C``, or the flat view's rows in the varlen spelling) and kv heads and one another; raises
+    ``BackendUnsupported`` on a mismatch.  A storage
     whose codes are not 16-byte aligned is copied whole into an aligned allocation, and the codes view of the copy is
     returned in its place (its pairs are 64 and 66 bytes past each row's codes there too)."""
     return _checked(kc, ks, ko, rows, hkv), _checked(vc, vs, vo, rows, hkv)

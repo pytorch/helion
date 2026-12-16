@@ -13,6 +13,10 @@ storage):
     0 (``q_start`` is not read) and writes zeros to the rows past ``q_len``.
   * Key ``p`` of the sequence lives in pool row ``slot * columns + col`` (``slot = p % lk`` on a ring, ``p`` on a
     flat history) of the ``[lk * columns, hkv, 128]`` bf16 K and V storage.
+  * The varlen spelling (``VARLEN``) reads the same fields from int32 vectors of their own, each at its baked element
+    stride, and the row stride from memory: key ``p`` is at row ``kv_base + slot * stride`` (``slot = p % lk`` with a
+    ring of ``lk`` > 0 slots), the window and the ring each optional, ``kv_end`` not clamped.  Only the addresses
+    differ: the table's spelling is ``kv_base = col``, ``stride = columns``.
   * S = (q @ K^T) * F in fp32 from bf16 MMAs (F, the score scale with log2(e) folded in, is the launch's scalar);
     online exp2 softmax; P rounded to bf16 (``cvt.rn.bf16x2``) for the PV MMAs; bf16 output.  exp2 flushes results
     below the normal fp32 range only under ``Settings.fast_math``, as the generic lowering does.  The exponents use
@@ -171,6 +175,8 @@ def make_kernel(
     SEGS: int = 1,
     MULTI: bool = False,
     KV_FORMAT: int = KV_FORMAT_BF16,
+    VARLEN: bool = False,
+    FIELD_STRIDES: tuple[int, ...] = (),
 ):
     """The ``@cute.jit`` launch of one problem: ``lq`` query positions over a pool of ``lk`` rows by ``columns``
     columns of ``hkv`` kv heads; a ``window`` > 0 sliding layer keeps key ``p`` in ring slot ``p % lk``; ``P`` query
@@ -184,6 +190,15 @@ def make_kernel(
     and ``v`` are then its codes views, each row's pairs (q4_gs32_zpf16) or scales (NVFP4) 64 bytes past its codes.
     Byte offsets are 64-bit; positions and ring slots are 32-bit (positions below 2**30).  A CTA's shared memory is
     ``bf16_kv_attention_shared_kib(BN, TAIL, KV_FORMAT)`` KiB.
+
+    ``VARLEN`` (the source's layout-agnostic spelling) reads each segment's fields from int32 vectors of their own,
+    ``FIELD_STRIDES`` elements apart (q_start, q_len, kv_base, kv_len, at the launch's ``qs``, ``ql``, ``kb`` and
+    ``kl``), and the pool's row stride, in rows, from the int32 at ``rs`` at run time: key ``p`` of a segment is at row
+    ``kv_base + (p % lk) * stride`` with a ring of ``lk`` > 0 slots, ``kv_base + p * stride`` with none (``lk`` 0), its
+    window independent of the ring (``window`` 0: none) and its ``kv_len`` not clamped.  Otherwise ``qs`` holds the
+    ``[SEGS, 4]`` table (``ql``, ``kb``, ``kl`` and ``rs`` are not read), ``columns`` is the row stride and ``kv_base``
+    the column, a sliding layer has both a window and a ring of ``lk`` slots, and a global layer's ``kv_len`` is
+    clamped to ``lk``: the same addresses for ``kv_base = col`` and ``stride = columns``, and the same arithmetic.
 
     ``lq`` None compiles one launch for every query length: the launch then takes ``lq`` (at least 1, any value; the
     grid is computed from it at launch) and the element strides of the query's and the output's q heads and rows (the
@@ -202,12 +217,23 @@ def make_kernel(
     NT = BN // 8
     KK = BN // 16
     nblk = 0 if DYN else lq // P
-    RING = window > 0
+    if VARLEN:
+        # a ring of lk slots (none: 0) and a window (none: 0), each on its own; kv_len as the vectors give it
+        RING = lk > 0
+        WINDOWED = window > 0
+        CLAMP = False
+        assert len(FIELD_STRIDES) == 4 and columns == 0
+    else:
+        # a sliding layer: a window and a ring of lk slots; a global layer: neither, its kv_len clamped to lk
+        RING = window > 0
+        WINDOWED = RING
+        CLAMP = not RING
     Q4 = KV_FORMAT == KV_FORMAT_Q4_GS32_ZPF16
     NVFP4 = KV_FORMAT == KV_FORMAT_NVFP4
     PACKED = Q4 or NVFP4
     assert PACKED or KV_FORMAT == KV_FORMAT_BF16
-    assert not (PACKED and RING)  # packed storage is a global layer's flat history
+    # packed storage is a global layer's flat history
+    assert not (PACKED and (RING or WINDOWED))
     exp2 = ex2_ftz if FAST_MATH else ex2
     # packed storage: bytes of one token-head row, and of each cp.async packet of it (an 80-byte q4_gs32_zpf16 row is
     # five 16-byte packets; a 72-byte NVFP4 row, whose kv heads are 8-byte aligned only, nine 8-byte ones)
@@ -216,6 +242,8 @@ def make_kernel(
     # bytes of one token-head row of the storage
     HEAD_BYTES = PROW if PACKED else 256
     ROW_BYTES = hkv * HEAD_BYTES
+    # bytes between the rows of consecutive keys of a sequence (VARLEN: the row stride read at run time, in rows of
+    # ROW_BYTES: ``slot_offset``)
     SLOT_BYTES = columns * ROW_BYTES
     TILE = BN * 256  # bytes of one block's K (or V) rows of one kv head
     STAGE_BYTES = 2 * TILE
@@ -233,6 +261,25 @@ def make_kernel(
         if not RING:
             return key
         return wrap(key - base, Int32(lk))
+
+    def slot_offset(slot, sr):
+        # the byte offset of a key's row from the sequence's first: slot rows of SLOT_BYTES, or (VARLEN) slot times
+        # the run-time row stride sr rows of ROW_BYTES; slot * sr is part of the source's int32 row kv_base + slot *
+        # sr, which lies in the flat view, and with kv_base >= 0 (the caller's contract) is below 2**31 itself
+        if VARLEN:
+            return Int64(slot * sr) * ROW_BYTES
+        return Int64(slot) * SLOT_BYTES
+
+    def oldest_key(first, kv_len):
+        # the oldest key position first (the row's or the CTA's first query position) sees that the ring still
+        # holds: past the window and the ring's newest lk keys, from 0
+        if WINDOWED and RING:
+            return imax(imax(first - (window - 1), kv_len - lk), Int32(0))
+        if WINDOWED:
+            return imax(first - (window - 1), Int32(0))
+        if RING:
+            return imax(kv_len - lk, Int32(0))
+        return Int32(0)
 
     def block_start(it, lo_c, hi_c):
         if REV:  # newest keys first
@@ -253,6 +300,7 @@ def make_kernel(
         base,
         kh,
         vh,
+        sr,
         tid,
         NTHREADS: cutlass.Constexpr,
         ROWS: cutlass.Constexpr,
@@ -271,14 +319,14 @@ def make_kernel(
                     zero_unless_less(Int32(16), key, hi + 1), lo - 1, key
                 )
                 slot = ring_slot(imin(imax(key, lo), hi), base)
-                src = src_head + Int64(slot) * SLOT_BYTES + Int64(ch * 16)
+                src = src_head + slot_offset(slot, sr) + Int64(ch * 16)
                 cp_async_16_zfill(
                     sdst + which * (ROWS * 256) + swizzled(r, ch), src, nbytes
                 )
 
     @cute.jit
     def q4_packet(
-        idx, n0, sdst, which, src_head, lo, hi, base, ROWS: cutlass.Constexpr
+        idx, n0, sdst, which, src_head, lo, hi, base, sr, ROWS: cutlass.Constexpr
     ):
         # packet idx (row idx // (PROW / PKT), its PKT-byte packet idx % (PROW / PKT)) of the packed K (which 0) or V
         # rows of keys n0 ..; a key outside [lo, hi] is zero-filled (no global read)
@@ -289,7 +337,7 @@ def make_kernel(
             zero_unless_less(Int32(PKT), key, hi + 1), lo - 1, key
         )
         slot = ring_slot(imin(imax(key, lo), hi), base)
-        src = src_head + Int64(slot) * SLOT_BYTES + Int64(ch * PKT)
+        src = src_head + slot_offset(slot, sr) + Int64(ch * PKT)
         dst = sdst + which * (ROWS * PROW) + r * PROW + ch * PKT
         if cutlass.const_expr(PKT == 16):
             cp_async_16_zfill(dst, src, nbytes)
@@ -305,6 +353,7 @@ def make_kernel(
         base,
         kh,
         vh,
+        sr,
         tid,
         NTHREADS: cutlass.Constexpr,
         ROWS: cutlass.Constexpr,
@@ -317,10 +366,12 @@ def make_kernel(
             for i in cutlass.range_constexpr((PACKETS + NTHREADS - 1) // NTHREADS):
                 idx = tid + NTHREADS * i
                 if cutlass.const_expr((i + 1) * NTHREADS <= PACKETS):
-                    q4_packet(idx, n0, sdst, which, src_head, lo, hi, base, ROWS)
+                    q4_packet(idx, n0, sdst, which, src_head, lo, hi, base, sr, ROWS)
                 else:  # the last round's threads past the block's packets copy nothing
                     if idx < PACKETS:
-                        q4_packet(idx, n0, sdst, which, src_head, lo, hi, base, ROWS)
+                        q4_packet(
+                            idx, n0, sdst, which, src_head, lo, hi, base, sr, ROWS
+                        )
 
     @cute.jit
     def dequant(
@@ -580,9 +631,7 @@ def make_kernel(
         # a position's visible keys [lo, hi] (hi = -1 for a row past the segment)
         qpos = q_offset + qi
         hi = zero_unless_less(imin(qpos, kv_len - 1) + 1, qi, q_len) - 1
-        lo = Int32(0)
-        if RING:
-            lo = imax(imax(qpos - (window - 1), kv_len - lk), Int32(0))
+        lo = oldest_key(qpos, kv_len)
         return lo, hi
 
     @cute.jit
@@ -784,6 +833,7 @@ def make_kernel(
         kv_len,
         kh,
         vh,
+        sr,
         h0,
         tidx,
         warp,
@@ -805,15 +855,16 @@ def make_kernel(
         hi_c = imin(q_offset + qlast, kv_len - 1)
         lo_c = Int32(0)
         base = Int32(0)
+        if cutlass.const_expr(WINDOWED or RING):
+            lo_c = oldest_key(q_offset + qi0, kv_len)
         if cutlass.const_expr(RING):
-            lo_c = imax(imax(q_offset + qi0 - (window - 1), kv_len - lk), Int32(0))
             base = (lo_c // lk) * lk
         ntile = zero_unless_less(
             (imax(hi_c - lo_c + 1, Int32(0)) + (BN - 1)) // BN, qi0, q_len
         )
         partial = qi0 + P > q_len  # some of the CTA's rows are past the segment
         load_q(q, row0, qi, extent, h0, c, qa, lay[1], lay[2])
-        args = (lo_c, hi_c, base, kh, vh, tidx, THREADS, BN)
+        args = (lo_c, hi_c, base, kh, vh, sr, tidx, THREADS, BN)
         if cutlass.const_expr(PACKED):
             q4_sweep(ntile, lo_c, hi_c, lo_w, hi_w, partial, args, scale_log2, g, c, lane, tidx, sbase, qa, sc, pa,
                      acc, st)  # fmt: skip
@@ -864,6 +915,7 @@ def make_kernel(
         kv_len,
         kh,
         vh,
+        sr,
         h0,
         tidx,
         warp,
@@ -898,7 +950,7 @@ def make_kernel(
                 n00 = lo_w
                 if cutlass.const_expr(REV):
                     n00 = hi_w + 1 - TBN
-                issue_q4(n00, wq, lo_w, hi_w, base, kh, vh, lane, 32, TBN)
+                issue_q4(n00, wq, lo_w, hi_w, base, kh, vh, sr, lane, 32, TBN)
             cute.arch.cp_async_commit_group()
         for j in cutlass.range(nb, unroll=1):
             n0 = lo_w + j * TBN
@@ -913,10 +965,10 @@ def make_kernel(
                     n1 = n0 + TBN
                     if cutlass.const_expr(REV):
                         n1 = n0 - TBN
-                    issue_q4(n1, wq, lo_w, hi_w, base, kh, vh, lane, 32, TBN)
+                    issue_q4(n1, wq, lo_w, hi_w, base, kh, vh, sr, lane, 32, TBN)
                 cute.arch.cp_async_commit_group()
             else:
-                issue(n0, wbase, lo_w, hi_w, base, kh, vh, lane, 32, TBN)
+                issue(n0, wbase, lo_w, hi_w, base, kh, vh, sr, lane, 32, TBN)
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(0)
             cute.arch.sync_warp()
@@ -971,7 +1023,11 @@ def make_kernel(
         k: Int64,
         v: Int64,
         out: Int64,
-        info: Int64,
+        qs: Int64,
+        ql: Int64,
+        kb: Int64,
+        kl: Int64,
+        rs: Int64,
         scale_log2: Float32,
         lq_rt: Int32,
         q_hs: Int64,
@@ -981,6 +1037,9 @@ def make_kernel(
     ):
         # a runtime-length launch (lq None) reads its query length and layouts here; a static one folds its constants
         lay = (lq_rt, q_hs, q_rs, o_hs, o_rs)
+        # the segments' fields: VARLEN's vectors (q_start, q_len, kv_base, kv_len at FIELD_STRIDES elements a
+        # segment) and the row stride at rs; else the [SEGS, 4] seq_info table at qs
+        info = qs
         if cutlass.const_expr(PACKED):
             # packed storage: k and v are the codes views, whose rows (codes and pairs or scales) are read in 16- or
             # 8-byte packets; abort unless they are 16-byte aligned (Helion's host code has staged such a storage
@@ -1004,7 +1063,11 @@ def make_kernel(
         if cutlass.const_expr(MULTI):
             groups = Int32(0)
             for sg in cutlass.range_constexpr(SEGS):
-                n = (imax(ldg_s32(info + (16 * sg + 4)), Int32(0)) + (P - 1)) // P
+                if cutlass.const_expr(VARLEN):
+                    n_rows = ldg_s32(ql + Int64(4 * FIELD_STRIDES[1] * sg))
+                else:
+                    n_rows = ldg_s32(info + (16 * sg + 4))
+                n = (imax(n_rows, Int32(0)) + (P - 1)) // P
                 counts.append(n)
                 groups = groups + n
         tl = cutlass.min(groups, Int32(TAIL))
@@ -1035,25 +1098,38 @@ def make_kernel(
                 gs = select_s32(hit, group - first, gs)
                 nseg = select_s32(hit, counts[sg], nseg)
                 first = first + counts[sg]
-        row = info + Int64(seg) * 16
-        q_len = ldg_s32(row + 4)
-        col = ldg_s32(row + 8)
-        kv_len = ldg_s32(row + 12)
+        if cutlass.const_expr(VARLEN):
+            # each field at its vector's baked element stride (below 2**31: 64-bit byte offsets)
+            q_len = ldg_s32(ql + Int64(seg) * Int64(4 * FIELD_STRIDES[1]))
+            col = ldg_s32(kb + Int64(seg) * Int64(4 * FIELD_STRIDES[2]))
+            kv_len = ldg_s32(kl + Int64(seg) * Int64(4 * FIELD_STRIDES[3]))
+            # the run-time row stride, in rows of the pool
+            sr = ldg_s32(rs)
+        else:
+            row = info + Int64(seg) * 16
+            q_len = ldg_s32(row + 4)
+            col = ldg_s32(row + 8)
+            kv_len = ldg_s32(row + 12)
+            sr = Int32(0)  # not read: the row stride is the constant columns
         row0 = Int32(0)
         extent = lq_rt
         if cutlass.const_expr(not DYN):
             extent = Int32(lq)
         if cutlass.const_expr(MULTI):
             # the segment's rows of the packed step; past q_len, rows of another segment (or none)
-            row0 = ldg_s32(row)
+            if cutlass.const_expr(VARLEN):
+                row0 = ldg_s32(qs + Int64(seg) * Int64(4 * FIELD_STRIDES[0]))
+            else:
+                row0 = ldg_s32(row)
             extent = imax(q_len, Int32(0))
         q_offset = kv_len - q_len
-        if cutlass.const_expr(not RING):
+        if cutlass.const_expr(CLAMP):
             kv_len = imin(kv_len, Int32(lk))
         qi0 = (nseg - 1 - gs) * P  # the group's first position: heaviest groups first
         kvh = bx % hkv
         # 64-bit: the matcher's grid bound allows more kv heads than 32-bit head and byte offsets hold
         h0 = Int64(kvh) * 16 + g
+        # the sequence's first row (its column, VARLEN its base row) and the kv head's
         kh = k + Int64(col) * ROW_BYTES + Int64(kvh) * HEAD_BYTES
         vh = v + Int64(col) * ROW_BYTES + Int64(kvh) * HEAD_BYTES
         qa = cute.make_rmem_tensor(32, Uint32)
@@ -1081,6 +1157,7 @@ def make_kernel(
             kv_len,
             kh,
             vh,
+            sr,
             h0,
             tidx,
             warp,
@@ -1108,8 +1185,8 @@ def make_kernel(
                 # one position of the group, heaviest first
                 tail_cta(qi0 + (P - 1) - rank, *args)
 
-    def _launch(q, k, v, out, info, scale_log2, lay, grid_x, stream):
-        kernel = attn_kernel(q, k, v, out, info, scale_log2, *lay)
+    def _launch(q, k, v, out, pos, scale_log2, lay, grid_x, stream):
+        kernel = attn_kernel(q, k, v, out, *pos, scale_log2, *lay)
         if cutlass.const_expr(CTAS > 1):
             kernel.launch(
                 grid=[grid_x * hkv, 1, 1],
@@ -1124,18 +1201,26 @@ def make_kernel(
                 grid=[grid_x * hkv, 1, 1], block=[THREADS, 1, 1], stream=stream
             )
 
+    # Both launches take the segments' fields as five addresses (``attn_kernel``'s qs, ql, kb, kl and rs): VARLEN's
+    # vectors and row stride, or the seq_info table at qs (the others not read; the host call passes the table's
+    # address for each).
+
     @cute.jit
     def launch(
         q: Int64,
         k: Int64,
         v: Int64,
         out: Int64,
-        info: Int64,
+        qs: Int64,
+        ql: Int64,
+        kb: Int64,
+        kl: Int64,
+        rs: Int64,
         scale_log2: Float32,
         stream,
     ):
         lay = (Int32(lq), Int64(lq * 128), Int64(128), Int64(lq * 128), Int64(128))
-        _launch(q, k, v, out, info, scale_log2, lay, GRID_X, stream)
+        _launch(q, k, v, out, (qs, ql, kb, kl, rs), scale_log2, lay, GRID_X, stream)
 
     @cute.jit
     def launch_dynamic(
@@ -1143,7 +1228,11 @@ def make_kernel(
         k: Int64,
         v: Int64,
         out: Int64,
-        info: Int64,
+        qs: Int64,
+        ql: Int64,
+        kb: Int64,
+        kl: Int64,
+        rs: Int64,
         scale_log2: Float32,
         lq_rt: Int32,
         q_hs: Int64,
@@ -1161,7 +1250,7 @@ def make_kernel(
             k,
             v,
             out,
-            info,
+            (qs, ql, kb, kl, rs),
             scale_log2,
             (lq_rt, q_hs, q_rs, o_hs, o_rs),
             grid_x,
