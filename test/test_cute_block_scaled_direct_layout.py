@@ -21,6 +21,7 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan as _wrapper_plan
 from helion._testing.cute_nvfp4 import fused_plan as _fused_plan
 import helion.language as hl
+from helion.runtime.cute.host_wrappers.mma_dag import mma_dag_alias_guard
 from helion.runtime.cute.launcher import _copy_strided_reads
 from helion.runtime.cute.launcher import _cute_stage_under_aligned_operands
 
@@ -370,6 +371,37 @@ def test_original_factor_alias_is_checked_before_staging(role: str) -> None:
         _cute_stage_under_aligned_operands(
             SimpleNamespace(_helion_cute_wrapper_plans=[plan]), tuple(args)
         )
+
+
+@pytest.mark.parametrize(("dual_b", "role"), [(False, "lhs"), (True, "rhs1_scale")])
+def test_replacing_a_block_scaled_read_checks_the_original_byte_span(
+    dual_b: bool, role: str
+) -> None:
+    roles = ["lhs", "rhs", "lhs_scale", "rhs_scale", "out"]
+    if dual_b:
+        roles.extend(("rhs1", "rhs1_scale"))
+    plan = {
+        "kind": "block_scaled_mma",
+        **{f"{name}_idx": i for i, name in enumerate(roles)},
+    }
+    if dual_b:
+        plan.update(dual_b=True, prepare="fused")
+    else:
+        plan["format"] = "mxfp8"
+    entry = SimpleNamespace(_helion_cute_wrapper_plans=[plan])
+    args = [torch.arange(64, dtype=torch.uint8) for _ in roles]
+    slot = roles.index(role)
+    args[slot] = torch.arange(65, dtype=torch.uint8)[1:]
+    guard = mma_dag_alias_guard(entry, tuple(args))
+    assert guard is not None
+    guard.check(tuple(args))
+    staged = _cute_stage_under_aligned_operands(entry, tuple(args))
+    assert staged is not None
+    aligned = staged[0][slot]
+    assert aligned.data_ptr() % 16 == 0 and torch.equal(aligned, args[slot])
+    args[slot] = args[roles.index("out")]
+    with pytest.raises(exc.BackendUnsupported, match="overlap|alias"):
+        guard.check(tuple(args))
 
 
 def test_equivalent_scale_swizzles_keep_direct_reads_but_not_an_interior_change() -> (

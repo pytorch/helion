@@ -17,6 +17,8 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan
 from helion.exc import BackendUnsupported
 import helion.language as hl
+from helion.runtime.cute.launch_descriptor import _alias_plan
+from helion.runtime.cute.launch_descriptor import block_scaled_aligned_inputs
 
 pytestmark = pytest.mark.cpu_only
 
@@ -200,6 +202,13 @@ def test_dual_nvfp4_loop_lowers_shared_a_dual_b_and_pointwise_epilogue() -> None
         assert "epilogue_program" in plan
         assert plan["epilogue_program"][2] == 2
         assert "rhs1_idx" in plan and "rhs1_scale_idx" in plan
+        guard = _alias_plan([plan])
+        assert guard is not None
+        for name in ("rhs1", "rhs1_scale"):
+            slot = guard["tensor_names"].index(name)
+            assert guard["tensor_idx"][slot] == plan[f"{name}_idx"]
+            assert not guard["stored"][slot]
+            assert f"{name}_idx" in block_scaled_aligned_inputs(plan)
         make_block_scaled_entry(plan)
 
 

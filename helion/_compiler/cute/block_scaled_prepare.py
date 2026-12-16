@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from ...runtime.cute.plan_facts import uses_dedicated_mxfp8_consumer
 from .block_scaled_config import block_scaled_workspace_shape
 from .mxfp8_prepare import blocked_scale_position
 from .mxfp8_prepare import exec_entry
@@ -350,11 +351,7 @@ def preparation_source(plan: Mapping[str, object]) -> str:
 
 
 def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
-    if (
-        plan.get("format") == "mxfp8"
-        and "block_scaled_batch_size" not in plan
-        and plan.get("fused") is None
-    ):
+    if uses_dedicated_mxfp8_consumer(plan):
         from .mxfp8_prepare import make_mxfp8_entry
 
         return make_mxfp8_entry(plan)
