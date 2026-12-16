@@ -36,10 +36,11 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
     cache, mask, alias, collective, and launch legality remain compiler checks.
 
     The cross-CTA race check (``lane_cluster_split.cluster_split_races``) is
-    one of those compiler checks and needs code generation's tile
-    strategies, so a kernel whose split it declines, such as a
-    running-statistic update beside the reduction, still gets these seeds;
-    they compile as if ``cute_cluster_n`` were 1.
+    one of those compiler checks, and these seeds do not ask it at binding
+    (``lane_cluster_split.rolled_cluster_split_races`` does, for
+    ``CuteLowGridClusterHeuristic``), so a kernel whose split it declines,
+    such as a running-statistic update beside the reduction, still gets
+    these seeds; they compile as if ``cute_cluster_n`` were 1.
 
     Neutral PDL and replicated/independent L2-retention profiles use existing
     public knobs. These are search candidates, never promoted defaults.

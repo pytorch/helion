@@ -23,24 +23,41 @@ _ROWS, _ROWS_PER_SPLIT = 4700, 600
 
 
 # The row threads of a tile on one warp, on sixteen warps (they combine
-# through shared memory), and on one warp without the vector-loop sink.
+# through shared memory), on one warp without the vector-loop sink, and on
+# one warp with one column per column thread and no vector lanes.
+_ONE_WARP: dict[str, object] = {}
+_SHARED_MEMORY: dict[str, object] = {
+    "block_sizes": [1, 32, 512],
+    "num_threads": [1, 4, 128],
+    "cute_lane_unroll": 4,
+}
+_UNSUNK: dict[str, object] = {"cute_vloop_sink": False, "cute_lane_unroll": 1}
+_COLUMN_PER_THREAD: dict[str, object] = {
+    "block_sizes": [1, 2, 128],
+    "cute_vector_widths": [1, 1, 1],
+}
 _LAYOUTS = pytest.mark.parametrize(
     "layout",
-    [
-        {},
-        {
-            "block_sizes": [1, 32, 512],
-            "num_threads": [1, 4, 128],
-            "cute_lane_unroll": 4,
-        },
-        {"cute_vloop_sink": False, "cute_lane_unroll": 1},
-    ],
-    ids=["one_warp", "shared_memory", "unsunk"],
+    [_ONE_WARP, _SHARED_MEMORY, _UNSUNK, _COLUMN_PER_THREAD],
+    ids=["one_warp", "shared_memory", "unsunk", "column_per_thread"],
 )
 
 
-@_LAYOUTS
-def test_deferred_sums_add_every_row_once(layout: dict[str, object]) -> None:
+@pytest.mark.parametrize(
+    ("layout", "y_dtype"),
+    [
+        (_ONE_WARP, torch.bfloat16),
+        (_SHARED_MEMORY, torch.bfloat16),
+        (_UNSUNK, torch.bfloat16),
+        # The split column heuristic's first seed beside an fp64 load, where
+        # its grid leaves SMs idle: one column per column thread, no lanes.
+        (_COLUMN_PER_THREAD, torch.float64),
+    ],
+    ids=["one_warp", "shared_memory", "unsunk", "column_per_thread_fp64"],
+)
+def test_deferred_sums_add_every_row_once(
+    layout: dict[str, object], y_dtype: torch.dtype
+) -> None:
     config = {**SPLIT_CONFIG, **layout}
     kernels = [
         helion.kernel(
@@ -54,7 +71,7 @@ def test_deferred_sums_add_every_row_once(layout: dict[str, object]) -> None:
     bound = kernels[1].bind(
         (
             torch.empty(_ROWS, 64, dtype=torch.bfloat16, device=DEVICE),
-            torch.empty(_ROWS, 64, dtype=torch.bfloat16, device=DEVICE),
+            torch.empty(_ROWS, 64, dtype=y_dtype, device=DEVICE),
             _ROWS_PER_SPLIT,
         )
     )
@@ -66,7 +83,7 @@ def test_deferred_sums_add_every_row_once(layout: dict[str, object]) -> None:
     # Small integers: every product and partial sum is exact in fp32, so
     # the order of the adds cannot show.
     x = torch.randint(-4, 5, (_ROWS, 64), device=DEVICE).to(torch.bfloat16)
-    y = torch.randint(-4, 5, (_ROWS, 64), device=DEVICE).to(torch.bfloat16)
+    y = torch.randint(-4, 5, (_ROWS, 64), device=DEVICE).to(y_dtype)
     expected = split_column_sums_reference(x, y, _ROWS_PER_SPLIT)
     for kernel in kernels:
         for actual, reference in zip(
@@ -75,7 +92,7 @@ def test_deferred_sums_add_every_row_once(layout: dict[str, object]) -> None:
             assert torch.equal(actual.double(), reference)
     # Random values: the deferred combine adds in another order.
     x = torch.randn(_ROWS, 64, device=DEVICE, dtype=torch.bfloat16)
-    y = torch.randn(_ROWS, 64, device=DEVICE, dtype=torch.bfloat16)
+    y = torch.randn(_ROWS, 64, device=DEVICE, dtype=y_dtype)
     expected = split_column_sums_reference(x, y, _ROWS_PER_SPLIT)
     for kernel in kernels:
         for actual, reference in zip(

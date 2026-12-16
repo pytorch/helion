@@ -133,7 +133,11 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     masks (leaving rank-3 batched masks and companion-residual defaults
     unchanged).
     ``epilogue_transcendental_ops`` counts the distinct transcendental unary
-    ops the chain applies (``Tcgen05UnaryEpilogueChain.transcendental_op_count``).
+    ops the chain applies (``Tcgen05UnaryEpilogueChain.transcendental_op_count``);
+    ``epilogue_erf`` records an error function of the carrier among them
+    (``Tcgen05UnaryEpilogueChain.applies_erf``), for the chain of a stored
+    tile: facts without an output ring (``no_output_ring``, the row-scatter
+    sinks, whose chains' ops the count sums) record none.
     ``exchange_bytes`` are the row-reduction sinks' hand-off between the
     warps that share a row (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per
     sink), which only the bm=128 CTA pair allocates (``"warp_pair"``
@@ -174,6 +178,7 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     a_side_k_reduction_with_prologue: bool = False
     a_side_k_reduction_term_count: int = 0
     a_side_k_reduction_post_count: int = 0
+    epilogue_erf: bool = False
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -766,6 +771,7 @@ def analyze_pipeline_smem_facts(
             if candidate.side_k_reduction is not None
             else 0
         ),
+        epilogue_erf=chain.applies_erf,
     )
 
 
