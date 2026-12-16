@@ -11,6 +11,7 @@ from .config_fragment import IntegerFragment as IntegerFragment
 from .config_fragment import ListOf as ListOf
 from .config_fragment import NumThreadsFragment as NumThreadsFragment
 from .config_fragment import PowerOfTwoFragment as PowerOfTwoFragment
+from .config_model.search import ConfigModelSearch as ConfigModelSearch
 from .config_spec import ConfigSpec as ConfigSpec
 from .de_surrogate_hybrid import DESurrogateHybrid as DESurrogateHybrid
 from .differential_evolution import (
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from .base_search import BaseSearch
 
 search_algorithms: dict[str, type[BaseSearch]] = {
+    "ConfigModelSearch": ConfigModelSearch,
     "DESurrogateHybrid": DESurrogateHybrid,
     "LFBOPatternSearch": LFBOPatternSearch,
     "LFBOTreeSearch": LFBOTreeSearch,

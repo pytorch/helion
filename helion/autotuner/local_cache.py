@@ -206,6 +206,8 @@ def _search_and_timing_policy_hash(
     semantics version ordinary one-bank keys across every backend and AOT mode.
     Every key of a search with rotating input banks also carries the bank
     timing version (``_BANK_TIMING_VERSION``).
+    A search that keys by its algorithm (``BaseSearch.keys_cache_by_algorithm``)
+    names it and its ``_algorithm_cache_policy`` in other kernels' keys too.
     Explicit AOT artifacts use stable identifiers even when custom provider or
     callback state cannot be fingerprinted; their owner must regenerate them
     after changes to that state. This does not enable automatic winner reuse.
@@ -272,6 +274,16 @@ def _search_and_timing_policy_hash(
                     "input_banks": banks,
                     "final_selection": autotuner.final_selection,
                 }
+        if autotuner.keys_cache_by_algorithm:
+            # A search whose winner differs in kind from the default search's
+            # (ConfigModelSearch: a model's choice): its key names it, so
+            # neither reads the other's entry.
+            policy = {
+                "schema": "algorithm_policy_v1",
+                "search": type(autotuner).__name__,
+                "algorithm": autotuner._algorithm_cache_policy(),
+                "search_policy": policy,
+            }
         accuracy_check = keyable_accuracy_check(autotuner.settings)
         if accuracy_check is not None and autotuner.settings.autotune_accuracy_check:
             # Accuracy validation applies independently of bank count, timing

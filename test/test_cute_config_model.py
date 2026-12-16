@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import csv
 import json
 import math
+from pathlib import Path
+import tempfile
 import unittest
 
 import pytest
@@ -9,10 +12,19 @@ import torch
 
 import helion
 from helion._testing.cute_codegen import cpu_bind
+from helion.autotuner import LFBOTreeSearch
+from helion.autotuner.config_model.dataset import KernelSamples
+from helion.autotuner.config_model.dataset import load_searches
 from helion.autotuner.config_model.features import FEATURES_VERSION
 from helion.autotuner.config_model.features import config_features
 from helion.autotuner.config_model.features import kernel_features
 from helion.autotuner.config_model.features import knob_by_axis
+from helion.autotuner.config_model.model import ConfigModel
+from helion.autotuner.config_model.search import ConfigModelSearch
+from helion.autotuner.config_model.search import rank_configs
+from helion.autotuner.local_cache import _search_policy_hash
+from helion.autotuner.logger import _AUTOTUNE_CSV_FIELDS
+from helion.autotuner.logger import _json_safe
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -276,6 +288,158 @@ class TestFeatures(unittest.TestCase):
         row = config_features(_features(), config, surface)
         self.assertEqual(row["cute.vector_bytes"], 2)
         self.assertEqual(row["cute.log2_cta_threads"], math.log2(4 * 64))
+
+
+def _kernel(name: str, times: dict[int, float], features: dict) -> KernelSamples:
+    return KernelSamples(
+        run_id=name,
+        kernel_name=name,
+        features=features,
+        samples=[({"block_sizes": [16, b]}, ms) for b, ms in times.items()],
+    )
+
+
+class TestModel(unittest.TestCase):
+    def test_learns_a_ranking_across_kernels(self) -> None:
+        features = _features()
+        # Wider contiguous blocks are faster in every training kernel.
+        train = [
+            _kernel(
+                f"k{i}", {b: (1 + i) * 1024 / b for b in (8, 16, 32, 64, 128)}, features
+            )
+            for i in range(6)
+        ]
+        for kind in ("tree", "gbt"):
+            model = ConfigModel.fit(train, kind=kind)
+            scores = model.score(features, [{"block_sizes": [16, b]} for b in (8, 128)])
+            self.assertLess(scores[1], scores[0], kind)
+            with tempfile.TemporaryDirectory() as tmp:
+                model.save(Path(tmp) / "m.pkl")
+                loaded = ConfigModel.load(Path(tmp) / "m.pkl")
+            self.assertEqual(loaded.feature_names, model.feature_names)
+
+    def test_rank_configs_returns_scored_candidates(self) -> None:
+        features = _features()
+        train = [
+            _kernel(f"k{i}", {b: 1024 / b for b in (8, 16, 32, 64, 128)}, features)
+            for i in range(3)
+        ]
+        surface = _bound().env.config_spec.search_surface
+        model = ConfigModel.fit(train, kind="tree", surface=surface)
+        ranked = rank_configs(_bound(), model, random_configs=8, beam=2, max_rounds=2)
+        self.assertGreater(len(ranked), 1)
+        self.assertEqual([r.score for r in ranked], sorted(r.score for r in ranked))
+        self.assertIn(ranked[0].origin, {"default", "seed", "random", "neighbor"})
+        self.assertIn("neighbor", {r.origin for r in ranked})
+        # A model trained without the backend's features ranks without them.
+        plain = ConfigModel.fit(train, kind="tree")
+        self.assertTrue(rank_configs(_bound(), plain, random_configs=8, max_rounds=1))
+
+    def test_cache_keys_name_the_model(self) -> None:
+        # A model's choice is not the default search's winner, and another
+        # model's or another top_k's choice is neither.
+        features = _features()
+        surface = _bound().env.config_spec.search_surface
+        train = [_kernel("k", {b: 1024 / b for b in (8, 16, 32, 64, 128)}, features)]
+        first = ConfigModel.fit(train, kind="tree", surface=surface)
+        other = ConfigModel.fit(train, kind="tree", surface=surface, clip_log2=1.0)
+        x = torch.randn(256, 512, dtype=torch.bfloat16)
+        args = (x, torch.randn(512, 256, dtype=torch.bfloat16).t())
+
+        def key(search: object) -> str:
+            return _search_policy_hash(search, cute_flash_search_enabled=False)
+
+        keys = {
+            key(LFBOTreeSearch(_bound(), args)),
+            key(ConfigModelSearch(_bound(), args, model=first)),
+            key(ConfigModelSearch(_bound(), args, model=other)),
+            key(ConfigModelSearch(_bound(), args, model=first, top_k=0)),
+        }
+        self.assertEqual(len(keys), 4)
+        self.assertEqual(
+            key(ConfigModelSearch(_bound(), args, model=first)),
+            key(ConfigModelSearch(_bound(), args, model=first)),
+        )
+
+    def test_refuses_kernels_it_cannot_score(self) -> None:
+        features = _features()
+        train = [_kernel("k", {b: 1024 / b for b in (8, 16, 32)}, features)]
+        model = ConfigModel.fit(train, kind="tree")
+        model.check_compatible(features, None)
+        surface = _bound().env.config_spec.search_surface
+        with self.assertRaisesRegex(ValueError, "without the backend"):
+            model.check_compatible(features, surface)
+        with self.assertRaisesRegex(ValueError, "trained on cute kernels"):
+            model.check_compatible({**features, "backend": "triton"}, None)
+        with self.assertRaisesRegex(ValueError, "features version"):
+            model.check_compatible({**features, "version": 0}, None)
+
+
+class TestDataset(unittest.TestCase):
+    def test_joins_csv_rows_to_records(self) -> None:
+        features = _features()
+        # A feature the kernel lacks, which an older log may hold as NaN.
+        features = {
+            **features,
+            "scalars": {
+                **features["scalars"],
+                "kernel.log2_reduction_extent": math.nan,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "run"
+            record = {
+                "run_id": "r1",
+                "kernel_name": "k",
+                "kernel_features": features,
+                "configs": {"a": {"block_sizes": [16, 64]}},
+            }
+            records = [
+                record,
+                # A re-run of the search records the configs it timed.
+                {**record, "configs": {"b": {"block_sizes": [16, 8]}}},
+                # Features of another version are not this Helion's.
+                {
+                    **record,
+                    "run_id": "r2",
+                    "kernel_features": {**features, "version": 0},
+                },
+                # Two searches of one run_id with different features (the id
+                # leaves out strides): the CSV cannot tell their times apart.
+                {**record, "run_id": "r3"},
+                {
+                    **record,
+                    "run_id": "r3",
+                    "kernel_features": {**features, "contiguous_axis": 0},
+                },
+                # Likewise a search whose record has features of another
+                # version (or none) beside one with current features.
+                {**record, "run_id": "r4"},
+                {**record, "run_id": "r4", "kernel_features": None},
+            ]
+            # As the autotune log writes them: NaN as text, no NaN literal.
+            base.with_suffix(".meta.jsonl").write_text(
+                "".join(
+                    json.dumps(_json_safe(r), allow_nan=False) + "\n" for r in records
+                )
+            )
+            with base.with_suffix(".csv").open("w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(_AUTOTUNE_CSV_FIELDS)
+                w.writerow(["r1", "1", "a", "0", "ok", "2.0", "0.1", ""])
+                w.writerow(["r1", "2", "a", "0", "ok", "1.5", "0.1", ""])
+                w.writerow(["r1", "3", "b", "0", "ok", "4.0", "0.1", ""])
+                w.writerow(["r1", "4", "b", "0", "error", "", "0.1", ""])
+                w.writerow(["r2", "5", "a", "0", "ok", "1.0", "0.1", ""])
+                w.writerow(["r3", "6", "a", "0", "ok", "1.0", "0.1", ""])
+                w.writerow(["r4", "7", "a", "0", "ok", "1.0", "0.1", ""])
+            (kernel,) = load_searches([base])
+        self.assertEqual(kernel.best_ms, 1.5)
+        self.assertEqual(sorted(ms for _, ms in kernel.samples), [1.5, 4.0])
+        model = ConfigModel.fit([kernel], kind="tree")
+        self.assertEqual(
+            len(model.score(kernel.features, [{"block_sizes": [16, 8]}])), 1
+        )
 
 
 if __name__ == "__main__":

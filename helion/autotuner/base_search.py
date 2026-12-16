@@ -672,6 +672,11 @@ class BaseSearch(BaseAutotuner):
     # search for a kernel that asks for some, which keeps LFBOTreeSearch
     # (``default_autotuner_fn``).
     runs_finishing_rounds: bool = True
+    # Whether the autotune cache keys this search's winners by the search and
+    # its ``_algorithm_cache_policy`` on every kernel, not only CuTe flash
+    # ones: a search whose winner differs in kind from the default search's
+    # (ConfigModelSearch's model choice) must not share its entries.
+    keys_cache_by_algorithm: bool = False
     # The config the search timed the returned kernel under, where it returns
     # a simpler config of that kernel (``_simplified_selected_config``): the
     # trace's trial rows are keyed by this one.
