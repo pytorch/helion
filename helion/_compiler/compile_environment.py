@@ -35,7 +35,7 @@ from torch._subclasses import FakeTensor
 import torch.distributed as dist
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.fx.experimental.symbolic_shapes import StatelessSymbolicContext
+from torch.fx.experimental.symbolic_shapes import StatefulSymbolicContext
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.functions import FloorDiv
@@ -299,27 +299,41 @@ def _is_supported_tensor_input_source(source: Source) -> bool:
 
 
 # Set by the torch.compile HOP lowering on its example inputs: the dims
-# Dynamo's graph keeps static, which the captured trace bound as literals.
+# and non-unit strides Dynamo's graph keeps static, which the captured
+# trace bound as literals.
 HELION_STATIC_DIMS_ATTR = "_helion_static_dims"
+HELION_STATIC_STRIDES_ATTR = "_helion_static_strides"
 
 
 def _static_dims_symbolic_context(
-    tensor: torch.Tensor,
-) -> StatelessSymbolicContext | None:
+    tensor: torch.Tensor, source: Source, shape_env: ShapeEnv
+) -> StatefulSymbolicContext | None:
     """A dynamic-shape fakeification of ``tensor`` that keeps its
-    ``HELION_STATIC_DIMS_ATTR`` dims static (None: the default context)."""
-    static_dims = getattr(tensor, HELION_STATIC_DIMS_ATTR, None)
-    if not static_dims:
+    ``HELION_STATIC_DIMS_ATTR`` dims and ``HELION_STATIC_STRIDES_ATTR``
+    strides static (None: the default context)."""
+    static_dims = getattr(tensor, HELION_STATIC_DIMS_ATTR, None) or ()
+    static_strides = getattr(tensor, HELION_STATIC_STRIDES_ATTR, None) or ()
+    if not static_dims and not static_strides:
         return None
     ndim = tensor.dim()
-    return StatelessSymbolicContext(
+    return StatefulSymbolicContext(
         dynamic_sizes=[
             DimDynamic.STATIC if i in static_dims else DimDynamic.DUCK
             for i in range(ndim)
         ],
-        dynamic_strides=[DimDynamic.INFER_STRIDE] * ndim,
-        constraint_sizes=[None] * ndim,
-        constraint_strides=[None] * ndim,
+        dynamic_strides=[
+            DimDynamic.DYNAMIC if i in static_strides else DimDynamic.INFER_STRIDE
+            for i in range(ndim)
+        ],
+        tensor_source=source,
+        shape_env_to_source_to_symbol_cache={
+            id(shape_env): {
+                TensorPropertySource(
+                    source, TensorProperty.STRIDE, i
+                ).name: sympy.Integer(tensor.stride(i))
+                for i in static_strides
+            }
+        },
     )
 
 
@@ -4610,7 +4624,9 @@ class CompileEnvironment:
                 tensor,
                 shape_env=self.shape_env,
                 source=source,
-                symbolic_context=_static_dims_symbolic_context(tensor),
+                symbolic_context=_static_dims_symbolic_context(
+                    tensor, source, self.shape_env
+                ),
             )
             # a concrete offset: the tensor's dims are all static (or it has
             # none), or it starts its storage on a PyTorch that keeps a zero

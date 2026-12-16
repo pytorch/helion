@@ -68,6 +68,7 @@ from ..ast_extension import unparse
 from ..ast_read_writes import ReadWrites
 from ..backend_registry import get_backend
 from ..compile_environment import HELION_STATIC_DIMS_ATTR
+from ..compile_environment import HELION_STATIC_STRIDES_ATTR
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
@@ -1949,6 +1950,14 @@ def lower_helion_kernel(
             )
             if static_dims:
                 setattr(example, HELION_STATIC_DIMS_ATTR, static_dims)
+                has_static_dims = True
+            static_strides = frozenset(
+                i
+                for i, s in enumerate(r.get_stride())
+                if isinstance(s, (int, sympy.Integer)) and int(s) not in (0, 1)
+            )
+            if static_strides:
+                setattr(example, HELION_STATIC_STRIDES_ATTR, static_strides)
                 has_static_dims = True
             # The placeholder stride of 1 proves no layout fact
             # (``CompileEnvironment.traced_strides_hold``).

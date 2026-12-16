@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from torch._guards import Guard
     from torch._guards import Source
 
+    from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.host_function import HostFunction
     from helion.runtime.kernel import BoundKernel
 
@@ -1497,10 +1498,10 @@ def _returned_tensor_names(node: ast.expr | None, result: object) -> list[str | 
 
 
 def _guard_specialized_symints(
-    args: Sequence[object], fake_args: Sequence[object]
+    args: Sequence[object], fake_args: Sequence[object], env: CompileEnvironment
 ) -> bool:
     """Guard foreign SymInts that Helion specialized into constants."""
-    guarded = False
+    to_guard: list[object] = []
     for orig_arg, fake_arg in zip(args, fake_args, strict=True):
         orig_leaves, orig_spec = pytree.tree_flatten(orig_arg)
         fake_leaves, fake_spec = pytree.tree_flatten(fake_arg)
@@ -1510,17 +1511,25 @@ def _guard_specialized_symints(
             if isinstance(orig, torch.Tensor) and isinstance(fake, torch.Tensor):
                 orig_vals = orig.shape + orig.stride()
                 fake_vals = fake.shape + fake.stride()
+                if env.specialized_strides and (source := env.input_sources.get(fake)):
+                    to_guard.extend(
+                        orig.stride()[s.idx]
+                        for s in env.specialized_strides
+                        if s.base == source and s.idx is not None
+                    )
             else:
                 orig_vals, fake_vals = (orig,), (fake,)
-            for orig_s, fake_s in zip(orig_vals, fake_vals, strict=True):
-                if (
-                    isinstance(orig_s, torch.SymInt)
-                    and not isinstance(orig_s.node.expr, sympy.Integer)
-                    and isinstance(fake_s, torch.SymInt)
-                    and isinstance(fake_s.node.expr, sympy.Integer)
-                ):
-                    guard_int(orig_s)
-                    guarded = True
+            to_guard.extend(
+                orig_s
+                for orig_s, fake_s in zip(orig_vals, fake_vals, strict=True)
+                if isinstance(fake_s, torch.SymInt)
+                and fake_s.node.expr.free_symbols <= env.specialized_vars
+            )
+    guarded = False
+    for s in to_guard:
+        if isinstance(s, torch.SymInt) and not isinstance(s.node.expr, sympy.Integer):
+            guard_int(s)
+            guarded = True
     return guarded
 
 
@@ -1544,7 +1553,9 @@ def infer_output_spec(
     bound = kernel._bind_isolated(args)
     # Propagate Helion specializations to Dynamo's ShapeEnv so Dynamo guards those dims
     # and capture/lowering agree on their concrete values.
-    if bound.env.specialized_vars and _guard_specialized_symints(args, bound.fake_args):
+    if bound.env.specialized_vars and _guard_specialized_symints(
+        args, bound.fake_args, bound.env
+    ):
         bound = kernel._bind_isolated(args)
     assert bound.host_function, "kernel binding succeeded but host_function is None"
     _refuse_store_calls_on_stack_tensors(bound.host_function.body)
