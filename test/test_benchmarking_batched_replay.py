@@ -1484,18 +1484,23 @@ def test_batch_memory_guard_counts_what_a_call_keeps(monkeypatch) -> None:
     kept: list[torch.Tensor] = []
 
     def allocating() -> torch.Tensor:
-        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)  # 16 MB
+        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)  # 16 MiB
 
     def in_place() -> None:
         kept.append(torch.empty(0, device=DEVICE))
 
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 30, 1 << 31))
-    # a quarter of 1 GB holds sixteen 16 MB outputs
-    assert benchmarking._batch_memory_calls([allocating], 256) == 16
-    assert benchmarking._batch_memory_calls([allocating], 8) == 8
+    # 560 MiB free, of which the guard takes a quarter, 140 MiB.  A 16 MiB
+    # output reads as 16 to 17 MiB: the caching allocator hands a request a
+    # free block that it cached whole when no more than 1 MiB of it would be
+    # left over, and which blocks it has cached depends on the tests that ran
+    # before in the process.  140 MiB holds eight outputs of either size,
+    # and its quarter, 35 MiB, two.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (560 << 20, 1 << 31))
+    assert benchmarking._batch_memory_calls([allocating], 256) == 8
+    assert benchmarking._batch_memory_calls([allocating], 4) == 4
     assert benchmarking._batch_memory_calls([allocating], 1) == 1
     # an interleaved population holds every candidate's batch at once
-    assert benchmarking._batch_memory_calls([allocating] * 4, 256) == 4
+    assert benchmarking._batch_memory_calls([allocating] * 4, 256) == 2
     # a call that keeps nothing is not capped
     assert benchmarking._batch_memory_calls([in_place], 256) == 256
 
@@ -1533,23 +1538,27 @@ def test_batch_memory_guard_reads_a_collected_call_by_what_it_allocated(
         gc.collect()
         return with_a_temporary()
 
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 30, 1 << 31))
+    # A quarter of 560 MiB, 140 MiB, holds eight outputs whether one reads
+    # as 16 or as 17 MiB (the caching allocator hands a request a cached
+    # free block whole when no more than 1 MiB of it would be left over, by
+    # what the tests before left cached), and four of twice that.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (560 << 20, 1 << 31))
     was_enabled = gc.isenabled()
     gc.disable()  # only the calls' own collections free the garbage
     try:
         leave_cyclic_garbage()
-        # a quarter of 1 GB holds sixteen 16 MB outputs; read live, the call
-        # keeps -16 MB and the batch is uncapped: under cudaMallocAsync the
-        # case that remains, as on origin/main, not the answer meant
+        # read live, the call keeps -16 MB and the batch is uncapped: under
+        # cudaMallocAsync the case that remains, as on origin/main, not the
+        # answer meant
         assert benchmarking._batch_memory_calls([collecting], 256) == (
-            16 if native else 256
+            8 if native else 256
         )
         # 32 MB allocated in all against 16 MB kept
         assert benchmarking._batch_memory_calls([collecting_with_a_temporary], 256) == (
-            8 if native else 16
+            4 if native else 8
         )
         # without a collection the reading is the live one
-        assert benchmarking._batch_memory_calls([with_a_temporary], 256) == 16
+        assert benchmarking._batch_memory_calls([with_a_temporary], 256) == 8
     finally:
         gc.collect()  # no garbage of this test is left for a later one
         if was_enabled:
@@ -1569,8 +1578,9 @@ def test_batch_memory_guard_caps_every_rank_alike(monkeypatch) -> None:
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 30, 1 << 31))
     monkeypatch.setattr(benchmarking, "all_gather_object", lambda obj, group: [obj, 4])
     assert benchmarking._batch_memory_calls([allocating], 256, "ranks") == 4
-    # this rank fits 4 in a quarter of 256 MB, the other 16
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 28, 1 << 31))
+    # this rank fits 4 in a quarter of 280 MiB, outputs of 16 to 17 MiB (as
+    # the allocator's cached blocks have it), the other 16
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (280 << 20, 1 << 31))
     monkeypatch.setattr(benchmarking, "all_gather_object", lambda obj, group: [16, obj])
     assert benchmarking._batch_memory_calls([allocating], 256, "ranks") == 4
 

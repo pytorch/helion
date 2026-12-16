@@ -26,8 +26,10 @@ from helion.autotuner import search_algorithms
 from helion.autotuner.base_search import BenchmarkResult
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import PreludeStep
+from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_fragment import ListOf
 from helion.autotuner.config_fragment import NumThreadsFragment
 from helion.autotuner.config_fragment import PowerOfTwoFragment
@@ -35,6 +37,7 @@ from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.heuristic_policy import HeuristicMove
 from helion.autotuner.heuristic_policy import HeuristicPolicy
 from helion.autotuner.heuristic_policy import LoopAxis
+from helion.autotuner.heuristic_search import _RECOVERY_TRIALS
 from helion.autotuner.heuristic_search import HeuristicSearch
 from helion.autotuner.heuristic_search import coordinate_values
 from helion.autotuner.heuristic_search import most_different_first
@@ -42,6 +45,7 @@ from helion.autotuner.logger import AutotuningLogger
 from helion.exc import InvalidConfig
 from helion.exc import NoConfigFound
 from helion.runtime.config import Config
+from helion.runtime.config_cache import ConfigCache
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
@@ -224,6 +228,7 @@ def scripted(
     rewrite: Callable[[list[object]], list[object]] | None = None,
     in_place: bool = False,
     skipped: Callable[[list[object]], bool] | None = None,
+    timeout: Callable[[list[object]], bool] | None = None,
     fields: list[tuple[str, int | None, ConfigSpecFragment]] | None = None,
     **kwargs: object,
 ) -> Iterator[tuple[HeuristicSearch, Run]]:
@@ -248,8 +253,10 @@ def scripted(
     the place of a candidate (``in_place``: the filter edits the config it
     is given); what is timed, declined, filtered or skipped is that config,
     and the result names it. ``skipped`` configs are those a batch does not
-    attempt, as when the time budget stops it. ``fields`` are the kernel's
-    flat coordinates where they are not ``FIELDS``."""
+    attempt, as when the time budget stops it. ``timeout`` configs time
+    out: no reading, and the provider's "timeout".
+    ``fields`` are the kernel's flat coordinates where they are not
+    ``FIELDS``."""
     generation = ScriptedGeneration(seeds, invalid, user_seeds, draws, repair, fields)
     kernel = mock_kernel(
         Settings(autotune_log_level=logging.CRITICAL),
@@ -352,6 +359,8 @@ def scripted(
                 # and gives a config whose output is wrong no reading
                 perf, status = math.inf, "accuracy_error"
                 rejected.append(fn)
+            elif status == "ok" and timeout is not None and timeout(values):
+                perf, status = math.inf, "timeout"
             elif not math.isfinite(perf):
                 status = "error"
             results.append(
@@ -424,7 +433,60 @@ def bowl(values: list[object]) -> float:
     return cost
 
 
+@contextlib.contextmanager
+def repairing(
+    failed: list[object],
+    proves: list[object],
+    functions: list[object] | None = None,
+) -> Iterator[None]:
+    """Within it, inside ``scripted``, the provider repairs the config
+    ``failed`` with the result of the config ``proves`` once that one is
+    benchmarked: the two generate the same code, which ``failed`` did not
+    get to run (``_apply_effective_source_repairs``). ``functions`` takes
+    the compiled function of ``proves``."""
+    generation = ScriptedGeneration(())
+    repairs: ConfigCache[BenchmarkResult] = ConfigCache()
+    scripted_batch = HeuristicSearch.benchmark_batch
+
+    def batch(
+        self: HeuristicSearch, configs: list[Config], **kwargs: Any
+    ) -> list[BenchmarkResult]:
+        results = scripted_batch(self, configs, **kwargs)
+        for result in results:
+            if generation.flatten(result.config) == proves:
+                if functions is not None:
+                    functions.append(result.fn)
+                repairs[generation.unflatten(failed)] = BenchmarkResult(
+                    config=generation.unflatten(failed),
+                    fn=result.fn,
+                    perf=result.perf,
+                    status="deduplicated",
+                    compile_time=None,
+                )
+        return results
+
+    def take(provider: LocalBenchmarkProvider) -> ConfigCache[BenchmarkResult]:
+        taken: ConfigCache[BenchmarkResult] = ConfigCache()
+        for config in [*repairs]:
+            taken[config] = repairs.pop(config)
+        return taken
+
+    with (
+        patch.object(HeuristicSearch, "benchmark_batch", new=batch),
+        patch.object(
+            LocalBenchmarkProvider,
+            "take_effective_source_repairs",
+            autospec=True,
+            side_effect=take,
+        ),
+    ):
+        yield
+
+
 BOWL_BEST = [32, 16, 8, "xyz", False, ["tensor_descriptor"] * 3]
+# The batches of a search whose first batch ran nothing, up to where its
+# recovery stops for the seeds that still wait.
+RECOVERY_BEGUN = ["Initial population", "Untuned config", "Random fallback population"]
 
 
 class TestHelpers(unittest.TestCase):
@@ -629,6 +691,26 @@ class TestHeuristicSearch(unittest.TestCase):
             ],
             [["host_tensor_descriptors", "to", "True", "below_us", 100.0]],
         )
+        # and so are its lead moves: a search's cache key changes with them
+        self.assertEqual(cast("dict", described["policy"])["lead_moves"], [])
+        leading = dataclasses.replace(policy, lead_moves=(launch,))
+        with scripted(bowl, seeds=[flat()], policy=leading) as (search, run):
+            with_lead = search._algorithm_cache_policy()
+        self.assertEqual(
+            cast("dict", with_lead["policy"])["lead_moves"],
+            [["host_tensor_descriptors", "to", "True", "below_us", 100.0]],
+        )
+        self.assertEqual(
+            {
+                **with_lead,
+                "policy": {**cast("dict", with_lead["policy"]), "lead_moves": []},
+            },
+            described,
+        )
+        # (a result cached by a search that had no lead moves, and one batch
+        # of random configs for a first batch that did not run, is not this
+        # search's)
+        self.assertGreaterEqual(cast("int", described["heuristic_version"]), 3)
 
     def test_user_seeds_are_all_timed_first_in_the_users_order(self):
         compiler = [flat(b0=1 << i) for i in range(6)]
@@ -1300,6 +1382,57 @@ class TestHeuristicSearch(unittest.TestCase):
             flat(pid="xyz", indexing=["tensor_descriptor"] * 3, warps=8),
         )
 
+    def test_a_move_of_the_wrong_kind_for_its_knob_changes_nothing(self):
+        """``fill`` is for a per-site list, one coordinate that holds a
+        value per site, and ``to`` for a knob that is none. A knob with a
+        coordinate of its own per block is no list: a fill passes over it,
+        as ``to`` passes over a list, and ``to`` sets each of its
+        coordinates in a config of its own."""
+        fields: list[tuple[str, int | None, ConfigSpecFragment]] = [
+            ("flatten_loops", 0, BooleanFragment()),
+            ("flatten_loops", 1, BooleanFragment()),
+            ("indexing", None, ListOf(EnumFragment(("pointer", "descriptor")), 2)),
+        ]
+        seed: list[object] = [True, True, ["pointer", "pointer"]]
+        for moves, timed in (
+            (
+                (
+                    HeuristicMove("flatten_loops", fill=False),
+                    HeuristicMove("indexing", to="descriptor"),
+                ),
+                [],
+            ),
+            (
+                (
+                    HeuristicMove("flatten_loops", to=False),
+                    HeuristicMove("indexing", fill="descriptor"),
+                ),
+                [
+                    [False, True, ["pointer", "pointer"]],
+                    [True, False, ["pointer", "pointer"]],
+                    [True, True, ["descriptor", "descriptor"]],
+                ],
+            ),
+        ):
+            policy = HeuristicPolicy(
+                lead_moves=moves,
+                leave=frozenset({"flatten_loops", "indexing"}),
+                loop_structure=(),
+            )
+            with (
+                self.subTest(moves=moves),
+                scripted(
+                    lambda values: 1.0 + (values != seed),
+                    seeds=[seed],
+                    fields=fields,
+                    policy=policy,
+                    max_trials=6,
+                    restart_batch=0,
+                ) as (search, run),
+            ):
+                search.autotune()
+                self.assertEqual(run.timed, [seed, *timed])
+
     def test_a_move_that_does_not_help_is_not_kept(self):
         policy = HeuristicPolicy(
             moves=(HeuristicMove("host_tensor_descriptors", to=True),)
@@ -1621,7 +1754,9 @@ class TestHeuristicSearch(unittest.TestCase):
         config among them, which generates the code of the one that becomes
         the incumbent. The search asked for that config as it asks for a
         move's: the kept move finds it known, as the incumbent itself, and
-        stays, and the next move is tried with the switch."""
+        stays, and the next move is tried with the switch. (No compiler
+        seed ran, so the search goes through the loop geometry before its
+        moves: this policy names none.)"""
 
         def perf(values: list[object]) -> float:
             if values[B0] != 8:
@@ -1640,6 +1775,7 @@ class TestHeuristicSearch(unittest.TestCase):
                 HeuristicMove("pid_type", to="xyz"),
             ),
             leave=frozenset(key for key, _, _ in FIELDS),
+            geometry=(),
         )
         with scripted(
             perf,
@@ -2090,6 +2226,235 @@ class TestHeuristicSearch(unittest.TestCase):
         self.assertEqual(
             ScriptedGeneration(()).flatten(best), flat(pid="xyz", host=True)
         )
+
+    def test_lead_moves_come_after_the_sequence_moves_and_before_the_others(self):
+        """The moves stage of a kernel with seeds: the sequence moves where
+        the search's readings hold the launch gap, then the policy's lead
+        moves, then its other moves, each from the incumbent the one before
+        left. A search timed alone has no sequence move and starts with the
+        lead moves."""
+        every = ["tensor_descriptor"] * 3
+        policy = HeuristicPolicy(
+            moves=(HeuristicMove("pid_type", to="xyz"),),
+            lead_moves=(
+                HeuristicMove("indexing", fill="tensor_descriptor"),
+                HeuristicMove("num_warps", step=1, follow=False),
+            ),
+            sequence_moves=(HeuristicMove("host_tensor_descriptors", to=True),),
+            leave=frozenset(key for key, _, _ in FIELDS),
+        )
+        prelude = BenchmarkPrelude((PreludeStep(lambda: None, ()),), ())
+
+        def perf(values: list[object]) -> float:
+            # every move helps
+            reading = 0.02 * (0.7 if values[HOST] else 1.0)
+            reading *= 0.8 if values[INDEXING] == every else 1.0
+            reading *= 0.85 if values[WARPS] == 8 else 1.0
+            return reading * (0.9 if values[PID] == "xyz" else 1.0)
+
+        for reads_gaps, timed in (
+            (
+                True,
+                [
+                    flat(),
+                    flat(host=True),
+                    flat(host=True, indexing=every),
+                    flat(host=True, indexing=every, warps=8),
+                    flat(host=True, indexing=every, warps=8, pid="xyz"),
+                ],
+            ),
+            (
+                False,
+                [
+                    flat(),
+                    flat(indexing=every),
+                    flat(indexing=every, warps=8),
+                    flat(indexing=every, warps=8, pid="xyz"),
+                ],
+            ),
+        ):
+
+            def settle(
+                self: HeuristicSearch,
+                members: list[PopulationMember],
+                visited: object = None,
+                reads_gaps: bool = reads_gaps,
+            ) -> None:
+                self._benchmark_prelude = prelude if reads_gaps else None
+                self.traces_candidates = reads_gaps
+
+            with (
+                self.subTest(reads_gaps=reads_gaps),
+                patch.object(
+                    HeuristicSearch,
+                    "_settle_candidate_timer",
+                    autospec=True,
+                    side_effect=settle,
+                ),
+                # (the setting of the kernel the search is made for)
+                patch.dict(os.environ, {"HELION_AUTOTUNE_PRELUDE_REGIME": "flush"}),
+                scripted(
+                    perf, seeds=[flat()], policy=policy, max_trials=5, restart_batch=0
+                ) as (search, run),
+            ):
+                best = search.autotune()
+                self.assertEqual(run.timed, timed)
+                self.assertEqual(run.stages[1:], ["Moves"] * (len(timed) - 1))
+                self.assertEqual(ScriptedGeneration(()).flatten(best), timed[-1])
+
+    def test_lead_moves_lead_the_moves_of_a_branch(self):
+        """A branch tries the lead moves from its start, ahead of the
+        policy's other moves, as the search did from its best seed."""
+        policy = HeuristicPolicy(
+            moves=(HeuristicMove("num_warps", step=1, follow=False),),
+            lead_moves=(HeuristicMove("host_tensor_descriptors", to=True),),
+            leave=frozenset(key for key, _, _ in FIELDS),
+            branch_keys=("pid_type",),
+            geometry=(),
+        )
+
+        def perf(values: list[object]) -> float:
+            # both moves lose on the seed's structure and win on ``xyz``
+            gain = 0.7 if values[PID] == "xyz" else 1.2
+            reading = 1.0 if values[PID] == "flat" else 1.05
+            reading *= gain if values[HOST] else 1.0
+            return reading * (gain if values[WARPS] == 8 else 1.0)
+
+        with scripted(
+            perf, seeds=[flat()], policy=policy, max_trials=6, restart_batch=0
+        ) as (search, run):
+            best = search.autotune()
+        self.assertEqual(
+            run.timed,
+            [
+                flat(),
+                flat(host=True),
+                flat(warps=8),
+                flat(pid="xyz"),
+                flat(pid="xyz", host=True),
+                flat(pid="xyz", host=True, warps=8),
+            ],
+        )
+        self.assertEqual(run.stages[1:], ["Moves", "Moves", "Branch", "Moves", "Moves"])
+        self.assertEqual(
+            ScriptedGeneration(()).flatten(best), flat(pid="xyz", host=True, warps=8)
+        )
+
+    def test_a_kernel_without_seeds_tries_the_lead_moves_before_its_geometry(self):
+        """A kernel without compiler seeds walks its loop geometry before
+        the policy's moves, which a small budget never reaches. The lead
+        moves go ahead of that walk (behind the sequence moves, where the
+        search's readings hold the launch gap), and one for a knob the
+        kernel lacks costs no trial. After the walk the moves stage tries
+        them again from the incumbent the walk left, then the other moves:
+        the one that won is that incumbent's value and costs nothing, the
+        one that lost is another config there."""
+        every = ["tensor_descriptor"] * 3
+        policy = HeuristicPolicy(
+            moves=(HeuristicMove("pid_type", to="xyz"),),
+            lead_moves=(
+                HeuristicMove("cute_not_in_this_spec", to=True),
+                # loses on ``bowl``
+                HeuristicMove("host_tensor_descriptors", to=True),
+                # wins
+                HeuristicMove("indexing", fill="tensor_descriptor"),
+            ),
+            geometry=("block_sizes",),
+            leave=frozenset({"num_warps", "pid_type", "host_tensor_descriptors"}),
+        )
+        with scripted(bowl, policy=policy, max_trials=4, restart_batch=0) as (
+            search,
+            run,
+        ):
+            search.autotune()
+        self.assertEqual(
+            run.timed,
+            [
+                flat(),
+                flat(host=True),
+                flat(indexing=every),
+                # the walk's first config, from the lead move that won
+                flat(indexing=every, b0=16),
+            ],
+        )
+        self.assertEqual(run.stages, ["Initial population", "Moves", "Moves", "Walk"])
+        # without lead moves the same budget goes to the geometry
+        with scripted(
+            bowl,
+            policy=dataclasses.replace(policy, lead_moves=()),
+            max_trials=4,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.timed[:2], [flat(), flat(b0=16)])
+        self.assertEqual(run.stages[1:], ["Walk"] * 3)
+
+        # with a budget for all of it: the lead moves, the geometry walk,
+        # then the moves stage from the config the walk tuned
+        with scripted(bowl, policy=policy, max_trials=40, restart_batch=0) as (
+            search,
+            run,
+        ):
+            best = search.autotune()
+        tuned = flat(indexing=every, b0=32, b1=16)
+        self.assertEqual(
+            timed_in(run, "Moves"),
+            [
+                flat(host=True),
+                flat(indexing=every),
+                [*tuned[:HOST], True, *tuned[HOST + 1 :]],
+                [*tuned[:PID], "xyz", *tuned[PID + 1 :]],
+            ],
+        )
+        self.assertEqual(run.stages[1:3], ["Moves", "Moves"])
+        first_other = run.timed.index([*tuned[:HOST], True, *tuned[HOST + 1 :]])
+        self.assertEqual(set(run.stages[3:first_other]), {"Walk"})
+        self.assertEqual(
+            ScriptedGeneration(()).flatten(best),
+            [*tuned[:PID], "xyz", *tuned[PID + 1 :]],
+        )
+
+        # where the readings hold the launch gap, the sequence move first
+        prelude = BenchmarkPrelude((PreludeStep(lambda: None, ()),), ())
+
+        def settle(
+            self: HeuristicSearch,
+            members: list[PopulationMember],
+            visited: object = None,
+        ) -> None:
+            self._benchmark_prelude = prelude
+            self.traces_candidates = True
+
+        behind = dataclasses.replace(
+            policy,
+            sequence_moves=(HeuristicMove("num_warps", step=1, follow=False),),
+        )
+        with (
+            patch.object(
+                HeuristicSearch,
+                "_settle_candidate_timer",
+                autospec=True,
+                side_effect=settle,
+            ),
+            # (the setting of the kernel the search is made for)
+            patch.dict(os.environ, {"HELION_AUTOTUNE_PRELUDE_REGIME": "flush"}),
+            scripted(bowl, policy=behind, max_trials=5, restart_batch=0) as (
+                search,
+                run,
+            ),
+        ):
+            search.autotune()
+        self.assertEqual(
+            run.timed,
+            [
+                flat(),
+                flat(warps=8),
+                flat(warps=8, host=True),
+                flat(warps=8, indexing=every),
+                flat(warps=8, indexing=every, b0=16),
+            ],
+        )
+        self.assertEqual(run.stages[1:], ["Moves", "Moves", "Moves", "Walk"])
 
     def test_a_branch_with_nothing_left_to_try_ends(self):
         """A branch goes on, a lot of trials at a time, while the last lot
@@ -2633,6 +2998,255 @@ class TestHeuristicSearch(unittest.TestCase):
             (values[PID], values[HOST], values[B0]), ("persistent_blocked", True, 32)
         )
 
+    def test_random_configs_end_with_a_batch_that_mostly_times_out(self):
+        """A random config that times out costs a deadline, far more than a
+        timed config, and the batches are drawn alike: half a batch of them
+        ends the random configs, where the rest of the budget would go the
+        same way. Fewer do not."""
+        still = HeuristicPolicy(leave=frozenset(key for key, _, _ in FIELDS))
+        # (none reads near the incumbent: no branch)
+        draws = [
+            flat(b0=b0, b1=1 << i, pid="persistent_blocked", host=True)
+            for b0 in (1, 2)
+            for i in range(4)
+        ]
+
+        def searched(slow: list[list[object]], **kwargs: Any) -> tuple[Run, str]:
+            with scripted(
+                bowl,
+                seeds=[flat()],
+                policy=still,
+                draws=draws,
+                timeout=lambda values: values in slow,
+                restart_batch=4,
+                **kwargs,
+            ) as (search, run):
+                search.autotune()
+            return run, search.stopped_because
+
+        # two of the first four: the batch is the last one
+        run, stopped = searched(draws[:2], max_trials=40)
+        self.assertEqual(run.timed, [flat(), *draws[:4]])
+        self.assertEqual(run.batches.count("Restarts"), 1)
+        self.assertEqual(stopped, "stages done")
+        # one of four: the random configs go on to the budget
+        run, stopped = searched(draws[:1], max_trials=9)
+        self.assertEqual(run.timed, [flat(), *draws])
+        self.assertEqual(run.batches.count("Restarts"), 2)
+        self.assertEqual(stopped, "budget")
+        # a later batch ends them as the first one does
+        run, stopped = searched(draws[4:7], max_trials=40)
+        self.assertEqual(run.timed, [flat(), *draws])
+        self.assertEqual(run.batches.count("Restarts"), 2)
+        self.assertEqual(stopped, "stages done")
+        # none: the budget ends them
+        run, stopped = searched([], max_trials=40)
+        self.assertEqual(len(run.timed), 40)
+        self.assertEqual(stopped, "budget")
+        # configs that do not compile cost no deadline: three of four leave
+        # the random configs their next batch
+        broken = draws[:3]
+        with scripted(
+            lambda values: math.inf if values in broken else bowl(values),
+            seeds=[flat()],
+            policy=still,
+            draws=draws,
+            restart_batch=4,
+            max_trials=9,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.timed, [flat(), *draws])
+        self.assertEqual(run.batches.count("Restarts"), 2)
+        self.assertEqual(search.stopped_because, "budget")
+
+    def test_the_batch_that_ends_the_random_configs_still_starts_its_branch(self):
+        """The two basins of ``test_a_restart_near_the_incumbent_starts_a_
+        branch``: a draw of the batch that ends the random configs lands in
+        the other one, and its branch is searched before the stage ends."""
+
+        def basins(values: list[object]) -> float:
+            b0, b1, warps, pid, host, indexing = values
+            other = pid == "persistent_blocked" and host
+            return (0.5 if other else 1.0) + 0.01 * abs(math.log2(cast("int", b0)) - 5)
+
+        draws = [
+            flat(b0=1, b1=1, warps=1),
+            flat(b0=1, b1=2, warps=1),
+            flat(b0=8, pid="persistent_blocked", host=True),
+            flat(b0=1, b1=4, warps=1),
+        ]
+        with scripted(
+            basins,
+            seeds=[flat()],
+            policy=HeuristicPolicy(leave=frozenset({"host_tensor_descriptors"})),
+            draws=draws,
+            timeout=lambda values: values in draws[:2],
+            restart_batch=4,
+            max_trials=200,
+        ) as (search, run):
+            best = search.autotune()
+        values = ScriptedGeneration(()).flatten(best)
+        self.assertEqual(
+            (values[PID], values[HOST], values[B0]), ("persistent_blocked", True, 32)
+        )
+        self.assertEqual(run.batches.count("Restarts"), 1)
+        # (the branch's walk came after the batch)
+        self.assertIn("Walk", run.batches[run.batches.index("Restarts") :])
+        self.assertEqual(search.stopped_because, "stages done")
+
+    def test_the_random_configs_end_on_what_their_batch_was_charged_for(self):
+        """The half is of the configs the batch counted: a draw that was
+        timed before costs nothing now, whatever it did then, and one the
+        backend declines at no cost is no config of the batch either."""
+        still = HeuristicPolicy(leave=frozenset(key for key, _, _ in FIELDS))
+        far = [
+            flat(b0=b0, b1=1 << i, pid="persistent_blocked", host=True)
+            for b0 in (1, 2)
+            for i in range(4)
+        ]
+        # The second batch draws the config that timed out in the first one
+        # again, beside one that times out and two that run: one of three.
+        draws = [*far[:4], far[0], *far[4:7]]
+        with scripted(
+            bowl,
+            seeds=[flat()],
+            policy=still,
+            draws=draws,
+            timeout=lambda values: values in (far[0], far[4]),
+            restart_batch=4,
+            max_trials=9,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.timed[:8], [flat(), *far[:7]])
+        self.assertEqual(run.batches.count("Restarts"), 3)
+        self.assertEqual(search.stopped_because, "budget")
+        # Two declined draws, one that times out and one that runs: one of
+        # the two that the batch counted.
+        with scripted(
+            bowl,
+            seeds=[flat()],
+            policy=still,
+            draws=far,
+            declined=lambda values: values in far[:2],
+            timeout=lambda values: values == far[2],
+            restart_batch=4,
+            max_trials=40,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.timed, [flat(), *far[2:4]])
+        self.assertEqual(run.batches.count("Restarts"), 1)
+        self.assertEqual(search.stopped_because, "stages done")
+
+    def test_a_branch_that_repairs_a_timeout_does_not_change_its_batch(self):
+        """A config of the batch's branch that generates the code of a draw
+        that timed out, and runs, gives that draw its reading. The batch
+        still timed out by half, and ends the random configs."""
+
+        def basins(values: list[object]) -> float:
+            b0, b1, warps, pid, host, indexing = values
+            other = pid == "persistent_blocked" and host
+            return (0.5 if other else 1.0) + 0.01 * abs(math.log2(cast("int", b0)) - 5)
+
+        draws = [
+            flat(b0=1, b1=1, warps=1),
+            flat(b0=1, b1=2, warps=1),
+            flat(b0=8, pid="persistent_blocked", host=True),
+            flat(b0=1, b1=4, warps=1),
+        ]
+        # (a config the branch's walk times on its way to b0=32)
+        proves = flat(b0=16, pid="persistent_blocked", host=True)
+        with (
+            scripted(
+                basins,
+                seeds=[flat()],
+                policy=HeuristicPolicy(leave=frozenset({"host_tensor_descriptors"})),
+                draws=draws,
+                timeout=lambda values: values in draws[:2],
+                restart_batch=4,
+                max_trials=200,
+            ) as (search, run),
+            repairing(draws[0], proves),
+        ):
+            search.autotune()
+            repaired = search._known[ScriptedGeneration(()).unflatten(draws[0])]
+        self.assertIn(proves, run.timed)
+        self.assertEqual(repaired.status, "deduplicated")
+        self.assertEqual(run.batches.count("Restarts"), 1)
+        self.assertEqual(search.stopped_because, "stages done")
+
+    def test_waiting_seeds_that_time_out_end_nothing(self):
+        """Only random configs are drawn alike: seeds that waited and timed
+        out leave the random configs their batches."""
+        still = HeuristicPolicy(leave=frozenset(key for key, _, _ in FIELDS))
+        seeds = [flat(), *(flat(b0=1 << i, host=True) for i in range(4))]
+        with scripted(
+            bowl,
+            seeds=seeds,
+            policy=still,
+            timeout=lambda values: values in seeds[1:],
+            seed_trials=1,
+            restart_batch=4,
+            max_trials=20,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.batches[:2], ["Initial population", "Seeds"])
+        self.assertIn("Restarts", run.batches)
+        self.assertEqual(len(run.timed), 20)
+        self.assertEqual(search.stopped_because, "budget")
+
+    def test_random_configs_that_ended_stay_ended_in_later_windows(self):
+        """A search that runs until it converges starts its stages over in
+        every window: the random configs that a batch ended are not drawn
+        again in a later one."""
+        draws = [
+            flat(b0=1, b1=1 << i, pid="persistent_blocked", host=True) for i in range(4)
+        ]
+        with scripted(
+            bowl,
+            seeds=[flat()],
+            draws=draws,
+            timeout=lambda values: values in draws[:3],
+            restart_batch=4,
+            max_generations=4,
+            convergence_window=120,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.batches.count("Restarts"), 1)
+        self.assertEqual(search.stopped_because, "converged")
+
+    def test_in_a_process_group_the_random_configs_go_on_to_the_budget(self):
+        """The ranks of a process group take the same steps, and a config
+        that timed out on one rank is a peer's failure on the others, as a
+        compile error is: such a search does not count them."""
+        still = HeuristicPolicy(leave=frozenset(key for key, _, _ in FIELDS))
+        draws = [
+            flat(b0=b0, b1=1 << i, pid="persistent_blocked", host=True)
+            for b0 in (1, 2)
+            for i in range(4)
+        ]
+        with (
+            scripted(
+                bowl,
+                seeds=[flat()],
+                policy=still,
+                draws=draws,
+                timeout=lambda values: values in draws[:3],
+                restart_batch=4,
+                max_trials=9,
+            ) as (search, run),
+            patch.object(
+                HeuristicSearch,
+                "_autotune_budget_exceeded_across_ranks",
+                autospec=True,
+                return_value=False,
+            ),
+        ):
+            search.kernel.env.process_group_name = "ranks"
+            search.autotune()
+        self.assertEqual(run.timed, [flat(), *draws])
+        self.assertEqual(run.batches.count("Restarts"), 2)
+        self.assertEqual(search.stopped_because, "budget")
+
     def test_seeds_that_all_fail_fall_back_to_random_configs(self):
         def perf(values: list[object]) -> float:
             return math.inf if values == flat() else bowl(values)
@@ -2769,21 +3383,830 @@ class TestHeuristicSearch(unittest.TestCase):
             self.assertRaises(ScriptedCompileError),
         ):
             search.autotune()
-        self.assertEqual(search._timed, 0)
+        self.assertEqual(search._timed, 1)
         self.assertEqual(run.timed, [flat(b0=64)])
 
     def test_no_config_that_runs_raises_the_compile_error(self):
+        """No config compiles: the recovery draws random configs a batch at
+        a time for as long as the budget has room, asks for none of them
+        twice, and the search ends with the compile error of its first
+        batch, the seeds', not with that of its last random draw."""
+        seeds = [flat(), flat(b0=16)]
         with (
-            scripted(lambda values: math.inf, seeds=[flat()], max_trials=10) as (
+            scripted(lambda values: math.inf, seeds=seeds, max_trials=13) as (
+                search,
+                run,
+            ),
+            self.assertRaises(ScriptedCompileError) as raised,
+        ):
+            search.autotune()
+        # the seeds (one is the untuned config), then the eleven trials
+        # that are left: a batch of random configs, and what is left of one
+        self.assertEqual(
+            run.batches,
+            ["Initial population"] + ["Random fallback population"] * 2,
+        )
+        self.assertEqual(run.batch_sizes, [2, search.restart_batch, 3])
+        self.assertEqual(len(run.timed), 13)
+        self.assertEqual(len({repr(values) for values in run.timed}), 13)
+        self.assertEqual(str(raised.exception), "none of 2 configs compiled")
+
+    def test_the_recovery_draws_random_batches_until_a_config_runs(self):
+        """A kernel whose compiler accepts few configs: the seed does not
+        compile, nor do the random configs of two batches. The third batch
+        holds one that does, and the search goes on from it within its
+        budget. A draw that repeats a config that failed is not timed
+        again."""
+        failing = [flat(b0=1), flat(b0=2), flat(b0=4), flat(b0=16)]
+        runs = flat(b0=32, pid="xyz")
+
+        def perf(values: list[object]) -> float:
+            return bowl(values) if values == runs else math.inf
+
+        with scripted(
+            perf,
+            seeds=[flat()],
+            draws=[*failing[:2], failing[0], *failing[2:], runs, flat(b0=64)],
+            max_trials=8,
+            restart_batch=2,
+        ) as (search, run):
+            best = search.autotune()
+        self.assertEqual(run.timed[:7], [flat(), *failing, runs, flat(b0=64)])
+        self.assertEqual(
+            run.batches[:4],
+            ["Initial population"] + ["Random fallback population"] * 3,
+        )
+        self.assertEqual(run.batch_sizes[:4], [1, 2, 2, 2])
+        self.assertNotIn("Random fallback population", run.batches[4:])
+        # the eighth trial is a step from the config that runs
+        self.assertEqual(len(run.timed), 8)
+        self.assertEqual(search._timed, 8)
+        self.assertEqual(ScriptedGeneration(()).flatten(best), runs)
+
+    def test_the_recovery_ends_when_no_untried_config_is_left(self):
+        """A kernel with four valid configs, none of which compiles, and a
+        budget of a hundred: the recovery times each once and ends when a
+        draw gives it no config it has not tried."""
+        fields: list[tuple[str, int | None, ConfigSpecFragment]] = [
+            ("pid_type", None, EnumFragment(("flat", "xyz"))),
+            ("host_tensor_descriptors", None, BooleanFragment()),
+        ]
+        with (
+            scripted(lambda values: math.inf, fields=fields, max_trials=100) as (
                 search,
                 run,
             ),
             self.assertRaises(ScriptedCompileError),
         ):
             search.autotune()
-        # the seed (which is the untuned config), then one batch of random
-        # configs
-        self.assertEqual(len(run.timed), 1 + search.restart_batch)
+        self.assertEqual(
+            sorted(run.timed, key=repr),
+            [["flat", False], ["flat", True], ["xyz", False], ["xyz", True]],
+        )
+        self.assertEqual(
+            run.batches, ["Initial population", "Random fallback population"]
+        )
+
+    def test_the_recovery_ends_where_every_draw_is_declined_or_dropped(self):
+        """Configs that cost nothing do not keep the recovery going. Where
+        the backend declines every config, as many are free as the budget
+        has trials and the ones after them are counted: the recovery ends
+        after twice the budget. Where the user's filter drops every config,
+        none is counted and none declined: the recovery draws as many
+        batches as the budget has trials."""
+        for batch, sizes in ((3, [1, 3, 3, 1]), (1, [1] * 8)):
+            with (
+                self.subTest(restart_batch=batch),
+                scripted(
+                    bowl,
+                    seeds=[flat()],
+                    declined=lambda values: True,
+                    max_trials=4,
+                    restart_batch=batch,
+                ) as (search, run),
+            ):
+                with self.assertRaises(ScriptedCompileError):
+                    search.autotune()
+                self.assertEqual(run.timed, [])
+                # the seed and three draws are free, the four draws after
+                # them are the budget's trials: a batch with a free one is
+                # none of the batches the recovery is bounded by
+                self.assertEqual(run.batch_sizes, sizes)
+                self.assertEqual(len(run.declined), 8)
+                self.assertEqual(len({repr(values) for values in run.declined}), 8)
+                self.assertEqual(len(search._uncounted), 4)
+
+        with (
+            scripted(
+                bowl,
+                seeds=[flat()],
+                filtered=lambda values: True,
+                max_trials=3,
+                restart_batch=2,
+            ) as (search, run),
+            self.assertRaises(NoConfigFound),
+        ):
+            search.autotune()
+        self.assertEqual(run.timed, [])
+        self.assertEqual(
+            run.batches,
+            ["Initial population"] + ["Random fallback population"] * 3,
+        )
+        self.assertEqual(run.batch_sizes, [1, 2, 2, 2])
+
+    def test_the_recovery_draws_one_batch_once_the_time_budget_ran_out(self):
+        """Past ``autotune_budget_seconds`` a batch still attempts a few
+        configs while nothing was measured: the recovery draws the batch it
+        always drew and no further one, however many trials are left. It
+        draws that batch where the time ran out in the seeds' batch as well
+        as where it ran out in its own."""
+        for spent in (1, 2):
+            with (
+                self.subTest(batches_within_the_time=spent),
+                scripted(
+                    lambda values: math.inf,
+                    seeds=[flat()],
+                    max_trials=30,
+                    restart_batch=2,
+                ) as (search, run),
+                patch.object(
+                    HeuristicSearch,
+                    "_autotune_budget_exceeded_across_ranks",
+                    autospec=True,
+                    side_effect=lambda self, spent=spent: len(run.batches) >= spent,
+                ),
+            ):
+                with self.assertRaises(ScriptedCompileError):
+                    search.autotune()
+                self.assertEqual(
+                    run.batches, ["Initial population", "Random fallback population"]
+                )
+                self.assertEqual(len(run.timed), 3)
+
+    def test_the_recovery_asks_for_no_config_a_draw_was_timed_as(self):
+        """The user's filter can hand the benchmark another config than the
+        one a draw of the recovery asked for. That config was tried as much
+        as the one asked for: a later draw of either is not timed again."""
+        asked, timed_as = flat(b0=1), flat(b0=2)
+
+        def rewrite(values: list[object]) -> list[object]:
+            return list(timed_as) if values == asked else values
+
+        with (
+            scripted(
+                lambda values: math.inf,
+                seeds=[flat()],
+                draws=[asked, flat(b0=4), timed_as, asked, flat(b0=16), flat(b0=32)],
+                rewrite=rewrite,
+                max_trials=5,
+                restart_batch=2,
+            ) as (search, run),
+            self.assertRaises(ScriptedCompileError),
+        ):
+            search.autotune()
+        self.assertEqual(
+            run.timed, [flat(), timed_as, flat(b0=4), flat(b0=16), flat(b0=32)]
+        )
+        self.assertEqual(run.batch_sizes, [1, 2, 2])
+
+    def test_the_recovery_of_a_large_budget_ends_after_its_own_trials(self):
+        """A search that runs until it converges has its whole cap as its
+        budget when the first batch is timed, and ``max_trials`` can be
+        large. Where nothing compiles, the recovery goes through
+        ``_RECOVERY_TRIALS`` configs of its own and no more, which is what a
+        full search's budget gives it; where the backend declines every
+        config, as many are free before that. A config that runs among them
+        is found, and the search goes on from it."""
+        self.assertEqual(_RECOVERY_TRIALS, 100)
+        for budget in (
+            {"max_generations": 20},
+            {"max_generations": 3},
+            {"max_trials": 300},
+        ):
+            with self.subTest(**budget, failure="compile"):
+                with (
+                    scripted(lambda values: math.inf, seeds=[flat()], **budget) as (
+                        search,
+                        run,
+                    ),
+                    self.assertRaises(ScriptedCompileError) as raised,
+                ):
+                    search.autotune()
+                # the seed, which is the untuned config, then the recovery's
+                self.assertEqual(len(run.timed), 1 + _RECOVERY_TRIALS)
+                self.assertEqual(len({repr(values) for values in run.timed}), 101)
+                self.assertEqual(run.batch_sizes, [1, *[search.restart_batch] * 12, 4])
+                self.assertEqual(str(raised.exception), "none of 1 configs compiled")
+            with self.subTest(**budget, failure="declined"):
+                with (
+                    scripted(
+                        bowl, seeds=[flat()], declined=lambda values: True, **budget
+                    ) as (search, run),
+                    self.assertRaises(ScriptedCompileError),
+                ):
+                    search.autotune()
+                self.assertEqual(run.timed, [])
+                # the seed, then a hundred that are free and a hundred that
+                # are the recovery's trials
+                self.assertEqual(len(run.declined), 1 + 2 * _RECOVERY_TRIALS)
+                self.assertEqual(len(search._uncounted), 1 + _RECOVERY_TRIALS)
+
+        # configs that cost nothing, which the user's filter drops: as many
+        # batches as the recovery has trials
+        with (
+            scripted(
+                bowl,
+                seeds=[flat()],
+                filtered=lambda values: True,
+                max_trials=300,
+                restart_batch=2,
+            ) as (search, run),
+            self.assertRaises(NoConfigFound),
+        ):
+            search.autotune()
+        self.assertEqual(run.batch_sizes, [1, *[2] * _RECOVERY_TRIALS])
+
+        # the budget of a full search and smaller ones are the bound, as
+        # they are without the limit
+        with (
+            scripted(lambda values: math.inf, seeds=[flat()], max_trials=100) as (
+                search,
+                run,
+            ),
+            self.assertRaises(ScriptedCompileError),
+        ):
+            search.autotune()
+        self.assertEqual(len(run.timed), 100)
+
+        # one config in six runs: the recovery of a search that runs until
+        # it converges finds one, and the search ends as any other
+        def perf(values: list[object]) -> float:
+            runs = values[PID] == "persistent_blocked" and values[HOST]
+            return bowl(values) if runs else math.inf
+
+        with scripted(perf, seeds=[flat()], max_generations=20) as (search, run):
+            best = search.autotune()
+        self.assertEqual(run.batches[1], "Random fallback population")
+        self.assertTrue(math.isfinite(perf(ScriptedGeneration(()).flatten(best))))
+        self.assertLessEqual(search._timed, 20 * search.convergence_window)
+
+    def test_seeds_that_wait_take_their_slots_before_further_random_batches(self):
+        """Nothing of the first batch ran, and seeds still wait for a slot
+        of their allowance, which the first batch's free configs left: the
+        recovery times the untuned config and one random batch, the seeds
+        take their slots, and the one that runs is returned. The recovery's
+        further random batches would have spent the budget ahead of it.
+        That seed's reading is the search's first: it settles the timer of
+        the candidates, as a reading of the first batch does."""
+        # Four user seeds under a budget of three: the user's filter drops
+        # the first three, one of which is the untuned config, and every
+        # config but the fourth seed gives a wrong result.
+        user = [flat(), flat(b0=16), flat(b0=32), flat(b0=4)]
+        # the configs with a reading among those each settling was given
+        settled: list[list[list[object]]] = []
+
+        def settle(
+            self: HeuristicSearch,
+            members: list[PopulationMember],
+            visited: object = None,
+        ) -> None:
+            settled.append(
+                [
+                    list(member.flat_values)
+                    for member in members
+                    if member.perfs and math.isfinite(member.perf)
+                ]
+            )
+
+        with (
+            patch.object(
+                HeuristicSearch,
+                "_settle_candidate_timer",
+                autospec=True,
+                side_effect=settle,
+            ),
+            scripted(
+                bowl,
+                user_seeds=user,
+                filtered=lambda values: values in user[:3],
+                wrong=lambda values: values != user[3],
+                draws=[flat(b0=1), flat(b0=2), flat(b0=64)],
+                max_trials=3,
+                restart_batch=1,
+            ) as (search, run),
+        ):
+            best = search.autotune()
+        self.assertEqual(
+            run.batches[:3],
+            ["Initial population", "Random fallback population", "Seeds"],
+        )
+        self.assertEqual(run.batch_sizes[:3], [3, 1, 1])
+        self.assertEqual(run.timed[:2], [flat(b0=1), user[3]])
+        self.assertEqual(run.batches.count("Random fallback population"), 1)
+        self.assertTrue(search._seed_ran)
+        self.assertEqual(search._timed, 3)
+        self.assertEqual(ScriptedGeneration(()).flatten(best), user[3])
+        self.assertEqual(settled, [[user[3]]])
+
+        # The seed that waited takes the last trial and does not compile:
+        # the search ends with that compile error, the only one a batch
+        # kept.
+        user = [flat(), flat(b0=16), flat(b0=4)]
+        with (
+            scripted(
+                lambda values: math.inf if values == user[2] else bowl(values),
+                user_seeds=user,
+                filtered=lambda values: values in user[:2],
+                wrong=lambda values: values not in user,
+                draws=[flat(b0=1)],
+                max_trials=2,
+                restart_batch=1,
+            ) as (search, run),
+            self.assertRaises(ScriptedCompileError) as raised,
+        ):
+            search.autotune()
+        self.assertEqual(
+            run.batches, ["Initial population", "Random fallback population", "Seeds"]
+        )
+        self.assertEqual(run.timed, [flat(b0=1), user[2]])
+        self.assertEqual(str(raised.exception), "none of 1 configs compiled")
+
+        # A first batch with a compile error of its own: the error waits
+        # for the seeds as well, and is not raised where one of them runs.
+        seeds = [flat(b0=1 << i, b1=1 << i) for i in range(6) if i != 3]
+        order = list(most_different_first(seeds))
+        with scripted(
+            lambda values: bowl(values) if values == order[4] else math.inf,
+            seeds=seeds,
+            declined=lambda values: values in order[:3],
+            draws=[flat(b0=1)],
+            max_trials=8,
+            seed_trials=4,
+            restart_batch=1,
+        ) as (search, run):
+            best = search.autotune()
+        self.assertEqual(run.declined, order[:3])
+        self.assertEqual(
+            run.batches[:4],
+            [*RECOVERY_BEGUN, "Seeds"],
+        )
+        self.assertEqual(run.timed[:4], [order[3], flat(), flat(b0=1), order[4]])
+        self.assertEqual(run.batches.count("Random fallback population"), 1)
+        self.assertTrue(search._seed_ran)
+        self.assertEqual(ScriptedGeneration(()).flatten(best), order[4])
+
+    def test_the_recovery_goes_on_where_no_seed_that_waited_ran(self):
+        """The backend declines every compiler seed, at no cost, the kernel
+        has more of them than the first batch takes, and the config it runs
+        with untuned does not compile. The recovery times that config and
+        one random batch, the seeds that waited take the slots that are
+        left (and are declined), and the recovery goes on with random
+        batches until a config runs: the search starts from that config, as
+        one that starts from no seed."""
+        seeds = [flat(b0=1 << i) for i in range(7) if i != 3]
+        order = list(most_different_first(seeds))
+        runs = flat(b1=4)
+
+        def perf(values: list[object]) -> float:
+            fails = values == flat() or (values[B1] != 8 and values != runs)
+            return math.inf if fails else bowl(values)
+
+        with scripted(
+            perf,
+            seeds=seeds,
+            declined=lambda values: values in seeds,
+            draws=[flat(b1=1), flat(b1=2), runs],
+            max_trials=10,
+            seed_trials=4,
+            restart_batch=1,
+        ) as (search, run):
+            best = search.autotune()
+        self.assertEqual(
+            run.batches[:6],
+            [*RECOVERY_BEGUN, "Seeds", *["Random fallback population"] * 2],
+        )
+        self.assertEqual(run.batch_sizes[:6], [4, 1, 1, 2, 1, 1])
+        self.assertEqual(run.declined, order)
+        self.assertEqual(run.timed[:4], [flat(), flat(b1=1), flat(b1=2), runs])
+        self.assertEqual(run.batches.count("Random fallback population"), 3)
+        self.assertFalse(search._seed_ran)
+        self.assertEqual(len(search._uncounted), 6)
+        self.assertEqual(search._timed, 10)
+        self.assertTrue(math.isfinite(perf(ScriptedGeneration(()).flatten(best))))
+
+        # no config runs: the error is the first batch's, raised once the
+        # seeds that waited and the recovery's own trials are through
+        with (
+            scripted(
+                lambda values: math.inf,
+                seeds=seeds,
+                declined=lambda values: values in seeds,
+                max_trials=10,
+                seed_trials=4,
+                restart_batch=1,
+            ) as (search, run),
+            self.assertRaises(ScriptedCompileError) as raised,
+        ):
+            search.autotune()
+        self.assertEqual(str(raised.exception), "none of 4 configs compiled")
+        self.assertEqual(run.declined, order)
+        self.assertEqual(
+            run.batches,
+            [*RECOVERY_BEGUN, "Seeds", *["Random fallback population"] * 8],
+        )
+        self.assertEqual(len(run.timed), 10)
+
+    # A seed that fails, and two draws of its recovery: one generates the
+    # seed's code and runs, so the provider gives the seed's member its
+    # reading (``_apply_effective_source_repairs``), and another config.
+    REPAIRED_SEED, REPAIRING_DRAW, OTHER_DRAW = flat(b0=64), flat(b0=32), flat(b0=16)
+
+    def repaired(
+        self, *, readable: bool, reread: dict[str, float], **kwargs: Any
+    ) -> tuple[HeuristicSearch, Run, list[object]]:
+        """The search of ``REPAIRED_SEED`` under a budget of four, and the
+        config it returns. ``readable``: whether the timer the search
+        settles on reads the kernel of the draw that repairs the seed
+        (where it does not, the settling drops the members with that
+        kernel, as a move to the CUDA activity trace does).
+        ``reread[repr(flat)]`` is what a config reads when it is re-timed,
+        where that is not its first reading."""
+        generation = ScriptedGeneration(())
+        seed, draw, other = self.REPAIRED_SEED, self.REPAIRING_DRAW, self.OTHER_DRAW
+        readings = {repr(draw): 0.5, repr(seed): 0.5, repr(other): 1.0}
+        # the function of the draw's kernel, where the timer cannot read it
+        unreadable: list[object] = []
+
+        def settle(
+            self: HeuristicSearch,
+            members: list[PopulationMember],
+            visited: object = None,
+        ) -> None:
+            members[:] = [m for m in members if all(m.fn is not f for f in unreadable)]
+
+        with (
+            scripted(
+                # the seed and the untuned config do not compile
+                lambda values: (
+                    readings.get(repr(values), 2.0)
+                    if values not in (seed, flat())
+                    else math.inf
+                ),
+                reread=lambda values: reread.get(
+                    repr(values), readings.get(repr(values), 2.0)
+                ),
+                seeds=[seed],
+                draws=[draw, other],
+                # (no step of the search comes back to the seed's config)
+                policy=HeuristicPolicy(
+                    leave=frozenset(key for key, _, _ in FIELDS), geometry=()
+                ),
+                max_trials=4,
+                restart_batch=2,
+                **kwargs,
+            ) as (search, run),
+            repairing(seed, draw, None if readable else unreadable),
+            patch.object(
+                HeuristicSearch,
+                "_settle_candidate_timer",
+                autospec=True,
+                side_effect=settle,
+            ),
+        ):
+            best = search.autotune()
+        self.assertEqual(run.timed[:4], [seed, flat(), draw, other])
+        return search, run, generation.flatten(best)
+
+    def test_a_seed_that_a_draw_repaired_leaves_with_it_on_a_timer_that_reads_neither(
+        self,
+    ):
+        """The timer is settled over everything tried, the repaired seed
+        with the draw whose reading it took. Where the search moves to a
+        timer that reads another config and not that kernel, both leave
+        the search: the seed is not the incumbent on a reading the search's
+        timer does not give, and its config is not known as timed."""
+        generation = ScriptedGeneration(())
+        seed, draw, other = self.REPAIRED_SEED, self.REPAIRING_DRAW, self.OTHER_DRAW
+        search, run, best = self.repaired(readable=False, reread={})
+        self.assertEqual(best, other)
+        self.assertNotIn(seed, [list(m.flat_values) for m in search.population])
+        self.assertNotIn(draw, [list(m.flat_values) for m in search.population])
+        for values in (seed, draw):
+            self.assertNotIn(generation.unflatten(values), search._known)
+        # (the untuned config failed and has no reading that a timer could
+        # not read: it stays tried)
+        self.assertIn(generation.unflatten(flat()), search._known)
+        self.assertIn(flat(), [list(m.flat_values) for m in search.population])
+        # The seed was counted when it failed. The draw was compiled and
+        # timed and is not counted: the search does not keep a config of
+        # the batch that settles the timer which that timer cannot read,
+        # and such a config leaves it one more trial.
+        self.assertEqual(search._timed, 4)
+        self.assertEqual(len(run.timed), 5)
+
+    def test_a_seed_that_a_draw_repaired_is_one_kernel_with_the_draw(self):
+        """Where the settled timer reads the draw, a search that drops
+        source aliases has one member for the kernel that the repaired seed
+        and the draw share: the draw's, which also stands for the seed's
+        config. The kernel takes one place among the configs that are
+        confirmed, so the other draw, which reads fastest there, is
+        returned (with two places for one kernel it would not be read)."""
+        generation = ScriptedGeneration(())
+        seed, draw, other = self.REPAIRED_SEED, self.REPAIRING_DRAW, self.OTHER_DRAW
+        search, run, best = self.repaired(
+            readable=True, reread={repr(other): 0.3}, collapse=True, confirm_top=2
+        )
+        self.assertEqual(best, other)
+        population = [list(m.flat_values) for m in search.population]
+        self.assertEqual(population.count(draw), 1)
+        self.assertNotIn(seed, population)
+        holder = search._known.get(generation.unflatten(draw))
+        assert holder is not None
+        self.assertEqual(list(holder.flat_values), draw)
+        self.assertIs(search._known.get(generation.unflatten(seed)), holder)
+        # every config was counted once: the seed when it failed
+        self.assertEqual(search._timed, 4)
+        self.assertEqual(len(run.timed), 4)
+
+    def test_a_known_config_that_its_batch_repairs_comes_back_as_its_kernel(self):
+        """A batch can ask for a config that failed before, which the search
+        knows, beside a new config that generates its code and runs: the
+        provider repairs the known member. The call returns the member that
+        holds the kernel for both configs, so a restart batch that draws
+        the two starts no branch from a second config of that kernel."""
+        generation = ScriptedGeneration(())
+        failed, proves = flat(b0=64), flat(b0=32)
+        with (
+            scripted(
+                lambda values: math.inf if values == failed else bowl(values),
+                seeds=[flat(), failed],
+                policy=HeuristicPolicy(
+                    leave=frozenset(key for key, _, _ in FIELDS), geometry=()
+                ),
+                collapse=True,
+                max_trials=4,
+                restart_batch=0,
+            ) as (search, run),
+            repairing(failed, proves),
+        ):
+            search.autotune()
+            self.assertEqual(run.timed, [flat(), failed])
+            known = search._known.get(generation.unflatten(failed))
+            assert known is not None
+            self.assertFalse(math.isfinite(search._first(known)))
+            first, second = search._time([failed, proves], "Restarts")
+            assert first is not None and second is not None
+            self.assertEqual(list(second.flat_values), proves)
+            self.assertIs(first, second)
+            self.assertIsNot(first, known)
+            self.assertIs(search._known.get(generation.unflatten(failed)), second)
+            self.assertNotIn(failed, [list(m.flat_values) for m in search.population])
+            self.assertEqual(search._timed, 3)
+
+    def test_a_known_config_that_leaves_with_its_repair_is_not_returned(self):
+        """The batch that settles the timer can ask for a config that failed
+        before, which the search knows, beside a new config that generates
+        its code and runs (a repair) and a third config. Where the settled
+        timer reads the third and not that kernel, both configs of the
+        kernel leave the search (``_first_batch``), and the call returns no
+        member for either: a seed among them is no seed that ran."""
+        # Seven user seeds under a budget of four. The filter drops the
+        # first four, and the random draw; the untuned config, which is the
+        # fifth seed, does not compile when the recovery times it; the
+        # seeds that waited are asked for in one batch.
+        dropped = [flat(b0=1 << i, b1=1) for i in range(4)]
+        failed, proves, other = flat(), flat(b0=32), flat(b0=16)
+        draw = flat(b0=64, b1=64)
+        unreadable: list[object] = []
+        calls: list[tuple[list[list[object]], list[PopulationMember | None]]] = []
+        time = HeuristicSearch._time
+
+        def timed(
+            self: HeuristicSearch, flats: Sequence[list[object]], *args: Any, **kw: Any
+        ) -> list[PopulationMember | None]:
+            results = time(self, flats, *args, **kw)
+            calls.append(([list(flat) for flat in flats], results))
+            return results
+
+        def settle(
+            self: HeuristicSearch,
+            members: list[PopulationMember],
+            visited: object = None,
+        ) -> None:
+            members[:] = [m for m in members if all(m.fn is not f for f in unreadable)]
+
+        with (
+            scripted(
+                lambda values: math.inf if values == failed else bowl(values),
+                user_seeds=[*dropped, failed, proves, other],
+                filtered=lambda values: values in [*dropped, draw],
+                draws=[draw],
+                policy=HeuristicPolicy(
+                    leave=frozenset(key for key, _, _ in FIELDS), geometry=()
+                ),
+                max_trials=4,
+                restart_batch=1,
+            ) as (search, run),
+            repairing(failed, proves, unreadable),
+            patch.object(HeuristicSearch, "_time", new=timed),
+            patch.object(
+                HeuristicSearch,
+                "_settle_candidate_timer",
+                autospec=True,
+                side_effect=settle,
+            ),
+        ):
+            best = search.autotune()
+            (results,) = (
+                results for flats, results in calls if flats == [failed, proves, other]
+            )
+            self.assertEqual(run.batches[:4], [*RECOVERY_BEGUN, "Seeds"])
+            self.assertEqual(run.timed[:3], [failed, proves, other])
+            self.assertIsNone(results[0])
+            self.assertIsNone(results[1])
+            kept = results[2]
+            assert kept is not None
+            self.assertEqual(list(kept.flat_values), other)
+            generation = ScriptedGeneration(())
+            for values in (failed, proves):
+                self.assertNotIn(generation.unflatten(values), search._known)
+            self.assertEqual(generation.flatten(best), other)
+
+    def test_a_candidate_that_a_later_batch_repaired_contests_as_its_kernel(self):
+        """A stage keeps the members it timed until it lets them contest
+        the incumbent, and one of them can have failed and taken a later
+        config's reading since (a repair): it is then a second config of
+        that config's kernel. The contest reads it as the member that holds
+        the kernel, which is the one that takes the incumbent's place."""
+        seeds = [flat(b0=16), flat(b1=16)]
+        faster: list[list[object]] = []
+        with scripted(
+            bowl,
+            reread=lambda values: 0.1 if values in faster else bowl(values),
+            seeds=seeds,
+            policy=HeuristicPolicy(
+                leave=frozenset(key for key, _, _ in FIELDS), geometry=()
+            ),
+            collapse=True,
+            max_trials=2,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+            incumbent = search._incumbent
+            assert incumbent is not None
+            (kernel,) = (m for m in search.population if m is not incumbent)
+            # what a repair leaves of a member that failed: the kernel's
+            # function and reading, under its own config
+            repaired = search.make_unbenchmarked(flat(b0=4))
+            assert repaired is not None
+            repaired.fn, repaired.status = kernel.fn, "deduplicated"
+            repaired.perfs = [kernel.perf]
+            self.assertIs(search._kernel_holder(repaired), kernel)
+            # (what the seeds' contest remembers of the pair)
+            search._lost.clear()
+            search._slower.clear()
+            faster.append(list(kernel.flat_values))
+            self.assertTrue(search._contest([repaired, kernel]))
+            self.assertIs(search._incumbent, kernel)
+            self.assertEqual(
+                run.rereads[-1],
+                [list(incumbent.flat_values), list(kernel.flat_values)],
+            )
+
+    def test_the_recovery_has_what_the_first_batch_left_of_the_budget(self):
+        """The recovery's allowances are the room the budget has after the
+        first batch. Nine seeds that failed leave a budget of ten one
+        trial: the recovery counts one config of its own, one config that
+        the backend declines is free in it, and it draws one batch of
+        configs that cost nothing."""
+        seeds = [flat(b0=1 << i, b1=1 << j) for i in range(3) for j in range(3)]
+
+        def perf(values: list[object]) -> float:
+            return math.inf if values in seeds else bowl(values)
+
+        with (
+            scripted(
+                perf,
+                seeds=seeds,
+                declined=lambda values: values not in seeds,
+                max_trials=10,
+                seed_trials=9,
+            ) as (search, run),
+            self.assertRaises(ScriptedCompileError) as raised,
+        ):
+            search.autotune()
+        self.assertEqual(len(run.timed), 9)
+        # the untuned config, which is free, and one draw, which is the trial
+        self.assertEqual(run.declined[0], flat())
+        self.assertEqual(len(run.declined), 2)
+        self.assertEqual(len(search._uncounted), 1)
+        self.assertEqual(search._timed, 10)
+        self.assertEqual(str(raised.exception), "none of 9 configs compiled")
+
+        with (
+            scripted(
+                perf,
+                seeds=seeds,
+                filtered=lambda values: values not in seeds,
+                max_trials=10,
+                seed_trials=9,
+            ) as (search, run),
+            self.assertRaises(ScriptedCompileError),
+        ):
+            search.autotune()
+        self.assertEqual(run.batches, RECOVERY_BEGUN)
+        self.assertEqual(run.batch_sizes, [9, 1, 1])
+        self.assertEqual(search._timed, 9)
+
+    def test_in_a_process_group_the_recovery_draws_one_random_batch(self):
+        """The ranks of a process group take the same steps, and each reads
+        the time budget off its own clock: the recovery of such a search is
+        the untuned config and one random batch, without the further
+        batches, whose loop asks for the time budget. With seeds that wait,
+        it raises the compile error after that batch, as it does without
+        them; where no config had one, those seeds take their slots, as
+        they do outside a group."""
+
+        def searched(
+            group: bool, **kwargs: Any
+        ) -> tuple[Run, list[int], list[object] | None]:
+            asked: list[int] = []
+
+            def exceeded(self: HeuristicSearch) -> bool:
+                asked.append(len(run.batches))
+                return False
+
+            with (
+                scripted(**kwargs) as (search, run),
+                patch.object(
+                    HeuristicSearch,
+                    "_autotune_budget_exceeded_across_ranks",
+                    autospec=True,
+                    side_effect=exceeded,
+                ),
+            ):
+                search.kernel.env.process_group_name = "ranks" if group else None
+                try:
+                    best = ScriptedGeneration(()).flatten(search.autotune())
+                except ScriptedCompileError:
+                    best = None
+            return run, asked, best
+
+        # nothing compiles
+        nothing: dict[str, Any] = {
+            "perf_of": lambda values: math.inf,
+            "seeds": [flat()],
+            "max_trials": 7,
+            "restart_batch": 2,
+        }
+        run, asked, best = searched(True, **nothing)
+        self.assertIsNone(best)
+        self.assertEqual(
+            run.batches, ["Initial population", "Random fallback population"]
+        )
+        # (asked once, by the seeds, before anything was timed)
+        self.assertEqual(asked, [0])
+        run, asked, best = searched(False, **nothing)
+        self.assertIsNone(best)
+        self.assertEqual(
+            run.batches,
+            ["Initial population"] + ["Random fallback population"] * 3,
+        )
+        self.assertEqual(asked, [0, 2, 3])
+
+        # The user's filter drops the first four seeds and the fifth waits;
+        # the untuned config and the random draw do not compile.
+        seeds = [flat(b0=1 << i) for i in range(6) if i != 3]
+        order = list(most_different_first(seeds))
+        waits: dict[str, Any] = {
+            "perf_of": lambda values: bowl(values) if values == order[4] else math.inf,
+            "seeds": seeds,
+            "filtered": lambda values: values in order[:4],
+            "draws": [flat(b1=16)],
+            "max_trials": 6,
+            "seed_trials": 4,
+            "restart_batch": 1,
+        }
+        run, asked, best = searched(True, **waits)
+        self.assertIsNone(best)
+        self.assertEqual(run.batches, RECOVERY_BEGUN)
+        self.assertEqual(asked, [0])
+        run, asked, best = searched(False, **waits)
+        self.assertEqual(best, order[4])
+        self.assertEqual(
+            run.batches[:4],
+            [*RECOVERY_BEGUN, "Seeds"],
+        )
+
+        # The filter drops the untuned config and the draw as well: no
+        # compile error ends the group's search, and the fifth seed runs.
+        # (The seeds' loop asks before it takes that seed, as it did.)
+        dropped = {**waits, "filtered": lambda values: values != order[4]}
+        run, asked, best = searched(True, **dropped)
+        self.assertEqual(best, order[4])
+        self.assertEqual(run.batches[:4], [*RECOVERY_BEGUN, "Seeds"])
+        self.assertEqual(asked[:2], [0, 3])
+        self.assertNotIn("Random fallback population", run.batches[3:])
 
     def test_the_confirmation_returns_the_fastest_finalist_read_together(self):
         def first(values: list[object]) -> float:
@@ -3830,6 +5253,842 @@ class TestGeometry(unittest.TestCase):
             json.loads(json.dumps(row.describe()[-4:])),
             [64, 1024, [["tiles_per_block", None]], [128, 32, [2, 4]]],
         )
+
+
+def layout_fields(
+    *loops: tuple[int, int, int],
+) -> list[tuple[str, int | None, ConfigSpecFragment]]:
+    """The flat coordinates of a scripted kernel with one loop per (untuned
+    size, largest size, most threads): the sizes, then the thread counts,
+    then the widths of the lane loops (1 to 16), and a knob that is none of
+    an axis's."""
+    return [
+        *(
+            ("block_sizes", loop, PowerOfTwoFragment(1, largest, untuned))
+            for loop, (untuned, largest, _) in enumerate(loops)
+        ),
+        *(
+            ("num_threads", loop, NumThreadsFragment(most))
+            for loop, (_, _, most) in enumerate(loops)
+        ),
+        *(
+            ("lane_widths", loop, EnumFragment((1, 2, 4, 8, 16)))
+            for loop in range(len(loops))
+        ),
+        ("pid_type", None, EnumFragment(("flat", "xyz"))),
+    ]
+
+
+def layout_axes(count: int, extent: int = 0) -> tuple[LoopAxis, ...]:
+    """The axes of the loops of ``layout_fields``, outermost first, each
+    with ``extent``."""
+    return tuple(
+        LoopAxis(
+            threads=("num_threads", loop),
+            size=("block_sizes", loop),
+            width=("lane_widths", loop),
+            extent=extent,
+        )
+        for loop in range(count)
+    )
+
+
+def laid(
+    sizes: Sequence[int],
+    threads: Sequence[int] | None = None,
+    widths: Sequence[int] | None = None,
+    pid: str = "flat",
+) -> list[object]:
+    """A flat config over ``layout_fields``: the loops' sizes, their thread
+    counts (automatic without them) and their widths (1 without them)."""
+    return [
+        *sizes,
+        *(threads or [0] * len(sizes)),
+        *(widths or [1] * len(sizes)),
+        pid,
+    ]
+
+
+class TestLayouts(unittest.TestCase):
+    """A search that starts from no seed: which searches do, and the loop
+    layouts such a search times ahead of its geometry walk."""
+
+    # Three nested loops, as the kernel the layouts were measured on has
+    # them: 8 x 64 x 4096 elements, untuned in tiles of 2 x 16 x 16.
+    NESTED = ((2, 8, 8), (16, 64, 64), (16, 4096, 1024))
+
+    def layouts(
+        self,
+        nest: Sequence[tuple[int, int, int]],
+        policy: HeuristicPolicy | None = None,
+        perf: Callable[[list[object]], float] = lambda values: 1.0,
+        pinned: Sequence[int] = (),
+        start: list[object] | None = None,
+        **kwargs: Any,
+    ) -> Run:
+        """What a search that starts from no seed times over
+        ``layout_fields(*nest)`` (or ``fields``), with the coordinates
+        ``pinned``: the search of a kernel without seeds or, with
+        ``start``, of one that runs with that config untuned and whose one
+        compiler seed the backend declines, at no cost. (A seed that ran
+        would have chosen the geometry: no layout.)"""
+        kwargs.setdefault("max_trials", 60)
+        kwargs.setdefault("fields", layout_fields(*nest))
+        if start is not None:
+            seed = [*start[:-1], "xyz"]
+            kwargs.update(
+                seeds=[seed], declined=lambda values: values == seed, default=start
+            )
+        with scripted(
+            perf,
+            policy=policy or HeuristicPolicy(axes=layout_axes(len(nest))),
+            restart_batch=0,
+            **kwargs,
+        ) as (search, run):
+            search.config_gen.overridden_flat_indices.update(pinned)
+            search.autotune()
+        if start is not None:
+            self.assertEqual(run.timed[0], start)
+        return run
+
+    def test_a_search_whose_seeds_all_fail_starts_from_no_seed(self):
+        """A kernel with seeds of which none compiles and runs (the backend
+        declines them, at no cost, or they fail) starts from the config it
+        runs with untuned, whose geometry nothing chose. Its search is the
+        one of a kernel without seeds: the lead moves, the loop layouts and
+        the geometry walk, in that order, and geometry steps that replace
+        automatic threads, which is how it reaches the fastest config
+        here."""
+        start = ScriptedGeneration((), fields=LOOP_FIELDS).default_flat()
+        self.assertEqual(start, loops(t0=0, w0=1, s1=16))
+        target = loops(t0=8, w0=2, s1=16)
+        bad = [loops(s0=4, t0=4), loops(s0=2, t0=2)]
+        policy = HeuristicPolicy(
+            axes=LOOP_AXES, lead_moves=(HeuristicMove("pid_type", to="xyz"),)
+        )
+
+        def cost(values: list[object]) -> float:
+            if values in bad:
+                return math.inf
+            return 0.9 if values == target else 1.0
+
+        def search(**kwargs: Any) -> tuple[HeuristicSearch, Run, list[object]]:
+            with scripted(
+                cost,
+                fields=LOOP_FIELDS,
+                policy=policy,
+                max_trials=60,
+                restart_batch=0,
+                **kwargs,
+            ) as (search, run):
+                best = search.autotune()
+            return search, run, ScriptedGeneration((), fields=LOOP_FIELDS).flatten(best)
+
+        first_round = [
+            # the lead move
+            loops(t0=0, w0=1, s1=16, pid="xyz"),
+            # each loop whole, in lanes of 8 on 32 threads, the other at one
+            # element
+            loops(s0=256, t0=32, w0=8, s1=1),
+            loops(s0=1, t0=0, w0=1, s1=256, t1=32, w1=8),
+            # the walk's first step
+            loops(s0=32, t0=0, w0=1, s1=16),
+        ]
+        for seeds, kwargs in {
+            "declined": {"seeds": bad, "declined": lambda values: values in bad},
+            "failed": {"seeds": bad},
+            "the user's, failed": {"user_seeds": bad},
+            # as a kernel without any seed does
+            "no seeds": {},
+        }.items():
+            with self.subTest(seeds=seeds):
+                searched, run, best = search(**kwargs)
+                self.assertFalse(searched._seed_ran)
+                begun = run.timed.index(start)
+                self.assertEqual(run.timed[begun + 1 : begun + 5], first_round)
+                self.assertEqual(
+                    run.stages[begun + 1 : begun + 5],
+                    ["Moves", "Layouts", "Layouts", "Walk"],
+                )
+                # the stage's steps from automatic threads to a count
+                self.assertEqual(
+                    geometry_steps(run)[:3],
+                    [
+                        loops(s0=32, t0=16, w0=2, s1=16),
+                        loops(t0=0, w0=1, s1=32, t1=16, w1=2),
+                        target,
+                    ],
+                )
+                self.assertEqual(best, target)
+                self.assertEqual(run.declined, bad if seeds == "declined" else [])
+
+        # One seed that runs chose the geometry, the compiler's or the
+        # user's: the usual stages, from that seed, without a layout, and
+        # its automatic threads stay.
+        for whose, kwargs in {
+            "the compiler's": {"seeds": [*bad, start]},
+            "the user's": {"seeds": bad, "user_seeds": [start]},
+        }.items():
+            with self.subTest(ran=whose):
+                searched, run, best = search(
+                    declined=lambda values: values in bad, **kwargs
+                )
+                self.assertTrue(searched._seed_ran)
+                self.assertEqual(
+                    run.timed[:2], [start, loops(t0=0, w0=1, s1=16, pid="xyz")]
+                )
+                self.assertNotIn("Layouts", run.batches)
+                self.assertEqual(geometry_steps(run), [])
+                self.assertEqual(best, start)
+
+    def test_a_seed_of_the_users_that_ran_chose_the_geometry_too(self):
+        """A seed that ran chose the geometry the search starts from, the
+        user's as much as the compiler's: the search goes through the usual
+        stages from it, without a layout. That holds for a kernel whose
+        only seeds are the user's, for one whose compiler seeds failed
+        beside it and for one whose compiler seeds wait behind the user's,
+        which take the seeds' allowance. Where the user's seeds all fail,
+        and no compiler seed ran, the search starts from no seed."""
+        start = loops(t0=0, w0=1, s1=16)
+        bad = [loops(s0=4, t0=4), loops(s0=2, t0=2)]
+        waiting = loops(s0=64, t0=0, w0=1, s1=16)
+
+        def searched(**kwargs: Any) -> tuple[bool, Run]:
+            with scripted(
+                lambda values: math.inf if values in bad else 1.0,
+                fields=LOOP_FIELDS,
+                policy=LOOP_POLICY,
+                max_trials=12,
+                restart_batch=0,
+                **kwargs,
+            ) as (search, run):
+                search.autotune()
+            return search._seed_ran, run
+
+        for case, (kwargs, ran) in {
+            "the user's seed alone, which runs": ({"user_seeds": [start]}, True),
+            # (the recovery's untuned config, which runs, is no seed)
+            "the user's seed alone, which fails": ({"user_seeds": bad[:1]}, False),
+            "it runs beside a compiler seed that fails": (
+                {"user_seeds": [start], "seeds": bad[:1]},
+                True,
+            ),
+            "the user's two run, and the compiler's seed waits behind them": (
+                {
+                    "user_seeds": [start, loops(s0=32, t0=0, w0=1, s1=16)],
+                    "seeds": [waiting],
+                    "seed_trials": 2,
+                },
+                True,
+            ),
+            "the user's two fail, and the compiler's seed waits behind them": (
+                {"user_seeds": bad, "seeds": [waiting], "seed_trials": 2},
+                False,
+            ),
+            "it fails beside a compiler seed that runs": (
+                {"user_seeds": bad[:1], "seeds": [start]},
+                True,
+            ),
+        }.items():
+            with self.subTest(case=case):
+                seed_ran, run = searched(**kwargs)
+                self.assertEqual(seed_ran, ran)
+                self.assertEqual("Layouts" in run.batches, not ran)
+                if not ran:
+                    layouts = run.stages.index("Layouts")
+                    self.assertLess(layouts, run.stages.index("Walk"))
+                    # (a seed that waits is timed with what the stages
+                    # leave of the budget, if at all)
+                    self.assertNotIn(waiting, run.timed[:layouts])
+
+    def test_a_seed_of_a_later_window_chose_the_geometry(self):
+        """A search that runs until it converges takes its seeds a window at
+        a time. A seed that runs in the second window, after a first one of
+        seeds that failed and the recovery's untuned config, is a seed that
+        ran."""
+        start = loops(t0=0, w0=1, s1=16)
+        # (the seeds are taken most different first: the one that runs is
+        # the nearest to the first)
+        bad = [loops(s0=4, t0=4), loops(s0=2, t0=2, w0=1, s1=2, pid="xyz")]
+        good = loops(s0=4, t0=4, w0=1)
+        with scripted(
+            lambda values: math.inf if values in bad else 1.0,
+            seeds=[*bad, good],
+            fields=LOOP_FIELDS,
+            policy=LOOP_POLICY,
+            max_generations=6,
+            convergence_window=2,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.timed[:4], [*bad, start, good])
+        self.assertEqual(
+            run.batches[:3], ["Initial population", "Untuned config", "Seeds"]
+        )
+        self.assertTrue(search._seed_ran)
+        self.assertNotIn("Layouts", run.batches)
+        # without that seed, the same search lays the loops out
+        with scripted(
+            lambda values: math.inf if values in bad else 1.0,
+            seeds=bad,
+            fields=LOOP_FIELDS,
+            policy=LOOP_POLICY,
+            max_generations=6,
+            convergence_window=2,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertFalse(search._seed_ran)
+        self.assertEqual(run.stages[3], "Layouts")
+
+    def test_one_layout_per_sized_loop_and_one_inside_the_outermost(self):
+        """Each loop that a config sizes in turn whole in a block, in lanes
+        of the widest width on the threads that leave each thread that many
+        elements, with the other loops at one element on automatic threads;
+        and, with three loops, the two inside the outermost whole. They are
+        timed in one batch, ahead of the walk."""
+        run = self.layouts(self.NESTED)
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [
+                # 8 elements are one thread's, at once
+                laid([8, 1, 1], [1, 0, 0], [8, 1, 1]),
+                laid([1, 64, 1], [0, 4, 0], [1, 16, 1]),
+                laid([1, 1, 4096], [0, 0, 256], [1, 1, 16]),
+                # the middle loop whole on automatic threads, the innermost
+                # in lanes
+                laid([1, 64, 4096], [0, 0, 256], [1, 1, 16]),
+            ],
+        )
+        self.assertEqual(run.timed[0], laid([2, 16, 16]))
+        self.assertEqual(run.stages[1:6], [*["Layouts"] * 4, "Walk"])
+        self.assertEqual(run.batches.count("Layouts"), 1)
+        self.assertEqual(run.batch_sizes[run.batches.index("Layouts")], 4)
+
+        # Two loops: the layout inside the outermost is the second loop's
+        # own. Its 4096 elements are more than 64 threads read at once: on
+        # all of them, each reading its 64 elements 16 at a time.
+        run = self.layouts(((16, 64, 64), (16, 4096, 64)))
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [
+                laid([64, 1], [4, 0], [16, 1]),
+                laid([1, 4096], [0, 64], [1, 16]),
+            ],
+        )
+
+        # From a config with thread counts and widths of its own: every
+        # sized loop goes to automatic threads but the one in lanes, and a
+        # loop of one element keeps its width, which nothing reads.
+        run = self.layouts(
+            ((16, 64, 64), (16, 4096, 64)), start=laid([16, 16], [8, 4], [2, 4])
+        )
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [
+                laid([64, 1], [4, 0], [16, 4]),
+                laid([1, 4096], [0, 64], [2, 16]),
+            ],
+        )
+
+        # Four loops: the fifth layout holds every loop but the first
+        # whole, the ones before the last on automatic threads.
+        run = self.layouts(((2, 8, 8), (4, 16, 16), (16, 64, 64), (16, 4096, 1024)))
+        layouts = timed_in(run, "Layouts")
+        self.assertEqual(len(layouts), 5)
+        self.assertEqual(
+            layouts[3:],
+            [
+                laid([1, 1, 1, 4096], [0, 0, 0, 256], [1, 1, 1, 16]),
+                laid([1, 16, 64, 4096], [0, 0, 0, 256], [1, 1, 1, 16]),
+            ],
+        )
+
+    def test_a_layout_keeps_a_width_that_divides_its_lane_loop(self):
+        """A layout is fitted as every step is. The one inside the
+        outermost holds the middle loop whole on automatic threads: 256
+        elements on its knob's 64 threads leave each thread 4, and the
+        config the search starts from reads that loop 8 wide, which the
+        backend would ignore. The layout takes the widest width that
+        divides instead. The same width is left alone where the loop has
+        one element per thread."""
+        run = self.layouts(
+            ((2, 8, 8), (16, 256, 64), (16, 4096, 1024)),
+            start=laid([2, 16, 16], widths=[1, 8, 1]),
+        )
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [
+                laid([8, 1, 1], [1, 0, 0], [8, 8, 1]),
+                laid([1, 256, 1], [0, 16, 0], [1, 16, 1]),
+                laid([1, 1, 4096], [0, 0, 256], [1, 8, 16]),
+                laid([1, 256, 4096], [0, 0, 256], [1, 4, 16]),
+            ],
+        )
+
+    def test_a_layout_holds_a_loop_whole_within_its_extent(self):
+        """Whole is the largest size the knob searches within the loop's
+        extent, and without an extent the largest size it searches. One
+        sized loop has one layout; a loop that no config sizes is left as
+        it is, and a kernel without a sized loop has no layout."""
+        loop = ((16, 256, 64),)
+        for extent, layout in {
+            0: laid([256], [16], [16]),
+            # 64 is the largest of the knob's sizes within 96 elements
+            96: laid([64], [4], [16]),
+            2: laid([2], [1], [2]),
+        }.items():
+            with self.subTest(extent=extent):
+                run = self.layouts(
+                    loop, HeuristicPolicy(axes=layout_axes(1, extent=extent))
+                )
+                self.assertEqual(timed_in(run, "Layouts"), [layout])
+        # A knob without a size that small: its smallest size holds the
+        # whole loop, whose 32 elements two threads read at once.
+        fields = layout_fields((64, 256, 64))
+        fields[0] = ("block_sizes", 0, PowerOfTwoFragment(64, 256, 128))
+        with scripted(
+            lambda values: 1.0,
+            fields=fields,
+            policy=HeuristicPolicy(axes=layout_axes(1, extent=32)),
+            max_trials=60,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(timed_in(run, "Layouts"), [laid([64], [2], [16])])
+
+        # beside a row that no config sizes: the row keeps its threads
+        row = LoopAxis(threads=("num_threads", 1), width=("lane_widths", 1), extent=64)
+        fields = layout_fields(*loop, (16, 256, 64))
+        with scripted(
+            lambda values: 1.0,
+            fields=fields,
+            policy=HeuristicPolicy(axes=(*layout_axes(1), row)),
+            max_trials=60,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(timed_in(run, "Layouts"), [laid([256, 16], [16, 0], [16, 1])])
+        with scripted(
+            lambda values: 1.0,
+            fields=fields,
+            policy=HeuristicPolicy(axes=(row,)),
+            max_trials=60,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertNotIn("Layouts", run.batches)
+        self.assertIn("Walk", run.batches)
+
+    def test_a_layout_that_does_not_run_is_asked_for_again_plain(self):
+        """A layout that the backend declines (at no cost), that fails or
+        that gives a wrong result is asked for again in its plain form: the
+        loop it reads in lanes holds as many elements as its knob has
+        threads for instead, on automatic threads, with the widths as they
+        were. A layout that ran is not asked for again. Both batches
+        contest the incumbent together."""
+        nest = ((2, 8, 8), (16, 64, 16), (16, 4096, 1024))
+        outer = laid([8, 1, 1], [1, 0, 0], [8, 1, 1])
+        middle = laid([1, 64, 1], [0, 4, 0], [1, 16, 1])
+        inner = laid([1, 1, 4096], [0, 0, 256], [1, 1, 16])
+        inside = laid([1, 64, 4096], [0, 0, 256], [1, 1, 16])
+        # 8, 16 and 1024 threads at most
+        plain_outer = laid([8, 1, 1])
+        plain_middle = laid([1, 16, 1])
+        plain_inner = laid([1, 1, 1024])
+        plain_inside = laid([1, 64, 1024])
+
+        def perf(values: list[object]) -> float:
+            if values == middle:
+                return math.inf
+            return {repr(inner): 0.8, repr(plain_outer): 0.5}.get(repr(values), 1.0)
+
+        run = self.layouts(
+            nest,
+            perf=perf,
+            declined=lambda values: values == outer,
+            wrong=lambda values: values == inside,
+        )
+        self.assertEqual(run.declined, [outer])
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [middle, inner, inside, plain_outer, plain_middle, plain_inside],
+        )
+        sizes = [
+            size
+            for size, batch in zip(run.batch_sizes, run.batches, strict=True)
+            if batch == "Layouts"
+        ]
+        self.assertEqual(sizes, [4, 3])
+        # one reading of the fastest three, from both batches, beside the
+        # incumbent, and the walk goes on from the one that won
+        self.assertEqual(
+            run.rereads[0], [laid([2, 16, 16]), plain_outer, inner, plain_middle]
+        )
+        self.assertEqual(timed_in(run, "Walk")[0], laid([4, 1, 1]))
+        self.assertNotIn(plain_inner, run.timed)
+
+        # a layout that is no valid config did not run either
+        run = self.layouts(nest, invalid=lambda values: values == inner)
+        self.assertEqual(timed_in(run, "Layouts"), [outer, middle, inside, plain_inner])
+
+    def test_layouts_the_budget_leaves_out_are_asked_for_in_no_form(self):
+        """No more layouts are asked for at a time than the budget has room
+        for. One that waits is no layout that did not run: it is asked for
+        with its lanes once a config the backend declined at no cost has
+        left it a trial, ahead of that config's plain form, and in no form
+        where the budget ends first."""
+        nest = ((2, 8, 8), (16, 64, 16), (16, 4096, 1024))
+        outer = laid([8, 1, 1], [1, 0, 0], [8, 1, 1])
+        middle = laid([1, 64, 1], [0, 4, 0], [1, 16, 1])
+        inner = laid([1, 1, 4096], [0, 0, 256], [1, 1, 16])
+        # the untuned config and room for two layouts
+        run = self.layouts(nest, max_trials=3)
+        self.assertEqual(run.timed, [laid([2, 16, 16]), outer, middle])
+        # the first one is declined: the third takes its trial
+        run = self.layouts(nest, max_trials=3, declined=lambda values: values == outer)
+        self.assertEqual(run.declined, [outer])
+        self.assertEqual(run.timed, [laid([2, 16, 16]), middle, inner])
+        self.assertEqual(run.stages[1:], ["Layouts", "Layouts"])
+        self.assertEqual(run.batch_sizes[1:], [2, 1])
+
+        # Past ``autotune_budget_seconds`` a batch leaves configs out: such
+        # a layout was not attempted, and gets no plain form either.
+        with (
+            scripted(
+                lambda values: 1.0,
+                fields=layout_fields(*nest),
+                policy=HeuristicPolicy(axes=layout_axes(3)),
+                skipped=lambda values: values in (middle, inner),
+                max_trials=60,
+                restart_batch=0,
+            ) as (search, run),
+            patch.object(
+                HeuristicSearch,
+                "_autotune_budget_exceeded_across_ranks",
+                autospec=True,
+                side_effect=lambda self: "Layouts" in run.batches,
+            ),
+        ):
+            search.autotune()
+        self.assertEqual(run.batches, ["Initial population", "Layouts"])
+        self.assertEqual(
+            run.timed,
+            [laid([2, 16, 16]), outer, laid([1, 64, 4096], [0, 0, 256], [1, 1, 16])],
+        )
+
+    def test_a_layout_changes_no_knob_the_user_pinned(self):
+        """A thread count or a width that the user pinned stays, and the
+        layout is made around it: the loop is read in lanes on the pinned
+        count (an automatic one as the count it stands for) or at the
+        pinned width, and another loop's pinned count is left as it is. A
+        layout that would change a pinned size is not asked for; its plain
+        form is, where that changes none."""
+        nest = ((1, 64, 64), (32, 256, 16))
+        untuned = laid([1, 32])
+        first = laid([64, 1], [4, 0], [16, 1])
+        second = laid([1, 256], [0, 16], [1, 16])
+        size0, size1, threads0, threads1, _width0, width1, _pid = range(7)
+        for start, pinned, layouts in (
+            (untuned, (), [first, second]),
+            # the first loop stays at one element: the second loop's layout
+            (untuned, (size0,), [second]),
+            (untuned, (size1,), []),
+            # the plain form holds the 16 elements the size is pinned at
+            (laid([4, 16]), (size1,), [laid([1, 16])]),
+            # automatic threads stay: 64 threads have an element each, and
+            # 16 threads have 16, read at once
+            (untuned, (threads0,), [laid([64, 1]), second]),
+            (untuned, (threads1,), [first, laid([1, 256], widths=[1, 16])]),
+            # 8 threads stay: they read their 8 elements at once, and are
+            # left to the first loop where the second is laid out
+            (
+                laid([1, 32], [8, 0]),
+                (threads0,),
+                [laid([64, 1], [8, 0], [8, 1]), laid([1, 256], [8, 16], [1, 16])],
+            ),
+            # a width of 1 stays: whole on automatic threads, with nothing
+            # to read in lanes
+            (untuned, (width1,), [first, laid([1, 256])]),
+            # a width of 4 stays: on the most threads, read 4 at a time
+            (
+                laid([1, 32], widths=[1, 4]),
+                (width1,),
+                [laid([64, 1], [4, 0], [16, 4]), laid([1, 256], [0, 16], [1, 4])],
+            ),
+        ):
+            with self.subTest(start=start, pinned=pinned):
+                run = self.layouts(nest, pinned=pinned, start=start)
+                self.assertEqual(timed_in(run, "Layouts"), layouts)
+                for index in pinned:
+                    self.assertEqual(
+                        {repr(values[index]) for values in run.timed},
+                        {repr(start[index])},
+                    )
+
+        # The plain form of a loop on a pinned count holds an element for
+        # each of those threads, not for each the knob has.
+        lanes = laid([64, 1], [8, 0], [8, 1])
+        run = self.layouts(
+            nest,
+            perf=lambda values: math.inf if values == lanes else 1.0,
+            pinned=(threads0,),
+            start=laid([1, 32], [8, 0]),
+        )
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [lanes, laid([1, 256], [8, 16], [1, 16]), laid([8, 1], [8, 0])],
+        )
+
+    def test_a_layout_sets_no_knob_to_a_value_it_does_not_search(self):
+        """A thread count without an automatic value is set to none: the
+        loop's own layout in lanes keeps a count the knob searches, and no
+        other layout is asked for. A loop whose knob searches no width
+        above one is whole on automatic threads, and plain where that does
+        not run."""
+        fields = layout_fields((16, 64, 64), (16, 256, 16))
+        fields[2] = ("num_threads", 0, PowerOfTwoFragment(1, 64, 4))
+        with scripted(
+            lambda values: 1.0,
+            fields=fields,
+            policy=HeuristicPolicy(axes=layout_axes(2)),
+            max_trials=60,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(run.timed[0], laid([16, 16], [4, 0]))
+        self.assertEqual(timed_in(run, "Layouts"), [laid([64, 1], [4, 0], [16, 1])])
+
+        # A size knob whose values the search does not list is no loop to
+        # lay out: it keeps its size and its threads in the other's layout.
+        nest = ((16, 64, 64), (16, 256, 16))
+        fields = layout_fields(*nest)
+        fields[0] = ("block_sizes", 0, IntegerFragment(1, 100000, 16))
+        run = self.layouts(nest, fields=fields, start=laid([16, 16], [8, 0]))
+        self.assertEqual(timed_in(run, "Layouts"), [laid([16, 256], [8, 16], [1, 16])])
+
+        fields = layout_fields((16, 256, 64))
+        fields[2] = ("lane_widths", 0, EnumFragment((1,)))
+        whole = laid([256])
+        for failed, layouts in ((False, [whole]), (True, [whole, laid([64])])):
+            with (
+                self.subTest(failed=failed),
+                scripted(
+                    lambda values, failed=failed: (
+                        math.inf if failed and values == whole else 1.0
+                    ),
+                    fields=fields,
+                    policy=HeuristicPolicy(axes=layout_axes(1)),
+                    max_trials=60,
+                    restart_batch=0,
+                ) as (search, run),
+            ):
+                search.autotune()
+                self.assertEqual(timed_in(run, "Layouts"), layouts)
+
+    def test_a_loop_without_a_width_knob_is_whole_on_automatic_threads(self):
+        """A sized loop whose axis names no width has no lanes to read: its
+        layout is the loop whole on automatic threads, and plain where that
+        does not run. A layout that is the config the search starts from is
+        the incumbent: it costs nothing, and neither it nor its plain form
+        is timed."""
+        bare = HeuristicPolicy(
+            axes=(LoopAxis(threads=("num_threads", 0), size=("block_sizes", 0)),)
+        )
+        whole = laid([256])
+        for failed, layouts in ((False, [whole]), (True, [whole, laid([64])])):
+            with self.subTest(failed=failed):
+                run = self.layouts(
+                    ((16, 256, 64),),
+                    bare,
+                    perf=lambda values, failed=failed: (
+                        math.inf if failed and values == whole else 1.0
+                    ),
+                )
+                self.assertEqual(timed_in(run, "Layouts"), layouts)
+        # untuned at its largest size, which is its layout
+        run = self.layouts(((256, 256, 64),), bare)
+        self.assertEqual(run.timed[0], whole)
+        self.assertNotIn("Layouts", run.batches)
+        self.assertIn("Walk", run.batches)
+
+    def test_a_layout_reads_a_merged_loop_in_lanes_at_its_width(self):
+        """Loops that a config merges are one loop, read at the width the
+        policy names for it (``LoopAxis.merged``). A layout of such a config
+        reads that loop in lanes: the width it sets is the merged loop's,
+        and a thread's elements are its share of every loop merged. Where
+        no knob has the merged loop's width, the loop is whole on automatic
+        threads."""
+        start = loops(t0=0, w0=1, s1=16, merge=True)
+        run = self.layouts((), LOOP_POLICY, fields=LOOP_FIELDS, start=start)
+        layouts = timed_in(run, "Layouts")
+        self.assertEqual(
+            layouts,
+            [
+                # the first loop whole: read at the second loop's width
+                loops(s0=256, t0=32, w0=1, s1=1, w1=8, merge=True),
+                loops(s0=1, t0=0, w0=1, s1=256, t1=32, w1=8, merge=True),
+            ],
+        )
+        self.assertEqual([lane_loops(values) for values in layouts], [[(32, 8, 8)]] * 2)
+
+        # A row that no config sizes, merged with the first loop: its 64
+        # elements on 16 threads are 4 for each element of a thread's share
+        # of that loop. No thread count leaves a thread as many as a width
+        # reads at once: on the most threads, whose 16 are read 8 at a time
+        # (the loop's own share would be read at once on 32 threads).
+        row = LoopAxis(
+            threads=("num_threads", 1),
+            width=("lane_widths", 1),
+            extent=64,
+            merged=("flatten_loops", 0),
+            merged_width=("lane_widths", 1),
+        )
+        run = self.layouts(
+            (),
+            HeuristicPolicy(axes=(LOOP_AXES[0], row)),
+            fields=LOOP_FIELDS,
+            start=loops(t0=0, w0=1, s1=16, t1=16, merge=True),
+        )
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [loops(s0=256, t0=64, w0=1, s1=16, t1=16, w1=8, merge=True)],
+        )
+        # a row whose threads do not divide it: the config does not say
+        # what a thread walks, and the loop stays on automatic threads
+        run = self.layouts(
+            (),
+            HeuristicPolicy(axes=(LOOP_AXES[0], dataclasses.replace(row, extent=48))),
+            fields=LOOP_FIELDS,
+            start=loops(t0=0, w0=1, s1=16, t1=32, merge=True),
+        )
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [loops(s0=256, t0=0, w0=1, s1=16, t1=32, merge=True)],
+        )
+
+        # no width of the merged loop: nothing to read in lanes
+        axes = tuple(dataclasses.replace(axis, merged_width=None) for axis in LOOP_AXES)
+        run = self.layouts(
+            (), HeuristicPolicy(axes=axes), fields=LOOP_FIELDS, start=start
+        )
+        self.assertEqual(
+            timed_in(run, "Layouts"),
+            [
+                loops(s0=256, t0=0, w0=1, s1=1, merge=True),
+                loops(s0=1, t0=0, w0=1, s1=256, merge=True),
+            ],
+        )
+
+    def test_the_fastest_layout_is_the_incumbent_the_walk_goes_on_from(self):
+        """The layouts are made from the incumbent the lead moves left.
+        They are read again beside it together, the fastest takes its
+        place, and the geometry walk starts from it."""
+        moved = laid([16, 16], pid="xyz")
+        first = laid([64, 1], [4, 0], [16, 1], pid="xyz")
+        second = laid([1, 4096], [0, 256], [1, 16], pid="xyz")
+
+        def perf(values: list[object]) -> float:
+            *geometry, pid = values
+            reading = {repr(first[:-1]): 0.8, repr(second[:-1]): 0.5}.get(
+                repr(geometry), 1.0
+            )
+            return reading * (0.9 if pid == "xyz" else 1.0)
+
+        with (
+            scripted(
+                perf,
+                fields=layout_fields((16, 64, 64), (16, 4096, 1024)),
+                policy=HeuristicPolicy(
+                    axes=layout_axes(2),
+                    lead_moves=(HeuristicMove("pid_type", to="xyz"),),
+                ),
+                max_trials=60,
+                restart_batch=0,
+            ) as (search, run),
+            patch.object(AutotuningLogger, "__call__", autospec=True) as log,
+        ):
+            best = search.autotune()
+        self.assertEqual(run.timed[:4], [laid([16, 16]), moved, first, second])
+        self.assertEqual(
+            run.stages[:4], ["Initial population", "Moves", *["Layouts"] * 2]
+        )
+        self.assertEqual(
+            run.rereads[:2], [[laid([16, 16]), moved], [moved, second, first]]
+        )
+        # the walk's first step: the next size of the first loop
+        self.assertEqual(run.stages[4], "Walk")
+        self.assertEqual(run.timed[4], laid([2, 4096], [0, 256], [1, 16], pid="xyz"))
+        self.assertEqual(search.config_gen.flatten(best), second)
+        # the search says how many of its configs were layouts
+        (stops,) = (
+            call.args[1]
+            for call in log.call_args_list
+            if str(call.args[1]).startswith("HeuristicSearch stops")
+        )
+        self.assertIn("in 1 round(s), 2 of them loop layouts, ", stops)
+
+    def test_the_layouts_are_made_from_the_config_a_kept_move_left(self):
+        """A kept lead move whose config is the incumbent's own code stays
+        without a reading, and the steps after it start from its config
+        (``HeuristicMove.keep``): the layouts as well. The first one is the
+        first config timed with the switch, which changes the code on the
+        larger tiles only."""
+
+        def code(values: list[object]) -> object:
+            return repr(values[:LOOP_PID] if values[S0] <= 16 else values)
+
+        with scripted(
+            lambda values: 1.0,
+            fields=LOOP_FIELDS,
+            policy=HeuristicPolicy(
+                lead_moves=(HeuristicMove("pid_type", to="xyz", keep=True),),
+                axes=LOOP_AXES,
+            ),
+            same_code=code,
+            collapse=True,
+            max_trials=60,
+            restart_batch=0,
+        ) as (search, run):
+            search.autotune()
+        self.assertEqual(
+            run.timed[:3],
+            [
+                loops(t0=0, w0=1, s1=16),
+                loops(s0=256, t0=32, w0=8, s1=1, pid="xyz"),
+                loops(s0=1, t0=0, w0=1, s1=256, t1=32, w1=8, pid="xyz"),
+            ],
+        )
+        self.assertEqual(run.stages[1:3], ["Layouts", "Layouts"])
+
+    def test_the_layouts_are_timed_in_the_first_window_alone(self):
+        """A search that runs until it converges starts its stages over in
+        every window of timed configs, from an incumbent that changed. The
+        layouts are the start of the search, not a stage: from the new
+        incumbent they would be other configs (a loop of one element keeps
+        the incumbent's width), and are not timed again."""
+        first = laid([64, 1], [4, 0], [16, 1])
+        second = laid([1, 4096], [0, 256], [1, 16])
+        with scripted(
+            # the larger the first loop, the faster
+            lambda values: 2.0 - 0.1 * math.log2(cast("int", values[0])),
+            fields=layout_fields((16, 64, 64), (16, 4096, 1024)),
+            policy=HeuristicPolicy(axes=layout_axes(2)),
+            max_generations=6,
+            convergence_window=4,
+            restart_batch=0,
+        ) as (search, run):
+            best = search.autotune()
+        # the first window: the layouts and two steps of the walk
+        self.assertEqual(
+            run.stages[:5], ["Initial population", *["Layouts"] * 2, *["Walk"] * 2]
+        )
+        self.assertEqual(search.config_gen.flatten(best), first)
+        # the stages went on in a second window, from the first layout
+        self.assertGreater(len(run.timed), 5)
+        self.assertEqual(search.stopped_because, "converged")
+        self.assertEqual(timed_in(run, "Layouts"), [first, second])
+        self.assertNotIn(laid([1, 4096], [0, 256], [16, 16]), run.timed)
 
 
 if __name__ == "__main__":
