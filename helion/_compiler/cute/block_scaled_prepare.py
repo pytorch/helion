@@ -82,6 +82,9 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             ", routes: cute.Tensor, owners: cute.Tensor, other_out: cute.Tensor"
         )
         scale_call += ", placement=(routes, owners, other_out)"
+    if "gate_table_idx" in plan:
+        scale_args += ", gate_table: cute.Tensor"
+        scale_call += ", window_codes=(gate_table,)"
     if "window_program" in plan:
         scale_args += ", codes: cute.Tensor"
         scale_call += (

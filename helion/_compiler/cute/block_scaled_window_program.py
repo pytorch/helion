@@ -36,6 +36,7 @@ from ...language.inline_asm_ops import inline_asm_elementwise
 from ..inline_asm_constraints import input_constraint_codes
 from ..inline_asm_constraints import output_constraint_codes
 from .block_scaled_gated_columns import GatedColumns
+from .block_scaled_gated_columns import match_bf16_panel_load
 from .block_scaled_gated_columns import match_paired_panels
 from .block_scaled_provenance import IntegerRecipe
 from .block_scaled_provenance import integer_recipe
@@ -58,8 +59,6 @@ WINDOW_AXIS = -1
 # columns of an epilogue chunk (``cute_scaled_epilogue_n`` of 32 or 64).
 WINDOWS = (16, 32)
 MAX_OPS = 256
-# One entry for every bit pattern of a rounded BF16 panel element.
-BF16_TABLE_SIZE = 1 << 16
 
 _DTYPES = {
     torch.float32: "float32",
@@ -343,35 +342,10 @@ class _Builder:
 
     def lookup(self, node: Node) -> tuple[int, str]:
         """An unmasked table read at the unsigned BF16 encoding of a panel."""
-        aten = torch.ops.aten
-        source, indices, mask, eviction = _op(node, memory_ops.load, 4)
-        _same(
-            isinstance(source, Node)
-            and source.target is _tracing_ops._host_tensor
-            and isinstance(indices, (tuple, list))
-            and len(indices) == 1
-            and mask is None
-            and eviction is None
-        )
-        assert isinstance(source, Node)
-        table = source.meta.get("val")
-        _same(
-            isinstance(table, torch.Tensor)
-            and table.ndim == 1
-            and table.dtype == torch.float32
-            and self.env.keyed_hint(table.shape[0]) == BF16_TABLE_SIZE
-            and self.env.keyed_hint(table.stride(0)) == 1
-            and self.env.tensor_input_source(table) is not None
-        )
-        widened, mask_bits = _op(indices[0], aten.bitwise_and.Scalar, 2)
-        _same(type(mask_bits) is int and mask_bits == BF16_TABLE_SIZE - 1)
-        bits, to = _op(widened, torch.ops.prims.convert_element_type.default, 2)
-        _same(to == torch.int32)
-        if isinstance(bits, Node) and bits.target is aten.alias.default:
-            (bits,) = _op(bits, aten.alias.default, 1)
-        view, to = _op(bits, aten.view.dtype, 2)
-        _same(to == torch.int16)
-        assert isinstance(table, torch.Tensor)
+        lookup = match_bf16_panel_load(node, self.env)
+        _same(lookup is not None)
+        assert lookup is not None
+        table, view = lookup
         side = self.panel(view)
         slot = self.tables.setdefault(table, len(self.tables))
         return self.emit("lookup_bf16", "float32", side, slot), _PANEL

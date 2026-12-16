@@ -132,6 +132,7 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "route_index_name",
     "inverse_owner_name",
     "other_out_name",
+    "gate_table_name",
     "window_codes_name",
     "rhs_scale_name",
     "row_scale_name",
