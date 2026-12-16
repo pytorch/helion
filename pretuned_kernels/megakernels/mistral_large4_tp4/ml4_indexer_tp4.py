@@ -85,7 +85,7 @@ import helion.language as hl
 
 # wq_b's stream rides the TMA ring with its scale bytes and the FP8 input's; every
 # other memory op is a pointer access.
-RING_LOADS = ("qb_view", "wq_mx", "xq8_steps", "xs8", "cache_keys")
+RING_LOADS = ("qb_view", "wq_mx", "xq8_steps", "xs8", "cache_keys", "cache_scales")
 CONFIG = {
     "block_sizes": [],
     "num_warps": 4,
@@ -348,8 +348,6 @@ def ml4_indexer_tp4(
                     lg_ph2,
                     lg_ph3,
                     lg_ph4,
-                    lg_sc1,
-                    lg_sc2,
                     lg_sg1,
                 ) = paged_pair_request(
                     lg_bt.begin,
@@ -374,8 +372,6 @@ def ml4_indexer_tp4(
                         lg_ph2,
                         lg_ph3,
                         lg_ph4,
-                        lg_sc1,
-                        lg_sc2,
                         lg_sg1,
                     ) = paged_pair_step(
                         lg_i.begin,
@@ -389,8 +385,6 @@ def ml4_indexer_tp4(
                         lg_ph2,
                         lg_ph3,
                         lg_ph4,
-                        lg_sc1,
-                        lg_sc2,
                         lg_sg1,
                         group=window,
                         page=page,

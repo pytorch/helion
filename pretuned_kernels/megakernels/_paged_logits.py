@@ -268,7 +268,7 @@ def paged_pair_request(
 ) -> tuple:
     """Request ``b``'s pieces for its ``units`` page pairs from pair ``u0``
     (``paged_run`` with ``unit=PAIR``): ``(the request, *its first two steps'
-    physical pages, *their key scales, *its row groups' sign words)``,
+    physical pages, *its row groups' sign words)``,
     ``paged_pair_step``'s (``window // group`` names of the kernel's for the
     words: a device loop carries named tensors, not tuples).
 
@@ -301,34 +301,17 @@ def paged_pair_request(
         q_at = (b * lanes + g * group) * heads + hl.arange(group * heads)
         queries.append(hl.load(q8_rows, [q_at, slice(None)]))
     # off the pages' chain: the physical pages two steps ahead (past the request's
-    # last page: page 0, whose logits are not read), and their scales
+    # last page: page 0, whose logits are not read)
     ids = [hl.load(page_table, [b, p0])]
     for k in hl.static_range(1, 2 * PAIR):
         ids.append(hl.load(page_table, [b, p0 + k], extra_mask=p0 + k < pages))
-    scales = [
-        pair_scales(cache_scales, ids[2 * m], ids[2 * m + 1], page)
-        for m in hl.static_range(2)
-    ]
     if row_scales.dim() == 1:
         row_sc = [hl.load(row_scales, [lane]) for lane in lanes_g]
     else:
         row_sc = [hl.load(row_scales, [lane, slice(None)]) for lane in lanes_g]
     words = [hl.load(signs, [lane]) for lane in lanes_g]
     held = width % PAIR != 0
-    return ((b, p0, pages, rows, lanes_g, queries, row_sc, held), *ids, *scales, *words)
-
-
-def pair_scales(
-    cache_scales: torch.Tensor,
-    first: torch.Tensor,
-    second: torch.Tensor,
-    page: int = 64,
-) -> torch.Tensor:
-    """A page pair's key scales [2 * page, 1], the physical pages ``first``
-    then ``second`` (one gather: a pair's MMA rows)."""
-    key = hl.arange(2 * page)
-    at = torch.where(key < page, first, second)
-    return hl.load(cache_scales, [at[:, None], (32 * page + key % page)[:, None]])
+    return ((b, p0, pages, rows, lanes_g, queries, row_sc, held), *ids, *words)
 
 
 def paged_pair_step(
@@ -344,26 +327,31 @@ def paged_pair_step(
     page: int = 64,
 ) -> tuple[torch.Tensor, ...]:
     """The request's ``i``-th page pair (``carried``: its pages and the next
-    pair's, their key scales, then its row groups' sign words): one M = 128 MMA a
-    row group over the pair's stacked keys, then per row DeepGEMM's epilogue, the
-    head's sign bit (bit ``h`` of the row's word moved to bit 31) xor'd into its
-    ReLU. Returns the next ``carried``: the pages two steps on and their scales,
-    and the sign words, loaded here for the next step. (Held in a register
+    pair's, then its row groups' sign words): one M = 128 MMA a row group over
+    the pair's stacked keys, then per row DeepGEMM's epilogue (the keys' scales
+    two [page] boxes of the step, beside its keys), the head's sign bit (bit
+    ``h`` of the row's word moved to bit 31) xor'd into its ReLU. Returns the
+    next ``carried``: the pages two steps on and the sign words, loaded here for
+    the next step. (Held in a register
     across the steps, a row's word lets the compiler hoist its 32 shifted copies
     out of the loop, a register each: a word loaded a step ahead keeps them in
     the step, and its load off the step's chain.)"""
     b, p0, pages, rows, lanes_g, queries, row_sc, held = request
-    ids, scales, words = (
-        carried[: 2 * PAIR],
-        carried[2 * PAIR : 2 * PAIR + 2],
-        carried[2 * PAIR + 2 :],
-    )
+    ids, words = carried[: 2 * PAIR], carried[2 * PAIR :]
+    # the pair's key scales, a [page] box a page: loads of the keys' step (a
+    # ring operand, ``RING_LOADS``: they ride the step's slot)
+    scale0 = torch.cat(
+        [
+            hl.load(cache_scales, [ids[k], slice(32 * page, 33 * page)])
+            for k in hl.static_range(PAIR)
+        ],
+        dim=0,
+    )[:, None]
     pg = p0 + PAIR * i
     nxt = list(ids[PAIR:])
     for k in hl.static_range(PAIR):
         at = pg + 2 * PAIR + k
         nxt.append(hl.load(page_table, [b, at], extra_mask=at < pages))
-    nxt_scales = [scales[1], pair_scales(cache_scales, nxt[PAIR], nxt[PAIR + 1], page)]
     nxt_words = [hl.load(signs, [lane]) for lane in lanes_g]
     keys = [
         hl.load(cache_keys, [ids[k], slice(None, page), slice(None)])
@@ -385,12 +373,12 @@ def paged_pair_step(
             r = r.reshape(PAIR * page, group, 8, 4)
             c = torch.sum(r, dim=2)
             c = torch.sum(c.reshape(PAIR * page, group, 2, 2), dim=2)
-            out = torch.sum(c, dim=2) * 0.5 * scales[0] * row_sc[g][None, :]
+            out = torch.sum(c, dim=2) * 0.5 * scale0 * row_sc[g][None, :]
         else:
             # a scale per n consecutive heads: each run's sum times its scale
             n = row_sc[g].size(1)
             c = torch.sum(r.reshape(PAIR * page, group, n, 32 // n), dim=3)
-            out = torch.sum(c * row_sc[g][None, :, :], dim=2) * 0.5 * scales[0]
+            out = torch.sum(c * row_sc[g][None, :, :], dim=2) * 0.5 * scale0
         if held:
             hl.store(
                 logits,
@@ -400,4 +388,4 @@ def paged_pair_step(
             )
         else:
             hl.store(logits, [rows[g][:, None], pos[None, :]], out.T)
-    return (*nxt, *nxt_scales, *nxt_words)
+    return (*nxt, *nxt_words)

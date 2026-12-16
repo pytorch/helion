@@ -72,7 +72,14 @@ import helion.language as hl
 
 # The GEMMs' operands ride the TMA ring; every other memory op is a pointer
 # access (``mk_config``).
-RING_LOADS = ("kg_w", "x_chunked", "qb_w", "q_lora_chunked", "cache_keys")
+RING_LOADS = (
+    "kg_w",
+    "x_chunked",
+    "qb_w",
+    "q_lora_chunked",
+    "cache_keys",
+    "cache_scales",
+)
 
 CONFIG = {
     # The loops without a block size, in loop order: the gate's rows (kg_t)
@@ -333,8 +340,6 @@ def glm5_3_indexer_tp4(
                     lg_ph2,
                     lg_ph3,
                     lg_ph4,
-                    lg_sc1,
-                    lg_sc2,
                     lg_sg1,
                     lg_sg2,
                     lg_sg3,
@@ -361,8 +366,6 @@ def glm5_3_indexer_tp4(
                         lg_ph2,
                         lg_ph3,
                         lg_ph4,
-                        lg_sc1,
-                        lg_sc2,
                         lg_sg1,
                         lg_sg2,
                         lg_sg3,
@@ -378,8 +381,6 @@ def glm5_3_indexer_tp4(
                         lg_ph2,
                         lg_ph3,
                         lg_ph4,
-                        lg_sc1,
-                        lg_sc2,
                         lg_sg1,
                         lg_sg2,
                         lg_sg3,
