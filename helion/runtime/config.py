@@ -370,10 +370,15 @@ class Config(Mapping[str, object]):
                 (sm_100): fewer instructions per element, at the cost of
                 the registers the second lane holds early. The results are
                 bitwise unchanged. It also folds the maxima and minima of
-                bf16 and f16 vector lanes as packed half2 words. Disabled by
-                default; offered to the autotuner for kernels with fp32 exps,
-                sigmoids, divisions or arithmetic, or bf16/f16 max or min
-                reductions, without ``fast_math`` or a matmul.
+                bf16 and f16 vector lanes as packed half2 words. It applies
+                to kernels with fp32 exps, sigmoids, divisions or
+                arithmetic, or bf16/f16 max or min reductions, without
+                ``fast_math`` or a matmul, and is on by default where it is
+                part of the kernel's autotune search space; a kernel whose
+                search space is another one (the register top-k
+                selection's) has it off unless the config sets it. It does
+                not apply under ``cute_guarded_lanes``, whose pass leaves
+                packed pairs where they are.
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them

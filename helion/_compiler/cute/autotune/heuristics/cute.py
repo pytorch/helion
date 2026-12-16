@@ -17102,7 +17102,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         ``has_pairable_exps_or_divisions``), a second sibling seed is appended
         with ``cute_pair_lane_math=True``, half the per-thread row unroll, and
         uncapped ``cute_min_blocks_per_mp`` so live fp32 intermediates do not
-        spill.
+        spill; the first seed then sets ``cute_pair_lane_math=False``, since
+        the knob is on where a config leaves it out and that seed's unroll
+        and hint are the scalar lanes'.
         """
         spec = env.config_spec
         # One axis leaves no outer axis to hold the rows: no layout to search.
@@ -17221,6 +17223,12 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         if spec.cute_pair_lane_math_sites and has_pairable_exps_or_divisions(
             device_ir, exact_division=env.settings.cute_exact_division
         ):
+            # The seed above is the scalar-lane layout, so here it says so:
+            # a config that leaves ``cute_pair_lane_math`` out renders the
+            # pairs, and the layout for them is the sibling below.  The
+            # kernel offers the knob (its ``cute_pair_lane_math_sites``), so
+            # the seed keeps the key.
+            seeds = [Config(**values, cute_pair_lane_math=False)]
             # Paired fp32 exp/division math (e.g. BN + SiLU/GELU) holds more
             # live fp32 intermediates in the unrolled inner loop; halving the
             # per-thread row unroll from 8 to 4 and dropping the forced

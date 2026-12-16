@@ -3395,7 +3395,9 @@ def test_sunk_channel_operands_contract_like_the_unsunk_kernel(
         else _hoist_seeds(_channel_affine_bound(rows))[0]
     )
     sunk, unsunk = (
-        _channel_affine_code(rows, values | {"cute_vloop_sink": sink})
+        _channel_affine_code(
+            rows, values | {"cute_vloop_sink": sink, "cute_pair_lane_math": False}
+        )
         for sink in (True, False)
     )
     assert "_vsink_vec" in sunk
@@ -3666,6 +3668,45 @@ def test_pointwise_heuristic_paired_broadcast_hoist_seed(cpu_only: None) -> None
             num_sm=160,
         )
         assert len(_hoist_seeds(plain_bound)) == 1
+
+
+def test_broadcast_hoist_seed_beside_a_paired_sibling_renders_scalar_lanes(
+    cpu_only: None,
+) -> None:
+    """``cute_pair_lane_math`` is on where a config leaves it out, so the
+    hoist seed that has a paired sibling turns it off.  Its eight rows per
+    thread under the CTAs-per-SM hint render a scalar exp in each row's lane
+    loop, the code that layout was measured with; the sibling renders a
+    packed exp in each of its four rows' loops of lane pairs.  The
+    proven-bounds copies of the two say the same, and the kernel offers the
+    knob, so its search space keeps the key."""
+    args = (
+        torch.empty(524288, 160, dtype=torch.bfloat16),
+        *(torch.empty(160, dtype=torch.bfloat16) for _ in range(4)),
+    )
+    with cpu_render_target(capability=(10, 3)):
+        bound = cpu_bind(_bn_silu_2d, args, capability=(10, 3), num_sm=160)
+        spec = bound.config_spec
+        family = [
+            seed.config
+            for seed in spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+        original, sibling = (
+            spec.normalized_config(helion.Config(**seed)) for seed in family[:2]
+        )
+        assert (original["cute_lane_unroll"], sibling["cute_lane_unroll"]) == (8, 4)
+        original_code, sibling_code = bound.to_code(original), bound.to_code(sibling)
+    assert "_packed_f32x2(" not in original_code
+    assert "_cute_exp_f32x2_parts(" not in original_code
+    assert original_code.count("cute.math.exp(") == 8
+    assert sibling_code.count("_cute_exp_f32x2_parts(") == 4
+    assert "cute.math.exp(" not in sibling_code
+    assert spec.cute_pair_lane_math_sites
+    assert original.config.get("cute_pair_lane_math") is False
+    assert {
+        (seed["cute_lane_unroll"], seed.get("cute_pair_lane_math")) for seed in family
+    } == {(8, False), (4, True)}
 
 
 def test_pointwise_heuristic_skips_the_hoist_when_every_operand_varies_by_row(
