@@ -427,6 +427,7 @@ def widen_prologue_n_pair_search(state: CuteTcgen05Config) -> bool:
         or state.prologue_side != "A"
         or state.prologue_raw_mode == "row_gather"
         or state.prologue_is_batched
+        or state.a_side_k_reduction
         or state.aux_kernel_detected
         or mb is None
         or ext is None

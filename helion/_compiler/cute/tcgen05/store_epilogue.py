@@ -2494,6 +2494,44 @@ def _codegen_cute_store_tcgen05_tile(
         explicit_expr=tcgen05_explicit_store_tile_expr,
     )
 
+    device_colvec_leaves = (
+        epilogue_chain.device_colvec_leaves
+        if epilogue_chain is not None and epilogue_chain.steps
+        else ()
+    )
+    active_side_k_handles = df.cute_state.tcgen05.side_k_reduction_epilogue
+    side_k_red_handles = active_side_k_handles if device_colvec_leaves else None
+    side_k_stat_by_node: dict[torch.fx.Node, str] = {}
+    if (
+        active_side_k_handles is not None
+        and active_side_k_handles.row_stores
+        and (
+            not tcgen05_colvec_fragment_single_m_row
+            or tcgen05_value.output_column_major
+            or tcgen05_m_subtile_count != 1
+            or tcgen05_value.epi_warp_groups != 1
+        )
+    ):
+        return None
+    if device_colvec_leaves:
+        if (
+            side_k_red_handles is None
+            or not tcgen05_colvec_fragment_single_m_row
+            or tcgen05_value.output_column_major
+            or tcgen05_m_subtile_count != 1
+            or tcgen05_value.epi_warp_groups != 1
+        ):
+            return None
+        handle_map = dict(
+            zip(
+                side_k_red_handles.post_terminals,
+                side_k_red_handles.stat_vars,
+                strict=True,
+            )
+        )
+        if any(leaf.node not in handle_map for leaf in device_colvec_leaves):
+            return None
+        side_k_stat_by_node = handle_map
     # C-input warp productive-body gate (``cute_plan.md`` §7.5.3.2
     # cycle 2b producer + consumer flip). When the matmul plan has
     # ``has_c_input_warp`` AND a non-empty ``aux_tensor_descriptors``
@@ -5003,6 +5041,9 @@ def _codegen_cute_store_tcgen05_tile(
             )
             else None
         )
+        if side_k_stat_by_node:
+            for dc_leaf in device_colvec_leaves:
+                aux_locals_by_expr[dc_leaf] = side_k_stat_by_node[dc_leaf.node]
         if (
             fanout_plan is None
             and len(epilogue_chain.steps) == 1
@@ -9193,9 +9234,73 @@ def _codegen_cute_store_tcgen05_tile(
             )
         return lines_out
 
+    # Consume the tile's side-K statistics once per tile on the primary store
+    # after ``tma_store_body_setup_core`` (so ``pre_acc_wait`` rowvec aux loads
+    # overlap the K-loop) and emit any verified 1-D per-row side stores once at
+    # ``n_index == 0``.
+    side_k_stat_preamble_lines: list[str] = []
+    if active_side_k_handles is not None and not is_secondary_store:
+        n_posts = len(active_side_k_handles.stat_vars)
+        sstats_tensor_expr = (
+            f"cute.make_tensor({active_side_k_handles.sStats_ptr}, "
+            f"cute.make_layout(({active_side_k_handles.cta_m}, "
+            f"{n_posts * active_side_k_handles.acc_stages}), "
+            f"stride=(1, {active_side_k_handles.cta_m})))"
+        )
+        stat_load_lines = "\n".join(
+            f"    {sv} = {sstats_tensor_expr}[({tcgen05_value.epi_tidx}, "
+            + (
+                f"{active_side_k_handles.stats_cons_state}.index)]"
+                if n_posts == 1
+                else f"{active_side_k_handles.stats_cons_state}.index "
+                f"* cutlass.Int32({n_posts}) + cutlass.Int32({p}))]"
+            )
+            for p, sv in enumerate(active_side_k_handles.stat_vars)
+        )
+        row_store_block = ""
+        if active_side_k_handles.row_stores:
+            sk_row_var = df.new_var("_sk_row")
+            row_base_expr = (
+                f"({m_index}) + ({tcgen05_value.mma_slice_tidx}) * "
+                f"cutlass.Int32({active_side_k_handles.cta_m})"
+                if tcgen05_lifecycle.is_two_cta
+                else f"({m_index})"
+            )
+            rs_lines: list[str] = [
+                f"    if ({n_index}) == cutlass.Int32(0):",
+                f"        {sk_row_var} = {row_base_expr} + ({tcgen05_value.epi_tidx})",
+                f"        if {sk_row_var} < cutlass.Int32({m_size}):",
+            ]
+            for pt_idx, rs_arg, rs_stride in active_side_k_handles.row_stores:
+                sv = active_side_k_handles.stat_vars[pt_idx]
+                stride_expr = f"cutlass.Int32({rs_stride})"
+                rs_lines.append(
+                    f"            ({rs_arg}.iterator + {sk_row_var} * {stride_expr}).store(cutlass.Float32({sv}))"
+                )
+            row_store_block = "\n" + "\n".join(rs_lines)
+        stat_decl_lines = "\n".join(
+            f"{sv} = cutlass.Float32(0.0)" for sv in active_side_k_handles.stat_vars
+        )
+        side_k_stat_preamble_lines = [
+            (
+                f"{stat_decl_lines}\n"
+                f"if {tcgen05_lifecycle.epi_active}:\n"
+                f"    cute.arch.mbarrier_wait("
+                f"{active_side_k_handles.stats_ready_mbar} + {active_side_k_handles.stats_cons_state}.index, "
+                f"{active_side_k_handles.stats_cons_state}.phase)\n"
+                f"{stat_load_lines}{row_store_block}\n"
+                "    cute.arch.sync_warp()\n"
+                "    if cute.arch.lane_idx() == cutlass.Int32(0):\n"
+                f"        cute.arch.mbarrier_arrive("
+                f"{active_side_k_handles.stats_empty_mbar} + {active_side_k_handles.stats_cons_state}.index)\n"
+                f"    {active_side_k_handles.stats_cons_state}.advance()"
+            )
+        ]
+
     tma_store_body_core = [
         *(swapped_colvec_hoist_lines if tcgen05_m_subtile_count == 1 else []),
         *tma_store_body_setup_core,
+        *side_k_stat_preamble_lines,
         *(
             _swapped_colvec_select_and_fill(
                 [
@@ -9493,6 +9598,10 @@ def _codegen_cute_store_tcgen05_tile(
             with_epilogue_tmem_free(hybrid_loop_src + tma_store_acc_advance),
             *tma_store_pipeline_tail_lines,
         ]
+    if side_k_stat_preamble_lines:
+        if compact_fragment_store or use_col_major_hybrid_32_16:
+            tma_store_body_core = [*side_k_stat_preamble_lines, *tma_store_body_core]
+        simt_store_body_core = [*side_k_stat_preamble_lines, *simt_store_body_core]
     tma_store_full_tile_body_core = list(tma_store_body_core)
     if (
         tcgen05_value.tma_store_full_tiles_only

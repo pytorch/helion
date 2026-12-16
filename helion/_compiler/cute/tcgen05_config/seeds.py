@@ -7170,6 +7170,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         and state.prologue_raw_mode != "row_gather"
         and n_hi >= 512
         and not state.prologue_is_batched
+        and not state.a_side_k_reduction
     ):
         # Prefer N-paired wide_n=2 (block_n=512) and coop_n=2 (2x2 cluster when
         # eligible) so A-transform work is halved.
@@ -7244,8 +7245,15 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             continue
         if state.prologue_paired_k and cn > 1:
             continue
+        if state.a_side_k_reduction:
+            if cn > 1:
+                continue
+            if xw > 4 and not state.a_side_k_reduction_with_prologue:
+                continue
         bm = min(max(bm_req, m_lo), m_hi)
         bn = min(max(bn_req, n_lo), n_hi)
+        if state.a_side_k_reduction and bm < 128:
+            continue
         if cm == 2 and bm < 256:
             cm, cn = 1, 1
         ab = smem.max_ab_stages_that_fit(
@@ -7289,6 +7297,15 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 cfg["tcgen05_batch_raster"] = raster
             if bn == 512:
                 cfg["tcgen05_acc_stages"] = 2
+            ext_sm = state.matmul_compile_time_static_extents
+            if (
+                state.a_side_k_reduction
+                and state.aux_loads_on_every_store
+                and ext_sm is not None
+                and isinstance(ext_sm[0], int)
+                and ext_sm[0] % bm == 0
+            ):
+                cfg["tcgen05_aux_load_placement"] = "pre_acc_wait"
             cfg[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = xw
             for swz in swz_list:
                 cand = dict(cfg)
@@ -7305,6 +7322,65 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 if key not in seen:
                     seen.add(key)
                     out.append(norm)
+            is_tall_m = (
+                bool(state.config_spec.l2_groupings)
+                and ext_sm is not None
+                and isinstance(ext_sm[0], int)
+                and isinstance(ext_sm[1], int)
+                and ext_sm[0] > ext_sm[1]
+            )
+            if state.a_side_k_reduction and cm == 2 and cn == 1 and bn == 256:
+                side_k_extras: list[dict[str, Any]] = []
+                if is_tall_m:
+                    for l2g in (2, 16):
+                        side_k_extras.append(
+                            {
+                                **cfg,
+                                "pid_type": "persistent_interleaved",
+                                "l2_groupings": [l2g]
+                                * len(state.config_spec.l2_groupings),
+                            }
+                        )
+                if (
+                    xw == 4
+                    and not state.prologue_paired_k
+                    and bk == 64
+                    and k_idx is not None
+                    and k_hi >= 128
+                    and (
+                        ext_sm is None
+                        or not isinstance(ext_sm[2], int)
+                        or ext_sm[2] % 128 == 0
+                    )
+                ):
+                    ab128 = smem.max_ab_stages_that_fit(
+                        state, bm=bm, bn=bn, bk=128, cluster_m=cm, cluster_n=cn
+                    )
+                    if ab128 >= 2:
+                        blocks128 = list(blocks)
+                        blocks128[k_idx] = 128
+                        bk128_base: dict[str, Any] = {
+                            **cfg,
+                            "block_sizes": blocks128,
+                            "pid_type": "persistent_interleaved",
+                            "tcgen05_ab_stages": ab128,
+                        }
+                        if is_tall_m:
+                            bk128_base["l2_groupings"] = [16] * len(
+                                state.config_spec.l2_groupings
+                            )
+                        side_k_extras.append(bk128_base)
+                for extra_cand in side_k_extras:
+                    try:
+                        state.config_spec.normalize(extra_cand)
+                        if extra_cand.get("pid_type") != "flat":
+                            extra_norm = Config.from_dict(extra_cand)
+                            extra_key = repr(extra_norm)
+                            if extra_key not in seen:
+                                seen.add(extra_key)
+                                out.append(extra_norm)
+                    except InvalidConfig:
+                        pass
             # For 2-CTA bk=64 tma_shifted prologues (pad_k_mm / misaligned
             # slice_mm), also seed the (128, 32) explicit epilogue subtile
             # (unlocks ab_stages=6 beside 2 C stages) and its CLC-persistent
@@ -7617,16 +7693,17 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             # For tall-M shapes (M > N, e.g. 16384x768), rastering across N
             # via l2_groupings keeps the smaller B weight matrix resident in L2.
             if m_dim_t > n_dim_t and state.config_spec.l2_groupings:
-                l2g_target = 16 if m_dim_t >= 8 * n_dim_t else 2
-                variants.append(
-                    tmem_base
-                    | clc_ov
-                    | {
-                        "tcgen05_l2_swizzle_size": 1,
-                        "l2_groupings": [l2g_target]
-                        * len(state.config_spec.l2_groupings),
-                    }
-                )
+                l2g_targets = (16,) if m_dim_t >= 8 * n_dim_t else (2, 4)
+                for l2g_target in l2g_targets:
+                    variants.append(
+                        tmem_base
+                        | clc_ov
+                        | {
+                            "tcgen05_l2_swizzle_size": 1,
+                            "l2_groupings": [l2g_target]
+                            * len(state.config_spec.l2_groupings),
+                        }
+                    )
             if not state.swap_ab and n_dim_t % (2 * bn_t) == 0:
                 ab_t_cn2 = smem.max_ab_stages_that_fit(
                     state,

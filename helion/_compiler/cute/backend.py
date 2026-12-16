@@ -708,6 +708,7 @@ def _detect_mma_loop(
     from ..device_ir import ForLoopGraphInfo
     from ..host_function import HostFunction
     from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
 
     # MMA lowering currently relies on a single grid state that carries
@@ -753,7 +754,10 @@ def _detect_mma_loop(
             ):
                 if not _padded_operand_mma_admitted(fn, candidate):
                     continue
-                if candidate.operands.prologue is not None:
+                if (
+                    candidate.operands.prologue is not None
+                    or candidate.side_k_reduction is not None
+                ):
                     bm = fn.resolved_block_size(candidate.operands.m_block_id)
                     bn = fn.resolved_block_size(candidate.operands.n_block_id)
                     bk = fn.resolved_block_size(candidate.operands.k_block_id)
@@ -761,7 +765,18 @@ def _detect_mma_loop(
                         isinstance(bm, int)
                         and isinstance(bn, int)
                         and isinstance(bk, int)
-                        and _tcgen05_operand_prologue_planned(
+                    ):
+                        continue
+                    if (
+                        candidate.operands.prologue is not None
+                        and not _tcgen05_operand_prologue_planned(
+                            fn, candidate, bm=bm, bn=bn, bk=bk
+                        )
+                    ):
+                        continue
+                    if (
+                        candidate.side_k_reduction is not None
+                        and not _tcgen05_side_k_reduction_planned(
                             fn, candidate, bm=bm, bn=bn, bk=bk
                         )
                     ):
@@ -983,6 +998,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import _tcgen05_operand_prologue_planned
     from .cute_mma import _tcgen05_padded_operand_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
@@ -1197,6 +1213,13 @@ def _detect_specialized_mma_loop(
         if (
             candidate.operands.prologue is not None
             and not _tcgen05_operand_prologue_planned(
+                fn, candidate, bm=bm, bn=bn, bk=cand_bk
+            )
+        ):
+            continue
+        if (
+            candidate.side_k_reduction is not None
+            and not _tcgen05_side_k_reduction_planned(
                 fn, candidate, bm=bm, bn=bn, bk=cand_bk
             )
         ):
@@ -1699,6 +1722,7 @@ def _loop_may_use_mma(
     has a matmul the MMA lowering admits."""
     from ..device_ir import iter_loop_graph_nodes
     from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
 
     for node in iter_loop_graph_nodes(fn, block_ids):
@@ -1710,15 +1734,27 @@ def _loop_may_use_mma(
         ):
             if not _padded_operand_mma_admitted(fn, candidate):
                 continue
-            if candidate.operands.prologue is not None:
+            if (
+                candidate.operands.prologue is not None
+                or candidate.side_k_reduction is not None
+            ):
                 bm = fn.resolved_block_size(candidate.operands.m_block_id)
                 bn = fn.resolved_block_size(candidate.operands.n_block_id)
                 bk = fn.resolved_block_size(candidate.operands.k_block_id)
                 if not (
-                    isinstance(bm, int)
-                    and isinstance(bn, int)
-                    and isinstance(bk, int)
-                    and _tcgen05_operand_prologue_planned(
+                    isinstance(bm, int) and isinstance(bn, int) and isinstance(bk, int)
+                ):
+                    continue
+                if (
+                    candidate.operands.prologue is not None
+                    and not _tcgen05_operand_prologue_planned(
+                        fn, candidate, bm=bm, bn=bn, bk=bk
+                    )
+                ):
+                    continue
+                if (
+                    candidate.side_k_reduction is not None
+                    and not _tcgen05_side_k_reduction_planned(
                         fn, candidate, bm=bm, bn=bn, bk=bk
                     )
                 ):
@@ -2807,6 +2843,7 @@ class CuteBackend(Backend):
         operand_env: Mapping[torch.fx.Node, object],
     ) -> object | None:
         from ...language import _tracing_ops
+        from ...language import memory_ops as lang_memory_ops
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
         from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
@@ -2823,6 +2860,10 @@ class CuteBackend(Backend):
                 and node.target is _tracing_ops._if
             ):
                 return []
+            return expr_from_string("cutlass.Float32(0.0)")
+        if node in cute_state.tcgen05.side_k_reduction_suppressed_root_nodes:
+            if node.op == "call_function" and node.target is lang_memory_ops.store:
+                return DEFERRED_TCGEN05_ROW_REDUCTION
             return expr_from_string("cutlass.Float32(0.0)")
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
             staged = cute_state.tcgen05_staged_epilogue(

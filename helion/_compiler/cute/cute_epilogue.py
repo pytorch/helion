@@ -45,6 +45,7 @@ inline.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import functools
 import math
@@ -269,11 +270,29 @@ class _AuxiliaryTensorLoadExpr:
     colvec_row_reduce_node: torch.fx.Node | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class _DeviceColvecExpr:
+    """A per-row FP32 column vector computed on device by the matmul's
+    side K-reduction over TMA-staged operand A and handed off via SMEM
+    (``tcgen05/side_k_reduction.py``)."""
+
+    node: torch.fx.Node
+    template: str = "{aux}"
+
+
+# Scoped set of verified side-K-reduction ``post_terminal`` FX nodes allowed
+# to classify as ``_DeviceColvecExpr`` during a single epilogue analysis pass.
+_ACTIVE_DEVICE_COLVEC_NODES: contextvars.ContextVar[frozenset[torch.fx.Node]] = (
+    contextvars.ContextVar("_ACTIVE_DEVICE_COLVEC_NODES", default=frozenset())
+)
+
+
 # Splice-side bindings of chain leaves to pre-bound locals: every auxiliary
-# load leaf (its per-subtile ``aux_loaded`` value) and, optionally, the
-# rank-0 device scalars (bound once per output tile ahead of the accumulator
-# wait; see ``Tcgen05UnaryEpilogueChain.render_runtime_scalar_bindings``).
-_LeafBindings = dict[_AuxiliaryTensorLoadExpr | _RuntimeScalarExpr, str]
+# load leaf (its per-subtile ``aux_loaded`` value), optional rank-0 device
+# scalars, and optional side-K-reduction per-row SMEM scalars.
+_LeafBindings = dict[
+    _AuxiliaryTensorLoadExpr | _RuntimeScalarExpr | _DeviceColvecExpr, str
+]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -364,6 +383,7 @@ _TensorExpr = (
     | _SelectTensorExpr
     | _PointwiseTensorExpr
     | _RuntimeScalarExpr
+    | _DeviceColvecExpr
 )
 
 
@@ -1197,6 +1217,19 @@ def _column_broadcast_operand(
     return load, template
 
 
+def _row_broadcast_operand(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, str] | None:
+    """The operand a row broadcast (``v[None, :]``, ``v.unsqueeze(0)``)
+    makes a ``[1, tile_n]`` row vector, with its local-value template
+    (``_canonical_aux_load_operand``)."""
+    row = _mask_base_from_broadcast(node, data_axis=1)
+    if row is None:
+        return None
+    load_node, template, _ = _canonical_aux_load_operand(row)
+    return load_node, template
+
+
 def _static_nonneg_int(item: object) -> int | None:
     if isinstance(item, bool):
         return None
@@ -1525,8 +1558,15 @@ def _is_auxiliary_tensor_expr_node(node: torch.fx.Node, depth: int = 0) -> bool:
         return True
     # a column-broadcast 1-D expression (``expr[:, None]``, e.g.
     # ``bias[tile_m][:, None]`` or ``torch.rsqrt(ss[tile_m] / d + eps)[:, None]``),
-    # or a small 2-D row reduction (``torch.sum(part[tile_m, :], dim=-1)``),
-    # so the carrier walk skips it whichever side of the binary op it is on
+    # a device-computed side-K column vector, a row broadcast, or a small 2-D
+    # row reduction (``torch.sum(part[tile_m, :], dim=-1)``), so the carrier
+    # walk skips it whichever side of the binary op it is on
+    column = _column_broadcast_operand(node)
+    if column is not None and column[0] in _ACTIVE_DEVICE_COLVEC_NODES.get():
+        return True
+    row = _row_broadcast_operand(node)
+    if row is not None and _is_helion_load_node(row[0]):
+        return True
     if (col_base := _mask_base_from_broadcast(node, data_axis=0)) is not None:
         return _is_auxiliary_tensor_expr_node(col_base, depth + 1)
     if _is_colvec_row_reduce_node(node):
@@ -1589,7 +1629,9 @@ def _is_auxiliary_tensor_expr_node(node: torch.fx.Node, depth: int = 0) -> bool:
     return False
 
 
-_LeafExpr = TypeVar("_LeafExpr", _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
+_LeafExpr = TypeVar(
+    "_LeafExpr", _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr, _DeviceColvecExpr
+)
 
 
 def _tensor_expr_children(expr: _TensorExpr) -> tuple[_TensorExpr, ...]:
@@ -1600,6 +1642,7 @@ def _tensor_expr_children(expr: _TensorExpr) -> tuple[_TensorExpr, ...]:
             _SecondCarrierTensorExpr,
             _AuxiliaryTensorLoadExpr,
             _RuntimeScalarExpr,
+            _DeviceColvecExpr,
         ),
     ):
         return ()
@@ -1679,7 +1722,9 @@ def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
     iteratively so deep epilogue DAGs never hit Python's recursion limit."""
     if isinstance(expr, (_CurrentTensorExpr, _SecondCarrierTensorExpr)):
         return True
-    if isinstance(expr, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)):
+    if isinstance(
+        expr, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr, _DeviceColvecExpr)
+    ):
         return False
     if not isinstance(
         expr,
@@ -1840,6 +1885,15 @@ def _render_auxiliary_tensor_expr_node(
             "dual-accumulator epilogue expression requires second_carrier_name"
         )
         return "", second_carrier_name
+    if isinstance(expr, _DeviceColvecExpr):
+        assert expr in aux_locals_by_expr, "device colvec leaf has no local binding"
+        col_local = aux_locals_by_expr[expr]
+        if expr.template == "{aux}":
+            return "", col_local
+        local = local_name_factory("tcgen05_aux_expr")  # type: ignore[operator]
+        assert isinstance(local, str)
+        rendered = expr.template.format(aux=col_local)
+        return f"{prelude_indent}{local} = {rendered}\n", local
     if isinstance(expr, _AuxiliaryTensorLoadExpr):
         assert expr in aux_locals_by_expr, "auxiliary load leaf has no local binding"
         aux_local = aux_locals_by_expr[expr]
@@ -2051,6 +2105,8 @@ class Tcgen05UnaryEpilogueChain:
         (``row_resident``, ``cute_warp_mma_gemm``) cannot run via
         ``_scalar_epilogue``."""
         for node in _distinct_tensor_expr_nodes([step.expr for step in self.steps]):
+            if isinstance(node, _DeviceColvecExpr):
+                return True
             if isinstance(node, _PointwiseTensorExpr) and node.uses_tensor_only_ops:
                 return True
             if isinstance(node, _SelectTensorExpr) and not _select_has_tensor_branch(
@@ -2058,6 +2114,16 @@ class Tcgen05UnaryEpilogueChain:
             ):
                 return True
         return False
+
+    @property
+    def device_colvec_leaves(self) -> tuple[_DeviceColvecExpr, ...]:
+        """All per-row FP32 column vectors produced on device by a side
+        K-reduction over TMA-staged operand A."""
+        return tuple(
+            leaf
+            for step in self.steps
+            for leaf in _tensor_expr_leaves(step.expr, _DeviceColvecExpr)
+        )
 
     @property
     def runtime_scalars(self) -> tuple[_RuntimeScalarExpr, ...]:
@@ -3090,7 +3156,7 @@ def _expr_runtime_dtype(
         return expr.actual_dtype, True
     if isinstance(expr, _SecondCarrierTensorExpr):
         return torch.float32, True
-    if isinstance(expr, _RuntimeScalarExpr):
+    if isinstance(expr, (_RuntimeScalarExpr, _DeviceColvecExpr)):
         return torch.float32, False
     if isinstance(expr, _AuxiliaryTensorLoadExpr):
         if expr.template != "{aux}":
@@ -3270,6 +3336,8 @@ def _classify_auxiliary_tensor_expr_node(
         return scalar
 
     if colvec_mode:
+        if node in _ACTIVE_DEVICE_COLVEC_NODES.get():
+            return _DeviceColvecExpr(node=node, template="{aux}")
         leaf = _column_vector_leaf_load(
             node,
             carrier_tile_shape=carrier_tile_shape,
@@ -3313,6 +3381,30 @@ def _classify_auxiliary_tensor_expr_node(
         ):
             return _RuntimeScalarExpr(node)
     else:
+        col_op = _column_broadcast_operand(node)
+        if (
+            col_op is not None
+            and carrier_tile_shape is not None
+            and len(carrier_tile_shape) == 2
+            and col_op[0] in _ACTIVE_DEVICE_COLVEC_NODES.get()
+        ):
+            return _DeviceColvecExpr(node=col_op[0], template=col_op[1])
+        row_op = _row_broadcast_operand(node)
+        if (
+            row_op is not None
+            and carrier_tile_shape is not None
+            and len(carrier_tile_shape) == 2
+            and aux_tensor_load_kind(
+                row_op[0],
+                carrier_tile_shape=carrier_tile_shape,
+                carrier_tile_index_nodes=carrier_tile_index_nodes,
+                carrier_global_shape=carrier_global_shape,
+            )
+            == ("broadcast", 1)
+        ):
+            return _AuxiliaryTensorLoadExpr(
+                load_node=row_op[0], broadcast_axis=1, template=row_op[1]
+            )
         if (column_base := _mask_base_from_broadcast(node, data_axis=0)) is not None:
             return _classify_auxiliary_tensor_expr_impl(
                 column_base,
@@ -3866,6 +3958,43 @@ def _chain_of(steps: list[_AuxiliaryTensorExprStep]) -> Tcgen05UnaryEpilogueChai
 
 
 def analyze_tcgen05_unary_epilogue_chain(
+    state: CodegenState | None,
+    value_node: torch.fx.Node,
+    *,
+    output_global_shape: tuple[object, ...] | None = None,
+    store_index_nodes: tuple[torch.fx.Node, ...] | None = None,
+    target_fx_nodes: set[torch.fx.Node] | None = None,
+    inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]]
+    | None = None,
+    allowed_device_colvec_nodes: frozenset[torch.fx.Node] | None = None,
+) -> tuple[Tcgen05UnaryEpilogueChain, torch.fx.Node] | None:
+    """Classify ``value_node``'s producer DAG as a fused epilogue chain rooted
+    at a tcgen05 matmul."""
+    if allowed_device_colvec_nodes is None:
+        if state is not None:
+            handles = state.device_function.cute_state.tcgen05.side_k_reduction_epilogue
+            allowed_device_colvec_nodes = (
+                frozenset(handles.post_terminals)
+                if handles is not None
+                else frozenset()
+            )
+        else:
+            allowed_device_colvec_nodes = frozenset()
+    token = _ACTIVE_DEVICE_COLVEC_NODES.set(allowed_device_colvec_nodes)
+    try:
+        return _analyze_tcgen05_unary_epilogue_chain_impl(
+            state,
+            value_node,
+            output_global_shape=output_global_shape,
+            store_index_nodes=store_index_nodes,
+            target_fx_nodes=target_fx_nodes,
+            inner_outputs_by_graph_id=inner_outputs_by_graph_id,
+        )
+    finally:
+        _ACTIVE_DEVICE_COLVEC_NODES.reset(token)
+
+
+def _analyze_tcgen05_unary_epilogue_chain_impl(
     state: CodegenState | None,
     value_node: torch.fx.Node,
     *,

@@ -477,6 +477,7 @@
  "test/test_cute_tcgen05_row_reduction_gpu.py": 27.2,
  "test/test_cute_tcgen05_row_stats_fission.py": 13.4,
  "test/test_cute_tcgen05_seed_flag_ordering.py": 0.9,
+ "test/test_cute_tcgen05_side_k_reduction.py": 26.3,
  "test/test_cute_tcgen05_skinny_swap_ab_gpu.py": 14.8,
  "test/test_cute_tcgen05_small_grid_n_edge.py": 15.0,
  "test/test_cute_tcgen05_split_k.py": 11.6,

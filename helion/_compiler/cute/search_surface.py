@@ -1539,7 +1539,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                             max_search_n=max(search_plan.max_search_n, max_widened),
                         )
             prologue = candidate.operands.prologue
-            is_prologue = prologue is not None
+            side_k = candidate.side_k_reduction
+            is_prologue = prologue is not None or side_k is not None
             prologue_tma_store_available = True
             if is_prologue:
                 from .cute_mma import tcgen05_sinks_only
@@ -1547,6 +1548,24 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 prologue_tma_store_available = not tcgen05_sinks_only(
                     device_ir.graphs, mma_node
                 )
+            if side_k is not None:
+                from ..device_ir import ReductionLoopGraphInfo
+
+                owned_sk_bids = set(side_k.reduce_loop_graph.block_ids)
+                external_sk_bids = {
+                    lw.block_index
+                    for gi in device_ir.graphs
+                    if not isinstance(gi, ReductionLoopGraphInfo)
+                    and gi is not side_k.reduce_loop_graph
+                    for n in gi.graph.nodes
+                    if isinstance((lw := n.meta.get("lowering")), ReductionLowering)
+                    and lw.block_index is not None
+                }
+                sk_inactive = (
+                    owned_sk_bids - external_sk_bids - {candidate.operands.k_block_id}
+                )
+                config_spec.reduction_block_ids.difference_update(sk_inactive)
+                config_spec.cute_inactive_tile_block_ids.update(sk_inactive)
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1620,7 +1639,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 prologue_side=(
                     "AB"
                     if candidate.operands.secondary_prologue is not None
-                    else (prologue.side if prologue is not None else None)
+                    else (
+                        prologue.side
+                        if prologue is not None
+                        else ("A" if side_k is not None else None)
+                    )
                 ),
                 prologue_fixed_k=(
                     prologue.fixed_k_block_size is not None
@@ -1658,6 +1681,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     if (
                         prologue is not None
                         and candidate.operands.secondary_prologue is None
+                        and side_k is None
                     )
                     else False
                 ),
@@ -1710,6 +1734,16 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     prologue.primary_tma_aligned if prologue is not None else True
                 ),
                 prologue_tma_store_available=prologue_tma_store_available,
+                a_side_k_reduction=side_k is not None,
+                a_side_k_reduction_with_prologue=(
+                    side_k is not None and prologue is not None
+                ),
+                a_side_k_reduction_term_count=(
+                    len(side_k.terms) if side_k is not None else 0
+                ),
+                a_side_k_reduction_post_count=(
+                    len(side_k.post_terminals) if side_k is not None else 0
+                ),
             )
             if config_spec.tcgen05.dense_swap_ab_eligible:
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name

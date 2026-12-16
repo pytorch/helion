@@ -982,6 +982,7 @@ def _k_loop_candidates(
                     candidate.operands.prologue is None
                     or candidate.operands.prologue.raw_mode == "tma_shifted"
                 )
+                and candidate.side_k_reduction is None
                 and env.canonical_block_id(candidate.operands.k_block_id) == k_block_id
             ):
                 candidates.append((node, candidate))
