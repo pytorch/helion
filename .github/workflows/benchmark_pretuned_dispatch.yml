@@ -5,7 +5,8 @@ name: Benchmark Pretuned Dispatch
 # for the pretuned-kernel suite: it fans out via benchmark_pretuned.yml and
 # triggers the docs deploy, which rebuilds the dashboard's Pretuned tab from
 # uploaded artifacts. The nightly cron lives in benchmark_pretuned_nightly.yml,
-# which selects the NVIDIA benchmark runners below.
+# which selects the NVIDIA benchmark runners and the MI350X runner (on its own
+# later schedule).
 
 on:
   workflow_dispatch:
@@ -22,6 +23,11 @@ on:
         default: true
       run_gb300:
         description: 'Run pretuned benchmarks on GB300'
+        required: false
+        type: boolean
+        default: false
+      run_mi350x:
+        description: 'Run pretuned benchmarks on MI350X'
         required: false
         type: boolean
         default: false
@@ -86,9 +92,35 @@ jobs:
       kernels: ${{ github.event.inputs.kernels || '' }}
       env-vars: ${{ github.event.inputs.env_vars || '' }}
 
+  run-mi350x:
+    if: ${{ github.event.inputs.run_mi350x == 'true' }}
+    uses: ./.github/workflows/benchmark_pretuned.yml
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      runner: linux.rocm.gpu.ecosystem.mi350.1
+      python-version: "3.12"
+      image: rocm/dev-ubuntu-24.04:10.0.0-full
+      runtime-version: rocm10.0
+      # ROCm 10.0 matches the MI350X test job's 10.x line; its first torch
+      # is 2.15.
+      torch-version: "2.15.*"
+      container-options: --device=/dev/kfd --device=/dev/dri --ulimit nofile=65536:65536
+      alias: mi350x
+      # High index: Benchmark Nightly's 13 mi350x shards land on
+      # job-index % NUM_GPUS, so on an 8-GPU host GPU 7 carries at most one
+      # shard while GPUs 0-4 carry two. The nightly cron additionally runs
+      # this group at 16:00 UTC, past every observed shard end (see
+      # benchmark_pretuned_nightly.yml), so this is defense for manual
+      # dispatches and retries, not the primary avoidance.
+      rocm-gpu: 7
+      kernels: ${{ github.event.inputs.kernels || '' }}
+      env-vars: ${{ github.event.inputs.env_vars || '' }}
+
   trigger-docs-deploy:
     if: always()
-    needs: [run-h100, run-b200, run-gb300]
+    needs: [run-h100, run-b200, run-gb300, run-mi350x]
     runs-on: ubuntu-latest
     permissions:
       actions: write
