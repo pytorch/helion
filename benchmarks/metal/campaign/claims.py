@@ -18,6 +18,12 @@ from .reduce import gmean
 # The report's headline metric: latency per call, call to completion
 # (reduce's key).
 LAT = "issue"
+# The int4 row sweep's shape (K, N).
+SWEEP_KN = (8192, 7168)
+# The int4_gemm claims' labels (the report's Fig. 3 bullets quote them).
+I4_FEW = "int4_gemm 8192x7168 at 1, 2 and 4 rows (row sweep)"
+I4_M16 = "int4_gemm 8192x7168 at M=16, MLX cutover (row sweep)"
+I4_BIG = "int4_gemm at M=64 and 16K-65K prefill (suite cells)"
 
 
 def fx(v: float | None) -> str:
@@ -79,6 +85,17 @@ class Ctx:
                 out.append(r)
         return out
 
+    def sweep(self, *ms: int) -> list[dict[str, Any]]:
+        """The int4 row sweep's cells at each of ``ms`` rows: int4_gemm at
+        K=8192, N=7168 (the draft's row figures come from it); none when one
+        of them is missing, so a claim that names its rows has them all."""
+        cells = {
+            r["params"]["B"] * r["params"]["L"]: r
+            for r in self.red["fig3"].get("int4_sweep", [])
+            if (r["params"]["K"], r["params"]["N"]) == SWEEP_KN
+        }
+        return [cells[m] for m in ms] if all(m in cells for m in ms) else []
+
     def pattern(
         self, case: str, metric: str
     ) -> tuple[float | None, float | None, float | None]:
@@ -130,15 +147,19 @@ def dec_ms(t: int, keys: int, who: str) -> Callable[[Ctx], tuple[str, str]]:
 def i4_range(
     rows: Callable[[Ctx], list[dict[str, Any]]],
 ) -> Callable[[Ctx], tuple[str, str]]:
+    def span(vals: list[float | None]) -> str:
+        # A metric missing at one of the cells leaves the claim without it.
+        if not vals or any(v is None for v in vals):
+            return "–"
+        got = [v for v in vals if v is not None]
+        return fx(got[0]) if len(got) == 1 else rng(min(got), max(got))
+
     def f(c: Ctx) -> tuple[str, str]:
         rs = rows(c)
-        g: list[float] = [v for r in rs if (v := r.get("mlx_gpu"))]
-        w: list[float] = [v for r in rs if (v := r.get(f"mlx_{LAT}"))]
-        if not g:
-            return ("–", "–")
-        if len(g) == 1:
-            return (fx(g[0]), fx(w[0]) if w else "–")
-        return (rng(min(g), max(g)), rng(min(w), max(w)) if w else "–")
+        return (
+            span([r.get("mlx_gpu") for r in rs]),
+            span([r.get(f"mlx_{LAT}") for r in rs]),
+        )
 
     return f
 
@@ -244,21 +265,11 @@ CLAIMS: list[tuple[str, str, str, Callable[[Ctx], Any]]] = [
     ),
     ("Fig. 3", "decode at 32K, 4 rows", "1.81x", dec_ratio(4, 32768)),
     ("Fig. 3", "decode at 32K, 16 rows", "5.58x", dec_ratio(16, 32768)),
+    ("Fig. 3", I4_FEW, "0.89x-0.97x", i4_range(lambda c: c.sweep(1, 2, 4))),
+    ("Fig. 3", I4_M16, "1.83x", i4_range(lambda c: c.sweep(16))),
     (
         "Fig. 3",
-        "int4_gemm at 1-4 rows",
-        "0.89x-0.97x",
-        i4_range(lambda c: c.i4(1) + c.i4(4)),
-    ),
-    (
-        "Fig. 3",
-        "int4_gemm at M=16 (MLX cutover)",
-        "1.83x",
-        i4_range(lambda c: c.i4(16)),
-    ),
-    (
-        "Fig. 3",
-        "int4_gemm at M=64 and 16K-65K prefill",
+        I4_BIG,
         "1.06x-1.08x",
         i4_range(lambda c: c.i4(64) + c.i4(16384) + c.i4(65536)),
     ),

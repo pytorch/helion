@@ -625,7 +625,7 @@ def operator_suite(
 ) -> dict[str, dict[str, Any]]:
     """Per system, over every shape it ran: the geomean speedup over the
     chart's baseline by latency and by GPU time, and the shapes faster
-    (above 1.00x)."""
+    (above 1.00x) by each."""
     out = {}
     for system in OPERATOR_BASES[base][1]:
         lv = [v for o in lat for v in o["values"].get(system, [])]
@@ -636,6 +636,8 @@ def operator_suite(
                 "wins": sum(v > 1 for v in lv),
                 "n": len(lv),
                 "gpu": gmean(gv),
+                "gpu_wins": sum(v > 1 for v in gv),
+                "gpu_n": len(gv),
             }
     return out
 
@@ -791,6 +793,8 @@ SCORE_VALUE_PT = 9
 SCORE_FAST, SCORE_SLOW = 16.0, 0.5
 SCORE_GREEN, SCORE_RED = "#1a7f45", "#c0392b"
 SCORE_MISSING = "#eeeeee"
+# The border of the color key's white 1x swatch.
+SCORE_KEY_EDGE = "#b0b0b0"
 # The q6k_matmul llama.cpp cell's outline: inset (in cells) and width.
 SCORE_INSET, SCORE_OUTLINE_PT = 0.0, 1.4
 # Plot 1's families, column blocks left to right; the last takes every
@@ -930,19 +934,25 @@ def quantized_line(
     what PyTorch's cells ran (``int4``, ``pytorch_int4``'s counts): the
     operators whose torch eager and torch.compile cells all dequantize the
     whole weight on every call (``dequantizes``), against Helion and MLX
-    (and llama.cpp) reading the packed weight; and per other operator what
-    each PyTorch system's cells show."""
+    reading the packed weight (on q6k_matmul, which MLX has no kernel for,
+    llama.cpp's kernels in MLX's runtime); and per other operator what each
+    PyTorch system's cells show."""
     systems = (("torch_eager", "torch eager"), ("torch_compile", "torch.compile"))
     both = [k for k in quantized if all(dequantizes(int4, s, k) for s, _ in systems)]
     parts = []
     if both:
+        others = [k for k in both if k != "q6k_matmul"]
         readers = (
-            "Helion, MLX and llama.cpp" if "q6k_matmul" in both else "Helion and MLX"
+            "Helion and MLX read the packed weight"
+            if len(others) == len(both)
+            else "Helion and llama.cpp (in MLX's runtime) read the packed weight"
+            if not others
+            else f"Helion reads the packed weight, as do MLX on {', '.join(others)} "
+            "and llama.cpp's kernels (in MLX's runtime) on q6k_matmul"
         )
         parts.append(
             f"{', '.join(both)}: torch eager and torch.compile run PyTorch code that "
-            f"dequantizes the whole weight on every call; {readers} read the packed "
-            "weight."
+            f"dequantizes the whole weight on every call; {readers}."
             + (
                 " PyTorch's int4 MPS kernel (_weight_int4pack_mm) has its own packed "
                 "layout, which these eager arms do not use."
@@ -1298,6 +1308,21 @@ def score_key(fig: Figure, y: float) -> None:
         key.add_patch(
             Rectangle((i, 0), 1, 1, facecolor=score_color(v)[0], edgecolor="white")
         )
+        if v == 1.0:
+            # White on white: a thin grey border, so it does not read as a gap.
+            key.add_patch(
+                Rectangle(
+                    (i, 0),
+                    1,
+                    1,
+                    facecolor="none",
+                    edgecolor=SCORE_KEY_EDGE,
+                    lw=0.6,
+                    zorder=3,
+                    # Its outer half lies past the key's axes.
+                    clip_on=False,
+                )
+            )
         key.text(
             i + 0.5,
             -0.25,
@@ -2522,6 +2547,9 @@ BASELINES = (
     ("torch_eager", "torch eager (MPS)"),
     ("torch_compile", "torch.compile (Inductor on MPS)"),
 )
+# The baselines "Helion against every baseline" takes on every operator, where
+# Plot 1 and the TL;DR take them on some (mx.compile for the fused chains).
+EVERY_OPERATOR = {"mlx_compile": "mx.compile on every operator"}
 
 
 def suite_cells(rdir: Path) -> list[dict[str, Any]]:
@@ -2626,7 +2654,7 @@ def every_baseline_section(
             ],
             [
                 [
-                    st["label"],
+                    EVERY_OPERATOR.get(st["name"], st["label"]),
                     fx(st[LAT][0]),
                     wins(st[LAT]),
                     fx(st[GPU][0]),
@@ -2891,9 +2919,11 @@ def tldr_lines(
     groups: list[dict[str, Any]],
     t3: dict[str, Any] | None,
     t4: dict[str, Any] | None,
+    compiled_chains: bool = True,
 ) -> list[str]:
     """Four bullets, one per plot, latency first and GPU time in
-    parentheses."""
+    parentheses; ``compiled_chains``: whether MLX's arm is mx.compile on some
+    operator (the fused chains), which the operators bullet then says."""
     out = []
     h, hm = op_suite.get("helion"), mlx_suite.get("helion")
     if h:
@@ -2907,8 +2937,12 @@ def tldr_lines(
             f"**{fx(h['geomean'])}** ({fx(h['gpu'])})"
             + (f", {others}" if others else "")
             + (
-                f"; Helion against MLX **{fx(hm['geomean'])}** ({fx(hm['gpu'])}), "
-                f"faster on {hm['wins']} of {plural(hm['n'], 'shape')}"
+                "; Helion against MLX"
+                + (" (mx.compile for the fused chains)" if compiled_chains else "")
+                + f" **{fx(hm['geomean'])}** ({fx(hm['gpu'])}), faster on {hm['wins']} "
+                f"of {plural(hm['n'], 'shape')} by latency ({hm['gpu_wins']}"
+                + ("" if hm["gpu_n"] == hm["n"] else f" of {hm['gpu_n']}")
+                + " by GPU time)"
                 if hm
                 else ""
             )
@@ -3604,8 +3638,8 @@ def figure_tables(
         A("")
         one = say(cv, "decode, 1 row (1K / 8K / 32K keys)")
         multi = say(cv, "decode at 32K, 4 rows", "decode at 32K, 16 rows")
-        few = say(cv, "int4_gemm at 1-4 rows", "int4_gemm at M=16 (MLX cutover)")
-        big = say(cv, "int4_gemm at M=64 and 16K-65K prefill")
+        few = say(cv, claims.I4_FEW, claims.I4_M16)
+        big = say(cv, claims.I4_BIG)
         L.extend(
             f"- {b}"
             for b in (
@@ -3622,13 +3656,15 @@ def figure_tables(
                 if multi
                 else None,
                 (
-                    f"int4_gemm at 1-4 rows: {few[0][0]} ({few[0][1]}); at M=16, where "
-                    f"MLX switches kernels: {few[1][0]} ({few[1][1]})"
+                    "int4_gemm's row sweep (K=8192, N=7168) at 1, 2 and 4 rows: "
+                    f"{few[0][0]} ({few[0][1]}); at M=16, where MLX switches kernels: "
+                    f"{few[1][0]} ({few[1][1]})"
                 )
                 if few
                 else None,
                 (
-                    f"int4_gemm at M=64 and 16K-65K-row prefill: {big[0][0]} ({big[0][1]})"
+                    "int4_gemm's suite cells at M=64 and 16K-65K-row prefill: "
+                    f"{big[0][0]} ({big[0][1]})"
                 )
                 if big
                 else None,
@@ -4418,7 +4454,14 @@ def write_md(
     rows = suite_cells(rdir)
     stats = baseline_stats(rows) if rows else []
     lines = header_lines(pins, chip, t4)
-    lines += tldr_lines(data["op_suite"], data["mlx_suite"], data["groups"], t3, t4)
+    lines += tldr_lines(
+        data["op_suite"],
+        data["mlx_suite"],
+        data["groups"],
+        t3,
+        t4,
+        any(o["mlx_as"] == "mx.compile" for o in data["ops_mlx"]),
+    )
     lines += plots_section(
         charts,
         data["ops"],

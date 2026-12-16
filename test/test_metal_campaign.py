@@ -1003,10 +1003,26 @@ class TestReport(unittest.TestCase):
         )
         # Track 1's three suite shapes: Helion 4x, 0.5x and 8x torch eager,
         # MLX 2x, 1x and 2x torch eager; Helion 2x, 0.5x and 4x MLX.
+        # No fused chain in this run, so no mx.compile in its MLX mapping.
         self.assertIn(
             "against torch eager, Helion **2.52x** (2.52x), MLX 1.59x (1.59x); "
-            "Helion against MLX **1.59x** (1.59x), faster on 2 of 3 shapes.",
+            "Helion against MLX **1.59x** (1.59x), faster on 2 of 3 shapes by "
+            "latency (2 by GPU time).",
             tldr,
+        )
+        suite = {"geomean": 1.34, "gpu": 1.43, "wins": 146, "n": 165}
+        chains = report.tldr_lines(
+            {"helion": suite},
+            {"helion": {**suite, "gpu_wins": 149, "gpu_n": 165}},
+            [],
+            None,
+            None,
+            compiled_chains=True,
+        )[2]
+        self.assertIn(
+            "Helion against MLX (mx.compile for the fused chains) **1.34x** (1.43x), "
+            "faster on 146 of 165 shapes by latency (149 by GPU time).",
+            chains,
         )
         self.assertIn("Model fragments** (Plot 2): not measured in this run.", tldr)
         self.assertIn("**1.50x** in wall time per call (1.80x)", tldr)
@@ -1047,6 +1063,10 @@ class TestReport(unittest.TestCase):
             self.assertIn(sub, appendix)
         self.assertIn("TRACK 3 DETAILS", appendix)
         self.assertNotIn("### Transformers + Helion details", appendix)
+        # Its mx.compile row maps every operator to mx.compile, where Plot 1
+        # and the TL;DR take it for the fused chains only.
+        every = appendix.split("### Helion against every baseline\n")[1]
+        self.assertIn("| mx.compile on every operator |", every.split("###")[0])
         # Plot 1 is latency only; by GPU time it is a table in the appendix.
         self.assertIn("### Plot 1 by GPU time", appendix)
         self.assertIn(
@@ -1091,6 +1111,26 @@ class TestReport(unittest.TestCase):
 
 @unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")
 class TestPlot1(unittest.TestCase):
+    def test_score_key_outlines_its_white_swatch(self) -> None:
+        from benchmarks.metal.campaign import report
+        import matplotlib.colors
+        import matplotlib.pyplot as plt
+
+        fig = plt.figure(figsize=(report.SCORE_W, 4))
+        try:
+            report.score_key(fig, 0.9)
+            edges = [
+                p
+                for p in fig.axes[-1].patches
+                if matplotlib.colors.to_hex(p.get_edgecolor()) == report.SCORE_KEY_EDGE
+            ]
+            self.assertEqual(len(edges), 1)
+            self.assertEqual(edges[0].get_x(), 2)  # 1x, the third stop
+            # Unclipped: its outer half lies past the key's axes.
+            self.assertFalse(edges[0].get_clip_on())
+        finally:
+            plt.close(fig)
+
     def test_plot1_scorecard(self) -> None:
         from benchmarks.metal.campaign import report
         import matplotlib
@@ -1308,8 +1348,8 @@ class TestPlot1(unittest.TestCase):
         for sentence in (
             (
                 "q6k_matmul: torch eager and torch.compile run PyTorch code that "
-                "dequantizes the whole weight on every call; Helion, MLX and llama.cpp "
-                "read the packed weight."
+                "dequantizes the whole weight on every call; Helion and llama.cpp (in "
+                "MLX's runtime) read the packed weight."
             ),
             (
                 "int4_gemm: torch eager dequantizes the whole weight on every call; "
@@ -1330,8 +1370,9 @@ class TestPlot1(unittest.TestCase):
             self.assertIn(sentence, line)
         self.assertIn(
             "int4_gemm, q6k_matmul: torch eager and torch.compile run PyTorch code "
-            "that dequantizes the whole weight on every call; Helion, MLX and "
-            "llama.cpp read the packed weight. PyTorch's int4 MPS kernel "
+            "that dequantizes the whole weight on every call; Helion reads the "
+            "packed weight, as do MLX on int4_gemm and llama.cpp's kernels (in "
+            "MLX's runtime) on q6k_matmul. PyTorch's int4 MPS kernel "
             "(_weight_int4pack_mm) has its own packed layout, which these eager "
             "arms do not use.",
             report.quantized_line(["int4_gemm", "q6k_matmul"], {}),
@@ -1458,6 +1499,35 @@ class TestPlot1(unittest.TestCase):
                 "draft)"
             ],
             ("1.38x", "1.49x"),
+        )
+        # The draft's int4 row figures come from the row sweep at 8192 x 7168:
+        # its rows take the sweep's cells, not the suite's at those rows, and
+        # all the rows they name.
+
+        def i4(b: int, k: int, n: int, lat: float, gpu: float | None) -> dict:
+            p = {"B": b, "L": 1, "K": k, "N": n}
+            return {"params": p, "mlx_issue": lat, "mlx_gpu": gpu}
+
+        sweep = [
+            i4(1, 8192, 7168, 0.87, 0.72),
+            i4(2, 8192, 7168, 0.96, 0.89),
+            i4(4, 8192, 7168, 1.15, 1.02),
+            i4(16, 8192, 7168, 1.18, 0.99),
+        ]
+        suite = [i4(1, 8192, 1280, 0.5, 0.4), i4(16, 8192, 7168, 1.11, 0.98)]
+
+        def claim(name: str, *cells: dict) -> tuple[str, str]:
+            red["fig3"] = {"int4_gemm": suite, "int4_sweep": list(cells)}
+            return claims.values(claims.evaluate(red, None))[name]
+
+        self.assertEqual(claim(claims.I4_FEW, *sweep), ("0.87-1.15x", "0.72-1.02x"))
+        self.assertEqual(claim(claims.I4_M16, *sweep), ("1.18x", "0.99x"))
+        # Without its 2-row cell the 1-4 row claim has no value; without a GPU
+        # time there, none by GPU time.
+        self.assertEqual(claim(claims.I4_FEW, sweep[0], *sweep[2:]), ("–", "–"))
+        no_gpu = i4(2, 8192, 7168, 0.96, None)
+        self.assertEqual(
+            claim(claims.I4_FEW, sweep[0], no_gpu, *sweep[2:]), ("0.87-1.15x", "–")
         )
 
 
