@@ -1969,6 +1969,50 @@ class TestAutotuneBudget(TestCase):
                     self.assertIs(provider.batch_first_compile_error, error)
                 self.assertEqual(len(compiles), 3)
 
+    @pytest.mark.cpu_only
+    def test_a_batch_names_the_configs_the_backend_declined(self) -> None:
+        """A config the backend declines when it generates its code is an
+        error like any other compile failure, and the batch names it: nothing
+        was compiled for it. Not a config that fails another way, not a
+        config of the batch before, and none in a process group, whose ranks
+        need not decline alike."""
+        raised = {
+            2: exc.InvalidConfig("an invalid config"),
+            3: RuntimeError("a bug"),
+            4: exc.BackendUnsupported("cute", "this structure"),
+        }
+
+        def compile_config(config, allow_print):
+            error = raised.get(config.block_sizes[0])
+            if error is not None:
+                raise error
+            return lambda *args, **kwargs: None
+
+        def bench(self_, config, fn, **kwargs):
+            self_._autotune_metrics.num_configs_tested += 1
+            return 1.0
+
+        configs = [helion.Config(block_sizes=[i]) for i in range(1, 6)]
+        for group, declined in ((None, [configs[1], configs[3]]), ("ranks", [])):
+            with self.subTest(process_group_name=group):
+                provider = self._make_stub_provider()
+                provider.kernel.compile_config = compile_config
+                provider.kernel.env.process_group_name = group
+                self.assertEqual(list(provider.batch_declined_configs), [])
+                with patch.object(
+                    LocalBenchmarkProvider, "_benchmark_function", new=bench
+                ):
+                    results = provider.benchmark(
+                        configs, raise_if_no_viable_config=False
+                    )
+                    self.assertEqual(
+                        [r.status for r in results],
+                        ["ok", "error", "error", "error", "ok"],
+                    )
+                    self.assertEqual(list(provider.batch_declined_configs), declined)
+                    provider.benchmark(configs[:1], raise_if_no_viable_config=False)
+                self.assertEqual(list(provider.batch_declined_configs), [])
+
     def test_exemption_counts_runtime_failures(self) -> None:
         provider = self._make_stub_provider()
         provider.set_budget_exceeded_fn(lambda: True)

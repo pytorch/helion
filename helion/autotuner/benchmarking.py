@@ -165,6 +165,22 @@ def _resolve_l2_flush_mode(override: str | None) -> str:
     return override
 
 
+def times_replay_bursts() -> bool:
+    """Whether a search times its candidates as bursts of back-to-back calls
+    behind one L2 flush: the ``replay`` regime with the calls replayed from a
+    CUDA graph (``HELION_BENCHMARK_CUDAGRAPH=1``; without the graph the
+    regime flushes before every call, as ``call`` does). In a burst a call
+    is launched while the one before it still runs, so what a config does
+    about its launch shows in the reading (``_back_to_back_batch_calls``);
+    behind a flush it does not. This is what the environment asks for, not
+    what a timer did: where no graph can be captured, or a batch comes down
+    to one call (its memory guard, a capture that fails), the calls are
+    timed one at a time all the same."""
+    return _l2_flush_mode() == "replay" and _env_get_bool(
+        _BENCHMARK_CUDAGRAPH_ENV, default=False
+    )
+
+
 def final_selection_l2_flush_mode(backend_default: str | None = None) -> str:
     """The regime the final selection times its finalists in.
 

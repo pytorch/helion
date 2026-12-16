@@ -85,8 +85,10 @@ class BackendSearchSurface:
     ) -> HeuristicPolicy | None:
         """What ``HeuristicSearch`` should try first on ``config_spec``'s
         kernel (which single changes of the best seed, which knobs to walk
-        early or leave alone, which structures to branch to), or ``None`` for
-        the default policy, which knows nothing about the knobs."""
+        early or leave alone, which structures to branch to, which knobs
+        together lay a loop out on threads, for its geometry steps), or
+        ``None`` for the default policy, which knows nothing about the
+        knobs."""
         return None
 
     def explain_unavailable_key(self, key: str, config_spec: ConfigSpec) -> str | None:
