@@ -86,12 +86,12 @@ def _artifact_indirect_registered_op(x: torch.Tensor):
     return out
 
 
-def _kernel(fn, config=None):
+def _kernel(fn, config=None, *, fast_math: bool = False):
     return helion.kernel(
         backend="triton",
         config=config or helion.Config(block_sizes=[32]),
         static_shapes=False,
-        fast_math=False,
+        fast_math=fast_math,
         autotune_effort="none",
     )(fn)
 
@@ -240,9 +240,16 @@ class TestKernelArtifact(RefEagerTestDisabled, TestCase):
         self.y = torch.zeros(16)
         self.config = helion.Config(block_sizes=[32])
 
-    def _export(self, fn=_artifact_add, *, name="program.py", cases=None):
+    def _export(
+        self,
+        fn=_artifact_add,
+        *,
+        name="program.py",
+        cases=None,
+        fast_math: bool = False,
+    ):
         return export_artifact(
-            _kernel(fn),
+            _kernel(fn, fast_math=fast_math),
             cases or [ArtifactCase((self.x, self.y), self.config)],
             self.root / name,
         )
@@ -487,11 +494,14 @@ class TestKernelArtifact(RefEagerTestDisabled, TestCase):
         self.assertFalse((self.root / "program.py").exists())
 
     def test_compiler_configuration_changes_require_a_new_explicit_export(self):
-        with inductor_config.patch(use_fast_math=True):
-            fast_path = self._export(_artifact_maximum, name="fast.py")
-        fast_bytes = fast_path.read_bytes()
+        # Deliberately disagree with the kernel's setting in both directions.
         with inductor_config.patch(use_fast_math=False):
-            strict_path = self._export(_artifact_maximum, name="strict.py")
+            fast_path = self._export(_artifact_maximum, name="fast.py", fast_math=True)
+        fast_bytes = fast_path.read_bytes()
+        with inductor_config.patch(use_fast_math=True):
+            strict_path = self._export(
+                _artifact_maximum, name="strict.py", fast_math=False
+            )
             with (
                 patch.object(
                     KernelCompiler,
@@ -681,8 +691,9 @@ if phase == "export":
     export_artifact(module._kernel(module._artifact_add), [ArtifactCase((x, y), config), ArtifactCase((x, y), config, {"scale": 3.0})], root / "add.py")
     export_artifact(module._scaled_mm_kernel(), [ArtifactCase(module._scaled_mm_inputs("cuda"), helion.Config(block_sizes=[16, 32, 32], split_k=1, swap_ab=False))], root / "scaled_mm.py")
     for enabled, name in ((True, "fast"), (False, "strict")):
-        with inductor_config.patch(use_fast_math=enabled):
-            export_artifact(module._kernel(module._artifact_maximum), [ArtifactCase((x, y), config)], root / (name + ".py"))
+        with inductor_config.patch(use_fast_math=not enabled):
+            kernel = module._kernel(module._artifact_maximum, fast_math=enabled)
+            export_artifact(kernel, [ArtifactCase((x, y), config)], root / (name + ".py"))
 else:
     assert "artifact_export_fixture" not in sys.modules
     sys.modules["artifact_export_fixture"] = None
