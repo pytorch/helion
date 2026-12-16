@@ -228,6 +228,9 @@ _INT32_INDEX_LIMIT = torch.iinfo(torch.int32).max
 _CUSTOM_KEY_UNSET = object()
 _OPAQUE_BINDING_CACHE_SIZE = 16
 _FRESH_SELECTION_CACHE_SIZE = 16
+# The prepared calls a Kernel keeps (``Kernel._prepared_calls``): a call that
+# matches none of them tries each guard before its dispatch.
+_PREPARED_CALL_CACHE_SIZE = 8
 
 _HostSemanticInputNormalization = tuple[tuple[int, str, int, int], ...]
 
@@ -2233,9 +2236,10 @@ class _PreparedCall:
     """Monomorphic eager-call guard for a compiled ``BoundKernel``.
 
     ``Kernel._dispatch_cache`` remains the general multi-specialization cache.
-    This object only makes its most recently used entry cheap to revisit: it
-    compares argument metadata without rebuilding and hashing a nested cache
-    key, then calls the already-compiled host wrapper directly.
+    This object only makes one of its latest entries cheap to revisit
+    (``Kernel._prepared_calls``): it compares argument metadata without
+    rebuilding and hashing a nested cache key, then calls the
+    already-compiled host wrapper directly.
     """
 
     __slots__ = (
@@ -2701,7 +2705,12 @@ class Kernel(Generic[_R]):
         self._fast_dispatch_schemas: dict[
             tuple[Hashable, ...], _FastDispatchSchema
         ] = {}
-        self._prepared_call: _PreparedCall | None = None
+        # The prepared calls of the latest specializations, the most recently
+        # used first (``_prepared_call``): a kernel called with several
+        # specializations in turn (a backward's two matmuls) finds each one's
+        # without building a guard again.  Replaced, never mutated, and only
+        # under ``_bind_lock``, so the eager fast path reads it without one.
+        self._prepared_calls: tuple[_PreparedCall, ...] = ()
         # Signature -> its published extractor list.  Writers either fill a
         # slot that has had no list or bump ``_specialization_generation``,
         # and a published list is replaced, never mutated in place: memoized
@@ -2887,7 +2896,7 @@ class Kernel(Generic[_R]):
 
         Where the count grows, the calls that it now covers had signatures
         of their own until this reading, and fast paths can be of them:
-        the kernel's prepared call, the prepared call of a binding, the
+        the kernel's prepared calls, the prepared call of a binding, the
         dispatch of a keyed kernel.  The specialization generation is
         advanced, which retires them (``_PreparedCall.matches``), so that
         such a call goes on to the binding that ``bind`` gives it from now
@@ -3103,6 +3112,48 @@ class Kernel(Generic[_R]):
         if self._kernel_source is None:
             self._kernel_source = inspect.getsource(self.fn)
         return self._kernel_source
+
+    @property
+    def _prepared_call(self) -> _PreparedCall | None:
+        """The most recently used prepared call (``_prepared_calls``)."""
+        prepared_calls = self._prepared_calls
+        return prepared_calls[0] if prepared_calls else None
+
+    @_prepared_call.setter
+    def _prepared_call(self, prepared: _PreparedCall | None) -> None:
+        """Publish ``prepared`` before the others; None drops them all."""
+        if prepared is None:
+            self._prepared_calls = ()
+            return
+        others = [other for other in self._prepared_calls if other is not prepared]
+        self._prepared_calls = (prepared, *others[: _PREPARED_CALL_CACHE_SIZE - 1])
+
+    def _promote_prepared_call(self, prepared: _PreparedCall) -> None:
+        """Move ``prepared``, which a call just took, before the others, so
+        the calls of the latest specializations stay (``_prepared_calls``).
+        Only while ``_bind_lock`` is free: a call never waits on another
+        thread's compile, and an invalidation holding the lock is not undone
+        (a dropped prepared call is not published again)."""
+        lock = self._bind_lock
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            prepared_calls = self._prepared_calls
+            if prepared in prepared_calls:
+                index = prepared_calls.index(prepared)
+                self._prepared_calls = (
+                    prepared,
+                    *prepared_calls[:index],
+                    *prepared_calls[index + 1 :],
+                )
+        finally:
+            lock.release()
+
+    def _drop_prepared_calls_of(self, bound: BoundKernel) -> None:
+        """Drop the prepared calls that run ``bound`` (under ``_bind_lock``)."""
+        self._prepared_calls = tuple(
+            prepared for prepared in self._prepared_calls if prepared.bound is not bound
+        )
 
     def _validate_structural_policy(self) -> None:
         # Legacy kernels retain their existing mutable Settings behavior. An
@@ -4016,11 +4067,7 @@ class Kernel(Generic[_R]):
                 for fast_key, cached in list(self._dispatch_cache.items()):
                     if cached is bound_kernel:
                         del self._dispatch_cache[fast_key]
-                if (
-                    self._prepared_call is not None
-                    and self._prepared_call.bound is bound_kernel
-                ):
-                    self._prepared_call = None
+                self._drop_prepared_calls_of(bound_kernel)
                 bound_kernel._direct_prepared_call = None
                 # A fast path of another thread that fetched the binding
                 # before this point compares the generation again before it
@@ -4808,8 +4855,7 @@ class Kernel(Generic[_R]):
             for key, cached in list(self._dispatch_cache.items()):
                 if cached is evicted:
                     del self._dispatch_cache[key]
-            if self._prepared_call is not None and self._prepared_call.bound is evicted:
-                self._prepared_call = None
+            self._drop_prepared_calls_of(evicted)
             # Memoized classifier results can themselves own the fragment.
             self._fast_dispatch_schemas.clear()
 
@@ -5538,21 +5584,24 @@ class Kernel(Generic[_R]):
         if kwargs:
             args = self.normalize_args(*args, **kwargs)
         is_compiling = torch.compiler.is_compiling()
-        if (
-            not is_compiling
-            and (prepared := self._prepared_call) is not None
-            and prepared.matches(self, args)
-            and prepared.bound._run is not None
-        ):
-            return prepared.bound._run(*args)
+        if not is_compiling:
+            prepared_calls = self._prepared_calls
+            for prepared in prepared_calls:
+                if (
+                    prepared.matches(self, args)
+                    and (run := prepared.bound._run) is not None
+                ):
+                    if prepared is not prepared_calls[0]:
+                        self._promote_prepared_call(prepared)
+                    return run(*args)
         default_codes_hold = True
         if len(args) < self._num_params:
             if len(args) < self._keyed_default_args:
                 # The fast paths key and guard the arguments that they are
                 # given, and this call leaves out a default that keys
                 # differently from call to call: it is the call that passes
-                # its defaults.  (Checked behind the prepared call, which is
-                # of all the arguments and matches none that leaves one out,
+                # its defaults.  (Checked behind the prepared calls, which are
+                # of all the arguments and match none that leaves one out,
                 # so that a prepared hit does not pay for the comparison.)
                 return self(*self.normalize_args(*args))
             if self._default_codes:
@@ -5654,7 +5703,8 @@ class Kernel(Generic[_R]):
                                 fast_entry,
                             )
                             if entry is not None:
-                                self._prepared_call = entry[0]
+                                if entry[0] is not None:
+                                    self._prepared_call = entry[0]
                                 if entry[1]:
                                     bound._dispatch_generation = (
                                         fast_entry.specialization_generation
@@ -5721,7 +5771,8 @@ class Kernel(Generic[_R]):
                             # of earlier calls does not end is not
                             # published, and the next call binds.
                             return result
-                        self._prepared_call = entry[0]
+                        if entry[0] is not None:
+                            self._prepared_call = entry[0]
                         if entry[1]:
                             bound._dispatch_generation = (
                                 fast_entry.specialization_generation
