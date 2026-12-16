@@ -358,9 +358,11 @@ def qwen3_5_moe_tp4(
         router_acc = hl.zeros([router_tile_e, router_tile_t], dtype=torch.float32)
         for router_tile_k in hl.tile(router_chunk_k):
             router_acc = hl.dot(
-                router_weight_chunked[
-                    router_tile_e, router_tile_c.begin, router_tile_k
-                ],
+                hl.load(
+                    router_weight_chunked,
+                    [router_tile_e, router_tile_c.begin, router_tile_k],
+                    eviction_policy="evict_first",
+                ),
                 hidden_chunked[router_tile_t, router_tile_c.begin, router_tile_k].T,
                 acc=router_acc,
             )
@@ -454,7 +456,11 @@ def qwen3_5_moe_tp4(
         sp_acc = hl.zeros([sp_tile_n, sp_tile_t], dtype=torch.float32)
         for sp_tile_k in hl.tile(shared_chunk_k):
             sp_acc = hl.dot(
-                shared_w13_chunked[sp_tile_n, sp_tile_c.begin, sp_tile_k],
+                hl.load(
+                    shared_w13_chunked,
+                    [sp_tile_n, sp_tile_c.begin, sp_tile_k],
+                    eviction_policy="evict_first",
+                ),
                 input_fp8_chunked[sp_tile_t, sp_tile_c.begin, sp_tile_k].T,
                 acc=sp_acc,
             )
@@ -507,13 +513,27 @@ def qwen3_5_moe_tp4(
                 p_acc = hl.zeros([128, p_t], dtype=torch.float32)
                 for p_s in hl.tile(w13_steps, block_size=1):
                     p_acc = hl.dot_scaled(
-                        w13_view[
-                            p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
-                        ],
+                        hl.load(
+                            w13_view,
+                            [
+                                p_expert,
+                                p_tile.begin * 128 + hl.arange(128),
+                                p_s.begin,
+                                slice(None),
+                            ],
+                            eviction_policy="evict_first",
+                        ),
                         scale_tile(
-                            w13_scale[
-                                p_expert, p_tile.begin * w13_steps + p_s.begin, :, :
-                            ]
+                            hl.load(
+                                w13_scale,
+                                [
+                                    p_expert,
+                                    p_tile.begin * w13_steps + p_s.begin,
+                                    slice(None),
+                                    slice(None),
+                                ],
+                                eviction_policy="evict_first",
+                            )
                         ),
                         "e2m1",
                         input_q_steps[p_t, p_s.begin, :].T,
@@ -551,11 +571,27 @@ def qwen3_5_moe_tp4(
                     p_acc = hl.zeros([128, p_t], dtype=torch.float32)
                     for p_s in hl.tile(w13_steps, block_size=1):
                         p_acc = hl.dot_scaled(
-                            w13_view[
-                                p_expert, p_w * 128 + hl.arange(128), p_s.begin, :
-                            ],
+                            hl.load(
+                                w13_view,
+                                [
+                                    p_expert,
+                                    p_w * 128 + hl.arange(128),
+                                    p_s.begin,
+                                    slice(None),
+                                ],
+                                eviction_policy="evict_first",
+                            ),
                             scale_tile(
-                                w13_scale[p_expert, p_w * w13_steps + p_s.begin, :, :]
+                                hl.load(
+                                    w13_scale,
+                                    [
+                                        p_expert,
+                                        p_w * w13_steps + p_s.begin,
+                                        slice(None),
+                                        slice(None),
+                                    ],
+                                    eviction_policy="evict_first",
+                                )
                             ),
                             "e2m1",
                             input_q_steps[p_t, p_s.begin, :].T,
@@ -593,7 +629,9 @@ def qwen3_5_moe_tp4(
         sd_acc = hl.zeros([sd_tile_n, sd_tile_t], dtype=torch.float32)
         for sd_tile_k in hl.tile(shared_intermediate):
             sd_acc = hl.dot(
-                shared_w2[sd_tile_n, sd_tile_k],
+                hl.load(
+                    shared_w2, [sd_tile_n, sd_tile_k], eviction_policy="evict_first"
+                ),
                 shared_act[sd_tile_t, sd_tile_k].T,
                 acc=sd_acc,
             )
@@ -623,8 +661,18 @@ def qwen3_5_moe_tp4(
                 q_acc = hl.zeros([256, q_t], dtype=torch.float32)
                 for _q_k in hl.tile(1, block_size=1):
                     q_acc = hl.dot_scaled(
-                        w2_rows[q_expert, q_row_tile, :, :],
-                        scale_tiles_16(w2_scale_rows[q_expert, q_row_tile, :, :]),
+                        hl.load(
+                            w2_rows,
+                            [q_expert, q_row_tile, slice(None), slice(None)],
+                            eviction_policy="evict_first",
+                        ),
+                        scale_tiles_16(
+                            hl.load(
+                                w2_scale_rows,
+                                [q_expert, q_row_tile, slice(None), slice(None)],
+                                eviction_policy="evict_first",
+                            )
+                        ),
                         "e2m1",
                         activation_q[q_j.begin, q_t, :].T,
                         activation_scale[q_j.begin, q_t, :],

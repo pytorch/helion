@@ -384,7 +384,13 @@ def qwen3_5_gdn_mixer_tp4(
                 -FP8_MAX,
                 FP8_MAX,
             ).to(torch.float8_e4m3fn)
-            iq_acc = hl.dot(ip_weight[iq_n, iq_c.begin, iq_k], iq_q.T, acc=iq_acc)
+            iq_acc = hl.dot(
+                hl.load(
+                    ip_weight, [iq_n, iq_c.begin, iq_k], eviction_policy="evict_first"
+                ),
+                iq_q.T,
+                acc=iq_acc,
+            )
         qkv_partials[iq_c.begin, iq_t, iq_n] = iq_acc.T
 
     # in_proj_qkvz, z rows (read by the z gate only), the same way.
@@ -403,7 +409,11 @@ def qwen3_5_gdn_mixer_tp4(
                 FP8_MAX,
             ).to(torch.float8_e4m3fn)
             iz_acc = hl.dot(
-                (ip_weight if reqs == 1 else ip_weight_z)[iz_n, iz_c.begin, iz_k],
+                hl.load(
+                    ip_weight if reqs == 1 else ip_weight_z,
+                    [iz_n, iz_c.begin, iz_k],
+                    eviction_policy="evict_first",
+                ),
                 iz_q.T,
                 acc=iz_acc,
             )
@@ -834,7 +844,11 @@ def qwen3_5_gdn_mixer_tp4(
             op_acc = hl.zeros([op_tile_n, op_tile_t], dtype=torch.float32)
             for op_tile_k in hl.tile(value_dim):
                 op_acc = hl.dot(
-                    out_proj_weight[op_tile_n, op_tile_k],
+                    hl.load(
+                        out_proj_weight,
+                        [op_tile_n, op_tile_k],
+                        eviction_policy="evict_first",
+                    ),
                     attn_fp8[op_tile_t, op_tile_k].T,
                     acc=op_acc,
                 )
@@ -846,7 +860,11 @@ def qwen3_5_gdn_mixer_tp4(
             for op_tile_k in hl.tile(value_dim):
                 op_acc = hl.dot(
                     attn_fp8[op_tile_t, op_tile_k],
-                    out_proj_weight[op_tile_n, op_tile_k].T,
+                    hl.load(
+                        out_proj_weight,
+                        [op_tile_n, op_tile_k],
+                        eviction_policy="evict_first",
+                    ).T,
                     acc=op_acc,
                 )
             symmetric_partial[op_tile_t, op_tile_n] = (op_acc * op_scale).to(
