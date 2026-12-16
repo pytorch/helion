@@ -2669,6 +2669,28 @@ class RingLowering:
                     return None
         return plan
 
+    def _passing(self, body: list[ast.stmt]) -> tuple[dict[str, int], set[str]]:
+        """The steps of a filled operand's channel that the body passes
+        (``ring_pass``): each other dot's step counter there (its lead group's
+        link) -> the dot, and those of them whose advance a fill may follow
+        (``_steps_a_fill_follows``), where ``emit`` inserts the body's pass."""
+        issuer, _ = self._channels()
+        filled = {s.dot for s in self.sites.values() if s.descriptor is None}
+        dot_groups: dict[int, set[int]] = {}
+        for site in self.sites.values():
+            dot_groups.setdefault(site.dot, set()).add(site.group)
+        passed = {
+            _link(dot, min(groups), "step"): dot
+            for dot, groups in dot_groups.items()
+            if dot not in filled and issuer[dot] in {issuer[d] for d in filled}
+        }
+        fills = {
+            _link(s.dot, s.group, "full")
+            for s in self.sites.values()
+            if s.descriptor is None
+        }
+        return passed, _steps_a_fill_follows(body, set(passed), fills)
+
     def _step_groups(self, body: ast.FunctionDef) -> None:
         """The dots one step issues from the MMA partition (``per_step``, two or
         more in one block) share their accumulators' synchronization: the
@@ -2689,12 +2711,9 @@ class RingLowering:
             return
         if len(self.per_step) < 2:
             return
-        if any(site.descriptor is None for site in self.sites.values()):
-            # (A filled operand makes the body arrive for MMA steps it passes,
-            # ``ring_pass``: one between a group's take and its last MMA would
-            # wait for the group's commit.)
-            log.info("the ring: no step groups: a filled operand")
-            return
+        # (The body's passes of a filled operand's channel, which ``emit``
+        # inserts later: one in a group's span would come after its wait.)
+        _, passing = self._passing(body.body)
         groups: dict[tuple[torch.fx.Node, ...], tuple[object, ...]] = {}
         ordinals: collections.Counter[tuple[object, ...]] = collections.Counter()
         found: list[
@@ -2719,7 +2738,7 @@ class RingLowering:
                 len(marks) >= 2
                 and not crossed
                 and all(len(roles) == 4 for roles in marks.values())
-                and _group_span_clear(block, marks)
+                and _group_span_clear(block, marks, passing)
             ):
                 found.append((block, marks))
         renamed: dict[torch.fx.Node, int] = {}
@@ -3645,18 +3664,7 @@ class RingLowering:
         # producer: else the MMA would free that step's slot without it, a lap
         # ahead of a lagging body (a body-only root before the steps), and its
         # parity wait would alias.
-        filled = {s.dot for s in self.sites.values() if s.descriptor is None}
-        passed = {
-            _link(dot, min(groups), "step"): dot
-            for dot, groups in dot_groups.items()
-            if dot not in filled and issuer[dot] in {issuer[d] for d in filled}
-        }
-        fills = {
-            _link(s.dot, s.group, "full")
-            for s in self.sites.values()
-            if s.descriptor is None
-        }
-        passing = _steps_a_fill_follows(body.body, set(passed), fills)
+        passed, passing = self._passing(body.body)
         body_arrives: dict[int, set[int]] = {}
         for step in passing:
             dot = passed[step]
@@ -4945,7 +4953,9 @@ _GROUP_SPAN_CALLS = (
 
 
 def _group_span_clear(
-    block: list[ast.stmt], marks: Mapping[torch.fx.Node, Mapping[str, ast.stmt]]
+    block: list[ast.stmt],
+    marks: Mapping[torch.fx.Node, Mapping[str, ast.stmt]],
+    passing: set[str],
 ) -> bool:
     """Whether ``block`` holds nothing the MMA side could wait for from the body
     between a step group's first and last statements (``marks``: each
@@ -4953,12 +4963,18 @@ def _group_span_clear(
     first take, the commit after the last member's MMA.  Only the members'
     statements, the MMA side's slot acquires, views and dots, step counters'
     steps and pure values; no loop or branch (a body-issued loop's steps, a
-    wait), no other call."""
+    wait), no other call, and no step where the body passes a filled
+    operand's channel (``passing``: its ``ring_pass`` arrives for the MMA
+    side's step there)."""
     at = {id(st): i for i, st in enumerate(block)}
     places = [at[id(st)] for roles in marks.values() for st in roles.values()]
     members = {id(st) for roles in marks.values() for st in roles.values()}
     for statement in block[min(places) : max(places) + 1]:
-        if id(statement) in members or _step_of(statement) is not None:
+        if id(statement) in members:
+            continue
+        if (step := _step_of(statement)) is not None:
+            if step in passing:
+                return False
             continue
         if not isinstance(statement, (ast.Assign, ast.Expr)):
             return False
