@@ -480,7 +480,11 @@ def qwen3_5_attn_mixer_tp4(
         iq_acc = hl.zeros([iq_n, iq_t], dtype=torch.float32)
         for iq_k in hl.tile(chunk_k):
             iq_acc = hl.dot(
-                qg_weight[iq_h.begin, 0, iq_n, iq_c.begin, iq_k],
+                hl.load(
+                    qg_weight,
+                    [iq_h.begin, 0, iq_n, iq_c.begin, iq_k],
+                    eviction_policy="evict_first",
+                ),
                 (
                     hidden_chunked[iq_t, iq_c.begin, iq_k]
                     if fp8_in
@@ -523,7 +527,11 @@ def qwen3_5_attn_mixer_tp4(
         ik_acc = hl.zeros([ik_n, ik_t], dtype=torch.float32)
         for ik_k in hl.tile(chunk_k):
             ik_acc = hl.dot(
-                kv_weight[ik_s.begin, ik_n, ik_c.begin, ik_k],
+                hl.load(
+                    kv_weight,
+                    [ik_s.begin, ik_n, ik_c.begin, ik_k],
+                    eviction_policy="evict_first",
+                ),
                 (
                     hidden_chunked[ik_t, ik_c.begin, ik_k]
                     if fp8_in
@@ -545,7 +553,11 @@ def qwen3_5_attn_mixer_tp4(
         ig_acc = hl.zeros([ig_n, ig_t], dtype=torch.float32)
         for ig_k in hl.tile(chunk_k):
             ig_acc = hl.dot(
-                qg_weight[ig_h.begin, 1, ig_n, ig_c.begin, ig_k],
+                hl.load(
+                    qg_weight,
+                    [ig_h.begin, 1, ig_n, ig_c.begin, ig_k],
+                    eviction_policy="evict_first",
+                ),
                 (
                     hidden_chunked[ig_t, ig_c.begin, ig_k]
                     if fp8_in
@@ -910,7 +922,11 @@ def qwen3_5_attn_mixer_tp4(
         op_acc = hl.zeros([op_tile_n, op_tile_t], dtype=torch.float32)
         for op_tile_k in hl.tile(op_chunk_k):
             op_acc = hl.dot(
-                op_weight_chunked[op_tile_n, op_tile_c.begin, op_tile_k],
+                hl.load(
+                    op_weight_chunked,
+                    [op_tile_n, op_tile_c.begin, op_tile_k],
+                    eviction_policy="evict_first",
+                ),
                 attn_fp8_chunked[op_tile_t, op_tile_c.begin, op_tile_k].T,
                 acc=op_acc,
             )
