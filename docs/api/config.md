@@ -237,16 +237,20 @@ settings between configurations.
 ```{eval-rst}
 .. autoattribute:: Config.load_eviction_policies
 
-   Eviction policies for load operations issued from device loops. Provide one policy
-   per ``hl.load`` site discovered in the kernel. Allowed values:
+   Eviction policies for loads issued from device loops. A single value applies
+   to every tunable load. A list supplies policies in tunable-load order.
 
    - ``""``: No eviction policy (omitted)
    - ``"first"``: Maps to Triton ``eviction_policy='evict_first'``
    - ``"last"``: Maps to Triton ``eviction_policy='evict_last'``
+   - CuTe also accepts ``"streaming"`` and ``"l1_l2_first"`` for evict-first
+     hints, ``"l2_last"`` and ``"l1_l2_last"`` for retention hints, and
+     ``"nc_l2_first"`` for eligible read-only loads. Each memory operation
+     uses the hints its hardware load form supports.
 
    Notes:
 
-   - The number of entries must match the number of load sites considered tunable by the kernel.
+   - With a shorter list, the remaining loads use their default policy.
    - An explicit ``eviction_policy=...`` argument passed to ``hl.load`` overrides this config.
 ```
 
