@@ -4,18 +4,24 @@ K-reductions and 1-D per-row side stores (``tcgen05/side_k_reduction.py``)."""
 from __future__ import annotations
 
 import ast
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._inductor.codecache import PyCodeCache
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
+from helion._compiler.cute.cute_mma import _post_scalars_n_invariant
 from helion._compiler.cute.tcgen05.operand_prologue import prologue_register_budget
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+from helion.runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
 
 pytestmark = pytest.mark.cpu_only
 
@@ -439,19 +445,42 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
         )
         assert not b_k96.config_spec.tcgen05.a_side_k_reduction
 
-        # Envelope normalization enforces cluster_n=1, split_k=1, xform_warps=4
-        # on pure side-K and rejects invalid explicit configs when fix_invalid=False.
+        # Envelope normalization enforces split_k=1, xform_warps=4 on pure
+        # side-K and admits cluster_n=2 on whole 2x2 shapes while rejecting /
+        # repairing cluster_n=2 on odd N-tile counts.
         b_rms = cpu_bind(_rms_fold_mm, (x, wt))
         cfg = dict(b_rms.config_spec.compiler_seed_configs[0].config)
-        cfg["tcgen05_cluster_n"] = 2
         cfg["tcgen05_split_k"] = 2
         cfg["tcgen05_prologue_xform_warps"] = 8
         with pytest.raises(helion.exc.InvalidConfig):
             b_rms.config_spec.normalize(dict(cfg), _fix_invalid=False)
         b_rms.config_spec.normalize(cfg, _fix_invalid=True)
-        assert cfg["tcgen05_cluster_n"] == 1
         assert cfg["tcgen05_split_k"] == 1
         assert cfg["tcgen05_prologue_xform_warps"] == 4
+
+        cfg_cn2 = dict(b_rms.config_spec.compiler_seed_configs[0].config) | {
+            "tcgen05_cluster_n": 2
+        }
+        b_rms.config_spec.normalize(cfg_cn2, _fix_invalid=False)
+        assert cfg_cn2["tcgen05_cluster_n"] == 2
+        src_cn2 = b_rms.to_code(helion.Config(**cfg_cn2))
+        assert "'a_side_k_mcast_n': True" in src_cn2
+        assert "mcast_mask=" in src_cn2
+        assert "cute.arch.mbarrier_test_wait(tcgen05_prologue_ready_mbar" in src_cn2
+
+        b_odd_n = cpu_bind(
+            _rms_fold_mm,
+            (torch.empty(512, 512, dtype=bf), torch.empty(768, 512, dtype=bf).T),
+        )
+        cfg_odd = dict(b_odd_n.config_spec.compiler_seed_configs[0].config) | {
+            "block_sizes": [256, 256, 64],
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 2,
+        }
+        with pytest.raises(helion.exc.InvalidConfig):
+            b_odd_n.config_spec.normalize(dict(cfg_odd), _fix_invalid=False)
+        b_odd_n.config_spec.normalize(cfg_odd, _fix_invalid=True)
+        assert cfg_odd["tcgen05_cluster_n"] == 1
 
         # Non-FP32 post-reduction terminal (int32) must decline side-K so
         # integer precision/semantics are never narrowed through FP32 sStats.
@@ -637,6 +666,235 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
             for s in sched_if.body[1:]
         )
 
+        # Read-only SMEM side-K reductions expose the tunable
+        # tcgen05_a_side_k_stats_cache knob (default False): when enabled on
+        # either 1-term RMSNorm fold or 2-term LayerNorm fold (cluster_n=1 or
+        # cluster_n=2), it emits the lock-free self-resetting stats cache
+        # workspace with griddepcontrol_wait hoisted once before the xform
+        # persistent loop even when cute_pdl=False on CLC persistent, and keeps
+        # static tensor shape baking enabled. Single-N-tile (N <= BN),
+        # prologue-attached reordered, TMEM-A, and G=2 configs refuse it.
+        assert "'helion_tcgen05_side_k_stats'" not in src_clc
+        assert wrapper_plan_bakes_tensor_shapes({"kind": "helion_tcgen05_side_k_stats"})
+        cfg_rms_sc = dict(cfg_clc) | {"tcgen05_a_side_k_stats_cache": True}
+        b_rms.config_spec.normalize(cfg_rms_sc, _fix_invalid=False)
+        src_rms_sc = b_rms.to_code(helion.Config(**cfg_rms_sc))
+        assert "'helion_tcgen05_side_k_stats'" in src_rms_sc
+        assert "_helion_cute_disable_bake_tensor_shapes" not in src_rms_sc
+        gen_rms = ConfigGeneration(b_rms.config_spec)
+        rt_rms = gen_rms.unflatten(gen_rms.flatten(helion.Config(**cfg_rms_sc)))
+        assert rt_rms.config["tcgen05_a_side_k_stats_cache"] is True
+        # Sampled {xform_warps=8, stats_cache=True} on read-only side-K keeps
+        # stats_cache=True once fixed_knobs normalizes xform_warps -> 4.
+        cfg_xw8_sc = dict(cfg_rms_sc) | {"tcgen05_prologue_xform_warps": 8}
+        b_rms.config_spec.normalize(cfg_xw8_sc, _fix_invalid=True)
+        assert cfg_xw8_sc["tcgen05_prologue_xform_warps"] == 4
+        assert cfg_xw8_sc["tcgen05_a_side_k_stats_cache"] is True
+        b_ln_sc = cpu_bind(
+            _layernorm_fold_mm, (x, wt, torch.empty(512, dtype=torch.float32))
+        )
+        cfg_ln_clc = dict(b_ln_sc.config_spec.compiler_seed_configs[0].config) | {
+            "tcgen05_persistence_model": "clc_persistent",
+            "tcgen05_strategy": "role_local_with_scheduler",
+            "tcgen05_warp_spec_scheduler_warps": 1,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_a_side_k_stats_cache": True,
+            "cute_pdl": False,
+        }
+        b_ln_sc.config_spec.normalize(cfg_ln_clc, _fix_invalid=True)
+        src_ln_clc = b_ln_sc.to_code(helion.Config(**cfg_ln_clc))
+        assert "'helion_tcgen05_side_k_stats'" in src_ln_clc
+        assert "_helion_cute_disable_bake_tensor_shapes" not in src_ln_clc
+        assert "'flags_byte_off':" in src_ln_clc
+        assert "_cute_ld_acquire_gpu_u32" in src_ln_clc
+        assert "_cute_st_release_gpu_u32" in src_ln_clc
+        assert "_cute_atom_add_acq_rel_gpu_u32" in src_ln_clc
+        assert "_cute_ld_relaxed_gpu_f32" in src_ln_clc
+        assert "_cute_st_relaxed_gpu_f32" in src_ln_clc
+        # Explicitly disabling stats cache on 2-term LayerNorm omits the workspace.
+        cfg_ln_nosc = dict(cfg_ln_clc) | {"tcgen05_a_side_k_stats_cache": False}
+        b_ln_sc.config_spec.normalize(cfg_ln_nosc, _fix_invalid=False)
+        assert "'helion_tcgen05_side_k_stats'" not in b_ln_sc.to_code(
+            helion.Config(**cfg_ln_nosc)
+        )
+        # Hoisted griddepcontrol_wait sits inside the xform role prelude BEFORE
+        # the persistent while loop (zero per-tile waits).
+        xform_if = next(
+            node
+            for node in ast.walk(ast.parse(src_ln_clc))
+            if isinstance(node, ast.If)
+            and "_cute_ld_acquire_gpu_u32" in ast.unparse(node)
+        )
+        while_idx = next(
+            i for i, st in enumerate(xform_if.body) if isinstance(st, ast.While)
+        )
+        assert any(
+            "griddepcontrol_wait()" in ast.unparse(st)
+            for st in xform_if.body[:while_idx]
+        )
+        assert "griddepcontrol_wait()" not in ast.unparse(xform_if.body[while_idx])
+        b_ln_4k = cpu_bind(
+            _layernorm_fold_mm,
+            (
+                torch.empty(4096, 512, dtype=bf),
+                torch.empty(4096, 512, dtype=bf).T,
+                torch.empty(4096, dtype=torch.float32),
+            ),
+        )
+        cfg_ln_cn2 = dict(b_ln_4k.config_spec.compiler_seed_configs[0].config) | {
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "clc_persistent",
+            "tcgen05_strategy": "role_local_with_scheduler",
+            "tcgen05_warp_spec_scheduler_warps": 1,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_cluster_n": 2,
+            "tcgen05_fallback_cluster": True,
+            "tcgen05_a_side_k_stats_cache": True,
+            "cute_pdl": False,
+        }
+        b_ln_4k.config_spec.normalize(cfg_ln_cn2, _fix_invalid=True)
+        assert cfg_ln_cn2["tcgen05_cluster_n"] == 2
+        assert cfg_ln_cn2["tcgen05_persistence_model"] == "clc_persistent"
+        assert cfg_ln_cn2["tcgen05_fallback_cluster"] is True
+        assert cfg_ln_cn2["tcgen05_a_side_k_stats_cache"] is True
+        src_ln_cn2 = b_ln_4k.to_code(helion.Config(**cfg_ln_cn2))
+        assert "'a_side_k_mcast_n': True" in src_ln_cn2
+        assert "'helion_tcgen05_side_k_stats'" in src_ln_cn2
+        assert "_helion_cute_disable_bake_tensor_shapes" not in src_ln_cn2
+        assert "is_preferred_cluster((2, 2, 1))" in src_ln_cn2
+        assert "tcgen05_fallback_cluster: cutlass.Constexpr" in src_ln_cn2
+        # Strict refusal & repair on TMEM-A, single N-tile, and prologue-attached.
+        cfg_tmem_sc = dict(cfg_ln_clc) | {"tcgen05_a_source": "tmem"}
+        with pytest.raises(helion.exc.InvalidConfig):
+            b_ln_sc.config_spec.normalize(dict(cfg_tmem_sc), _fix_invalid=False)
+        b_ln_sc.config_spec.normalize(cfg_tmem_sc, _fix_invalid=True)
+        assert cfg_tmem_sc["tcgen05_a_side_k_stats_cache"] is False
+        b_n1 = cpu_bind(
+            _layernorm_fold_mm,
+            (
+                torch.empty(512, 512, dtype=bf),
+                torch.empty(256, 512, dtype=bf).T,
+                torch.empty(256, dtype=torch.float32),
+            ),
+        )
+        cfg_n1_bad = dict(b_n1.config_spec.compiler_seed_configs[0].config) | {
+            "tcgen05_a_side_k_stats_cache": True,
+        }
+        with pytest.raises(helion.exc.InvalidConfig):
+            b_n1.config_spec.normalize(dict(cfg_n1_bad), _fix_invalid=False)
+        b_n1.config_spec.normalize(cfg_n1_bad, _fix_invalid=True)
+        assert cfg_n1_bad["tcgen05_a_side_k_stats_cache"] is False
+        src_n1 = b_n1.to_code(b_n1.config_spec.compiler_seed_configs[0])
+        assert "'helion_tcgen05_side_k_stats'" not in src_n1
+        b_reord_sc = cpu_bind(_rms_reordered_mm, (x, torch.empty(512, dtype=bf), wt))
+        cfg_reord_bad = dict(b_reord_sc.config_spec.compiler_seed_configs[0].config) | {
+            "tcgen05_a_side_k_stats_cache": True
+        }
+        with pytest.raises(helion.exc.InvalidConfig):
+            b_reord_sc.config_spec.normalize(dict(cfg_reord_bad), _fix_invalid=False)
+        src_reord_sc = b_reord_sc.to_code(
+            b_reord_sc.config_spec.compiler_seed_configs[0]
+        )
+        assert "'helion_tcgen05_side_k_stats'" not in src_reord_sc
+        cfg_g2 = dict(b_reord_sc.config_spec.compiler_seed_configs[0].config) | {
+            "tcgen05_prologue_xform_warps": 8,
+        }
+        b_reord_sc.config_spec.normalize(cfg_g2, _fix_invalid=True)
+        src_g2 = b_reord_sc.to_code(helion.Config(**cfg_g2))
+        assert "'helion_tcgen05_side_k_stats'" not in src_g2
+        # Both stats_cache=True and False 2x2 seeds emitted on read-only side-K.
+        assert any(
+            s.config.get("tcgen05_cluster_m") == 2
+            and s.config.get("tcgen05_cluster_n") == 2
+            and s.config.get("tcgen05_a_source") == "smem"
+            and s.config.get("tcgen05_a_side_k_stats_cache") is True
+            for s in b_ln_4k.config_spec.compiler_seed_configs
+        )
+        assert any(
+            s.config.get("tcgen05_cluster_m") == 2
+            and s.config.get("tcgen05_cluster_n") == 2
+            and s.config.get("tcgen05_a_source") == "smem"
+            for s in b_ln_sc.config_spec.compiler_seed_configs
+        )
+
+        # Preceding-loop side-K + inplace A-prologue at 2x2 must force coop_n=1
+        # (never mixing coop_n=2 64-row TMA slices with full-CTA side-K tx_bytes).
+        @helion.kernel(
+            static_shapes=True,
+            backend="cute",
+            ignore_warnings=[helion.exc.FastMathUnused],
+        )
+        def _prec_loop_reord_mm(
+            x_in: torch.Tensor, g_in: torch.Tensor, wt_in: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = x_in.size()
+            _, n = wt_in.size()
+            out = torch.empty([m, n], dtype=x_in.dtype, device=x_in.device)
+            for tm, tn in hl.tile([m, n]):
+                ss = hl.zeros([tm], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    xf = x_in[tm, tk].to(torch.float32)
+                    ss = ss + torch.sum(xf * xf, dim=-1)
+                rstd = torch.rsqrt(ss / k + _EPS)
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    xg = (
+                        x_in[tm, tk].to(torch.float32)
+                        * g_in[tk].to(torch.float32)[None, :]
+                    ).to(x_in.dtype)
+                    acc = torch.addmm(acc, xg, wt_in[tk, tn])
+                out[tm, tn] = (acc * rstd[:, None]).to(x_in.dtype)
+            return out
+
+        b_prec_ro = cpu_bind(
+            _prec_loop_reord_mm,
+            (
+                torch.empty(1024, 512, dtype=bf),
+                torch.empty(512, dtype=bf),
+                torch.empty(1024, 512, dtype=bf).T,
+            ),
+        )
+        seed_prec_cn2 = next(
+            s
+            for s in b_prec_ro.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_cluster_m") == 2
+            and s.config.get("tcgen05_cluster_n") == 2
+            and s.config.get("tcgen05_a_source") == "smem"
+        )
+        assert seed_prec_cn2.config["block_sizes"][1] <= 256
+        assert seed_prec_cn2.config["block_sizes"][-1] == 64
+        src_prec_cn2 = b_prec_ro.to_code(seed_prec_cn2)
+        assert "'a_side_k_mcast_n': True" in src_prec_cn2
+        assert "'prologue_coop_n': 1" in src_prec_cn2
+        assert "tcgen05_prologue_coop_j" not in src_prec_cn2
+
+        # Direct unit check: _post_scalars_n_invariant rejects N-tile-dependent
+        # SymInt/SymFloat scalars while admitting host placeholders, constants,
+        # and host-argument symbols.
+        se = ShapeEnv()
+        host_sym = se.create_unbacked_symfloat()
+        tile_sym = se.create_unbacked_symfloat()
+        host_sym_name = str(host_sym.node.expr)
+        tile_sym_name = str(tile_sym.node.expr)
+        fake_df_sym = SimpleNamespace(
+            arguments=[SimpleNamespace(name=host_sym_name)],
+            sympy_expr=lambda expr: str(expr).replace(tile_sym_name, "tile_offset_1"),
+        )
+        host_ph = SimpleNamespace(op="placeholder", meta={"val": 1e-5})
+        const_node = SimpleNamespace(op="call_function", meta={"val": 512})
+        host_sym_node = SimpleNamespace(op="call_function", meta={"val": host_sym})
+        tile_sym_node = SimpleNamespace(op="call_function", meta={"val": tile_sym})
+        assert _post_scalars_n_invariant(
+            fake_df_sym,  # type: ignore[arg-type]
+            (host_ph, const_node, host_sym_node),  # type: ignore[arg-type]
+            "tile_offset_1",
+        )
+        assert not _post_scalars_n_invariant(
+            fake_df_sym,  # type: ignore[arg-type]
+            (host_ph, tile_sym_node),  # type: ignore[arg-type]
+            "tile_offset_1",
+        )
+
 
 @pytest.mark.cuda
 @skipIfNotCUDA()
@@ -714,6 +972,230 @@ def test_side_k_reduction_same_loop_sm100_parity() -> None:
     torch.testing.assert_close(
         _run(_residual_layernorm_fold_mm, (x, res, wt, w_col_sum)),
         ref_res_ln,
+        atol=1e-1,
+        rtol=2e-2,
+    )
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_side_k_reduction_stats_cache_cuda_graph_sm100_parity() -> None:
+    """Verify multi-wave side-K stats cache hit + self-reset across CUDA graph
+    replays with distinct rotating inputs under static_persistent (cute_pdl=True)
+    and clc_persistent (cute_pdl=False, unconditional griddepcontrol_wait)."""
+    torch.manual_seed(2)
+    bf = torch.bfloat16
+    # 2048x4096 at 256x256 tiles = 128 2-CTA tiles (> 74 SM pairs) with
+    # l2_groupings=[8] so N=0 tiles publish in wave 1 and later N tiles hit.
+    m_mw, k, n_mw = 2048, 512, 4096
+    wt_w = (torch.randn(n_mw, k, device=DEVICE, dtype=bf) * 0.25).t()
+    w_col_sum_w = wt_w.float().sum(dim=0)
+    x_bank0 = torch.randn(m_mw, k, device=DEVICE, dtype=bf) * 0.25 + 0.5
+    x_bank1 = torch.randn(m_mw, k, device=DEVICE, dtype=bf) * 0.50 - 0.75
+    b_ln_w = _layernorm_fold_mm.bind((x_bank0, wt_w, w_col_sum_w))
+    for pm, strategy, sched_w, pdl_flag in (
+        ("static_persistent", "role_local_monolithic", 0, True),
+        ("clc_persistent", "role_local_with_scheduler", 1, False),
+    ):
+        cfg_w = dict(b_ln_w.config_spec.compiler_seed_configs[0].config) | {
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": pm,
+            "tcgen05_strategy": strategy,
+            "tcgen05_warp_spec_scheduler_warps": sched_w,
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_a_side_k_stats_cache": True,
+            "l2_groupings": [8],
+            "cute_pdl": pdl_flag,
+        }
+        b_ln_w.config_spec.normalize(cfg_w, _fix_invalid=True)
+        assert cfg_w["cute_pdl"] is pdl_flag
+        assert cfg_w["tcgen05_cluster_n"] == 1
+        assert cfg_w["tcgen05_a_side_k_stats_cache"] is True
+        code_w = b_ln_w.to_code(helion.Config(**cfg_w))
+        assert "'helion_tcgen05_side_k_stats'" in code_w
+        assert "_helion_cute_disable_bake_tensor_shapes" not in code_w
+        assert "cute.arch.griddepcontrol_wait()" in code_w
+        fn_w = b_ln_w.compile_config(helion.Config(**cfg_w))
+        # Repeated eager calls on alternating inputs directly verify last-N-tile
+        # workspace self-reset with zero per-launch memset between launches.
+        eager0 = fn_w(x_bank0, wt_w, w_col_sum_w)
+        eager1 = fn_w(x_bank1, wt_w, w_col_sum_w)
+        torch.cuda.synchronize()
+        g_cap = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_cap):
+            out0 = fn_w(x_bank0, wt_w, w_col_sum_w)
+            out1 = fn_w(x_bank1, wt_w, w_col_sum_w)
+        for _ in range(3):
+            g_cap.replay()
+        torch.cuda.synchronize()
+        for xb, ob_e, ob_g in ((x_bank0, eager0, out0), (x_bank1, eager1, out1)):
+            xf_b = xb.float()
+            mb = xf_b.mean(dim=-1)
+            rb = torch.rsqrt(
+                torch.clamp((xf_b * xf_b).mean(dim=-1) - mb * mb, min=0.0) + _EPS
+            )
+            ref_b = (
+                ((xf_b @ wt_w.float()) - mb[:, None] * w_col_sum_w[None, :])
+                * rb[:, None]
+            ).to(bf)
+            torch.testing.assert_close(ob_e, ref_b, atol=1e-1, rtol=2e-2)
+            torch.testing.assert_close(ob_g, ref_b, atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_side_k_reduction_2x2_mcast_sm100_parity() -> None:
+    """Verify SM100 numerical parity of 2x2 (cluster_m=2, cluster_n=2) SMEM
+    A-multicast side-K reductions: 2-term LayerNorm fold with stats cache
+    CUDA-graph replay, 1-term RMSNorm fold, and reordered RMSNorm."""
+    torch.manual_seed(3)
+    bf = torch.bfloat16
+    m_mw, k, n_mw = 2048, 512, 4096
+    wt_w = (torch.randn(n_mw, k, device=DEVICE, dtype=bf) * 0.25).t()
+    w_col_sum_w = wt_w.float().sum(dim=0)
+    x_bank0 = torch.randn(m_mw, k, device=DEVICE, dtype=bf) * 0.25 + 0.5
+    x_bank1 = torch.randn(m_mw, k, device=DEVICE, dtype=bf) * 0.50 - 0.75
+    g_w = torch.randn(k, device=DEVICE, dtype=bf) * 0.5 + 1.0
+
+    # 1. 2x2 LayerNorm fold with fallback_cluster=True + stats cache + CUDA-graph replay.
+    b_ln_w = _layernorm_fold_mm.bind((x_bank0, wt_w, w_col_sum_w))
+    cfg_ln2 = dict(b_ln_w.config_spec.compiler_seed_configs[0].config) | {
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "clc_persistent",
+        "tcgen05_strategy": "role_local_with_scheduler",
+        "tcgen05_warp_spec_scheduler_warps": 1,
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 2,
+        "tcgen05_fallback_cluster": True,
+        "tcgen05_a_side_k_stats_cache": True,
+        "l2_groupings": [8],
+        "cute_pdl": False,
+    }
+    b_ln_w.config_spec.normalize(cfg_ln2, _fix_invalid=True)
+    assert cfg_ln2["tcgen05_cluster_n"] == 2
+    assert cfg_ln2["tcgen05_fallback_cluster"] is True
+    assert cfg_ln2["tcgen05_a_side_k_stats_cache"] is True
+    code_ln2 = b_ln_w.to_code(helion.Config(**cfg_ln2))
+    assert "'a_side_k_mcast_n': True" in code_ln2
+    assert "'helion_tcgen05_side_k_stats'" in code_ln2
+    assert "_helion_cute_disable_bake_tensor_shapes" not in code_ln2
+    assert "is_preferred_cluster((2, 2, 1))" in code_ln2
+    fn_ln2 = b_ln_w.compile_config(helion.Config(**cfg_ln2))
+    fn_ln2(x_bank0, wt_w, w_col_sum_w)
+    torch.cuda.synchronize()
+    g_cap = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_cap):
+        out0 = fn_ln2(x_bank0, wt_w, w_col_sum_w)
+        out1 = fn_ln2(x_bank1, wt_w, w_col_sum_w)
+    for _ in range(3):
+        g_cap.replay()
+    torch.cuda.synchronize()
+    for xb, ob in ((x_bank0, out0), (x_bank1, out1)):
+        xf_b = xb.float()
+        mb = xf_b.mean(dim=-1)
+        rb = torch.rsqrt(
+            torch.clamp((xf_b * xf_b).mean(dim=-1) - mb * mb, min=0.0) + _EPS
+        )
+        ref_b = (
+            ((xf_b @ wt_w.float()) - mb[:, None] * w_col_sum_w[None, :]) * rb[:, None]
+        ).to(bf)
+        torch.testing.assert_close(ob, ref_b, atol=1e-1, rtol=2e-2)
+
+    # Force every cluster onto the (2, 1, 1) fallback body so the fallback
+    # side-K TMA wrapper plan and non-multicast A copies are verified live.
+    preferred_line = (
+        "_helion__layernorm_fold_mm._helion_cute_cluster_shape = (2, 2, 1)\n"
+    )
+    assert code_ln2.count(preferred_line) == 1
+    fb_mod = PyCodeCache.load(
+        code_ln2.replace(
+            preferred_line, preferred_line.replace("(2, 2, 1)", "(2, 1, 1)")
+        )
+    )
+    out_fb0 = fb_mod._layernorm_fold_mm(x_bank0, wt_w, w_col_sum_w)
+    out_fb1 = fb_mod._layernorm_fold_mm(x_bank1, wt_w, w_col_sum_w)
+    torch.cuda.synchronize()
+    for xb, ob in ((x_bank0, out_fb0), (x_bank1, out_fb1)):
+        xf_b = xb.float()
+        mb = xf_b.mean(dim=-1)
+        rb = torch.rsqrt(
+            torch.clamp((xf_b * xf_b).mean(dim=-1) - mb * mb, min=0.0) + _EPS
+        )
+        ref_b = (
+            ((xf_b @ wt_w.float()) - mb[:, None] * w_col_sum_w[None, :]) * rb[:, None]
+        ).to(bf)
+        torch.testing.assert_close(ob, ref_b, atol=1e-1, rtol=2e-2)
+
+    # 2. 2x2 1-term RMSNorm fold (both uncached default and stats-cached CUDA-graph replay)
+    # and 2x2 reordered RMSNorm.
+    b_rms_w = _rms_fold_mm.bind((x_bank0, wt_w))
+    cfg_r2_nosc = dict(b_rms_w.config_spec.compiler_seed_configs[0].config) | {
+        "pid_type": "persistent_interleaved",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 2,
+        "tcgen05_a_side_k_stats_cache": False,
+        "tcgen05_persistence_model": "clc_persistent",
+        "tcgen05_strategy": "role_local_with_scheduler",
+        "tcgen05_warp_spec_scheduler_warps": 1,
+    }
+    b_rms_w.config_spec.normalize(cfg_r2_nosc, _fix_invalid=True)
+    assert cfg_r2_nosc["tcgen05_cluster_n"] == 2
+    assert cfg_r2_nosc["tcgen05_a_side_k_stats_cache"] is False
+    code_r2_nosc = b_rms_w.to_code(helion.Config(**cfg_r2_nosc))
+    assert "'helion_tcgen05_side_k_stats'" not in code_r2_nosc
+    out_r2_nosc = b_rms_w.compile_config(helion.Config(**cfg_r2_nosc))(x_bank0, wt_w)
+    xf0 = x_bank0.float()
+    rstd0 = torch.rsqrt((xf0 * xf0).mean(dim=-1) + _EPS)
+    torch.testing.assert_close(
+        out_r2_nosc,
+        ((xf0 @ wt_w.float()) * rstd0[:, None]).to(bf),
+        atol=1e-1,
+        rtol=2e-2,
+    )
+
+    cfg_r2 = dict(cfg_r2_nosc) | {
+        "tcgen05_fallback_cluster": True,
+        "tcgen05_a_side_k_stats_cache": True,
+        "l2_groupings": [8],
+    }
+    b_rms_w.config_spec.normalize(cfg_r2, _fix_invalid=True)
+    assert cfg_r2["tcgen05_cluster_n"] == 2
+    assert cfg_r2["tcgen05_a_side_k_stats_cache"] is True
+    code_r2 = b_rms_w.to_code(helion.Config(**cfg_r2))
+    assert "'helion_tcgen05_side_k_stats'" in code_r2
+    assert "_helion_cute_disable_bake_tensor_shapes" not in code_r2
+    fn_r2 = b_rms_w.compile_config(helion.Config(**cfg_r2))
+    fn_r2(x_bank0, wt_w)
+    torch.cuda.synchronize()
+    g_r2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_r2):
+        out_r2_0 = fn_r2(x_bank0, wt_w)
+        out_r2_1 = fn_r2(x_bank1, wt_w)
+    for _ in range(3):
+        g_r2.replay()
+    torch.cuda.synchronize()
+    for xb, ob in ((x_bank0, out_r2_0), (x_bank1, out_r2_1)):
+        xf_b = xb.float()
+        rstd_b = torch.rsqrt((xf_b * xf_b).mean(dim=-1) + _EPS)
+        torch.testing.assert_close(
+            ob, ((xf_b @ wt_w.float()) * rstd_b[:, None]).to(bf), atol=1e-1, rtol=2e-2
+        )
+    b_reord_w = _rms_reordered_mm.bind((x_bank0, g_w, wt_w))
+    cfg_ro2 = dict(b_reord_w.config_spec.compiler_seed_configs[0].config) | {
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 2,
+        "tcgen05_prologue_xform_warps": 4,
+    }
+    b_reord_w.config_spec.normalize(cfg_ro2, _fix_invalid=True)
+    assert cfg_ro2["tcgen05_cluster_n"] == 2
+    out_ro2 = b_reord_w.compile_config(helion.Config(**cfg_ro2))(x_bank0, g_w, wt_w)
+    xg0 = (xf0 * g_w.float()[None, :]).to(bf)
+    torch.testing.assert_close(
+        out_ro2,
+        ((xg0.float() @ wt_w.float()) * rstd0[:, None]).to(bf),
         atol=1e-1,
         rtol=2e-2,
     )

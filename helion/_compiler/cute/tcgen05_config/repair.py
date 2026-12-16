@@ -132,6 +132,7 @@ from ..tcgen05.knobs import epilogue_layout_knob
 from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05.tmem_a_xform import tcgen05_tmem_a_admitted
 from ..tcgen05.tmem_a_xform import tcgen05_tmem_a_two_cta_per_sm_admitted
+from ..tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CHOICES
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_SMEM
@@ -2893,9 +2894,9 @@ def _fallback_cluster_refusal(
     pairs take two N tiles, on the persistent pipeline of the static or CLC
     scheduler (standalone, or unmerged multi-root ``tcgen05_region_pid_types``
     with no region split-K and every persistent region on a 256- or 512-row
-    pair tile), over an unbatched GEMM whose epilogue loads no exact-shape 2-D
-    auxiliary tensor (``cute_mma._fallback_cluster_refusal`` judges the
-    rendered plan)."""
+    pair tile), over an unbatched GEMM without an operand prologue (or an SMEM
+    side K-reduction) whose epilogue loads no exact-shape 2-D auxiliary tensor
+    (``cute_mma._fallback_cluster_refusal`` judges the rendered plan)."""
     if not (
         config.get("tcgen05_cluster_m", 1) == 2
         and config.get("tcgen05_cluster_n", 1) == 2
@@ -2958,8 +2959,11 @@ def _fallback_cluster_refusal(
         Tcgen05PersistenceModel.CLC_PERSISTENT.value,
     ):
         return "the persistent pipeline on the static or CLC scheduler"
-    if state.prologue_active:
-        return "a kernel without an operand prologue"
+    if (
+        state.prologue_active
+        and config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+    ):
+        return "a kernel without a TMEM-A operand prologue"
     if (
         not surface.fallback_cluster_search_enabled(state)
         or config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) != 0
@@ -11095,6 +11099,17 @@ def _normalize_prologue_config(
     prologue path; explicit ``tcgen05_a_source='tmem'`` is still rejected
     whenever no persistent operand-A prologue runs.
     """
+
+    def _reject_stats_cache() -> None:
+        if config.get(TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY) is True:
+            if fix_invalid:
+                config[TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY] = False
+            else:
+                raise InvalidConfig(
+                    f"{TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY}=True requires a "
+                    "persistent read-only SMEM side K-reduction"
+                )
+
     effective_pid = config.get("pid_type", state.allowed_pid_types[0])
     if (
         not state.prologue_active
@@ -11109,6 +11124,7 @@ def _normalize_prologue_config(
                 raise InvalidConfig(
                     "tcgen05_a_source='tmem' requires a persistent operand-A prologue"
                 )
+        _reject_stats_cache()
         return
 
     view = facts._matmul_config_view(state, config)
@@ -11562,7 +11578,6 @@ def _normalize_prologue_config(
         ("tcgen05_warp_spec_c_input_warps", 0),
         ("tcgen05_warp_spec_epi_load_warps", 0),
         ("tcgen05_warp_spec_ab_load_warps", 1),
-        ("tcgen05_fallback_cluster", False),
         ("tcgen05_flat_role_coordinates", False),
         ("tcgen05_ab_startup_prefill", False),
         (TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL),
@@ -11622,9 +11637,9 @@ def _normalize_prologue_config(
         != "role_local_monolithic"
     ):
         fixed_knobs.append((TCGEN05_SPLIT_K_CONFIG_KEY, 1))
+    if not (state.a_side_k_reduction and not use_tmem_a):
+        fixed_knobs.append(("tcgen05_fallback_cluster", False))
     if state.a_side_k_reduction:
-        if not use_tmem_a:
-            fixed_knobs.append(("tcgen05_cluster_n", 1))
         if use_tmem_a or not state.a_side_k_reduction_with_prologue:
             fixed_knobs.append((TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY, 4))
         epi_m_ov = config.get("tcgen05_layout_overrides_epi_tile_m")
@@ -11643,6 +11658,43 @@ def _normalize_prologue_config(
             else:
                 raise InvalidConfig(
                     f"operand prologues require {k}={want!r} (got {cur!r})"
+                )
+    if config.get(TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY) is True:
+        ext_sc = state.matmul_compile_time_static_extents
+        n_ext_sc = (
+            ext_sc[1] if ext_sc is not None and isinstance(ext_sc[1], int) else None
+        )
+        bm_sc = (
+            cast("int", view[0][view[1]])
+            if view is not None and isinstance(view[0][view[1]], int)
+            else None
+        )
+        bn_sc = (
+            cast("int", view[0][view[2]])
+            if view is not None and isinstance(view[0][view[2]], int)
+            else None
+        )
+        cm_sc = config.get("tcgen05_cluster_m", 1)
+        mma_bm_sc = 256 if cm_sc == 2 else 128
+        stats_cache_ok = (
+            surface.side_k_stats_cache_search_enabled(state)
+            and not use_tmem_a
+            and config.get(TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY, 4) == 4
+            and config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1) == 1
+            and config.get("tcgen05_cluster_n", 1) in (1, 2)
+            and bm_sc == mma_bm_sc
+            and bn_sc is not None
+            and n_ext_sc is not None
+            and n_ext_sc > bn_sc
+        )
+        if not stats_cache_ok:
+            if fix_invalid:
+                config[TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY] = False
+            else:
+                raise InvalidConfig(
+                    f"{TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY}=True requires a "
+                    "read-only SMEM side K-reduction with 4 transform warps, "
+                    "no split-K, and multiple N tiles"
                 )
     xw_choices = (
         (4,)
@@ -11725,6 +11777,44 @@ def _normalize_prologue_config(
                     raise InvalidConfig(
                         f"side K-reduction requires block_m={want_bm} at cluster_m={cm} (got {bm})"
                     )
+            if not use_tmem_a and cn != 1:
+                n_dim_sk = (
+                    ext_sk[1]
+                    if (ext_sk is not None and isinstance(ext_sk[1], int))
+                    else None
+                )
+                smem_cn2_ok = (
+                    cm == 2
+                    and cn == 2
+                    and isinstance(bn, int)
+                    and m_dim_sk is not None
+                    and n_dim_sk is not None
+                    and m_dim_sk % bm == 0
+                    and n_dim_sk % (bn * cn) == 0
+                    and not state.prologue_paired_k
+                    and state.prologue_side != "AB"
+                    and (
+                        not state.a_side_k_reduction_with_prologue
+                        or (
+                            state.prologue_side == "A"
+                            and state.prologue_raw_mode == "inplace"
+                            and not state.prologue_is_packed_int4
+                            and all(m == "sw128" for m in state.prologue_side_2d_modes)
+                        )
+                    )
+                )
+                if not smem_cn2_ok:
+                    if fix_invalid:
+                        config["tcgen05_cluster_n"] = 1
+                        cn = 1
+                        if config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is True:
+                            config[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = False
+                    else:
+                        raise InvalidConfig(
+                            f"SMEM side K-reduction at cluster_n={cn!r} requires "
+                            "cluster_m=2, cluster_n=2, whole M tiles, and even "
+                            "N-tile pairs"
+                        )
             if m_dim_sk is not None and m_dim_sk % bm != 0:
                 if (
                     config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)

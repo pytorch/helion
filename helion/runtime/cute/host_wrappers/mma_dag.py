@@ -404,6 +404,16 @@ def emit_merged_sync(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     ctx.call_args.append(param)
 
 
+def emit_side_k_stats(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
+    """``helion_tcgen05_side_k_stats``: the read-only side-K stats cache workspace pointer, a wrapper host scalar passed on after the ordinary arguments."""
+    param = plan.get("param")
+    if not isinstance(param, str):
+        raise exc.BackendUnsupported(
+            "cute", "invalid tcgen05 side-K stats wrapper plan"
+        )
+    ctx.call_args.append(param)
+
+
 def emit_fixup(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     """``helion_mma_dag_fixup``: the exchange workspace's pointer, a wrapper host scalar passed on after the ordinary arguments."""
     # cute_mma_dag fixup split: the exchange workspace's pointer, a
@@ -622,6 +632,7 @@ EMITTERS = (
     ),
     HostWrapperEmitter("helion_tcgen05_split_k", emit_split_k),
     HostWrapperEmitter("helion_tcgen05_merged_sync", emit_merged_sync),
+    HostWrapperEmitter("helion_tcgen05_side_k_stats", emit_side_k_stats),
     HostWrapperEmitter("helion_mma_dag_fixup", emit_fixup),
     HostWrapperEmitter(
         "helion_mma_dag_tma",

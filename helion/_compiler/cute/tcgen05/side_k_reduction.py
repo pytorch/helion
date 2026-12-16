@@ -1337,12 +1337,23 @@ def build_a_side_k_reduction_role_stmts(
     m_tile_origin_expr: str,
     mma_slice_linear_var: str,
     consolidate_ready: bool = False,
+    stats_cache_ws_var: str | None = None,
+    stats_cache_hit_smem_var: str | None = None,
+    stats_cache_flags_byte_off: int = 0,
+    stats_cache_n_tiles: int = 0,
+    n_tile_origin_expr: str | None = None,
 ) -> list[ast.stmt]:
     """Emit the 4-warp (G=1) or 8-warp (G=2) transform/stats role body over
     SW128 ``sA`` stages using :mod:`.operand_prologue` + :func:`emit_fx_dag`."""
     assert cta_m == 128 and bk in (64, 128)
     assert k_size % bk == 0
     groups = xform_groups(xform_warps)
+    use_stats_cache = stats_cache_ws_var is not None
+    if use_stats_cache:
+        assert a_prologue is None and groups == 1
+        assert stats_cache_hit_smem_var is not None
+        assert stats_cache_flags_byte_off > 0 and stats_cache_n_tiles >= 2
+        assert n_tile_origin_expr is not None
     k_tiles = k_size // bk
     n_k_blks = bk // 64
     total_rows = cta_m * n_k_blks
@@ -1363,12 +1374,19 @@ def build_a_side_k_reduction_role_stmts(
         df.new_var(f"_sk_sF_flat_{i}") for i in range(len(side_sA_ptr_vars))
     ]
     sStats_var = df.new_var("_sk_sStats")
+    cta_rank_var = df.new_var("_sk_cta_rank")
     leader_rank_var = df.new_var("_sk_leader_rank")
     k_idx_var = df.new_var("_sk_k")
     s_var = df.new_var("_sk_s")
     m_base_var = df.new_var("_sk_m_base")
     acc_vec_vars = [df.new_var(f"_sk_acc_t{t}") for t in range(n_terms)]
     red_scalar_vars = [df.new_var(f"_sk_red_t{t}") for t in range(n_terms)]
+    st_idx = df.new_var("_sk_st_idx")
+    early_arrive = (
+        f"cute.arch.mbarrier_arrive({a_ready_mbar} + {s_var}, {leader_rank_var})"
+        if is_two_cta
+        else f"cute.arch.mbarrier_arrive({a_ready_mbar} + {s_var})"
+    )
 
     # Each of the 128 threads in a group owns one row (``local_tid = 0..127``)
     # and walks all 8 logical 8-element K-chunks per 64-K block using the
@@ -1400,10 +1418,14 @@ def build_a_side_k_reduction_role_stmts(
         )
     )
     if is_two_cta:
-        lines.append(
-            f"{leader_rank_var} = "
-            "(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) "
-            "// cutlass.Int32(2)) * cutlass.Int32(2)"
+        lines.extend(
+            (
+                (
+                    f"{cta_rank_var} = cute.arch.make_warp_uniform("
+                    "cute.arch.block_idx_in_cluster())"
+                ),
+                f"{leader_rank_var} = ({cta_rank_var} // cutlass.Int32(2)) * cutlass.Int32(2)",
+            )
         )
     lines.append(
         f"{sA_flat_var} = cute.make_tensor("
@@ -1422,11 +1444,129 @@ def build_a_side_k_reduction_role_stmts(
         f"{sStats_var} = cute.make_tensor("
         f"{sStats_ptr_var}, cute.make_layout(({cta_m}, {sstats_cols}), stride=(1, {cta_m})))"
     )
+
+    slot_var = ""
+    ready_addr_var = ""
+    done_addr_var = ""
+    stats_row_base_var = ""
+    is_pub_var = ""
+    base_ind = ""
+    if use_stats_cache:
+        assert stats_cache_ws_var is not None
+        assert stats_cache_hit_smem_var is not None
+        assert n_tile_origin_expr is not None
+        flags_byte_off = stats_cache_flags_byte_off
+        slot_var = df.new_var("_sk_slot")
+        ready_addr_var = df.new_var("_sk_ready_addr")
+        done_addr_var = df.new_var("_sk_done_addr")
+        stats_row_base_var = df.new_var("_sk_stats_row_base")
+        is_pub_var = df.new_var("_sk_is_pub")
+        hit_smem_var = df.new_var("_sk_hit_smem")
+        hit_i32_var = df.new_var("_sk_hit_i32")
+        is_cached_var = df.new_var("_sk_is_cached")
+        prev_done_hit_var = df.new_var("_sk_prev_done_hit")
+        slot_expr = (
+            f"({m_tile_origin_expr}) // cutlass.Int32({cta_m}) "
+            f"+ cutlass.Int32({mma_slice_linear_var})"
+            if is_two_cta
+            else f"({m_tile_origin_expr}) // cutlass.Int32({cta_m})"
+        )
+        lines.extend(
+            (
+                f"{slot_var} = {slot_expr}",
+                (
+                    f"{ready_addr_var} = {stats_cache_ws_var} "
+                    f"+ cutlass.Int64({flags_byte_off}) "
+                    f"+ cutlass.Int64({slot_var}) * cutlass.Int64(8)"
+                ),
+                f"{done_addr_var} = {ready_addr_var} + cutlass.Int64(4)",
+                (
+                    f"{stats_row_base_var} = {stats_cache_ws_var} "
+                    f"+ (cutlass.Int64({slot_var}) * cutlass.Int64({n_posts * cta_m}) "
+                    f"+ cutlass.Int64({local_tid})) * cutlass.Int64(4)"
+                ),
+                f"{is_pub_var} = ({n_tile_origin_expr}) == cutlass.Int32(0)",
+                (
+                    f"{hit_smem_var} = cute.make_tensor({stats_cache_hit_smem_var}, "
+                    "cute.make_layout((1,), stride=(1,)))"
+                ),
+                f"if {local_tid} == cutlass.Int32(0):",
+                f"    {hit_i32_var} = cutlass.Int32(0)",
+                f"    if not {is_pub_var}:",
+                f"        if _cute_ld_acquire_gpu_u32({ready_addr_var}) != cutlass.Uint32(0):",
+                f"            {hit_i32_var} = cutlass.Int32(1)",
+                f"    {hit_smem_var}[0] = {hit_i32_var}",
+                (
+                    f"cute.arch.barrier(barrier_id={TCGEN05_PROLOGUE_XFORM_BARRIER_ID}, "
+                    f"number_of_threads={32 * xform_warps})"
+                ),
+                f"{is_cached_var} = {hit_smem_var}[0] != cutlass.Int32(0)",
+                f"if {is_cached_var}:",
+                f"    {st_idx} = {stats_prod_state}.index",
+                (
+                    f"    cute.arch.mbarrier_wait({stats_empty_mbar} + {st_idx}, "
+                    f"{stats_prod_state}.phase)"
+                ),
+            )
+        )
+        for p in range(n_posts):
+            col_expr = (
+                f"{st_idx}"
+                if n_posts == 1
+                else f"{st_idx} * cutlass.Int32({n_posts}) + cutlass.Int32({p})"
+            )
+            addr_expr = (
+                stats_row_base_var
+                if p == 0
+                else f"{stats_row_base_var} + cutlass.Int64({p * cta_m * 4})"
+            )
+            lines.append(
+                f"    {sStats_var}[({local_tid}, {col_expr})] "
+                f"= _cute_ld_relaxed_gpu_f32({addr_expr})"
+            )
+        lines.extend(
+            (
+                "    cute.arch.sync_warp()",
+                f"    if {lane_var} == cutlass.Int32(0):",
+                f"        cute.arch.mbarrier_arrive({stats_ready_mbar} + {st_idx})",
+                f"    {stats_prod_state}.advance()",
+                (
+                    f"    cute.arch.barrier(barrier_id={TCGEN05_PROLOGUE_XFORM_BARRIER_ID}, "
+                    f"number_of_threads={32 * xform_warps})"
+                ),
+                f"    if {local_tid} == cutlass.Int32(0):",
+                (
+                    f"        {prev_done_hit_var} = "
+                    f"_cute_atom_add_acq_rel_gpu_u32({done_addr_var}, cutlass.Uint32(1))"
+                ),
+                (
+                    f"        if {prev_done_hit_var} == "
+                    f"cutlass.Uint32({stats_cache_n_tiles - 1}):"
+                ),
+                f"            _cute_st_relaxed_gpu_u32({ready_addr_var}, cutlass.Uint32(0))",
+                f"            _cute_st_relaxed_gpu_u32({done_addr_var}, cutlass.Uint32(0))",
+                (
+                    f"    for {k_idx_var} in cutlass.range("
+                    f"cutlass.Int32(0), cutlass.Int32({k_tiles}), 1, unroll=1):"
+                ),
+                f"        {s_var} = {xform_cons_state}.index",
+                f"        if {local_tid} == cutlass.Int32(0):",
+                (
+                    f"            cute.arch.mbarrier_wait({a_raw_full_mbar} + {s_var}, "
+                    f"{xform_cons_state}.phase)"
+                ),
+                f"            {early_arrive}",
+                f"        {xform_cons_state}.advance()",
+                "else:",
+            )
+        )
+        base_ind = "    "
+
     for av in acc_vec_vars:
         lines.extend(
             (
-                f"{av} = cute.make_rmem_tensor((8,), cutlass.Float32)",
-                f"{av}.fill(cutlass.Float32(0.0))",
+                f"{base_ind}{av} = cute.make_rmem_tensor((8,), cutlass.Float32)",
+                f"{base_ind}{av}.fill(cutlass.Float32(0.0))",
             )
         )
 
@@ -1456,7 +1596,7 @@ def build_a_side_k_reduction_role_stmts(
         )
 
     r_a0_var = df.new_var("_sk_r_a0")
-    lines.append(f"{r_a0_var} = cute.make_rmem_tensor((8,), {dt_str})")
+    lines.append(f"{base_ind}{r_a0_var} = cute.make_rmem_tensor((8,), {dt_str})")
     r_out_var = ""
     r_side_vars: list[str] = []
     r_kv_vars: list[str] = []
@@ -1481,9 +1621,9 @@ def build_a_side_k_reduction_role_stmts(
         dag_out_dt = a_prologue.dag.output_specs[a_prologue.dag_root].actual_dtype
 
     lines.append(
-        f"for {k_idx_var} in cutlass.range(cutlass.Int32(0), cutlass.Int32({k_tiles}), 1, unroll=1):"
+        f"{base_ind}for {k_idx_var} in cutlass.range(cutlass.Int32(0), cutlass.Int32({k_tiles}), 1, unroll=1):"
     )
-    ind = "    "
+    ind = f"{base_ind}    "
     lines.append(f"{ind}{s_var} = {xform_cons_state}.index")
     if groups > 1:
         assert xform_step_var and ab_pipeline
@@ -1668,11 +1808,6 @@ def build_a_side_k_reduction_role_stmts(
                 )
 
     if consolidate_ready and groups == 1:
-        ready_arrive = (
-            f"cute.arch.mbarrier_arrive({a_ready_mbar} + {s_var}, {leader_rank_var})"
-            if is_two_cta
-            else f"cute.arch.mbarrier_arrive({a_ready_mbar} + {s_var})"
-        )
         if a_prologue is not None:
             lines.append(f"{ind}cute.arch.fence_proxy('async.shared', space='cta')")
         lines.extend(
@@ -1683,9 +1818,18 @@ def build_a_side_k_reduction_role_stmts(
                     f"number_of_threads={32 * xform_warps})"
                 ),
                 f"{ind}if {local_tid} == cutlass.Int32(0):",
-                f"{ind}    {ready_arrive}",
-                f"    {xform_cons_state}.advance()",
-                f"    {xform_step_var} = {xform_step_var} + cutlass.Int32(1)",
+                f"{ind}    {early_arrive}",
+                f"{base_ind}    {xform_cons_state}.advance()",
+                *(
+                    (
+                        (
+                            f"{base_ind}    {xform_step_var} = "
+                            f"{xform_step_var} + cutlass.Int32(1)"
+                        ),
+                    )
+                    if a_prologue is not None
+                    else ()
+                ),
             )
         )
     elif a_prologue is not None:
@@ -1723,12 +1867,11 @@ def build_a_side_k_reduction_role_stmts(
     # epilogue warps.
     for av, sv in zip(acc_vec_vars, red_scalar_vars, strict=True):
         lines.append(
-            f"{sv} = {av}.load().reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
+            f"{base_ind}{sv} = {av}.load().reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
         )
-    st_idx = df.new_var("_sk_st_idx")
     scratch_col_base = n_posts * acc_stages
 
-    def _emit_post_stats_stores(indent_str: str) -> None:
+    def _emit_post_stats_stores(indent_str: str) -> dict[torch.fx.Node, str]:
         post_leaves: dict[torch.fx.Node, str] = {
             **post_scalar_locals,
             **{
@@ -1754,6 +1897,7 @@ def build_a_side_k_reduction_role_stmts(
                 f"{indent_str}{sStats_var}[({local_tid}, {col_expr})] "
                 f"= cutlass.Float32({post_bound[pt]})"
             )
+        return post_bound
 
     if groups > 1:
         lines.append(f"if {grp_var} == cutlass.Int32(1):")
@@ -1794,18 +1938,65 @@ def build_a_side_k_reduction_role_stmts(
     else:
         lines.extend(
             (
-                f"{st_idx} = {stats_prod_state}.index",
-                f"cute.arch.mbarrier_wait({stats_empty_mbar} + {st_idx}, {stats_prod_state}.phase)",
+                f"{base_ind}{st_idx} = {stats_prod_state}.index",
+                (
+                    f"{base_ind}cute.arch.mbarrier_wait("
+                    f"{stats_empty_mbar} + {st_idx}, {stats_prod_state}.phase)"
+                ),
             )
         )
-        _emit_post_stats_stores("")
+        post_bound = _emit_post_stats_stores(base_ind)
         lines.extend(
             (
-                "cute.arch.sync_warp()",
-                f"if {lane_var} == cutlass.Int32(0):",
-                f"    cute.arch.mbarrier_arrive({stats_ready_mbar} + {st_idx})",
-                f"{stats_prod_state}.advance()",
+                f"{base_ind}cute.arch.sync_warp()",
+                f"{base_ind}if {lane_var} == cutlass.Int32(0):",
+                f"{base_ind}    cute.arch.mbarrier_arrive({stats_ready_mbar} + {st_idx})",
+                f"{base_ind}{stats_prod_state}.advance()",
             )
         )
+        if use_stats_cache:
+            prev_done_miss_var = df.new_var("_sk_prev_done_miss")
+            lines.append(f"{base_ind}if {is_pub_var}:")
+            for p, pt in enumerate(side_red.post_terminals):
+                addr_expr = (
+                    stats_row_base_var
+                    if p == 0
+                    else f"{stats_row_base_var} + cutlass.Int64({p * cta_m * 4})"
+                )
+                lines.append(
+                    f"{base_ind}    _cute_st_relaxed_gpu_f32("
+                    f"{addr_expr}, cutlass.Float32({post_bound[pt]}))"
+                )
+            lines.extend(
+                (
+                    (
+                        f"{base_ind}cute.arch.barrier("
+                        f"barrier_id={TCGEN05_PROLOGUE_XFORM_BARRIER_ID}, "
+                        f"number_of_threads={32 * xform_warps})"
+                    ),
+                    f"{base_ind}if {local_tid} == cutlass.Int32(0):",
+                    f"{base_ind}    if {is_pub_var}:",
+                    (
+                        f"{base_ind}        _cute_st_release_gpu_u32("
+                        f"{ready_addr_var}, cutlass.Uint32(1))"
+                    ),
+                    (
+                        f"{base_ind}    {prev_done_miss_var} = "
+                        f"_cute_atom_add_acq_rel_gpu_u32({done_addr_var}, cutlass.Uint32(1))"
+                    ),
+                    (
+                        f"{base_ind}    if {prev_done_miss_var} == "
+                        f"cutlass.Uint32({stats_cache_n_tiles - 1}):"
+                    ),
+                    (
+                        f"{base_ind}        _cute_st_relaxed_gpu_u32("
+                        f"{ready_addr_var}, cutlass.Uint32(0))"
+                    ),
+                    (
+                        f"{base_ind}        _cute_st_relaxed_gpu_u32("
+                        f"{done_addr_var}, cutlass.Uint32(0))"
+                    ),
+                )
+            )
 
     return ast.parse("\n".join(lines)).body

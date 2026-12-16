@@ -7517,6 +7517,22 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                             f"cute.arch.setmaxregister_decrease({ctrl_regs})"
                         )
                     role_prelude_stmts = [reg_stmt, *(role_prelude_stmts or ())]
+                if (
+                    plan_for_order is not None
+                    and plan_for_order.has_prologue_xform_warps
+                    and predicate == self._tcgen05_prologue_xform_role_predicate()
+                    and cute_state.tcgen05.prologue_xform_role_pdl_wait
+                    and phase != "edge"
+                ):
+                    # Wait once at xform role entry before the persistent loop
+                    # so stats-cache workspace probes never race a preceding
+                    # launch's reset (CLC launches set use_pdl=True and 2-CTA
+                    # kernels release dependents after their last MMA even when
+                    # cute_pdl=False).
+                    role_prelude_stmts = [
+                        *(role_prelude_stmts or []),
+                        statement_from_string("cute.arch.griddepcontrol_wait()"),
+                    ]
                 tma_role_prelude_stmts = self._tcgen05_tma_role_prelude_stmts
                 if (
                     predicate == self._tcgen05_tma_load_role_predicate()

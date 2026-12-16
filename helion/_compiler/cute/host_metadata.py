@@ -89,6 +89,7 @@ _BAKING_PLAN_KINDS = frozenset(
         "block_scaled_warp_mma_sm120",
         "helion_mma_dag_tma",
         "helion_mma_dag_alias",
+        "helion_tcgen05_side_k_stats",
         # a whole-root plan whose wrapper passes addresses to a standalone launch compiled for the exact input
         # metadata the plan requires: the kernel's (empty) device body reads no layout (a runtime-length launch,
         # which takes the query's length and the query's and output's strides as arguments, never bakes:

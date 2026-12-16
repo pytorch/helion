@@ -260,6 +260,7 @@ from .tcgen05_config import seeds
 from .tcgen05_config import smem
 from .tcgen05_config import surface
 from .tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
+from .tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -14272,6 +14273,8 @@ class _InitialPrefetchTmaArgs:
     prologue_row_gather: bool = False
     prologue_side_copies: tuple[tuple[str, str, str], ...] = ()
     prologue_coop_slice_idx: str | None = None
+    prologue_a_mcast_mask: str | None = None
+    fallback_cluster_var: str | None = None
     # Blackwell TMEM-A (``tcgen05_a_source='tmem'``): split ``a_pipe``
     # (``PipelineTmaAsync``, TMA -> xform warps) with optional hardware
     # multicast across ``cluster_n=2`` and TMA-staged 1-D K-vectors.
@@ -14320,6 +14323,31 @@ def _tma_copy_prologue_src(
         f"        cute.arch.mbarrier_arrive_and_expect_tx("
         f"{bar}, cutlass.Int32({args.prologue_raw_tx_bytes}))\n"
     )
+
+    def _emit_a_copy(copy_atom: str, copy_g: str, copy_s: str) -> str:
+        if (
+            args.prologue_a_mcast_mask is not None
+            and args.fallback_cluster_var is not None
+        ):
+            return (
+                f"    if cutlass.const_expr(not {args.fallback_cluster_var}):\n"
+                f"        cute.copy({copy_atom}, {copy_g}[None, {k_offset}], "
+                f"{copy_s}[None, {stage_idx}], tma_bar_ptr={bar}, "
+                f"mcast_mask={args.prologue_a_mcast_mask})\n"
+                "    else:\n"
+                f"        cute.copy({copy_atom}, {copy_g}[None, {k_offset}], "
+                f"{copy_s}[None, {stage_idx}], tma_bar_ptr={bar})\n"
+            )
+        a_mcast = (
+            f", mcast_mask={args.prologue_a_mcast_mask}"
+            if args.prologue_a_mcast_mask is not None
+            else ""
+        )
+        return (
+            f"    cute.copy({copy_atom}, {copy_g}[None, {k_offset}], "
+            f"{copy_s}[None, {stage_idx}], tma_bar_ptr={bar}{a_mcast})\n"
+        )
+
     if args.prologue_side == "AB":
         src += (
             f"    cute.copy({args.tma_atom_a}, {args.tma_gA}[None, {k_offset}], "
@@ -14335,15 +14363,9 @@ def _tma_copy_prologue_src(
                 f"tma_bar_ptr={bar})\n"
             )
         else:
-            src += (
-                f"    cute.copy({atom}, {gmem}[None, {k_offset}], "
-                f"{smem}[None, {stage_idx}], tma_bar_ptr={bar})\n"
-            )
+            src += _emit_a_copy(atom, gmem, smem)
     for s_atom, s_gmem, s_smem in args.prologue_side_copies:
-        src += (
-            f"    cute.copy({s_atom}, {s_gmem}[None, {k_offset}], "
-            f"{s_smem}[None, {stage_idx}], tma_bar_ptr={bar})\n"
-        )
+        src += _emit_a_copy(s_atom, s_gmem, s_smem)
     return src
 
 
@@ -19928,6 +19950,37 @@ class _Tcgen05ProloguePlan:
     secondary: _Tcgen05ProloguePlan | None = None
 
 
+def _post_scalars_n_invariant(
+    df: DeviceFunction,
+    post_scalars: Sequence[torch.fx.Node],
+    n_offset_var: str,
+) -> bool:
+    """Return True when every post-DAG scalar leaf is provably invariant across
+    N tiles (host placeholders, concrete Python scalars, or SymInt/SymFloat
+    expressions whose rendered AST references only host kernel arguments)."""
+    for snode in post_scalars:
+        if snode.op == "placeholder":
+            continue
+        sval = snode.meta.get("val")
+        if isinstance(sval, (bool, int, float)):
+            continue
+        if not isinstance(sval, (torch.SymInt, torch.SymFloat)):
+            return False
+        expr_src = df.sympy_expr(cast("sympy.Expr", sval.node.expr))
+        # Read df.arguments after df.sympy_expr, which lazily registers host
+        # symbol arguments (e.g. module constants like _source_module_attr__EPS)
+        # while never registering device tile-offset locals such as n_offset_var.
+        host_names = {"cutlass", *(arg.name for arg in df.arguments)}
+        names = {
+            node.id
+            for node in ast.walk(ast.parse(expr_src, mode="eval"))
+            if isinstance(node, ast.Name)
+        }
+        if n_offset_var in names or not names.issubset(host_names):
+            return False
+    return True
+
+
 def _render_scalar_node_locals(
     df: DeviceFunction, scalar_nodes: Sequence[Node]
 ) -> dict[Node, str]:
@@ -21098,7 +21151,15 @@ def _tcgen05_operand_prologue_planned(
         or cfg.get("tcgen05_warp_spec_c_input_warps", 0) != 0
         or cfg.get("tcgen05_warp_spec_epi_load_warps", 0) != 0
         or cfg.get("tcgen05_warp_spec_ab_load_warps", 1) != 1
-        or bool(cfg.get("tcgen05_fallback_cluster", False))
+        or (
+            bool(cfg.get("tcgen05_fallback_cluster", False))
+            and not (
+                candidate.side_k_reduction is not None
+                and cluster_m == 2
+                and cluster_n == 2
+                and not _tcgen05_tmem_a_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+            )
+        )
         or bool(knobs.ab_startup_prefill)
         or knobs.c_store_mode != TCGEN05_C_STORE_MODE_NORMAL
         or cfg.get("tcgen05_tile_n", 0) != 0
@@ -21282,6 +21343,40 @@ def _tcgen05_tmem_a_planned(
     )
 
 
+def _smem_side_k_mcast_n_admitted(
+    *,
+    cluster_m: int,
+    cluster_n: int,
+    has_secondary_prologue: bool,
+    m_size: object,
+    n_size: object,
+    bm: int,
+    bn: int,
+    prologue: OperandPrologueMatch | None,
+) -> bool:
+    """Whether SMEM side-K reduction admits 2x2 (cluster_m=2, cluster_n=2)
+    hardware A-multicast on whole 2-CTA M tiles and even N-tile pairs."""
+    return (
+        cluster_m == 2
+        and cluster_n == 2
+        and not has_secondary_prologue
+        and isinstance(m_size, int)
+        and isinstance(n_size, int)
+        and m_size % bm == 0
+        and n_size % (bn * cluster_n) == 0
+        and (
+            prologue is None
+            or (
+                prologue.side == "A"
+                and prologue.raw_mode == "inplace"
+                and not prologue.is_packed_int4
+                and prologue.paired_k is None
+                and all(s.mode == "sw128" for s in prologue.side_2d)
+            )
+        )
+    )
+
+
 def _tcgen05_side_k_reduction_planned(
     fn: DeviceFunction, candidate: _CuteMmaNode, *, bm: int, bn: int, bk: int
 ) -> bool:
@@ -21332,7 +21427,17 @@ def _tcgen05_side_k_reduction_planned(
     if cluster_n == 2 and not _tcgen05_tmem_a_planned(
         fn, candidate, bm=bm, bn=bn, bk=bk
     ):
-        return False
+        if not _smem_side_k_mcast_n_admitted(
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            has_secondary_prologue=len(candidate.operands.all_prologues) > 1,
+            m_size=m_size,
+            n_size=n_size,
+            bm=bm,
+            bn=bn,
+            prologue=prologue,
+        ):
+            return False
     is_two_cta = _tcgen05_use_2cta_instrs(
         bm=bm,
         cluster_m=cluster_m,
@@ -21381,7 +21486,14 @@ def _tcgen05_side_k_reduction_planned(
         or cfg.get("tcgen05_warp_spec_c_input_warps", 0) != 0
         or cfg.get("tcgen05_warp_spec_epi_load_warps", 0) != 0
         or cfg.get("tcgen05_warp_spec_ab_load_warps", 1) != 1
-        or bool(cfg.get("tcgen05_fallback_cluster", False))
+        or (
+            bool(cfg.get("tcgen05_fallback_cluster", False))
+            and not (
+                cluster_m == 2
+                and cluster_n == 2
+                and not _tcgen05_tmem_a_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+            )
+        )
         or bool(knobs.ab_startup_prefill)
         or knobs.c_store_mode != TCGEN05_C_STORE_MODE_NORMAL
         or cfg.get("tcgen05_tile_n", 0) != 0
@@ -25084,19 +25196,37 @@ def plan_tcgen05_pipeline(
                 tcgen05_acc_stage_count_value * bn + tmem_a_ring_cols - tmem_total_cols,
             )
         elif tcgen05_side_k_reduction is not None and tcgen05_cluster_n > 1:
-            if (
-                fx_node is not None
-                and fx_node in df.cute_state.tcgen05.side_k_reduction_active_anchors
+            if not _smem_side_k_mcast_n_admitted(
+                cluster_m=tcgen05_cluster_m,
+                cluster_n=tcgen05_cluster_n,
+                has_secondary_prologue=(
+                    tcgen05_prologue is not None
+                    and tcgen05_prologue.secondary is not None
+                ),
+                m_size=m_size,
+                n_size=n_size,
+                bm=bm,
+                bn=bn,
+                prologue=pm_tmem,
             ):
-                return refused(
-                    exc.BackendUnsupported(
-                        "cute",
-                        "side K-reduction at cluster_n > 1 requires TMEM-A admission",
+                if (
+                    fx_node is not None
+                    and fx_node in df.cute_state.tcgen05.side_k_reduction_active_anchors
+                ):
+                    return refused(
+                        exc.BackendUnsupported(
+                            "cute",
+                            "side K-reduction at cluster_n > 1 requires TMEM-A or 2x2 whole-tile SMEM A-multicast",
+                        )
                     )
+                return Declined(
+                    "side K-reduction at cluster_n > 1 requires TMEM-A or 2x2 whole-tile SMEM A-multicast"
                 )
-            return Declined(
-                "side K-reduction at cluster_n > 1 requires TMEM-A admission"
-            )
+            # Side-K uses hardware TMA A-multicast rather than coop-N DSMEM
+            # forwarding; reset coop_n=1 so TMA partition, host wrapper, and
+            # side-K barrier tx_bytes all agree on full-CTA A tiles.
+            if tcgen05_prologue is not None and tcgen05_prologue.coop_n > 1:
+                tcgen05_prologue = replace(tcgen05_prologue, coop_n=1)
         elif requested_tmem_a:
             return refused(
                 exc.InvalidConfig(
@@ -28298,15 +28428,17 @@ def _fallback_cluster_refusal(
     plan: Tcgen05PipelinePlan, matmul_plan: CuteTcgen05MatmulPlan
 ) -> str | None:
     """What a ``tcgen05_fallback_cluster`` kernel lacks, or ``None``: the
-    role-local persistent CtaGroup.TWO pipeline of a plain or ``c_input_warps=0``
-    aux GEMM (SIMT/rowvec aux or ``epi_tma``) on a 4-CTA cluster, static or
-    CLC, TMA-loading one or two 256-row A subtiles per stage.  Its fallback
-    body differs from the preferred one in
+    role-local persistent CtaGroup.TWO pipeline of a plain, ``c_input_warps=0``
+    aux GEMM (SIMT/rowvec aux or ``epi_tma``), or SMEM side K-reduction on a
+    4-CTA cluster, static or CLC, TMA-loading one or two 256-row A subtiles per
+    stage.  Its fallback body differs from the preferred one in
     the physical cluster only (``fallback_cluster``):
     the cluster layout behind the pipelines and multicast masks, the CTA rank
     mask, the A/B ring's release count, the CLC mailbox fan-out and its
     release count, the N lane that splits the operand L2 prefetch's A rows
-    (``_build_operand_l2_prefetch``), and the A/B TMA atoms."""
+    (``_build_operand_l2_prefetch``), the A/B TMA atoms, and (for SMEM side-K
+    reductions) gating ``mcast_mask`` off on A and side-2D TMA copies in the
+    fallback pair."""
     if not (
         plan.tcgen05_is_two_cta
         and plan.tcgen05_cluster_m == 2
@@ -33451,6 +33583,10 @@ def _emit_mma_pipeline(
         and not tmem_a_mn8_raw
         and not tmem_a_i4_raw
     )
+    sk_hit_smem_ptr: str | None = None
+    sk_stats_ws_var: str | None = None
+    sk_stats_flags_byte_off: int = 0
+    sk_stats_n_tiles: int = 0
     tmem_a_pipe: str | None = None
     tmem_a_prod_state: str | None = None
     tmem_a_cons_state: str | None = None
@@ -34862,6 +34998,8 @@ def _emit_mma_pipeline(
                     ab_wrapper_plan["prologue_b_raw_tma_order"] = sb_order
                 if plan.tcgen05_a_source_tmem:
                     ab_wrapper_plan["a_source_tmem"] = True
+                elif side_k_red is not None and plan.tcgen05_cluster_n > 1:
+                    ab_wrapper_plan["a_side_k_mcast_n"] = True
                 if prologue_side_tma_entries:
                     ab_wrapper_plan["prologue_side_2d"] = prologue_side_tma_entries
                 if a_kvec_tma_entries:
@@ -34878,6 +35016,8 @@ def _emit_mma_pipeline(
                 ab_wrapper_plan["prologue_coop_n"] = 1
                 if plan.tcgen05_a_source_tmem:
                     ab_wrapper_plan["a_source_tmem"] = True
+                elif plan.tcgen05_cluster_n > 1:
+                    ab_wrapper_plan["a_side_k_mcast_n"] = True
                 ab_wrapper_plan["kernel_args"] = list(ab_kernel_args)
             if (
                 plan.row_union_plan is not None
@@ -34947,6 +35087,51 @@ def _emit_mma_pipeline(
                 fallback_ab_plan = dict(ab_wrapper_plan)
                 fallback_ab_plan["kernel_args"] = fallback_ab_args
                 fallback_ab_plan["cluster_n"] = 1
+                if side_k_red is not None:
+                    twin_map = dict(zip(ab_kernel_args, fallback_ab_args, strict=True))
+                    for pk in (
+                        "prologue_side",
+                        "prologue_raw_mode",
+                        "prologue_raw_major",
+                        "prologue_raw_dtype",
+                        "prologue_raw_arg_name",
+                        "prologue_raw_tma_order",
+                        "prologue_is_packed_int4",
+                        "prologue_coop_n",
+                    ):
+                        if pk in ab_wrapper_plan:
+                            fallback_ab_plan[pk] = ab_wrapper_plan[pk]
+                    if "prologue_side_2d" in ab_wrapper_plan:
+                        raw_s2d = cast(
+                            "list[dict[str, object]]",
+                            ab_wrapper_plan["prologue_side_2d"],
+                        )
+                        fallback_ab_plan["prologue_side_2d"] = [
+                            {
+                                **entry,
+                                "atom_name": twin_map[cast("str", entry["atom_name"])],
+                                "tensor_name": twin_map[
+                                    cast("str", entry["tensor_name"])
+                                ],
+                            }
+                            for entry in raw_s2d
+                        ]
+                    if "prologue_a_kvecs" in ab_wrapper_plan:
+                        raw_kv = cast(
+                            "list[dict[str, object]]",
+                            ab_wrapper_plan["prologue_a_kvecs"],
+                        )
+                        fallback_ab_plan["prologue_a_kvecs"] = [
+                            {
+                                **entry,
+                                "atom_name": twin_map[cast("str", entry["atom_name"])],
+                                "tensor_name": twin_map[
+                                    cast("str", entry["tensor_name"])
+                                ],
+                            }
+                            for entry in raw_kv
+                        ]
+                    fallback_ab_plan["kernel_args"] = list(fallback_ab_args)
                 cute_codegen_state(cg).wrapper_plans.append(fallback_ab_plan)
             # Prefetch every TMA descriptor the kernel receives as an argument
             # once at kernel entry, mirroring the CUTLASS sm100 kernels and the
@@ -36340,10 +36525,12 @@ def _emit_mma_pipeline(
                     )
             # tma_partition consumes the per-tile gA_part / gB_part, so the
             # resulting (tma_sA, tma_gA) / (tma_sB, tma_gB) are also per-tile.
-            tmem_a_mcast_n = plan.tcgen05_a_source_tmem and plan.tcgen05_cluster_n > 1
+            a_mcast_n = (
+                plan.tcgen05_a_source_tmem or side_k_red is not None
+            ) and plan.tcgen05_cluster_n > 1
             tma_a_cta_coord_expr = (
                 tma_a_cta_coord
-                if tmem_a_mcast_n
+                if a_mcast_n
                 else (
                     "0"
                     if prologue_side in ("A", "AB")
@@ -36361,7 +36548,7 @@ def _emit_mma_pipeline(
             )
             tma_a_cta_layout_expr = (
                 tma_a_cta_layout
-                if tmem_a_mcast_n
+                if a_mcast_n
                 else (
                     "cute.make_layout(1)"
                     if prologue_side in ("A", "AB")
@@ -37647,6 +37834,54 @@ def _emit_mma_pipeline(
                             ),
                         )
                     )
+                    if (
+                        df.config.get(TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY) is True
+                        and prologue_plan is None
+                        and not plan.tcgen05_a_source_tmem
+                        and p_xform_groups == 1
+                        and sr_n_terms >= 1
+                        and not plan.leading_globals
+                        and plan.tcgen05_grouped_plan is None
+                        and tcgen05_split_k_value == 1
+                        and plan.tcgen05_cluster_n in (1, 2)
+                        and plan.bm == plan.tcgen05_mma_bm
+                        and plan.bn == plan.tcgen05_mma_bn
+                        and plan.n_size > plan.tcgen05_mma_bn
+                        and _post_scalars_n_invariant(
+                            df, side_k_red.post_scalars, plan.n_offset_var
+                        )
+                    ):
+                        df.cute_state.tcgen05.prologue_xform_role_pdl_wait = True
+                        sk_hit_smem_ptr = df.new_var("tcgen05_side_k_hit_smem")
+                        prefix.append(
+                            statement_from_string(
+                                f"{sk_hit_smem_ptr} = cute.arch.alloc_smem("
+                                "cutlass.Int32, 1, alignment=4)"
+                            )
+                        )
+                        sk_stats_ws_var = df.new_var("tcgen05_side_k_stats_workspace")
+                        sk_stats_slots = -(-plan.m_size // plan.tcgen05_mma_bm) * (
+                            2 if plan.tcgen05_is_two_cta else 1
+                        )
+                        sk_stats_flags_byte_off = (
+                            -(-(sk_stats_slots * p_cta_mn * sr_n_posts * 4) // 256)
+                            * 256
+                        )
+                        sk_stats_n_tiles = -(-plan.n_size // plan.tcgen05_mma_bn)
+                        cute_codegen_state(cg).wrapper_plans.append(
+                            {
+                                "kind": "helion_tcgen05_side_k_stats",
+                                "param": sk_stats_ws_var,
+                                "slots": sk_stats_slots,
+                                "rows_per_slot": p_cta_mn,
+                                "n_posts": sr_n_posts,
+                                "flags_byte_off": sk_stats_flags_byte_off,
+                            }
+                        )
+                        df.wrapper_only_params.append(sk_stats_ws_var)
+                        df.wrapper_only_param_annotations[sk_stats_ws_var] = (
+                            "cutlass.Int64"
+                        )
                     sr_mbar_init_src = (
                         f"if {warp_idx} == cutlass.Int32(0):\n"
                         "    with cute.arch.elect_one():\n"
@@ -37949,6 +38184,18 @@ def _emit_mma_pipeline(
                             )
                         ),
                         prologue_coop_slice_idx=prologue_coop_slice_idx,
+                        prologue_a_mcast_mask=(
+                            tma_a_mcast_mask
+                            if side_k_red is not None
+                            and not plan.tcgen05_a_source_tmem
+                            and plan.tcgen05_cluster_n > 1
+                            else None
+                        ),
+                        fallback_cluster_var=(
+                            df.cute_state.tcgen05.fallback_cluster_var
+                            if plan.tcgen05_fallback_cluster
+                            else None
+                        ),
                         tmem_a_pipe=tmem_a_pipe,
                         tmem_a_producer_state=tmem_a_prod_state,
                         tmem_a_mcast_mask=(
@@ -38790,6 +39037,18 @@ def _emit_mma_pipeline(
                     )
                 ),
                 prologue_coop_slice_idx=prologue_coop_slice_idx,
+                prologue_a_mcast_mask=(
+                    tma_a_mcast_mask
+                    if side_k_red is not None
+                    and not plan.tcgen05_a_source_tmem
+                    and plan.tcgen05_cluster_n > 1
+                    else None
+                ),
+                fallback_cluster_var=(
+                    df.cute_state.tcgen05.fallback_cluster_var
+                    if plan.tcgen05_fallback_cluster
+                    else None
+                ),
                 tmem_a_pipe=tmem_a_pipe,
                 tmem_a_producer_state=tmem_a_prod_state,
                 tmem_a_mcast_mask=(
@@ -39616,6 +39875,11 @@ def _emit_mma_pipeline(
                             input_dtype=plan.input_dtype,
                             m_tile_origin_expr=plan.m_offset_var,
                             mma_slice_linear_var=mma_slice_linear,
+                            stats_cache_ws_var=sk_stats_ws_var,
+                            stats_cache_hit_smem_var=sk_hit_smem_ptr,
+                            stats_cache_flags_byte_off=sk_stats_flags_byte_off,
+                            stats_cache_n_tiles=sk_stats_n_tiles,
+                            n_tile_origin_expr=plan.n_offset_var,
                         )
                         prefix.extend(sk_xform_stmts)
                         emitted.per_tile.extend(sk_xform_stmts)

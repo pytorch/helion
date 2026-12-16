@@ -4529,6 +4529,12 @@ class CuteBackend(Backend):
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",
             "_cute_atomic_warp_fetch_add_int32": "from helion._compiler.cute.warp_atomic_runtime import warp_fetch_add_int32 as _cute_atomic_warp_fetch_add_int32",
+            "_cute_ld_acquire_gpu_u32": "from helion._compiler.cute.device.ptx import ld_acquire_gpu_u32 as _cute_ld_acquire_gpu_u32",
+            "_cute_st_release_gpu_u32": "from helion._compiler.cute.device.ptx import st_release_gpu_u32 as _cute_st_release_gpu_u32",
+            "_cute_st_relaxed_gpu_u32": "from helion._compiler.cute.device.ptx import st_relaxed_gpu_u32 as _cute_st_relaxed_gpu_u32",
+            "_cute_atom_add_acq_rel_gpu_u32": "from helion._compiler.cute.device.ptx import atom_add_acq_rel_gpu_u32 as _cute_atom_add_acq_rel_gpu_u32",
+            "_cute_ld_relaxed_gpu_f32": "from helion._compiler.cute.device.ptx import ld_relaxed_gpu_f32 as _cute_ld_relaxed_gpu_f32",
+            "_cute_st_relaxed_gpu_f32": "from helion._compiler.cute.device.ptx import st_relaxed_gpu_f32 as _cute_st_relaxed_gpu_f32",
         }
 
     def flat_tile_coordinate_expr(

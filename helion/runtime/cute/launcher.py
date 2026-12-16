@@ -1044,12 +1044,14 @@ def _tcgen05_grouped_static_plans(cute_kernel: object) -> list[dict[str, object]
 def _cute_stream_workspace_plan_present(cute_kernel: object) -> bool:
     """Whether the launch arguments hold the pointer of an exchange workspace
     that is kept per (stream, capture): the split-K workspace
-    (``_tcgen05_split_k_workspace``) or the MMA DAG fix-up workspace
-    (``_mma_dag_fixup_workspace``)."""
+    (``_tcgen05_split_k_workspace``), the read-only side-K stats cache
+    workspace (``_tcgen05_side_k_stats_workspace``), or the MMA DAG fix-up
+    workspace (``_mma_dag_fixup_workspace``)."""
     descriptor = cute_launch_descriptor(cute_kernel)
     return (
         descriptor.split_k_plan is not None
         or descriptor.merged_sync_plan is not None
+        or descriptor.side_k_stats_plan is not None
         or descriptor.fixup_plan is not None
     )
 
@@ -1173,6 +1175,50 @@ def _tcgen05_merged_sync_workspace(
         device=device,
         nbytes=nbytes,
         zero_from=0,
+        capture_id=capture_id,
+        limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
+    )
+
+
+def _tcgen05_side_k_stats_workspace(
+    cute_kernel: object,
+    *,
+    device: torch.device,
+    slots: int,
+    rows_per_slot: int,
+    n_posts: int,
+    flags_byte_off: int | None = None,
+) -> torch.Tensor:
+    """Workspace for caching read-only side-K reduction post-stats across N
+    tiles of each CTA M-row slot: ``slots * n_posts * rows_per_slot`` fp32
+    stats (256-byte aligned at ``flags_byte_off``), followed by two u32 words
+    per slot (``ready``, ``done_count``) zeroed once at allocation and
+    self-reset by the last N-tile of each slot so CUDA graph replays require
+    no memset."""
+    min_stats_bytes = -(-(slots * rows_per_slot * n_posts * 4) // 256) * 256
+    stats_bytes = min_stats_bytes if flags_byte_off is None else flags_byte_off
+    if stats_bytes < min_stats_bytes or stats_bytes % 256 != 0:
+        raise exc.BackendUnsupported(
+            "cute", "invalid tcgen05 side-K stats flags_byte_off"
+        )
+    flag_bytes = -(-(slots * 2 * 4) // 256) * 256
+    stream_handle, capture_id = _cuda_stream_capture_context(device)
+    return _cached_exchange_workspace(
+        cute_kernel,
+        "_helion_tcgen05_side_k_stats_workspace_cache",
+        (
+            device.type,
+            device.index,
+            slots,
+            rows_per_slot,
+            n_posts,
+            stats_bytes,
+            stream_handle,
+            capture_id,
+        ),
+        device=device,
+        nbytes=stats_bytes + flag_bytes,
+        zero_from=stats_bytes,
         capture_id=capture_id,
         limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
     )
@@ -1748,11 +1794,12 @@ def _cute_grouped_launch_contexts(
         if context not in contexts:
             contexts.append(context)
     if _cute_stream_workspace_plan_present(cute_kernel):
-        # The split-K and the MMA DAG fix-up workspace are cached per
-        # (stream, capture) (``_tcgen05_split_k_workspace``,
-        # ``_mma_dag_fixup_workspace``): the same pointers relaunched on
-        # another stream or under capture must miss the last-launch cache
-        # too, or they would reuse the earlier launch's workspace pointer.
+        # The split-K, side-K stats cache, and MMA DAG fix-up workspaces are
+        # cached per (stream, capture) (``_tcgen05_split_k_workspace``,
+        # ``_tcgen05_side_k_stats_workspace``, ``_mma_dag_fixup_workspace``):
+        # the same pointers relaunched on another stream or under capture must
+        # miss the last-launch cache too, or they would reuse the earlier
+        # launch's workspace pointer.
         device = next(
             (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
         )
@@ -4539,10 +4586,11 @@ def _cute_launch_arg_cache_key(
     if _cute_stream_workspace_plan_present(cute_kernel):
         # The workspace pointer in the launch arguments is cached per
         # (stream, capture) (``_tcgen05_split_k_workspace``,
-        # ``_mma_dag_fixup_workspace``): a launch on another stream must not
-        # reuse the arguments that hold this stream's workspace, where its
-        # partials and counters would mix with this stream's, nor a captured
-        # graph the arguments of an eager launch.
+        # ``_tcgen05_side_k_stats_workspace``, ``_mma_dag_fixup_workspace``):
+        # a launch on another stream must not reuse the arguments that hold
+        # this stream's workspace, where its partials and counters would mix
+        # with this stream's, nor a captured graph the arguments of an eager
+        # launch.
         device = next(
             (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
         )
@@ -5007,6 +5055,31 @@ def _build_cute_schema_and_args(
             cute_kernel,
             device=tensor_args[0].device,
             num_slots=num_slots,
+        )
+        schema.append(("wrapper_host_scalar", param, "int"))
+        launch_args.append(int(workspace.data_ptr()))
+        owned_tensors.append(workspace)
+
+    if descriptor.side_k_stats_plan is not None:
+        plan = descriptor.side_k_stats_plan
+        slots = int(cast("int", plan["slots"]))
+        rows_per_slot = int(cast("int", plan["rows_per_slot"]))
+        n_posts = int(cast("int", plan["n_posts"]))
+        raw_flags_off = plan.get("flags_byte_off")
+        flags_byte_off = (
+            int(cast("int", raw_flags_off)) if raw_flags_off is not None else None
+        )
+        param = _plan_str_value(plan, "param")
+        tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        if not tensor_args or slots <= 0 or rows_per_slot <= 0 or n_posts <= 0:
+            raise exc.BackendUnsupported("cute", "invalid tcgen05 side-K stats launch")
+        workspace = _tcgen05_side_k_stats_workspace(
+            cute_kernel,
+            device=tensor_args[0].device,
+            slots=slots,
+            rows_per_slot=rows_per_slot,
+            n_posts=n_posts,
+            flags_byte_off=flags_byte_off,
         )
         schema.append(("wrapper_host_scalar", param, "int"))
         launch_args.append(int(workspace.data_ptr()))
