@@ -21,6 +21,7 @@ import torch
 import helion
 from helion._compiler.cute import target_facts
 from helion._hardware import HardwareInfo
+from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_path
@@ -29,6 +30,8 @@ from helion.dist_moe import _bindings as presets
 from helion.dist_moe import _grouped_default
 from helion.dist_moe import grouped_bf16_gemm
 from helion.dist_moe.kernels import helion_grouped
+from helion.dist_moe.kernels import helion_routing_bf16
+from helion.dist_moe.kernels import helion_routing_chunks
 from helion.dist_moe.kernels import run_kernel
 from helion.dist_moe.weighted_return import _weighted_return_pair
 from helion.dist_moe.weighted_return import weighted_return_pair
@@ -585,3 +588,100 @@ def test_run_py_reads_the_entry_and_its_hardware() -> None:
     runner = import_path(ROOT / "pretuned_kernels" / "run.py")
     assert "dist_moe" in runner.KERNELS
     assert runner._supported_hardware("dist_moe") == {"gb300"}
+
+
+@pytest.mark.cuda
+@skipIfRefEager("inline_asm_elementwise has no ref-mode implementation")
+def test_partial_last_word_in_bf16_and_padded_expert_routes() -> None:
+    """Counts and pointers include the final expert in the second counter word."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    tokens, topk, experts, rank = 64, 2, 9, 1
+    slots = tokens * topk
+    ids = torch.arange(2 * slots).view(2, slots) % (2 * experts)
+    ids[:, ::11] = -1
+    # Leave one local expert empty and give its rows to the last expert.
+    ids[ids == 2 * experts - 3] = 2 * experts - 1
+    dispatch = torch.arange(2 * tokens, dtype=torch.int64, device=DEVICE).view(
+        2, tokens
+    )
+    combine = torch.empty((2, slots), dtype=torch.int64, device=DEVICE)
+    routing = torch.empty((2, 16 + 2 * slots), dtype=torch.uint8, device=DEVICE)
+    routing[:, :4].view(torch.int32).fill_(tokens)
+    routing[:, 16:].view(torch.int16).copy_(ids)
+
+    def pointers(storage: torch.Tensor) -> torch.Tensor:
+        return torch.tensor([row.data_ptr() for row in storage], device=storage.device)
+
+    counts = torch.stack(
+        [torch.bincount(source[source >= 0], minlength=2 * experts) for source in ids]
+    ).to(device=DEVICE, dtype=torch.int32)
+    totals = counts.sum(0).view(2, experts)
+
+    def empty(n: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(n, dtype=dtype, device=DEVICE)
+
+    for padded in (False, True):
+        sizes = ((totals + 127) // 128) * 128 if padded else totals
+        limit = 128 * experts if padded else ids.numel()
+        forward = torch.full((limit,), -7, dtype=torch.int64, device=DEVICE)
+        scatter = torch.full_like(forward, -7)
+        if padded:
+            observed, offsets, recv, ok = (
+                helion_routing_chunks.place_chunks_with_layout(
+                    ids.to(device=DEVICE, dtype=torch.int16),
+                    counts,
+                    torch.ones(2, dtype=torch.bool, device=DEVICE),
+                    pointers(dispatch),
+                    pointers(combine),
+                    forward,
+                    scatter,
+                    rank,
+                    topk,
+                    8,
+                    8,
+                    limit,
+                    128,
+                )
+            )
+        else:
+            observed = empty(experts, torch.int32)
+            offsets = empty(experts + 1, torch.int64)
+            recv, ok = empty(2, torch.int32), empty(1, torch.bool)
+            helion_routing_bf16.bf16_peer_offsets_checked(
+                pointers(routing),
+                pointers(dispatch),
+                pointers(combine),
+                observed,
+                recv,
+                forward,
+                scatter,
+                offsets,
+                ok,
+                rank,
+                tokens,
+                topk,
+                8,
+                16,
+                limit,
+                ids.numel(),
+            )
+        assert ok.item()
+        assert observed.tolist() == sizes[rank].tolist()
+        assert offsets.tolist() == [0, *sizes[rank].cumsum(0).tolist()]
+        assert recv.tolist() == sizes.sum(1).tolist()
+        expected_fwd, expected_scatter = [], []
+        for expert, extent in enumerate(sizes[rank].tolist()):
+            owned = (ids == rank * experts + expert).nonzero().tolist()
+            expected_fwd.extend(
+                dispatch[src].data_ptr() + slot // topk * 8 for src, slot in owned
+            )
+            expected_scatter.extend(
+                combine[src].data_ptr() + slot * 8 for src, slot in owned
+            )
+            expected_fwd.extend([0] * (extent - len(owned)))
+            expected_scatter.extend([0] * (extent - len(owned)))
+        assert forward.tolist() == expected_fwd + [-7] * (limit - len(expected_fwd))
+        assert scatter.tolist() == expected_scatter + [-7] * (
+            limit - len(expected_scatter)
+        )

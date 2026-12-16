@@ -27,7 +27,7 @@ same dispatch.
 
 - The original 59 kernels and their helpers were captured from Dist-MoE's 330
   benchmark cells. Their sources and docstrings were copied from the corresponding
-  Dist-MoE files, with the helper corrections described below. Helion
+  Dist-MoE files, with the routing and helper corrections described below. Helion
   also provides `_mxfp8_batched_table_rows`, a G8 W13 projection that reads
   the SiTU factors prepared by the caller.
 - 54 kernels carry their `@helion.kernel` decorator and declared configuration
@@ -64,11 +64,19 @@ multiply-add rounds `1 + tanh(x / 4)²` once, as in the native SiTU gate and
 direct G8 W13. With implicit FP contraction disabled, rounding the product
 separately can change the quantized payload and scale.
 
+The unpadded BF16 router and the chunked router count experts in packed
+words. Their inner compile-time loop uses a fixed upper bound, and the
+last word visits only the remaining experts. When there are more than eight
+local experts, `place_chunks_with_layout` ranks slots in a separate scan
+for each group of eight. Both router docstrings describe the current
+implementation, including when `bf16_peer_offsets_checked` issues its
+device assertion. The captured shapes retain their original launch code.
+
 ## Identity with the measured kernels
 
 The source comparison used a Helion tree with grouped M,N worklist panels
-and per-lane masked packets before those features landed. For all 332 bindings the
-benchmark cells ran (407 captured calls), these files generated the same
+and per-lane masked packets before those features landed. At the time of the initial capture, all 332 bindings that the
+benchmark cells ran (407 captured calls) generated the same
 code as the Dist-MoE files at the captured arguments and configurations.
 The comparison accounted for the source differences below.
 
@@ -110,10 +118,13 @@ helion.dist_moe.kernels.<module>` needs only Helion and PyTorch).
 Dist-MoE's tuning store keys each binding by the kernel's module path, its
 function's source hash (`inspect.getsource`), the settings and the argument
 facts. The packaged kernel uses `helion.dist_moe.kernels.<module>`,
-so the old tuning-store keys differ. Moving these
-files back into Dist-MoE as `dist_moe.kernels.<module>`, with the function
-text unchanged, keeps the binding keys: that is why the files are excluded
-from formatting and annotation lints. It does not by itself keep the store's
+so loading a function from the packaged module yields a different key.
+The capture's original module path and identical function text reproduce
+the historical binding key. For the six BF16 peer-router and eight padded
+chunk-router bindings, the tables now contain keys formed from the
+corrected function text and the original recorded settings and argument
+facts. The executable CuTe program matches for each of those 14
+configurations. A matching key alone does not make the original store's
 entries usable: the store also records the git tree of the `dist_moe`
 package and checks each winner's generated-source hash, and both change with
 the pruned files (the line numbers above).
