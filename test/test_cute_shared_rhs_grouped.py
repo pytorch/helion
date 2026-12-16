@@ -176,7 +176,20 @@ def test_original_example_emits_shared_rank2_worklist(
             seed.config.get("tcgen05_grouped_mode") == "worklist_nm"
             for seed in bound.config_spec.compiler_seed_configs
         )
-        source = bound.to_code(_selected_config(64))
+        config = _selected_config(64)
+        config.config["load_eviction_policies"] = "l2_last"
+        source = bound.to_code(config)
+        assert {
+            ast.unparse(call.args[0])
+            for call in ast.walk(ast.parse(source))
+            if isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "cute.copy"
+            and any(
+                kw.arg == "cache_policy"
+                and ast.unparse(kw.value) == "_cute_tma_l2_evict_last()"
+                for kw in call.keywords
+            )
+        } == {"tma_atom_a", "tma_atom_b"}
     plans = _plans(source)
     grouped = next(
         plan for plan in plans if plan["kind"] == "tcgen05_grouped_static_persistent"

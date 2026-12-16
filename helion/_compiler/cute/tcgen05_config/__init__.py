@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from ....autotuner.config_spec import ConfigSpec
     from ....runtime.config import PidTypeLiteral
     from ....runtime.settings import SplitKReduction
+    from ..cache_hint_forms import GroupedTmaPolicySlot
     from ..dense_gemm import DenseGemmFacts
     from ..epilogue_fanout import PairedFanoutPlan
     from ..fragment_epilogue import Tcgen05EpilogueDecline
@@ -410,6 +411,7 @@ class CuteTcgen05Config:
         ) = None
         self.grouped_worklist_smem_facts: Tcgen05GroupedWorklistSmemFacts | None = None
         self.grouped_device_worklist_supported: bool = False
+        self.grouped_tma_policy_sites: tuple[GroupedTmaPolicySlot | None, ...] = ()
         # False when this bind's worklist (the device's or the host's)
         # cannot have its TensorMaps: an operand fails the TensorMap proof
         # (``matmul_inputs_tma_provable``), or the worklist's store

@@ -362,6 +362,12 @@ class BackendSearchSurface:
         default's own knobs (``promoted``, layered over it next) re-derive."""
         return
 
+    def prepare_decoded_overrides(
+        self, generation: ConfigGeneration, config: Config, flat_values: FlatConfig
+    ) -> None:
+        """Recover a sampled coordinate whose physical meaning changes under a pin."""
+        return
+
     def prepare_flat_config(
         self, config_spec: ConfigSpec, config: dict[str, object]
     ) -> None:

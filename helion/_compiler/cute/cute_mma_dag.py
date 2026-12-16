@@ -79,7 +79,7 @@ from ...language._gelu_tanh_approx import _gelu_tanh_approx
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from . import target_facts
-from .cache_hint_forms import L2_POLICY_FORMS
+from .cache_hint_forms import STAGED_LOAD_L2_HINTS as MMA_DAG_L2_HINTS
 from .cute_warp_mma_gemm import warp_mma_warp_layout
 from .fx_matcher import _is_call
 from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_CHOICES
@@ -1223,17 +1223,6 @@ MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_CHAIN_GROUPS_KEY,
     MMA_DAG_LOOKAHEAD_KEY,
 )
-# ``load_eviction_policies`` value of a staged operand tile -> the L2 cache
-# policy its cp.async packets carry (``cp.async.cg.shared.global.L2::cache_
-# hint`` with a ``createpolicy.fractional.L2::evict_*`` word).  cp.async.cg
-# bypasses L1, so the L1-only priorities ("first" / "last") leave the packet
-# plain; an L2 cache-policy family hints its descriptor's policy
-# (``L2_POLICY_FORMS``), and "streaming" (the ``ld.global.cs`` operator:
-# evict-first at both levels) hints evict_first.
-MMA_DAG_L2_HINTS: dict[str, str] = {
-    **{family: policy for family, (_, policy) in L2_POLICY_FORMS.items()},
-    "streaming": "evict_first",
-}
 # The one policy value per rendered packet form (the normalizer's canonical
 # value of a staged slot: equal kernels share one autotune identity).
 MMA_DAG_L2_CANONICAL: dict[str, str] = {

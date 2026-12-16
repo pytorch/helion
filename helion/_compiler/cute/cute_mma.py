@@ -83,6 +83,9 @@ from .aux_tensor import tcgen05_aux_only_epilogue_stores
 from .aux_tensor import tcgen05_promoted_rowvec_epilogue
 from .aux_tensor import unwrap_terminal_transpose_2d
 from .cache_hint_forms import L2_EVICT_FIRST_POLICY
+from .cache_hint_forms import STAGED_LOAD_L2_HINTS
+from .cache_hint_forms import GroupedTmaPolicySlot
+from .cache_hint_forms import uniform_staged_load_policy
 from .cp_async_operand import Tcgen05CpAsyncALayout
 from .cp_async_operand import Tcgen05CpAsyncAPlan
 from .cp_async_operand import tcgen05_cp_async_a_operand_layout
@@ -1048,6 +1051,67 @@ class Tcgen05GroupedWorklistSeedFacts(NamedTuple):
     per_element_block_k: tuple[int, ...] = ()
 
 
+def _first_config_dependent_eviction_slot(device_ir: DeviceIR) -> int | None:
+    """First load slot that can shift when a CuTe block-size branch is folded."""
+    from ..device_ir import MEMORY_OP_FACT_META
+    from ..device_ir import codegen_node_order
+    from ..device_ir import control_flow_child_graph_ids
+
+    # Facts count both sides of a block-size branch. CuTe lowers only its
+    # chosen side, so later load slots are not known independently of tiling.
+    conditional_graphs = [
+        child
+        for info in device_ir.graphs
+        for node in info.graph.nodes
+        if node.target is _tracing_ops._if
+        and _config_picks_the_side(node, may_fold=True)
+        for child in control_flow_child_graph_ids(node)
+    ]
+    return min(
+        (
+            fact.eviction_index
+            for _, node in codegen_node_order(
+                device_ir.graphs, conditional_graphs, unreached=False
+            )
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ())
+            if fact.eviction_index is not None
+        ),
+        default=None,
+    )
+
+
+def _grouped_tma_policy_slot(operand: _MmaOperandInfo) -> int | None:
+    from ..device_ir import MEMORY_OP_FACT_META
+
+    facts = operand.load.meta.get(MEMORY_OP_FACT_META, ())
+    if len(facts) == 1 and operand.grouped_a_prologue_root is None:
+        return facts[0].eviction_index
+    return None
+
+
+def _grouped_tma_policy_sites(
+    proof: _Rank3RhsGroupedProof, device_ir: DeviceIR, *, direct_lhs: bool
+) -> tuple[GroupedTmaPolicySlot | None, ...]:
+    """Prove configurable grouped loads separately from the stability of their slots."""
+    if not proof.rhs.rhs_is_grouped:
+        return ()
+    cutoff = _first_config_dependent_eviction_slot(device_ir)
+
+    def site(operand: _MmaOperandInfo) -> GroupedTmaPolicySlot | None:
+        ordinal = _grouped_tma_policy_slot(operand)
+        if ordinal is None:
+            return None
+        return GroupedTmaPolicySlot(ordinal, cutoff is None or ordinal < cutoff)
+
+    sites: tuple[GroupedTmaPolicySlot | None, ...] = (
+        site(proof.lhs) if direct_lhs else None,
+        site(proof.rhs),
+    )
+    if proof.dual_b is not None:
+        sites = (*sites, site(proof.dual_b.second_rhs))
+    return sites if any(s is not None and s.stable for s in sites) else ()
+
+
 @dataclass(frozen=True)
 class Tcgen05GroupedWorklistAnalysis:
     """Schedule-independent compiler facts for a grouped worklist input.
@@ -1062,6 +1126,7 @@ class Tcgen05GroupedWorklistAnalysis:
     metadata_tensor: torch.Tensor
     packed_tensor: torch.Tensor
     grouped_tensor: torch.Tensor
+    tma_policy_sites: tuple[GroupedTmaPolicySlot | None, ...] = ()
     output_dtype: torch.dtype | None = None
     device_layout_kind: Literal["split_sizes", "offsets"] | None = None
     full_coverage_supported: bool = False
@@ -12465,6 +12530,9 @@ def analyze_tcgen05_grouped_worklist(
                     else proof.lhs.source_fake
                 )
                 return Tcgen05GroupedWorklistAnalysis(
+                    tma_policy_sites=_grouped_tma_policy_sites(
+                        proof, device_ir, direct_lhs=a_producer is None
+                    ),
                     seed_facts=Tcgen05GroupedWorklistSeedFacts(
                         groups,
                         packed_m,
@@ -14222,6 +14290,8 @@ class _InitialPrefetchTmaArgs:
     use_tma_b: bool = True
     tma_desc_ptr_a: str | None = None
     tma_desc_ptr_b: str | None = None
+    # Optional cache-policy keywords of physical A, B and the second B copy.
+    tma_cache_keywords: tuple[str, str, str] = ("", "", "")
     # 1-CTA grouped dual-B: second dynamic per-group B descriptor (wu[group])
     # copied into the second half of the stacked B SMEM stage (tma_sB2).
     tma_desc_ptr_b2: str | None = None
@@ -14369,6 +14439,87 @@ def _tma_copy_prologue_src(
     return src
 
 
+def _late_grouped_tma_policy(
+    df: DeviceFunction, operand: _MmaOperandInfo, policies: list[str] | tuple[str, ...]
+) -> str:
+    """Policy for a second weight whose fused copy is emitted at the first addmm."""
+    persistent = _grouped_tma_policy_slot(operand)
+    if persistent is None:
+        return ""
+    ir = df.codegen.host_function.device_ir
+    pairs = ir.config_memory_op_fact_pairs(df.config)
+    # Folding can remove slots. If all slots the config can reach carry the
+    # same physical priority, its value is known without locating this load.
+    last = max(
+        (
+            after.eviction_index
+            for _, after in pairs
+            if after.eviction_index is not None
+        ),
+        default=-1,
+    )
+    uniform = uniform_staged_load_policy(policies, last + 1)
+    if uniform is not None:
+        return uniform
+    ambiguous = _first_config_dependent_eviction_slot(ir)
+    if ambiguous is not None and (
+        persistent >= ambiguous
+        or any(before.eviction_index != after.eviction_index for before, after in pairs)
+    ):
+        return ""
+    positions = {
+        after.eviction_index
+        for before, after in pairs
+        if before.eviction_index == persistent
+    }
+    if len(positions) == 1:
+        (slot,) = positions
+        if slot is not None and slot < len(policies):
+            return policies[slot]
+    return ""
+
+
+def _grouped_tma_cache_keywords(
+    df: DeviceFunction, plan: Tcgen05PipelinePlan
+) -> tuple[str, str, str]:
+    """TMA cache keywords for the persistent grouped plan's physical A, B and second B."""
+    policies = df.config.get("load_eviction_policies", [])
+    if (
+        not policies
+        or not plan.tcgen05_grouped_static_persistent
+        or not plan.rhs_operand.rhs_is_grouped
+    ):
+        return "", "", ""
+
+    def keyword(operand: _MmaOperandInfo) -> str:
+        if operand.grouped_a_prologue_root is not None:
+            return ""
+        slot = df.cute_state.load_eviction_slots.get(operand.load)
+        if isinstance(policies, str):
+            if slot is None and _grouped_tma_policy_slot(operand) is None:
+                return ""
+            policy = policies
+        else:
+            assert isinstance(policies, (list, tuple))
+            if slot is None:
+                policy = _late_grouped_tma_policy(df, operand, policies)
+            else:
+                policy = policies[slot] if slot < len(policies) else ""
+        hint = STAGED_LOAD_L2_HINTS.get(policy)
+        return f", cache_policy=_cute_tma_l2_{hint}()" if hint else ""
+
+    lhs, rhs = keyword(plan.lhs_operand), keyword(plan.rhs_operand)
+    second = ""
+    proof = plan.rhs_rank3_grouped_proof
+    if plan.tcgen05_grouped_dual_b and proof is not None and proof.dual_b is not None:
+        second = keyword(proof.dual_b.second_rhs)
+        if plan.tcgen05_is_two_cta and rhs != second:
+            # Both CTAs issue one shared copy, selecting their weight through
+            # the descriptor. A single encoded hint must suit both loads.
+            rhs = ""
+    return (rhs, lhs, second) if plan.tcgen05_nm_orientation else (lhs, rhs, second)
+
+
 def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
     """TMA copy source for A; ``""`` when A is not TMA-loaded.
 
@@ -14448,6 +14599,7 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             for g, (atom, gmem, smem) in enumerate(args.member_a)
         )
     k_sel = _hier_k_tma_coord(args, k_offset)
+    desc += args.tma_cache_keywords[0]
     src = (
         f"    cute.copy({args.tma_atom_a}, "
         f"{args.tma_gA}[None, {k_sel}], "
@@ -14524,7 +14676,8 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
     desc = f", tma_desc_ptr={args.tma_desc_ptr_b}" if args.tma_desc_ptr_b else ""
     if args.tma_desc_ptr_b2 is not None:
         assert args.tma_gB2 and args.tma_sB2
-        desc2 = f", tma_desc_ptr={args.tma_desc_ptr_b2}"
+        desc += args.tma_cache_keywords[1]
+        desc2 = f", tma_desc_ptr={args.tma_desc_ptr_b2}{args.tma_cache_keywords[2]}"
         return (
             f"    cute.copy({args.tma_atom_b}, "
             f"{args.tma_gB}[None, {k_offset}], "
@@ -14535,6 +14688,8 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             f"{args.tma_sB2}[None, {args.tma_producer_state}.index], "
             f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc2})\n"
         )
+    if not args.member_b:
+        desc += args.tma_cache_keywords[1]
     copies = args.member_b or (
         (
             (args.tma_atom_b, args.tma_gB, args.tma_sB),
@@ -17436,14 +17591,15 @@ def write_beside_collective_matmul(
     return None
 
 
-def _config_picks_the_side(if_node: Node) -> bool:
+def _config_picks_the_side(if_node: Node, *, may_fold: bool = False) -> bool:
     """Whether a config, not the device, picks the side of ``if_node`` that
     runs, under every config: its test is a constant, or it reads nothing but
     block sizes that every config makes integers (a searched block, a fixed
     one written as an integer).  Codegen folds such a test and emits one side
     inline (``DeviceFunction.evaluate_constexpr_condition``).  A test on
     loaded data, on a tile's position or on a block whose size is no integer
-    is the device's."""
+    is the device's. For a config-independent load-slot cutoff, ``may_fold``
+    also admits block sizes that can become integers in only some configs."""
     test = if_node.args[0]
     value = test.meta["val"] if isinstance(test, Node) else test
     if isinstance(value, (bool, int)):
@@ -17459,6 +17615,8 @@ def _config_picks_the_side(if_node: Node) -> bool:
         info = origins.get(symbol)
         if info is None or not isinstance(info.origin, BlockSizeOrigin):
             return False
+        if may_fold:
+            continue
         source = env.block_sizes[info.origin.block_id].block_size_source
         if isinstance(source, FixedBlockSizeSource):
             if not isinstance(source.value, int):
@@ -34487,6 +34645,7 @@ def _emit_mma_pipeline(
     dec_a_pipeline = ""
     gcoop_a_full_mbar = ""
     gcoop_a_empty_mbar = ""
+    tma_cache_keywords = _grouped_tma_cache_keywords(df, plan)
     if plan.mma_impl == "tcgen05":
         assert plan.tcgen05_plan is not None
         # ``tcgen05_matmul_plan`` is initialized in the same
@@ -38093,6 +38252,7 @@ def _emit_mma_pipeline(
                     # TMA-load role body.
                     assert tma_warp is not None
                     prefetch_args = _InitialPrefetchTmaArgs(
+                        tma_cache_keywords=tma_cache_keywords,
                         tma_pipeline=tma_pipeline,
                         tma_producer_state=tma_producer_state,
                         tma_barrier_ptr=tma_barrier_ptr,
@@ -39006,6 +39166,7 @@ def _emit_mma_pipeline(
                 )
             )
             tma_kloop_args = _PerKiterTmaArgs(
+                tma_cache_keywords=tma_cache_keywords,
                 member_b=_tcgen05_member_copies(
                     None if member_varies_a else tcgen05_members
                 ),

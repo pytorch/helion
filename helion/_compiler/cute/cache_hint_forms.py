@@ -1,5 +1,7 @@
 """The PTX forms of a CuTe load site's cache hint.
 
+Grouped TMA operand copies and their search use the staged L2 priorities here.
+
 Role: general-purpose emitter.  The device helpers that write hinted loads as
 inline PTX (``l2_policy``, ``masked_packet_load``, ``element_policy_loads``)
 and the MMA DAG's hinted ``cp.async`` packets (``cute_mma_dag``) take their
@@ -8,14 +10,26 @@ setup is still written out in ``l2_policy._policy_assembly``,
 ``masked_packet_load`` and ``element_policy_loads._assembly``, and
 ``l2_policy.scalar_policy_load``, ``readonly_packet_load_helpers``' 32-byte
 load, ``device/ptx.py`` and ``row_matrix_transport_codegen`` keep literal
-forms.  The module is DSL-free and imports nothing, so the passes import it
-too.  The CuTe disk-cache key follows a helper's globals only into modules
-that define the functions and classes it names (``__module__``), never into
-a constants-only module like this one: it is listed in
-``source_dependencies._COMMON_DEPENDENCIES`` instead.
+forms.
+
+This module uses only the standard library, so the compiler and device
+helpers can share it. The CuTe disk cache follows imported functions
+and classes through their defining module. Helpers that import only
+the tables also depend on their contents through
+``source_dependencies._COMMON_DEPENDENCIES``.
 """
 
 from __future__ import annotations
+
+from typing import NamedTuple
+
+
+class GroupedTmaPolicySlot(NamedTuple):
+    """One configurable load's IR ordinal and whether all searched tiles preserve it."""
+
+    index: int
+    stable: bool
+
 
 # L1 eviction priority -> its PTX qualifier: the values ``cute.arch.load``
 # accepts as ``level1_eviction_priority``, which are the searched ``first`` /
@@ -42,3 +56,25 @@ L2_POLICY_FORMS: dict[str, tuple[str, str]] = {
 # Fixed 64-bit L2::evict_first policy descriptor for streaming TMA loads
 # (``createpolicy.fractional.L2::evict_first`` hardware encoding).
 L2_EVICT_FIRST_POLICY: int = 0x12F0000000000000
+
+# Staged loads bypass L1. Streaming requests evict-first at both levels,
+# while an L1-only priority leaves an ordinary TMA or cp.async issue.
+STAGED_LOAD_L2_HINTS = {
+    **{family: policy for family, (_, policy) in L2_POLICY_FORMS.items()},
+    "streaming": "evict_first",
+}
+
+
+def uniform_staged_load_policy(
+    policies: list[str] | tuple[str, ...], slots: int
+) -> str | None:
+    """Return the common physical L2 policy spelling across all reachable load slots."""
+    if not 0 < slots <= len(policies):
+        return None
+    first = policies[0]
+    hint = STAGED_LOAD_L2_HINTS.get(first)
+    return (
+        first
+        if all(STAGED_LOAD_L2_HINTS.get(p) == hint for p in policies[:slots])
+        else None
+    )

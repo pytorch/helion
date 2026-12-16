@@ -11,6 +11,7 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
 import math
 from typing import TYPE_CHECKING
@@ -54,6 +55,9 @@ from ..block_scaled_config import sm120_block_scaled_choices
 from ..block_scaled_config import sm120_native_only_pid_type
 from ..block_scaled_config import sm120_search_choices
 from ..cache_hint_forms import L2_POLICY_FORMS
+from ..cache_hint_forms import STAGED_LOAD_L2_HINTS
+from ..cache_hint_forms import GroupedTmaPolicySlot
+from ..cache_hint_forms import uniform_staged_load_policy
 from ..companion_config import companion_search_fields
 from ..companion_config import companion_state_of
 from ..companion_config import enter_companion_config
@@ -225,6 +229,8 @@ from ..tcgen05_config import repair
 from ..tcgen05_config import seeds
 from ..tcgen05_config import surface
 from ..tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
+from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ..tcgen05_flat_grouped_config import CONVERTER_WARPS as GROUPED_RNA_WARPS
 from ..tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
 from ..tcgen05_flat_grouped_config import PREFIX_SCAN_KEY as GROUPED_PREFIX_SCAN_KEY
@@ -345,6 +351,7 @@ if TYPE_CHECKING:
 
     from ....autotuner.block_id_sequence import BlockIdSequence
     from ....autotuner.config_generation import ConfigGeneration
+    from ....autotuner.config_generation import FlatConfig
     from ....autotuner.config_spec import BlockSizeSpec
     from ....autotuner.config_spec import ConfigSpec
     from ....autotuner.config_spec import MatmulFact
@@ -3600,10 +3607,10 @@ def open_load_hint_forms(config: dict[str, object]) -> None:
     policies = config.get("load_eviction_policies")
     if isinstance(policies, str):
         policies = [policies]
-    if not isinstance(policies, list):
+    if not isinstance(policies, (list, tuple)):
         return
     for key, needed in _CUTE_SEARCHED_LOAD_HINT_FORMS.items():
-        if any(policy in needed for policy in policies):
+        if any(isinstance(policy, str) and policy in needed for policy in policies):
             config[key] = True
 
 
@@ -3876,7 +3883,10 @@ def close_masked_packets(config_spec: ConfigSpec, config: dict[str, object]) -> 
 
 
 def reopen_load_hint_forms(
-    config: dict[str, object], overrides: Mapping[str, object]
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+    *,
+    policies_changed: bool = False,
 ) -> None:
     """``open_load_hint_forms`` again for a decoded config whose
     ``load_eviction_policies`` an override (``autotune_config_overrides``)
@@ -3884,7 +3894,7 @@ def reopen_load_hint_forms(
     sampled ones the override threw away, so every candidate of a search
     with fixed policies renders them the same way and one with none carries
     no form.  A form the overrides name themselves stays as they set it."""
-    if "load_eviction_policies" not in overrides:
+    if not policies_changed and "load_eviction_policies" not in overrides:
         return
     forms: dict[str, object] = {
         "load_eviction_policies": config.get("load_eviction_policies")
@@ -7493,6 +7503,21 @@ def cute_flat_fields(
         )
     elif config_spec.tcgen05.search_enabled:
         fields.update(surface.flat_fields(config_spec.tcgen05))
+        sites = _searched_grouped_tma_slots(config_spec)
+        if sites:
+            # Scalar header and index loads keep their defaults. Represent each
+            # distinct TMA priority once per independently numbered operand.
+            policy_choices: list[object] = [[]]
+            for selection in itertools.product(
+                ("", "streaming", "l2_last"), repeat=len(sites)
+            ):
+                if not any(selection):
+                    continue
+                policies = config_spec.load_eviction_policies.default()
+                for slot, policy in zip(sites, selection, strict=True):
+                    policies[slot] = policy
+                policy_choices.append(policies)
+            fields["load_eviction_policies"] = EnumFragment(tuple(policy_choices))
         if config_spec.tcgen05.grouped_warp_mma_search_supported:
             # A grouped worklist search also measures flat warp alternatives.
             # Preserve their physical thread layout across flatten/unflatten;
@@ -8781,7 +8806,116 @@ def seed_configs(config_spec: ConfigSpec) -> list[Config]:
     return seed_configs
 
 
-def prepare_flat_config(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+def _searched_grouped_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
+    """The grouped operand coordinates this binding offers to a search."""
+    state = spec.tcgen05
+    if (
+        not state.grouped_tma_policy_sites
+        or not state.search_enabled
+        or spec.cute_topk_search_enabled
+        or not spec.supports_config_key("load_eviction_policies")
+        or not any(
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+            for seed in spec.compiler_seed_configs
+        )
+    ):
+        return ()
+    # The worklist mode is offered by flat_fields for these compiler seeds.
+    return tuple(
+        dict.fromkeys(
+            site.index
+            for site in state.grouped_tma_policy_sites
+            if site is not None and site.stable
+        )
+    )
+
+
+def _prepare_grouped_tma_policies(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    """Project searched cache priorities onto the copies this schedule can issue."""
+    sites = state.grouped_tma_policy_sites
+    if not sites or TCGEN05_GROUPED_MODE_CONFIG_KEY not in config:
+        return
+    if config[TCGEN05_GROUPED_MODE_CONFIG_KEY] != TCGEN05_GROUPED_MODE_WORKLIST_NM:
+        config.pop("load_eviction_policies", None)
+        return
+    policies = config.get("load_eviction_policies")
+    if isinstance(policies, (list, tuple)) and all(policy == "" for policy in policies):
+        config.pop("load_eviction_policies")
+        return
+    if (
+        len(sites) != 3
+        or not isinstance(policies, (list, tuple))
+        or not repair.grouped_worklist_search_uses_two_ctas(state, config)
+    ):
+        return
+
+    def hint(site: GroupedTmaPolicySlot | None) -> str | None:
+        if site is None:
+            return None
+        if site.stable:
+            value = policies[site.index] if site.index < len(policies) else None
+        else:
+            # A configurable load may move past a folded branch. Its slot's
+            # value is still proved by a complete uniform vector.
+            value = uniform_staged_load_policy(
+                policies, state.config_spec.load_eviction_policies.length
+            )
+        return STAGED_LOAD_L2_HINTS.get(value) if isinstance(value, str) else None
+
+    # Like _grouped_tma_cache_keywords, the two-CTA plan selects its weight
+    # descriptor with one encoded copy.
+    # Different effective priorities render the same code as no hint on either.
+    first, second = sites[1:]
+    if hint(first) != hint(second):
+        values = list(policies)
+        for site in (first, second):
+            if site is not None and site.stable and site.index < len(values):
+                values[site.index] = ""
+        if any(values):
+            config["load_eviction_policies"] = values
+        else:
+            config.pop("load_eviction_policies")
+
+
+def _repair_grouped_tma_search_policies(
+    spec: ConfigSpec, config: dict[str, object], overrides: Mapping[str, object]
+) -> tuple[str, ...]:
+    """Give sparse and overridden proposals the cache policy fields of the flat search."""
+    key = "load_eviction_policies"
+    keys = (key, *_CUTE_SEARCHED_LOAD_HINT_FORMS)
+    if not spec.tcgen05.grouped_tma_policy_sites or not any(
+        k in config or k in overrides for k in keys
+    ):
+        return ()
+    # A sparse proposal drops its None group mode during normalization.
+    # Use the same structural sites that expose the enum; an ordinary SIMT
+    # surface keeps its independent load choices.
+    if not _searched_grouped_tma_slots(spec):
+        return ()
+    effective = config | dict(overrides)
+    effective.setdefault(TCGEN05_GROUPED_MODE_CONFIG_KEY, None)
+    if key not in overrides:
+        _prepare_grouped_tma_policies(spec.tcgen05, effective)
+    reopen_load_hint_forms(effective, overrides, policies_changed=True)
+    changed = tuple(
+        k for k in keys if k not in overrides and effective.get(k) != config.get(k)
+    )
+    for k in changed:
+        if k in effective:
+            config[k] = effective[k]
+        else:
+            config.pop(k, None)
+    return changed
+
+
+def prepare_flat_config(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+) -> None:
+    _prepare_grouped_tma_policies(config_spec.tcgen05, config)
     # None is the flat representation of these absent grouped overrides.
     # Preserve that absence before strict validation, which intentionally
     # rejects an explicitly supplied None for either option.
@@ -9324,6 +9458,7 @@ class CuteSearchSurface(BackendSearchSurface):
         returned = surface.repair_search_proposal(
             config_spec.tcgen05, config, overrides
         )
+        returned += _repair_grouped_tma_search_policies(config_spec, config, overrides)
         return (
             returned
             + surface.mark_scalar_offset_pair(
@@ -9359,6 +9494,7 @@ class CuteSearchSurface(BackendSearchSurface):
                 f"a search of this scalar-keyed worklist requires {GROUPED_SPECIALIZED_INT}=True"
             )
         surface.mark_scalar_offset_pair(config_spec.tcgen05, config)
+        _repair_grouped_tma_search_policies(config_spec, config, overrides)
         reopen_load_hint_forms(config, overrides)
         reopen_pointer_packets(config_spec, config, overrides)
         reopen_asm_packets(config_spec, config, overrides)
@@ -9426,6 +9562,39 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, config: dict[str, object]
     ) -> None:
         prepare_flat_config(config_spec, config)
+
+    def prepare_decoded_overrides(
+        self, generation: ConfigGeneration, config: Config, flat_values: FlatConfig
+    ) -> None:
+        # A two-CTA grouped copy shares one priority between two weights. If
+        # a pin selects independent copies instead, recover the original pair.
+        key = "load_eviction_policies"
+        spec = generation.config_spec
+        held = generation._override_values
+        if not spec.tcgen05.grouped_tma_policy_sites or key in held:
+            return
+        coordinate = generation._key_to_flat_indices.get(key)
+        if coordinate is None or coordinate[1] or len(coordinate[0]) != 1:
+            return
+        effective = config.config | held
+        if (
+            effective.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ):
+            return
+        raw = flat_values[coordinate[0][0]]
+        if not raw or raw == config.get(key):
+            return
+        if (
+            config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+            and repair.grouped_worklist_search_uses_two_ctas(
+                spec.tcgen05, config.config
+            )
+            == repair.grouped_worklist_search_uses_two_ctas(spec.tcgen05, effective)
+        ):
+            return
+        config.config[key] = raw
 
     def fingerprint_extra(self, config_spec: ConfigSpec) -> object | None:
         return {

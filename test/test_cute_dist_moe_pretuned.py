@@ -27,6 +27,8 @@ from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_path
 from helion._testing import skipIfRefEager
+from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.llm.configs import parse_response_configs
 from helion.dist_moe import _bindings as presets
 from helion.dist_moe import _grouped_default
 from helion.dist_moe import grouped_bf16_gemm
@@ -166,6 +168,97 @@ def test_clamped_bf16_training_uses_its_preset_with_compact_gather_pointers() ->
     assert selected.binding == "1236754cde810a20144334cd"
     assert selected.config == original.config
     assert selected.settings == original.settings
+
+
+@pytest.mark.parametrize("tcgen05", [True, False])
+def test_grouped_tma_operand_policies_survive_search_repair(tcgen05: bool) -> None:
+    row = next(row for row in ROWS if row.binding == "9f58bf5c828071ed182b4f47")
+    arguments = bindings.Arguments(row, "cpu")
+    target = target_facts.GB300
+    with (
+        cpu_render_target(
+            target,
+            mma_support=default_cute_mma_support(
+                supported_impls=("universal", "warp", "tcgen05")
+                if tcgen05
+                else ("universal", "warp"),
+                tcgen05_f16bf16=tcgen05,
+                tcgen05_f8=tcgen05,
+            ),
+            fake_device_sm_count=target.num_sm,
+            matmul_num_sm=target.num_sm,
+            reduction_smem_budget_bytes=target.smem_capacity_bytes,
+        ),
+        patch(
+            "helion.autotuner.config_spec.num_compute_units", return_value=target.num_sm
+        ),
+        patch("helion._compat._supports_tensor_descriptor", return_value=True),
+    ):
+        bound = presets.kernel_of(row)._bind_isolated(arguments.values)
+        gen = ConfigGeneration(bound.config_spec)
+        key = "load_eviction_policies"
+        if not tcgen05:
+            # The SIMT surface still searches every load, including the two
+            # offset reads, despite this kernel's grouped semantic proof.
+            policies = ["first", "last", "last", "first"]
+            plain = helion.Config(
+                block_sizes=[64, 128, 32], load_eviction_policies=policies
+            )
+            selected = gen.unflatten(gen.flatten(plain))
+            assert selected[key] == policies
+            assert gen.unflatten(gen.flatten(selected))[key] == policies
+            return
+        field = next(
+            dim for dim in bound.config_spec.iter_search_dimensions() if dim.name == key
+        )
+        assert field.values is not None and len(field.values) == 9
+        # This kernel loads two offsets first, followed by its input and weight.
+        assert all(
+            isinstance(choice, list) and not any(choice[:-2]) for choice in field.values
+        )
+        assert ["", "", "", "streaming"] in field.values
+        plain = helion.Config(**{k: v for k, v in row.config.items() if k != key})
+        default = gen.unflatten(gen.flatten(plain))
+        assert not default.get(key)
+        choice = ["", "", "l2_last", "streaming"]
+        # An LLM may choose the default or an advertised policy vector.
+        replies = parse_response_configs(
+            json.dumps(
+                {
+                    "configs": [
+                        {key: choice},
+                        {key: []},
+                        {key: 7},
+                        {key: ["not a policy"]},
+                    ]
+                }
+            ),
+            config_spec=bound.config_spec,
+            default_config_dict=plain.config,
+            log=Mock(),
+        )
+        admitted = [
+            bound.config_spec.search_proposal(proposal)[0] for proposal in replies
+        ]
+        assert [proposal.get(key) for proposal in admitted] == [
+            choice,
+            default.get(key),
+        ]
+        assert gen.flatten(admitted[1]) == gen.flatten(default)
+        selected = gen.unflatten(
+            gen.flatten(helion.Config(**(plain.config | {key: choice})))
+        )
+        assert selected[key] == choice
+        assert selected == gen.unflatten(gen.flatten(selected))
+        # User overrides may still name equivalent supported policies on all
+        # sites, including slots that the search itself leaves untouched.
+        aliases = ["", "", "l1_l2_last", "nc_l2_first"]
+        for pinned in (aliases, [""] * len(aliases)):
+            override = ConfigGeneration(bound.config_spec, overrides={key: pinned})
+            assert override.unflatten(override.flatten(plain))[key] == pinned
+        source = bound.to_code(selected)
+        assert "_cute_tma_l2_evict_first()" in source
+        assert "_cute_tma_l2_evict_last()" in source
 
 
 def test_a_layout_the_tables_do_not_hold_finds_nothing() -> None:
