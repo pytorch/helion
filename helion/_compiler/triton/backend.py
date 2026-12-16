@@ -2163,10 +2163,11 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
         toward zero, with its last bit set when ``x`` is not that value.
         fp32 has more than two bits beyond either fp8 dtype's, so one
         rounding of that value to the fp8 dtype is the rounding of ``x``.
-        Triton's conversion of an fp32 value is one rounding: a single
-        instruction from compute capability 8.9 on, and below it, where
-        only ``float8_e5m2`` exists, a truncation to fp16 of the value with
-        a sticky bit set."""
+        From Triton 3.9 on, its conversion of an fp32 value is one
+        rounding: a single instruction from compute capability 8.9 on, and
+        below it, where only ``float8_e5m2`` exists, a truncation to fp16 of
+        the value with a sticky bit set.  Earlier releases round twice below
+        capability 9.0 (KNOWN_GAPS.md, fp8-conversions-before-triton-3-9)."""
         nearest = handler._lift(handler._create_cast_expr(x, torch.float32))
         back = handler._lift(handler._create_cast_expr(nearest, torch.float64))
         # The bits of a float count up with its magnitude under either sign.
