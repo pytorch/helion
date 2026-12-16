@@ -581,6 +581,8 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
                 roles.extend(("row_multiplier", "post_multiplier"))
             if "row_placement_slots" in plan:
                 roles.extend(("route_index", "inverse_owner", "other_out"))
+            if "gate_table_idx" in plan:
+                roles.append("gate_table")
             if "window_codes_idx" in plan:
                 # The plane a window program stores its codes in: every CTA
                 # writes it while the others still read the operands.

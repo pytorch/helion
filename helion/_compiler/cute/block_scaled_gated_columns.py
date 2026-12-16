@@ -5,18 +5,28 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 import operator
+from typing import TYPE_CHECKING
 
 import torch
 from torch.fx import Node
 
+from ...language import _tracing_ops
+from ...language import memory_ops
 from ...language import tile_ops
 from ...language import view_ops
 from .block_scaled_config import valid_gate_clamp
 from .block_scaled_provenance import subscript_tile
 
+if TYPE_CHECKING:
+    from ..compile_environment import CompileEnvironment
+
+# One entry per bit pattern of a rounded BF16 panel element.
+BF16_TABLE_SIZE = 1 << 16
+
 # Capability markers: see the note in block_scaled_row_prefix.
 BLOCK_SCALED_PAIRED_COLUMNS_ABI = 1
 BLOCK_SCALED_CLAMPED_PAIRED_COLUMNS_ABI = 1
+BLOCK_SCALED_DENSE_BF16_LOOKUP_ABI = 1
 
 
 @dataclass(frozen=True)
@@ -28,6 +38,7 @@ class GatedColumns:
     # What the store receives: the gate rounded to BF16, or its FP32 product
     # (a consumer that quantizes the gate again needs the unrounded value).
     dtype: torch.dtype = torch.bfloat16
+    table: torch.Tensor | None = None
 
 
 class _Mismatch(Exception):
@@ -69,7 +80,85 @@ def _ordered_bound(value: object, compare: object) -> tuple[Node, float]:
     return x, bound
 
 
-def match_gated_columns(store: Node) -> GatedColumns | None:
+def match_bf16_panel_load(
+    value: object, env: CompileEnvironment
+) -> tuple[torch.Tensor, Node] | None:
+    """An unmasked FP32 table read at the unsigned BF16 encoding of a panel."""
+    aten = torch.ops.aten
+    try:
+        source, indices, mask, eviction = _op(value, memory_ops.load, 4)
+        _same(
+            isinstance(source, Node)
+            and source.target is _tracing_ops._host_tensor
+            and isinstance(indices, (tuple, list))
+            and len(indices) == 1
+            and mask is None
+            and eviction is None
+        )
+        table = source.meta.get("val")
+        _same(
+            isinstance(table, torch.Tensor)
+            and table.ndim == 1
+            and table.dtype == torch.float32
+            and env.keyed_hint(table.shape[0]) == BF16_TABLE_SIZE
+            and env.keyed_hint(table.stride(0)) == 1
+            and env.tensor_input_source(table) is not None
+        )
+        widened, mask_bits = _op(indices[0], aten.bitwise_and.Scalar, 2)
+        _same(type(mask_bits) is int and mask_bits == BF16_TABLE_SIZE - 1)
+        bits, to = _op(widened, torch.ops.prims.convert_element_type.default, 2)
+        _same(to == torch.int32)
+        if isinstance(bits, Node) and bits.target is aten.alias.default:
+            (bits,) = _op(bits, aten.alias.default, 1)
+        view, to = _op(bits, aten.view.dtype, 2)
+        _same(to == torch.int16 and isinstance(view, Node))
+        assert isinstance(table, torch.Tensor) and isinstance(view, Node)
+        return table, view
+    except _Mismatch:
+        return None
+
+
+def _clamped_up(value: object) -> tuple[Node, float]:
+    aten = torch.ops.aten
+    bounded, bias = _op(value, aten.add.Tensor, 2)
+    _same(type(bias) is float and bias == 1.0)
+    lower, hi = _ordered_bound(bounded, aten.lt.Scalar)
+    up, lo = _ordered_bound(lower, aten.gt.Scalar)
+    _same(lo == -hi)
+    return up, hi
+
+
+def _direct_gate_panels(
+    gate: object, y: object
+) -> tuple[object, object, tuple[float, float] | None]:
+    aten = torch.ops.aten
+    x, sig = _op(gate, aten.mul.Tensor, 2)
+    rec, one = _op(sig, aten.mul.Tensor, 2)
+    _same(type(one) is float and one == 1.0)
+    (den,) = _op(rec, aten.reciprocal.default, 1)
+    exponent, one = _op(den, aten.add.Tensor, 2)
+    _same(type(one) is float and one == 1.0)
+    (neg,) = _op(exponent, aten.exp.default, 1)
+    (same_x,) = _op(neg, aten.neg.default, 1)
+    clamp = None
+    if isinstance(x, Node) and x.target is aten.where.self:
+        if same_x is x:
+            alpha = 1.0
+        else:
+            selected_x, alpha = _op(same_x, aten.mul.Tensor, 2)
+            _same(selected_x is x and type(alpha) is float)
+        x, limit = _ordered_bound(x, aten.lt.Scalar)
+        y, hi = _clamped_up(y)
+        _same(hi == limit and valid_gate_clamp((alpha, limit)))
+        clamp = (alpha, limit)
+    else:
+        _same(same_x is x)
+    x, dtype = _op(x, torch.ops.prims.convert_element_type.default, 2)
+    _same(dtype == torch.float32)
+    return x, y, clamp
+
+
+def match_gated_columns(store: Node, env: CompileEnvironment) -> GatedColumns | None:
     """Require two adjacent equal panels and the actual output column coordinates."""
     args = store.args
     if (
@@ -89,39 +178,30 @@ def match_gated_columns(store: Node) -> GatedColumns | None:
         if isinstance(fused, Node) and fused.target is convert:
             fused, dtype = _op(fused, convert, 2)
             _same(dtype == torch.bfloat16)
-        _same(isinstance(fused, Node) and fused.meta["val"].dtype == torch.float32)
+        value = fused.meta.get("val") if isinstance(fused, Node) else None
+        _same(isinstance(value, torch.Tensor) and value.dtype == torch.float32)
         gate, y = _op(fused, aten.mul.Tensor, 2)
-        x, sig = _op(gate, aten.mul.Tensor, 2)
-        rec, one = _op(sig, aten.mul.Tensor, 2)
-        _same(type(one) is float and one == 1.0)
-        (den,) = _op(rec, aten.reciprocal.default, 1)
-        exponent, one = _op(den, aten.add.Tensor, 2)
-        _same(type(one) is float and one == 1.0)
-        (neg,) = _op(exponent, aten.exp.default, 1)
-        (same_x,) = _op(neg, aten.neg.default, 1)
-        clamp = None
-        if isinstance(x, Node) and x.target is aten.where.self:
-            if same_x is x:
-                alpha = 1.0
-            else:
-                selected_x, alpha = _op(same_x, aten.mul.Tensor, 2)
-                _same(selected_x is x and type(alpha) is float)
-            x, limit = _ordered_bound(x, aten.lt.Scalar)
-            bounded_up, bias = _op(y, aten.add.Tensor, 2)
-            _same(type(bias) is float and bias == 1.0)
-            lower, hi = _ordered_bound(bounded_up, aten.lt.Scalar)
-            y, lo = _ordered_bound(lower, aten.gt.Scalar)
-            _same(lo == -limit and hi == limit and valid_gate_clamp((alpha, limit)))
-            clamp = (alpha, limit)
+        table = None
+        if isinstance(gate, Node) and gate.target is memory_ops.load:
+            lookup = match_bf16_panel_load(gate, env)
+            _same(lookup is not None)
+            assert lookup is not None
+            table, x = lookup
+            clamp = None
+            if isinstance(y, Node) and y.target is aten.add.Tensor:
+                y, limit = _clamped_up(y)
+                # The lookup supplies the complete gate factor. Only the
+                # up panel's limit is consumed by this form of the pair.
+                clamp = (1.0, limit)
+                _same(valid_gate_clamp(clamp))
         else:
-            _same(same_x is x)
-        x, x_dtype = _op(x, convert, 2)
+            x, y, clamp = _direct_gate_panels(gate, y)
         y, y_dtype = _op(y, convert, 2)
-        _same(x_dtype == y_dtype == torch.float32)
+        _same(y_dtype == torch.float32)
         panels = match_paired_panels(x, y, row, col)
         _same(panels is not None)
         assert panels is not None
-        return dataclasses.replace(panels, clamp=clamp, dtype=dtype)
+        return dataclasses.replace(panels, clamp=clamp, dtype=dtype, table=table)
     except _Mismatch:
         return None
 

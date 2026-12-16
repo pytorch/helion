@@ -199,6 +199,19 @@ def _emit(plan: dict[str, object], schema: list) -> None:
     emit_block_scaled(HostWrapperContext([], [], plan, None, schema, None, None), plan)
 
 
+def test_dense_table_gate_keeps_the_mxfp8_fp32_store() -> None:
+    args = batched_mxfp8_operands("cpu", "glu8", e=3, m=19, k=128, columns=128)
+    table = torch.empty(65536)
+    kernel = with_index_type(batched_mxfp8)
+    values = kernel.normalize_args(*args, gate_table=table)
+    with cpu_target():
+        bound = cpu_bind(kernel, values)
+        (plan,) = wrapper_plans(bound.to_code(batched_mxfp8_config()))
+    assert plan["gated_columns"] == 8 and "gate_table_idx" in plan
+    assert plan["batch_operand_layouts"]["out"][0] == "torch.float32"
+    assert not bound.config_spec.tcgen05.gated_lane_pairs_available
+
+
 @pytest.mark.parametrize("form", FORMS)
 def test_every_epilogue_reaches_the_batched_consumer(form: str) -> None:
     """One mechanism for both formats: the plan is the NVFP4 batch's with a
@@ -1341,10 +1354,9 @@ _LAYOUT = whole_refusal(
     "(batches, M) row multiplier and a (batches,) batch multiplier"
 )
 _GATE_ARITHMETIC = whole_refusal(
-    "a gated epilogue rounds as the kernel does only under "
-    "cute_exact_division, without fast_math and, where the gate itself is "
-    "stored, into an output of its type: BF16 for the rounded gate, FP32 for "
-    "its product"
+    "a gated epilogue requires fast_math=False. Computed sigmoid gates and "
+    "window programs also require cute_exact_division=True. A dense gate "
+    "store requires BF16 for a rounded gate or FP32 for its unrounded product"
 )
 _ROW_BASE = whole_refusal(
     "the one index of a flat destination is not rows behind a device offset "

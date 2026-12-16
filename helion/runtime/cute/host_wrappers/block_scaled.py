@@ -28,7 +28,7 @@ from ...._compiler.cute.block_scaled_config import nvfp4_stage_bytes
 from ...._compiler.cute.block_scaled_config import paired_direct_tiles
 from ...._compiler.cute.block_scaled_config import valid_gate_clamp
 from ...._compiler.cute.block_scaled_epilogue import validate_pointwise_epilogue_plan
-from ...._compiler.cute.block_scaled_window_program import BF16_TABLE_SIZE
+from ...._compiler.cute.block_scaled_gated_columns import BF16_TABLE_SIZE
 from ...._compiler.cute.block_scaled_window_program import valid_window_program
 from ...._compiler.cute.companion_device import state_bytes
 from ..plan_facts import uses_dedicated_mxfp8_consumer
@@ -259,6 +259,15 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and plan.get("window_codes_idx") != plan.get("out_idx")
     ):
         raise exc.BackendUnsupported("cute", "invalid gate window program")
+    if "gate_table_idx" in plan:
+        if (
+            "gated_columns" not in plan
+            or "row_placement_slots" in plan
+            or program is not None
+            or tables
+        ):
+            raise exc.BackendUnsupported("cute", "invalid paired gate table")
+        tables = (plan["gate_table_idx"],)
     if tables:
         schema = ctx.schema_key
         layout = ("tensor", "torch.float32", 1, (BF16_TABLE_SIZE,), (1,))
@@ -269,7 +278,8 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or schema[index][:5] != layout
             for index in tables
         ):
-            raise exc.BackendUnsupported("cute", "invalid gate window table layout")
+            what = "paired gate" if "gate_table_idx" in plan else "gate window"
+            raise exc.BackendUnsupported("cute", f"invalid {what} table layout")
     # Single-matrix MXFP8 has its own staged TMA epilogue. The direct
     # accumulator ring serves batched and 2-D direct plans across NVFP4, MXFP4,
     # and MXFP8, with C slots that are disjoint or share scale columns at 256.
@@ -823,7 +833,12 @@ def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
             ),
             *(
                 key
-                for key in ("window_codes_idx", "k_prefix_idx", "row_base_idx")
+                for key in (
+                    "gate_table_idx",
+                    "window_codes_idx",
+                    "k_prefix_idx",
+                    "row_base_idx",
+                )
                 if key in plan
             ),
             *(("rhs1_idx", "rhs1_scale_idx") if plan.get("dual_b") is True else ()),

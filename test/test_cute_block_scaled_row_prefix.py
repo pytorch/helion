@@ -1215,6 +1215,18 @@ def test_gated_epilogue_teams_replay(
     )
 
 
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("grain", "lane_pairs", "clamped"), [(4, False, False), (8, True, True)]
+)
+def test_dense_gate_reads_live_table_after_capture(
+    grain: int, lane_pairs: bool, clamped: bool
+) -> None:
+    _check_gated_c_slots(
+        grain, lane_pairs, 1, clamped, accumulators=1, indexed_gate=True
+    )
+
+
 def _check_gated_c_slots(
     grain: int,
     lane_pairs: bool,
@@ -1228,6 +1240,7 @@ def _check_gated_c_slots(
     stages: int = 5,
     reuse: bool | str = False,
     policy: str = "shared",
+    indexed_gate: bool = False,
 ) -> None:
     """``stages`` is the ring of a wide panel (256 columns on two CTAs)."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
@@ -1298,6 +1311,11 @@ def _check_gated_c_slots(
         edges,
         "clamped_glu" if clamped else f"glu{grain}",
     )
+    table = None
+    if indexed_gate:
+        bits = torch.arange(65537, device=device)
+        table = (1 + ((bits ^ (bits >> 8)) % 11)).float()[1:]
+        aa = gated_batched_contraction.normalize_args(*aa, gate_table=table)
     bound = gated_batched_contraction._bind_isolated(aa)
     config = batched_config()
     if exercise_ring:
@@ -1337,6 +1355,7 @@ def _check_gated_c_slots(
     if wide_panel:
         assert (plan["bn"], plan["bk"], plan["stages"]) == (256, 256, stages)
     assert plan["gated_columns"] == grain
+    assert ("gate_table_idx" in plan) is indexed_gate
     assert plan.get("gated_lane_pairs", False) is lane_pairs
     assert plan["cluster_m"] == cluster
     fn = bound.compile_config(config)
@@ -1360,13 +1379,23 @@ def _check_gated_c_slots(
         counts = edges.new_tensor(sizes)
         edges[1:].copy_(counts.cumsum(0))
         bank.fill_(gu)
+        if table is not None:
+            table.neg_()
         graph.replay()
         # Exact integer dot product in canonical (unpaired) column order.
         raw = 16 * torch.bmm((av * left).float(), (bv * scales).float().transpose(1, 2))
         raw = (raw * row[:, :, None]) * post[:, None, None]
-        x, y = raw.to(torch.bfloat16).float().chunk(2, dim=-1)
+        x, y = raw.to(torch.bfloat16).chunk(2, dim=-1)
 
         def activate(x, y):
+            y = y.float()
+            if table is not None:
+                index = x.view(torch.int16).int().bitwise_and(65535)
+                if clamped:
+                    hi = torch.full_like(y, 4.75)
+                    y = torch.fmin(torch.fmax(y, -hi), hi) + 1.0
+                return (table[index] * y).to(torch.bfloat16)
+            x = x.float()
             arg = x
             if clamped:
                 hi = torch.full_like(x, 4.75)
@@ -1378,7 +1407,7 @@ def _check_gated_c_slots(
         ref = activate(x, y)
         if sizes[0]:
             xx, yy = raw.chunk(2, dim=-1)
-            unrounded = activate(xx, yy)
+            unrounded = activate(x if table is not None else xx, yy)
             assert (ref != unrounded).any() and (ref != 0).any()
         live = torch.arange(m, device=device)[None, :] < counts[:, None]
         assert torch.equal(

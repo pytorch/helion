@@ -423,6 +423,27 @@ def test_an_fp32_gate_off_16_bytes_is_stored_by_element() -> None:
     _matches_its_reference("glu8", _SHAPE, {}, shifted=True)
 
 
+def test_dense_table_gate_preserves_its_fp32_product() -> None:
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family native block scaling required")
+    args, product = _operands("glu8", {"e": 3, "m": 19, "k": 128, "columns": 128})
+    out, edges = args[4], args[5]
+    edges.copy_(edges.new_tensor([0, 19, 19, 26]))
+    live = torch.arange(19, device=DEVICE)[None, :] < edges.diff()[:, None]
+    factor = 1.0 + 2**-10
+    table = torch.full((65536,), factor, device=DEVICE)
+    kernel = with_index_type(batched_mxfp8)
+    values = kernel.normalize_args(*args, gate_table=table)
+    compiled = kernel.bind(values).compile_config(batched_mxfp8_config())
+    _fill(out)
+    compiled(*values)
+    up = product.to(torch.bfloat16).unflatten(-1, (-1, 2, 8))[..., 1, :].flatten(2)
+    expected = up.float() * factor
+    assert out.dtype == torch.float32
+    assert (expected[live] != expected[live].bfloat16().float()).any()
+    assert torch.equal(out[live], expected[live]) and _untouched(out)[~live].all()
+
+
 def test_window_tables_read_live_values_during_graph_replay() -> None:
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100-family native block scaling required")
