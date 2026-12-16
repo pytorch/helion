@@ -19,8 +19,8 @@ and 8 respectively.
 The clamped NVFP4 G8 W13 has a 128-token-per-rank binding.
 The BF16 clamped SwiGLU training projection also has a binding for a
 compact gather table with one pointer per received row.
-A measured five-stage schedule serves the canonical MXFP8 W13 projection
-at 128 tokens per rank.
+For inference, GB300 measurements selected five stages for canonical
+MXFP8 W13 at 128 tokens per rank and for peer W2 at 8 tokens per rank.
 For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
 improved the projection and the full step. One additional binding uses five
 stages for the W2 projection into peer slots at 16 tokens per rank and 256 features.
