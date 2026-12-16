@@ -97,6 +97,7 @@ from .compiler_refinement import MAX_REFINEMENT_TRIALS
 from .compiler_refinement import compiler_refinement_candidates
 from .compiler_refinement import compiler_refinement_policy
 from .compiler_refinement import same_refinement_value
+from .config_model.features import kernel_features
 from .effort_profile import get_effort_profile
 from .handoff import _active_handoff
 from .handoff import _HandoffStop
@@ -128,6 +129,8 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from .._compiler.backend import Backend
+    from .._compiler.compile_environment import CompileEnvironment
+    from .._compiler.host_function import HostFunction
     from ..runtime.config import Config
     from ..runtime.settings import Settings
     from ..runtime.structural_policy import StructuralPolicy
@@ -1048,6 +1051,7 @@ class BaseSearch(BaseAutotuner):
             settings=metadata_settings,
             _device_ir=getattr(host_function, "_device_ir", None),
             cute_structural_policy=bound_structural_policy(self.kernel),
+            kernel_features=self._logged_kernel_features(host_function),
         )
         provider_cls = (
             MultiShapeBenchmarkProvider
@@ -1073,6 +1077,48 @@ class BaseSearch(BaseAutotuner):
             )
         self.benchmark_provider.set_config_roles(self._search_config_roles())
         self.benchmark_provider.set_budget_exceeded_fn(self._autotune_budget_exceeded)
+
+    def _logged_kernel_features(
+        self, host_function: HostFunction | None
+    ) -> dict[str, object] | None:
+        """The kernel's features (``config_model.features.kernel_features``)
+        for the dataset record of a logged search (``autotune_log`` with
+        ``autotune_log_details``), with the layout of its tensor arguments
+        (``inputs``), from which they can be recomputed; None when nothing
+        records them, for a search between the user's pinned configs or over
+        several shapes, and when they cannot be computed: the record is a by-product of the
+        search, which must not fail for it."""
+        if (
+            not (self.settings.autotune_log and self.settings.autotune_log_details)
+            or host_function is None
+            or host_function._device_ir is None
+            or self._is_restricted_search()
+            or isinstance(self.args, _MultiShapeAutotuneArgs)
+        ):
+            return None
+        env = cast("CompileEnvironment", self.kernel.env)
+        try:
+            with env:
+                features = kernel_features(host_function._device_ir, env)
+        except Exception:
+            self.log.warning(
+                "Could not compute the kernel features; the search's log "
+                "record goes without them (autotuning continues normally)",
+                exc_info=True,
+            )
+            return None
+        features["inputs"] = [
+            {
+                "shape": list(arg.shape),
+                "stride": list(arg.stride()),
+                "storage_offset": arg.storage_offset(),
+                "dtype": str(arg.dtype),
+            }
+            if isinstance(arg, torch.Tensor)
+            else None
+            for arg in self.args
+        ]
+        return features
 
     def _is_restricted_search(self) -> bool:
         """Whether the search space is the user's pinned configs.

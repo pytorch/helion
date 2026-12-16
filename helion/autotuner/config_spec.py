@@ -4606,6 +4606,18 @@ class ConfigSpec:
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
         return self._flat_fields_with_flash_family()
 
+    def per_axis_fields(self) -> dict[str, BlockIdSequence[Any]]:
+        """The config keys whose value is a list with an entry per item of a
+        ``BlockIdSequence`` (``block_sizes``, ``reduction_loops``, a
+        backend's per-axis lists), each with its sequence, in flat order:
+        entry ``i`` of the key's list configures the blocks of
+        ``sequence[i].block_ids``."""
+        return {
+            key: field
+            for key, field in self._flat_fields().items()
+            if isinstance(field, BlockIdSequence)
+        }
+
     def _flat_fields_with_flash_family(
         self,
         _flash_pipeline_family_override: str | None = None,

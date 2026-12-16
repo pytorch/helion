@@ -171,6 +171,11 @@ class KernelMetadata:
         default=None, repr=False, compare=False, hash=False
     )
     cute_structural_policy: StructuralPolicy | None = None
+    # The kernel's ``config_model.features.kernel_features``, which a config
+    # model trains on; derived, so not part of the identity either.
+    kernel_features: dict[str, object] | None = dataclasses.field(
+        default=None, repr=False, compare=False, hash=False
+    )
 
     @functools.cached_property
     def run_id(self) -> str:
@@ -199,6 +204,8 @@ class KernelMetadata:
         }
         if self.cute_structural_policy is not None:
             result["cute_structural_policy"] = self.cute_structural_policy.to_dict()
+        if self.kernel_features is not None:
+            result["kernel_features"] = self.kernel_features
         return result
 
     @functools.cached_property
