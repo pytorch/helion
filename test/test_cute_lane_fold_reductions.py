@@ -31,7 +31,10 @@ from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
+from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfRefEager
+from helion._testing.cluster_split_kernels import copy_then_tile_sums
+from helion._testing.cluster_split_kernels import squared_tile_sums
 from helion._testing.cute_batch_norm import BATCH_NORM_LANES_CONFIG
 from helion._testing.cute_batch_norm import batch_norm_inputs
 from helion._testing.cute_batch_norm import batch_norm_reference
@@ -40,20 +43,6 @@ from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 REDUCE = "_cute_grouped_reduce_shared_two_stage("
-
-
-def squared_tile_sums(x: torch.Tensor) -> torch.Tensor:
-    """``acc += sum(tile) ** 2``: squares per-lane partials unless the tile
-    is reduced whole."""
-    m, n = x.size()
-    out = torch.empty([m], dtype=torch.float32, device=x.device)
-    for tile_m in hl.tile(m):
-        acc = hl.zeros([tile_m], dtype=torch.float32)
-        for tile_n in hl.tile(n):
-            s = torch.sum(x[tile_m, tile_n].to(torch.float32), dim=-1)
-            acc = acc + s * s
-        out[tile_m] = acc
-    return out
 
 
 def online_softmax_rows(x: torch.Tensor) -> torch.Tensor:
@@ -1031,6 +1020,54 @@ class TestCuteLaneFoldReductionsCuda(TestCase):
         )
         self.assertIn("cute.arch.warp_reduction_max(", code)
         self.assertIn("_pair_root", code)
+
+    @skipIfRefEager("per-config lane counts and generated code")
+    @skipIfCudaCapabilityLessThan((9, 0))
+    def test_cluster_split_sums_match_or_are_refused(self) -> None:
+        """One tile of a row divided over a cluster of two CTAs
+        (``cute_cluster_n``) in 16-wide packets: with two warps per CTA the
+        sum crosses the cluster in one exchange.  With one warp per CTA
+        there is no exchange to take, and the config is refused: its direct
+        warp reduce used to square the sum of one CTA's 1024 columns
+        (test_cute_lane_cluster_split.py reads the source)."""
+        x = torch.randn(8, 2048, device=DEVICE, dtype=torch.bfloat16)
+        kernel = helion.kernel(squared_tile_sums, backend="cute", static_shapes=True)
+        code, out = code_and_output(
+            kernel, (x,), **_config(2048, 64, 16, cute_cluster_n=2).config
+        )
+        self.assertEqual(code.count("_cute_grouped_reduce_cluster("), 1)
+        torch.testing.assert_close(out, x.float().sum(-1) ** 2, rtol=1e-3, atol=1e-2)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "cross-warp reduce group"):
+            code_and_output(
+                kernel, (x,), **_config(2048, 32, 16, cute_cluster_n=2).config
+            )
+
+    @skipIfRefEager("per-config lane counts and generated code")
+    @skipIfCudaCapabilityLessThan((9, 0))
+    def test_sums_in_a_loop_beside_a_cluster_split_loop_match(self) -> None:
+        """A copy loop over bn that a cluster of two CTAs splits, then
+        ``sum(x[tile_m, tile_n])`` in a loop over bn and bk, one tile of
+        each on one warp.  That loop is another strategy's and is not split,
+        so its direct warp reduce adds the whole row in every CTA.  It read
+        the split through the lane context the loops share and added one
+        CTA's 512 columns (test_cute_lane_cluster_split.py reads the
+        source)."""
+        x = torch.randint(-4, 5, (8, 1024), device=DEVICE).float()
+        z = torch.randn(8, 8, device=DEVICE)
+        code, (out, x_copy, z_copy) = code_and_output(
+            helion.kernel(copy_then_tile_sums, backend="cute", static_shapes=True),
+            (x, z),
+            block_sizes=[1024, 8, 1],
+            num_threads=[32, 1, 1],
+            cute_vector_widths=[4, 1, 1],
+            cute_lane_layouts=["strided", "blocked", "blocked"],
+            cute_cluster_n=2,
+        )
+        self.assertIn("_helion_cute_cluster_shape = (1, 2, 1)", code)
+        self.assertIn("cute.arch.warp_reduction_sum(", code)
+        torch.testing.assert_close(out, x.sum(-1), atol=0, rtol=0)
+        torch.testing.assert_close(x_copy, x, atol=0, rtol=0)
+        torch.testing.assert_close(z_copy, z, atol=0, rtol=0)
 
     @skipIfRefEager("per-config lane counts and generated code")
     def test_two_pass_softmax_register_cache_matches(self) -> None:
