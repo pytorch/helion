@@ -8944,6 +8944,78 @@ these labelled lines.
   `test_new_axis_store_through_a_tile_twice_in_blocks_of_128`, an expected
   failure under `pallas-interpret` and skipped on a TPU.
 
+## pallas-output-block-revisited-after-other-blocks
+
+- Area: Pallas backend, the BlockSpec of a tensor that the kernel writes
+  (`PallasBackend._compute_block_spec_info` in
+  `helion/_compiler/pallas/backend.py`; `_pallas_build_block_specs` and
+  `_pallas_shared_output_plan` in `helion/runtime/pallas/launcher.py`)
+  whose block index ignores a grid dim of more than one step behind which
+  a faster grid dim moves the block, so that the grid comes back to a
+  block after it ran other blocks. Dims indexed by a scalar that the
+  kernel computes from a tile's begin are left whole, which makes such a
+  block. An output the kernel allocates and a tensor it is given alike.
+  Measured under `pallas-interpret`, and in CI on a TPU v7x.
+- What is wrong: a wrong result without an error.
+
+  ```python
+  for tile_bh, tile_m in hl.tile([batch * heads, rows], block_size=[1, None]):
+      b = tile_bh.begin // heads
+      h = tile_bh.begin % heads
+      out[b, h, tile_m, :] = x[tile_bh.begin, tile_m, :]
+  ```
+
+  With `x` of (8, 256, 128), `out` of (2, 4, 256, 128) and a block size
+  of 64, `out` is blocked by the row tile alone (`_block_spec_info`
+  `((None, None, 64, None), (None, None, 1, None))`) and the grid (8, 4)
+  runs the row tile fastest. Each program writes back its whole block,
+  the 64 rows of every head, so the rows of the other heads get what the
+  buffer held: 14 of the 32 (head, 64-row) tiles are wrong, rows 0 to 127
+  of heads 0 to 6, on upstream main at fd96941c2. The same with `out`
+  given to the kernel (an in-place output). Right: the same kernel with
+  the row tile slowest (`loop_orders=[[1, 0]]`, or the tile written
+  `hl.tile([rows, batch * heads], block_size=[None, 1])`), where
+  consecutive programs share a block that no program comes back to; and
+  a kernel whose every program writes its whole block
+  (`out[:, :, tile_m, :] = x4[:, :, tile_m, :] + 1.0` under the first
+  grid), which comes back to each block and rewrites it whole. In CI a
+  TPU v7x (the job test-tpu-py3.12-pytorch-nightly-pallas-tpu) ran the
+  root form of examples/fp8_attention.py, which stores
+  `out[b, h, tile_m, :]` under
+  `hl.tile([batch_heads, seq_len], block_size=[1, None])`, and failed
+  test_fp8_attention with 3676 of 131072 elements outside its tolerance.
+  JAX's TPU interpreter (`pltpu.InterpretParams`) refuses such an output
+  block as one that the grid revisits.
+
+  In the suite, under `pallas-interpret` (`test/test_pallas*.py` and
+  `test/test_examples.py`), two kernels have such an output.
+  `helion_flex_attention_kernel` stores its (B, H, M) `lse` one head per
+  grid step in a block of every head (`((1, None, 128), (0, None, 2))`
+  under the grid (2, 4, 2)): test_flex_attention and
+  test_flex_attention_block_mask, which check the attention output, pass,
+  and test_flex_attention_block_mask_lse, which checks the `lse`, is an
+  expected failure on Pallas for this reason. The `out` of
+  `helion_mamba2_chunk_scan_kernel` is blocked by the batch alone under
+  the grid (8, 1, 1, 2, 4), and test_mamba2_chunk_scan passes there.
+- Since: on `main` when this entry was added.
+- Why deferred: the launcher sees the BlockSpec, not what each program
+  stores. A refusal from the BlockSpec alone would refuse the kernel that
+  rewrites its whole block, which is right today, and the launches of
+  the three tests above that pass; telling them apart takes an analysis
+  in the compiler of each output's stores (their subscripts on the dims
+  the block leaves whole, under the kernel's control flow). Making the layout right instead (running the grid dims
+  that a block ignores fastest, blocking the dims of the scalar index by
+  one through a decomposition of the tile's begin, which the `lse` cannot
+  take since a block of one head is not a TPU block of its dims, or
+  aliasing the output to an input so that a block the grid comes back to
+  is read again) changes the grid order, the BlockSpecs or the launch of
+  kernels that compile today, and their VMEM use and timing on a TPU,
+  where alone it can be judged.
+- Pinned by: test/test_examples.py::TestExamples::test_flex_attention_block_mask_lse,
+  an expected failure on Pallas. examples/fp8_attention.py keeps its loop
+  form on the Pallas backend (`_fp8_attention_kernel_pallas`), whose
+  output is one block that no program leaves.
+
 ## pallas-root-grid-program-takes-block-p
 
 - Area: Pallas backend, a root `hl.grid` with a begin or a step whose
