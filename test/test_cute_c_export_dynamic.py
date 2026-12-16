@@ -32,6 +32,7 @@ from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
 from helion.experimental import cute_export
 from helion.experimental.cute_export import CuteKernelRange
+from helion.experimental.cute_export import CuteKernelTensor
 import helion.language as hl
 from helion.runtime.cute import _c_export_dynamic
 
@@ -56,7 +57,8 @@ def _run_c(text: str, m: int) -> int:
 
 def test_c_expressions_compute_the_launch_values() -> None:
     """PyTorch's C++ printer with the launcher's spellings computes each
-    launch value; what the base would print with a c10 or ATen function, a
+    launch value, a positive integer power as a product of its base, kept
+    together; what the base would print with a c10 or ATen function, another
     power, or a non-integer is refused."""
     m = sympy.Symbol("s0", integer=True, positive=True)
     for expr in (
@@ -70,6 +72,9 @@ def test_c_expressions_compute_the_launch_values() -> None:
         sympy.Max(m, 3, FloorDiv(m, 2)),
         2 * m * FloorDiv(m, 16),
         FloorDiv(-m, 3) + 5,
+        32 * m**2,
+        (m + 1) ** 2,
+        3 * (2 * m - 1) ** 3,
     ):
         text = _c_export_dynamic.c_expression(expr, m)
         assert "c10::" not in text and "std::" not in text and "L" not in text
@@ -81,7 +86,13 @@ def test_c_expressions_compute_the_launch_values() -> None:
     assert text == "helion_cute_floor_div(INT64_C(15) + m, INT64_C(16))"
     old = "helion_cute_floor_div((INT64_C(15) + m), INT64_C(16))"
     assert all(_run_c(text, v) == _run_c(old, v) for v in range(2, 300))
-    for refused in (sympy.sqrt(m), m**2, m / 2, sympy.Mod(m, 4), m + sympy.Symbol("n")):
+    for refused in (
+        sympy.sqrt(m),
+        m ** sympy.Integer(-1),
+        m / 2,
+        sympy.Mod(m, 4),
+        m + sympy.Symbol("n"),
+    ):
         with pytest.raises(NotImplementedError, match="in C"):
             _c_export_dynamic.c_expression(refused, m)
 
@@ -165,6 +176,39 @@ def test_a_launch_fits_over_every_m_of_its_range() -> None:
         _c_export_dynamic._launch_fits(
             (sympy.Symbol("n", integer=True), one, one), (), [], m, 2, 100, None
         )
+    # A stride of M is checked as C computes it, every intermediate in int64:
+    # FloorDiv(2**61 * M, 2**61 - 1) is M on [2, 4096], but its product
+    # overflows from M = 4; and a nested division whose inner divisor
+    # reaches 0 stops the range before it, innermost first.
+    overflowing = FloorDiv(2**61 * m, 2**61 - 1)
+    singleton = [((1, None), (overflowing, 1), torch.float32)]
+    assert (
+        _c_export_dynamic._largest_served(
+            2,
+            4096,
+            lambda top: _c_export_dynamic._launch_fits(
+                (one, one, one), (), singleton, m, 2, top, None
+            ),
+        )
+        == 3
+    )
+    nested = (FloorDiv(100, FloorDiv(1000, 100 - m)),)
+    assert _c_export_dynamic._largest_served(2, 200, fits(later, nested)) == 99
+    # A sum whose terms fit but whose partial result (as C adds them, in an
+    # order of the printer's) may not, and a constant past int64.
+    partial = (sympy.Integer(2**63 - 2) + m - 2 * FloorDiv(m, 2) ** 2,)
+    assert not _c_export_dynamic._launch_fits(
+        (one, one, one), partial, [], m, 2, 3, None
+    )
+    assert not _c_export_dynamic._launch_fits(
+        (one, one, one), (sympy.Integer(2**63),), [], m, 2, 3, None
+    )
+    # A product whose value is 0 (a factor FloorDiv(M, 4) on M < 4) after a
+    # partial product that overflows.
+    zeroed = (2**62 * m * FloorDiv(m, 4),)
+    assert not _c_export_dynamic._launch_fits(
+        (one, one, one), zeroed, [], m, 2, 3, None
+    )
 
 
 def test_symbolic_arguments_hold_one_symbol() -> None:
@@ -212,6 +256,124 @@ def test_symbolic_arguments_hold_one_symbol() -> None:
         doubled = torch.cat([fake, fake])
     with pytest.raises(NotImplementedError, match="runtime size or static"):
         _c_export_dynamic._single_symbol((fake, doubled))
+
+
+def test_symbolic_arguments_keep_a_dense_layout_over_m() -> None:
+    """A dense example with a dimension that holds M keeps its dense layout:
+    its strides are its symbolic shape's in the example's stride order. A
+    non-dense example keeps its strides, and so does a dense one without M."""
+    M = Dim("M", min=2, max=4096)
+    heads = torch.empty(4, 40, 16)
+    transposed = torch.empty(4, 16, 40).transpose(1, 2)  # dense, M innermost
+    sliced = torch.empty(4, 40, 32)[:, :, :16]  # not dense
+    fixed = torch.empty(4, 16)
+    empty = torch.empty(4, 40, 0)  # an empty dimension counts as one
+    square = torch.empty(2, 40, 40)  # M twice: M * M
+    fh, ft, fs, ff, fe, fq = cute_export.symbolic_arguments(
+        (heads, transposed, sliced, fixed, empty, square),
+        ({1: M}, {1: M}, {1: M}, None, {1: M}, {1: M, 2: M}),
+    )
+    symbol, _ = _c_export_dynamic._single_symbol((fh,))
+
+    def strides(tensor: torch.Tensor) -> list[sympy.Expr]:
+        return [_c_export_dynamic._expr(s) for s in tensor.stride()]
+
+    assert strides(fh) == [16 * symbol, 16, 1]
+    assert strides(ft) == [16 * symbol, 1, symbol]
+    assert fs.stride() == (1280, 32, 1) and ff.stride() == (16, 1)
+    assert strides(fe) == [symbol, 1, 1]
+    assert strides(fq) == [symbol**2, symbol, 1]
+    assert [
+        _run_c(text, 3)
+        for text in (_c_export_dynamic.c_expression(s, symbol) for s in strides(fq))
+    ] == [9, 3, 1]
+
+
+def test_a_tensor_with_strides_of_m_gives_them_as_c() -> None:
+    """A tensor's strides that are expressions of M come as C on int64_t m
+    (stride_c) and as values at an M (stride_at); static strides are
+    constants, as for an export of fixed shapes."""
+    m = sympy.Symbol("s0", integer=True, positive=True)
+    strides = (16 * m, sympy.Integer(16), sympy.Integer(1))
+    tensor = CuteKernelTensor(
+        0,
+        torch.float32,
+        (4, None, 16),
+        (None, 16, 1),
+        _stride=strides,
+        _symbol=m,
+        _stride_c=tuple(_c_export_dynamic.c_expression(s, m) for s in strides),
+    )
+    assert tensor.stride_at(100) == (1600, 16, 1)
+    assert [_run_c(text, 100) for text in tensor.stride_c] == [1600, 16, 1]
+    fixed = CuteKernelTensor(0, torch.float32, (4, 8), (8, 1))
+    assert fixed.stride_c == ("INT64_C(8)", "INT64_C(1)")
+    assert fixed.stride_at(None) == (8, 1)
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=False)
+def _heads(q: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(q)
+    for tile_h, tile_m, tile_d in hl.tile(q.size()):
+        out[tile_h, tile_m, tile_d] = q[tile_h, tile_m, tile_d] * 2.0 + 1.0
+    return out
+
+
+def test_strides_of_m_that_are_not_dense_are_refused(tmp_path: Path) -> None:
+    """Strides of M are taken in a dense layout over M alone, products of
+    sizes that hold at every M as the export checks them: padded rows, and a
+    stride with a division, are refused."""
+    shape_env = ShapeEnv()
+    symbol = shape_env.create_symbol(
+        100, ConstantSource("m"), dynamic_dim=DimDynamic.DYNAMIC
+    )
+    shape_env.constrain_symbol_range(symbol, compiler_min=2, compiler_max=4096)
+    m = shape_env.create_symintnode(symbol, hint=100)
+    with FakeTensorMode(shape_env=shape_env):
+        padded = torch.empty_strided((4, m, 32), (32 * m + 32, 32, 1))
+        divided = torch.empty_strided((m,), (1 + torch.sym_min(64, 100 // (m - 2)),))
+    for q in (padded, divided):
+        with pytest.raises(NotImplementedError, match="dense layout"):
+            cute_export.export_cute_kernel_to_c(_heads, (q,), None, tmp_path, "heads")
+
+
+def test_a_dense_layout_over_m_has_its_strides_of_m_everywhere() -> None:
+    """A stride of M on a dimension of one element must be the dense one too
+    (a binding infers it from the sizes then); a static one there is free."""
+    m = sympy.Symbol("s0", integer=True, positive=True)
+    dense = _c_export_dynamic._dense_over_m
+    one, sixteen = sympy.Integer(1), sympy.Integer(16)
+    assert dense((one, m), (m, one), m)
+    assert dense((one, m), (sympy.Integer(7), one), m)
+    assert not dense((one, m), (7 * m, one), m)
+    assert dense(
+        (sympy.Integer(4), sympy.Integer(0), m, sixteen),
+        (16 * m, sixteen, sixteen, one),
+        m,
+    )
+    assert not dense((m,), (1 + FloorDiv(100, 2**20 - m),), m)
+
+
+def test_a_stride_of_another_size_is_refused(tmp_path: Path) -> None:
+    """A stride that depends on a size other than M is refused, as a size
+    other than M is."""
+    shape_env = ShapeEnv()
+    m = shape_env.create_symintnode(
+        shape_env.create_symbol(
+            100, ConstantSource("m"), dynamic_dim=DimDynamic.DYNAMIC
+        ),
+        hint=100,
+    )
+    k = shape_env.create_symintnode(
+        shape_env.create_symbol(
+            80, ConstantSource("k"), dynamic_dim=DimDynamic.DYNAMIC
+        ),
+        hint=80,
+    )
+    with FakeTensorMode(shape_env=shape_env):
+        q = torch.empty_strided((4, m, 16), (k * 16, 16, 1))
+    with pytest.raises(NotImplementedError, match="one runtime size"):
+        cute_export.export_cute_kernel_to_c(_heads, (q,), None, tmp_path, "heads")
 
 
 @helion.kernel(backend="cute", autotune_effort="none", static_shapes=False)
@@ -306,6 +468,87 @@ def test_a_dynamic_kernel_dispatches_its_ranges_by_m(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="layout or alignment"):
         export.launch(
             a, bias, torch.empty(1000, 64, device=DEVICE).t().contiguous().t()
+        )
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_dense_layout_over_m_exports_with_strides_of_m(tmp_path: Path) -> None:
+    """A contiguous [H, M, D] input and its empty_like output export by
+    ranges of M with their head stride M * D: the layouts are taken at run
+    time, a call runs at every M, and a call whose strides differ from the
+    ones at its M is refused."""
+    q = torch.randn(4, 100, 32, device=DEVICE)
+    args = cute_export.symbolic_arguments((q,), ({1: Dim("M", min=2, max=4096)},))
+    export = cute_export.export_cute_kernel_to_c(
+        _heads, args, helion.Config(block_sizes=[1, 16, 32]), tmp_path, "heads"
+    )
+    assert [(t.index, t.shape, t.stride) for t in export.tensors] == [
+        (0, (4, None, 32), (None, 32, 1)),
+        (1, (4, None, 32), (None, 32, 1)),
+    ]
+    for tensor in export.tensors:
+        assert tensor.stride_at(100) == (3200, 32, 1)
+        assert [_run_c(text, 7) for text in tensor.stride_c] == [224, 32, 1]
+    assert all(t.runtime_layout for t in export.launches[0].tensors)
+    for m in (2, 17, 100, 300, 4096):
+        a = torch.randn(4, m, 32, device=DEVICE)
+        out = torch.empty_like(a)
+        export.launch(a, out)
+        torch.testing.assert_close(out, a * 2.0 + 1.0)
+    # The same sizes in another (dense) layout: its strides differ.
+    other = torch.randn(50, 4, 32, device=DEVICE).transpose(0, 1)
+    for call in (export.check, export.launch):
+        with pytest.raises(ValueError, match="layout or alignment"):
+            call(other, torch.empty_like(a[:, :50]))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_launch_that_fixes_m_at_the_example_is_refused(tmp_path: Path) -> None:
+    """An argument whose sizes hold M with strides fixed at the example's M
+    (a contiguous [H, M, D]'s head stride M0 * D, which symbolic_arguments no
+    longer gives): its canonical-layout fact holds at the example's M alone
+    (the input is canonical there, not provably at every M), so the export
+    refuses it before empty_like of it, fixing M there (a guard
+    M * D == M0 * D), would make the launch static."""
+    shape_env = ShapeEnv()
+    symbol = shape_env.create_symbol(
+        100, ConstantSource("m"), dynamic_dim=DimDynamic.DYNAMIC
+    )
+    shape_env.constrain_symbol_range(symbol, compiler_min=2, compiler_max=4096)
+    m = shape_env.create_symintnode(symbol, hint=100)
+    with FakeTensorMode(shape_env=shape_env):
+        q = torch.empty_strided((4, m, 32), (3200, 32, 1), device=DEVICE)
+    with pytest.raises(NotImplementedError, match="cannot preserve"):
+        cute_export.export_cute_kernel_to_c(
+            _heads, (q,), helion.Config(block_sizes=[1, 16, 32]), tmp_path, "heads"
+        )
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=False)
+def _specialized_head_stride(q: torch.Tensor) -> torch.Tensor:
+    hl.specialize(q.stride(0))
+    out = torch.empty_like(q)
+    for tile_h, tile_m, tile_d in hl.tile(q.size()):
+        out[tile_h, tile_m, tile_d] = q[tile_h, tile_m, tile_d] * 2.0
+    return out
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_binding_that_bakes_a_stride_of_m_is_refused(tmp_path: Path) -> None:
+    """hl.specialize of a contiguous [H, M, D]'s head stride M * D bakes the
+    stride at the example's M: the export refuses it."""
+    q = torch.randn(4, 100, 32, device=DEVICE)
+    args = cute_export.symbolic_arguments((q,), ({1: Dim("M", min=2, max=4096)},))
+    with pytest.raises(NotImplementedError, match="cannot bake a stride that varies"):
+        cute_export.export_cute_kernel_to_c(
+            _specialized_head_stride,
+            args,
+            helion.Config(block_sizes=[1, 16, 32]),
+            tmp_path,
+            "baked",
         )
 
 

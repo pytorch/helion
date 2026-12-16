@@ -4,10 +4,11 @@
 of fixed shapes as one launch.  Given symbolic arguments, it exports here
 (``_export_kernel_by_ranges``) a kernel defined with ``static_shapes=False``
 whose only size that varies from call to call is one tensor dimension M (the
-rows of a prefill's activations, for example), every other size and every
-stride fixed: one compiled launch per config, each config serving a range of
-M (the configs a kernel's best tile depends on M for), behind a dispatch that
-picks the range by M.
+rows of a prefill's activations, for example), every other size fixed and
+every stride fixed or an expression of M (a dense layout over a dimension that
+holds M, such as a contiguous ``[H, M, D]``'s): one compiled launch per config,
+each config serving a range of M (the configs a kernel's best tile depends on M
+for), behind a dispatch that picks the range by M.
 
 1. The kernel is bound once, to real tensors at an M of the program, and each
    config's host code is generated for every M at once
@@ -45,9 +46,12 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.source import ConstantSource
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
 from torch._guards import detect_fake_mode
+from torch._prims_common import is_non_overlapping_and_dense_or_false
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._pytree import tree_leaves
@@ -67,10 +71,12 @@ from ._c_export import CuteKernelRange
 from ._c_export import CuteKernelTensor
 from ._c_export import CuteLaunch
 from ._c_export import _apart_sources
+from ._c_export import _assume_disjoint
 from ._c_export import _export_c
 from ._c_export import _input_alignments
 from ._c_export import _leaf_alignment
 from ._c_export import _record_launches
+from ._c_export import _source_value
 from ._c_export import _strided_example
 from ._c_export import _with_apart
 from .arg_signature import pointer_alignment
@@ -82,6 +88,7 @@ if TYPE_CHECKING:
 
     from torch._guards import Source
 
+    from ..._compiler.compile_environment import RuntimeInputSpecialization
     from ..kernel import BoundKernel
     from ..kernel import Kernel
 
@@ -143,6 +150,16 @@ class _LaunchValuePrinter(CppPrinter):
         a, b = expr.args
         return f"helion_cute_floor_div({self.doprint(a)}, {self.doprint(b)})"
 
+    def _print_Pow(self, expr: sympy.Expr) -> str:
+        # A positive integer power (a dense layout over two dimensions that
+        # hold M has M * M), as a product of the base, parenthesized unless
+        # it is M or an integer: (m + 1)**2 is (m + 1) * (m + 1).
+        base, exponent = expr.args
+        factor = self.doprint(base)
+        if not (base.is_Symbol or base.is_Integer):
+            factor = f"({factor})"
+        return "(" + " * ".join([factor] * int(cast("int", exponent))) + ")"
+
     def _print_min_max(self, expr: sympy.Expr, name: Literal["min", "max"]) -> str:
         values = [self.doprint(arg) for arg in expr.args]
         text = values[0]
@@ -152,7 +169,8 @@ class _LaunchValuePrinter(CppPrinter):
 
 
 # What ``c_expression`` prints besides the runtime size: integer sums,
-# products, floor divisions, maxima and minima.
+# products, floor divisions, maxima and minima (and positive integer powers,
+# ``check``).
 _C_EXPRESSION_TYPES = (
     sympy.Integer,
     sympy.Add,
@@ -167,17 +185,23 @@ _C_EXPRESSION_TYPES = (
 
 def c_expression(expr: sympy.Expr, symbol: sympy.Symbol) -> str:
     """``expr``, an integer expression of the runtime size ``symbol``, as C++
-    on ``int64_t m``: sums, products, ``//`` (floor division, which ceiling
-    division is written in), ``max`` and ``min``, printed by PyTorch's C++
-    printer (``torch.utils._sympy.printers.CppPrinter``) with the launcher's
+    on ``int64_t m``: sums, products, positive integer powers, ``//`` (floor
+    division, which ceiling division is written in), ``max`` and ``min``,
+    printed by PyTorch's C++ printer
+    (``torch.utils._sympy.printers.CppPrinter``) with the launcher's
     spellings (``_LaunchValuePrinter``).  NotImplementedError for anything
-    else: what the base would print with a c10 or ATen function, a power, or
-    a non-integer."""
+    else: what the base would print with a c10 or ATen function, another
+    power, or a non-integer."""
 
     def check(e: sympy.Basic) -> None:
         if e == symbol:
             return
-        if not isinstance(e, _C_EXPRESSION_TYPES):
+        power = (
+            isinstance(e, sympy.Pow)
+            and isinstance(e.args[1], sympy.Integer)
+            and int(e.args[1]) > 0
+        )
+        if not power and not isinstance(e, _C_EXPRESSION_TYPES):
             raise NotImplementedError(
                 f"The dynamic C export cannot compute the launch value {expr} in C"
             )
@@ -195,8 +219,11 @@ def symbolic_arguments(
     dimensions are one runtime size M, with the examples' size as its hint:
     the arguments
     :func:`~helion.experimental.cute_export.export_cute_kernel_to_c` exports by
-    ranges of M, for a program that has no fake tensors of its own.  Every
-    stride stays the example's.
+    ranges of M, for a program that has no fake tensors of its own.  An
+    example that is non-overlapping and dense and has a dimension that holds
+    M keeps its dense layout over M: its strides are those of its symbolic
+    shape in the example's stride order, so a contiguous ``[H, M, D]`` gets
+    ``(M * D, D, 1)``.  Every other example keeps its strides.
 
     ``dynamic_shapes`` is in the format ``torch.export.export`` takes, one
     entry per argument: None (a static tensor, or not a tensor), or for a
@@ -209,8 +236,6 @@ def symbolic_arguments(
     ValueError: more than one ``Dim``, a derived one (``2 * M``), the hints
     ``Dim.AUTO``, ``Dim.STATIC`` and ``Dim.DYNAMIC``, and examples whose M
     dimensions differ in size or lie outside M's range."""
-    from torch._dynamo.source import ConstantSource
-    from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.export import Dim
     from torch.export.dynamic_shapes import _DerivedDim
     from torch.export.dynamic_shapes import _DimHint
@@ -316,21 +341,98 @@ def symbolic_arguments(
                 m if d in dims.get(index, ()) else int(size)
                 for d, size in enumerate(arg.shape)
             ]
+            stride: list[int | torch.SymInt] = [int(st) for st in arg.stride()]
+            if index in dims and is_non_overlapping_and_dense_or_false(arg):
+                # The example's stride order, innermost last (ties, which only
+                # a dimension of at most one element shares with the one
+                # outside it, by position).
+                order = sorted(range(arg.dim()), key=lambda d: (-arg.stride(d), d))
+                running: int | torch.SymInt = 1
+                for d in reversed(order):
+                    stride[d] = running
+                    size = shape[d]
+                    running = running * (
+                        max(size, 1) if isinstance(size, int) else size
+                    )
             result.append(
-                torch.empty_strided(
-                    shape, tuple(arg.stride()), dtype=arg.dtype, device=arg.device
-                )
+                torch.empty_strided(shape, stride, dtype=arg.dtype, device=arg.device)
             )
     return tuple(result)
 
 
+def _dense_over_m(
+    sizes: Sequence[sympy.Expr], strides: Sequence[sympy.Expr], symbol: sympy.Symbol
+) -> bool:
+    """Whether ``strides``, as polynomials in the runtime size ``symbol``, are
+    the dense layout of ``sizes`` in some order of the dimensions (the order
+    of their values at a large M; of equal ones, which only a dimension of at
+    most one element shares with the one outside it, that dimension inside,
+    then by position): each the product of the sizes inside it, an empty size
+    counted as one, as PyTorch's dense strides are.  A dimension of one
+    element may have any static stride; a stride of M there must be the dense
+    one too, so that a binding infers it from the sizes and keys no stride of
+    its own (``_dense_over_m``'s strides have no division)."""
+    if not all(stride.is_polynomial(symbol) for stride in strides):
+        return False
+    large = {symbol: sympy.Integer(2**20)}
+
+    def degenerate(d: int) -> bool:
+        return bool(sizes[d].is_Integer) and int(sizes[d]) <= 1
+
+    order = sorted(
+        range(len(sizes)),
+        key=lambda d: (-int(strides[d].xreplace(large)), degenerate(d), d),
+    )
+    expected: sympy.Expr = sympy.Integer(1)
+    for d in reversed(order):
+        size = sizes[d]
+        difference = sympy.Add(strides[d], sympy.Mul(sympy.Integer(-1), expected))
+        checked = size != 1 or bool(strides[d].free_symbols)
+        if checked and sympy.expand(difference) != 0:
+            return False
+        extent = sympy.Integer(max(int(size), 1)) if size.is_Integer else size
+        expected = sympy.Mul(expected, extent)
+    return True
+
+
+def _check_strides_of_m(
+    tensor: torch.Tensor, symbol: sympy.Symbol, what: str
+) -> tuple[sympy.Expr, ...]:
+    """``tensor``'s strides as expressions of the runtime size ``symbol``;
+    NotImplementedError unless each is static or of ``symbol`` alone, and,
+    where any is of ``symbol``, unless they are a dense layout over it
+    (``_dense_over_m``): dense strides are products of sizes, with no
+    division, which hold at every M as the export checks them."""
+    strides = tuple(_expr(stride) for stride in tensor.stride())
+    for stride in strides:
+        if not stride.free_symbols <= {symbol}:
+            raise NotImplementedError(
+                f"The dynamic C export needs every stride of {what} to be static "
+                f"or an expression of the runtime size, got {stride}"
+            )
+    if any(stride.free_symbols for stride in strides) and not _dense_over_m(
+        tuple(_expr(size) for size in tensor.shape), strides, symbol
+    ):
+        raise NotImplementedError(
+            f"The dynamic C export takes strides of the runtime size in a dense "
+            f"layout over it (a contiguous [H, M, D]'s (M * D, D, 1), say); "
+            f"{what} has strides {strides}"
+        )
+    return strides
+
+
 def _single_symbol(args: Sequence[object]) -> tuple[sympy.Symbol, torch.SymInt]:
-    """The one symbol of the fake tensors' sizes, and a size that is it."""
+    """The one symbol of the fake tensors' sizes and strides, a tensor
+    dimension, and a size that is it.  A stride may be an expression of it
+    (a dense layout over the dimension); a size is it or static."""
     symbols: set[sympy.Basic] = set()
     found: torch.SymInt | None = None
     for arg in args:
         if not isinstance(arg, torch.Tensor):
             continue
+        for stride in arg.stride():
+            if isinstance(stride, torch.SymInt):
+                symbols |= stride.node.expr.free_symbols
         for size in arg.shape:
             if isinstance(size, torch.SymInt):
                 expr = size.node.expr
@@ -344,17 +446,16 @@ def _single_symbol(args: Sequence[object]) -> tuple[sympy.Symbol, torch.SymInt]:
                     )
                 if found is None:
                     found = size
-        if not all(type(stride) is int for stride in arg.stride()):
-            raise NotImplementedError(
-                "The dynamic C export needs static strides; a tensor's stride "
-                f"is {arg.stride()}"
-            )
     if len(symbols) != 1 or found is None:
         raise NotImplementedError(
             "The dynamic C export needs one runtime size, a tensor dimension, "
-            f"in the arguments' sizes; found {sorted(map(str, symbols))}"
+            f"in the arguments' sizes and strides; found {sorted(map(str, symbols))}"
         )
-    return cast("sympy.Symbol", next(iter(symbols))), found
+    symbol = cast("sympy.Symbol", next(iter(symbols)))
+    for position, arg in enumerate(args):
+        if isinstance(arg, torch.Tensor):
+            _check_strides_of_m(arg, symbol, f"argument {position}")
+    return symbol, found
 
 
 def _check_ranges(
@@ -443,6 +544,8 @@ def _check_binding_facts(
     m_dims: set[tuple[str, int]],
     served: tuple[int, int],
     hint: int,
+    stride_of_m: Callable[[TensorPropertySource, sympy.Symbol], sympy.Expr | None]
+    | None = None,
 ) -> None:
     """Refuse a binding whose code rests on a fact of M whose truth changes
     within the M served (``served``): code generated at the example's M,
@@ -453,8 +556,10 @@ def _check_binding_facts(
     ``keyed_size_equalities``, whose truth is the key: a masked load's
     ``M == 0``, false over the range, is kept), and the guards on input
     sizes the binding recorded.  The dimensions that hold M, separate
-    symbols in the binding, are one; the other sizes are the example's,
-    which the export checks."""
+    symbols in the binding, are one; a binding symbol for an input's stride
+    (host code that reads ``q.stride(0)`` makes one) is, where that stride
+    varies, its expression of M (``stride_of_m``, given M's symbol); the
+    other sizes and strides are the example's, which the export checks."""
     from ..._compiler.compile_environment import shape_env_var_hints
 
     env = bound.env
@@ -478,12 +583,31 @@ def _check_binding_facts(
             "runtime size; it specializes an expression of it (hl.specialize)"
         )
     m = sympy.Symbol("helion_cute_m", integer=True, positive=True)
+    strides: dict[sympy.Symbol, sympy.Expr] = {}
+    for symbol, sources in shape_env.var_to_sources.items():
+        for source in sources:
+            if (
+                stride_of_m is not None
+                and symbol not in m_symbols
+                and isinstance(source, TensorPropertySource)
+                and source.prop == TensorProperty.STRIDE
+                and (expr := stride_of_m(source, m)) is not None
+            ):
+                strides[symbol] = expr
+                break
+    if set(strides) & env.specialized_vars:
+        raise NotImplementedError(
+            "The dynamic C export cannot bake a stride that varies with M; the "
+            "binding specializes one (hl.specialize)"
+        )
     values: dict[sympy.Symbol, sympy.Expr] = {
         symbol: sympy.Integer(int(value))
         for symbol, value in shape_env_var_hints(shape_env).items()
-        if symbol not in m_symbols
+        if symbol not in m_symbols and symbol not in strides
     }
     values.update(dict.fromkeys(m_symbols, m))
+    values.update(strides)
+    varying = m_symbols | set(strides)
     relations: list[sympy.Basic] = [
         sympy.Eq(symbol, expr, evaluate=False)
         for symbol, expr in shape_env.replacements.items()
@@ -495,7 +619,7 @@ def _check_binding_facts(
     )
     relations.extend(guard.expr for guard in shape_env.guards)
     for relation in relations:
-        if not relation.free_symbols & m_symbols:
+        if not relation.free_symbols & varying:
             continue
         if not _same_over(relation.xreplace(values), m, served, hint):
             raise NotImplementedError(
@@ -507,7 +631,9 @@ def _check_binding_facts(
 
 def _layout(
     tensor: torch.Tensor, symbol: sympy.Symbol
-) -> tuple[tuple[int | None, ...], tuple[int, ...], torch.dtype]:
+) -> tuple[tuple[int | None, ...], tuple[sympy.Expr, ...], torch.dtype]:
+    """A launch tensor's sizes (None for M), its strides as expressions of M
+    (integers for static ones) and its dtype."""
     shape: list[int | None] = []
     for size in tensor.shape:
         expr = _expr(size)
@@ -520,11 +646,8 @@ def _layout(
                 "The dynamic C export needs every dimension of a launch tensor to "
                 f"be the runtime size or static, got {expr}"
             )
-    if not all(type(stride) is int for stride in tensor.stride()):
-        raise NotImplementedError(
-            f"The dynamic C export needs static strides, got {tensor.stride()}"
-        )
-    return tuple(shape), tuple(int(s) for s in tensor.stride()), tensor.dtype
+    strides = _check_strides_of_m(tensor, symbol, "a launch tensor")
+    return tuple(shape), strides, tensor.dtype
 
 
 def _largest_served(low: int, high: int, fits: Callable[[int], bool]) -> int | None:
@@ -545,17 +668,26 @@ def _largest_served(low: int, high: int, fits: Callable[[int], bool]) -> int | N
 def _launch_fits(
     grid: Sequence[sympy.Expr],
     integers: Sequence[sympy.Expr],
-    layouts: Sequence[tuple[tuple[int | None, ...], tuple[int, ...], torch.dtype]],
+    layouts: Sequence[
+        tuple[tuple[int | None, ...], tuple[sympy.Expr | int, ...], torch.dtype]
+    ],
     symbol: sympy.Symbol,
     start: int,
     top: int,
     index_limit: int | None,
 ) -> bool:
     """Whether a launch fits for every M from ``start`` to ``top``: each grid
-    value above 0 and within CUDA's limit, each integer argument within int64,
-    each floor division's divisor away from 0, and each tensor's element
-    count and span within ``index_limit`` (the binding's index type; None:
-    int64).  The values' bounds over the interval come from value-range
+    value above 0 and within CUDA's limit; every value the C computes (the
+    grid, the integer arguments, the strides that are expressions of M, each
+    of their subexpressions, and each partial result of a sum or a product
+    in any order, as C evaluates them in int64, bounded by the sum of the
+    terms' magnitudes or the product of the factors', each at least 1)
+    within int64, with no floor division's divisor 0; and each tensor's
+    element count and
+    span within ``index_limit`` (the binding's index type; None: int64), at
+    its strides at M (the span of a stride of M is a product of nonnegative
+    factors, which the analysis bounds above by the product of their upper
+    bounds).  The values' bounds over the interval come from value-range
     analysis (``bound_sympy``), so a value that does not grow with M is
     bounded too, and a wider interval only widens them.  The bounds are
     conservative (each term is bounded on its own, so ``m - m // 2`` comes
@@ -581,7 +713,10 @@ def _launch_fits(
         numel = sympy.Mul(*sizes)
         span = sympy.Add(
             *(
-                sympy.Mul(sympy.Add(size, sympy.Integer(-1)), sympy.Integer(st))
+                sympy.Mul(
+                    sympy.Add(size, sympy.Integer(-1)),
+                    st if isinstance(st, sympy.Expr) else sympy.Integer(st),
+                )
                 for size, st in zip(sizes, stride, strict=True)
             )
         )
@@ -589,22 +724,47 @@ def _launch_fits(
             bounds(numel)[1] > index_limit or bounds(span)[1] > index_limit
         ):
             return False
-    # A floor division whose divisor may be 0 in the interval: the C would
-    # divide by zero there, though the analysis may bound the quotient (an
-    # outer min can).
-    for value in (*grid, *integers):
-        for node in sympy.preorder_traversal(value):
+    # Every value the C computes, innermost first: a floor division whose
+    # divisor may be 0 in the interval does not fit (the C would divide by
+    # zero there, though the analysis may bound the quotient: an outer min
+    # can), nor does a value past int64 (the C would overflow).
+    strides_of_m = (
+        st
+        for _, stride, _ in layouts
+        for st in stride
+        if isinstance(st, sympy.Expr) and st.free_symbols
+    )
+
+    def magnitude(expr: sympy.Expr) -> int:
+        lower, upper = bounds(expr)
+        return max(abs(lower), abs(upper))
+
+    for value in (*grid, *integers, *strides_of_m):
+        for node in sympy.postorder_traversal(value):
+            if not isinstance(node, sympy.Expr):
+                continue
             if isinstance(node, FloorDiv):
                 lower, upper = bounds(cast("sympy.Expr", node.args[1]))
                 if lower <= 0 <= upper:
                     return False
+            # A sum or a product the C computes term by term, in an order of
+            # its printer's: every partial result is within the sum of the
+            # terms' magnitudes, or the product of the factors' (each counted
+            # as at least 1, since a later factor of 0 does not undo an
+            # earlier overflow).
+            if isinstance(node, sympy.Add):
+                reach = sum(magnitude(cast("sympy.Expr", a)) for a in node.args)
+            elif isinstance(node, sympy.Mul):
+                reach = 1
+                for a in node.args:
+                    reach *= max(magnitude(cast("sympy.Expr", a)), 1)
+            else:
+                reach = magnitude(node)
+            if reach >= 2**63:
+                return False
     for value, limit in zip(grid, _GRID_LIMITS, strict=True):
         lower, upper = bounds(value)
         if lower <= 0 or upper > limit:
-            return False
-    for value in integers:
-        lower, upper = bounds(value)
-        if lower < -(2**63) or upper >= 2**63:
             return False
     return True
 
@@ -616,6 +776,7 @@ def _export_kernel_by_ranges(
     directory: Path,
     prefix: str,
     input_alignment: int | Sequence[int | None],
+    assumed: tuple[int, ...] = (),
 ) -> CuteKernelExport:
     """``export_cute_kernel_to_c`` of symbolic arguments: ``kernel``, defined with
     ``static_shapes=False``, as one compiled launch per config, each serving
@@ -625,8 +786,9 @@ def _export_kernel_by_ranges(
 
     ``args`` are the arguments of the program's calls with M a symbol: fake
     tensors of one shape environment whose sizes hold one free symbol, which
-    ranges over the M the program has, every other size and every stride
-    static (``symbolic_arguments`` makes them from examples and
+    ranges over the M the program has, every other size static and every
+    stride static or an expression of M (a dense layout over a dimension
+    that holds M; ``symbolic_arguments`` makes them from examples and
     ``dynamic_shapes``).  The ranges
     must cover that range of M and each meet it.  The export serves M from
     the program's smallest, each range up to the largest M for which, over
@@ -635,7 +797,9 @@ def _export_kernel_by_ranges(
     its integer arguments as int64 (bounds over the interval,
     ``_launch_fits``), the ranges stopping at the first that falls short of
     its end (:attr:`CuteKernelExport.bounds`).
-    The launch of the ``i``-th distinct config is ``<prefix>_r<i>``.
+    The launch of the ``i``-th distinct config is ``<prefix>_r<i>``.  The
+    tensors in the memory of the arguments at the positions ``assumed``
+    (``assume_disjoint``) are in no pair that must not overlap.
 
     The launches take tensors and integers alone: a float or bool launch
     argument is refused, and every integer is an expression of M (a size of
@@ -686,6 +850,7 @@ def _export_kernel_by_ranges(
             directory,
             prefix,
             input_alignment,
+            assumed,
         )
 
 
@@ -696,10 +861,9 @@ def _export_by_ranges(
     directory: Path,
     prefix: str,
     input_alignment: int | Sequence[int | None],
+    assumed: tuple[int, ...] = (),
 ) -> CuteKernelExport:
     from torch._inductor.codecache import PyCodeCache
-
-    from ..._compiler.compile_environment import _replay_tensor_input_source
 
     symbol, symbolic_size = _single_symbol(args)
     shape_env = symbolic_size.node.shape_env
@@ -729,7 +893,7 @@ def _export_by_ranges(
             _strided_example(
                 arg.dtype,
                 tuple(_evaluate(_expr(s), symbol, m) for s in arg.shape),
-                tuple(int(s) for s in arg.stride()),
+                tuple(_evaluate(_expr(s), symbol, m) for s in arg.stride()),
                 arg.device,
                 cast("int", alignment),
             )
@@ -779,18 +943,40 @@ def _export_by_ranges(
         # it, in the program's fake tensors.
         if not isinstance(source, TensorPropertySource):
             return False
-        tensor = cast(
-            "torch.Tensor", _replay_tensor_input_source(source.base, fake_by_name)
-        )
-        index = cast("int", source.idx)
-        value = (
-            tensor.size(index)
-            if source.prop == TensorProperty.SIZE
-            else tensor.stride(index)
-        )
+        value = _source_value(source, fake_by_name)
         return isinstance(value, torch.SymInt) and bool(value.node.expr.free_symbols)
 
-    apart = _apart_sources(bound, examples, varies)
+    def canonical_holds(
+        specialization: RuntimeInputSpecialization, recorded: object
+    ) -> bool:
+        # A canonical-layout fact holds at every M served if its classifier,
+        # given the program's fake metadata (sizes and strides of M, over the
+        # range of M its shape env holds), proves the binding's result: it
+        # proves its result without guards (statically_known_true), the
+        # canonical layout of the input from its strides of M and each
+        # derived extent's class (0, 1 or more) from M's range, for the input
+        # and for a view of it alike.  A binding that found the layout not
+        # canonical takes run-time strides, which serve every layout.
+        if recorded is None:
+            return False
+        if isinstance(recorded, tuple) and recorded[:1] == (False,):
+            return True
+        values = tuple(
+            _source_value(source, fake_by_name) for source in specialization.sources
+        )
+        return specialization.classifier(values) == recorded
+
+    apart = _apart_sources(bound, examples, canonical_holds)
+    # A stride the binding bakes (hl.specialize, a plan that keys one) must
+    # not vary with M: the launch would take it at the example's M alone.
+    baked = sorted(
+        repr(source) for source in bound.env.specialized_strides if varies(source)
+    )
+    if baked:
+        raise NotImplementedError(
+            "The dynamic C export cannot bake a stride that varies with M; the "
+            f"binding specializes {baked}"
+        )
 
     # The launch of each config on the program's fake tensors, its values as
     # expressions of M.  A comparison of M the host code makes there is
@@ -864,10 +1050,16 @@ def _export_by_ranges(
     )
     if m_position is None:
         raise NotImplementedError(
-            "The dynamic C export needs M to be a dimension of a launch tensor"
+            "The dynamic C export needs M to be a dimension of a launch tensor; "
+            "no launch tensor holds it (host code that fixed M at the example's "
+            "size, as allocating like an argument whose strides are not dense "
+            "over M does, leaves every launch static)"
         )
+    # The tensors whose layout varies with M: their sizes or strides hold it.
     holding_m = frozenset(
-        positions[k] for k, (shape, _, _) in enumerate(layouts) if None in shape
+        positions[k]
+        for k, (shape, stride, _) in enumerate(layouts)
+        if None in shape or any(st.free_symbols for st in stride)
     )
 
     # The largest M the launches serve: the program's, within what the index
@@ -920,7 +1112,21 @@ def _export_by_ranges(
         if top < end:
             break
     served = (served_spans[0][0], served_spans[-1][1])
-    _check_binding_facts(bound, m_dims, served, hint)
+
+    def stride_of_m(
+        source: TensorPropertySource, m_symbol: sympy.Symbol
+    ) -> sympy.Expr | None:
+        # An argument's stride in the program's fake tensors, as an
+        # expression of ``m_symbol`` for M; None where it does not vary.
+        if getattr(source.base, "local_name", None) not in fake_by_name:
+            return None
+        value = _source_value(source, fake_by_name)
+        if not isinstance(value, torch.SymInt):
+            return None
+        expr = _expr(value)
+        return expr.xreplace({symbol: m_symbol}) if expr.free_symbols else None
+
+    _check_binding_facts(bound, m_dims, served, hint, stride_of_m)
     # The guards and the deferred runtime asserts (a torch._check, or a branch
     # decided while exporting): a comparison of M is decided from any of them,
     # so each must be true over the served range.  Read directly: the cached
@@ -947,13 +1153,23 @@ def _export_by_ranges(
     served_ranges: list[CuteKernelRange] = []
     launch_of: dict[str, int] = {}
     exported: list[CuteKernelLaunch] = []
+    # the positions every launch leaves out of its pairs (each config's host
+    # code may take another argument at a position)
+    assumed_tensors: set[int] | None = None
     for first, top, config in served_spans:
         key = repr(config)
         if key not in launch_of:
             m = max(first, min(hint, top))
             real_args = examples_at(m)
             (real,) = _record_launches(entrypoints[key], real_args)
-            real = _with_apart(real, bound, apart, real_args)
+            real = _assume_disjoint(
+                _with_apart(real, bound, apart, real_args), real_args, assumed
+            )
+            assumed_tensors = (
+                set(real.assumed_disjoint)
+                if assumed_tensors is None
+                else assumed_tensors & set(real.assumed_disjoint)
+            )
             _check_no_offsets(real, real_args)
             launch = symbolic[key]
             grid = tuple(_expr(g) for g in launch.grid)
@@ -999,7 +1215,18 @@ def _export_by_ranges(
             )
         served_ranges.append(CuteKernelRange(first, top, launch_of[key]))
     tensors = tuple(
-        CuteKernelTensor(index=p, dtype=dtype, shape=shape, stride=stride)
+        CuteKernelTensor(
+            index=p,
+            dtype=dtype,
+            shape=shape,
+            stride=tuple(int(st) if st.is_Integer else None for st in stride),
+            assumed_disjoint=p in (assumed_tensors or ()),
+            _stride=stride if any(st.free_symbols for st in stride) else None,
+            _symbol=symbol,
+            _stride_c=tuple(c_expression(st, symbol) for st in stride)
+            if any(st.free_symbols for st in stride)
+            else None,
+        )
         for p, (shape, stride, dtype) in zip(positions, layouts, strict=True)
     )
     return CuteKernelExport(
@@ -1011,6 +1238,7 @@ def _export_by_ranges(
         ranges=tuple(served_ranges),
         launches=tuple(exported),
         num_args=len(first_launch.args),
+        assume_disjoint=assumed,
     )
 
 

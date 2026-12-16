@@ -7,8 +7,10 @@ program makes before it calls one.
 (:func:`write_c_launcher` here) writes those checks and the call as C++: a
 header-only ``<prefix>_launch.h`` whose ``<prefix>_launch`` takes a call's
 tensors as ``helion_cute_tensor`` (data pointer, dtype, rank, sizes and
-strides in elements), checks each against the dtype, layout and pointer
-alignment it was compiled for and the pairs that must not overlap, reads M
+strides in elements), checks each against the dtype, layout (its sizes and
+strides at the call's M, when they are expressions of M) and pointer
+alignment it was compiled for and the pairs that must not overlap (their
+declared spans; a pair of tensors the kernel only reads is not one), reads M
 and picks the range's launch (a dynamic export), loads the kernel module
 once, and calls the entry point with the grid and integer arguments at that
 M, on the current CUDA device: a GPU of the export's architecture, which
@@ -194,7 +196,7 @@ _BRANCH = """\
 {sizes}
     for (int i = 0; i < {count}; ++i) {{
       if (!helion_cute_matches(tensors[i], kDtypes[i], kRanks[i], sizes[i],
-                               kStrides[i], {alignments}[i])) {{
+                               strides[i], {alignments}[i])) {{
         if (error != nullptr) {{
           snprintf(error, error_size,
                    "{prefix}: tensor %d does not have the dtype, layout or "
@@ -226,8 +228,8 @@ _BRANCH = """\
 
 _DISJOINT = """\
     {{
-      const uintptr_t span_a = helion_cute_span(kRanks[{a}], sizes[{a}], kStrides[{a}], {itemsize_a});
-      const uintptr_t span_b = helion_cute_span(kRanks[{b}], sizes[{b}], kStrides[{b}], {itemsize_b});
+      const uintptr_t span_a = helion_cute_span(kRanks[{a}], sizes[{a}], strides[{a}], {itemsize_a});
+      const uintptr_t span_b = helion_cute_span(kRanks[{b}], sizes[{b}], strides[{b}], {itemsize_b});
       if (helion_cute_overlap(tensors[{a}], span_a, tensors[{b}], span_b)) {{
         if (error != nullptr) {{
           snprintf(error, error_size,
@@ -245,7 +247,7 @@ class _Tensor:
     itemsize: int
     dtype: int  # its C_LAUNCHER_DTYPE_CODES code
     shape: tuple[int | None, ...]  # None: M
-    stride: tuple[int, ...]
+    stride: tuple[str, ...]  # C on ``m`` (CuteKernelTensor.stride_c)
 
 
 def _dtype_code(dtype: torch.dtype) -> int:
@@ -312,13 +314,6 @@ def _source(
             f"  constexpr int64_t kRanks[{slots}] = "
             + _array([len(t.shape) for t in tensors])
             + ";",
-            *(
-                f"  constexpr int64_t kStrides{k}[] = {_array(tensor.stride)};"
-                for k, tensor in enumerate(tensors)
-            ),
-            f"  const int64_t* const kStrides[{slots}] = "
-            + _array([f"kStrides{k}" for k in range(count)])
-            + ";",
             f"""  if (count != {count}) {{
     if (error != nullptr) {{
       snprintf(error, error_size, "{prefix}: takes {count} tensors, got %d",
@@ -357,6 +352,7 @@ def _source(
             + _array([alignments[t.index] for t in tensors])
             + ";"
         )
+        # The sizes and strides a call's tensors must have, at its M.
         sizes = "\n".join(
             [
                 f"    const int64_t sizes{k}[] = "
@@ -367,6 +363,15 @@ def _source(
             + [
                 f"    const int64_t* const sizes[{slots}] = "
                 + _array([f"sizes{k}" for k in range(count)])
+                + ";"
+            ]
+            + [
+                f"    const int64_t strides{k}[] = {_array(t.stride)};"
+                for k, t in enumerate(tensors)
+            ]
+            + [
+                f"    const int64_t* const strides[{slots}] = "
+                + _array([f"strides{k}" for k in range(count)])
                 + ";"
             ]
         )
@@ -387,16 +392,15 @@ def _source(
                 arguments.append(
                     f"tensors[{tensor_of[cast('int', parameter.argument)]}].data"
                 )
-            elif role in ("size", "stride"):
-                k = tensor_of[cast("int", parameter.argument)]
-                tensor = tensors[k]
-                values: Sequence[object]
-                if role == "size":
-                    values = tensor.shape or (1,)
-                else:
-                    values = tensor.stride or (1,)
-                value = values[cast("int", parameter.dim)]
+            elif role == "size":
+                tensor = tensors[tensor_of[cast("int", parameter.argument)]]
+                value = (tensor.shape or (1,))[cast("int", parameter.dim)]
                 arguments.append("m" if value is None else f"INT64_C({value})")
+            elif role == "stride":
+                tensor = tensors[tensor_of[cast("int", parameter.argument)]]
+                arguments.append(
+                    (tensor.stride or ("INT64_C(1)",))[cast("int", parameter.dim)]
+                )
             elif role == "scalar":
                 expression = branch.scalars[cast("int", parameter.argument)]
                 arguments.append(f"static_cast<{parameter.c_type}>({expression})")
@@ -452,7 +456,7 @@ def write_c_launcher(
     the entry point takes them: none for an export by ranges of M, which
     computes its integers from M."""
     tensors = [
-        _Tensor(t.index, t.dtype.itemsize, _dtype_code(t.dtype), t.shape, t.stride)
+        _Tensor(t.index, t.dtype.itemsize, _dtype_code(t.dtype), t.shape, t.stride_c)
         for t in export.tensors
     ]
     if export.m is None:
