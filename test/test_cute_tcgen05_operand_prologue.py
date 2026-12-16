@@ -2795,6 +2795,13 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             code_2cta_i4 = bk_2cta_i4.to_code(dc_2cta_i4)
             ast.parse(code_2cta_i4)
             self.assertIn("_helion_cute_min_blocks_per_mp = 2", code_2cta_i4)
+            # Both the eight- and four-warp transforms must finish reading the
+            # packed input before TMA can refill its shared-memory stage.
+            for source in (c_s1, code_2cta_i4):
+                self.assertLess(
+                    source.index("cute.copy(_ta_dst_copy, _ta_rA,"),
+                    source.index("tcgen05_tmem_a_pipe.consumer_release("),
+                )
 
             bk_2cta_f32 = cpu_bind(
                 k_weight_cast_nk,
