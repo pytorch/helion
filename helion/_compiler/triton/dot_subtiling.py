@@ -1241,6 +1241,11 @@ def analyze_dot_pairs(
     env = CompileEnvironment.current()
     if env.backend_name != "triton":
         return []
+    # Cross-loop synchronization refers to the original accesses. A set of
+    # sliced loads/stores cannot reuse their polling and publication sites.
+    dependencies = device_ir.tile_dependency_graph
+    if dependencies is not None and dependencies.edges:
+        return []
 
     facts: list[DotPairFact] = []
     claimed_dots: set[torch.fx.Node] = set()

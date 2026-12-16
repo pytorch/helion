@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ...autotuner.config_fragment import EnumFragment
 from ...autotuner.search_surface import BackendSearchSurface
 from ...exc import InvalidConfig
 
 if TYPE_CHECKING:
+    from ...autotuner.config_fragment import ConfigSpecFragment
     from ...autotuner.config_spec import ConfigSpec
+
+
+@dataclass(frozen=True)
+class TritonKernelFacts:
+    # A width can apply to some dot pairs while leaving others intact.
+    dot_subtile_sizes: tuple[int, ...]
 
 
 class TritonSearchSurface(BackendSearchSurface):
     config_keys = frozenset({"dot_subtile_size"})
     implicit_default_keys = config_keys
+
+    def extra_fields(self, config_spec: ConfigSpec) -> dict[str, ConfigSpecFragment]:
+        facts = config_spec.backend_facts
+        if not isinstance(facts, TritonKernelFacts):
+            return {}
+        return {"dot_subtile_size": EnumFragment((None, *facts.dot_subtile_sizes))}
+
+    def flatten_missing_field_default(
+        self, config_spec: ConfigSpec, key: str, config: dict[str, object]
+    ) -> tuple[bool, object]:
+        return key == "dot_subtile_size", None
 
     def normalize_knobs(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool

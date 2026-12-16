@@ -1416,9 +1416,16 @@ class TritonBackend(Backend):
             return
         from ..compile_environment import CompileEnvironment
         from .dot_subtiling import analyze_dot_pairs
+        from .search_surface import TritonKernelFacts
 
-        if CompileEnvironment.current().config_spec.matmul_facts:
-            analyze_dot_pairs(func, device_ir)
+        # register_search_surface runs before the matmul facts are available.
+        spec = CompileEnvironment.current().config_spec
+        if not spec.matmul_facts:
+            return
+        pairs = analyze_dot_pairs(func, device_ir)
+        if pairs:
+            widths = {w for pair in pairs for w in pair.valid_subtile_sizes}
+            spec.backend_facts = TritonKernelFacts(tuple(sorted(widths)))
 
     def rewrite_codegen_graphs(self, device_ir: DeviceIR, config: Config) -> None:
         if self.name != "triton" or config.dot_subtile_size is None:

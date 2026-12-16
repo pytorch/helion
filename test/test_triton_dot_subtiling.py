@@ -19,7 +19,10 @@ from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing import skipIfTileIR
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cuda_metadata_trace
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -725,11 +728,12 @@ def _direct_o1_with_stack_store(
 
 @pytest.mark.cpu_only
 @onlyBackends(["triton"])
+@skipIfTileIR("TileIR does not implement dot subtiling")
 @skipIfRefEager("inspects Triton DeviceIR and dot pair facts")
 class TestTritonDotSubtilingCPU(TestCase):
     """Target-agnostic codegen and ConfigSpec tests (run without a GPU)."""
 
-    def test_target_agnostic_cuda_render(self):
+    def test_target_agnostic_cuda_render_and_search(self):
         with cpu_render_target():
             bk_dir = cpu_bind(
                 helion.kernel(_direct_o2_mlp.fn, static_shapes=True),
@@ -746,9 +750,25 @@ class TestTritonDotSubtilingCPU(TestCase):
             self.assertEqual(facts[0].split_extent, 256)
             self.assertEqual(facts[0].split_axis, 1)
 
+            cgen = ConfigGeneration(bk_dir.config_spec)
+            widths = next(
+                dim.values
+                for dim in bk_dir.config_spec.iter_search_dimensions()
+                if dim.name == "dot_subtile_size"
+            )
+            self.assertEqual(widths, [None, 32, 64, 128])
             default_cfg = bk_dir.config_spec.default_config()
             self.assertIsNone(default_cfg.dot_subtile_size)
             self.assertNotIn("dot_subtile_size", default_cfg.config)
+            roundtrip = cgen.unflatten(cgen.flatten(default_cfg))
+            self.assertNotIn("dot_subtile_size", roundtrip.config)
+            for width in (32, 64, 128):
+                split = helion.Config.from_dict(
+                    {**default_cfg.config, "dot_subtile_size": width}
+                )
+                self.assertEqual(
+                    cgen.unflatten(cgen.flatten(split)).dot_subtile_size, width
+                )
 
             code_unsplit = bk_dir.to_triton_code(default_cfg)
             self.assertEqual(code_unsplit.count("tl.dot("), 2)
@@ -779,12 +799,42 @@ class TestTritonDotSubtilingCPU(TestCase):
             self.assertIn("scale", code_loop)
             _assert_all_rdim_args_used(self, code_loop)
 
+    def test_cross_loop_access_stays_unsplit(self):
+        def pipeline(a: torch.Tensor, b: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            tmp = torch.empty_like(a)
+            out = torch.empty_like(b)
+            for i in hl.tile(a.size(0), block_size=1):
+                tmp[i.id, :, :] = a[i.id, :, :] + 1
+            for j in hl.tile(a.size(0), block_size=1):
+                s = hl.dot(tmp[j.id, :, :].T, b[j.id, :, :])
+                out[j.id, :, :] = hl.dot(w[j.id, :, :], s.to(a.dtype)).to(a.dtype)
+            return out
+
+        with cuda_metadata_trace():
+            x = torch.empty(4, 64, 256, dtype=torch.bfloat16)
+            bk = cpu_bind(
+                helion.kernel(pipeline, static_shapes=True),
+                (x, torch.empty_like(x), torch.empty_like(x)),
+            )
+            assert bk.host_function is not None
+            graph = bk.host_function.device_ir.tile_dependency_graph
+            assert graph is not None and graph.edges
+            self.assertFalse(triton_env_state(bk.env).dot_pair_facts)
+            self.assertNotIn(
+                "dot_subtile_size",
+                {dim.name for dim in bk.config_spec.iter_search_dimensions()},
+            )
+
     def test_config_validation_and_backend_gating(self):
         """Validate dot_subtile_size domain checks across devices and backends."""
         triton_backend = get_backend("triton")
         for dev in (torch.device("cuda"), torch.device("xpu"), torch.device("cpu")):
             spec = ConfigSpec(device=dev, backend=triton_backend)
             self.assertTrue(spec.supports_config_key("dot_subtile_size"))
+            self.assertNotIn(
+                "dot_subtile_size",
+                {dim.name for dim in spec.iter_search_dimensions()},
+            )
             for bad_val in (0, -32, 8, 24, 48, True, "32"):
                 with self.subTest(dev=dev.type, bad_val=bad_val):
                     with self.assertRaises(InvalidConfig):
@@ -811,6 +861,7 @@ class TestTritonDotSubtilingCPU(TestCase):
 
 
 @onlyBackends(["triton"])
+@skipIfTileIR("TileIR does not implement dot subtiling")
 @skipIfRefEager("inspects Triton DeviceIR and dot pair facts")
 @unittest.skipUnless(
     DEVICE.type in ("cuda", "xpu"), "Requires CUDA or XPU device for Triton execution"
@@ -1088,6 +1139,10 @@ class TestTritonDotSubtiling(TestCase):
             w2 = torch.randn(4, 256, 256, device=DEVICE, dtype=torch.bfloat16) * 0.05
             bk = _direct_o2_softmax_negative.bind((x, w1, w2))
             self.assertEqual(triton_env_state(bk.env).dot_pair_facts, [])
+            self.assertNotIn(
+                "dot_subtile_size",
+                {dim.name for dim in bk.config_spec.iter_search_dimensions()},
+            )
 
     def test_unmodified_gdn_fwd_h_and_edges(self):
         mod = _load_gdn_fwd_h()
