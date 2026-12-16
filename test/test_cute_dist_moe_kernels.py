@@ -1,6 +1,6 @@
 """Dist-MoE's Helion kernels under pretuned_kernels/dist_moe/kernels bind on the CPU.
 
-One case per kernel: the configuration and argument facts of one binding its
+Each recorded kernel has the configuration and argument facts of one binding its
 benchmark cells ran (test/data/cute_dist_moe_kernels.json, produced outside
 this repository from the records of the cells' runs), rendered for the device
 that binding ran on. Three cases whose bindings all hold 24,576 rows bind at
@@ -33,6 +33,7 @@ from helion._testing import default_cute_mma_support
 from helion.dist_moe.kernels.helion_blockscaled_activation import (
     _fill_situ_bf16_factors,
 )
+from helion.dist_moe.kernels.helion_blockscaled_activation import _fill_swiglu_bf16_gate
 from helion.language.constexpr import ConstExpr
 from helion.runtime.kernel import Kernel
 from helion.runtime.ref_mode import RefMode
@@ -106,6 +107,26 @@ def test_checkout_kernel_import_uses_the_pretuned_source() -> None:
     assert previous.__file__ is not None
     assert Path(current.__file__).resolve() == expected
     assert Path(previous.__file__).resolve() == expected
+
+
+@pytest.mark.parametrize("clamped", [False, True])
+def test_swiglu_gate_table_setup_renders_with_its_declared_config(
+    clamped: bool,
+) -> None:
+    domain = torch.empty(65536, dtype=torch.bfloat16)
+    table = torch.empty(65536, dtype=torch.float32)
+    args = (domain, table, clamped, 1.625, 4.75)
+    code = _factor_setup_code(
+        _fill_swiglu_bf16_gate,
+        args,
+        fp_contraction=_fill_swiglu_bf16_gate.settings.fp_contraction,
+    )
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_launcher"
+        for node in ast.walk(ast.parse(code))
+    )
 
 
 def _tensors(case: dict) -> list[torch.Tensor | None]:
@@ -211,7 +232,7 @@ def test_kernel_source_is_the_measured_one(case: dict) -> None:
     assert hashlib.sha256(source.encode()).hexdigest() == case["source_sha256"]
 
 
-# One case per measured kernel: each kernel is its own program, so none stands in
+# One case per recorded kernel: each kernel is its own program, so none stands in
 # for another; every case binds once. The largest total argument storage per
 # case is _mxfp8_gathered_gated_rows's (0.39 GB), then _project_gated_mma's
 # (0.19 GB): numpy.zeros allocates the large payload storages lazily and they

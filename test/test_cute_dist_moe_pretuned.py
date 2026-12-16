@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
 import threading
@@ -100,6 +101,36 @@ def test_nonfinite_mxfp8_windows_use_reserved_scale() -> None:
     assert scales[:2].tolist() == [[255], [255]]
     assert payload[:2].float().isnan().all()
     assert scales[2].item() < 255 and payload[2].float().isfinite().all()
+
+
+def test_direct_mxfp8_clamp_uses_the_bound_for_a_nan_panel() -> None:
+    name = "helion_mxfp8_batched._mxfp8_batched_gated_rows"
+    row = next(row for row in ROWS if row.name == name and "swiglu_clamped" in row.cell)
+    arguments = bindings.Arguments(row, "cpu")
+    x = torch.tensor([1.0, float("nan")], dtype=torch.bfloat16)
+    y = torch.tensor([float("nan"), 1.0], dtype=torch.bfloat16)
+    limit, alpha = arguments["limit"], arguments["alpha"]
+    gate = torch.tensor([1.0, limit])
+    expected = (gate * (1.0 / (1.0 + torch.exp(-alpha * gate)))) * torch.tensor(
+        [1.0 - limit, 2.0]
+    )
+    got = entry.REFERENCES[name]._activate(x, y, arguments)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+def test_mxfp8_gate_factor_leaves_inactive_experts_untouched() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the recorded GB300 binding")
+    name = "helion_mxfp8_batched._mxfp8_batched_gate_table_rows"
+    row = next(row for row in ROWS if row.name == name and "/smoke/" in row.cell)
+    tensors = list(row.tensors)
+    index = row.args[6]["id"]
+    edges = tensors[index]
+    assert edges is not None and edges["values"] == [0, 128, 256, 384, 512]
+    tensors[index] = {**edges, "values": [0, 128, 256, 256, 256]}
+    # check() compares the complete allocations, including sentinel q and sf bytes.
+    entry.check(replace(row, tensors=tuple(tensors)))
 
 
 def test_a_call_finds_its_binding_by_layout() -> None:
@@ -234,9 +265,8 @@ def test_the_check_compares_bits_and_the_bytes_outside_the_fields() -> None:
     assert not entry._inside(memory, torch.zeros(2, dtype=torch.bfloat16))
 
 
-# One case per stored binding and file: each
-# binding is its own program and config, so none stands in for another.  55
-# run on a pull request; see ``_cases``.
+# Each stored binding has its own program and config. _cases selects one
+# fast binding per kernel for the pull-request tier.
 @pytest.mark.parametrize(("compute", "row"), _cases())
 def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> None:
     arguments = bindings.Arguments(row, "cpu")
