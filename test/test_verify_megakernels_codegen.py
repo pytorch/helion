@@ -181,8 +181,9 @@ _VERIFY_LAYER_PRECISION = {
 
 
 @_needs_gluon
-@pytest.mark.slow  # binds and enumerates in 1.5-3.5 min per layer
-# qwen3_8b takes 274 s alone on a GB300 host, past CI's per-test timeouts.
+@pytest.mark.slow  # binds and enumerates in 2-3 min per layer
+# qwen3_8b takes 175 s alone on an x86 devserver, past CI's 60-180 s
+# per-test timeouts.
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("name", list(_VERIFY_LAYER_PRECISION))
 def test_verify_layer_dependencies_contain_the_truth(name: str) -> None:
