@@ -252,13 +252,16 @@ jobs:
       - name: Install Triton from source
         if: matrix.triton-pin != ''
         run: |
-          set -x
+          set -ex -o pipefail
           source .venv/bin/activate
           retry () {
             "$@" || (sleep 10 && "$@") || (sleep 20 && "$@") || (sleep 40 && "$@")
           }
-          apt-get update
-          apt-get install -y git clang-20 clang++-20 zlib1g-dev
+          # Some of Ubuntu's mirror servers can 404 on a version the package
+          # index names; retry the install, refreshing the index first each
+          # time. The step stops if clang is still missing, before CMake
+          # fails for want of a compiler.
+          retry bash -c "apt-get update && apt-get install -y git clang-20 clang++-20 zlib1g-dev"
           export CC=clang-20
           export CXX=clang++-20
           mkdir -p /tmp/$USER
