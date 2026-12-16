@@ -1782,6 +1782,8 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
                 "_cudagraph_unavailable_reason",
                 return_value=None,
             ),
+            # (an NVIDIA build, whatever the host's)
+            patch.object(torch.version, "hip", None),
         ):
             os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
             self.assertTrue(
@@ -1789,6 +1791,13 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
                     settings, torch.device("cuda"), None
                 )
             )
+            # ROCm captures graphs too, but keeps the ordinary timers here
+            with patch.object(torch.version, "hip", "7.0"):
+                self.assertFalse(
+                    benchmark_provider_module._resident_baseline_graphs(
+                        settings, torch.device("cuda"), None
+                    )
+                )
             for value in ("0", "1", ""):
                 with self.subTest(value=value):
                     os.environ["HELION_BENCHMARK_CUDAGRAPH"] = value
