@@ -103,6 +103,9 @@ def codegen_permute(ctx: LoweringContext, node: Node) -> object:
     # pyrefly: ignore [not-iterable]
     dims = [*dims]
     assert {*dims} == {*range(len(dims))}, dims
+    if node in ctx.cg.device_function.load_folded_permutes:
+        # The load emitted the tile transposed (transposed_dot_loads).
+        return tensor
     input_node = node.args[0]
     assert isinstance(input_node, Node)
     input_val = input_node.meta["val"]
