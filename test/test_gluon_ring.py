@@ -64,6 +64,7 @@ from helion._testing.gluon_kernels import scaled_state
 from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import step_mm_then_step_pair_mm
 from helion._testing.gluon_kernels import step_pair_mm
 from helion._testing.gluon_kernels import step_scaled_mm
 from helion._testing.gluon_kernels import summed_mm_then_ranged_attention
@@ -3701,6 +3702,47 @@ class TestGluonRing(TestCase):
                 torch.testing.assert_close(
                     outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2
                 )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups_beside_a_lone_dot(self) -> None:
+        """A lone per-step dot and a step group in two roots, whose dots' nodes
+        share names across the graphs: the group's dots get its rings, the
+        lone dot keeps its own (its claim and commit), whichever node a name
+        reaches first.  Exactly the body-issued dots."""
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        scale = torch.randn([448], device=DEVICE, dtype=torch.float32)
+        x = torch.randn([128 * 148 * 6, 64], device=DEVICE, dtype=torch.bfloat16)
+        args = (x, w, v, scale)
+        slots = len(
+            step_mm_then_step_pair_mm.bind(args).config_spec.range_warp_specialize
+        )
+        _, body_issued = code_and_output(
+            step_mm_then_step_pair_mm,
+            args,
+            **RING,
+            block_sizes=[128, 64, 128, 64],
+            range_warp_specializes=[None, True] * (slots // 2),
+        )
+        code, mma_issued = code_and_output(
+            step_mm_then_step_pair_mm,
+            args,
+            **RING,
+            block_sizes=[128, 64, 128, 64],
+            range_warp_specializes=[None, True] * (slots // 2),
+            cross_loop_mma_issue=["mma", "mma"],
+        )
+        for a, b in zip(body_issued, mma_issued, strict=True):
+            self.assertTrue(torch.equal(a, b))
+        found = re.search(r"def _helion_\w+_mma\(.*?(?=\n@|\ndef )", code, re.DOTALL)
+        assert found is not None
+        mma = found.group(0)
+        self.assertEqual(mma.count("acc_claim("), 2)
+        self.assertEqual(mma.count("acc_slot("), 1)
+        self.assertEqual(mma.count("acc_commit("), 2)
+        self.assertEqual(code.count("acc_buffers(128, 64, 2)"), 3)
+        self.assertEqual(code.count("ring_barriers(2, 2)"), 1)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

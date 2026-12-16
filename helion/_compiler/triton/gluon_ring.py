@@ -2687,17 +2687,18 @@ class RingLowering:
         env = CompileEnvironment.current()
         if env.acc_groups_disabled or env.acc_merged is not None:
             return
-        dots = {node.name: node for node in self.per_step}
-        if len(dots) < 2:
+        if len(self.per_step) < 2:
             return
-        groups: dict[tuple[str, ...], tuple[object, ...]] = {}
+        groups: dict[tuple[torch.fx.Node, ...], tuple[object, ...]] = {}
         ordinals: collections.Counter[tuple[object, ...]] = collections.Counter()
-        found: list[tuple[list[ast.stmt], dict[str, dict[str, ast.stmt]]]] = []
+        found: list[
+            tuple[list[ast.stmt], dict[torch.fx.Node, dict[str, ast.stmt]]]
+        ] = []
         for block in _blocks(body):
-            marks: dict[str, dict[str, ast.stmt]] = {}
+            marks: dict[torch.fx.Node, dict[str, ast.stmt]] = {}
             for statement in block:
                 mark = getattr(statement, "_plan", None)
-                if isinstance(mark, gluon_ops.StepAccess) and mark.dot in dots:
+                if isinstance(mark, gluon_ops.StepAccess) and mark.dot in self.per_step:
                     marks.setdefault(mark.dot, {})[mark.role] = statement
             crossed = any(
                 (record := gluon_ops.wait_record(c)) is not None and record.back_edge
@@ -2710,10 +2711,10 @@ class RingLowering:
                 and all(len(roles) == 4 for roles in marks.values())
             ):
                 found.append((block, marks))
-        renamed: dict[str, int] = {}
+        renamed: dict[torch.fx.Node, int] = {}
         for _, marks in found:
             members = tuple(marks)
-            nodes = [dots[n] for n in members]
+            nodes = list(members)
             shapes = tuple(
                 tuple(concrete_extents(n.meta["val"].shape)[-2:]) for n in nodes
             )
@@ -2723,8 +2724,8 @@ class RingLowering:
                 groups[members] = (shapes, ordinals[kind])
             for i, node in enumerate(nodes):
                 key = (shapes[i], ("step", *groups[members], i))
-                if node.name not in renamed:
-                    renamed[node.name] = self.acc_rings[self.acc_keys[node]]
+                if node not in renamed:
+                    renamed[node] = self.acc_rings[self.acc_keys[node]]
                     self.acc_rings.setdefault(
                         key, max(self.acc_rings.values(), default=-1) + 1
                     )
@@ -2735,7 +2736,7 @@ class RingLowering:
         for key in [k for k in self.acc_rings if k not in used]:
             del self.acc_rings[key]
         for block, marks in found:
-            nodes = [dots[n] for n in marks]
+            nodes = list(marks)
             rings = [self.acc_rings[self.acc_keys[n]] for n in nodes]
             _, full, empty, tile = _acc(rings[0])
             count = self.step_counts.setdefault(rings[0], len(nodes))
@@ -2754,11 +2755,11 @@ class RingLowering:
                     gluon_ops.WaitRecord(),
                 ),
             )
-            block.insert(block.index(marks[nodes[0].name]["take"]), wait)
+            block.insert(block.index(marks[nodes[0]]["take"]), wait)
             last = len(nodes) - 1
             for i, (node, ring) in enumerate(zip(nodes, rings, strict=True)):
-                roles = marks[node.name]
-                old = _acc(renamed[node.name])
+                roles = marks[node]
+                old = _acc(renamed[node])
                 names = dict(zip(old, (_acc(ring)[0], full, empty, tile), strict=True))
                 claim = cast("ast.Assign", roles["claim"])
                 target = cast("ast.Name", claim.targets[0]).id

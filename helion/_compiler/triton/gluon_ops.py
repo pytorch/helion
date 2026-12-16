@@ -1988,10 +1988,11 @@ class Stamp:
 class StepAccess:
     """A statement of a per-step dot's accumulator ring (``ExtendedAST._plan``):
     its ``role``, ``claim``, ``commit``, ``take`` or ``tile`` (the counter's
-    step), by the dot's name.  The dots one step issues share one claim and
-    one commit (``gluon_ring.RingLowering._step_groups``)."""
+    step), by the dot's node (names repeat across a kernel's graphs).  The
+    dots one step issues share one claim and one commit
+    (``gluon_ring.RingLowering._step_groups``)."""
 
-    dot: str
+    dot: torch.fx.Node
     role: str
 
 
@@ -2865,7 +2866,7 @@ def codegen_tmem_dot(
             for statement, role in zip(
                 (claim, *suffix), ("claim", "commit", "take", "tile"), strict=True
             ):
-                statement._plan = StepAccess(node.name, role)  # pyrefly: ignore [missing-attribute]
+                statement._plan = StepAccess(node, role)  # pyrefly: ignore [missing-attribute]
     elif in_place:
         # ``name`` joins the loop-carried accumulator's rename group, so before
         # the loop it names the accumulator's initial value: a zero fill the
