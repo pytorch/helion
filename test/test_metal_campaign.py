@@ -1084,7 +1084,13 @@ class TestPlot1(unittest.TestCase):
             return name
 
         with patch.object(report, "save", keep):
-            name = report.plot_operator_scorecard(ops, suite, Path("."), "Apple M5 Max")
+            name = report.plot_operator_scorecard(
+                ops,
+                suite,
+                Path("."),
+                "Apple M5 Max",
+                {"torch_eager": {}, "torch_compile": {}},
+            )
         self.assertEqual(name, "plot1_operators.png")
         (fig,) = figs
         self.addCleanup(plt.close, fig)
@@ -1108,7 +1114,8 @@ class TestPlot1(unittest.TestCase):
         )
         rows = ax.get_yticklabels()
         self.assertEqual(
-            [t.get_text() for t in rows], ["Helion", "torch.compile\n(Inductor)", "MLX"]
+            [t.get_text() for t in rows],
+            ["Helion", "torch.compile\n(Inductor,\nmax-autotune)", "MLX"],
         )
         self.assertEqual(
             [matplotlib.colors.to_hex(t.get_color()) for t in rows],
@@ -1154,11 +1161,225 @@ class TestPlot1(unittest.TestCase):
             notes,
         )
         self.assertIn("int4_gemm, q6k_matmul: torch eager and torch.compile run", notes)
+        # What ran: torch.compile's mode, and the int4 formats' bytes.
+        self.assertIn('mode="max-autotune-no-cudagraphs", fullgraph=True', notes)
+        self.assertIn(
+            "PyTorch's int4 MPS kernel (_weight_int4pack_mm) has its own packed "
+            "layout, which these eager arms do not use.",
+            notes,
+        )
+        self.assertIn(report.INT4_GEMM_BYTES, notes)
+
         self.assertIn("torch.compile on int4_gemm (wrong results)", notes)
         # Footnote lines fit the figure.
         width = fig.get_window_extent(renderer).width
         for t in fig.texts:
             self.assertLess(t.get_window_extent(renderer).x1, width, t.get_text())
+
+    def test_plot1_notes_follow_the_records(self) -> None:
+        from benchmarks.metal.campaign import claims
+        from benchmarks.metal.campaign import report
+        from benchmarks.metal.ops import int4_gemm
+        from benchmarks.metal.ops import rope
+
+        # The fixed notes state what the operators' code does.
+        self.assertIn(
+            f"per {int4_gemm.GROUP} weights ({0.5 + 4 / int4_gemm.GROUP:g})",
+            report.INT4_GEMM_BYTES,
+        )
+        tables = 2 / (2 * (rope.Q_HEADS + rope.KV_HEADS))
+        self.assertIn(f"add {tables:.1%} to the Q and K bytes", report.ROPE_TABLE_BYTES)
+        # What PyTorch ran on the quantized operators comes from each timed
+        # cell's recorded dispatches, per system: counts of shapes running the
+        # int4 kernel, dequantizing, or recording nothing.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "t1_cells.csv").write_text(
+            "cell,kernel,status,supplementary,torch_eager_kernels,"
+            "torch_compile_kernels,torch_eager_issue,torch_compile_issue\n"
+            "qmm_affine4:0,qmm_affine4,ok,False,int4pack_mm_x1,int4pack_mm_x1,2.0,2.0\n"
+            "qmm_affine4:1,qmm_affine4,ok,False,int4pack_mm_x1,gemm_x1,2.0,2.0\n"
+            "int4_gemm:0,int4_gemm,ok,False,copy_x1;gemm_x1,,2.0,\n"
+            "qmv_affine4:0,qmv_affine4,ok,False,,gemm_x1,2.0,2.0\n"
+            "qmv_affine4:1,qmv_affine4,ok,False,int4pack_mm_x1,gemm_x1,2.0,2.0\n"
+        )
+        int4 = report.pytorch_int4(tmp)
+
+        def n(timed: int, int4pack: int, unrecorded: int) -> dict[str, int]:
+            return {"timed": timed, "int4pack": int4pack, "unrecorded": unrecorded}
+
+        self.assertEqual(
+            int4,
+            {
+                "torch_eager": {
+                    "qmv_affine4": n(2, 1, 1),
+                    "qmm_affine4": n(2, 2, 0),
+                    "int4_gemm": n(1, 0, 0),
+                },
+                "torch_compile": {
+                    "qmv_affine4": n(2, 0, 0),
+                    "qmm_affine4": n(2, 1, 0),
+                    "int4_gemm": n(0, 0, 0),
+                },
+            },
+        )
+        line = report.quantized_line(
+            ["int4_gemm", "q6k_matmul", "qmm_affine4", "qmv_affine4"], int4
+        )
+        for sentence in (
+            (
+                "q6k_matmul: torch eager and torch.compile run PyTorch code that "
+                "dequantizes the whole weight on every call; Helion, MLX and llama.cpp "
+                "read the packed weight."
+            ),
+            (
+                "int4_gemm: torch eager dequantizes the whole weight on every call; "
+                "torch.compile has no timing on it."
+            ),
+            (
+                "qmm_affine4: torch eager runs PyTorch's int4 MPS kernel "
+                "(_weight_int4pack_mm) on every shape; torch.compile runs PyTorch's int4 "
+                "MPS kernel (_weight_int4pack_mm) on 1 of 2 shapes, dequantizes the "
+                "whole weight on 1 of 2 shapes."
+            ),
+            (
+                "qmv_affine4: torch eager runs PyTorch's int4 MPS kernel "
+                "(_weight_int4pack_mm) on 1 of 2 shapes, recorded no dispatches on 1 of "
+                "2 shapes; torch.compile dequantizes the whole weight on every call."
+            ),
+        ):
+            self.assertIn(sentence, line)
+        self.assertIn(
+            "int4_gemm, q6k_matmul: torch eager and torch.compile run PyTorch code "
+            "that dequantizes the whole weight on every call; Helion, MLX and "
+            "llama.cpp read the packed weight. PyTorch's int4 MPS kernel "
+            "(_weight_int4pack_mm) has its own packed layout, which these eager "
+            "arms do not use.",
+            report.quantized_line(["int4_gemm", "q6k_matmul"], {}),
+        )
+        # Without q6k_matmul, the packed weight's readers are Helion and MLX.
+        self.assertIn(
+            "Helion and MLX read the packed weight",
+            report.quantized_line(["int4_gemm"], {}),
+        )
+        # The regime figures take the shapes timed in both regimes, as
+        # reported and held to one, against torch eager and against MLX
+        # (mx.compile for the fused chains).
+        cols = [
+            "cell",
+            "kernel",
+            "status",
+            "supplementary",
+            "torch_eager_issue",
+            "torch_eager_issue_hold",
+            "torch_eager_issue_handoff",
+            "mlx_issue",
+            "mlx_issue_hold",
+            "mlx_issue_handoff",
+            "mlx_compile_issue",
+            "mlx_compile_issue_hold",
+            "mlx_compile_issue_handoff",
+        ]
+        cells = [
+            [
+                "softmax:0",
+                "softmax",
+                "ok",
+                "False",
+                "4.0",
+                "2.0",
+                "1.0",
+                "2.0",
+                "1.0",
+                "1.0",
+                "",
+                "",
+                "",
+            ],
+            [
+                "softmax:1",
+                "softmax",
+                "ok",
+                "False",
+                "64.0",
+                "",
+                "",
+                "2.0",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ],
+            [
+                "jsd:0",
+                "jsd",
+                "ok",
+                "False",
+                "1.0",
+                "1.0",
+                "1.0",
+                "9.0",
+                "9.0",
+                "9.0",
+                "2.0",
+                "4.0",
+                "1.0",
+            ],
+        ]
+        (tmp / "t1_cells.csv").write_text(
+            "\n".join(",".join(r) for r in [cols, *cells]) + "\n"
+        )
+        figures = report.regime_figures(tmp)
+        self.assertEqual(figures["torch_eager"]["shapes"], 2)
+        self.assertAlmostEqual(figures["torch_eager"]["reported"], 2.0)
+        self.assertAlmostEqual(figures["torch_eager"]["hold"], 2**0.5)
+        self.assertAlmostEqual(figures["torch_eager"]["handoff"], 1.0)
+        self.assertEqual(figures["mlx"]["shapes"], 2)
+        self.assertAlmostEqual(figures["mlx"]["reported"], 2.0)
+        self.assertAlmostEqual(figures["mlx"]["hold"], 2.0)
+        # RoPE's rows are the suite against MLX's: a Track 1 mx.fast.rope row
+        # without an MLX latency gives way to Track 2's rope_fast.
+        with open(tmp / "t1_cells.csv", "a") as f:
+            f.write("rope:0,rope,ok,False,1.0,1.0,1.0,,,,,,\n")
+        (tmp / "t2_cells.csv").write_text(
+            "cell,kernel,status,mlx_issue,mlx_issue_hold,mlx_issue_handoff\n"
+            "rope_fast:512,rope_fast,ok,8.0,8.0,8.0\n"
+        )
+        csv_text = (tmp / "t1_cells.csv").read_text().splitlines()
+        csv_text[0] += ",manifest_version"
+        csv_text = [csv_text[0]] + [
+            line + (",llm-4" if line.startswith("rope:") else ",")
+            for line in csv_text[1:]
+        ]
+        (tmp / "t1_cells.csv").write_text("\n".join(csv_text) + "\n")
+        figures = report.regime_figures(tmp)
+        self.assertEqual(figures["mlx"]["shapes"], 3)
+        self.assertAlmostEqual(figures["mlx"]["reported"], (2.0 * 2.0 * 8.0) ** (1 / 3))
+        # The claims table keeps the draft's legacy suite figure, and gives
+        # the mx.compile one in its own row.
+        red = {
+            "suite": {
+                "legacy_issue": {"geomean": 1.51, "shapes": 2, "at_or_above_1": 2},
+                "legacy_gpu": {"geomean": 1.63, "shapes": 2, "at_or_above_1": 2},
+                "compiled_chain_issue": {"geomean": 1.38},
+                "compiled_chain_gpu": {"geomean": 1.49},
+            },
+            "tables": {},
+        }
+        rows = {
+            claim: (w, g) for _, claim, _, w, g, ok in claims.evaluate(red, None) if ok
+        }
+        self.assertEqual(
+            rows["overall geometric mean (rope vs mx.fast.rope)"], ("1.51x", "1.63x")
+        )
+        self.assertEqual(
+            rows[
+                "overall geometric mean, mx.compile for the fused chains (not in the "
+                "draft)"
+            ],
+            ("1.38x", "1.49x"),
+        )
 
 
 @unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")

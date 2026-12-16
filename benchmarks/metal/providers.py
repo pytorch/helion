@@ -16,6 +16,8 @@ from typing import cast
 import torch
 from torch.utils._pytree import tree_map
 
+from .compile_options import TORCH_COMPILE_FULLGRAPH
+from .compile_options import TORCH_COMPILE_MODE
 from .inputs import from_mlx
 from .inputs import to_mlx
 
@@ -127,9 +129,8 @@ def bind(
             # Replaying a retained graph needs buffers the backward did not
             # donate; TritonBench sets the same for its backward compiles.
             torch._functorch.config.donated_buffer = False
-        # TritonBench's compile variants use max-autotune without CUDA graphs.
         compiled = torch.compile(
-            op.eager, fullgraph=True, mode="max-autotune-no-cudagraphs"
+            op.eager, fullgraph=TORCH_COMPILE_FULLGRAPH, mode=TORCH_COMPILE_MODE
         )
         return _torch_bound(torch_call(op, compiled, inputs))
     assert provider == "helion", provider

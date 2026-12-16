@@ -171,9 +171,13 @@ def chains_span(c: Ctx) -> tuple[str, str]:
     return out[0], out[1]
 
 
-def suite(metric: str, what: str) -> Callable[[Ctx], str]:
+def suite(metric: str, what: str, mapping: str = "legacy") -> Callable[[Ctx], str]:
+    """The operator suite against MLX in a mapping: the draft's (legacy, the
+    fused chains against MLX's uncompiled ops) or ``compiled_chain`` (against
+    mx.compile, MLX's best arm for them)."""
+
     def f(c: Ctx) -> str:
-        s = c.red["suite"].get(f"legacy_{metric}", {})
+        s = c.red["suite"].get(f"{mapping}_{metric}", {})
         if what == "geo":
             return fx(s.get("geomean"))
         return f"{s.get('at_or_above_1')}/{s.get('shapes')}"
@@ -286,6 +290,15 @@ CLAIMS: list[tuple[str, str, str, Callable[[Ctx], Any]]] = [
         lambda c: (
             suite("gpu", "geo")(c) + c.rope_note("rope", "gpu"),
             suite(LAT, "geo")(c) + c.rope_note("rope", LAT),
+        ),
+    ),
+    (
+        "Suite",
+        "overall geometric mean, mx.compile for the fused chains (not in the draft)",
+        "–",
+        lambda c: (
+            suite("gpu", "geo", "compiled_chain")(c) + c.rope_note("rope", "gpu"),
+            suite(LAT, "geo", "compiled_chain")(c) + c.rope_note("rope", LAT),
         ),
     ),
     ("Suite", "1-row qmm_affine4", "0.79x-0.94x", slice_rng("qmm_affine4 1 row")),

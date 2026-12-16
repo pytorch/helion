@@ -93,6 +93,8 @@ from matplotlib.ticker import FixedLocator  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import FuncFormatter  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import NullFormatter  # pyrefly: ignore[missing-import]
 
+from ..compile_options import TORCH_COMPILE_FULLGRAPH
+from ..compile_options import TORCH_COMPILE_MODE
 from . import claims
 from .reduce import CHAINS
 from .reduce import COMPOSED
@@ -455,9 +457,30 @@ OPERATOR_BASES = {
     "torch_eager": ("torch eager", ("helion", "torch_compile", "mlx")),
     "mlx": ("MLX", ("helion", "torch_compile", "torch_eager")),
 }
-# Formats PyTorch has no MPS kernel for: its eager arm dequantizes the whole
-# weight on every call, then multiplies.
+# Quantized formats whose eager arm (ops/) dequantizes the whole weight on
+# every call, then multiplies.
 QUANTIZED = ("q6k_matmul", "qmv_affine4", "qmm_affine4", "int4_gemm")
+# The 4-bit ones. PyTorch has an int4 MPS kernel, _weight_int4pack_mm, with
+# its own packed layout, which these eager arms do not call; a cell that ran
+# it records a kernel named INT4PACK among its dispatches.
+INT4_OPS = ("int4_gemm", "qmm_affine4", "qmv_affine4")
+INT4PACK = "int4pack"
+# What a reader needs about some operators' arms: MLX's on decode_attention
+# (its SDPA, whose full-attention kernel serves the 16-query-row shapes),
+# the two int4 formats' bytes (ops/int4_gemm.py: no scales, and MLX's
+# 16-bit scale and bias per GROUP weights), and RoPE's tables (ops/rope.py:
+# two T x D tables beside Q_HEADS + KV_HEADS heads read and written).
+MLX_ARM_NOTES = {
+    "decode_attention": "MLX's SDPA (mx.fast.scaled_dot_product_attention)",
+}
+INT4_GEMM_BYTES = (
+    "int4_gemm: Helion's format carries no scales (0.5 bytes per weight); MLX's "
+    "affine format adds a 16-bit scale and bias per 64 weights (0.5625)."
+)
+ROPE_TABLE_BYTES = (
+    "On rope, Helion, torch eager and torch.compile read cos and sin tables, which "
+    "add 2.5% to the Q and K bytes mx.fast.rope reads and writes."
+)
 
 
 def bar_from_one(
@@ -802,7 +825,11 @@ OPERATOR_FAMILIES = (
 # Plot 1's rows: the system, its name on the row, its color.
 SCORE_ROWS = (
     ("helion", "Helion", HELION_C),
-    ("torch_compile", "torch.compile\n(Inductor)", INDUCTOR_C),
+    (
+        "torch_compile",
+        f"torch.compile\n(Inductor,\n{TORCH_COMPILE_MODE.removesuffix('-no-cudagraphs')})",
+        INDUCTOR_C,
+    ),
     ("mlx", "MLX", MLX_C),
 )
 
@@ -829,12 +856,17 @@ def score_color(v: float) -> tuple[tuple[float, float, float], bool]:
 
 
 def operator_plot_text(
-    ops: list[dict[str, Any]], suite: dict[str, dict[str, Any]], chip: str
+    ops: list[dict[str, Any]],
+    suite: dict[str, dict[str, Any]],
+    chip: str,
+    int4_native: dict[str, dict[str, dict[str, int]]],
 ) -> tuple[str, str, list[str]]:
     """Plot 1's title, subtitle and footnote lines, from the data: the shapes
-    Helion is faster on, what each system is (MLX as its cells took it,
-    q6k_matmul's third system, the chains marked †), why the quantized
-    operators' speedups are large, and the values missing."""
+    Helion is faster on, what each system is (torch.compile's mode, MLX as
+    its cells took it, q6k_matmul's third system, the chains marked †, the
+    arms ``MLX_ARM_NOTES`` names), why the quantized operators' speedups are
+    large (``quantized_line``, from what PyTorch's cells ran:
+    ``int4_native``), the int4 formats' bytes, and the values missing."""
     h = suite.get("helion") or {}
     subtitle = "Latency per call, geometric mean over each operator's shapes" + (
         f"; Helion faster than torch eager on {h['wins']} of {h['n']} shapes"
@@ -857,13 +889,27 @@ def operator_plot_text(
             "GPU end. Color: white at 1×, green faster (log scale, full at "
             f"{SCORE_FAST:g}×), red slower (full at {SCORE_SLOW:g}×)."
         ),
-        "torch.compile: its default backend, Inductor." + (f" {row}" if row else ""),
+        " ".join(
+            part
+            for part in (
+                (
+                    "torch.compile: Inductor (its default backend), "
+                    f'mode="{TORCH_COMPILE_MODE}", fullgraph={TORCH_COMPILE_FULLGRAPH}.'
+                ),
+                row,
+                mlx_arm_notes(ops),
+            )
+            if part
+        ),
         *(
             [
-                (
-                    f"{', '.join(quantized)}: torch eager and torch.compile run "
-                    "PyTorch code that dequantizes the whole weight on every call; "
-                    "Helion, MLX and llama.cpp read the packed weight."
+                " ".join(
+                    part
+                    for part in (
+                        quantized_line(quantized, int4_native),
+                        INT4_GEMM_BYTES if "int4_gemm" in quantized else "",
+                    )
+                    if part
                 )
             ]
             if quantized
@@ -873,6 +919,175 @@ def operator_plot_text(
         f"{chip}.",
     ]
     return "Operators on Metal: speedups over torch eager", subtitle, lines
+
+
+def quantized_line(
+    quantized: list[str], int4: dict[str, dict[str, dict[str, int]]]
+) -> str:
+    """Why the quantized operators' speedups over torch eager are large, from
+    what PyTorch's cells ran (``int4``, ``pytorch_int4``'s counts): the
+    operators whose torch eager and torch.compile cells all dequantize the
+    whole weight on every call (``dequantizes``), against Helion and MLX
+    (and llama.cpp) reading the packed weight; and per other operator what
+    each PyTorch system's cells show."""
+    systems = (("torch_eager", "torch eager"), ("torch_compile", "torch.compile"))
+    both = [k for k in quantized if all(dequantizes(int4, s, k) for s, _ in systems)]
+    parts = []
+    if both:
+        readers = (
+            "Helion, MLX and llama.cpp" if "q6k_matmul" in both else "Helion and MLX"
+        )
+        parts.append(
+            f"{', '.join(both)}: torch eager and torch.compile run PyTorch code that "
+            f"dequantizes the whole weight on every call; {readers} read the packed "
+            "weight."
+            + (
+                " PyTorch's int4 MPS kernel (_weight_int4pack_mm) has its own packed "
+                "layout, which these eager arms do not use."
+                if any(k in INT4_OPS for k in both)
+                else ""
+            )
+        )
+    for k in quantized:
+        if k not in both:
+            parts.append(
+                f"{k}: "
+                + "; ".join(f"{name} {int4_shapes(int4, s, k)}" for s, name in systems)
+                + "."
+            )
+    return " ".join(parts)
+
+
+def dequantizes(
+    int4: dict[str, dict[str, dict[str, int]]], system: str, k: str
+) -> bool:
+    """Whether every shape of ``k`` the PyTorch system timed recorded
+    dispatches without PyTorch's int4 kernel (true without counts, as the
+    eager arms in ops/ do)."""
+    n = (int4.get(system) or {}).get(k)
+    return n is None or (n["timed"] > 0 and n["int4pack"] == 0 and n["unrecorded"] == 0)
+
+
+def int4_shapes(int4: dict[str, dict[str, dict[str, int]]], system: str, k: str) -> str:
+    """What a PyTorch system's cells of ``k`` show, from their counts: the
+    shapes running PyTorch's int4 kernel, dequantizing, and recording no
+    dispatches, or that it timed none."""
+    n = (int4.get(system) or {}).get(k)
+    if n is None:
+        return "dequantizes the whole weight on every call"
+    if not n["timed"]:
+        return "has no timing on it"
+    dequant = n["timed"] - n["int4pack"] - n["unrecorded"]
+    parts = []
+    if n["int4pack"]:
+        parts.append(
+            "runs PyTorch's int4 MPS kernel (_weight_int4pack_mm) on "
+            + (
+                "every shape"
+                if n["int4pack"] == n["timed"]
+                else f"{n['int4pack']} of {n['timed']} shapes"
+            )
+        )
+    if dequant:
+        parts.append(
+            "dequantizes the whole weight on "
+            + (
+                "every call"
+                if dequant == n["timed"]
+                else f"{dequant} of {n['timed']} shapes"
+            )
+        )
+    if n["unrecorded"]:
+        parts.append(
+            f"recorded no dispatches on {n['unrecorded']} of {n['timed']} shapes"
+        )
+    return ", ".join(parts)
+
+
+def pytorch_int4(rdir: Path) -> dict[str, dict[str, dict[str, int]]]:
+    """Per PyTorch system (torch eager, torch.compile) and quantized operator,
+    the suite shapes the system timed, and of them how many recorded
+    PyTorch's int4 MPS kernel (an ``INT4PACK`` kernel) among their dispatches
+    and how many recorded no dispatches."""
+    cells = suite_cells(rdir)
+    out: dict[str, dict[str, dict[str, int]]] = {}
+    for system in ("torch_eager", "torch_compile"):
+        out[system] = {}
+        for kernel in QUANTIZED:
+            rows = [r for r in cells if r["kernel"] == kernel]
+            if not rows:
+                continue
+            names = [
+                str(r.get(f"{system}_kernels") or "")
+                for r in rows
+                if cell_ratio(r, system, LAT)
+            ]
+            out[system][kernel] = {
+                "timed": len(names),
+                "int4pack": sum(INT4PACK in n for n in names),
+                "unrecorded": sum(not n for n in names),
+            }
+    return out
+
+
+def regime_figures(rdir: Path) -> dict[str, dict[str, Any]]:
+    """Helion's suite geomeans by latency over torch eager and over MLX
+    (mx.compile for the fused chains; RoPE's rows chosen as
+    ``operator_rows`` does for the suite against MLX), over the shapes with a
+    ratio in both GPU-clock regimes: as the plots report them (each system in
+    its faster regime: the ratio of the two best medians) and with both
+    systems held to one regime (the median of paired block ratios in it)."""
+    cells = suite_cells(rdir)
+    fast = [
+        r
+        for r in cells
+        if r["kernel"] == "rope" and fast_rope(r) and cell_ratio(r, "mlx", LAT)
+    ]
+    rope_fast = (
+        [
+            r
+            for r in load_csv(rdir / "t2_cells.csv")
+            if r.get("kernel") == "rope_fast"
+            and r.get("status") == "ok"
+            and cell_ratio(r, "mlx", LAT)
+        ]
+        if not fast
+        else []
+    )
+    rope = fast or rope_fast or [r for r in cells if r["kernel"] == "rope"]
+    against = {
+        "torch_eager": [(r, "torch_eager") for r in cells],
+        "mlx": [
+            (r, "mlx_compile" if r["kernel"] in CHAINS else "mlx")
+            for r in cells
+            if r["kernel"] != "rope"
+        ]
+        + [(r, "mlx") for r in rope],
+    }
+    out = {}
+    for base, pairs in against.items():
+        rows = [
+            [cell_ratio(r, col, m) for m in (LAT, f"{LAT}_hold", f"{LAT}_handoff")]
+            for r, col in pairs
+        ]
+        rows = [v for v in rows if all(v)]
+        out[base] = {
+            "shapes": len(rows),
+            "reported": gmean([v[0] for v in rows]),
+            "hold": gmean([v[1] for v in rows]),
+            "handoff": gmean([v[2] for v in rows]),
+        }
+    return out
+
+
+def mlx_arm_notes(ops: list[dict[str, Any]]) -> str:
+    """``MLX_ARM_NOTES`` for the operators with an MLX value, as one
+    sentence each."""
+    return " ".join(
+        f"{o['kernel']}'s MLX cell: {MLX_ARM_NOTES[o['kernel']]}."
+        for o in ops
+        if o["kernel"] in MLX_ARM_NOTES and o["values"].get("mlx")
+    )
 
 
 def third(o: dict[str, Any]) -> str:
@@ -886,6 +1101,7 @@ def plot_operator_scorecard(
     suite: dict[str, dict[str, Any]],
     out: Path,
     chip: str,
+    int4_native: dict[str, dict[str, dict[str, int]]],
 ) -> str | None:
     """Plot 1: per operator a column of cells, Helion, torch.compile and MLX
     (llama.cpp for q6k_matmul), each the system's latency speedup over
@@ -912,7 +1128,7 @@ def plot_operator_scorecard(
         if group:
             blocks.append((len(cols), len(cols) + len(group), header))
             cols += group
-    title, subtitle, footnote = operator_plot_text(ops, suite, chip)
+    title, subtitle, footnote = operator_plot_text(ops, suite, chip, int4_native)
     footnote = [w for line in footnote for w in textwrap.wrap(line, FOOTNOTE_CHARS)]
     top_in, cells_in, labels_in, note_in = 1.45, 1.35, 1.35, 0.22
     height = top_in + cells_in + labels_in + note_in * len(footnote) + 0.3
@@ -922,7 +1138,7 @@ def plot_operator_scorecard(
         """A height ``inches`` below the figure's top, as a figure fraction."""
         return 1 - inches / height
 
-    left, right = 0.105, 0.985
+    left, right = 0.12, 0.985
     fig.text(
         0.054,
         fy(0.42),
@@ -2904,6 +3120,7 @@ def plots_section(
     t3: dict[str, Any] | None,
     graphs: list[dict[str, Any]],
     t4: dict[str, Any] | None,
+    facts: dict[str, Any],
 ) -> list[str]:
     """The four plots, each with at most three caption bullets."""
     L: list[str] = []
@@ -2918,6 +3135,31 @@ def plots_section(
         L += [f"![Plot 1]({charts['plot1']})", ""]
         L += [suite_table(op_suite, "torch_eager"), ""]
         L += [suite_shapes(ops, "torch_eager"), ""]
+        regimes = facts.get("regime_figures") or {}
+        eager, mlx = regimes.get("torch_eager") or {}, regimes.get("mlx") or {}
+        mlx_n = ((facts.get("mlx_suite") or {}).get("helion") or {}).get("n")
+        if eager.get("shapes"):
+            L += [
+                "Each system is reported in its faster GPU-clock regime: a cell's "
+                "value is the ratio of the two systems' best medians. Held to one "
+                "regime instead, as the median of paired block ratios in it, Helion "
+                f"is {fx(eager['hold'])} (both in hold) and {fx(eager['handoff'])} "
+                f"(both in handoff) over torch eager, against {fx(eager['reported'])} "
+                f"reported, on the {eager['shapes']} shapes timed in both"
+                + (
+                    f"; over MLX {fx(mlx['hold'])} and {fx(mlx['handoff'])}, against "
+                    f"{fx(mlx['reported'])} reported on those {mlx['shapes']} shapes"
+                    + (
+                        " (the suite against MLX, Appendix)"
+                        if mlx["shapes"] == mlx_n
+                        else ""
+                    )
+                    if mlx.get("shapes")
+                    else ""
+                )
+                + ".",
+                "",
+            ]
         quantized = sorted(
             (
                 (o["kernel"], gmean(o["values"]["helion"]))
@@ -2927,6 +3169,8 @@ def plots_section(
             key=lambda kv: -(kv[1] or 0),
         )
         host = [x for x in losses if x["host"]]
+        int4 = facts.get("int4_native") or {}
+        dequant = [k for k, _ in quantized if dequantizes(int4, "torch_eager", k)]
         lead = []
         for k, _ in sorted(
             (
@@ -2947,16 +3191,28 @@ def plots_section(
         bullets(
             [
                 (
-                    "On the quantized operators ("
+                    "Helion's values on the quantized operators are "
                     + ", ".join(f"{k} {fx(v)}" for k, v in quantized)
-                    + " for Helion) PyTorch has no MPS kernel for the format, so "
-                    "eager dequantizes the whole weight on every call and then "
-                    "multiplies. These values measure that, not kernel quality alone"
+                    + ". "
+                    + quantized_line(
+                        [k for k, _ in quantized], facts.get("int4_native") or {}
+                    )
                     + (
-                        f"; Plot 1's {len(lead)} largest Helion values are "
+                        " PyTorch has no MPS kernel for Q6_K."
+                        if any(k == "q6k_matmul" for k, _ in quantized)
+                        else ""
+                    )
+                    + (
+                        f" On {', '.join(dequant)} these values measure the "
+                        "dequantization, not kernel quality alone."
+                        if dequant
+                        else ""
+                    )
+                    + (
+                        f" Plot 1's {len(lead)} largest Helion values are "
                         f"{', '.join(lead)}."
                         if len(lead) > 1
-                        else "."
+                        else ""
                     )
                 )
                 if quantized
@@ -2986,6 +3242,17 @@ def plots_section(
                     part
                     for part in (
                         mlx_row(ops),
+                        mlx_arm_notes(ops),
+                        "q6k_matmul's llama.cpp kernels run inside MLX's runtime "
+                        "(mx.fast.metal_kernel)."
+                        if any(
+                            o["kernel"] == "q6k_matmul" and o["values"].get("mlx")
+                            for o in ops
+                        )
+                        else None,
+                        ROPE_TABLE_BYTES
+                        if rope and rope["values"].get("mlx")
+                        else None,
                         (
                             "Its RoPE baseline, mx.fast.rope, was not timed against "
                             "torch eager, so the MLX RoPE cell is grey"
@@ -3005,6 +3272,11 @@ def plots_section(
                         f"torch.compile returns wrong results on {', '.join(wrong)}."
                         if wrong
                         else None,
+                        (
+                            "Every call reuses the same inputs, so a working set that "
+                            "fits the chip's system-level cache can stay in it across "
+                            "calls."
+                        ),
                         (
                             "By GPU time: the table above and Plot 1 by GPU time in "
                             "the Appendix; against MLX: the Appendix."
@@ -4000,6 +4272,7 @@ def write_md(
         t3,
         data["graphs"],
         t4,
+        data,
     )
     lines += [
         "## Numbers to update in the draft",
@@ -4286,11 +4559,15 @@ def main(argv: list[str] | None = None) -> None:
         "ops_mlx": ops_mlx,
         "mlx_suite": operator_suite(ops_mlx, ops_mlx_gpu),
         "rope_accuracy": rope_accuracy(args.reduced),
+        "int4_native": pytorch_int4(args.reduced),
+        "regime_figures": regime_figures(args.reduced),
         "groups": fragment_groups(args.reduced),
         "graphs": inductor_graphs(t3, args.t3.parent / "t3_graphs.csv" if t3 else None),
     }
     charts = {
-        "plot1": plot_operator_scorecard(ops, data["op_suite"], args.out, chip),
+        "plot1": plot_operator_scorecard(
+            ops, data["op_suite"], args.out, chip, data["int4_native"]
+        ),
         "mlx_ops": plot_operators(ops_mlx, args.out, chip, LAT, "operators_vs_mlx.png"),
         "mlx_ops_gpu": plot_operators(
             ops_mlx_gpu, args.out, chip, GPU, "operators_vs_mlx_gpu.png"
