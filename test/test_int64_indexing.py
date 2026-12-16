@@ -76,12 +76,17 @@ def test_loaded_slots_scale_in_the_index_dtype(
     """A slot loaded from a narrower table enters the pool's address in the
     kernel's index dtype, as a tile's indices do: in an int64-indexed kernel
     an int32 slot times the row stride (512) wraps past slot 2**22."""
+    # The cast looked for is the lowering's. With dtype asserts, which the
+    # dtype-asserts CI job turns on through HELION_DEBUG_DTYPE_ASSERTS, every
+    # load is followed by a cast to its own dtype, slots that need none
+    # included, so they are pinned off.
     kernel = helion.kernel(
         _gather_slots,
         backend="triton",
         static_shapes=True,
         autotune_effort="none",
         index_dtype=index_dtype,
+        debug_dtype_asserts=False,
     )
     pool = torch.zeros(1024, 512, dtype=torch.uint8)
     bound = kernel._bind_isolated((pool, torch.zeros(64, dtype=slot_dtype)))
