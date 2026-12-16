@@ -791,8 +791,8 @@ def stacked_page_runs(
 ) -> torch.Tensor:
     """``stacked_page_scores`` over a run of page pairs a task, its queries
     read once: an inner loop whose step stacks its pair's boxes in one ring slot
-    (a loop's dots, which an MMA partition may issue: ``cross_loop_mma_issue``;
-    the step's slot then opens with the stacked operand's first box)."""
+    (a loop's dots, which the MMA partition issues where the loop is
+    warp-specialized; the step's slot then opens with the stacked operand's first box)."""
     tasks = pages.size(0)
     steps = pages.size(1) // 2
     groups = q.size(1)
@@ -1065,9 +1065,8 @@ def summed_mm_then_ranged_attention(
     bounds: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``wide_mm_then_ranged_attention`` with the matmul's K steps summed in
-    registers, a fresh product a step: either root's dots may issue from the
-    body (``cross_loop_mma_issue``), on one channel whose slot is a matmul
-    step's two boxes.  An attention step's page box is half a slot, so its
+    registers, a fresh product a step: both roots' dots issue from the MMA
+    partition, on one channel whose slot is a matmul step's two boxes.  An attention step's page box is half a slot, so its
     four steps take two slots (``gluon_ring._pack_loops``)."""
     m, kk = x.size()
     n = w.size(0)

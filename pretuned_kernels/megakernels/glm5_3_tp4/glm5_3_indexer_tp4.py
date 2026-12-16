@@ -103,10 +103,6 @@ def mk_config(bound) -> helion.Config:
     # past 32 lanes, half the K steps (the slots' token boxes double again)
     k = 1 + (n > 32)
     config["block_sizes"] = [n, 256 // k, n, 128 // k]
-    # the logits root (the last) issues its MMAs from their own partition: the
-    # body runs the epilogue alone, a step's accumulators double-buffered
-    roots = bound.config_spec.cross_loop_mma_issue.length
-    config["cross_loop_mma_issue"] = ["body"] * (roots - 1) + ["mma"]
     return helion.Config(**config, **ring_config_fields(bound, RING_LOADS))
 
 

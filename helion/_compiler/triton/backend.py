@@ -1444,7 +1444,6 @@ class GluonBackend(TritonBackend):
             "cross_loop_dsmem",
             "worker_registers",
             "cross_loop_claim_groups",
-            "cross_loop_mma_issue",
         ):
             return True
         return key not in self._IGNORED_KEYS and super().supports_config_key(key)
@@ -1453,11 +1452,6 @@ class GluonBackend(TritonBackend):
         from .gluon_ring import tmem_prefetch_candidates
 
         return tmem_prefetch_candidates(device_ir)
-
-    def mma_issue_roots(self, device_ir: DeviceIR) -> list[bool]:
-        from .gluon_ring import mma_issue_roots
-
-        return mma_issue_roots(device_ir)
 
     def supports_block_ptr_indexing(self) -> bool:
         return False

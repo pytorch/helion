@@ -142,17 +142,6 @@ if TYPE_CHECKING:
 NUM_SM_VAR = "_NUM_SM"
 MAX_ACTIVE_CLUSTERS_VAR = "_MAX_ACTIVE_CLUSTERS"
 NUM_XCD_VAR = "_NUM_XCDS"
-_MMA_ISSUE = "cross_loop_mma_issue"
-
-
-def mma_issue(device_function: DeviceFunction, root: int) -> bool:
-    """``cross_loop_mma_issue``: whether the MMA partition issues top-level
-    root ``root``'s ring dots (the per-step and carried classes,
-    ``RingLowering._issue_class``), not its body; without the key, the body."""
-    issue = cast("list[str] | None", device_function.config.get(_MMA_ISSUE))
-    if issue is None:
-        return False
-    return issue[root] == "mma"
 
 
 def _nonnegative_cdiv(value: str, divisor: str) -> str:

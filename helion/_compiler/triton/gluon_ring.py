@@ -97,7 +97,6 @@ from ..indexing_strategy import concrete_extents
 from ..indexing_strategy import in_warp_specialized_loop
 from ..indexing_strategy import whole_box_descriptor
 from ..node_masking import loop_carries
-from ..program_id import mma_issue
 from ..tile_dependency import TILE_ACCESS_META
 from . import gluon_ops
 from .distributed_ops import tagged_access
@@ -2196,7 +2195,7 @@ class RingLowering:
     def _hold(
         self, interp: GraphInterpreter, node: torch.fx.Node
     ) -> dict[torch.fx.Node, object]:
-        """An MMA-partition dot (``cross_loop_mma_issue``) holds the computed
+        """An MMA-partition dot (``_PER_STEP`` or ``_CARRIED``) holds the computed
         operands its loop does not vary (inputs of the loop it does not carry): the body
         stores each once ahead of the loop (the dot's innermost; an outer loop
         not varying it stores it again each run) into a buffer of its own, which
@@ -2323,12 +2322,13 @@ class RingLowering:
         """The class of a dot under a warp-specialized loop that issues from the
         MMA partition once its operands are slots, else None (the body issues
         it): ``_RESIDENT``, its loop's accumulator resident and fresh (a ring
-        accumulator a loop); where the MMA side issues the root's dots
-        (``cross_loop_mma_issue``), ``_PER_STEP``, a fresh result each
-        statement (an accumulator a step), and ``_CARRIED``, a result its loop
-        carries into the input its accumulator is computed from
-        (``_carried_chain``: tensor memory the body rewrites between the steps'
-        MMAs, ``gluon_ops.carry_ready``)."""
+        accumulator a loop); of a dot in a loop's step (not a reduction loop's,
+        not a task's statement), ``_PER_STEP``, a fresh result each step (an
+        accumulator a step), and ``_CARRIED``, a result its loop carries into
+        the input its accumulator is computed from (``_carried_chain``: tensor
+        memory the body rewrites between the steps' MMAs,
+        ``gluon_ops.carry_ready``).  The MMA partition issues every dot it can,
+        as a dedicated MMA warp does."""
         df = self.device_function
         if not in_warp_specialized_loop(
             df, cast("GenerateAST", interp.cg), requested=True
@@ -2336,7 +2336,10 @@ class RingLowering:
             return None
         if gluon_ops.resident(df, node) and gluon_ops.fresh_accumulator(df, node):
             return _RESIDENT
-        if not self._mma_issue(node):
+        info = df.graph_info(node.graph)
+        if not isinstance(info, ForLoopGraphInfo) or isinstance(
+            info, ReductionLoopGraphInfo
+        ):
             return None
         if gluon_ops.per_step(df, node):
             # (Without the tensor memory for its ring the body issues it, in
@@ -2930,15 +2933,6 @@ class RingLowering:
         root = cg.current_root_graph_info
         return None if root is None else root.graph_id
 
-    def _mma_issue(self, dot: torch.fx.Node) -> bool:
-        """Whether the MMA partition issues the dots of the root ``dot`` sits in
-        (``mma_issue``)."""
-        df = self.device_function
-        if df.config.get("cross_loop_mma_issue") is None:
-            return False
-        roots = HostFunction.current().device_ir.root_ids
-        return mma_issue(df, roots.index(self._chain(dot)[-1]))
-
     def _chain(self, dot: torch.fx.Node) -> tuple[int, ...]:
         """The graph of ``dot`` and those around it (its loops' and branches'),
         innermost first, up to its root's."""
@@ -3015,9 +3009,7 @@ class RingLowering:
             self._carry_key(n): cast("tuple[int, int]", self._carry_key(n)[0])
             for info in df.graph_infos()
             for n in info.graph.nodes
-            if gluon_ops.is_dot(n)
-            and self._mma_issue(n)
-            and _carried_chain(df, n)[:1] == [n]
+            if gluon_ops.is_dot(n) and _carried_chain(df, n)[:1] == [n]
         }
         return tiles if _tmem_columns([*tiles.values()]) <= self._tmem_share() else {}
 
@@ -4716,45 +4708,6 @@ def _tail_dot(
         if explain:
             log.info("%s: no candidate loop %s: %s", _TAIL_KEY, info.block_ids, reason)
     return None
-
-
-def mma_issue_roots(device_ir: DeviceIR) -> list[bool]:
-    """Per top-level root, whether ``cross_loop_mma_issue`` decides who issues a
-    dot of it (``RingLowering._issue_class``): one in a loop, not a reduction
-    loop, whose result is fresh each step (no accumulator or a zero fill,
-    ``gluon_ops.per_step``) or that updates a loop carry its accumulator is
-    computed from (``_carried_chain``).  A resident accumulator's dot issues
-    from the MMA side whatever the key."""
-    parents = control_flow_parent_ids(device_ir.graphs)
-    entries = control_flow_parent_entries(device_ir.graphs)
-    found = set()
-    for info in device_ir.graphs:
-        if not isinstance(info, ForLoopGraphInfo) or isinstance(
-            info, ReductionLoopGraphInfo
-        ):
-            continue
-        updates = set()
-        for carry in loop_carries(entries[info.graph_id][0], info.graph):
-            update = carry.update
-            while isinstance(update, torch.fx.Node) and gluon_ops._is_identity(update):
-                update = update.args[0]
-            updates.add(update)
-        for node in info.graph.nodes:
-            acc = gluon_ops._accumulator(node) if gluon_ops.is_dot(node) else False
-            if (
-                acc is None
-                or gluon_ops._zero_fill(acc)
-                or (
-                    acc is not False
-                    and node in updates
-                    and gluon_ops._carried(node) is None
-                )
-            ):
-                graph: int | None = info.graph_id
-                while graph is not None:
-                    found.add(graph)
-                    graph = parents.get(graph)
-    return [root in found for root in device_ir.root_ids]
 
 
 def tmem_prefetch_candidates(device_ir: DeviceIR) -> list[list[int]]:
@@ -7180,11 +7133,6 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
                 "cross_loop_claim_groups",
                 "claim groups",
                 bool(config.get("cross_loop_claim_groups")),
-            ),
-            (
-                "cross_loop_mma_issue",
-                "dot issue",
-                bool(config.get("cross_loop_mma_issue")),
             ),
         ):
             if given:

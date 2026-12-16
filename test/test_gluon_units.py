@@ -52,6 +52,7 @@ from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
 from helion._testing.gluon_kernels import nvfp4_mm
+from helion._testing.gluon_kernels import paged_logits
 from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import running_max_dots
 from helion._testing.gluon_kernels import scale_then_chunked_wx
@@ -75,6 +76,7 @@ from helion._testing.gluon_kernels import wide_mm_then_paired_attention
 from helion._testing.gluon_kernels import wide_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as _RING
+from helion._testing.triton_codegen import body_issued_dots
 from helion._testing.triton_codegen import gluon_cpu_codegen
 from helion._testing.triton_codegen import gluon_tail_ring_config
 import helion.language as hl
@@ -97,9 +99,6 @@ from helion._compiler.triton import gluon_pipeline
 from helion._compiler.triton import gluon_ring
 from helion._compiler.triton.backend import GluonBackend
 from helion._compiler.triton.gluon_ops import tl_namespace
-from helion.autotuner.config_fragment import EnumFragment
-from helion.autotuner.config_fragment import ListOfChoices
-from helion.autotuner.config_spec import MMA_ISSUERS
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import DsmemSlabFacts
 
@@ -107,6 +106,26 @@ if TYPE_CHECKING:
     from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _keys_against_two_queries(
+    k: torch.Tensor, qa: torch.Tensor, qb: torch.Tensor
+) -> torch.Tensor:
+    """Each step's keys read by two dots fresh at each step (one TMA load, two
+    readers: a shared slot), their products summed over the steps."""
+    batches, steps, n, d = k.size()
+    m = qa.size(1)
+    out = torch.empty([batches, m, n], dtype=torch.float32, device=k.device)
+    for tile_b in hl.tile(batches, block_size=1):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for tile_s in hl.tile(steps, block_size=1):
+            keys = k[tile_b.begin, tile_s.begin, :, :]
+            a = hl.dot(qa[tile_b.begin, :, :], keys.T, out_dtype=torch.float32)
+            b = hl.dot(qb[tile_b.begin, :, :], keys.T, out_dtype=torch.float32)
+            acc = acc + a * b
+        out[tile_b.begin, :, :] = acc
+    return out
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
@@ -413,7 +432,7 @@ class TestAccumulatorRings(TestCase):
         shape, when tensor memory holds one of their rings: the two are live
         together, so they take no turns on a merged ring.  The per-step dot
         moves to the body, whose tensor memory with the resident ring's still
-        overfills: the ring falls back (refused under cross_loop_mma_issue)."""
+        overfills: the ring falls back."""
         x = torch.empty([256, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         config = {
@@ -425,12 +444,6 @@ class TestAccumulatorRings(TestCase):
             bound = _resident_and_step.bind((x, w, torch.empty_like(w)))
             with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
                 code = bound.to_triton_code(helion.Config(**config))
-            with self.assertRaisesRegex(
-                helion.exc.InvalidConfig, "no tensor memory for its accumulator rings"
-            ):
-                bound.to_triton_code(
-                    helion.Config(**config, cross_loop_mma_issue=["mma"])
-                )
         self.assertIn("gluon ring disabled", "\n".join(logs.output))
         self.assertNotIn("acc_claim(", code)
 
@@ -3856,7 +3869,7 @@ class TestStackedOperands(TestCase):
 
     @skipIfRefEager("generates code")
     def test_stacked_dot_from_mma_partition_waits_for_its_slot(self) -> None:
-        """Issued from an MMA partition (cross_loop_mma_issue), the stacked dot
+        """Issued from the MMA partition (its loop warp-specialized), the stacked dot
         still waits for its step's slot: with the queries held (read once a
         task), the step opens with the stacked operand's first box, whose
         acquire is the step's wait; the stacked view reads that box's slot, so
@@ -3883,7 +3896,6 @@ class TestStackedOperands(TestCase):
                         lanes.get(f.tensor_name, "pointer")
                         for f in bound.config_spec.memory_op_facts
                     ],
-                    "cross_loop_mma_issue": ["mma"],
                 }
             )
             code = bound.to_triton_code(config)
@@ -4247,8 +4259,8 @@ def _decayed_gated_state(
 
 
 class TestMmaLoop(TestCase):
-    """The dots ``cross_loop_mma_issue`` moves to the MMA partition: one rule
-    per accumulator class (``RingLowering._issue_class``)."""
+    """The dots the MMA partition issues: one rule per accumulator class
+    (``RingLowering._issue_class``)."""
 
     _CONFIG: dict[str, Any] = {  # noqa: RUF012
         **_RING,
@@ -4258,13 +4270,11 @@ class TestMmaLoop(TestCase):
     def _partitions(
         self, kernel: Any, args: tuple[object, ...], **config: object
     ) -> dict[str, str]:
-        """The partitions (by role) with the MMA side issuing the dots
-        (``cross_loop_mma_issue``), and the whole code."""
+        """The partitions (by role), the MMA side issuing the dots, and the
+        whole code."""
         with gluon_cpu_codegen():
             code = kernel.bind(args).to_triton_code(
-                helion.Config(
-                    **{**self._CONFIG, **config}, cross_loop_mma_issue=["mma"]
-                )
+                helion.Config(**{**self._CONFIG, **config})
             )
         parts = {
             m.group(1): part
@@ -4274,108 +4284,119 @@ class TestMmaLoop(TestCase):
         return parts | {"code": code}
 
     @skipIfRefEager("checks generated code")
-    def test_mma_issue_key(self) -> None:
-        """``cross_loop_mma_issue``: per top-level root 'body' or 'mma' ('mma'
-        only at a root with a dot the MMA partition may issue), a search
-        dimension; all 'body' (the implied default), and any entry without a
-        ring, is no entry; refused (InvalidConfig): entries a kernel without
-        such a dot cannot honor, other than one entry per root."""
-        spec = ConfigSpec(backend=GluonBackend())
-        # A kernel without a dot the MMA partition may issue has no entries.
-        with self.assertRaisesRegex(helion.exc.InvalidConfig, "no dot the MMA"):
-            spec.normalize({"cross_loop_mma_issue": ["mma"]})
-        spec.cross_loop_mma_issue = ListOfChoices(
-            EnumFragment(choices=MMA_ISSUERS),
-            length=2,
-            choices=(MMA_ISSUERS, ("body",)),
-        )
-        self.assertIn(
-            "cross_loop_mma_issue", {d.name for d in spec.iter_search_dimensions()}
-        )
-        for wrong in (["x", "body"], "mma", [1, 1], ["mma"], ["body", "mma"]):
-            with self.subTest(wrong=wrong), self.assertRaises(helion.exc.InvalidConfig):
-                spec.normalize(
-                    {**_RING, "cross_loop_mma_issue": wrong}, _fix_invalid=False
-                )
-        for config, kept in (
-            ({**_RING, "cross_loop_mma_issue": ["body", "body"]}, None),
-            ({**_RING, "cross_loop_mma_issue": ["mma", "body"]}, ["mma", "body"]),
-            ({"cross_loop_mma_issue": ["mma", "body"]}, None),
-        ):
-            spec.normalize(config)
-            self.assertEqual(config.get("cross_loop_mma_issue"), kept)
-        args = tuple(
-            torch.empty(shape, dtype=dtype)
-            for shape, dtype in (
-                ([64, 128, 512], torch.bfloat16),
-                ([64, 512, 64], torch.bfloat16),
-                ([64, 64], torch.bfloat16),
-                ([64, 512, 64], torch.bfloat16),
-                ([64, 512], torch.float32),
-            )
-        )
-        cases = [
-            (
-                _decayed_gated_state,
-                args,
-                {
-                    **_RING,
-                    "block_sizes": [16, 64],
-                    "cross_loop_pipeline": "dynamic",
-                    "cross_loop_mma_issue": ["mma"],
-                },
-                "per top-level root \\(expected 2",
-            ),
-        ]
-        with gluon_cpu_codegen():
-            for kernel, kernel_args, config, message in cases:
-                with (
-                    self.subTest(message=message),
-                    self.assertRaisesRegex(helion.exc.InvalidConfig, message),
-                ):
-                    kernel.bind(kernel_args).to_triton_code(helion.Config(**config))
+    def test_mma_side_waits_for_every_slot(self) -> None:
+        """Every operand an MMA-partition dot reads is one its partition waits
+        for: a ring slot the partition acquires (through slot views), the
+        step's first acquire of each channel waiting; a held operand
+        (``hold_wait``); a carried step operand behind its ``carry_claim``.  An
+        acquire the MMA side keeps only for a slot it names (dead-assignment
+        elimination drops the rest): a dot reading a slot by any other name
+        would run ahead of its TMA.  Plain and packed slots (flash attention,
+        two page boxes a slot), a slot two dots read (F28), a row-gathered
+        slot (F34), and the held and carried operands beside them."""
 
-    @skipIfRefEager("checks generated code")
-    def test_mma_issue_search_surface(self) -> None:
-        """The search varies ``cross_loop_mma_issue`` only where it matters:
-        per top-level root, ("body", "mma") for a root with a loop dot whose
-        result is fresh each step or that its loop carries, ("body",) for
-        the others (a resident K-loop dot issues from the MMA side either
-        way), no dimension without such a root; and a config without a ring
-        drops the key rather than failing codegen."""
-        x = torch.empty([1024, 512], dtype=torch.bfloat16)
-        y = torch.empty([512, 512], dtype=torch.bfloat16)
-        args = tuple(
-            torch.empty(shape, dtype=dtype)
-            for shape, dtype in (
-                ([64, 128, 512], torch.bfloat16),
-                ([64, 512, 64], torch.bfloat16),
-                ([64, 64], torch.bfloat16),
-                ([64, 512, 64], torch.bfloat16),
-                ([64, 512], torch.float32),
-            )
-        )
-        step = (
-            torch.empty([1024, 64], dtype=torch.bfloat16),
-            torch.empty([64, 512], dtype=torch.bfloat16),
-            torch.empty([512], dtype=torch.bfloat16),
-        )
+        def waits(code: str) -> int:
+            (mma,) = [
+                fn
+                for fn in ast.parse(code).body
+                if isinstance(fn, ast.FunctionDef) and fn.name.endswith("_mma")
+            ]
+            defs: dict[str, ast.expr] = {}
+            for node in ast.walk(mma):
+                if isinstance(node, ast.Assign) and isinstance(
+                    target := node.targets[0], ast.Name
+                ):
+                    defs[target.id] = node.value
+
+            def call(value: ast.expr | None) -> str:
+                if not isinstance(value, ast.Call) or not isinstance(
+                    value.func, ast.Attribute
+                ):
+                    return ""
+                return value.func.attr
+
+            waited: set[tuple[str, str]] = set()
+            for node in ast.walk(mma):
+                if call(node) == "ring_acquire" and not any(  # pyrefly: ignore [bad-argument-type]
+                    k.arg == "WAIT"
+                    for k in node.keywords  # pyrefly: ignore [missing-attribute]
+                ):
+                    full, step = node.args[1], node.args[3]  # pyrefly: ignore [missing-attribute]
+                    waited.add((ast.unparse(full), ast.unparse(step)))
+            source = ast.unparse(mma)
+            dots = [
+                n for n in ast.walk(mma) if call(n) in ("tmem_dot", "tmem_dot_scaled")
+            ]  # pyrefly: ignore [bad-argument-type]
+            for dot in dots:
+                for operand in dot.args[:2]:  # pyrefly: ignore [missing-attribute]
+                    names = [n.id for n in ast.walk(operand) if isinstance(n, ast.Name)]
+                    reads = [n for n in names if n in defs or "carry_operand" in n]
+                    self.assertTrue(reads, ast.unparse(operand))
+                    for name in reads:
+                        value = defs.get(name)
+                        kind = call(value)
+                        if "carry_operand" in name:
+                            self.assertIn("carry_claim(", source)
+                        elif kind == "ring_acquire":
+                            assert isinstance(value, ast.Call)
+                            key = (
+                                ast.unparse(value.args[1]),
+                                ast.unparse(value.args[3]),
+                            )
+                            self.assertIn(key, waited, name)
+                        else:
+                            self.assertEqual(kind, "hold_wait", name)
+            return len(dots)
+
+        q = torch.empty([64, 64], dtype=torch.bfloat16)
+        pages = torch.empty([5, 2, 64, 64], dtype=torch.bfloat16)
+        x = torch.empty([128, 512], dtype=torch.bfloat16)
+        w = torch.empty([256, 512], dtype=torch.bfloat16)
+        packed = torch.empty([8, 2, 64, 64], dtype=torch.bfloat16)
+        bounds = torch.empty([2], dtype=torch.int32)
+        keys = torch.empty([4, 6, 128, 64], dtype=torch.bfloat16)
+        queries = torch.empty([4, 64, 64], dtype=torch.bfloat16)
+        cache = torch.empty([64 * 16, 128], dtype=torch.bfloat16)
+        table = torch.empty([40, 16], dtype=torch.int32)
+        heads = torch.empty([40, 16, 128], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
-            for kernel, kernel_args, choices in (
-                (dot_mm, (x, y), ()),
-                (_decayed_gated_state, args, (("body",), ("body", "mma"))),
-            ):
-                with self.subTest(kernel=kernel.name):
-                    spec = kernel.bind(kernel_args).config_spec
-                    dimension = spec.cross_loop_mma_issue
-                    self.assertEqual(tuple(getattr(dimension, "choices", ())), choices)
-                    self.assertEqual(dimension.length, len(choices))
-            bound = step_scaled_mm.bind(step)
-            config = {"block_sizes": [128, 64], "cross_loop_mma_issue": ["mma"]}
-            for ring in ({}, {**_RING, "indexing": "pointer"}):
-                with self.subTest(ring=ring):
-                    code = bound.to_triton_code(helion.Config(**config, **ring))
-                    self.assertNotIn("acc_take(", code)
+            facts = paged_logits.bind((cache, table, heads)).config_spec
+        indexing = [
+            "pointer" if f.tensor_name == "pages" else "tensor_descriptor"
+            for f in facts.memory_op_facts
+        ]
+        for kernel, args, config, needle in (
+            (paired_attention, (q, pages, pages), {"block_sizes": []}, "hold_wait("),
+            (
+                summed_mm_then_ranged_attention,
+                (x, w, q.repeat(2, 1), packed, packed, bounds),
+                {
+                    "block_sizes": [64, 64, 64],
+                    "range_warp_specializes": [None, True, None, True],
+                },
+                "pack_n",
+            ),
+            (
+                _keys_against_two_queries,
+                (keys, queries, queries),
+                {"block_sizes": []},
+                "KEEP=True",
+            ),
+            (
+                paged_logits,
+                (cache, table, heads),
+                {
+                    "block_sizes": [],
+                    "range_warp_specializes": [True],
+                    "indexing": indexing,
+                },
+                "GATHER=True",
+            ),
+        ):
+            with self.subTest(kernel=kernel.name):
+                parts = self._partitions(kernel, args, **config)
+                self.assertIn(needle, parts["code"])
+                self.assertGreater(waits(parts["code"]), 0)
 
     @skipIfRefEager("checks generated code")
     def test_per_step_dot(self) -> None:
@@ -4526,7 +4547,6 @@ class TestMmaLoop(TestCase):
                     "block_sizes": [16, 64],
                     "range_warp_specializes": [None] * (slots - 1) + [True],
                     "cross_loop_pipeline": "dynamic",
-                    "cross_loop_mma_issue": ["body", "mma"],
                 }
                 codes.append(bound.to_triton_code(helion.Config(**config)))
         off, on = codes
@@ -4602,7 +4622,6 @@ class TestMmaLoop(TestCase):
             block_sizes=[64, 64],
             range_warp_specializes=[None, True],
             cross_loop_pipeline="dynamic",
-            cross_loop_mma_issue=["body", "mma"],
         )
         with gluon_cpu_codegen():
             code = scaled_keys_running_max.bind((q, k, k)).to_triton_code(config)
@@ -4647,7 +4666,6 @@ class TestMmaLoop(TestCase):
             **_RING,
             block_sizes=[128, 128, 128],
             range_warp_specializes=[None, True, None, None, True],
-            cross_loop_mma_issue=["body", "body", "mma"],
             cross_loop_pipeline="dynamic",
         )
         with gluon_cpu_codegen():
@@ -4706,7 +4724,6 @@ class TestMmaLoop(TestCase):
             **_RING,
             block_sizes=[128, 128, 128],
             range_warp_specializes=[None, True, None, True],
-            cross_loop_mma_issue=["body", "mma"],
         )
         with gluon_cpu_codegen():
             code = kernel.bind(args).to_triton_code(config)
@@ -4743,7 +4760,6 @@ class TestMmaLoop(TestCase):
             **_RING,
             block_sizes=[128, 128, 128],
             range_warp_specializes=[None, True, None, True],
-            cross_loop_mma_issue=["body", "mma"],
         )
         with (
             gluon_cpu_codegen(),
@@ -4812,10 +4828,10 @@ class TestMmaLoop(TestCase):
                 **_RING,
                 block_sizes=[64, 64, 64],
                 range_warp_specializes=[None, True, None, True],
-                cross_loop_mma_issue=[issue, issue],
             )
             with (
                 gluon_cpu_codegen(),
+                body_issued_dots() if issue == "body" else contextlib.nullcontext(),
                 self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs,
             ):
                 bound = summed_mm_then_ranged_attention.bind(
@@ -4866,7 +4882,6 @@ class TestMmaLoop(TestCase):
             **_RING,
             block_sizes=[128, 128, 128],
             range_warp_specializes=[None, True, None, True],
-            cross_loop_mma_issue=["body", "mma"],
         )
         with (
             gluon_cpu_codegen(),
@@ -4907,7 +4922,6 @@ class TestMmaLoop(TestCase):
             },
             block_sizes=[64] * 6,
             range_warp_specializes=[None, True, None, True, None, True],
-            cross_loop_mma_issue=["body", "body", "mma"],
             cross_loop_pipeline="dynamic",
         )
         args = (

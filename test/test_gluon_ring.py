@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 import functools
 import itertools
 import os
@@ -76,6 +77,7 @@ from helion._testing.gluon_kernels import wx_of_scaled_x
 from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.timeline_checks import check_written
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as RING
+from helion._testing.triton_codegen import body_issued_dots
 from helion._testing.triton_codegen import gluon_tail_ring_config
 import helion.language as hl
 from helion.runtime import timeline
@@ -3620,13 +3622,12 @@ class TestGluonRing(TestCase):
     def _issue_alike(
         self, kernel: object, args: tuple[object, ...], config: dict[str, object]
     ) -> tuple[str, list[torch.Tensor]]:
-        """``kernel``'s code with the MMA side issuing its dots
-        (``cross_loop_mma_issue``: none in the body), and its outputs with the
-        body issuing them and with the MMA side."""
-        _, body_issued = code_and_output(kernel, args, **config)
-        code, mma_issued = code_and_output(
-            kernel, args, **config, cross_loop_mma_issue=["mma"]
-        )
+        """``kernel``'s code with the MMA side issuing its dots (none in the
+        body), and its outputs with the body issuing them
+        (``body_issued_dots``) and with the MMA side."""
+        with body_issued_dots():
+            _, body_issued = code_and_output(kernel, args, **config)
+        code, mma_issued = code_and_output(kernel, args, **config)
         bodies = re.findall(r"def _helion_\w+_body\(.*?(?=\n@|\ndef )", code, re.DOTALL)
         self.assertEqual(len(bodies), 1)
         self.assertNotIn("tmem_dot(", bodies[0])
@@ -3635,7 +3636,7 @@ class TestGluonRing(TestCase):
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
     def test_per_step_dots(self) -> None:
-        """With the MMA side issuing (``cross_loop_mma_issue``) a dot whose
+        """With the MMA side issuing a dot whose
         result is fresh at each step issues from the MMA partition (a ring
         accumulator a step, which the body takes): exactly the body-issued dot,
         whatever the task count (an odd step count a task, several tasks a
@@ -3720,21 +3721,14 @@ class TestGluonRing(TestCase):
         slots = len(
             step_mm_then_step_pair_mm.bind(args).config_spec.range_warp_specialize
         )
-        _, body_issued = code_and_output(
-            step_mm_then_step_pair_mm,
-            args,
+        config = {
             **RING,
-            block_sizes=[128, 64, 128, 64],
-            range_warp_specializes=[None, True] * (slots // 2),
-        )
-        code, mma_issued = code_and_output(
-            step_mm_then_step_pair_mm,
-            args,
-            **RING,
-            block_sizes=[128, 64, 128, 64],
-            range_warp_specializes=[None, True] * (slots // 2),
-            cross_loop_mma_issue=["mma", "mma"],
-        )
+            "block_sizes": [128, 64, 128, 64],
+            "range_warp_specializes": [None, True] * (slots // 2),
+        }
+        with body_issued_dots():
+            _, body_issued = code_and_output(step_mm_then_step_pair_mm, args, **config)
+        code, mma_issued = code_and_output(step_mm_then_step_pair_mm, args, **config)
         for a, b in zip(body_issued, mma_issued, strict=True):
             self.assertTrue(torch.equal(a, b))
         found = re.search(r"def _helion_\w+_mma\(.*?(?=\n@|\ndef )", code, re.DOTALL)
@@ -3793,7 +3787,6 @@ class TestGluonRing(TestCase):
             **RING,
             "block_sizes": [128, 64, 128, 128, 64],
             "range_warp_specializes": [True] * slots,
-            "cross_loop_mma_issue": ["mma", "body"],
         }
         _, expected = code_and_output(step_pair_then_mm, args, **config)
         for pipeline in ("barrier", "static"):
@@ -4035,7 +4028,6 @@ class TestGluonRing(TestCase):
                 (x, w, q, k, v),
                 block_sizes=[128, 128, 128],
                 range_warp_specializes=[None, True, None, True],
-                cross_loop_mma_issue=["body", "mma"],
                 **RING,
             )
             s = q.float() @ k.flatten(0, 2).float().T
@@ -4061,7 +4053,6 @@ class TestGluonRing(TestCase):
                 (x, w, q, k, v, bounds),
                 block_sizes=[128, 128, 128],
                 range_warp_specializes=[None, True, None, True],
-                cross_loop_mma_issue=["body", "mma"],
                 **RING,
             )
             if lo == hi:  # (no keys: a 0 / 0 softmax)
@@ -4096,7 +4087,6 @@ class TestGluonRing(TestCase):
             (x, w, q, k, v, bounds),
             block_sizes=[128, 128, 128],
             range_warp_specializes=[None, True, None, True],
-            cross_loop_mma_issue=["body", "mma"],
             **RING,
         )
         s = q.float() @ k[1:6].flatten(0, 2).float().T
@@ -4135,14 +4125,14 @@ class TestGluonRing(TestCase):
             )
             for lo, hi in ((0, 1), (1, 6), (2, 5), (0, 8), (3, 3)):
                 bounds = torch.tensor([lo, hi], device=DEVICE, dtype=torch.int32)
-                code, (y, out) = code_and_output(
-                    summed_mm_then_ranged_attention,
-                    (x, w, q, k, v, bounds),
-                    block_sizes=[64, 64, 64],
-                    range_warp_specializes=[None, True, None, True],
-                    cross_loop_mma_issue=[issue, issue],
-                    **RING,
-                )
+                with body_issued_dots() if issue == "body" else nullcontext():
+                    code, (y, out) = code_and_output(
+                        summed_mm_then_ranged_attention,
+                        (x, w, q, k, v, bounds),
+                        block_sizes=[64, 64, 64],
+                        range_warp_specializes=[None, True, None, True],
+                        **RING,
+                    )
                 if lo == hi:  # (no keys: a 0 / 0 softmax)
                     expected = torch.full_like(out, float("nan"))
                 else:
@@ -4187,7 +4177,6 @@ class TestGluonRing(TestCase):
             },
             block_sizes=[64] * 6,
             range_warp_specializes=[None, True, None, True, None, True],
-            cross_loop_mma_issue=["body", "body", "mma"],
             cross_loop_pipeline="dynamic",
         )
         self.assertIn("_helion_ring_step0 + pack_n * 2 + 1", code)
@@ -4262,7 +4251,6 @@ class TestGluonRing(TestCase):
             **RING,
             block_sizes=[64, 256, 64],
             range_warp_specializes=[None, True, None, True],
-            cross_loop_mma_issue=["body", "mma"],
         )
         self.assertEqual(code.count("_helion_gluon.acc_buffers(64, 256, 2)"), 1)
         self.assertIn("_helion_gluon.acc_tile(64, 64)", code)

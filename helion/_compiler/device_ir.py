@@ -50,7 +50,6 @@ from ..autotuner.config_fragment import ConfigSpecFragment
 from ..autotuner.config_fragment import EnumFragment
 from ..autotuner.config_fragment import ListOfChoices
 from ..autotuner.config_spec import FULL_EXTENT_CATEGORIES
-from ..autotuner.config_spec import MMA_ISSUERS
 from ..autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from ..autotuner.config_spec import TRANSPORTS
 from ..autotuner.config_spec import VALID_CROSS_LOOP_PIPELINES
@@ -5922,14 +5921,6 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                         graph, device_ir.root_ids
                     )
         config_spec.multi_phase = len(device_ir.phases) > 1
-        if config_spec.supports_config_key("cross_loop_mma_issue") and any(
-            roots := backend.mma_issue_roots(device_ir)
-        ):
-            config_spec.cross_loop_mma_issue = ListOfChoices(
-                EnumFragment(choices=MMA_ISSUERS),
-                length=len(roots),
-                choices=tuple(MMA_ISSUERS if r else MMA_ISSUERS[:1] for r in roots),
-            )
         if config_spec.supports_config_key("pallas_load_buffer_count"):
             config_spec.pallas_load_buffer_count.length = sum(
                 isinstance(arg, torch.Tensor)

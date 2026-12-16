@@ -1022,8 +1022,8 @@ def mk_config(bound) -> helion.Config:
     served B=1 image. Several requests' rows: the q, k | v, gate and o_proj token
     tiles at every row (each weight tile streams once a step); the q rows' K step
     128 (their 128-row weight box and the BF16 input box: K step 256 is out of
-    shared memory from 32 lanes; 3 stages of it +0.4 us at B=3, 3148424); 5 ring
-    stages; the partial's in-band words Lamport words (as the GDN mixer's); over
+    shared memory from 32 lanes; 3 stages of it +0.4 us at B=3, 3148424); 4 ring
+    stages up to 32 lanes, 3 at 64; the partial's in-band words Lamport words (as the GDN mixer's); over
     2 requests up to 32 rows the norm's row sums and input over DSMEM (the
     all-reduce's 2 tasks a token one wave, clusters of 2: B=3 -0.7 us; at 2
     requests its 8 tasks a token would make clusters of 8, +8.3 us, 3150787)."""
@@ -1051,16 +1051,19 @@ def mk_config(bound) -> helion.Config:
     # Lamport words for every transport entry that can take them (none with
     # ``local_partial``).
     config["cross_loop_transport"] = lamport_transports(bound)
-    # The ring 5 deep: its slot is the projections' two 16 KB lanes and each of the
-    # cache splits' K / V page boxes takes a step of its own, so 4 stages hold one
-    # page pair of the split loop; the fifth lets the producer stream a box further
-    # ahead (B=8 local 128K 118.0 -> 114.4 us, 3187847).
-    config["num_stages"] = 5
+    # The rings as deep as shared memory holds (227 KB a CTA): the MMA partition
+    # issues the projections' and the split loop's dots on a channel of its own
+    # beside the body's, each num_stages deep, so 4 stages up to 32 lanes (B=2
+    # 192 KB, B=3-4 208 KB; 5 took 228-248 KB) and 3 at 64 lanes (B=5-8 192 KB;
+    # 4 took 240 KB).
+    config["num_stages"] = 4 if lanes <= 32 else 3
     if os.environ.get("Q35_ATTN_STAGES"):  # (probe)
         config["num_stages"] = int(os.environ["Q35_ATTN_STAGES"])
     # The ring's two one-warp producers recompute the proportional plan: 40 registers
-    # each (the rule's 24 spills it; 40, 56 and 80 time the same).
-    config["worker_registers"] = [40, 40]
+    # each (the rule's 24 spills it; 40, 56 and 80 time the same); the one-warp MMA
+    # partition issuing the split loop's dots shares their warpgroup, which runs at
+    # its members' highest budget.
+    config["worker_registers"] = [40, 40, 40]
     return helion.Config(**config)
 
 
