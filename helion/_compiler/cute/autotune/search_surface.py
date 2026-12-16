@@ -7129,9 +7129,12 @@ def normalize_finalize(
     preserve_keys = surface.implicit_default_keys_to_preserve(
         config_spec.tcgen05, config
     )
-    if config_spec.allowed_pid_types[0] != "flat":
+    if config_spec.allowed_pid_types[0] != "flat" or (
+        isinstance(config.get("pid_type"), str) and config["pid_type"] != "flat"
+    ):
         # ``Config.pid_type`` falls back to ``flat`` for a missing key,
-        # so a persistent choice is not an implicit default.
+        # so a persistent choice is not an implicit default (including one
+        # filled for a tcgen05 prologue when simt_gemv keeps ``flat`` allowed).
         preserve_keys = {*preserve_keys, "pid_type"}
     if config.get(MMA_DAG_PERSISTENT_KEY):
         # The persistent dag launch's program ids (set by its knob).
