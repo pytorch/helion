@@ -38,6 +38,7 @@ import statistics
 from typing import TYPE_CHECKING
 from typing import Any
 
+from . import monitor
 from . import pins
 from .campaign import PROBE_MARGIN
 from .campaign import SLOTS
@@ -57,6 +58,14 @@ if TYPE_CHECKING:
 # Clean rounds a checkpoint needs: each has every engine once, in an order that rotates between
 # rounds, every unit clean.
 MIN_ROUNDS = 3
+# Prefill is taken at each unit's first timed repetition (``unit_value``): a cooldown, the
+# untimed repetition, then the timed one, the same position for every engine.  The repetitions
+# after it run back to back on a GPU the forwards before them heat, a slow engine's 2-4 s
+# forwards into the thermal cap, which their median would count against the slower engine.
+FIRST_REP = frozenset(m["label"] for m in pins.MEASUREMENTS if m["phase"] == "prefill")
+# A first prefill repetition the appendix lists as capped: at least this share of its seconds
+# under a thermal cap (median over the counted rounds; ``first_rep_capped``).
+CAPPED_SHARE = 0.05
 # Megabytes per page of vm_stat's counters (16 KiB pages on Apple silicon).
 PAGE_MB = 16384 / 1e6
 DECODE_RULE = "Decode: each engine in its faster mode (synced per step, or its own generation loop)."
@@ -129,18 +138,28 @@ def load(t4: Path, name: str) -> dict[str, Any]:
     return recs
 
 
+def unit_value(m: dict[str, Any], key: str) -> tuple[float, float]:
+    """A unit's tokens per second and milliseconds for one measurement (decode's over all of its
+    tokens): prefill's first timed repetition (``FIRST_REP``), else the median repetition."""
+    if key in FIRST_REP:
+        s = m["seconds"][0]
+        return m["tokens"] / s, 1e3 * s
+    return m["tps_median"], m["ms_median"]
+
+
 def merged(results: list[dict[str, Any]]) -> dict[str, Any]:
     """An engine's measurements in one round from its units (each a record's ``result``): per
-    measurement the geometric mean of the units' medians (``tps_median``, ``ms_median``) and
-    the units' own medians (``units``)."""
+    measurement the geometric mean of the units' values (``unit_value``: ``tps``, ``ms``) and
+    the units' own tokens per second (``units``)."""
     out = {}
     for key, first in results[0]["measurements"].items():
         each = [r["measurements"][key] for r in results]
+        values = [unit_value(m, key) for m in each]
         out[key] = {
-            "tps_median": math.prod(m["tps_median"] for m in each) ** (1 / len(each)),
-            "ms_median": math.prod(m["ms_median"] for m in each) ** (1 / len(each)),
+            "tps": math.prod(v[0] for v in values) ** (1 / len(values)),
+            "ms": math.prod(v[1] for v in values) ** (1 / len(values)),
             "tokens": first["tokens"],
-            "units": [m["tps_median"] for m in each],
+            "units": [v[0] for v in values],
             # Every unit's timed decodes' first greedy tokens (None from runs before they
             # were kept).
             "token_ids": [ids for m in each for ids in m["token_ids"]]
@@ -325,9 +344,7 @@ def faster_mode(rounds: list[dict[str, Any]], side: str, label: str) -> str:
     """The mode of ``side``'s higher median tokens per second over the rounds (a tie, as
     llama-bench's single decode loop gives, is ``synced``)."""
     med = {
-        mode: statistics.median(
-            x[side][f"{label}|{mode}"]["tps_median"] for x in rounds
-        )
+        mode: statistics.median(x[side][f"{label}|{mode}"]["tps"] for x in rounds)
         for mode in pins.MODES
     }
     return max(pins.MODES, key=lambda mode: (med[mode], mode == "synced"))
@@ -460,9 +477,11 @@ def foreign_effect(
     name: str, recs: dict[str, Any], rounds: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Per engine and measurement (each mode of a decode), its clean rounds' tokens per second
-    split by whether the measurement's timed window (its spans and the reading after each,
-    ``monitor.window``; the whole unit for a measurement without spans, ``peak``) saw a foreign
-    process above ``HIGH_FOREIGN_PCT`` of a core: each side's
+    (``unit_value``) split by whether the repetitions they come from (``value_peak``: prefill's
+    first timed repetition and the reading after it; another measurement's timed window, its
+    spans and the reading after each, ``monitor.window``; the whole unit for a measurement
+    without spans, ``peak``) saw a foreign process above ``HIGH_FOREIGN_PCT`` of a core: each
+    side's
     median and the round-to-round range of the side with two or more rounds (the rounds without,
     when both have), ``flagged`` when the medians differ by more than that range.  With one round
     on each side there is no range: ``range`` None, never flagged."""
@@ -473,8 +492,10 @@ def foreign_effect(
         if not units or None in units:
             continue
         for label in units[0]["result"]["measurements"]:
-            tps = [u["result"]["measurements"][label]["tps_median"] for u in units]
-            high = [peak(u, label) > HIGH_FOREIGN_PCT for u in units]
+            tps = [
+                unit_value(u["result"]["measurements"][label], label)[0] for u in units
+            ]
+            high = [value_peak(u, label) > HIGH_FOREIGN_PCT for u in units]
             hi = [v for v, h in zip(tps, high, strict=True) if h]
             lo = [v for v, h in zip(tps, high, strict=True) if not h]
             if not hi or not lo:
@@ -495,6 +516,17 @@ def foreign_effect(
                 }
             )
     return out
+
+
+def value_peak(unit: dict[str, Any], label: str) -> float:
+    """The largest foreign process's CPU use over the repetitions a measurement's value comes
+    from (``unit_value``): prefill's first timed repetition and the reading after it, else the
+    measurement's whole timed window (``peak``)."""
+    spans = unit["result"]["measurements"][label].get("spans")
+    if label in FIRST_REP and spans:
+        top = monitor.window(unit["monitor"], [spans[0]])["foreign_max_proc"]
+        return top[0] if top else 0.0
+    return peak(unit, label)
 
 
 def peak(unit: dict[str, Any], label: str) -> float:
@@ -673,16 +705,61 @@ def ended_hot(
     return out
 
 
+def first_rep_capped(
+    name: str, recs: dict[str, Any], rounds: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Per engine and prefill measurement, over the counted rounds: the estimated seconds of
+    each unit's first timed repetition (the one prefill is taken at, ``FIRST_REP``) spent under
+    a thermal cap (``monitor.window`` over its span, which prorates each GPU sample by its
+    overlap) and its seconds, with the medians and the median of the per-round capped shares
+    (``share``); ``listed`` when that reaches ``CAPPED_SHARE``.  An engine none of whose rounds
+    has a span and a cap reading is kept with ``rounds`` 0, unjudged.  A capped repetition runs
+    slower than at full clocks."""
+    out = []
+    counted = [x["round"] for x in rounds]
+    for engine in engines_of(name):
+        for label in sorted(FIRST_REP):
+            capped, seconds = [], []
+            for r in counted:
+                rec = recs["time"][r][engine][-1]
+                spans = rec["result"]["measurements"][label].get("spans")
+                if not spans:
+                    continue
+                w = monitor.window(rec["monitor"], [spans[0]])
+                if w["gpu_capped_s"] is None:
+                    continue
+                capped.append(w["gpu_capped_s"])
+                seconds.append(spans[0][1] - spans[0][0])
+            share = (
+                statistics.median(c / t for c, t in zip(capped, seconds, strict=True))
+                if capped
+                else None
+            )
+            out.append(
+                {
+                    "engine": engine,
+                    "label": label,
+                    "capped_s": statistics.median(capped) if capped else None,
+                    "seconds": statistics.median(seconds) if seconds else None,
+                    "share": share,
+                    "rounds": len(capped),
+                    "listed": share is not None and share >= CAPPED_SHARE,
+                }
+            )
+    return out
+
+
 def side_tps(x: dict[str, Any], side: str, keys: dict[str, str]) -> float:
     """A round's tokens per second of ``side`` at its key (``keys``: side -> key)."""
-    return x[side][keys[side]]["tps_median"]
+    return x[side][keys[side]]["tps"]
 
 
 def side_ms(x: dict[str, Any], side: str, keys: dict[str, str], decode: bool) -> float:
-    """A round's time of ``side``'s median repetition, per token for decode (each record says
-    how many tokens its time covers), per forward for verify and prefill."""
+    """A round's time of ``side`` (``unit_value``: prefill's first timed repetition, else the
+    median one), per token for decode (each record says how many tokens its time covers), per
+    forward for verify and prefill."""
     v = x[side][keys[side]]
-    return v["ms_median"] / (v["tokens"] if decode else 1)
+    return v["ms"] / (v["tokens"] if decode else 1)
 
 
 def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
@@ -751,6 +828,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
     clocks = decode_clocks(name, recs, rounds)
     agreement = decode_tokens(name, rounds)
     forwards = long_forwards(name, recs, rounds)
+    capped = first_rep_capped(name, recs, rounds)
     ended = ended_hot(recs, rounds)
     rows = []
     for m in pins.MEASUREMENTS:
@@ -804,7 +882,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
                 "modes": {
                     out_side: {
                         mode: statistics.median(
-                            x[s][f"{m['label']}|{mode}"]["tps_median"] for x in rounds
+                            x[s][f"{m['label']}|{mode}"]["tps"] for x in rounds
                         )
                         for mode in pins.MODES
                     }
@@ -833,6 +911,7 @@ def reduce_checkpoint(t4: Path, name: str) -> dict[str, Any]:
         "decode_tokens": agreement,
         "long_forward": forwards,
         "ended_hot": ended,
+        "first_rep_capped": capped,
         "units": units,
         "tuned_keys": tuned_count(recs.get("tune")),
         "tune_s": (recs.get("tune") or {}).get("elapsed_s"),
@@ -956,9 +1035,45 @@ def markdown(
                 if warm > 1
                 else ""
             )
-            + "; each "
+            + "; decode and verify take each unit's median repetition, prefill its first timed "
+            "one (after the cooldown and the untimed repetition: the same position for every "
+            "engine), because the repetitions after it run back to back on a GPU the forwards "
+            "before them heat, a slow engine's into the thermal cap, and an engine whose first "
+            f"repetitions ran at least {CAPPED_SHARE:.0%} capped (the median over the rounds "
+            "with a cap reading) is listed in the appendix (a capped stock repetition raises "
+            "the engines' speedups over stock, a capped engine repetition lowers its own); "
+            "each "
             "engine's median over rounds with its range, and the median over rounds of the "
-            f"per-round speedup with its range. A unit counts only if {gate_text} in a reading "
+            "per-round speedup with its range."
+            + (
+                " A Transformers or mlx-lm timed verify forward follows its own cache fill and "
+                "untimed forward (llama-bench restores a saved state), which a slow engine's take "
+                "long enough to run partly under the thermal cap: that slows stock's verify alone "
+                "and, within a round, raises every engine's verify ratio over stock by the same "
+                "factor, leaving the comparison between engines as it is; where the long-forward "
+                "rule paces stock's fill but not a faster engine's, stock's verify runs cooler, "
+                "which lowers the other engines' verify speedups."
+                if req.get("verify_warm")
+                else ""
+            )
+            + (
+                " Above 8 rows (transformers' GgufLinear, MAX_GEMV_ROWS) stock Transformers "
+                "unpacks every GGUF linear's weight but the head's (which sees one row) to "
+                "float32 on each forward, so its GGUF verify 16 and prefill times include that "
+                "unpacking."
+                if any(p["check"]["panel"] == "gguf" for p in per)
+                else ""
+            )
+            + (
+                " Stock Transformers runs Qwen3.5's own PyTorch gated delta net on its GGUF "
+                "file: the pinned ggml-gated-delta-net loses its recurrent state under "
+                "transformers 5.27 (it reads cache_params, which transformers passes as cache), "
+                "which favors the engines over stock there."
+                if any(p["checkpoint"] == "qwen35-27b-gguf" for p in per)
+                else ""
+            )
+            + " "
+            f"A unit counts only if {gate_text} in a reading "
             "(every two seconds) during one of its timed repetitions, first after one, or right "
             "after the unit; one that did is run again. The check compares log probabilities "
             "at positions "
@@ -1108,7 +1223,7 @@ def markdown(
                 else ". Each decode window follows a GPU cooldown and one untimed repetition."
             ),
         ]
-    lines += ["", tokens_text(per)]
+    lines += ["", tokens_text(per), "", first_rep_capped_text(per)]
     if rule:
         lines += ["", long_forward_text(per, rule)]
     if end_rule:
@@ -1160,7 +1275,8 @@ def markdown(
         "Foreign CPU: each unit's diagnostics give each foreign process name's peak CPU use "
         "among the readings' top five. "
         + (
-            "Measurements whose timed window saw a foreign process above "
+            "Measurements whose timed window (prefill's: its first timed repetition, the one "
+            "it is taken at) saw a foreign process above "
             f"{HIGH_FOREIGN_PCT:g} % (the whole unit's peak, for a measurement without spans) "
             "against the rest, per engine and measurement where both occur, measured against "
             "the range of the side with two or more rounds (the rounds without, when both have): "
@@ -1194,7 +1310,9 @@ def markdown(
             (
                 "Every timing unit and attempt in the order they ran, with what the monitor saw: "
                 "whether it was clean (finished, not spoiled; a round counts only with its three "
-                "units clean); the synced decode's and the prefill's tokens per second and, during "
+                "units clean); the synced decode's and the prefill's tokens per second (each the "
+                "median of the unit's timed repetitions, which the per-round values take for "
+                "decode; prefill's take the first repetition) and, during "
                 "their timed repetitions, the GPU's mean performance state over their first second "
                 "and "
                 "over all of them (P1-P15, P15 the fastest), mean power, seconds under a thermal "
@@ -1486,6 +1604,39 @@ def rule_text(h: dict[str, Any], rule: float | None) -> str:
             if not h["end_state"]["rule"]
             else ""
         )
+    )
+
+
+def first_rep_capped_text(per: list[dict[str, Any]]) -> str:
+    """The appendix's line on the first prefill repetitions that ran partly under a thermal cap
+    (``first_rep_capped``), and the engines it could not judge."""
+    listed, unjudged = [], []
+    for p in per:
+        for u in p["first_rep_capped"]:
+            what = f"{p['check']['model']} {ENGINE_NAMES[u['engine']]} {u['label']}"
+            if u["listed"]:
+                listed.append(
+                    f"{what}: median share {u['share']:.0%} over {u['rounds']} "
+                    f"round{'s' if u['rounds'] != 1 else ''} (median {u['capped_s']:.2f} s "
+                    f"capped, median repetition {u['seconds']:.2f} s)"
+                )
+            elif not u["rounds"]:
+                unjudged.append(what)
+    return (
+        "First prefill repetitions under a thermal cap (each counted unit's first timed "
+        f"repetition, the one prefill is taken at; listed from a median {CAPPED_SHARE:.0%} of "
+        "its seconds capped over the counted rounds with a span and a cap reading, estimated "
+        "from the GPU samples overlapping it; a capped repetition runs slower than at full "
+        "clocks, so a capped "
+        "stock repetition raises the engines' speedups over stock and a capped engine "
+        "repetition lowers its own): "
+        + ("; ".join(listed) if listed else "none")
+        + (
+            f"; not judged (no span or cap reading): {', '.join(unjudged)}"
+            if unjudged
+            else ""
+        )
+        + "."
     )
 
 
@@ -1854,6 +2005,9 @@ def reduce(
             # Each checkpoint's longest counted prefill or verify forward and where the
             # long-forward rule ran cooldowns (``long_forwards``).
             "long_forward": {p["checkpoint"]: p["long_forward"] for p in per},
+            # Each checkpoint's first prefill repetitions under a thermal cap
+            # (``first_rep_capped``).
+            "first_rep_capped": {p["checkpoint"]: p["first_rep_capped"] for p in per},
             # Reference engines below stock Transformers, to be looked at (``below_stock``).
             "below_stock": [
                 {

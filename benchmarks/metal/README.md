@@ -428,11 +428,34 @@ every engine (the report's figure):
   stock Transformers' DynamicCache, and mlx-lm's sliding-window layers (Muse
   Glimmer's RotatingKVCache) on a multi-token update, concatenate on every
   update, as in every real step; llama.cpp preallocates its context.
-  llama-bench warms up once per test on an empty cache and refills the
-  prefix each repetition; in the M5 Max smoke its first repetition at depth
-  read 6-8 ms slower, which the median of the default three repetitions
-  leaves out;
-- prefill of a 2048-token prompt into an empty cache.
+  llama-bench warms up once per test on an empty cache, fills the prefix at
+  its first repetition at a depth and saves the state, and restores it for
+  every later repetition and test at that depth (b13311's llama-bench.cpp);
+  in the M5 Max smoke its first repetition at depth read 6-8 ms slower,
+  which the median of the default three repetitions leaves out. A
+  Transformers or mlx-lm timed verify forward follows its own cache fill and
+  untimed forward, which a slow engine's take long enough to run partly
+  under the thermal cap (stock Transformers' fill took 1-2 s on the M5 Max,
+  about 5 s on Qwen3.5-27B GGUF): that slows stock's verify alone and, within
+  a round, raises every engine's verify ratio over stock by the same factor,
+  leaving the comparison between engines as it is; where the long-forward
+  rule paces stock's fill but not a faster engine's, stock's verify runs
+  cooler, which lowers the other engines' speedups;
+- prefill of a 2048-token prompt into an empty cache, taken at each unit's
+  first timed repetition (after the cooldown and the untimed repetition: the
+  same position for every engine, llama-bench's first timed sample
+  included). The repetitions after it run back to back on a GPU the
+  forwards before them heat, a slow engine's 2-4 s forwards into the
+  thermal cap, so their median would count that heat against the slower
+  engine; an engine whose first repetitions ran at least 5 % capped (the
+  median over the rounds with a cap reading) is listed in the report's
+  appendix: a capped stock repetition raises the engines' speedups over
+  stock, a capped engine repetition lowers its own.
+
+Above 8 rows (transformers' GgufLinear, `MAX_GEMV_ROWS`) stock Transformers
+unpacks every GGUF linear's weight but the head's (which sees one row) to
+float32 on each forward, so its GGUF verify 16 and prefill times include
+that unpacking.
 
 Decode is measured after about 640 tokens of continuous generation: after
 the cooldown, five untimed 128-token repetitions run back to back, then the
@@ -656,8 +679,9 @@ CPU, matched (tg128 99/103, verify 97/299/754, pp2048 3668 tok/s, every
 block starting at P12.7-13.0), and on an M4 Max up to 8 busy loops moved no
 engine by more than about 3 %; this was the evidence for running Plot 4's M5
 Max run at 250 %. The report compares, per engine and measurement, the
-rounds whose timed window saw a foreign process above 80 % (the whole unit's
-peak, for a measurement without spans) with the rest, and flags a difference
+rounds whose timed window (prefill's: its first timed repetition, the one it
+is taken at) saw a foreign process above 80 % (the whole unit's peak, for a
+measurement without spans) with the rest, and flags a difference
 larger than the round-to-round range of the side with two or more rounds
 (the rounds without, when both have). Each run's diagnostics give each
 foreign process name's peak CPU use among the readings' top five. Each

@@ -1509,6 +1509,7 @@ def _measurements(scale: float, own: float) -> dict[str, dict[str, float]]:
                 "tps_median": scale * 1000.0,
                 "ms_median": 1.0,
                 "tokens": m["tokens"],
+                "seconds": [m["tokens"] / (scale * 1000.0)] * 3,
             }
         else:
             for mode, f, n in (("synced", 1.0, 128), ("own loop", own, 128)):
@@ -2121,7 +2122,7 @@ class TestReduction(unittest.TestCase):
         self.assertIn(
             "no long-forward rule: its recorded prefill and verify forwards in counted rounds "
             "(the timed ones; its untimed forwards were not recorded) were all under 5 s (the "
-            "longest 0.00 s, ",
+            "longest 2.05 s, ",
             joined,
         )
         self.assertIn(
@@ -2189,6 +2190,99 @@ class TestReduction(unittest.TestCase):
             "pp2048: a forward of 6.00 s, over the long-forward rule's 5 s",
             reduction.engine_problem(rec, "llamacpp") or "",
         )
+
+    def test_prefill_takes_the_first_repetition(self) -> None:
+        # Prefill's speedups come from each unit's first timed repetition (the later ones run
+        # on a GPU the forwards before them heat), and the appendix lists a first repetition
+        # that still ran partly under a thermal cap.
+        def heated(rec: dict) -> dict:
+            pp = rec["result"]["measurements"]["pp2048"]
+            pp["seconds"] = [2.048, 4.0, 4.1]  # stock: 1000 tok/s first, 512 median
+            pp["tps_median"], pp["ms_median"] = 2048 / 4.0, 4000.0
+            pp["spans"] = [[100.0, 102.048], [102.1, 106.1], [106.2, 110.3]]
+            rec["monitor"] = {
+                "gpu": [
+                    # (end, seconds, off, active, mean P-state, capped seconds, joules)
+                    [101.0, 1.0, 0.0, 1.0, 13.0, 0.0, 60.0],
+                    [102.0, 1.0, 0.0, 1.0, 11.0, 0.6, 60.0],
+                ],
+                "foreign": [],
+            }
+            return rec
+
+        over = dict.fromkeys(
+            ("time-r1b-stock", "time-r2a-stock", "time-r3c-stock"), heated
+        )
+        out = _run_dir(self, "llama31-8b-gguf", 3, **over)
+        summary = reduction.reduce(out, out / "report")
+        row = next(
+            r
+            for r in summary["numbers"]["rows"]
+            if r["label"] == "pp2048" and r["system"] == "helion"
+        )
+        # Helion 1.1x or 1.3x of stock's first repetition, not of its median's 512 tok/s.
+        self.assertAlmostEqual(row["speedup"], 1.1)
+        self.assertAlmostEqual(row["baseline_tps"], 1000.0)
+        entries = summary["numbers"]["first_rep_capped"]["llama31-8b-gguf"]
+        (capped,) = [u for u in entries if u["listed"]]
+        self.assertEqual((capped["engine"], capped["label"]), ("stock", "pp2048"))
+        self.assertAlmostEqual(capped["capped_s"], 0.6)
+        self.assertAlmostEqual(capped["share"], 0.6 / 2.048)
+        # The fixture's other engines record no spans: not judged, rather than "none".
+        self.assertEqual(
+            sorted(u["engine"] for u in entries if not u["rounds"]),
+            ["helion", "llamacpp"],
+        )
+        md = summary["markdown"]
+        self.assertIn("prefill its first timed one (after the cooldown", md)
+        self.assertIn(
+            "First prefill repetitions under a thermal cap (each counted unit's first timed "
+            "repetition, the one prefill is taken at; listed from a median 5% of its seconds "
+            "capped over the counted rounds with a span and a cap reading, estimated from the "
+            "GPU samples overlapping it; a capped repetition runs slower than at full clocks, so "
+            "a capped stock repetition raises the engines' speedups over stock and a capped "
+            "engine repetition lowers its own): Llama-3.1-8B Q4_K_M stock Transformers pp2048: "
+            "median share 29% over 3 "
+            "rounds (median 0.60 s capped, median repetition 2.05 s); not judged (no span or "
+            "cap reading): ",
+            md,
+        )
+        self.assertIn("Llama-3.1-8B Q4_K_M llama.cpp pp2048", md)
+
+    def test_value_peak_follows_the_value(self) -> None:
+        # Prefill's foreign-CPU split reads the first repetition and the reading after it (the
+        # value's), not a spike during a later repetition; other measurements keep their
+        # whole timed window.
+        def reading(t: float, pct: float) -> dict:
+            return {"t": t, "total_pct": pct, "top": [[pct, 1, "x"]], "flag": False}
+
+        unit = {
+            "result": {
+                "measurements": {
+                    "pp2048": {
+                        "spans": [[100.0, 102.0], [102.1, 104.0], [104.1, 106.0]]
+                    },
+                    "verify4": {"spans": [[90.0, 90.1]]},
+                }
+            },
+            "monitor": {
+                "gpu": [],
+                "foreign": [
+                    reading(101.0, 10.0),
+                    reading(103.0, 10.0),
+                    reading(105.0, 120.0),
+                ],
+            },
+            "diagnostics": {
+                "measurements": {
+                    "pp2048": {"foreign_max_proc": [120.0, 1, "x"]},
+                    "verify4": {"foreign_max_proc": [90.0, 1, "x"]},
+                }
+            },
+        }
+        self.assertEqual(reduction.value_peak(unit, "pp2048"), 10.0)
+        self.assertEqual(reduction.peak(unit, "pp2048"), 120.0)
+        self.assertEqual(reduction.value_peak(unit, "verify4"), 90.0)
 
     def test_several_run_directories(self) -> None:
         # Run directories with different checkpoints, the same recorded protocol and pins but
@@ -2372,7 +2466,9 @@ class TestReduction(unittest.TestCase):
                 "foreign_max_proc": [120.0, 9, "CrashPlanService"],
                 "measurements": windows,
             }
-            rec["result"]["measurements"]["pp2048"]["tps_median"] *= slow
+            pp = rec["result"]["measurements"]["pp2048"]
+            pp["tps_median"] *= slow
+            pp["seconds"] = [t / slow for t in pp["seconds"]]
             return rec
 
         def effect(over: dict) -> list:
@@ -2501,9 +2597,23 @@ class TestReduction(unittest.TestCase):
             }
         }
         got = reduction.merged([a, b])["pp512"]
-        self.assertAlmostEqual(got["tps_median"], 2000.0)
-        self.assertAlmostEqual(got["ms_median"], 256.0)
+        self.assertAlmostEqual(got["tps"], 2000.0)
+        self.assertAlmostEqual(got["ms"], 256.0)
         self.assertEqual((got["tokens"], got["units"]), (512, [1000.0, 4000.0]))
+        # Prefill takes each unit's first timed repetition, not its median.
+        pp = {
+            "measurements": {
+                "pp2048": {
+                    "tps_median": 512.0,
+                    "ms_median": 4000.0,
+                    "tokens": 2048,
+                    "seconds": [2.048, 4.0, 4.1],
+                }
+            }
+        }
+        got = reduction.merged([pp])["pp2048"]
+        self.assertAlmostEqual(got["tps"], 1000.0)
+        self.assertAlmostEqual(got["ms"], 2048.0)
 
     def test_mlx_definition(self) -> None:
         # mlx-lm's definition is checked with its model cast to float32: a bfloat16 checkpoint
