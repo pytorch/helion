@@ -187,6 +187,12 @@ class Reference:
         """The captured workload to time, or None to check the original binding only."""
         return binding
 
+    def written_rows(self, arguments: Arguments) -> dict[str, torch.Tensor]:
+        """Boolean row masks for partially written tensors. Keys are argument
+        names or result components such as ``result0``. Rows outside a mask
+        keep their original bits."""
+        return {}
+
     def written(self, arguments: Arguments, result: object) -> object:
         """What of a call's result the kernel defines: the result itself, or
         the part a kernel writes of an output it allocates uninitialized (the
