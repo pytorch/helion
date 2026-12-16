@@ -657,7 +657,10 @@ def long_forwards(
                     timed_only = timed_only or lf is None
                     if s > longest:
                         longest = s
-                        where = f"{ENGINE_NAMES[engine]} {label}, round {x['round']}"
+                        where = (
+                            f"{pins.CHECKPOINTS[name].label} {ENGINE_NAMES[engine]} "
+                            f"{label}, round {x['round']}"
+                        )
                     if lf and lf["cooldowns"]:
                         triggered.append(
                             {
@@ -1596,7 +1599,8 @@ def rule_text(h: dict[str, Any], rule: float | None) -> str:
                 if lf["timed_only"]
                 else ""
             )
-            + f" were all under {rule:g} s (the longest {lf['longest_s']:.2f} s, {lf['where']})"
+            + f" were all at most {rule:g} s (the longest {lf['longest_s']:.2f} s, "
+            f"{lf['where']})"
         )
         + (
             "; no end-state rule: none of its counted units ended with the thermal state not "
@@ -1675,9 +1679,10 @@ def long_forward_text(per: list[dict[str, Any]], rule: float) -> str:
         for t in p["long_forward"]["triggered"]:
             by.setdefault((t["engine"], t["label"]), []).append(t)
         for (engine, label), ts in by.items():
+            n = sum(t["cooldowns"] for t in ts)
             parts.append(
-                f"{p['check']['model']} {ENGINE_NAMES[engine]} {label}: "
-                f"{sum(t['cooldowns'] for t in ts)} cooldowns over rounds "
+                f"{p['check']['model']} {ENGINE_NAMES[engine]} {label}: {n} "
+                f"cooldown{'s' if n != 1 else ''} in round{'s' if len(ts) != 1 else ''} "
                 + ", ".join(str(t["round"]) for t in ts)
             )
     return (

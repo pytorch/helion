@@ -92,6 +92,7 @@ import matplotlib.pyplot as plt  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import FixedLocator  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import FuncFormatter  # pyrefly: ignore[missing-import]
 from matplotlib.ticker import NullFormatter  # pyrefly: ignore[missing-import]
+from matplotlib.transforms import Bbox  # pyrefly: ignore[missing-import]
 
 from ..compile_options import TORCH_COMPILE_FULLGRAPH
 from ..compile_options import TORCH_COMPILE_MODE
@@ -111,7 +112,6 @@ if TYPE_CHECKING:
     from matplotlib.backend_bases import RendererBase  # pyrefly: ignore[missing-import]
     from matplotlib.figure import Figure  # pyrefly: ignore[missing-import]
     from matplotlib.text import Text  # pyrefly: ignore[missing-import]
-    from matplotlib.transforms import Bbox  # pyrefly: ignore[missing-import]
 
 # One color per system, for Plots 1 and 4 and the appendix's MLX = 1x charts
 # (Plots 2 and 3 keep LAT_C and GPU_C): Helion blue, MLX and mlx-lm purple
@@ -1672,15 +1672,18 @@ T4_HELION_C = HELION_C
 T4_INK = PLOT_INK
 T4_NOTE_C = PLOT_NOTE_C
 T4_FOOTNOTE = (
-    (
-        "Decode: time per generated token.  Verify: one forward pass over new "
-        "tokens with a 1,024-token context."
-    ),
-    (
-        "Prefill: one 2,048-token prompt.  The y-axis scale is shared within "
-        "each row, not between rows."
-    ),
+    "Decode: time per generated token.  Verify: one forward pass over new tokens with a "
+    "1,024-token context.  The y-axis scale is shared within each row, not between rows."
 )
+# The prefill line, with its clause when an engine's first repetitions ran partly capped
+# (the summary's ``first_rep_capped``), and the GGUF line, with its Qwen3.5 clause.
+T4_PREFILL = "Prefill: one 2,048-token prompt, each round's first timed repetition"
+T4_CAPPED = "; some ran partly thermally capped (appendix)"
+T4_GGUF = (
+    "GGUF verify 16 and prefill: stock unpacks GGUF weights to float32 per forward above 8 "
+    "tokens"
+)
+T4_GDN = "; on Qwen3.5-27B GGUF stock runs PyTorch's gated delta net throughout"
 
 
 def t4_rows(t4: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -1769,42 +1772,85 @@ def t4_value(v: float) -> str:
     return f"{v:.2f}×" if v < 2 else f"{v:.1f}×"
 
 
-def t4_unclash(fig: Figure, labels: list[Text], values: list[float]) -> None:
-    """When two value labels of one panel would overlap (pairs of near-equal
-    bars), raise the label of the taller bar (``values``: each label's bar; the
-    right one's when the bars are equal) above the other's, until no two
-    overlap: the labels then stack in the bars' order whichever side is taller.
-    The passes end: a label moves only because of a label below it in that
-    order, so the lowest never moves; once the k - 1 labels below one have
-    stopped, it rises at most k - 1 more times, at least once in each pass in
-    which it moves, so fewer than n ** 2 passes settle a panel of n labels."""
+def t4_unclash(
+    fig: Figure,
+    labels: list[Text],
+    values: list[float],
+    ticks: list[int] | None = None,
+) -> None:
+    """When value labels of one panel would overlap (pairs of near-equal bars), stack
+    them in their bars' order (``values``: each label's bar): the taller bar's label
+    rises above the other's, until no two overlap.  The two labels of a measurement
+    (``ticks``: each label's measurement; by default the tick nearest it) that print
+    the same value always sit side by side at the same height (``t4_level_equal``)
+    and move as one, so that no stacking suggests a lead the printed values do not
+    show.  The passes end: a group moves only because of a group below it in that
+    order (its tallest bar, then its position), so the lowest never moves; once the
+    k - 1 groups below one have stopped, it rises at most k - 1 more times, at least
+    once in each pass in which it moves, so fewer than n ** 2 passes settle a panel
+    of n groups."""
     renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
-    panels: dict[int, list[tuple[Text, tuple[float, float]]]] = {}
-    for text, v in zip(labels, values, strict=True):
+    if ticks is None:
+        ticks = [round(t.get_position()[0]) for t in labels]
+    panels: dict[int, list[tuple[Text, tuple[float, float], int]]] = {}
+    for text, v, tick in zip(labels, values, ticks, strict=True):
         if text.axes is not None:
             panels.setdefault(id(text.axes), []).append(
-                (text, (v, text.get_position()[0]))
+                (text, (v, text.get_position()[0]), tick)
             )
     for group in panels.values():
-        for _ in range(len(group) ** 2 + 1):
+        units = t4_level_equal(group, renderer)
+        for _ in range(len(units) ** 2 + 1):
             moved = False
-            for (p, kp), (q, kq) in itertools.combinations(group, 2):
-                a, b = extent(p, renderer), extent(q, renderer)
-                if not (a.x0 < b.x1 and b.x0 < a.x1 and a.y0 < b.y1 and b.y0 < a.y1):
+            for (p, kp), (q, kq) in itertools.combinations(units, 2):
+                ps = [extent(t, renderer) for t in p]
+                qs = [extent(t, renderer) for t in q]
+                if not any(x.overlaps(y) for x in ps for y in qs):
                     continue
-                (_, below), (high, above) = (
-                    ((p, a), (q, b)) if kp < kq else ((q, b), (p, a))
-                )
-                inv = high.axes.transData.inverted()  # pyrefly: ignore[missing-attribute]
-                x, y = high.get_position()
+                a, b = Bbox.union(ps), Bbox.union(qs)
+                below, (high, above) = (a, (q, b)) if kp < kq else (b, (p, a))
+                inv = high[0].axes.transData.inverted()  # pyrefly: ignore[missing-attribute]
                 lift = (
                     inv.transform((0, below.y1 + 1))[1]
                     - inv.transform((0, above.y0))[1]
                 )
-                high.set_position((x, y + lift))
+                for t in high:
+                    x, y = t.get_position()
+                    t.set_position((x, y + lift))
                 moved = True
             if not moved:
                 break
+
+
+def t4_level_equal(
+    group: list[tuple[Text, tuple[float, float], int]], renderer: RendererBase
+) -> list[tuple[list[Text], tuple[float, float]]]:
+    """A panel's labels as the groups ``t4_unclash`` stacks, each with its order key (its
+    tallest bar, then its position): the two labels of one measurement (the same tick) that
+    print the same value sit at the higher one's height, spread apart just enough to clear
+    each other when they would overlap, and form one group; every other label is a group of
+    its own.  Leveling a level pair again moves nothing."""
+    paired: set[int] = set()
+    units: list[tuple[list[Text], tuple[float, float]]] = []
+    for (p, kp, tp), (q, kq, tq) in itertools.combinations(group, 2):
+        if id(p) in paired or id(q) in paired:
+            continue
+        if tp != tq or p.get_text() != q.get_text():
+            continue
+        left, right = sorted((p, q), key=lambda t: t.get_position()[0])
+        y = max(p.get_position()[1], q.get_position()[1])
+        left.set_y(y)
+        right.set_y(y)
+        gap = extent(left, renderer).x1 - extent(right, renderer).x0 + 2
+        if gap > 0:
+            inv = left.axes.transData.inverted()  # pyrefly: ignore[missing-attribute]
+            dx = inv.transform((gap / 2, 0))[0] - inv.transform((0, 0))[0]
+            left.set_x(left.get_position()[0] - dx)
+            right.set_x(right.get_position()[0] + dx)
+        paired |= {id(p), id(q)}
+        units.append(([left, right], max(kp, kq)))
+    units += [([t], k) for t, k, _ in group if id(t) not in paired]
+    return units
 
 
 def t4_fit(fig: Figure, rows: list[tuple[list[Axes], list[Text]]]) -> bool:
@@ -1845,8 +1891,9 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     stock Transformers in the same format (the dashed 1× line), its value in its
     color and a thin line for its range over rounds. The y scale is shared
     within a row. A vertical small-multiples chart by design: the owner gave
-    this figure as the example. The footnote gives the definitions, then the
-    chip with the rounds, then the decode rule on its own line."""
+    this figure as the example. The footnote gives the definitions (prefill's
+    first repetition, and the GGUF stock path when a GGUF row is drawn), then
+    the chip with the rounds, then the decode rule on its own line."""
     rows_all = t4_rows(t4)
     if not any(t4_ok(r) for r in rows_all):
         return None
@@ -1895,6 +1942,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     lefts = (0.054, 0.364, 0.674)
     labels: list[Text] = []
     values: list[float] = []
+    ticks: list[int] = []
     rows: list[tuple[list[Axes], list[Text]]] = []
     drawn: list[dict[str, Any]] = []
     ranges = False
@@ -1925,6 +1973,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
         top = 1.0
         row_labels: list[Text] = []
         row_values: list[float] = []
+        row_ticks: list[int] = []
         for name, ax in zip(T4_ORDER[key], axes, strict=True):
             found = t4_panel_rows(rows_all, name)
             model = T4_MODEL.get(name.rsplit("-", 1)[0], name)
@@ -1973,6 +2022,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
                             ranges = True
                         hi = max(hi, hi_r)
                     row_values.append(v)
+                    row_ticks.append(i)
                     row_labels.append(
                         ax.text(
                             i + dx,
@@ -2003,10 +2053,11 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
             ax.set_ylim(0, top * 1.28)
         labels += row_labels
         values += row_values
+        ticks += row_ticks
         rows.append((axes, row_labels))
     # Each fit that raises a row's limit can bring stacked labels back together.
     for _ in range(16):
-        t4_unclash(fig, labels, values)
+        t4_unclash(fig, labels, values, ticks)
         if not t4_fit(fig, rows):
             break
     rule = str((t4 or {}).get("decode_rule") or "").strip()
@@ -2020,13 +2071,43 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
         if len(counts) == 1
         else f"  Each bar: the median of {counts[0]}-{counts[-1]} rounds."
     )
+    numbers = (t4 or {}).get("numbers") or {}
+    shown = {str(r.get("checkpoint")) for r in drawn}
+    capped = any(
+        u.get("listed")
+        for name, us in (numbers.get("first_rep_capped") or {}).items()
+        if name in shown
+        for u in us
+    )
+    gguf = {str(r.get("checkpoint")) for r in drawn if r.get("panel") == "gguf"}
     lines = [
-        *T4_FOOTNOTE,
+        T4_FOOTNOTE,
+        # A summary from before prefill's first repetition (no first_rep_capped) took the
+        # median one.
+        (
+            T4_PREFILL + (T4_CAPPED if capped else "")
+            if "first_rep_capped" in numbers
+            else "Prefill: one 2,048-token prompt"
+        )
+        + ".",
+        *(
+            [T4_GGUF + (T4_GDN if "qwen35-27b-gguf" in gguf else "") + "."]
+            if gguf
+            else []
+        ),
         f"{chip}." + rounds + ("  Thin lines span the rounds." if ranges else ""),
         rule,
     ]
-    for y, line in zip((0.086, 0.062, 0.038, 0.014), lines, strict=True):
-        fig.text(0.054, y, line, fontsize=10, color=T4_NOTE_C, ha="left", va="center")
+    for i, line in enumerate(lines):
+        fig.text(
+            0.054,
+            0.094 - 0.02 * i,
+            line,
+            fontsize=9.5,
+            color=T4_NOTE_C,
+            ha="left",
+            va="center",
+        )
     return save(fig, out, "plot4_transformers.png")
 
 

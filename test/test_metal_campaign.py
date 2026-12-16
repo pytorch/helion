@@ -1474,14 +1474,16 @@ class TestReportTrack4(unittest.TestCase):
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 2)
         renderer = fig.canvas.get_renderer()  # pyrefly: ignore[missing-attribute]
-        # The taller bar's label goes above, whichever side it is on (the right one's
-        # when the bars are equal); a label clear of its neighbours stays.
-        for left, right in ((1.13, 1.14), (1.14, 1.13), (1.13, 1.13)):
+        # The taller bar's label goes above, whichever side it is on, near-equal bars
+        # printing different values included; a label clear of its neighbours stays.
+        for left, right in ((1.13, 1.14), (1.14, 1.13), (1.1351, 1.1349)):
             for t in list(ax.texts):
                 t.remove()
-            a = ax.text(0.50, 1.0, f"{left:.2f}×", ha="center", va="bottom", fontsize=8)
+            a = ax.text(
+                0.50, 1.0, report.t4_value(left), ha="center", va="bottom", fontsize=8
+            )
             b = ax.text(
-                0.52, 1.0, f"{right:.2f}×", ha="center", va="bottom", fontsize=8
+                0.52, 1.0, report.t4_value(right), ha="center", va="bottom", fontsize=8
             )
             c = ax.text(0.95, 1.0, "2.0×", ha="center", va="bottom", fontsize=8)
             report.t4_unclash(fig, [a, b, c], [left, right, 2.0])
@@ -1492,6 +1494,60 @@ class TestReportTrack4(unittest.TestCase):
             unmoved = b if left > right else a
             self.assertEqual(unmoved.get_position()[1], 1.0)
             self.assertEqual(c.get_position()[1], 1.0)
+        # Two labels that print the same value sit side by side at the higher one's
+        # height, whichever bar is taller, the left one left.
+        for t in list(ax.texts):
+            t.remove()
+        a = ax.text(0.30, 1.02, "1.16×", ha="center", va="bottom", fontsize=8)
+        b = ax.text(0.32, 1.0, "1.16×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [a, b], [1.1600, 1.1604])
+        ea, eb = report.extent(a, renderer), report.extent(b, renderer)
+        self.assertFalse(ea.overlaps(eb))
+        self.assertEqual(a.get_position()[1], b.get_position()[1])
+        self.assertAlmostEqual(a.get_position()[1], 1.02)
+        self.assertLess(ea.x1, eb.x0 + 0.5)
+        # A third label that overlaps one of the pair lifts both, or neither: the pair
+        # stays level.
+        for t in list(ax.texts):
+            t.remove()
+        ax.set_xlim(-0.6, 4.6)
+        a = ax.text(-0.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        b = ax.text(0.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        c = ax.text(0.79, 1.0, "1239.0×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [a, b, c], [1240.0, 1240.04, 1239.0])
+        # Again after a raised limit (plot_transformers' fit loop): the pair is found again.
+        ax.set_ylim(0, 4)
+        report.t4_unclash(fig, [a, b, c], [1240.0, 1240.04, 1239.0])
+        boxes = [report.extent(t, renderer) for t in (a, b, c)]
+        self.assertEqual(a.get_position()[1], b.get_position()[1])
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        # Labels of two measurements that print the same value are no pair: a tie within a
+        # measurement levels its own two labels.
+        for t in list(ax.texts):
+            t.remove()
+        ax.set_ylim(0, 2)
+        d = ax.text(0.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        e = ax.text(0.79, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        f = ax.text(1.21, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [d, e, f], [1240.0, 1240.01, 1240.04], [0, 1, 1])
+        self.assertEqual(e.get_position()[1], f.get_position()[1])
+        boxes = [report.extent(t, renderer) for t in (d, e, f)]
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        # A measurement's two same-value labels are one group even when apart at first:
+        # a third label lifting the lower one cannot stack them.
+        for t in list(ax.texts):
+            t.remove()
+        g = ax.text(0.21, 1.0, "1239.0×", ha="center", va="bottom", fontsize=8)
+        h = ax.text(0.79, 1.0, "1240.0×", ha="center", va="bottom", fontsize=8)
+        k = ax.text(1.21, 1.3, "1240.0×", ha="center", va="bottom", fontsize=8)
+        report.t4_unclash(fig, [g, h, k], [1239.0, 1240.0, 1240.04], [0, 1, 1])
+        self.assertEqual(h.get_position()[1], k.get_position()[1])
+        boxes = [report.extent(t, renderer) for t in (g, h, k)]
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(boxes[i].overlaps(boxes[j]), (i, j))
+        ax.set_xlim(0, 1)
         # A chain: lifting a left label above its right neighbour must not leave it on
         # the label further left; the passes repeat until no two overlap.
         for t in list(ax.texts):
@@ -1618,6 +1674,31 @@ class TestReportTrack4(unittest.TestCase):
         )
         self.assertIn("CHIP.", seen[2])
         self.assertFalse(any("the median" in t for t in seen[2]))
+        # Prefill's first repetition with a summary that has the record of it
+        # (first_rep_capped), plain prefill with one from before it; the capped clause when
+        # a drawn checkpoint's first repetitions are listed; the GGUF line when a GGUF row
+        # is drawn, its Qwen3.5 clause with Qwen3.5-27B GGUF.
+        self.assertIn("Prefill: one 2,048-token prompt.", seen[0])
+        self.assertIn(report.T4_GGUF + ".", seen[0])
+        qwen = {**row, "checkpoint": "qwen35-27b-gguf"}
+        mlx = {**row, "panel": "mlx4", "checkpoint": "llama31-8b-mlx4"}
+        listed = {"qwen35-27b-gguf": [{"listed": True}]}
+        with patch.object(report, "save", side_effect=capture):
+            report.plot_transformers(
+                {"numbers": {"rows": [qwen], "first_rep_capped": listed}},
+                Path("."),
+                "CHIP",
+            )
+            report.plot_transformers(
+                {"numbers": {"rows": [mlx], "first_rep_capped": listed}},
+                Path("."),
+                "CHIP",
+            )
+        self.assertIn(report.T4_PREFILL + report.T4_CAPPED + ".", seen[3])
+        self.assertIn(report.T4_GGUF + report.T4_GDN + ".", seen[3])
+        # The listed checkpoint is not drawn: no capped clause, no GGUF line.
+        self.assertIn(report.T4_PREFILL + ".", seen[4])
+        self.assertFalse(any(t.startswith("GGUF verify") for t in seen[4]))
 
     def test_plot4_renders_from_track4_rows(self) -> None:
         from benchmarks import run_metal_campaign

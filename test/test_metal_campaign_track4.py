@@ -2093,7 +2093,7 @@ class TestReduction(unittest.TestCase):
         )
         self.assertIn(
             "Long-forward cooldowns (a timed forward after a forward over 5 s): Qwen3.5-27B "
-            "Q4_K_M stock Transformers pp2048: 9 cooldowns over rounds 1, 2, 3.",
+            "Q4_K_M stock Transformers pp2048: 9 cooldowns in rounds 1, 2, 3.",
             md,
         )
         # Joined with a run from before the rule whose counted forwards are short: accepted,
@@ -2121,8 +2121,8 @@ class TestReduction(unittest.TestCase):
         joined = reduction.reduce([old, d], _tmpdir(self), record)["markdown"]
         self.assertIn(
             "no long-forward rule: its recorded prefill and verify forwards in counted rounds "
-            "(the timed ones; its untimed forwards were not recorded) were all under 5 s (the "
-            "longest 2.05 s, ",
+            "(the timed ones; its untimed forwards were not recorded) were all at most 5 s (the "
+            "longest 2.05 s, Llama-3.1-8B Q4_K_M ",
             joined,
         )
         self.assertIn(
