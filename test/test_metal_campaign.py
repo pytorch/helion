@@ -799,7 +799,28 @@ class TestReduce(unittest.TestCase):
                 problems = join(mixed)[2]
                 self.assertEqual(len(problems), 1)
                 self.assertIn(f"{kernel} would time two {system} arms", problems[0])
-                self.assertIn("two suite definitions", problems[0])
+                self.assertIn("more than one suite definition", problems[0])
+        # int4_gemm's torch eager changed again at llm-7: its cells at llm-6
+        # and llm-7 are two arms, those at llm-5, llm-6 and llm-7 three, and
+        # all of them at llm-7 one.
+
+        def int4(cell: int, llm: int) -> dict:
+            return {
+                **_record(f"int4_gemm:{cell}", f"({cell}, 8)", {}, 2.0),
+                "manifest_version": f"nightly-17-v4+mlx-compile+llm-{llm}",
+                "dtype": "bfloat16",
+            }
+
+        llm6_run = write("int4_llm6", int4(0, 6), int4(1, 6), int4(2, 6))
+        problems = join(llm6_run, write("int4_llm7_some", int4(0, 7)))[2]
+        self.assertEqual(len(problems), 1)
+        self.assertIn("int4_gemm would time two torch arms", problems[0])
+        three = write("int4_three", int4(0, 5), int4(1, 6), int4(2, 7))
+        problem = join(three)[2][0]
+        self.assertIn("int4_gemm would time three torch arms", problem)
+        self.assertIn("its 3 cells come from more than one suite definition", problem)
+        llm7_all = write("int4_llm7_all", int4(0, 7), int4(1, 7), int4(2, 7))
+        self.assertEqual(join(llm6_run, llm7_all)[2], [])
 
     def test_rope_comes_from_track1_once_it_times_mx_fast_rope(self) -> None:
         # Track 1's rope cell runs 2x MLX's arm, Track 2's rope_fast cell 1.25x

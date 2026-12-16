@@ -48,9 +48,10 @@ except where the example's is not what a PyTorch user runs: rms_norm's is
 Hugging Face formula of six kernels (and rms_norm's weight is random where
 the dashboard's is ones, so the check sees it), and int4_gemm's is, at few
 rows (``_int4pack.takes_kernel``), ``torch._weight_int4pack_mm``, PyTorch's
-int4 matmul, on the weights in its int4pack format, and past them an unpack
-that Inductor compiles correctly, where the example's unpacks with int8
-shifts on every call; the
+int4 matmul, on the weights in its int4pack format, where the example's
+unpacks the weight on every call (past those rows it is the example's in
+eager, and under torch.compile an unpack that Inductor compiles correctly,
+where it miscompiles the example's int8 shifts); the
 ``helion`` of gemm, layer_norm, rms_norm, rope and softmax calls the
 example's forward kernel itself (``matmul``, ``layer_norm_fwd``,
 ``rms_norm_fwd``, ``rope_fwd``, ``softmax_two_pass``) rather than its

@@ -15,11 +15,12 @@ group_size=64, bits=4)`` writes and an LLM's linears hold at 4 bits.
 - mlx: ``mx.quantized_matmul``, MLX's hand-written quantized mat-vec and
   mat-mat Metal kernels.
 - torch_eager: PyTorch's faster route for the row count
-  (``_int4pack.takes_kernel``).  At few rows, ``torch._weight_int4pack_mm``, PyTorch's own
-  4-bit weight-only matmul on MPS, on the weights in its int4pack format
-  (``_int4pack.py``): the same codes, converted on the GPU outside timing
-  (``to_mps``), and per group of 64 the same scale with zero = bias +
-  8 * scale (in fp16), as it dequantizes ``(q - 8) * scale + zero``.  It
+  (``_int4pack.takes_kernel`` at ``EAGER_MAX_ROWS``).  At few rows,
+  ``torch._weight_int4pack_mm``, PyTorch's own 4-bit weight-only matmul on
+  MPS, on the weights in its int4pack format (``_int4pack.py``): the same
+  codes, converted on the GPU outside timing (``to_mps``), and per group of
+  64 the same scale with zero = bias + 8 * scale (in fp16), as it
+  dequantizes ``(q - 8) * scale + zero``.  It
   dequantizes each weight in float32 in registers and sums in float32, one
   mat-vec per row.  From more rows, W dequantized to fp16, then a matmul.
   torch_compile compiles the same, at its own row threshold (Inductor calls
@@ -72,7 +73,17 @@ def inputs(case: Case, gen: torch.Generator) -> dict[str, torch.Tensor]:
     }
 
 
-to_mps = _int4pack.to_mps
+# torch eager's row cutoff (``_int4pack.takes_kernel``), qmv_affine4's too.
+# Its dequantize route, ``x @ dequantize(...).T``, makes several passes over
+# the affine words, so int4pack is the faster route at every suite cell up
+# to 64 rows; the suite has no qmm_affine4 or qmv_affine4 row count from 65
+# to 511.
+EAGER_MAX_ROWS = 64
+
+
+def to_mps(inputs: dict[str, torch.Tensor], provider: str) -> dict[str, torch.Tensor]:
+    """``_int4pack.to_mps`` at qmm_affine4's eager cutoff."""
+    return _int4pack.to_mps(inputs, provider, max_rows=EAGER_MAX_ROWS)
 
 
 def dequantize(
@@ -105,7 +116,7 @@ def eager(
     w_int4: torch.Tensor,
     scales_and_zeros: torch.Tensor,
 ) -> torch.Tensor:
-    if _int4pack.takes_kernel(x):
+    if _int4pack.takes_kernel(x, max_rows=EAGER_MAX_ROWS):
         return torch._weight_int4pack_mm(x, w_int4, GROUP, scales_and_zeros)
     return x @ dequantize(w, scales, biases, x.dtype).T
 

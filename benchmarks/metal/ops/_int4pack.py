@@ -17,15 +17,20 @@ from torch._subclasses.fake_tensor import FakeTensor
 # PyTorch's int4 MPS kernel is one mat-vec per row of x, with no
 # matrix-unit path, so its cost grows linearly with the rows; dequantizing
 # the weight once costs the same at any row count, and the matmul after it
-# runs on the matrix units.  The 4-bit operators' torch arms take the kernel
-# up to a row count and dequantize past it (``takes_kernel``): PyTorch's
-# faster route at either end.  In eager, that is MAX_ROWS: its dequantize
-# route runs as several kernels, each a pass over the whole weight.  Under
-# torch.compile it is COMPILE_MAX_ROWS: Inductor fuses the dequantization
-# into one kernel ahead of the matmul, so that route is the faster one from
-# fewer rows.  The suite has no row count from 65 to 511, or from 17 to 63,
-# so either threshold's exact value in those ranges moves no suite cell.
-MAX_ROWS = 64
+# runs on the matrix units.  So each torch arm of a 4-bit operator takes the
+# kernel up to a row cutoff and dequantizes past it (``takes_kernel``).  The
+# rule: a cutoff lies at the gap in the suite's row counts that gives the
+# most of its cells their faster route on the M5 Max (the campaign's chip).
+# - Eager: each operator sets its own (its ``EAGER_MAX_ROWS``), over its own
+#   cells, as their dequantize routes differ.
+# - torch.compile: COMPILE_MAX_ROWS, one value for all three, set over their
+#   pooled cells: Inductor fuses each dequantization into one kernel ahead of
+#   the matmul, so that route is the faster one from fewer rows.  Up to 8
+#   rows the kernel is faster at every cell where the two were compared
+#   (qmm_affine4's and qmv_affine4's); at 16 the cells split two and two
+#   (qmm_affine4:2 and :7 run faster dequantized, int4_gemm:10 and
+#   qmm_affine4:12 on the kernel), and the cutoff keeps the kernel.  The
+#   suite has no row count from 17 to 63.
 COMPILE_MAX_ROWS = 16
 
 # The int4pack tiling parameter (2, 4 or 8).  On MPS it shapes only the
@@ -55,21 +60,27 @@ def rows(x: torch.Tensor) -> int:
     return x.numel() // x.shape[-1]
 
 
-def takes_kernel(x: torch.Tensor, compiled: bool | None = None) -> bool:
+def takes_kernel(
+    x: torch.Tensor, *, max_rows: int, compiled: bool | None = None
+) -> bool:
     """Whether a torch arm multiplies x by PyTorch's int4 kernel rather than
-    dequantizing the weight: up to MAX_ROWS rows in eager, COMPILE_MAX_ROWS
-    under torch.compile (``compiled``; by default, whether this call is being
-    compiled)."""
+    dequantizing the weight: up to ``max_rows`` rows in eager (the operator's
+    ``EAGER_MAX_ROWS``), COMPILE_MAX_ROWS under torch.compile (``compiled``;
+    by default, whether this call is being compiled)."""
     if compiled is None:
         compiled = torch.compiler.is_compiling()
-    return rows(x) <= (COMPILE_MAX_ROWS if compiled else MAX_ROWS)
+    return rows(x) <= (COMPILE_MAX_ROWS if compiled else max_rows)
 
 
-def to_mps(inputs: dict[str, torch.Tensor], provider: str) -> dict[str, torch.Tensor]:
+def to_mps(
+    inputs: dict[str, torch.Tensor], provider: str, *, max_rows: int
+) -> dict[str, torch.Tensor]:
     """``provider``'s inputs with ``w_int4``'s codes converted, on the GPU, to
     PyTorch's int4pack weight (``providers.mps_inputs``); as they are when
-    the provider dequantizes at x's rows (``takes_kernel``)."""
-    if not takes_kernel(inputs["x"], compiled=provider == "torch_compile"):
+    the provider dequantizes at x's rows (``takes_kernel``, at the operator's
+    eager cutoff ``max_rows``)."""
+    compiled = provider == "torch_compile"
+    if not takes_kernel(inputs["x"], compiled=compiled, max_rows=max_rows):
         return inputs
     codes = inputs["w_int4"]
     n, half_k = codes.shape

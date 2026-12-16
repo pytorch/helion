@@ -372,6 +372,45 @@ class TestInputs(unittest.TestCase):
             input_hash(first), input_hash(gemm.inputs(other, generator(other)))
         )
 
+    def test_int4_gemm_eager_takes_the_examples_dequantize_past_its_cutoff(
+        self,
+    ) -> None:
+        """At int4_gemm's eager cutoff, torch eager's inputs carry the int4pack
+        weight (``to_mps`` converts the codes); one row past it, eager calls
+        the example's reference_matmul_bf16_int4, not ``_unpack``, and its
+        weight stays unconverted."""
+        from benchmarks.metal.ops import int4_gemm
+
+        def host(rows: int) -> dict[str, torch.Tensor]:
+            params = {"B": 1, "L": rows, "K": 128, "N": 64}
+            case = Case("int4_gemm", 0, "", "bfloat16", params)
+            return int4_gemm.inputs(case, generator(case))
+
+        at = host(int4_gemm.EAGER_MAX_ROWS)
+        packed = torch.zeros(1)
+        with patch.object(
+            torch, "_convert_weight_to_int4pack", return_value=packed
+        ) as convert:
+            self.assertIs(int4_gemm.to_mps(at, "torch_eager")["w_int4"], packed)
+        convert.assert_called_once()
+        past = host(int4_gemm.EAGER_MAX_ROWS + 1)
+        self.assertIs(int4_gemm.to_mps(past, "torch_eager")["w_int4"], past["w_int4"])
+        with (
+            patch.object(
+                int4_gemm,
+                "reference_matmul_bf16_int4",
+                wraps=int4_gemm.reference_matmul_bf16_int4,
+            ) as example,
+            patch.object(int4_gemm, "_unpack", side_effect=AssertionError),
+        ):
+            out = int4_gemm.eager(*past.values())
+        example.assert_called_once()
+        x2d = past["x"].reshape(-1, 128)
+        expected = (
+            x2d.float() @ int4_gemm._unpack(past["w_packed"]).float()
+        ).bfloat16()
+        torch.testing.assert_close(out, expected, rtol=2e-2, atol=1e-3)
+
     def test_int4_packings_hold_the_same_weights(self) -> None:
         from benchmarks.metal.ops import int4_gemm
 
@@ -981,8 +1020,8 @@ _TINY_ROWS = {
     "rope": [{"hidden": 256, "T": 16}],
     "gemm": [{"M": 32, "N": 16, "K": 64}],
     "grouped_gemm": [{"G": 2, "N": 32}],
-    # torch's arms take PyTorch's int4 kernel up to 64 rows, a dequantizing
-    # matmul past them (_int4pack.MAX_ROWS): one row count on each side.
+    # torch's arms take PyTorch's int4 kernel at few rows and dequantize past
+    # them (int4_gemm.EAGER_MAX_ROWS in eager): one row count on each side.
     "int4_gemm": [
         {"B": 1, "L": 2, "K": 128, "N": 64},
         {"B": 1, "L": 96, "K": 128, "N": 64},

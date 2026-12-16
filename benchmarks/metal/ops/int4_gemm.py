@@ -15,13 +15,14 @@ timing:
   a zero of 0 per group of 64 (MLX's group, so both read the same bytes of
   scales), as ``torch._weight_int4pack_mm`` dequantizes
   ``(q - 8) * scale + zero``.  Torch eager takes PyTorch's faster route for
-  the row count (``_int4pack.takes_kernel``): at few rows that kernel,
-  PyTorch's own int4 matmul on MPS, which runs one mat-vec per row; from more
-  rows the nightly's packed weight unpacked to bf16 (``_unpack``), then a
-  matmul.  Both replace the example's ``reference_matmul_bf16_int4``, which
-  unpacks with int8 shifts that Inductor on MPS miscompiles; torch_compile
-  compiles the same, at its own row threshold (Inductor calls the kernel, or
-  fuses the unpack).
+  the row count (``_int4pack.takes_kernel`` at ``EAGER_MAX_ROWS``): at few
+  rows that kernel, PyTorch's own int4 matmul on MPS, which runs one mat-vec
+  per row; from more rows the example's ``reference_matmul_bf16_int4``, which
+  unpacks the nightly's packed weight to bf16 with int8 shifts, then
+  multiplies.  torch_compile compiles the same function at its own cutoff:
+  Inductor calls the kernel, or fuses ``_unpack``, which masks before
+  shifting, in place of the example's shifts, which Inductor on MPS
+  miscompiles.
 
 The reference runs in float32 on the GPU: the largest rows are 5-15 TFLOP,
 and float32 accumulation of these integer-weighted sums is exact far below
@@ -37,6 +38,9 @@ import torch
 
 from . import _int4pack
 from ._int4_gemm_metal import matmul_bf16_int4
+from helion._testing import import_example
+
+reference_matmul_bf16_int4 = import_example("int4_gemm").reference_matmul_bf16_int4
 
 if TYPE_CHECKING:
     import mlx.core as mx
@@ -46,6 +50,13 @@ if TYPE_CHECKING:
 MODE = "fwd"
 HELION_KERNELS = (matmul_bf16_int4,)
 GROUP = 64  # quantization group of the MLX and torch formats (scale 1)
+# torch eager's row cutoff (``_int4pack.takes_kernel``).  Its dequantize
+# route, the example's unpack of the int8 bytes, costs less than
+# qmm_affine4's affine dequantize, so it is the faster route from fewer rows:
+# on the M5 Max int4pack is faster at every int4_gemm suite cell up to 16
+# rows and the example's dequantize at every cell from 64, and the suite has
+# no int4_gemm row count from 17 to 63.
+EAGER_MAX_ROWS = 16
 
 
 def inputs(case: Case, gen: torch.Generator) -> dict[str, torch.Tensor]:
@@ -69,7 +80,9 @@ def inputs(case: Case, gen: torch.Generator) -> dict[str, torch.Tensor]:
     }
 
 
-to_mps = _int4pack.to_mps
+def to_mps(inputs: dict[str, torch.Tensor], provider: str) -> dict[str, torch.Tensor]:
+    """``_int4pack.to_mps`` at int4_gemm's eager cutoff."""
+    return _int4pack.to_mps(inputs, provider, max_rows=EAGER_MAX_ROWS)
 
 
 def _unpack(w_packed: torch.Tensor) -> torch.Tensor:
@@ -98,9 +111,12 @@ def eager(
     scales_and_zeros: torch.Tensor,
 ) -> torch.Tensor:
     x2d = x.reshape(-1, x.shape[-1])
-    if _int4pack.takes_kernel(x2d):
+    compiled = torch.compiler.is_compiling()
+    if _int4pack.takes_kernel(x2d, max_rows=EAGER_MAX_ROWS, compiled=compiled):
         return torch._weight_int4pack_mm(x2d, w_int4, GROUP, scales_and_zeros)
-    return x2d @ _unpack(w_packed)
+    if compiled:
+        return x2d @ _unpack(w_packed)
+    return reference_matmul_bf16_int4(x2d, w_packed)
 
 
 def helion(
