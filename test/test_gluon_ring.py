@@ -45,6 +45,9 @@ from helion._testing.gluon_kernels import gated_state
 from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gather_rms_norm
 from helion._testing.gluon_kernels import gathered_attention
+from helion._testing.gluon_kernels import lane_paired_scales_mm
+from helion._testing.gluon_kernels import lane_scale_bias_mm
+from helion._testing.gluon_kernels import lane_scaled_mm
 from helion._testing.gluon_kernels import live_barrier_chain
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
@@ -3800,6 +3803,114 @@ class TestGluonRing(TestCase):
                 self.assertGreaterEqual(groups, 1)
                 self.assertEqual(code.count("acc_wait("), groups)
                 self.assertTrue(torch.equal(out, expected))
+
+    def _lane_arms(
+        self, kernel: object, args: tuple[object, ...], config: dict[str, object]
+    ) -> tuple[str, torch.Tensor, torch.Tensor]:
+        """``kernel``'s code and output with every load a TMA copy, and its
+        output with the reads ahead of the dot (all but ``x`` and ``w``)
+        pointer loads: no ring, so no lane."""
+        spec = kernel.bind(args).config_spec  # pyrefly: ignore [missing-attribute]
+        pointer = [
+            "tensor_descriptor" if f.tensor_name in ("x", "w", "out") else "pointer"
+            for f in spec.memory_op_facts
+        ]
+        code, out = code_and_output(kernel, args, **config)
+        _, plain = code_and_output(kernel, args, **{**config, "indexing": pointer})
+        return code, out, plain
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_lane_reads(self) -> None:
+        """A register read ahead of a dot the MMA partition issues at each
+        step rides the dot's step (a lane): its box lands on the step's full
+        barrier, in an entry of the channel's lane (num_stages + the
+        accumulator's depth + 1 deep); the body reads it once the step's
+        accumulator is ready (the take split into its wait and its load),
+        ahead of the load, and the take frees the entry.  A cat of two such
+        rows is one read of both boxes.  Exactly the pointer-loaded scales'
+        results, whatever the task count."""
+        w = torch.randn([64, 512], device=DEVICE, dtype=torch.bfloat16)
+        for (kernel, rows, blocks, boxes), m in itertools.product(
+            (
+                (lane_scaled_mm, 128, [128], 1),
+                (lane_paired_scales_mm, 64, [128], 2),
+            ),
+            (384, 128 * 148 * 6),
+        ):
+            x = torch.randn([m, 64], device=DEVICE, dtype=torch.bfloat16)
+            scales = torch.randn([512 // rows, rows], device=DEVICE)
+            code, out, plain = self._lane_arms(
+                kernel,
+                (x, w, scales),
+                {**RING, "block_sizes": blocks, "range_warp_specializes": [None, True]},
+            )
+            found = re.search(
+                r"def _helion_\w+_body\(.*?(?=\n@|\ndef )", code, re.DOTALL
+            )
+            assert found is not None
+            body = found.group(0)
+            with self.subTest(kernel=kernel.name, m=m):  # pyrefly: ignore [missing-attribute]
+                reads = re.findall(r"ring_lane_read\((.*?)\)", body)
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(len(reads[0].split(", ")), 7 if boxes > 1 else 6)
+                self.assertNotIn("acc_take(", body)
+                self.assertLess(body.index("acc_wait("), body.index("ring_lane_read("))
+                self.assertLess(body.index("ring_lane_read("), body.index("acc_load("))
+                self.assertRegex(
+                    body,
+                    r"acc_load\(\w+, \w+, \w+, \w+, 0, 1, _helion_ring_lempty\d, "
+                    r"_helion_ring_lstep\d, _helion_ring_L\d\)",
+                )
+                self.assertRegex(code, r"_helion_ring_L\d = tl\.constexpr\(5\)")
+                self.assertTrue(torch.equal(out, plain))
+                expected = (x.float() @ w.float()) * scales.reshape(1, 512)
+                torch.testing.assert_close(
+                    out, expected.bfloat16(), atol=5e-2, rtol=2e-2
+                )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_lanes_of_two_descriptors_fall_back(self) -> None:
+        """Register reads of two descriptors ahead of one step's dot: a
+        channel's lane boxes are of one descriptor, so the kernel regenerates
+        without lanes (``RingLaneFallback``), each read a step of its own.
+        Exactly the pointer-loaded rows' results."""
+        x = torch.randn([384, 64], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([64, 512], device=DEVICE, dtype=torch.bfloat16)
+        scales = torch.randn([4, 128], device=DEVICE)
+        bias = torch.randn([4, 128], device=DEVICE)
+        code, out, plain = self._lane_arms(
+            lane_scale_bias_mm,
+            (x, w, scales, bias),
+            {**RING, "block_sizes": [128], "range_warp_specializes": [None, True]},
+        )
+        self.assertNotIn("ring_lane_read(", code)
+        self.assertTrue(torch.equal(out, plain))
+        expected = (x.float() @ w.float()) * scales.reshape(1, 512) + bias.reshape(
+            1, 512
+        )
+        torch.testing.assert_close(out, expected.bfloat16(), atol=5e-2, rtol=2e-2)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_lane_of_a_register_dot_falls_back(self) -> None:
+        """A register read ahead of a dot whose operands the ring does not
+        take (tf32 reads K-major slots only: register operands, no MMA step):
+        the read rides no step (``RingLaneFallback``).  Exactly the
+        pointer-loaded scales' results."""
+        x = torch.randn([384, 64], device=DEVICE)
+        w = torch.randn([64, 512], device=DEVICE)
+        scales = torch.randn([4, 128], device=DEVICE)
+        code, out, plain = self._lane_arms(
+            lane_scaled_mm,
+            (x, w, scales),
+            {**RING, "block_sizes": [128], "range_warp_specializes": [None, True]},
+        )
+        self.assertNotIn("ring_lane_read(", code)
+        self.assertTrue(torch.equal(out, plain))
+        expected = (x @ w) * scales.reshape(1, 512)
+        torch.testing.assert_close(out, expected.bfloat16(), atol=5e-2, rtol=2e-2)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

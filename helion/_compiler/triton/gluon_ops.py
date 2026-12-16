@@ -1550,24 +1550,44 @@ def acc_take(buffers, full, empty, tile, N: gl.constexpr = 0, TILES: gl.constexp
 
 
 @gluon.jit
-def acc_wait(full, tile):
+def acc_wait(full, tile, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """Reader side: a step group's accumulators of ``tile`` ready
-    (``gluon_ring.RingLowering._step_groups``); each group dot's
-    ``acc_load`` reads the result, which orders the loads after it."""
+    (``gluon_ring.RingLowering._step_groups``), or a dot's ``TILES`` tiles
+    (a lane's step, ``_place_lane_reads``); each dot's ``acc_load`` reads
+    the result, which orders the loads after it."""
     B: gl.constexpr = full.shape[0]
-    mbarrier.wait(full.index(tile % B), (tile // B) & 1)
+    for t in gl.static_range(TILES):
+        mbarrier.wait(full.index((tile + t) % B), ((tile + t) // B) & 1)
     return tile
 
 
 @gluon.jit
-def acc_load(buffers, empty, tile, ready, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
+def acc_load(
+    buffers,
+    empty,
+    tile,
+    ready,
+    N: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    TILES: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
+    lane_empty=None,
+    lane_step=0,
+    LANE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+):
     """Reader side: a step group dot's accumulator ``tile``, once the group's
     are ``ready`` (``acc_wait``), read into the body, then released: the
-    group's free barrier counts its dots' loads."""
+    group's free barrier counts its dots' loads.  ``LANE``: the step's lane
+    entry ``lane_step`` (``gluon_ring.ring_lane_read``), read before the
+    accumulator, freed with it (a plain arrive)."""
     B: gl.constexpr = buffers.shape[0]
     acc = acc_get(_acc_slot(buffers, tile, N, TILES))  # pyrefly: ignore [bad-argument-count]
     for t in gl.static_range(TILES):
         mbarrier.arrive(empty.index((tile + t) % B))
+    if LANE > 0:
+        # (No proxy fence: the entry's reads are in registers before the
+        # arrive, which the producer's TMA write of the entry waits for, as a
+        # TMA pipeline's consumer release; a fence here costs GLM-5.3 B=8 128K
+        # +0.5 us.)
+        mbarrier.arrive(lane_empty.index(lane_step % LANE))  # pyrefly: ignore [missing-attribute, unsupported-operation]
     return acc
 
 
@@ -2157,14 +2177,11 @@ def dot_operands(node: torch.fx.Node) -> list[tuple[torch.fx.Node, int]] | None:
     return None if uses and other else uses
 
 
-def stack_of(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
-    """Load ``node``'s place in a stacked operand: (the ``torch.cat``, its
-    index there, the count) where the cat's only use of it is as one of two,
-    four or eight 2-D loads of one tensor, each of one shape, nothing else
-    reading any, concatenated along their rows (dim 0), and the cat feeds dots
-    alone (``dot_operands``); else None.  The ring puts such loads in one slot
-    at consecutive boxes and the dots read them as one operand
-    (``gluon_ring``'s stacked view)."""
+def cat_part(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
+    """Load ``node``'s place in a cat of loads: (the ``torch.cat``, its index
+    there, the count) where the cat's only use of it is as one of a power of
+    two (at least two) loads of one tensor, each of one shape, nothing else
+    reading any, concatenated along their first dimension; else None."""
     if node.target is not memory_ops.load or len(node.users) != 1:
         return None
     (cat,) = node.users
@@ -2172,13 +2189,17 @@ def stack_of(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
         return None
     parts = cat.args[0]
     dim = cat.args[1] if len(cat.args) > 1 else 0
-    if not isinstance(parts, (list, tuple)) or len(parts) not in (2, 4, 8):
+    if (
+        not isinstance(parts, (list, tuple))
+        or len(parts) < 2
+        or len(parts).bit_count() != 1
+    ):
         return None
     value = cast("torch.Tensor", node.meta["val"])
     if (
         not isinstance(dim, int)
-        or value.ndim != 2
-        or dim % 2 != 0
+        or value.ndim == 0
+        or dim % value.ndim != 0
         or len(set(parts)) != len(parts)
     ):
         return None
@@ -2191,9 +2212,25 @@ def stack_of(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
             or tuple(cast("torch.Tensor", part.meta["val"]).shape) != value.shape
         ):
             return None
-    if not dot_operands(cat):
-        return None
     return cat, list(parts).index(node), len(parts)
+
+
+def stack_of(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
+    """Load ``node``'s place in a stacked operand: (the ``torch.cat``, its
+    index there, the count) where it is one of two, four or eight 2-D loads of
+    a cat of loads (``cat_part``) and the cat feeds dots alone
+    (``dot_operands``); else None.  The ring puts such loads in one slot at
+    consecutive boxes and the dots read them as one operand (``gluon_ring``'s
+    stacked view)."""
+    part = cat_part(node)
+    if (
+        part is None
+        or part[2] > 8
+        or cast("torch.Tensor", node.meta["val"]).ndim != 2
+        or not dot_operands(part[0])
+    ):
+        return None
+    return part
 
 
 def reaches(node: torch.fx.Node) -> set[torch.fx.Node]:
