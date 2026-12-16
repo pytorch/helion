@@ -99,6 +99,13 @@ def reduction_sum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _distinct_values(m: int, n: int) -> torch.Tensor:
+    """An [m, n] float32 tensor of distinct values in random order: torch's
+    sort / top-k indices are defined only up to ties, which random normals
+    sometimes have."""
+    return torch.randperm(m * n, device=DEVICE).reshape(m, n).to(torch.float32)
+
+
 @helion.kernel(static_shapes=True, autotune_effort="none")
 def _computed_tile_coordinates(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     prefix = torch.empty_like(x)
@@ -2521,7 +2528,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 prods[tile, :] = torch.cumprod(x[tile, n // 2 :], dim=-1)
             return sums, prods
 
-        x = torch.randn([40, 64], device=DEVICE)
+        x = _distinct_values(40, 64)
         xp = torch.rand([40, 64], device=DEVICE) * 0.5 + 0.75
         sort_expected = (
             *torch.sort(x[:, 1::2], dim=-1),
@@ -5002,7 +5009,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 idx[tile, 2:6] = top_idx
             return vals, idx
 
-        x = torch.randn([40, 64], device=DEVICE)
+        x = _distinct_values(40, 64)
         top_vals, top_idx = torch.topk(x[:, 1::2], 4, dim=-1)
         vals = torch.full((40, 8), 7.0, device=DEVICE)
         idx = torch.full((40, 8), 7, device=DEVICE, dtype=torch.int64)
@@ -5045,7 +5052,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 flipped[tile, 3 - hl.arange(4)] = low_vals
             return spread, idx, flipped
 
-        x = torch.randn([37, 50], device=DEVICE)
+        x = _distinct_values(37, 50)
         top_vals, top_idx = torch.topk(x, 4, dim=-1)
         low_vals, low_idx = torch.topk(x, 4, dim=-1, largest=False)
         spread = torch.full((37, 12), 7.0, device=DEVICE)
