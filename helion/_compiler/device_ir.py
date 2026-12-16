@@ -2418,12 +2418,23 @@ class DeviceIR:
     def build_codegen_graphs(
         self, config: Config, *, roll_reductions: bool = True
     ) -> list[GraphInfo]:
-        """Build and return graph copies with reduction rolling and epilogue subtiling applied.
+        """Build per-config graph copies including slot-preserving backend passes."""
+        temp = self._prepare_codegen_ir(config, roll_reductions=roll_reductions)
+        if CompileEnvironment.has_current():
+            with (
+                self.host_function.lent_device_ir(temp)
+                if self.host_function is not None
+                else contextlib.nullcontext()
+            ):
+                CompileEnvironment.current().backend.rewrite_codegen_graphs(
+                    temp, config
+                )
+        return temp._finalize_codegen_graphs()
 
-        Creates a temporary DeviceIR with copied graphs, applies reduction
-        rolling and epilogue subtiling based on the config, and returns the
-        resulting graphs. The original graphs are never modified.
-        """
+    def _prepare_codegen_ir(
+        self, config: Config, *, roll_reductions: bool = True
+    ) -> DeviceIR:
+        """Copy and specialize through the passes that determine config slots."""
 
         temp = copy.copy(self)
         temp.graphs = [g.copy() for g in self.graphs]
@@ -2435,9 +2446,12 @@ class DeviceIR:
         if roll_reductions:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
-        temp._hoist_inband_polls()
-        temp._rebind_control_flow_captures()
-        return temp.graphs
+        return temp
+
+    def _finalize_codegen_graphs(self) -> list[GraphInfo]:
+        self._hoist_inband_polls()
+        self._rebind_control_flow_captures()
+        return self.graphs
 
     def _rebind_control_flow_captures(self) -> None:
         # The current call operands are authoritative. Earlier graph rewrites
@@ -2521,7 +2535,7 @@ class DeviceIR:
         """The graphs whose loads and stores the code for ``config`` lowers in
         their order: these graphs unless it rolls a reduction (the pieces of
         a subtiled store and the hoisted polls keep their slots), else its
-        codegen graphs (``build_codegen_graphs``)."""
+        specialized graphs before slot-preserving backend rewrites."""
         env = CompileEnvironment.current()
         config = env.backend.codegen_config(config)
         if not self._rolled_reduction_block_ids(config):
@@ -2540,7 +2554,7 @@ class DeviceIR:
                 )
             # Rolling reads the host function's origins, as codegen does.
             with self.host_function:
-                return self.build_codegen_graphs(config)
+                return self._prepare_codegen_ir(config)._finalize_codegen_graphs()
         finally:
             env.bound_runtime_input_specialization_results = saved
 

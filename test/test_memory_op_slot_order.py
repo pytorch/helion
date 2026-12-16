@@ -190,10 +190,13 @@ def test_a_rolled_reduction_numbers_its_slots_in_loop_order() -> None:
             # Rolling nothing, the code keeps the facts' slots: no codegen
             # graphs are built to read them.
             with patch.object(
-                type(device_ir), "build_codegen_graphs", side_effect=AssertionError
+                type(device_ir), "_prepare_codegen_ir", side_effect=AssertionError
             ):
                 persistent = device_ir.config_memory_op_facts(configs[None])
-            rolled = device_ir.config_memory_op_facts(configs[32])
+            with patch.object(
+                bound.env.backend, "rewrite_codegen_graphs", side_effect=AssertionError
+            ):
+                rolled = device_ir.config_memory_op_facts(configs[32])
         assert _slots(persistent) == [
             "load x",
             "load shift",
@@ -412,20 +415,18 @@ def test_a_config_whose_code_cannot_be_built_still_binds() -> None:
     kernel = helion.kernel(_relu_and_spatial_mean, static_shapes=False, configs=configs)
     shift = torch.empty(64)
     failed_builds: list[helion.Config] = []
-    original = DeviceIR.build_codegen_graphs
+    original = DeviceIR.config_codegen_graphs
 
-    def failing_when_rolled(
-        self: DeviceIR, config: helion.Config, **kwargs: bool
-    ) -> list[GraphInfo]:
+    def failing_when_rolled(self: DeviceIR, config: helion.Config) -> list[GraphInfo]:
         if config.reduction_loops == [32]:
             failed_builds.append(config)
             raise RuntimeError("the graphs of this config cannot be built")
-        return original(self, config, **kwargs)
+        return original(self, config)
 
     with (
         cpu_render_target(),
         patch("helion._compat._supports_tensor_descriptor", return_value=True),
-        patch.object(DeviceIR, "build_codegen_graphs", failing_when_rolled),
+        patch.object(DeviceIR, "config_codegen_graphs", failing_when_rolled),
     ):
         contiguous = kernel.bind((torch.empty(4, 96, 64, dtype=torch.bfloat16), shift))
         transposed = kernel.bind(
@@ -443,12 +444,10 @@ def test_a_memory_op_facts_error_is_not_taken_for_a_failed_build() -> None:
     # Only building a candidate's codegen graphs may fail quietly: a pass that
     # drops a load's facts is a compiler bug, and binding reports it rather
     # than counting every load and store as a descriptor's.
-    original = DeviceIR.build_codegen_graphs
+    original = DeviceIR.config_codegen_graphs
 
-    def dropping_facts(
-        self: DeviceIR, config: helion.Config, **kwargs: bool
-    ) -> list[GraphInfo]:
-        graphs = original(self, config, **kwargs)
+    def dropping_facts(self: DeviceIR, config: helion.Config) -> list[GraphInfo]:
+        graphs = original(self, config)
         for info in graphs:
             for node in info.graph.nodes:
                 node.meta = {
@@ -469,7 +468,7 @@ def test_a_memory_op_facts_error_is_not_taken_for_a_failed_build() -> None:
     with (
         cpu_render_target(),
         patch("helion._compat._supports_tensor_descriptor", return_value=True),
-        patch.object(DeviceIR, "build_codegen_graphs", dropping_facts),
+        patch.object(DeviceIR, "config_codegen_graphs", dropping_facts),
         pytest.raises(AssertionError, match="has no memory-op facts"),
     ):
         kernel.bind((torch.empty(4, 96, 64, dtype=torch.bfloat16), torch.empty(64)))
