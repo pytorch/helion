@@ -774,7 +774,8 @@ with a record that the earlier directories' tuned kernels render the same MSL
 at every head (`--msl-identity FILE`, a JSON object with `heads` covering every
 directory's, `kernels` at least the configs, seeded or tuned, in the hub caches
 of the directories, verify-only ones included, whose `helion/` tree differs
-from the last directory's, each directory's counted apart, an empty
+from the last directory's, the same config under the same key counted once
+across directories and another config under that key apart, an empty
 `differing`, `how` and `file`), which the appendix cites; such a directory
 is refused when its hub cache is missing, holds no config, has a file that
 is not a JSON object, or lacks keys that its run's `hub-cache-keys.json`

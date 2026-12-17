@@ -2157,16 +2157,18 @@ def other_compiler(head: str, last: str) -> bool:
 
 
 def kernel_configs(t4: Path, checkpoints: list[str]) -> set[tuple[str, str, str]]:
-    """The Helion configs a run directory's units could run, as (directory, cache file, key):
+    """The Helion configs a run directory's units could run, as (cache file, key, config):
     every key of its hub cache (``hub-cache/``), seeded from an earlier run or tuned, and every
-    key its checkpoints' tune units added; a directory's configs count apart from another's,
-    which may hold other configs under the same keys.  Refused (ValueError): a directory
-    without a hub cache or without a config, a cache file that does not read as a JSON object,
-    or a cache that lacks keys the run's own inventory of it records (``CACHE_INVENTORY``)."""
+    key its checkpoints' tune units added.  A config is its canonical JSON, so the same config
+    under the same key in two directories (a cache seeded from another run's) counts once in
+    their union, and another config under that key counts apart; a tuned key the cache does
+    not hold counts apart for its directory.  Refused (ValueError): a directory without a hub
+    cache or without a config, a cache file that does not read as a JSON object, or a cache
+    that lacks keys the run's own inventory of it records (``CACHE_INVENTORY``)."""
     root = t4 / "hub-cache"
     if not root.is_dir():
         raise ValueError(f"{t4} has no hub cache to count its kernels from")
-    configs: set[tuple[str, str, str]] = set()
+    cache: dict[tuple[str, str], str] = {}
     for path in sorted(root.rglob("*.json")):
         try:
             keys = json.loads(path.read_text())
@@ -2174,23 +2176,30 @@ def kernel_configs(t4: Path, checkpoints: list[str]) -> set[tuple[str, str, str]
             raise ValueError(f"{path} does not read: {error}") from error
         if not isinstance(keys, dict):
             raise ValueError(f"{path} is not a JSON object of configs")
-        configs |= {(str(t4), str(path.relative_to(root)), k) for k in keys}
+        rel = str(path.relative_to(root))
+        for k, v in keys.items():
+            cache[rel, k] = json.dumps(v, sort_keys=True)
+    configs = {(f, k, c) for (f, k), c in cache.items()}
     for name in checkpoints:
         path = unit_path(t4, {"checkpoint": name, "phase": "tune", "engine": "helion"})
         rec = json.loads(path.read_text()) if path.exists() else {}
         tuned = (rec.get("result") or {}).get("tuned") or {}
-        configs |= {(str(t4), f, k) for f, keys in tuned.items() for k in keys}
+        configs |= {
+            (f, k, cache.get((f, k)) or f"a config {t4}'s cache lacks")
+            for f, keys in tuned.items()
+            for k in keys
+        }
     if not configs:
         raise ValueError(f"{t4}'s hub cache holds no configs")
     # The run's own inventory of its cache (a run from before it has none to compare with).
     inventory = t4 / CACHE_INVENTORY
     if inventory.exists():
         recorded = {
-            (str(t4), f, k)
+            (f, k)
             for f, keys in json.loads(inventory.read_text()).items()
             for k in keys
         }
-        if missing := recorded - configs:
+        if missing := recorded - set(cache):
             raise ValueError(
                 f"{t4}'s hub cache lacks {len(missing)} of the configs its run recorded "
                 f"({CACHE_INVENTORY})"

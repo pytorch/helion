@@ -2878,6 +2878,18 @@ class TestReduction(unittest.TestCase):
         ):
             reduction.reduce([a, b], _tmpdir(self), record())
         reduction.reduce([a, b], _tmpdir(self), record(kernels=13))
+        # A config counts by its content: another directory whose cache holds the same
+        # configs under the same keys (a cache seeded from this one) adds none, and another
+        # config under one of those keys adds one.
+        twin = _tmpdir(self) / "twin"
+        shutil.copytree(a / "hub-cache", twin / "hub-cache")
+        ours = reduction.kernel_configs(a, ["llama31-8b-gguf"])
+        self.assertEqual(len(ours | reduction.kernel_configs(twin, [])), len(ours))
+        twin_file = twin / "hub-cache" / "helion-attention" / "apple-m5-max.json"
+        twin_file.write_text(
+            json.dumps({**{f"k{i}": {} for i in range(11)}, "k0": {"num_warps": 4}})
+        )
+        self.assertEqual(len(ours | reduction.kernel_configs(twin, [])), len(ours) + 1)
         # A directory whose Helion commit has the last one's helion/ tree ran the same
         # compiler: its configs need no record.
         with patch.object(reduction, "helion_tree", lambda head: "same"):
@@ -2895,6 +2907,15 @@ class TestReduction(unittest.TestCase):
             ValueError, "lacks 1 of the configs its run recorded"
         ):
             reduction.reduce([a, b], _tmpdir(self), record(kernels=14))
+        # A tuned key gone from the cache is missing too, though its tune record
+        # still names it.
+        linear = a / "hub-cache" / "helion-gguf-linear" / "apple-m5-max.json"
+        linear.write_text(json.dumps({"b": {}}))
+        with self.assertRaisesRegex(
+            ValueError, "lacks 2 of the configs its run recorded"
+        ):
+            reduction.reduce([a, b], _tmpdir(self), record(kernels=14))
+        linear.write_text(json.dumps({"a": {}, "b": {}}))
         (a / campaign.CACHE_INVENTORY).unlink()
         # An earlier directory's configs that cannot be read are refused, not counted as none.
         (seeded / "apple-m5-max.json").write_text("{")
