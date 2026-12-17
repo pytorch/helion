@@ -2112,6 +2112,45 @@ def dot_operands(node: torch.fx.Node) -> list[tuple[torch.fx.Node, int]] | None:
     return None if uses and other else uses
 
 
+def stack_of(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
+    """Load ``node``'s place in a stacked operand: (the ``torch.cat``, its
+    index there, the count) where the cat's only use of it is as one of two,
+    four or eight 2-D loads of one tensor, each of one shape, nothing else
+    reading any, concatenated along their rows (dim 0), and the cat feeds dots
+    alone (``dot_operands``); else None.  The ring puts such loads in one slot
+    at consecutive boxes and the dots read them as one operand
+    (``gluon_ring``'s stacked view)."""
+    if node.target is not memory_ops.load or len(node.users) != 1:
+        return None
+    (cat,) = node.users
+    if cat.target is not aten.cat.default or cat.kwargs:
+        return None
+    parts = cat.args[0]
+    dim = cat.args[1] if len(cat.args) > 1 else 0
+    if not isinstance(parts, (list, tuple)) or len(parts) not in (2, 4, 8):
+        return None
+    value = cast("torch.Tensor", node.meta["val"])
+    if (
+        not isinstance(dim, int)
+        or value.ndim != 2
+        or dim % 2 != 0
+        or len(set(parts)) != len(parts)
+    ):
+        return None
+    for part in parts:
+        if (
+            not isinstance(part, torch.fx.Node)
+            or part.target is not memory_ops.load
+            or part.args[0] is not node.args[0]
+            or len(part.users) != 1
+            or tuple(cast("torch.Tensor", part.meta["val"]).shape) != value.shape
+        ):
+            return None
+    if not dot_operands(cat):
+        return None
+    return cat, list(parts).index(node), len(parts)
+
+
 def reaches(node: torch.fx.Node) -> set[torch.fx.Node]:
     """The nodes ``node``'s value reaches, not through memory (a load's index or a
     stored value is no use of it)."""

@@ -26,6 +26,8 @@ from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import panel_mm
 from helion._testing.gluon_kernels import row_keys_attention
 from helion._testing.gluon_kernels import split_k_mm
+from helion._testing.gluon_kernels import stacked_page_scores
+from helion._testing.triton_codegen import GLUON_RING_CONFIG
 import helion.language as hl
 
 
@@ -904,6 +906,41 @@ class TestGluon(TestCase):
         torch.testing.assert_close(rows, out.T * 2.0)
         torch.testing.assert_close(added, torch.where(out > 0, out, 0.0))
         torch.testing.assert_close(scattered[:, perm.long()], out)
+
+    def test_stacked_pages_read_one_ring_slot(self) -> None:
+        # Two pages (rows of 128 bytes) concatenated along their rows
+        # (torch.cat) as one 128-row operand: the ring loads both boxes into
+        # one slot and each row group's dot reads the stacked view (three
+        # dots: one shared slot).
+        cache = torch.randn(64, 64, 64, device=DEVICE, dtype=torch.bfloat16)
+        pages = torch.randint(0, 64, (300, 2), device=DEVICE, dtype=torch.int32)
+        keys = torch.cat(
+            [cache[pages[:, 0].long()], cache[pages[:, 1].long()]], dim=1
+        ).float()
+        for groups, stages in ((1, 2), (3, 3)):
+            with self.subTest(groups=groups):
+                q = torch.randn(
+                    300, groups, 32, 64, device=DEVICE, dtype=torch.bfloat16
+                )
+                bound = stacked_page_scores.bind((cache, pages, q))
+                lanes = {"cache": "tensor_descriptor", "q": "tensor_descriptor"}
+                config = helion.Config(
+                    **{
+                        **GLUON_RING_CONFIG,
+                        "block_sizes": [],
+                        "num_warps": 4,
+                        "num_stages": stages,
+                        "range_warp_specializes": [True],
+                        "indexing": [
+                            lanes.get(f.tensor_name, "pointer")
+                            for f in bound.config_spec.memory_op_facts
+                        ],
+                    }
+                )
+                self.assertIn("ring_stack(", bound.to_triton_code(config))
+                out = bound.compile_config(config)(cache, pages, q)
+                expected = torch.relu(keys[:, None] @ q.float().transpose(2, 3))
+                torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
 
     def test_gathered_rows_load_sixteen_bytes(self) -> None:
         # The head index spread over the columns (1 + cols * 0) is constant along

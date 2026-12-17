@@ -187,6 +187,25 @@ def ring_view(lane, desc, BOXES: gl.constexpr):
 
 
 @gluon.jit
+def stack_view(lane, desc, N: gl.constexpr, BOXES: gl.constexpr):
+    """A stacked operand's view of a lane (``gluon_ops.stack_of``): ``BOXES``
+    of ``N`` of the descriptor's boxes each, stacked along their first
+    dimension (consecutive boxes of a slot, the same bytes)."""
+    BOX: gl.constexpr = desc.block_type.shape
+    SHAPE: gl.constexpr = [BOXES, N * BOX[0]] + BOX[1:]  # noqa: RUF005
+    return reinterpret(lane, desc.dtype, SHAPE, desc.layout)  # pyrefly: ignore [bad-argument-count]
+
+
+@gluon.jit
+def ring_stack(view, step, S: gl.constexpr, BOX: gl.constexpr, after=None):
+    """Step ``step``'s stacked operand: the stacked view's box ``BOX`` of the
+    step's slot (its boxes acquired, ``ring_acquire``).  ``after``: the slot of
+    the step's first box (the acquire that waits), which the view reads so that
+    a partition keeping the view keeps that wait (unused here)."""
+    return view.index((step % S) * (view.shape[0] // S) + BOX)
+
+
+@gluon.jit
 def ring_index(ring, s, S: gl.constexpr, BOX: gl.constexpr):
     """Slot ``s`` of a lane or of a view of it: the view's box ``BOX`` there."""
     return ring.index(s * (ring.shape[0] // S) + BOX)
@@ -851,6 +870,11 @@ _MMA_CALLS = (
     )
     | _ACC_CALLS
 )
+# Views of a slot's shared memory (a stacked operand's step view, a reshape or
+# permute of it): they compute a descriptor and write nothing.
+_SLOT_VIEW_CALLS = frozenset(
+    ["ring_stack", "view_reshape", "view_permute", "view_dtype"]
+)
 
 
 # Worker floors: the budget a worker's warpgroup starts from, by what it holds.
@@ -1062,6 +1086,10 @@ class _Site:
     tagged: tuple[int, ...] | None = None
     # A row gather's row count (``RingLowering.codegen_load``), else 0.
     gather: int = 0
+    # A box of a stacked operand (``gluon_ops.stack_of``): its stack's name, the
+    # box's index there and the count (``_lanes`` keeps them consecutive), else
+    # None.
+    stack: tuple[str, int, int] | None = None
 
     @property
     def tile(self) -> tuple[object, ...]:
@@ -1336,6 +1364,14 @@ class RingLowering:
         # site (``_emit_tails``): their steps load nothing, so they may take no
         # slot bytes (``_lanes``).
         self.tailed_sites: dict[str, str] = {}
+        # Stacked operands (``gluon_ops.stack_of``): each step's stack name and
+        # its stacked slot once emitted, by (cat, step); a deferred box's
+        # (cat, index, count), by its deferred name; a cat of deferred boxes,
+        # by its placeholder name.
+        self.stack_names: dict[tuple[torch.fx.Node, int], str] = {}
+        self.stacked: dict[tuple[torch.fx.Node, int], str] = {}
+        self.stack_parts: dict[str, tuple[torch.fx.Node, int, int]] = {}
+        self.stack_values: dict[str, torch.fx.Node] = {}
 
     # -- the body: ring sites and their consumers
 
@@ -1360,6 +1396,20 @@ class RingLowering:
             return None
         if (uses := gluon_ops.dot_operands(node)) is None:
             return None
+        # A box of a stacked operand: the tcgen05 dots its cat feeds read it
+        # (any other dot reads the cat from registers).
+        df = self.device_function
+        if (stack := gluon_ops.stack_of(node)) is not None:
+            uses = cast(
+                "list[tuple[torch.fx.Node, int]]", gluon_ops.dot_operands(stack[0])
+            )
+            if not all(
+                gluon_ops.tmem_dot_supported(df, d)
+                and not gluon_ops.padded_k(d)
+                and not gluon_ops.ring_register_dot_supported(df, d)
+                for d, _ in uses
+            ):
+                stack, uses = None, []
         if uses and all(
             gluon_ops.ring_register_dot_supported(self.device_function, d)
             for d, _ in uses
@@ -1395,6 +1445,11 @@ class RingLowering:
             state, indexing, subscript
         ):
             return None
+        if stack is not None and (
+            not uses or not self._stackable(state, tensor, indexing)
+        ):
+            # (Its cat joins the boxes in registers.)
+            stack, uses = None, []
         if not uses:
             # Inside an open step, a register operand of its dot joins the step
             # (the dot frees it); another load stays plain.
@@ -1437,6 +1492,8 @@ class RingLowering:
             readers = frozenset(d for d, _ in uses)
             slot = self.device_function.new_var("ring_deferred")
             self.deferred[slot] = (node, tensor, indexing, group, swizzle)
+            if stack is not None:
+                self.stack_parts[slot] = stack
             if self._shareable(node, readers):
                 self.shared[slot] = readers
             descriptor = self._descriptor(tensor, indexing, swizzle)
@@ -1444,7 +1501,15 @@ class RingLowering:
             dot_index = self.dots.setdefault(uses[0][0], len(self.dots))
             self.open[uses[0][0]] = None
             slot, descriptor = self._acquire(
-                state, node, tensor, indexing, dot_index, group, swizzle, tagged
+                state,
+                node,
+                tensor,
+                indexing,
+                dot_index,
+                group,
+                swizzle,
+                tagged,
+                stack,
             )
         value: ast.AST = expr_from_string(slot)
         if descriptor.permutation is not None:
@@ -1651,6 +1716,80 @@ class RingLowering:
             for s in self.sites.values()
         }
 
+    def _stackable(
+        self,
+        state: CodegenState,
+        tensor: torch.Tensor,
+        indexing: BlockedSubscriptIndexing,
+    ) -> bool:
+        """Whether a stacked operand's box (``gluon_ops.stack_of``) stacks in its
+        slot: a TMA copy (not tagged words) of a box in the descriptor's order,
+        whole 128-byte multiples (so consecutive boxes leave no gap), a row
+        within one 128-byte swizzle span and the rows a multiple of the 8-row
+        swizzle atom: then the stacked tile's shared layout is the boxes' one
+        after the other.  (A wider row lands in column chunks of every row
+        each, which consecutive boxes interleave.)"""
+        block = concrete_extents(indexing.block_shape)
+        dims = [d for d in block if d != 1]
+        return (
+            tagged_access(state) is None
+            and self._descriptor(tensor, indexing, True).permutation is None
+            and math.prod(block) * tensor.element_size() % 128 == 0
+            and len(dims) == 2
+            and dims[0] % 8 == 0
+            and dims[1] * tensor.element_size() <= 128
+        )
+
+    def _stacked(
+        self, cg: GenerateAST, cat: torch.fx.Node, sites: list[_Site], after: str
+    ) -> str:
+        """Stacked operand ``cat``'s slot in its boxes' step, as the cat's value:
+        the step's stacked view's box (``ring_stack``), one variable a step,
+        which a later reader of the shared boxes reads too.  ``after``: the slot
+        of its first box, whose acquire waits for the step (the view reads it:
+        the partition that issues the dot keeps that wait)."""
+        first = sites[0]
+        stack = cast("tuple[str, int, int]", first.stack)[0]
+        key = (cat, first.dot)
+        if key not in self.stacked:
+            df = self.device_function
+            slot = df.new_var("ring_stacked")
+            cg.add_statement(
+                statement_from_string(
+                    f"{slot} = {ALIAS}.ring_stack({stack}, "
+                    f"{_link(first.dot, first.group, 'step')}, "
+                    f"{_link(first.dot, first.group, 'depth')}, {stack}_box, {after})"
+                )
+            )
+            box = list(first.slot_type[1])
+            shape = concrete_extents(cat.meta["val"].shape)
+            if [box[0] * len(sites), *box[1:]] != list(shape):
+                dims = df.tile_strategy.shape_dims(cat.meta["val"].shape)
+                value = gluon_ops.reshape(expr_from_string(slot), dims)
+                slot = df.new_var("ring_stacked")
+                cg.add_statement(
+                    statement_from_string(f"{slot} = {{value}}", value=value)
+                )
+            self.stacked[key] = slot
+        return self.stacked[key]
+
+    def _stack(self, interp: GraphInterpreter, cat: torch.fx.Node) -> SharedValue:
+        """A stacked operand (``gluon_ops.stack_of``): its boxes' slot as one
+        operand, or, its boxes deferred to their dots, a name each dot's take
+        replaces with its slot (``_take_deferred``)."""
+        env = cast("dict[torch.fx.Node, object]", interp.env)
+        parts = list(cast("list[torch.fx.Node]", cat.args[0]))
+        values = [cast("SharedValue", env[p]) for p in parts]
+        if any(_names(v.expr) & self.stack_parts.keys() for v in values):
+            name = self.device_function.new_var("ring_stacked")
+            self.stack_values[name] = cat
+            return SharedValue(expr_from_string(name))
+        cg = cast("GenerateAST", interp.cg)
+        slot = self._stacked(
+            cg, cat, [self.sites[p] for p in parts], ast.unparse(values[0].expr)
+        )
+        return SharedValue(expr_from_string(slot))
+
     def _descriptor(
         self,
         tensor: torch.Tensor,
@@ -1679,10 +1818,13 @@ class RingLowering:
         group: int,
         swizzle: bool,
         tagged: tuple[str, tuple[int, ...]] | None = None,
+        stack: tuple[torch.fx.Node, int, int] | None = None,
     ) -> tuple[str, TensorDescriptorArg]:
         """Emit ring site ``node``'s acquire; returns the slot and the descriptor.
         A row gather's slot holds its rows of the one-row box (``GATHER``: its
-        coordinates are the rows and the box's column)."""
+        coordinates are the rows and the box's column).  ``stack``: the site is
+        box (cat, index, count) of a stacked operand (``gluon_ops.stack_of``),
+        named per step."""
         if isinstance(indexing, _RowGather):
             gather, box = indexing, indexing.columns
         else:
@@ -1715,6 +1857,15 @@ class RingLowering:
                 slot_type,
                 None if tagged is None else tagged[1],
                 0 if gather is None else gather.count,
+                None
+                if stack is None
+                else (
+                    self.stack_names.setdefault(
+                        (stack[0], step), f"_helion_ring_stack{len(self.stack_names)}"
+                    ),
+                    stack[1],
+                    stack[2],
+                ),
             )
         first = next(
             s for s in self.sites.values() if (s.dot, s.group) == (step, group)
@@ -1748,6 +1899,8 @@ class RingLowering:
             isinstance(env.get(arg), SharedValue) for arg in node.all_input_nodes
         ):
             return NotImplemented
+        if node.target is torch.ops.aten.cat.default:
+            return self._stack(interp, node)
         if gluon_ops.is_dot(node):
             taken = self._take_deferred(interp, node)
             if taken:
@@ -2662,7 +2815,14 @@ class RingLowering:
             _, tensor, indexing, group, swizzle = self.deferred[name]
             step = self.dots.setdefault(node, len(self.dots))
             slot, _ = self._acquire(
-                cg, (load, node), tensor, indexing, step, group, swizzle
+                cg,
+                (load, node),
+                tensor,
+                indexing,
+                step,
+                group,
+                swizzle,
+                stack=self.stack_parts.get(name),
             )
             taken = self.device_function.new_var("ring_taken")
             cg.add_statement(
@@ -2725,6 +2885,16 @@ class RingLowering:
             if not isinstance(value, SharedValue):
                 continue
             slots, read = {}, _names(value.expr)
+            # A stacked operand reads its boxes (in their order).
+            stacks = {
+                n: sorted(
+                    (b for b, part in self.stack_parts.items() if part[0] is cat),
+                    key=lambda b: self.stack_parts[b][1],
+                )
+                for n, cat in self.stack_values.items()
+                if n in read
+            }
+            read |= {b for boxes in stacks.values() for b in boxes}
             # In the loads' order (a set's varies from run to run).
             for name in (n for n in self.deferred if n in read):
                 if name not in taken and name in self.shared:
@@ -2733,9 +2903,29 @@ class RingLowering:
                     load, tensor, indexing, group, swizzle = self.deferred[name]
                     step = self.dots.setdefault(node, len(self.dots))
                     taken[name], _ = self._acquire(
-                        cg, (load, node), tensor, indexing, step, group, swizzle
+                        cg,
+                        (load, node),
+                        tensor,
+                        indexing,
+                        step,
+                        group,
+                        swizzle,
+                        stack=self.stack_parts.get(name),
                     )
                 slots[name] = taken[name]
+            for name, boxes in stacks.items():
+                sites = [
+                    self.sites[
+                        (
+                            self.deferred[b][0],
+                            self.shares[b].first if b in self.shares else node,
+                        )
+                    ]
+                    for b in boxes
+                ]
+                slots[name] = self._stacked(
+                    cg, self.stack_values[name], sites, slots[boxes[0]]
+                )
             if slots:
                 replaced[operand] = value
                 expr = cast("ast.AST", clone_ast(value.expr))
@@ -2760,10 +2950,13 @@ class RingLowering:
 
     def slots(self) -> set[str]:
         """The names of the ring slots the body's code reads so far (acquired
-        and shared ones)."""
+        and shared ones, and stacked operands': ``_stacked``'s and their
+        placeholders, ``_stack``)."""
         return {
             *(v for v in self.acquires.values() if isinstance(v, str)),
             *(s.slot for s in self.shares.values()),
+            *self.stacked.values(),
+            *self.stack_values,
         }
 
     def _tmem_share(self) -> int:
@@ -3593,7 +3786,8 @@ class RingLowering:
         sites take them (``steps`` merged), where the slot stays as wide.  A
         channel with loops of several iterations a slot takes its slot as one
         buffer its lanes view: returns its sites' boxes there (``_lanes``), at
-        byte offsets each a multiple of the site's box, which divides the
+        byte offsets each a multiple of the site's box (a stacked operand's
+        first box: of its boxes all, ``_stack_bytes``), which divides the
         slot."""
         sites = {s.name: s for s in self.sites.values()}
         loops = {id(n): n for n in ast.walk(body) if isinstance(n, ast.For)}
@@ -3653,8 +3847,8 @@ class RingLowering:
                 offsets |= plan[3]
             if any(
                 sites[name].descriptor is None
-                or offset % sites[name].nbytes
-                or slot % sites[name].nbytes
+                or (offset - _stack_at(sites[name])) % _stack_bytes(sites[name])
+                or slot % _stack_bytes(sites[name])
                 for name, offset in offsets.items()
             ):
                 continue
@@ -3968,63 +4162,103 @@ class RingLowering:
         def size(site: _Site) -> int:
             return math.lcm(site.nbytes, 128)
 
+        def units(sites: list[_Site]) -> list[list[_Site]]:
+            """A step's sites as packing units, widest first: a stacked
+            operand's boxes in their order (``_Site.stack``), else one site."""
+            stacked: dict[str, list[_Site]] = {}
+            out: list[list[_Site]] = []
+            for site in sites:
+                if site.stack is None:
+                    out.append([site])
+                elif site.stack[0] not in stacked:
+                    out.append(stacked.setdefault(site.stack[0], []))
+                    stacked[site.stack[0]].append(site)
+                else:
+                    stacked[site.stack[0]].append(site)
+            for unit in stacked.values():
+                unit.sort(key=lambda s: cast("tuple[str, int, int]", s.stack)[1])
+            return sorted(out, key=lambda u: -sum(map(size, u)))
+
         def pack(
             channel: int, skip: Mapping[str, str]
-        ) -> tuple[list, list, dict[str, int], dict[str, str]]:
+        ) -> tuple[list, list, dict[str, int], dict[str, str], dict[str, str]]:
             """One channel's lanes (named after the kernel's so far), without
-            the ``skip`` sites, which take their fills' slots."""
+            the ``skip`` sites, which take their fills' slots.  A stacked
+            operand's boxes take consecutive boxes of one lane from a multiple
+            of their count, which a stacked view views (``stack_view``)."""
             lanes: list[tuple[str, tuple[str, str], int, int, int]] = []
             aliases: list[tuple[str, str, tuple[str, str], int, int]] = []
             boxes: dict[str, int] = {}
             names: dict[str, str] = {}
+            stacks: dict[str, str] = {}  # each stack's first box's site
             left = [
-                sorted((s for s in sites if s.name not in skip), key=lambda s: -size(s))
+                units([s for s in sites if s.name not in skip])
                 for (c, _), sites in steps.items()
                 if c == channel
             ]
             while any(left):
                 widest = max(
-                    (sites[0] for sites in left if sites),
-                    key=lambda s: (size(s), s.slot_type[2]),
+                    (unit[0] for unit in left if unit),
+                    key=lambda u: (sum(map(size, u)), u[0].slot_type[2]),
                 )
+                width = sum(map(size, widest))
                 buffer = f"_helion_ring_buf{len(buffers) + len(lanes)}"
                 lanes.append(
                     (
                         buffer,
-                        widest.lane_type,
-                        size(widest) // widest.nbytes,
+                        widest[0].lane_type,
+                        width // widest[0].nbytes,
                         channel,
-                        size(widest),
+                        width,
                     )
                 )
-                for sites in left:
+                for unit_left in left:
                     used = 0
-                    while (
-                        sites
-                        and size(widest) - used >= size(sites[0])
-                        and size(widest) % size(sites[0]) == used % size(sites[0]) == 0
+                    while unit_left and (
+                        width - used >= (need := sum(map(size, unit_left[0])))
+                        and width % need == used % need == 0
                     ):
-                        site = sites.pop(0)
-                        boxes[f"{site.name}_box"] = used // site.nbytes
-                        used += size(site)
-                        names[site.name] = buffer
-                        if site.slot_type != widest.slot_type:
-                            names[site.name] = (
+                        unit = unit_left.pop(0)
+                        if unit[0].stack is not None:
+                            stack, _, count = unit[0].stack
+                            stacks[stack] = unit[0].name
+                            names[stack] = (
                                 f"_helion_ring_view{len(views) + len(aliases)}"
                             )
                             aliases.append(
                                 (
-                                    names[site.name],
+                                    names[stack],
                                     buffer,
-                                    site.lane_type,
-                                    size(widest) // site.nbytes,
+                                    (
+                                        "stack",
+                                        f"{unit[0].lane_type[1]}, {count}",
+                                    ),
+                                    width // (count * unit[0].nbytes),
                                     channel,
                                 )
                             )
+                            boxes[f"{stack}_box"] = used // unit[0].nbytes // count
+                        for site in unit:
+                            boxes[f"{site.name}_box"] = used // site.nbytes
+                            used += size(site)
+                            names[site.name] = buffer
+                            if site.slot_type != widest[0].slot_type:
+                                names[site.name] = (
+                                    f"_helion_ring_view{len(views) + len(aliases)}"
+                                )
+                                aliases.append(
+                                    (
+                                        names[site.name],
+                                        buffer,
+                                        site.lane_type,
+                                        width // site.nbytes,
+                                        channel,
+                                    )
+                                )
             for site, fill in skip.items():
                 names[site] = names[fill]
                 boxes[f"{site}_box"] = boxes[f"{fill}_box"]
-            return lanes, aliases, boxes, names
+            return lanes, aliases, boxes, names, stacks
 
         for channel in channels:
             mine = {s.name for (c, _), ss in steps.items() if c == channel for s in ss}
@@ -4034,7 +4268,7 @@ class RingLowering:
                 slim = pack(channel, skip)
                 if sum(b[4] for b in slim[0]) < sum(b[4] for b in packed[0]):
                     packed = slim
-            lanes, aliases, boxes, names = packed
+            lanes, aliases, boxes, names, stacks = packed
             if channel in packed_boxes:
                 lane_bytes = {lane[0]: lane[4] for lane in lanes}
                 slot = sum(lane_bytes.values())
@@ -4055,11 +4289,32 @@ class RingLowering:
                     (first[0], first[1], slot * first[2] // first[4], channel, slot)
                 ]
                 boxes |= {f"{s}_box": b for s, b in packed_boxes[channel].items()}
+                for stack, first_site in stacks.items():
+                    count = next(
+                        cast("tuple[str, int, int]", site.stack)[2]
+                        for (c, _), sites in steps.items()
+                        if c == channel
+                        for site in sites
+                        if site.name == first_site
+                    )
+                    boxes[f"{stack}_box"] = boxes[f"{first_site}_box"] // count
             buffers += lanes
             views += aliases
             box.update(boxes)
             rename.update(names)
         return buffers, views, box
+
+
+def _stack_bytes(site: _Site) -> int:
+    """The bytes ``site``'s slot offset steps by: a stacked operand's boxes
+    (``_Site.stack``) all, which its stacked view indexes as one; else its
+    box's."""
+    return site.nbytes * (1 if site.stack is None else site.stack[2])
+
+
+def _stack_at(site: _Site) -> int:
+    """``site``'s bytes into its stacked operand (``_Site.stack``), else 0."""
+    return 0 if site.stack is None else site.nbytes * site.stack[1]
 
 
 def _turn_away(block_id: int, reason: str) -> None:
@@ -5384,7 +5639,7 @@ class _Slice:
             live |= _names(value)
             return statement
         for call in (n for n in ast.walk(value) if isinstance(n, ast.Call)):
-            if not _may_write(call):
+            if not _may_write(call) or _is_tl_call(call, _SLOT_VIEW_CALLS, _MODULES):
                 continue
             roles = self.device_function.sync_roles
             if isinstance(statement, ast.Assign) and all(
@@ -5931,13 +6186,31 @@ def _paced_fill(
     return [*inits, *kept]
 
 
-def _without_mma(body: list[ast.stmt], mma: set[str]) -> list[ast.stmt]:
-    """The body without the MMA partition's side of its dots."""
+def _without_mma(
+    body: list[ast.stmt], mma: set[str], dropped: set[str] | None = None
+) -> list[ast.stmt]:
+    """The body without the MMA partition's side of its dots: with them, the
+    views of the slots they acquire (a stacked operand's step view reads its
+    first box's slot, ``ring_stack``), the MMA side's too."""
+    dropped = set() if dropped is None else dropped
     kept: list[ast.stmt] = []
     for statement in body:
-        if nested := _rebuilt(statement, functools.partial(_without_mma, mma=mma)):
+        if nested := _rebuilt(
+            statement, functools.partial(_without_mma, mma=mma, dropped=dropped)
+        ):
             kept.append(nested)
-        elif not _mma_side(statement, mma) and not _ring_call(statement, "ring_skip"):
+        elif (
+            _mma_side(statement, mma)
+            or _ring_call(statement, "ring_skip")
+            or (
+                isinstance(statement, ast.Assign)
+                and _names(statement.value) & dropped
+                and isinstance(statement.value, ast.Call)
+                and _is_tl_call(statement.value, _SLOT_VIEW_CALLS, _MODULES)
+            )
+        ):
+            dropped |= _stored_names([statement])
+        else:
             kept.append(statement)
     return kept
 

@@ -23,6 +23,7 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfPallas
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
+from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessChunkLowering
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
@@ -603,6 +604,25 @@ class TestViews(RefEagerTestBase, TestCase):
             fn, (x,), block_sizes=[2, 8], flatten_loops=[True]
         )
         torch.testing.assert_close(result, x.flip(-1))
+
+    @onlyBackends(["triton"])
+    @skipIfTileIR("torch.cat lowers to a tl.join tree, untested on TileIR")
+    def test_cat_of_equal_tiles_along_rows(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def cat_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            rows, cols = x.size()
+            out = torch.empty((4 * rows, cols), device=x.device, dtype=x.dtype)
+            for tile in hl.tile(cols):
+                out[:, tile] = torch.cat(
+                    [x[:, tile], y[:, tile], x[:, tile] * 2, y[:, tile] * 2], dim=0
+                )
+            return out
+
+        x = torch.randn(16, 64, device=DEVICE)
+        y = torch.randn(16, 64, device=DEVICE)
+        code, actual = code_and_output(cat_rows, (x, y), block_sizes=[32])
+        self.assertIn("tl.join(", code)
+        torch.testing.assert_close(actual, torch.cat([x, y, x * 2, y * 2], dim=0))
 
     @onlyBackends(["triton"])
     def test_stack_promotes_signed_and_unsigned_inputs(self):
