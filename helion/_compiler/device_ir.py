@@ -1602,10 +1602,11 @@ class DeviceIR:
                 else:
                     args = torch.fx.node.map_arg(node.args, names.__getitem__)
                 kwargs = torch.fx.node.map_arg(node.kwargs, names.__getitem__)
-                if hasattr(node.target, "__qualname__"):
-                    target = f"{node.target.__module__}.{node.target.__qualname__}"
-                else:
-                    target = node.target
+                target = (
+                    node.target
+                    if isinstance(node.target, str)
+                    else torch.fx.node._get_qualified_name(node.target)
+                )
                 lines.append(
                     f"{names[node]} = {node.op}[{target}]({args!r}, {kwargs!r})"
                 )
