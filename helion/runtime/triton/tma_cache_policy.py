@@ -279,7 +279,7 @@ def tma_cache_policy_ptx(ptx: str) -> str:
     return stripped[:start] + _COPY.sub(rewrite, body) + stripped[end:]
 
 
-def _wrap_stages(stages: dict[str, Any]) -> None:
+def _wrap_stages(stages: dict[str, Any], *_: object) -> None:
     if "ptx" not in stages:
         return
     make_ptx = stages["ptx"]

@@ -3135,6 +3135,69 @@ class TestBarrierMode(TestCase):
         self.assertEqual(static.count("ring_skip("), 1)
 
 
+class TestGluonWithoutSlp(TestCase):
+    def test_a_helion_gluon_llvm_stage_runs_without_slp(self) -> None:
+        """Chained with the TMA cache policy pass, the stage hook runs a Helion
+        Gluon kernel's LLVM stage on sm_100 and later with optimize_module's
+        ``disable_slp_vectorizer`` forced (the switch Triton sets for sm_80) and
+        its PTX stage through the TMA pass; a Triton kernel's, another Gluon
+        kernel's, or one before sm_100 keeps make_llir's choice."""
+        import triton
+        from triton._C.libtriton import llvm
+        from triton.backends.compiler import Language
+
+        from helion.runtime.triton import gluon_slp
+        from helion.runtime.triton import tma_cache_policy
+        from helion.runtime.triton.stage_hooks import install
+
+        def make_llir(src: object, metadata: object) -> str:
+            llvm.optimize_module(src, metadata, disable_slp_vectorizer=False)
+            return "llir"
+
+        seen: list[bool] = []
+        with (
+            mock.patch.object(triton.knobs.runtime, "add_stages_inspection_hook", None),
+            mock.patch.object(
+                gluon_slp._optimize_module,
+                "wrapped",
+                lambda mod, opt, **kwargs: seen.append(
+                    kwargs["disable_slp_vectorizer"]
+                ),
+            ),
+            mock.patch.object(tma_cache_policy, "tma_cache_policy_ptx", str.upper),
+        ):
+            for module in (tma_cache_policy, gluon_slp):
+                install(module.__name__, module._KEY, module._wrap_stages)
+            hook = triton.knobs.runtime.add_stages_inspection_hook
+            for language, capability, entry, off in (
+                (Language.GLUON, 100, "_helion_mm", True),
+                (Language.GLUON, 103, "_helion_mm", True),
+                (Language.GLUON, 103, "mm", False),
+                (Language.GLUON, 90, "_helion_mm", False),
+                (Language.TRITON, 100, "_helion_mm", False),
+            ):
+                stages = {"llir": make_llir, "ptx": lambda src, metadata: src}
+                hook(None, stages, None, language, capability)  # pyrefly: ignore[not-callable]
+                src = mock.Mock(get_entry_func_name=lambda entry=entry: entry)
+                self.assertEqual(stages["llir"](src, None), "llir")
+                self.assertEqual(seen.pop(), off)
+                self.assertEqual(stages["ptx"]("ptx", None), "PTX")
+
+    def test_a_make_llir_that_skips_the_binding_fails_loudly(self) -> None:
+        """A make_llir that no longer optimizes through
+        ``triton._C.libtriton.llvm.optimize_module`` fails the compile rather
+        than keep SLP silently."""
+        from triton.backends.compiler import Language
+
+        from helion.runtime.triton import gluon_slp
+
+        stages: dict[str, object] = {"llir": lambda src, metadata: "llir"}
+        gluon_slp._wrap_stages(stages, Language.GLUON, 100)
+        src = mock.Mock(get_entry_func_name=lambda: "_helion_mm")
+        with self.assertRaisesRegex(RuntimeError, "no longer calls"):
+            stages["llir"](src, None)  # pyrefly: ignore[not-callable]
+
+
 class TestPacedFill(TestCase):
     def test_paced_fill_stops_at_a_kept_wait(self) -> None:
         """A weight producer's first fill is a paced run up to the first
