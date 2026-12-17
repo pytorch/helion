@@ -574,6 +574,15 @@ class TestConfigModelSetting(unittest.TestCase):
             search = self._search(autotune_config_model="builtin")
         self.assertNotIsInstance(search, ConfigModelSearch)
 
+    def test_helion_ships_a_cute_model_it_can_read(self) -> None:
+        model = shipped.shipped_model("cute")
+        assert model is not None
+        self.assertEqual(model.backend, "cute")
+        self.assertEqual(model.features_version, FEATURES_VERSION)
+        self.assertTrue(model.uses_surface)
+        ranked = rank_configs(_bound(), model, random_configs=8, max_rounds=1)
+        self.assertTrue(ranked)
+
     def test_top_k_must_not_be_negative(self) -> None:
         with self.assertRaisesRegex(ValueError, "non-negative"):
             Settings(autotune_config_model_top_k=-1)

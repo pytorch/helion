@@ -63,3 +63,13 @@ process):
 | gradient-boosted trees, untimed (`--top-k 0`) | 0.337 ms | 14.6 s |
 | gradient-boosted trees, fastest of 5 (`--top-k 5`) | 0.336 ms | 24.4 s |
 | one decision tree, untimed | 0.337 ms | 7.2 s |
+
+Helion's own model (`helion/autotuner/config_model/models/cute.json`, the
+gradient-boosted trees above) through `online_eval.py --model builtin`, in
+helion.inductor's tuner process, whose start adds about 7 s to the first
+call:
+
+| config | graph time | first call |
+|---|---|---|
+| builtin, untimed (`--top-k 0`) | 0.337 ms | 21.8 s |
+| builtin, fastest of 5 (`--top-k 5`) | 0.335 ms | 38.8 s |
