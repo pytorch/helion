@@ -2276,6 +2276,11 @@ def test_qwen3_8_megakernels_check(name: str) -> None:
             importlib.import_module(module)
         except ImportError:
             pytest.skip(f"the check imports {module}")
+    if name == "commit_tp1":
+        from pretuned_kernels.megakernels.qwen3_8_tp1 import commit_tp1
+
+        if (gap := commit_tp1.reference_gap()) is not None:
+            pytest.skip(gap)
     directory = PRETUNED_KERNELS_DIR / "megakernels" / "qwen3_8_tp1"
     path = [str(PRETUNED_KERNELS_DIR.parent), os.environ.get("PYTHONPATH", "")]
     subprocess.run(
