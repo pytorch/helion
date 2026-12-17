@@ -79,6 +79,9 @@ class OfflineKernel:
     launch_registers: int
     # ``nvdisasm -c`` of the cubin, or None without the disassembler.
     sass: str | None
+    # The assembler the cubin names (``sass_check.assembler``): the CuTe
+    # DSL's embedded ptxas, or None where the cubin names none.
+    assembler: str | None
 
     def ptx_quotas(self) -> list[tuple[str, int]]:
         """``setmaxnreg`` directions and counts in program order."""
@@ -208,7 +211,14 @@ def compile_offline(
     sass = None
     if sass_check.cutedsl_compat.nvdisasm_path() is not None:
         sass = sass_check.disassemble(cubin)
-    return OfflineKernel(source, ptx, math.prod(block), launch_registers, sass)
+    return OfflineKernel(
+        source,
+        ptx,
+        math.prod(block),
+        launch_registers,
+        sass,
+        sass_check.assembler(cubin),
+    )
 
 
 @dataclasses.dataclass(frozen=True)

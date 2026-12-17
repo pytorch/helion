@@ -26,6 +26,7 @@ from helion._testing import EXAMPLES_DIR
 from helion._testing import import_path
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_offline import compile_offline
 from helion._testing.paged_attention_batch import KV_HEAD_FROM_THE_END
 from helion._testing.paged_attention_batch import PARTIAL_FULL_TILES
 from helion._testing.paged_attention_batch import POOL_SIZE_SPECIALIZED
@@ -1054,6 +1055,79 @@ def test_warp_source() -> None:
     assert "_helion_mma_dag" in source and "tcgen05" not in source
     # A decode tile's four rows ride a sixteen-row fragment.
     assert _normalized(block_sizes=[1, 4, 4])["cute_mma_dag"] == "warp"
+
+
+def test_one_stage_ring_unrolls_at_most_twice() -> None:
+    # ptxas assembled this one-stage tile at unroll 4 (with two of its L2
+    # hint patterns) into a kernel whose boundary-loop copies land on stale
+    # addresses (NaN outputs; ``MMA_DAG_ONE_STAGE_MAX_UNROLL``): a pinned
+    # config is refused, and the search's repair halves the unroll.
+    config = {
+        "block_sizes": [1, 2, 1],
+        "cute_mma_dag": "warp",
+        "cute_mma_dag_warps": 2,
+        "cute_mma_dag_stages": 1,
+        "cute_mma_dag_unroll": 4,
+    }
+    with pytest.raises(
+        helion.exc.InvalidConfig, match="one-stage ring unrolls at most 2"
+    ):
+        _normalized(**config)
+    bound = _bound()
+    repaired = helion.Config(**config)
+    with cpu_target(), bound.env:
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+    assert {key: repaired[key] for key in config} == {
+        **config,
+        "cute_mma_dag_unroll": 2,
+    }
+    # A winner that an autotune cache holds from before the cap is one the
+    # backend refuses: a cache miss, which is tuned again, rather than a
+    # config refused on every call.
+    spec = bound.config_spec
+    with cpu_target(), bound.env:
+        assert spec.backend.refuses_cached_config(spec, helion.Config(**config))
+        assert not spec.backend.refuses_cached_config(
+            spec, helion.Config(**{**config, "cute_mma_dag_unroll": 2})
+        )
+    # A deeper ring and an unroll of two are kept.
+    assert (
+        _normalized(**{**config, "cute_mma_dag_stages": 2})["cute_mma_dag_unroll"] == 4
+    )
+    assert (
+        _normalized(**{**config, "cute_mma_dag_unroll": 2})["cute_mma_dag_unroll"] == 2
+    )
+
+
+def test_one_stage_unroll_cap_names_its_assembler(tmp_path: Path) -> None:
+    # The cap was measured against one assembler: the tile above, compiled
+    # offline at its repaired unroll, names the CuTe DSL's embedded ptxas.
+    # Another assembler may assemble unroll 4 correctly, or other tiles
+    # wrongly: measure the one-stage configs again and update the pin.
+    bound = _bound()
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    args = kernel_arguments(module, paged_batch([1, 5, 40], [40, 37, 200], **_HEADS))
+    config = helion.Config(
+        block_sizes=[1, 2, 1],
+        cute_mma_dag="warp",
+        cute_mma_dag_warps=2,
+        cute_mma_dag_stages=1,
+        cute_mma_dag_unroll=2,
+    )
+    with cpu_target():
+        source = bound.to_code(config)
+    # Both KV loops (the boundary and the full pages) walk the ring.
+    assert source.count("unroll=2") == 2
+    kernel = compile_offline(bound, args, source, tmp_path)
+    assert kernel.assembler == dag.MMA_DAG_ONE_STAGE_ASSEMBLER, (
+        f"The CuTe DSL's assembler ({kernel.assembler!r}; None: the cubin names "
+        f"none) is not {dag.MMA_DAG_ONE_STAGE_ASSEMBLER!r}, the one "
+        "MMA_DAG_ONE_STAGE_MAX_UNROLL was measured against.  Re-measure the "
+        "one-stage unroll-4 tiles of examples/paged_attention.py's warp mode "
+        "on a GPU (outputs against paged_attention_reference, compute-sanitizer "
+        "racecheck), then set MMA_DAG_ONE_STAGE_ASSEMBLER to this assembler "
+        "and keep or update the cap, or lift the cap if none of them goes wrong."
+    )
 
 
 def test_tensor_memory_tiles() -> None:
