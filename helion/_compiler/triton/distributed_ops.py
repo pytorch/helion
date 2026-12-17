@@ -752,7 +752,7 @@ def _store_layout(
     state: CodegenState, store: ast.AST, value: ast.AST
 ) -> tuple[ast.AST, ast.AST]:
     """Gluon: a pushed tile's local pointer store, reading ``value`` in the
-    layout that store gives it (Triton's coalesced one, ``gluon_ops.store_layout``)
+    layout that store gives it (``gluon_ops.store_layout``)
     as a new variable, and that variable: the push packs its words from the
     registers the store writes, so one conversion serves both, and each thread's
     words are row-adjacent.  As they are otherwise (a descriptor store stages its
