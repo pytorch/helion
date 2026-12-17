@@ -679,7 +679,7 @@ class TestGluon(TestCase):
                 "num_stages": 3,
             },
             # The MMA side as a 4-warp partition (the scales through its
-            # registers), its budget grown past the rule's (_surplus_registers).
+            # registers), its budget grown into the body's surplus (_allocate).
             {
                 "block_sizes": [128, 64],
                 "indexing": "tensor_descriptor",
