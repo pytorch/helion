@@ -7,7 +7,6 @@ from itertools import product
 import pytest
 import torch
 
-from test.test_cute_mxfp8_mma import _config
 from test.test_cute_mxfp8_mma import _cpu_inputs
 from test.test_cute_mxfp8_mma import _mxfp8
 from test.test_cute_mxfp8_mma import _wrapper_plan
@@ -16,6 +15,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_mxfp8 import native_config as _config
 from helion.autotuner import EnumFragment
 
 pytestmark = skipUnlessBackends(["cute"])

@@ -5,11 +5,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from test.test_cute_mxfp8_mma import _config
-from test.test_cute_mxfp8_packed_provenance import _packed_mxfp8
-
 from helion._compiler.cute.block_scaled_config import MXFP8_EPILOGUE_MODES
 from helion._testing import DEVICE
+from helion._testing.cute_mxfp8 import native_config as _config
+from helion._testing.cute_mxfp8 import packed_mxfp8 as _packed_mxfp8
 
 
 @pytest.mark.parametrize("m,n", [(128, 256), (257, 264)])

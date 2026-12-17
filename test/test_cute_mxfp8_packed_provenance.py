@@ -7,13 +7,12 @@ import unittest
 import pytest
 import torch
 
-from test.test_cute_mxfp8_mma import _config
 from test.test_cute_mxfp8_mma import _wrapper_plan
 
-import helion
 from helion._compiler.cute.mxfp8_mma import _scale
 from helion._testing.cute_codegen import cpu_target
-import helion.language as hl
+from helion._testing.cute_mxfp8 import native_config as _config
+from helion._testing.cute_mxfp8 import packed_mxfp8 as _packed_mxfp8
 from helion.language import _tracing_ops
 from helion.language import memory_ops
 
@@ -149,39 +148,6 @@ class TestPackedScaleProvenance(unittest.TestCase):
     def test_reject_rank_three_shift(self) -> None:
         _, result = example(shift_shape=(1, 1, 12))
         self.assertIsNone(_scale(result, "rows", 12))
-
-
-@helion.kernel(
-    backend="cute",
-    static_shapes=True,
-    autotune_effort="none",
-    cute_full_slice_matmul_tiling=True,
-    cute_segmented_matmul_tiling=True,
-    cute_materialize_transformed_operands=True,
-)
-def _packed_mxfp8(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    sa: torch.Tensor,
-    sb: torch.Tensor,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    m, k = a.shape
-    n = b.size(0)
-    for row, col in hl.tile([m, n]):
-        group = hl.arange(k // 32)
-        left_words = hl.load(sa, [row, group // 4])
-        left_scale = ((left_words >> ((group % 4) * 8).unsqueeze(0)) & 255).to(
-            torch.uint8
-        )
-        right_words = hl.load(sb, [col, group // 4])
-        right_scale = ((right_words >> ((group % 4) * 8).unsqueeze(0)) & 255).to(
-            torch.uint8
-        )
-        out[row, col] = hl.dot_scaled(
-            a[row, :], left_scale, "e4m3", b[col, :].T, right_scale, "e4m3"
-        ).to(out.dtype)
-    return out
 
 
 @pytest.mark.parametrize(
