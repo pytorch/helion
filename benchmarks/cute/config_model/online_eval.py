@@ -5,7 +5,7 @@ top_k timed otherwise), and time the compiled graph.
 
 Usage::
 
-    python benchmarks/cute/config_model/online_eval.py REPRO --model M.pkl \
+    python benchmarks/cute/config_model/online_eval.py REPRO --model M.json \
         --top-k K --out OUT.json
 
 The search runs in this process (``helion.inductor``'s tuner process is off),

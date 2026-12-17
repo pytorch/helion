@@ -12,7 +12,7 @@ kernel's logged configs. Report, as slowdowns over the best logged config:
 Usage::
 
     python benchmarks/cute/config_model/offline_eval.py RUNS_DIR [--kind gbt|tree] \
-        [--only REPRO [--save MODEL.pkl]]
+        [--only REPRO [--save MODEL.json]]
 
 RUNS_DIR holds ``run_point.py --log-details`` records (``*.quick.json``).
 """
