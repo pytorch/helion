@@ -3,9 +3,13 @@
 """GLM-5.3 Flash MLA prologue + DSA indexer as one Gluon megakernel (``mla_front_tp4``'s
 roots and the pooled indexer's in one launch): both read the layer input, the
 indexer's query reads q_lora, so the two chains overlap instead of the indexer
-waiting for the whole front. For one request of T <= 8 verify rows: the FP8
-absorbed queries and the window's MLA cache rows, the tail-ring / pooled-cache writes and
-every row's logits over its pools (SGLang's top-k v2 reads them).
+waiting for the whole front. For up to 8 requests of T <= 8 verify rows each: the
+FP8 absorbed queries and the windows' MLA cache rows, each request's tail-ring /
+pooled-cache writes and every row's logits over its request's pools (SGLang's top-k
+v2 reads them). The rows of several requests are ``_common.window_rows``': request
+b's token t at row 8 b + t, the lanes past its window dead (one request: its T
+rows); SGLang's per-row tensors (the cache slots, the pool counts, the logits) stay
+dense (request b's token t at row b T + t).
 
 Roots, in launch order (each a single wave on the 152 workers, the small ones packed on
 the workers the big ones leave idle):
@@ -22,8 +26,10 @@ the workers the big ones leave idle):
 
 A padding request (its first MLA cache slot 0: SGLang's dummy slot, which CUDA-graph
 padding writes) skips the tail-ring and pooled-cache writes: roots 4-5 store only
-when cache_loc[0] != 0. The split-K partials are summed in a fixed order and the
-logits in DeepGEMM's (no atomics): the outputs are run-to-run deterministic.
+when the request's first cache_loc != 0. Dead lanes write no cache row, tail-ring
+entry or logits row; their q_lora / queries are those of zero rows (finite). The
+split-K partials are summed in a fixed order and the logits in DeepGEMM's (no
+atomics): the outputs are run-to-run deterministic.
 
 ``correctness_check()`` compares every rank with the torch reference (``_setup``) on
 synthetic weights; ``main()`` runs it, then times the kernel with cold weights::
@@ -41,6 +47,11 @@ import os
 import sys
 from typing import Any
 
+from pretuned_kernels.megakernels._paged_logits import paged_page
+from pretuned_kernels.megakernels._paged_logits import paged_request
+from pretuned_kernels.megakernels._paged_logits import paged_run
+from pretuned_kernels.megakernels._paged_logits import paged_span
+from pretuned_kernels.megakernels._paged_logits import paged_steps
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
@@ -50,25 +61,22 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import requests_of
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import cache_views
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_reference
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_weights
-from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_indexer_tp4 import page_logits
 import torch
 import torch.distributed as dist
+import triton
 
 import helion
 import helion.language as hl
 
-LANES = 8
+LANES = 8  # one request's token lanes (T <= 8)
 A_CHUNKS = 8  # K chunks of the layer input (512): the a and kw projections
 B_CHUNKS = 2  # K chunks of q_lora (768): wq_b | q_b, 128 tasks (one wave beside the small roots)
-
-
-def _logits_page(start, keys, kscale, row_q, row_w, logits):
-    """One pooled page of 64 pools from pool ``start`` (its keys / scales loaded):
-    their logits as GLM-5.3's keys' (``page_logits``)."""
-    page_logits(start + hl.arange(64), keys, kscale, row_q, row_w, logits)
 
 
 @helion.kernel(
@@ -78,7 +86,8 @@ def _logits_page(start, keys, kscale, row_q, row_w, logits):
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glmf_mla_frontidx_tp4(
-    x_a,  # [T, A, 4096 / A] bf16: the layer input in K chunks (a view)
+    x_a,  # [R, A, 4096 / A] bf16: the layer input in K chunks (a view; R rows:
+    # ``_common.window_rows`` of B requests of T)
     w_ak,  # [2432, A, 4096 / A] bf16: q_a | kv_a | wk | weights_proj | compress_gate | 0
     q_a_norm,  # [1536] bf16
     kv_a_norm,  # [512] bf16
@@ -88,25 +97,25 @@ def glmf_mla_frontidx_tp4(
     k_norm_b,  # [128] fp32
     ape,  # [4, 128] fp32
     hmat,  # [128, 128] bf16
-    cache_loc,  # [T] int64: the window's MLA cache slots
+    cache_loc,  # [B T] int64: the windows' MLA cache slots (dense)
     kv_cache,  # [slots, 512] e4m3
     tail_k,  # [reqs, 10, 128] bf16
     tail_s,  # [reqs, 10, 128] bf16
-    req,  # [1] int64
-    write_start,  # [1] int32
-    tail_start,  # [1] int32
-    write_loc,  # [2] int64
+    req,  # [B] int64: the requests' tail-ring slots
+    write_start,  # [B] int32
+    tail_start,  # [B] int32
+    write_loc,  # [B x 2] int64: each request's <= 2 closed pools' pooled slots
     cache_keys,  # [pages, 66, 128] e4m3: pooled index-K cache keys
     cache_scales,  # [pages, 2112] fp32: its scales
-    page_table,  # [W] int32: the request's pooled pages
-    pool_lens,  # [T] int32
-    ak_parts,  # [A, 8, 2432] fp32 scratch
-    q_lora,  # [T, 1536] bf16 out
-    q_parts,  # [B, 8, 8192] fp32 scratch
-    q8,  # [T, 16, 512] e4m3 out: the MLA queries
-    iq8,  # [8, 32, 128] e4m3 out: the indexer queries
-    weights,  # [8, 32] fp32 out
-    logits,  # [8, W * 64] fp32 out
+    page_table,  # [W] int32: the request's pooled pages ([B, W] for B > 1: a view)
+    pool_lens,  # [B T] int32 (dense)
+    ak_parts,  # [A, L, 2432] fp32 scratch (L = _common.lanes(R): 8, 16, 32, 64)
+    q_lora,  # [R, 1536] bf16 out
+    q_parts,  # [2, L, 8192] fp32 scratch
+    q8,  # [R, 16, 512] e4m3 out: the MLA queries
+    iq8,  # [L, 32, 128] e4m3 out: the indexer queries
+    weights,  # [L, 32] fp32 out
+    logits,  # [max(8, B T), W * 64] fp32 out (dense rows)
 ) -> None:
     hl.specialize(x_a.size())
     hl.specialize(x_a.stride())
@@ -168,34 +177,53 @@ def glmf_mla_frontidx_tp4(
     iheads = 32
     iq_rows = iheads * head_dim  # the q_b rows follow
     ring = tail_k.size(1)
-    pages_w = page_table.size(0)
-    assert rows <= 8 and ak_rows == a_rows + 384 and q_rows == iq_rows + heads * nope
+    pages_w = page_table.size(page_table.dim() - 1)
+    # Several requests: request b's window token t at row 8 b + t (lanes past the
+    # window dead), its tail ring, write plan and page-table row its own, SGLang's
+    # per-row tensors dense (row b * win + t). The projections take every row in
+    # one task per weight tile (token tile ``tn``: the weights stream once a step).
+    # (Arithmetic, not the _common helpers: pure host statements.)
+    reqs = (rows + 7) // 8  # requests_of
+    win = rows - 8 * (reqs - 1)  # window_of
+    tn = max(16, ak_parts.size(1))  # the projections' token tile
+    # the projections' K step: 64 past 32 lanes (their ring slot's bytes halve, so the
+    # shared memory takes 3 slots: the logits' pages keep 3 in flight, not 2)
+    k_step = 128 if tn <= 32 else 64
+    assert ak_rows == a_rows + 384 and q_rows == iq_rows + heads * nope
     assert head_dim == 128 and nope == 2 * head_dim
+    # (4 <= win: a dead lane's dense row stays inside the cache slots)
+    assert rows <= 8 if reqs == 1 else 4 <= win <= 8 and rows <= ak_parts.size(1)
+    assert req.size(0) == reqs and (reqs == 1 or page_table.size(0) == reqs)
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     eps = 1e-5
     ln_eps = 1e-6
     page = 64
     kpool = 4
     q_lora_c = q_lora.view(rows, b_chunks, b_k)
-    row_groups = (rows + 1) // 2
-    iq8_rows = iq8.view(8 * iheads, head_dim)
-    q_parts_heads = q_parts.view(b_chunks, 8, q_rows // head_dim, head_dim)
+    iq8_rows = iq8.view(iq8.size(0) * iheads, head_dim)
+    q_parts_heads = q_parts.view(
+        b_chunks, q_parts.size(1), q_rows // head_dim, head_dim
+    )
     qb_parts = q_parts.view(
-        b_chunks, 8, q_rows // nope, nope
+        b_chunks, q_parts.size(1), q_rows // nope, nope
     )  # q_b's heads from iheads // 2
     # 148: at most one logits task per worker of a B200 (148 SMs; a GB300 runs
     # 152 workers, 4 of them without one). GLM-5.3's choice (measured against
-    # 128 tasks, with other changes), not measured against 152.
-    logit_tasks = min(pages_w, 148)
+    # 128 tasks, with other changes), not measured against 152. Several requests'
+    # pages share them (contiguous runs of the flattened pages).
+    logit_tasks = min(pages_w * reqs, 148)
+    req_lanes = triton.next_power_of_2(reqs)
+    # the requests' page-table rows (one request: its [W] table as one row)
+    page_table_rows = page_table.view(-1, pages_w)
 
     hl.pdl_wait()
     hl.prefetch_code()
 
     # 1. the fused a | kw projection: q_a | kv_a | the indexer's key / head gate
     # / compress gate
-    for a_n, a_c, a_t in hl.tile([ak_rows, a_chunks, rows], block_size=[128, 1, 16]):
+    for a_n, a_c, a_t in hl.tile([ak_rows, a_chunks, rows], block_size=[128, 1, tn]):
         a_acc = hl.zeros([a_n, a_t], dtype=torch.float32)
-        for a_kk in hl.tile(a_k, block_size=128):
+        for a_kk in hl.tile(a_k, block_size=k_step):
             a_acc = hl.dot(
                 w_ak[a_n, a_c.begin, a_kk], x_a[a_t, a_c.begin, a_kk].T, acc=a_acc
             )
@@ -210,23 +238,38 @@ def glmf_mla_frontidx_tp4(
         qn_inv = torch.rsqrt(torch.sum(qn_x * qn_x) / q_lora_n + eps)
         q_lora[qn_tok, :] = (qn_x * qn_inv * qn_w).to(torch.bfloat16)
 
-    # 3. kv per token -> the MLA cache slot
+    # 3. kv per token -> the MLA cache slot (a dead lane: none)
     for kn_t in hl.tile(rows, block_size=1):
         kn_tok = kn_t.begin
         kn_w = kv_a_norm[:].to(torch.float32)
-        kn_slot = cache_loc[kn_tok]
+        if reqs == 1:
+            kn_slot = cache_loc[kn_tok]
+        else:
+            kn_slot = cache_loc[(kn_tok // 8) * win + kn_tok % 8]
         kn_x = torch.sum(ak_parts[:, kn_tok, q_lora_n:a_rows], dim=0)
         kn_x = kn_x.to(torch.bfloat16).to(torch.float32)
         kn_inv = torch.rsqrt(torch.sum(kn_x * kn_x) / kv_lora + eps)
-        kv_cache[kn_slot, :] = (
-            (kn_x * kn_inv * kn_w).to(torch.bfloat16).to(torch.float8_e4m3fn)
-        )
+        kn_v = (kn_x * kn_inv * kn_w).to(torch.bfloat16).to(torch.float8_e4m3fn)
+        if reqs == 1:
+            kv_cache[kn_slot, :] = kn_v
+        else:
+            kn_dim = hl.arange(kv_lora)
+            hl.store(
+                kv_cache,
+                [kn_slot, kn_dim],
+                kn_v,
+                extra_mask=(kn_dim * 0 + kn_tok % 8) < win,
+            )
 
     # 4. the window's index keys and gate scores into the tail ring
     for kp_t in hl.tile(rows, block_size=1):
         kp_tok = kp_t.begin
-        kp_req = req[0]
-        kp_slot = (write_start[0] + kp_tok) % ring
+        if reqs == 1:
+            kp_req = req[0]
+            kp_slot = (write_start[0] + kp_tok) % ring
+        else:
+            kp_req = req[kp_tok // 8]
+            kp_slot = (write_start[kp_tok // 8] + kp_tok % 8) % ring
         kp_w = k_norm_w[:]
         kp_b = k_norm_b[:]
         kp_k = torch.sum(ak_parts[:, kp_tok, a_rows : a_rows + head_dim], dim=0)
@@ -241,7 +284,12 @@ def glmf_mla_frontidx_tp4(
         kp_d = kp_k - kp_mean
         kp_inv = torch.rsqrt(torch.sum(kp_d * kp_d) / head_dim + ln_eps)
         kp_dim = hl.arange(head_dim)
-        kp_m = (kp_dim * 0 + cache_loc[0]) != 0
+        if reqs == 1:
+            kp_m = (kp_dim * 0 + cache_loc[0]) != 0
+        else:  # the request's first slot; the lane in its window
+            kp_m = ((kp_dim * 0 + cache_loc[(kp_tok // 8) * win]) != 0) & (
+                (kp_dim * 0 + kp_tok % 8) < win
+            )
         hl.store(
             tail_k,
             [kp_req, kp_slot, kp_dim],
@@ -252,14 +300,16 @@ def glmf_mla_frontidx_tp4(
             tail_s, [kp_req, kp_slot, kp_dim], kp_s.to(torch.bfloat16), extra_mask=kp_m
         )
 
-    # 5. the window's closed pools (16-pool tile, the first n live), one task
-    for cp_i in hl.tile(1, block_size=1):  # noqa: B007
+    # 5. the window's closed pools (16-pool tile, the first n live), one task a
+    # request
+    for cp_i in hl.tile(1 if reqs == 1 else reqs, block_size=1):
         cp_hm = hmat[:, :]  # first: it waits for nothing
-        cp_req = req[0]
-        cp_ws = write_start[0]
-        cp_base = tail_start[0]
-        cp_live0 = cache_loc[0] != 0
-        cp_n = (cp_ws + rows) // kpool - cp_ws // kpool
+        cp_b = 0 if reqs == 1 else cp_i.begin
+        cp_req = req[cp_b]
+        cp_ws = write_start[cp_b]
+        cp_base = tail_start[cp_b]
+        cp_live0 = cache_loc[cp_b * win] != 0
+        cp_n = (cp_ws + win) // kpool - cp_ws // kpool
         cp_j = hl.arange(16)
         cp_live = (cp_j < cp_n) & cp_live0
         cp_dim = hl.arange(head_dim)
@@ -291,7 +341,13 @@ def glmf_mla_frontidx_tp4(
             for s in hl.static_range(4)
         ]
         # (two 1-D index tensors would form an outer product: one index tensor)
-        cp_loc = hl.load(write_loc, [torch.where(cp_live, cp_j, 0)])
+        if reqs == 1:
+            cp_loc = hl.load(write_loc, [torch.where(cp_live, cp_j, 0)])
+        else:  # the request's row of the plan
+            cp_loc = hl.load(
+                write_loc,
+                [cp_b * (write_loc.size(0) // reqs) + torch.where(cp_live, cp_j, 0)],
+            )
         cp_m = torch.maximum(
             torch.maximum(cp_sc[0], cp_sc[1]), torch.maximum(cp_sc[2], cp_sc[3])
         )
@@ -326,9 +382,9 @@ def glmf_mla_frontidx_tp4(
         )
 
     # 6. wq_b | q_b: FP32 partials of its K chunks of q_lora
-    for q_n, q_c, q_t in hl.tile([q_rows, b_chunks, rows], block_size=[128, 1, 16]):
+    for q_n, q_c, q_t in hl.tile([q_rows, b_chunks, rows], block_size=[128, 1, tn]):
         q_acc = hl.zeros([q_n, q_t], dtype=torch.float32)
-        for q_k in hl.tile(b_k, block_size=128):
+        for q_k in hl.tile(b_k, block_size=k_step):
             q_acc = hl.dot(
                 w_q[q_n, q_c.begin, q_k], q_lora_c[q_t, q_c.begin, q_k].T, acc=q_acc
             )
@@ -358,7 +414,7 @@ def glmf_mla_frontidx_tp4(
 
     hl.pdl_launch_dependents()
     # 8. absorb per (head, 128 latent rows)
-    for ab_h, ab_l, ab_t in hl.tile([heads, kv_lora, rows], block_size=[1, 128, 16]):
+    for ab_h, ab_l, ab_t in hl.tile([heads, kv_lora, rows], block_size=[1, 128, tn]):
         ab_acc = hl.zeros([ab_l, ab_t], dtype=torch.float32)
         for ab_k in hl.tile(nope, block_size=64):
             ab_q = qb_parts[0, ab_t, iheads // 2 + ab_h.begin, ab_k]
@@ -369,43 +425,98 @@ def glmf_mla_frontidx_tp4(
             )
         q8[ab_t, ab_h.begin, ab_l] = ab_acc.T.to(torch.bfloat16).to(torch.float8_e4m3fn)
 
-    # 9. logits per pooled page
+    # 9. logits per pooled page (``_paged_logits``, ML4's / GLM-5.3's): every
+    # request's pages in contiguous runs over the tasks, a request's rows 4 to an
+    # MMA (several requests: its lanes' queries and head weights, its logits at
+    # SGLang's dense rows, the dead lanes' not stored), the pooled keys on the TMA
+    # ring, two pages a step (two row groups: 4 MMAs a step fill the tensor memory)
     for lg_w in hl.tile(logit_tasks, block_size=1):
-        lg_phys = page_table[lg_w.begin]
-        lg_keys = cache_keys[lg_phys, :page, :]
-        lg_ks = cache_scales[lg_phys, 32 * page + hl.arange(page)]
-        lg_pages = (pool_lens[rows - 1] + page - 1) // page
-        lg_steps = (lg_pages - lg_w.begin + logit_tasks - 1) // logit_tasks
-        lg_q = [
-            iq8_rows[lg_g * 2 * iheads + hl.arange(2 * iheads), :]
-            for lg_g in hl.static_range(row_groups)
-        ]
-        lg_wts = [
-            weights[lg_g * 2 + hl.arange(2), :].reshape(2, 8, 4)
-            for lg_g in hl.static_range(row_groups)
-        ]
-        _logits_page(lg_w.begin * page, lg_keys, lg_ks, lg_q, lg_wts, logits)
-        for lg_i in hl.tile(1, lg_steps, block_size=1):
-            lg_page = lg_w.begin + lg_i.begin * logit_tasks
-            lg_phys_i = page_table[lg_page]
-            _logits_page(
-                lg_page * page,
-                cache_keys[lg_phys_i, :page, :],
-                cache_scales[lg_phys_i, 32 * page + hl.arange(page)],
-                lg_q,
-                lg_wts,
-                logits,
-            )
+        lg_run = paged_run(
+            lg_w, logit_tasks, reqs, win, pool_lens, req_lanes=req_lanes, page=page
+        )
+        if reqs == 1:
+            lg_steps, lg_p0 = paged_span(0, lg_run)
+            if lg_steps > 0:
+                lg_req, lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_request(
+                    0,
+                    lg_steps,
+                    lg_p0,
+                    page_table_rows,
+                    0,
+                    iq8_rows,
+                    weights,
+                    None,
+                    1.0,
+                    window=win,
+                    group=4,
+                    heads=iheads,
+                    page=page,
+                    step_pages=2,
+                )
+                for lg_i in hl.tile(paged_steps(lg_steps, 2), block_size=1):
+                    lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_page(
+                        lg_i.begin,
+                        lg_req,
+                        page_table_rows,
+                        cache_keys,
+                        cache_scales,
+                        logits,
+                        lg_ph1,
+                        lg_ph2,
+                        lg_ph3,
+                        lg_ph4,
+                        group=4,
+                        page=page,
+                        step_pages=2,
+                    )
+        else:
+            for lg_bt in hl.tile(reqs, block_size=1):
+                lg_steps, lg_p0 = paged_span(lg_bt.begin, lg_run)
+                if lg_steps > 0:
+                    lg_req, lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_request(
+                        lg_bt.begin,
+                        lg_steps,
+                        lg_p0,
+                        page_table_rows,
+                        1,
+                        iq8_rows,
+                        weights,
+                        None,
+                        1.0,
+                        window=win,
+                        group=4,
+                        lanes=LANES,
+                        heads=iheads,
+                        page=page,
+                        step_pages=2,
+                    )
+                    for lg_i in hl.tile(paged_steps(lg_steps, 2), block_size=1):
+                        lg_ph1, lg_ph2, lg_ph3, lg_ph4 = paged_page(
+                            lg_i.begin,
+                            lg_req,
+                            page_table_rows,
+                            cache_keys,
+                            cache_scales,
+                            logits,
+                            lg_ph1,
+                            lg_ph2,
+                            lg_ph3,
+                            lg_ph4,
+                            group=4,
+                            page=page,
+                            step_pages=2,
+                        )
 
 
-RING_LOADS = frozenset(["w_ak", "x_a", "w_q", "q_lora_c", "w_uk"])
+RING_LOADS = frozenset(["w_ak", "x_a", "w_q", "q_lora_c", "w_uk", "cache_keys"])
 
 
 def mk_config(bound) -> helion.Config:
     """The weights and their activation operands through the TMA ring; the dot roots
     warp-specialized. No tensor-memory prefetch: neither K loop takes one (q's
     [128, 1, 128] BF16 weight tiles have 256-byte rows, a tail 128-byte ones; the
-    absorb's dot issues from the body)."""
+    absorb's dot issues from the body). 3 ring stages at every row count (at 64 lanes
+    the projections' K step halves to 64, so 3 slots fit the shared memory)."""
     fields = ring_config_fields(bound, RING_LOADS)
     return helion.Config(
         indexing=fields["indexing"],
@@ -421,21 +532,25 @@ def mk_config(bound) -> helion.Config:
 @functools.cache
 def scratch(device: torch.device, tokens: int, width: int) -> dict[str, torch.Tensor]:
     """The kernel's scratch and outputs (q_lora, q8, iq8, weights, logits) on
-    ``device``; ``width``: the page table's entries."""
+    ``device`` for ``tokens`` rows (``_common.window_rows``); ``width``: the page
+    table's entries. The logits rows are SGLang's (dense: request b's token t at
+    row b T + t), at least 8."""
     s, f32 = _setup.ATTN_SHAPE, torch.float32
     heads, dim, e4m3 = _setup.IDX_HEADS, _setup.IDX_DIM, torch.float8_e4m3fn
+    rows = lanes(tokens)
+    dense = max(LANES, requests_of(tokens) * window_of(tokens))
 
     def z(*shape: int, dtype=f32):
         return torch.zeros(*shape, device=device, dtype=dtype)
 
     return {
-        "ak_parts": z(A_CHUNKS, LANES, s.q_lora + s.kv_lora + 384),
+        "ak_parts": z(A_CHUNKS, rows, s.q_lora + s.kv_lora + 384),
         "q_lora": z(tokens, s.q_lora, dtype=torch.bfloat16),
-        "q_parts": z(B_CHUNKS, LANES, heads * dim + s.heads * s.nope),
+        "q_parts": z(B_CHUNKS, rows, heads * dim + s.heads * s.nope),
         "q8": z(tokens, s.heads, s.kv_lora, dtype=e4m3),
-        "iq8": z(LANES, heads, dim, dtype=e4m3),
-        "weights": z(LANES, heads),
-        "logits": z(LANES, width * _setup.POOL_PAGE),
+        "iq8": z(rows, heads, dim, dtype=e4m3),
+        "weights": z(rows, heads),
+        "logits": z(dense, width * _setup.POOL_PAGE),
     }
 
 
@@ -467,15 +582,17 @@ def prepared_weights(w: dict) -> dict:
 
 
 def kernel_args(x, pw, cache_loc, kv_cache, st) -> tuple:
-    """The kernel's arguments: ``x`` the attention input [T, 4096] BF16 (contiguous),
-    ``pw`` (``prepared_weights``), ``cache_loc`` the window's MLA cache slots [T]
-    int64, ``kv_cache`` [slots, 512] E4M3, ``st`` the request's indexer state
-    (``_setup.index_state``' names: the pooled index-K cache, its page table, the
-    tail rings, the write plan, the rows' pool counts). Outputs in ``scratch``:
-    q8 [T, 16, 512] E4M3 (the out MK's query) and logits [8, W * 64] FP32 (the
-    pooled top-k's)."""
+    """The kernel's arguments: ``x`` the attention input [R, 4096] BF16 (contiguous;
+    R rows: ``_common.window_rows`` of B requests of T), ``pw``
+    (``prepared_weights``), ``cache_loc`` the windows' MLA cache slots [B T] int64
+    (dense), ``kv_cache`` [slots, 512] E4M3, ``st`` the requests' indexer state
+    (``_setup.index_state``' names: the pooled index-K cache, the page table [W]
+    (one request) or the requests' rows [B, W], the tail rings, the write plan
+    [B, 2] and the per-request slots [B], the rows' pool counts [B T]). Outputs in
+    ``scratch``: q8 [R, 16, 512] E4M3 (the out MK's query) and logits [max(8, B T),
+    W * 64] FP32 (the pooled top-k's, dense rows)."""
     tokens = x.shape[0]
-    sc = scratch(x.device, tokens, st["page_table"].numel())
+    sc = scratch(x.device, tokens, st["page_table"].shape[-1])
     keys, scales = cache_views(st["cache"])
     return (
         x.view(tokens, A_CHUNKS, -1),
@@ -522,70 +639,174 @@ SLOTS = 16384  # the checks' MLA cache slots
 WIDE_PAGES = 793
 
 
+def _requests_state(contexts, seeds, device, wide: int = 0) -> dict:
+    """The indexer state of several requests (``_setup.index_state`` each, the given
+    committed lengths and seeds) in one pooled cache, as SGLang lays them out: the
+    requests' pages side by side (their page-table rows offset, the padding entries
+    page 0; the rows a strided view, as the runtime's), their tail rings in one buffer (request b's slot 4 b + 2), the plan per
+    request ([B] slots, write_start, tail_start; write_loc [B, 2] offset), the rows'
+    pool counts dense ([B T]); page-table rows padded to ``wide`` entries (default
+    the longest request's)."""
+    states = [
+        _setup.index_state(c, seed=s, device=device, wide_pages=wide)
+        for c, s in zip(contexts, seeds, strict=True)
+    ]
+    width = max(st["page_table"].numel() for st in states)
+    tables, locs, offset = [], [], 0
+    for st in states:
+        table = torch.where(st["page_table"] > 0, st["page_table"] + offset, 0)
+        tables.append(torch.nn.functional.pad(table, (0, width - table.numel())))
+        locs.append(st["write_loc"] + offset * _setup.POOL_PAGE)
+        offset += st["cache"].size(0)
+    cat = torch.cat
+    return {
+        "ws": [st["ws"] for st in states],
+        "cache": cat([st["cache"] for st in states]),
+        # (a view of every row's table, as the runtime's: rows b T)
+        "page_table": torch.stack(tables).repeat_interleave(_setup.T, 0)[:: _setup.T],
+        "tail_k": cat([st["tail_k"] for st in states]),
+        "tail_s": cat([st["tail_s"] for st in states]),
+        "req": cat([st["req"] + 4 * b for b, st in enumerate(states)]),
+        "write_start": cat([st["write_start"] for st in states]),
+        "tail_start": cat([st["tail_start"] for st in states]),
+        "write_loc": cat(locs),
+        "pool_lens": cat([st["pool_lens"] for st in states]),
+    }
+
+
+def _request_view(st: dict, b: int) -> dict:
+    """Request ``b``'s view of ``_requests_state``' buffers (``indexer_reference``'s
+    names: one request's plan, page-table row and pool counts; the shared cache and
+    rings)."""
+    T = _setup.T
+    return {
+        **st,
+        "ws": st["ws"][b],
+        "req": st["req"][b : b + 1],
+        "write_loc": st["write_loc"][b : b + 1],
+        "page_table": st["page_table"][b],
+        "pool_lens": st["pool_lens"][b * T : (b + 1) * T],
+    }
+
+
 def _inputs(layer: int, context: int, device, wide: int = 0) -> tuple:
     """Layer ``layer``'s weights (``glm5_3_tp4._setup.front_weights`` at
-    ``_setup.ATTN_SHAPE`` and ``_setup.indexer_layer_weights``), an input window, a
-    zero MLA cache with the window's slots, the indexer state after ``context``
-    tokens (its page table padded to ``wide`` entries)."""
+    ``_setup.ATTN_SHAPE`` and ``_setup.indexer_layer_weights``), ``_setup.B``
+    windows of ``_setup.T`` tokens (dense, B T rows), a zero MLA cache with their
+    slots, the indexer state after ``context`` tokens (request b: ``context`` + 7 b,
+    so the requests close different pool counts; its page table padded to ``wide``
+    entries)."""
+    B, T = _setup.B, _setup.T
     w = front_weights(_setup.ATTN_SHAPE, seed=1000 * layer, device=device)
     w.update(_setup.indexer_layer_weights(seed=1000 * layer + 1, device=device))
     g = torch.Generator(device=device).manual_seed(50 + layer)
-    x = torch.randn(_setup.T, _setup.HIDDEN, generator=g, device=device).to(
-        torch.bfloat16
-    )
+    x = torch.randn(B * T, _setup.HIDDEN, generator=g, device=device).to(torch.bfloat16)
     kv_cache = torch.zeros(
         SLOTS, _setup.ATTN_SHAPE.kv_lora, dtype=torch.float8_e4m3fn, device=device
     )
-    cache_loc = torch.randperm(SLOTS, generator=g, device=device)[: _setup.T]
-    state = _setup.index_state(context, seed=layer, device=device, wide_pages=wide)
+    cache_loc = torch.randperm(SLOTS, generator=g, device=device)[: B * T]
+    if B == 1:
+        state = _setup.index_state(context, seed=layer, device=device, wide_pages=wide)
+    else:
+        contexts = [context + 7 * b for b in range(B)]
+        seeds = [layer + 101 * b for b in range(B)]
+        state = _requests_state(contexts, seeds, device, wide)
     return w, x, kv_cache, cache_loc, state
+
+
+def _rows(x: torch.Tensor) -> torch.Tensor:
+    """Dense rows (B T) as the kernel's (``_common.window_rows``; one request: x)."""
+    return _setup.pad_rows(x) if _setup.B > 1 else x
+
+
+def _reference(x, w, st0) -> tuple:
+    """The references of ``_setup.B`` requests (dense rows): ``front_reference``'s
+    q_lora, FP8 queries and cache rows, and per request ``indexer_reference`` on its
+    view of a copy of ``st0`` (the copy's cache and rings written): (q_lora, q8, kv8,
+    iq8, weights, per-request logits, the written state)."""
+    B, T = _setup.B, _setup.T
+    q_lora, q8, kv8 = front_reference(x, w, None, None, _setup.ATTN_SHAPE)
+    rs = _setup.clone_state(st0)
+    if B == 1:
+        iq8, weights, logits = _setup.indexer_reference(x, q_lora, w, rs)
+        return q_lora, q8, kv8, iq8, weights, [logits], rs
+    parts = [
+        _setup.indexer_reference(
+            x[b * T : (b + 1) * T], q_lora[b * T : (b + 1) * T], w, _request_view(rs, b)
+        )
+        for b in range(B)
+    ]
+    iq8 = torch.cat([p[0] for p in parts])
+    weights = torch.cat([p[1] for p in parts])
+    return q_lora, q8, kv8, iq8, weights, [p[2] for p in parts], rs
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     """Every rank its own layer, after a short context and a long one (with a
-    served graph's padded page table): against ``front_reference`` q_lora, the FP8
-    queries and the window's cache rows; against ``_setup.indexer_reference`` the
-    tail rings, the compressed pools' keys and scales, the indexer queries, the
-    head weights and every row's logits over its pools (DeepGEMM's epilogue on
-    the same FP8 inputs); then the step again from the restored state with NaN
-    scratch: the same bits."""
+    served graph's padded page table), ``_setup.B`` requests of ``_setup.T``: against
+    ``front_reference`` q_lora, the FP8 queries and the windows' cache rows (no other
+    cache row written); against ``_setup.indexer_reference`` (request by request)
+    the tail rings, the compressed pools' keys and scales, the indexer queries, the
+    head weights and every row's logits over its pools (DeepGEMM's epilogue on the
+    same FP8 inputs, SGLang's dense rows); dead lanes' q_lora / queries finite;
+    then the step again from the restored state with NaN scratch: the same bits."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
-    T = _setup.T
+    B, T = _setup.B, _setup.T
+    live = _setup.live_rows(device=device)
+    dead = torch.ones(_setup.ROWS, dtype=torch.bool, device=device)
+    dead[live] = False
     ok = True
     for context, wide in ((1002, 0), (9001, WIDE_PAGES)):
         w, x, kv_cache, cache_loc, st0 = _inputs(rank, context, device, wide)
         st = _setup.clone_state(st0)
-        args = kernel_args(x, prepared_weights(w), cache_loc, kv_cache, st)
+        args = kernel_args(_rows(x), prepared_weights(w), cache_loc, kv_cache, st)
         kernel = compile_kernel(args)
         kernel(*args)
         torch.cuda.synchronize()
-        q_lora, q8, kv8 = front_reference(x, w, None, None, _setup.ATTN_SHAPE)
-        rs = _setup.clone_state(st0)
-        iq8, weights, logits = _setup.indexer_reference(x, q_lora, w, rs)
-        sc = scratch(device, T, st["page_table"].numel())
+        q_lora, q8, kv8, iq8, weights, logits, rs = _reference(x, w, st0)
+        sc = scratch(device, _setup.ROWS, st["page_table"].shape[-1])
         keys, scales = cache_views(st["cache"])
         ref_keys, ref_scales = cache_views(rs["cache"])
+        # (the scales past the keys: the view's first 32 x 64 words are key bytes,
+        # where a pooled key's one-ulp E4M3 rounding reads as a wild FP32)
+        scales, ref_scales = (
+            v[:, 32 * _setup.POOL_PAGE :] for v in (scales, ref_scales)
+        )
         lens = [int(n) for n in st0["pool_lens"]]
+        others = kv_cache.clone()
+        others[cache_loc] = 0
         rows = []
         for label, got, expected, tol in (
-            ("q_lora", sc["q_lora"], q_lora, 1e-2),
-            ("q (FP8)", sc["q8"].float(), q8.float(), 3e-2),
+            ("q_lora", sc["q_lora"][live], q_lora, 1e-2),
+            ("q (FP8)", sc["q8"][live].float(), q8.float(), 3e-2),
             ("cache rows (FP8)", kv_cache[cache_loc].float(), kv8.float(), 3e-2),
             ("tail keys", st["tail_k"], rs["tail_k"], 4e-3),
             ("tail scores", st["tail_s"], rs["tail_s"], 4e-3),
             ("pool keys (FP8)", keys.float(), ref_keys.float(), 3e-2),
             ("pool scales", scales, ref_scales, 1e-2),
-            ("indexer q (FP8)", sc["iq8"][:T].float(), iq8.float(), 3e-2),
-            ("head weights", sc["weights"][:T], weights, 2e-2),
+            ("indexer q (FP8)", sc["iq8"][live].float(), iq8.float(), 3e-2),
+            ("head weights", sc["weights"][live], weights, 2e-2),
             (
                 "logits",
                 torch.cat([sc["logits"][i, :n] for i, n in enumerate(lens)]),
-                torch.cat([logits[i, :n] for i, n in enumerate(lens)]),
+                torch.cat([logits[i // T][i % T, :n] for i, n in enumerate(lens)]),
                 3e-2,
             ),
         ):
             ok &= report(rows, label, got, expected, tol)
+        if B > 1:  # dead lanes: finite, and no cache row of theirs
+            finite = all(
+                torch.isfinite(o[dead].float()).all()
+                for o in (sc["q_lora"], sc["q8"], sc["iq8"][: _setup.ROWS])
+            )
+            finite &= bool(torch.isfinite(sc["weights"][: _setup.ROWS][dead]).all())
+            clean = not others.view(torch.uint8).any()
+            rows.append(
+                f"  {'dead lanes':<22} {'finite' if finite else 'NOT FINITE  <-- FAIL'}, "
+                f"{'no other cache row' if clean else 'CACHE ROWS WRITTEN  <-- FAIL'}"
+            )
+            ok &= finite and clean
         outputs = [
             sc["q_lora"],
             sc["q8"],
@@ -593,8 +814,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             st["tail_k"],
             st["tail_s"],
             st["cache"],
-            sc["iq8"][:T],
-            sc["weights"][:T],
+            sc["iq8"][: _setup.ROWS],
+            sc["weights"][: _setup.ROWS],
             sc["logits"],
         ]
         first = [o.clone() for o in outputs]
@@ -615,7 +836,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         )
         ok &= repeat
         if verbose or not ok:
-            say(f"rank{rank} context {context}\n" + "\n".join(rows))
+            say(f"rank{rank} B={B} T={T} context {context}\n" + "\n".join(rows))
     verdict(ok, group, "glmf_mla_frontidx_tp4")
 
 
@@ -631,7 +852,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     args = []
     for i in range(layers):
         w, x, kv_cache, cache_loc, st = _inputs(i, context, device, WIDE_PAGES)
-        args.append(kernel_args(x, prepared_weights(w), cache_loc, kv_cache, st))
+        args.append(kernel_args(_rows(x), prepared_weights(w), cache_loc, kv_cache, st))
     kernel = compile_kernel(args[0])
 
     def step() -> None:
@@ -641,8 +862,8 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     median, minimum = graph_time(step, layers, reps)
     if verbose:
         say(
-            f"rank{rank} T={_setup.T} context={context} us/launch med {median:.2f} "
-            f"min {minimum:.2f}"
+            f"rank{rank} B={_setup.B} T={_setup.T} context={context} us/launch med "
+            f"{median:.2f} min {minimum:.2f}"
         )
     return {_setup.T: {"latency_us": median, "min_latency_us": minimum}}
 

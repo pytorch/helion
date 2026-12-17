@@ -1,13 +1,13 @@
 # ruff: noqa: ANN001, ANN201
 # pyrefly: ignore-errors
-"""GLM-5.3 Flash MLA prologue as one Gluon megakernel: a TP4 rank's 16 heads for one
-request of T <= 8 rows, from the layer input to the FP8 absorbed queries, q_lora (the
-DSA indexer's input) and the window's MLA cache rows
-(``glm5_3_tp4._setup.front_reference``; SGLang: dsv3_fused_a_gemm, two RMSNorms,
-q_b, the W_UK bmm, FP8 casts, set_mla_kv_buffer). NoPE: no RoPE anywhere. It
-serves the MTP draft's decode step (one row; the target's MLA layers run
-``mla_frontidx_tp4``). The split-K partials are summed in a fixed order (no
-atomics): the outputs are run-to-run deterministic.
+"""GLM-5.3 Flash MLA prologue as one Gluon megakernel: a TP4 rank's 16 heads for T <= 8
+rows, from the layer input to the FP8 absorbed queries, q_lora (the DSA indexer's
+input) and the rows' MLA cache rows (``glm5_3_tp4._setup.front_reference``; SGLang:
+dsv3_fused_a_gemm, two RMSNorms, q_b, the W_UK bmm, FP8 casts, set_mla_kv_buffer).
+NoPE: no RoPE anywhere. It serves the MTP draft's decode step (one row a request,
+each its own cache slot; the target's MLA layers run ``mla_frontidx_tp4``). The
+split-K partials are summed in a fixed order (no atomics): the outputs are
+run-to-run deterministic.
 
 Roots, in launch order (one persistent CTA per SM, TMA ring for the weights):
   1. a: the fused q_a | kv_a projection (BF16 [2048, 4096], replicated as SGLang
@@ -254,8 +254,9 @@ def compile_kernel(args: tuple):
 
 # ---------- check and timing (torch.distributed.run, 4 ranks; no communication)
 
-# The MTP draft's decode step (one row; its extend runs SGLang's attention).
-TOKENS = (1,)
+# The MTP draft's decode step: one row a request (GLMF_B requests, SGLang's dense rows;
+# its extend runs SGLang's attention).
+TOKENS = (_setup.B,)
 SLOTS = 4096  # the checks' MLA cache slots
 
 
