@@ -2183,6 +2183,19 @@ class Backend(abc.ABC):
         """
         return None
 
+    def rendered_source_hash(self, source: str) -> str | None:
+        """The ``generated_source_hash`` of the function that
+        ``BoundKernel.compile_config`` loads from ``source``, read off the
+        source itself, or ``None`` (the default) where the backend has no
+        such identity.
+
+        The autotuner compares the source a render worker made of a config
+        with a kernel it has measured by it, without loading the source
+        (``PopulationBasedSearch._simplified_selected_config``); where it
+        is ``None`` the autotuner renders the config itself instead.
+        """
+        return None
+
     def should_deduplicate_generated_sources(self, config_spec: ConfigSpec) -> bool:
         """Whether the autotuner may merge source-identical candidates.
 
@@ -2216,24 +2229,47 @@ class Backend(abc.ABC):
     ) -> Config:
         """A simpler config with the generated source of the selected one.
 
-        Called once after a search that drops source aliases
+        Asked after a search that drops source aliases
         (``collapses_generated_source_aliases``) has selected ``config``.
         Such a search times a kernel under the first config that produced
         it, which may carry settings the code does not depend on.
         ``same_source(candidate)`` says whether ``candidate`` may stand for
         the selection: it passes the search's config filters as it is and
         renders to the generated source of the kernel the search measured
-        (``False`` also once the autotune budget is used up, and for a
-        render that fails).  A backend resets settings of its choice that
-        can be inert and keeps each reset ``same_source`` accepts, so the
-        returned config, and a pin made from it, does not carry those
-        settings where the code does not depend on them.  It returns
-        ``config`` or a config ``same_source`` accepted: the search takes no
-        other.  It is no minimal config: a setting the backend does not try
-        stays as selected, whether the code depends on it or not (CuTe tries
-        ``load_eviction_policies`` only: each try is a render in the
-        autotuning process, and those policies are the setting a selection
-        most often carries without effect).  The default returns ``config``.
+        (``False`` for a render that fails, and once the autotune budget is
+        used up, but for a worker's answer, below).  A backend resets
+        settings of its choice that can be inert and keeps each reset
+        ``same_source`` accepts, so the returned config, and a pin made from
+        it, does not carry those settings where the code does not depend on
+        them.  It returns ``config`` or a config ``same_source`` accepted:
+        the search takes no other.  It is no minimal config: a setting the
+        backend does not try stays as selected, whether the code depends on
+        it or not (CuTe tries ``load_eviction_policies`` only: each try is a
+        render, and those policies are the setting a selection most often
+        carries without effect).  The default returns ``config``.
+
+        The procedure has to be a deterministic function of the answers it
+        gets: no state kept between calls and no side effects, so that the
+        same answers make it ask about the same configs in the same order
+        and return the same config.  The search may run it many times.
+        Where candidates render in forked workers it runs the procedure
+        again for each wave of renders, against the answers known so far
+        and, past the first question whose answer is not known yet, against
+        guesses, to choose the configs the workers render
+        (``speculative_questions.answer_in_waves``); only a run that knows
+        every answer it asks for decides what is returned.  ``same_source``
+        raises a ``BaseException`` that is no ``Exception`` to end a run
+        early: the procedure lets it through (it catches ``Exception`` at
+        most).  The answers of that last run are the ones the procedure
+        gets asking one config at a time, except that a worker's render of
+        a config stands for a render in the autotuning process, and the
+        answer of a worker whose wait ended before the budget was used up
+        stands after that as well (one whose wait ends after it is not
+        used).  So ``same_source`` can accept a
+        config once the budget is used up; the search renders a returned
+        config that a worker's answer accepted in the autotuning process
+        before it takes it, and keeps the selection where that render has
+        other code or the budget is used up by then.
         """
         return config
 

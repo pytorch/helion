@@ -61,6 +61,7 @@ from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.metrics import KernelMetadata
 from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.precompile_future import PrecompileFuture
+from helion.autotuner.render_pool import RenderFuture
 from helion.autotuner.search_space_logger import canonical_config_id
 import helion.language as hl
 from helion.runtime.settings import Settings
@@ -154,6 +155,65 @@ class TestAdaptiveCompileTimeout(TestCase):
                     else:
                         search.autotune()
                 self.assertEqual(settings.autotune_compile_timeout, 60)
+
+
+class _WorkerRenders:
+    """A render pool (``RenderAhead``) whose workers rendered every config of
+    a batch, from ``sources`` by ``block_sizes[0]`` (as a new string each,
+    like a worker's result), in ``elapsed`` seconds by ``block_sizes[0]``:
+    but a config the kernel holds (``held``: no worker, ``"cached"``) and
+    one that ``statuses`` names. A worker's deadline is ``RenderAhead``'s:
+    ``timeout``, or twice the longest render seen where that is later, from
+    ``longest_render`` (``started_from``) on."""
+
+    def __init__(
+        self,
+        kernel: object,
+        configs: list[helion.Config],
+        sources: dict[int, str],
+        held: set[int],
+        statuses: dict[int, str],
+        elapsed: dict[int, float],
+        *,
+        timeout: float,
+        longest_render: float,
+    ) -> None:
+        self.kernel = kernel
+        self.unavailable = False
+        self.started_from = longest_render
+        self.longest_render = longest_render
+        self.futures = []
+        for config in configs:
+            size = config.block_sizes[0]
+            status = "cached" if size in held else statuses.get(size, "ok")
+            ok = status == "ok"
+            self.futures.append(
+                RenderFuture(
+                    config=config,
+                    result_path="",
+                    timeout=timeout,
+                    status=status,  # type: ignore[arg-type]
+                    code=sources[size].encode().decode() if ok else None,
+                    elapsed=elapsed[size] if ok else None,
+                    # (a worker started for every config but a "cached" one:
+                    # one the kernel holds, or one given no worker)
+                    start_time=None if status == "cached" else 0.0,
+                )
+            )
+
+    def take(self, index: int) -> RenderFuture:
+        future = self.futures[index]
+        future.timeout = max(future.timeout, 2 * self.longest_render)
+        if future.status == "ok":
+            assert future.elapsed is not None
+            self.longest_render = max(self.longest_render, future.elapsed)
+        return future
+
+    def note_render(self, seconds: float) -> None:
+        self.longest_render = max(self.longest_render, seconds)
+
+    def close(self) -> None:
+        pass
 
 
 @onlyBackends(["triton", "cute"])
@@ -846,6 +906,175 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(again, [3.0, 7.0, 3.2])
         for child in children:
             self.assertEqual(child._benchmark_function.call_count, 5)
+
+    def _rendering_provider(
+        self,
+        sources: dict[int, str],
+        *,
+        statuses: dict[int, str],
+        clock: list[float],
+        elapsed: dict[int, float],
+        render_seconds: dict[int, float],
+    ) -> tuple[LocalBenchmarkProvider, list[tuple[str, int]], list[_WorkerRenders]]:
+        """``_deduplicating_provider`` over a kernel that renders
+        ``block_sizes[0]`` to ``sources[block_sizes[0]]`` and keeps what a
+        bound kernel keeps: the sources it was handed (``prime_rendered_code``)
+        and what it compiled.  Each batch renders in a ``_WorkerRenders``
+        pool (``statuses``, ``elapsed``), started as ``_render_ahead``
+        starts a ``RenderAhead``: with ``autotune_compile_timeout`` and the
+        provider's longest render.  A render here advances ``clock`` by
+        ``render_seconds`` (7 s by default), a load by 0.5 s.  Returns the
+        provider, whose ``_benchmark_function`` mock is left for the caller
+        to fill, the kernel's log (``("render", size)`` for a render here,
+        ``("load", size)`` for each module loaded) and the pools."""
+        provider = self._deduplicating_provider([])
+        events: list[tuple[str, int]] = []
+        primed: dict[int, str] = {}
+        compiled: dict[int, Callable[[], None]] = {}
+
+        def prime_rendered_code(
+            config: helion.Config, code: str, record: object = None
+        ) -> None:
+            primed[config.block_sizes[0]] = code
+
+        def compile_config(config: helion.Config, allow_print: bool) -> object:
+            size = config.block_sizes[0]
+            if size in compiled:
+                return compiled[size]
+            code = primed.pop(size, None)
+            if code is None:
+                events.append(("render", size))
+                code = sources[size]
+                clock[0] += render_seconds.get(size, 7.0)
+            events.append(("load", size))
+            clock[0] += 0.5
+
+            def fn() -> None:
+                return None
+
+            fn.source_hash = code  # type: ignore[attr-defined]
+            compiled[size] = fn
+            return fn
+
+        provider.kernel.compile_config = compile_config
+        provider.kernel.prime_rendered_code = prime_rendered_code
+        pools: list[_WorkerRenders] = []
+
+        def render_ahead(configs: list[helion.Config]) -> _WorkerRenders:
+            pool = _WorkerRenders(
+                provider.kernel,
+                configs,
+                sources,
+                held={*primed, *compiled},
+                statuses=statuses,
+                elapsed=elapsed,
+                timeout=provider.settings.autotune_compile_timeout,
+                longest_render=provider._longest_render_seconds,
+            )
+            pools.append(pool)
+            return pool
+
+        provider._render_ahead = render_ahead  # type: ignore[method-assign]
+        return provider, events, pools
+
+    @pytest.mark.cpu_only
+    def test_renders_set_the_render_workers_deadline(self) -> None:
+        """A render pool waits for a worker until twice the longest render
+        of the kernel seen so far: a worker's, or one in this process (the
+        accuracy baseline's, before the batches or while one streams; a
+        config whose worker ran past its deadline, or that was given no
+        worker and that the kernel does not hold, rendered here).  The
+        provider hands it on to the next batch.  A worker's source loaded
+        here is no render."""
+        sources = dict(enumerate(["a", "b", "c", "a", "d", "e", "f", "g"]))
+        clock = [0.0]
+        provider, events, pools = self._rendering_provider(
+            sources,
+            statuses={1: "timeout", 2: "cached", 4: "timeout"},
+            clock=clock,
+            # The first batch's last worker renders in 12 s, the others in 9 s.
+            elapsed={size: 12.0 if size == 3 else 9.0 for size in sources},
+            render_seconds={2: 11.0, 7: 20.0},
+        )
+        timings = iter([1.0, 2.0, 3.0, 4.0, 5.0])
+
+        def time_candidate(
+            config: helion.Config, fn: object, **kwargs: object
+        ) -> float:
+            if config.block_sizes[0] == 5:
+                # A shape-matched accuracy baseline, compiled while the
+                # batch streams.
+                provider._compile_baseline_config(helion.Config(block_sizes=[7]))
+            return next(timings)
+
+        provider._benchmark_function.side_effect = time_candidate
+        provider.settings.autotune_compile_timeout = 4
+        log = Mock(wraps=provider.log)
+        self.assertFalse(provider._render_workers_started)
+        with (
+            patch("time.perf_counter", lambda: clock[0]),
+            patch.object(provider, "log", log),
+        ):
+            provider._compile_baseline_config(helion.Config(block_sizes=[6]))
+            first = provider.benchmark(
+                [helion.Config(block_sizes=[size]) for size in range(4)]
+            )
+            second = provider.benchmark(
+                [helion.Config(block_sizes=[size]) for size in (5, 4)]
+            )
+        self.assertEqual(
+            [result.status for result in first], ["ok", "ok", "ok", "deduplicated"]
+        )
+        self.assertEqual([result.status for result in second], ["ok", "ok"])
+        self.assertEqual(
+            events,
+            [
+                # the baseline
+                ("render", 6),
+                ("load", 6),
+                # the first batch
+                ("load", 0),
+                ("render", 1),
+                ("load", 1),
+                ("render", 2),
+                ("load", 2),
+                ("load", 3),
+                # the second batch, with a baseline while it streams
+                ("load", 5),
+                ("render", 7),
+                ("load", 7),
+                ("render", 4),
+                ("load", 4),
+            ],
+        )
+        first_pool, second_pool = pools
+        # The first batch starts from the baseline's 7.5 s render (with its
+        # load); then the first worker's 9 s render counts, then the
+        # parent's 11.5 s render of the config left without a worker.
+        self.assertEqual(first_pool.started_from, 7.5)
+        self.assertEqual(
+            [future.timeout for future in first_pool.futures], [15.0, 18.0, 18.0, 23.0]
+        )
+        # The batch started render workers: the simplification of the
+        # search's selection may start some too (``comparison_render_jobs``).
+        self.assertTrue(provider._render_workers_started)
+        # The next batch starts from the first batch's last worker's 12 s
+        # render; the baseline's 20.5 s render in the middle of the batch
+        # counts for the worker taken after it.
+        self.assertEqual(second_pool.started_from, 12.0)
+        self.assertEqual(
+            [future.timeout for future in second_pool.futures], [24.0, 41.0]
+        )
+        self.assertEqual(provider._longest_render_seconds, 20.5)
+        messages = "\n".join(str(call.args[0]) for call in log.call_args_list)
+        for seconds in (18, 41):
+            self.assertEqual(
+                messages.count(
+                    f"Render worker exceeded {seconds}s "
+                    "(twice the longest render so far)"
+                ),
+                1,
+            )
 
     def test_trial_timestamps_track_measurements_and_new_source_aliases(self) -> None:
         provider = self._make_stub_provider()
